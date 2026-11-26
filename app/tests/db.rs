@@ -14368,7 +14368,8 @@ fn record_worker(recorded: &Recorded) {
 
 /// The worker's changes are the owner's, each only while Singularr may act on the worker: under
 /// read access every route answers 403 `singularr.not_allowed` and nothing at all is asked of
-/// the worker; under write access each act goes in its one form and is journaled.
+/// the worker. Under write access each change is an act of the outbox: it goes in its one form,
+/// its answer names its act and it is journaled.
 #[tokio::test]
 async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     let Some(t) = TestDb::new("worker_acts").await else {
@@ -14547,6 +14548,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     assert!(changes(&recorded).is_empty(), "nothing was changed");
 
     // Each act, as the owner: the limit moves from 4 to 6 in two steps.
+    let acts_running = acts_runtime(&st);
     let mut answers = Vec::new();
     for (path, body) in &every {
         if path.ends_with("/cancel") {
@@ -14557,9 +14559,14 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         answers.push(answer);
     }
     assert_eq!(
-        answers[0],
-        json!({"act": "limits", "service": "tdarr", "steps": 2})
+        (
+            &answers[0]["act"],
+            &answers[0]["service"],
+            &answers[0]["steps"]
+        ),
+        (&json!("limits"), &json!("tdarr"), &json!(2))
     );
+    assert!(answers.iter().all(|a| a["act_id"].is_i64()), "{answers:?}");
     let sent = changes(&recorded);
     let paths: Vec<&str> = sent.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
@@ -14639,8 +14646,16 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         Some(r#"{"paused": false}"#),
     )
     .await;
+    acts_running.stop().await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["code"], "singularr.refused");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("Tdarr refused the change")),
+        "{refused}"
+    );
+    assert!(refused["act"].is_i64(), "{refused}");
     let later = core_store::events_after(&t.pool, after_access, 100)
         .await
         .unwrap();
@@ -14651,6 +14666,291 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
             .count(),
         6
     );
+    t.drop_db().await;
+}
+
+/// Each change of the worker is an act of the outbox. Two posts with one key send it once. One
+/// without a clear answer is read: a limit and a cancel the reads do not find fail, never sent
+/// again. A requeue waits for the owner. A pause, a scan, folder watching and a flow are sent
+/// again. A second change of the same thing asking something else answers 409 while the first
+/// is open. An act whose access is taken back before its send fails with nothing sent.
+#[tokio::test]
+async fn each_worker_change_is_an_act_sent_once_for_its_key() {
+    let Some(t) = TestDb::new("worker_outbox").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    record_worker(&recorded);
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &fixture("tdarr_nodes_busy_live.json"),
+    );
+    let out = outbound(recorded.clone());
+    let st = state_over(&t.pool, journal.clone(), &[("TDARR_URL", TDARR)], &out);
+    let app = routes::router(st.clone());
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    processing::pass(&t.pool, &worker, processing::Read::Whole)
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "tdarr",
+            Access::Act,
+        )
+        .await
+        .unwrap();
+    let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
+    let queue_file = "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
+    // Each change: its action, its route and body, the call it makes.
+    let every: [(&str, String, Option<String>, &str); 7] = [
+        (
+            "limits",
+            at("/nodes/TNUn37R/limits"),
+            Some(json!({"kind": "transcodeGpu", "to": 5}).to_string()),
+            "/api/v2/alter-worker-limit",
+        ),
+        (
+            "pause",
+            at("/nodes/TNUn37R/pause"),
+            Some(json!({"paused": true}).to_string()),
+            "/api/v2/update-node",
+        ),
+        (
+            "cancel",
+            at("/nodes/TNUn37R/workers/yearly-yak/cancel"),
+            None,
+            "/api/v2/cancel-worker-item",
+        ),
+        (
+            "requeue",
+            at("/requeue"),
+            Some(json!({"path": queue_file}).to_string()),
+            "/api/v2/bulk-update-files",
+        ),
+        (
+            "scan",
+            at("/libraries/HushShowHEVC_1080/scan"),
+            None,
+            "/api/v2/scan-files",
+        ),
+        (
+            "watch",
+            at("/libraries/HushShowHEVC_1080/watch"),
+            Some(json!({"on": false}).to_string()),
+            "/api/v2/toggle-folder-watch",
+        ),
+        (
+            "flow",
+            at("/libraries/HushShowHEVC_1080/flow"),
+            Some(json!({"flow": "hush_movie_hevc_1080_v1"}).to_string()),
+            "/api/v2/cruddb",
+        ),
+    ];
+    // The calls that change something at one path: none of the worker's reads.
+    let changed = |endpoint: &str| {
+        recorded
+            .calls_sent()
+            .iter()
+            .filter(|c| c.method == Method::Post && c.url.ends_with(endpoint))
+            .filter(|c| {
+                let Sent::Json(text) = &c.body else {
+                    return true;
+                };
+                let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                !matches!(body["data"]["mode"].as_str(), Some("getAll" | "getById"))
+                    && !body["data"]["opts"].is_object()
+            })
+            .count()
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // Two posts with one key: one act, one call.
+    let acts_running = acts_runtime(&st);
+    for (action, path, body, endpoint) in &every {
+        let key = format!("{action}-1");
+        let headers = [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key.as_str()),
+        ];
+        let (status, _, first) = call(&app, "POST", path, &headers, body.as_deref()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {first}");
+        let (status, _, again) = call(&app, "POST", path, &headers, body.as_deref()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {again}");
+        assert_eq!(
+            (&first["act"], &first["service"], &again["act_id"]),
+            (&json!(action), &json!("tdarr"), &first["act_id"]),
+            "{path}"
+        );
+        assert_eq!(changed(endpoint), 1, "{path}: one call for two posts");
+    }
+    // Without a clear answer: each is unconfirmed, then read.
+    let mut unclear = Vec::new();
+    for (action, path, body, endpoint) in &every {
+        recorded.fail_once(
+            Method::Post,
+            &format!("{TDARR}{endpoint}"),
+            "connection reset by peer",
+        );
+        let key = format!("{action}-2");
+        let headers = [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key.as_str()),
+        ];
+        let (status, _, problem) = call(&app, "POST", path, &headers, body.as_deref()).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {problem}");
+        assert_eq!(problem["code"], "singularr.unconfirmed", "{path}");
+        unclear.push(problem["act"].as_i64().unwrap());
+    }
+    // A second change of the node's limit asking another number, while the first is open: busy.
+    let (status, _, busy) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &[("x-auth-request-email", "owner@example.com")],
+        Some(&json!({"kind": "transcodeGpu", "to": 7}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+    assert_eq!(
+        (&busy["code"], &busy["act"]),
+        (&json!("singularr.busy"), &json!(unclear[0]))
+    );
+    acts_running.stop().await;
+    // Every read, at once. The node's limit is not 5 and the worker is still on its file: those
+    // fail, never sent again. Nothing reads a requeue. The others are sent again.
+    deliver_acts(&st).await;
+    let mut ends = Vec::new();
+    for id in &unclear {
+        let act = act_of(*id).await;
+        ends.push((act.action, act.state, act.error));
+    }
+    let end = |action: &str, state: &str, error: Option<&str>| {
+        (
+            action.to_string(),
+            state.to_string(),
+            error.map(str::to_string),
+        )
+    };
+    assert_eq!(
+        ends,
+        [
+            end("limits", "failed", Some("Not changed")),
+            end("pause", "confirmed", None),
+            end("cancel", "failed", Some("Still running")),
+            end("requeue", "unknown", Some("No clear answer")),
+            end("scan", "confirmed", None),
+            end("watch", "confirmed", None),
+            end("flow", "confirmed", None),
+        ]
+    );
+    let sends: Vec<usize> = every
+        .iter()
+        .map(|(_, _, _, endpoint)| changed(endpoint))
+        .collect();
+    assert_eq!(
+        sends,
+        [2, 3, 2, 2, 3, 3, 3],
+        "sent again only when harmless"
+    );
+    // Enqueued while the worker may be changed, its access taken back before the send: each fails,
+    // nothing is asked of the worker.
+    let outbox = st.outbox();
+    let other_file = "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E02.mkv";
+    let changes = [
+        Change::limits(
+            "tdarr",
+            "TNUn37R",
+            "Tdarr-Node-5090",
+            singularr::engines::WorkerKind::TranscodeGpu,
+            4,
+            5,
+        ),
+        Change::pause("tdarr", "TNUn37R", "Tdarr-Node-5090", true),
+        Change::cancel(
+            "tdarr",
+            "TNUn37R",
+            Some("Tdarr-Node-5090"),
+            "yearly-yak",
+            None,
+        ),
+        Change::requeue(
+            "tdarr",
+            other_file,
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            None,
+        ),
+        Change::scan(
+            "tdarr",
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            "/media/hush/queue/shows/hevc_1080p",
+        ),
+        Change::watch(
+            "tdarr",
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            "/media/hush/queue/shows/hevc_1080p",
+            false,
+        ),
+        Change::flow(
+            "tdarr",
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            "hush_movie_hevc_1080_v1",
+            "HUSH Movie HEVC 1080p (SHH)",
+            None,
+            None,
+        ),
+    ];
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let mut held = Vec::new();
+    for (i, change) in changes.into_iter().enumerate() {
+        let mut new = change.act("tdarr", "Tdarr", "user:owner@example.com");
+        new.key = format!("api:user:owner@example.com:held-{i}");
+        held.push(outbox.enqueue(&mut tx, new).await.unwrap().into_act().id);
+    }
+    tx.commit().await.unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "tdarr",
+            Access::Read,
+        )
+        .await
+        .unwrap();
+    let before = recorded.calls_sent().len();
+    deliver_acts(&st).await;
+    for id in held {
+        let act = act_of(id).await;
+        assert_eq!(
+            (act.state.as_str(), act.error_class.as_deref(), act.attempts),
+            ("failed", Some("access"), 0),
+            "{}",
+            act.action
+        );
+    }
+    assert_eq!(recorded.calls_sent().len(), before, "nothing was asked");
     t.drop_db().await;
 }
 

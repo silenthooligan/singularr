@@ -31,9 +31,11 @@
 //!   `act_confirmed`, `act_failed`, `act_cancelled`, `act_resent`. The move to `sending` is none:
 //!   the move after it carries the answer. The domain hears of each change in the transaction that
 //!   makes it ([`Deliver::changed`]).
-//! - An act names the kind of integration it is for (`bridge`, `manager`). Its delivery is the
-//!   one of its kind and its action ([`Outbox::deliver`]): one action word of two kinds is two
-//!   deliveries.
+//! - An act names the kind of integration it is for (`bridge`, `manager`, `worker`). Its
+//!   delivery is the one of its kind and its action ([`Outbox::deliver`]): one action word of two
+//!   kinds is two deliveries.
+//! - An action its answer confirms is confirmed at its 2xx ([`ConfirmBy::Answer`]). One of
+//!   [`ConfirmBy::AnswerOrRead`] is too. Without a clear answer it is read as a read confirms.
 //! - The reads run on a queue of their own ([`READ_QUEUE`]): a slow read delays no send.
 
 pub mod store;
@@ -247,6 +249,38 @@ pub enum ConfirmBy {
         every: Duration,
         window: Duration,
     },
+    /// Its answer: a 2xx confirms it at once. One without a clear answer is read as
+    /// [`ConfirmBy::Read`] reads.
+    AnswerOrRead {
+        first: Duration,
+        every: Duration,
+        window: Duration,
+    },
+}
+
+impl ConfirmBy {
+    /// A 2xx confirms the act at once.
+    pub fn by_answer(&self) -> bool {
+        !matches!(self, ConfirmBy::Read { .. })
+    }
+
+    /// The reads of an act: the first wait, the wait after it and the window. `None` for an act
+    /// its answer alone confirms.
+    pub fn reads(&self) -> Option<(Duration, Duration, Duration)> {
+        match *self {
+            ConfirmBy::Answer => None,
+            ConfirmBy::Read {
+                first,
+                every,
+                window,
+            }
+            | ConfirmBy::AnswerOrRead {
+                first,
+                every,
+                window,
+            } => Some((first, every, window)),
+        }
+    }
 }
 
 /// Whether an act a read proved absent is sent again.
@@ -571,7 +605,7 @@ impl Outbox {
         let plan = d.plan(&taken);
         let (to, result, error, class) = match delivered {
             Delivered::Answered(v) => {
-                let to = if plan.confirm == ConfirmBy::Answer {
+                let to = if plan.confirm.by_answer() {
                     CONFIRMED
                 } else {
                     SENT
@@ -707,12 +741,7 @@ impl Outbox {
             return Ok("No delivery for this action".to_string());
         };
         let plan = d.plan(&act);
-        let ConfirmBy::Read {
-            first,
-            every,
-            window,
-        } = plan.confirm
-        else {
+        let Some((first, every, window)) = plan.confirm.reads() else {
             return Ok("Confirmed by its answer".to_string());
         };
         let found = match d.confirm(&act).await {
@@ -984,7 +1013,7 @@ impl Outbox {
 
 /// Queue the first read after a send, for an act confirmed by a read.
 async fn first_read(conn: &mut PgConnection, act: &Act, plan: &Plan) -> Result<(), sqlx::Error> {
-    if let ConfirmBy::Read { first, .. } = plan.confirm {
+    if let Some((first, _, _)) = plan.confirm.reads() {
         store::queue_read(conn, act, act.attempts, 1, first).await?;
     }
     Ok(())

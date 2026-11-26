@@ -1,35 +1,45 @@
 //! The `/api/v1` routes of a worker service (a processing integration whose role is `worker`):
 //! the changes the owner makes to it from Singularr.
 //!
-//! Each change is an act the worker's adapter lists (`Processor::act`): a node's worker limits,
-//! pausing and resuming a node, cancelling what a worker is on, putting a file back in the
-//! queue, scanning a library, switching a library's folder watching, and the flow a library
-//! runs. Every route is the owner's alone, answers 403 `singularr.not_allowed` while Singularr may
-//! only read the integration (before anything is asked of the service), and journals what the
-//! service took as a `processing_worker_changed` event. `core::outbound` holds the same line on
-//! the way out, each act in the one form its adapter declares.
+//! Each change is an act of the outbox (`processing::worker_acts`), of an action the worker's
+//! adapter lists (`Processor::act`): a node's worker limits, pausing and resuming a node,
+//! cancelling what a worker is on, putting a file back in the queue, scanning a library,
+//! switching a library's folder watching and the flow a library runs. Every route is the
+//! owner's alone. It answers 403 `singularr.not_allowed` while Singularr may only read the
+//! integration, before anything is asked of the service. The route waits 30 s for its act and
+//! answers with what the worker took, the act's id added (`act_id`): 202 with the act after the
+//! wait, 504 without a clear answer. The act's key is the caller's `Idempotency-Key`, else the
+//! request's hash and its 5 min bucket. A change of a thing another open change holds is that
+//! act when it asks the same. It answers 409 `singularr.busy` when it asks something else. What
+//! the worker took is one `processing_worker_changed` event. `core::outbound` holds the same line
+//! on the way out, each call in the one form its adapter declares.
 
-use super::processing::{NodeView, SYNC_OFF, ServiceView, WorkerQueueView, not_allowed, problem};
+use super::acts::{ActView, key_of, mismatch};
+use super::processing::{
+    NodeView, SEND_WAIT, SYNC_OFF, ServiceView, WorkerQueueView, not_allowed, problem, titled,
+};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
-use crate::core::outbound::OutboundError;
+use crate::core::outbox::{self, Act, EnqueueError, Enqueued};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::read_only_words;
 use crate::engines::model::ActionView;
-use crate::engines::{Acted, EngineError, Processor, WorkerAct, WorkerKind, WorkerSetup};
-use crate::processing::model::{file_name, queue_of};
-use crate::processing::service::{self as processing, ActsDone};
+use crate::engines::{EngineError, Processor, WorkerKind, WorkerSetup};
+use crate::processing::model::queue_of;
+use crate::processing::sends::NO_SYNC;
+use crate::processing::service as processing;
 use crate::processing::store;
+use crate::processing::worker_acts::{self, Change};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 use utoipa::{OpenApi, ToSchema};
 
 /// The most workers of one kind a node is set to from here.
@@ -93,6 +103,8 @@ pub struct ActAnswer {
     /// The calls the worker took: a limit moves by one with each; 0 when nothing had to
     /// change.
     pub steps: usize,
+    /// The act of the outbox it is (`GET /api/v1/acts/{id}`).
+    pub act_id: i64,
 }
 
 /// Why a change is not asked of the worker: the answer to give instead.
@@ -162,73 +174,155 @@ fn could_not_reach(name: &str, e: &EngineError) -> Response {
     AppError::Upstream(format!("Could not reach {name}: {e}")).into_response()
 }
 
-/// Send the acts and answer with what came of them.
-async fn run(
+/// Enqueue one change as an act. The answer is the act as it stands once it rests or the wait
+/// is over.
+/// Its key is the caller's `Idempotency-Key`, else the request's hash and its 5 min bucket. A
+/// change of a thing another open change holds is that act when it asks the same, else 409.
+async fn settle(
     state: &AppState,
+    headers: &HeaderMap,
     caller: &Caller,
     processor: &Arc<dyn Processor>,
     name: &str,
-    acts: &[WorkerAct],
-    about: Value,
+    change: Change,
 ) -> Response {
-    let Some(first) = acts.first() else {
-        return Json(ActAnswer {
-            act: "limits".to_string(),
-            service: processor.id().to_string(),
-            steps: 0,
-        })
-        .into_response();
-    };
-    let word = first.word();
     let actor = caller.actor();
-    match processing::worker_acts(&state.pool, &state.journal, processor, acts, &actor, about).await
+    let mut act = change.act(processor.id(), name, &actor);
+    let hash = outbox::request_hash(&act.integration, &act.action, &act.request);
+    act.key = match key_of(headers, &actor, &hash) {
+        Ok(key) => key,
+        Err(e) => return e.into_response(),
+    };
+    let enqueued: Result<Enqueued, Response> = async {
+        let failed = |e: sqlx::Error| AppError::from(e).into_response();
+        let mut tx = state.journal.begin(&state.pool).await.map_err(failed)?;
+        let enqueued = match state.outbox().enqueue(&mut tx, act).await {
+            Ok(enqueued) => enqueued,
+            Err(EnqueueError::Mismatch(found)) => return Err(mismatch(&found)),
+            Err(EnqueueError::Db(e)) => return Err(failed(e)),
+        };
+        tx.commit().await.map_err(failed)?;
+        Ok(enqueued)
+    }
+    .await;
+    let enqueued = match enqueued {
+        Ok(enqueued) => enqueued,
+        Err(r) => return r,
+    };
+    // Another change of the same thing is on its way. It asks something else.
+    if let Enqueued::Open(open) = &enqueued
+        && open.request_hash != hash
     {
-        Ok(ActsDone {
-            done,
-            last: Acted::Done,
-        }) => {
+        return titled(
+            StatusCode::CONFLICT,
+            "singularr.busy",
+            "Busy",
+            format!("{} is on its way.", worker_acts::label(open)),
+        )
+        .with_act(open.id)
+        .into_response();
+    }
+    let id = enqueued.act().id;
+    match outbox::rested(&state.pool, id, Duration::ZERO, SEND_WAIT).await {
+        Ok(Some(act)) => answered(state, processor, name, &act).await,
+        Ok(None) => AppError::Internal(format!("act {id} is gone")).into_response(),
+        Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+/// What a route answers for its change's act: 200 with what the worker took, 202 with the act
+/// while it is on its way, a problem naming the act when it was not taken or not clearly.
+async fn answered(
+    state: &AppState,
+    processor: &Arc<dyn Processor>,
+    name: &str,
+    act: &Act,
+) -> Response {
+    let error = act.error.as_deref().unwrap_or_default();
+    let p = match (act.state.as_str(), act.error_class.as_deref().unwrap_or("")) {
+        (outbox::PENDING | outbox::SENDING, _) => {
+            return (StatusCode::ACCEPTED, Json(ActView::of(act))).into_response();
+        }
+        (outbox::CONFIRMED | outbox::SENT, _) => {
             // A library's settings changed: what the pages show is read again now.
-            if matches!(first, WorkerAct::Watch { .. } | WorkerAct::Flow { .. })
+            if matches!(act.action.as_str(), worker_acts::WATCH | worker_acts::FLOW)
                 && let Err(e) = processor.read_setup().await
             {
                 tracing::warn!(service = %processor.id(), error = %e, "the worker's libraries could not be read again");
             }
-            Json(ActAnswer {
-                act: word.to_string(),
-                service: processor.id().to_string(),
-                steps: done,
+            return Json(ActAnswer {
+                act: act.action.clone(),
+                service: act.integration.clone(),
+                steps: usize::try_from(worker_acts::steps_of(act)).unwrap_or(0),
+                act_id: act.id,
             })
-            .into_response()
+            .into_response();
         }
-        Ok(ActsDone {
-            last: Acted::NotOffered,
-            ..
-        }) => problem(
+        // The worker may have taken it: the words invite no second ask.
+        (outbox::UNKNOWN, _) => titled(
+            StatusCode::GATEWAY_TIMEOUT,
+            "singularr.unconfirmed",
+            "Unconfirmed",
+            format!("{name} gave no clear answer and may have taken it."),
+        ),
+        (outbox::CANCELLED, _) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Cancelled",
+            "The act was cancelled.",
+        ),
+        // The access was taken back while the act waited.
+        (_, outbox::ACCESS) => titled(
+            StatusCode::FORBIDDEN,
+            "singularr.not_allowed",
+            "Not allowed",
+            read_only_words(
+                state.engines.access.of(&act.integration).label(&act.action),
+                name,
+            ),
+        ),
+        (_, NO_SYNC) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not changed",
+            format!("{SYNC_OFF}."),
+        ),
+        (_, worker_acts::NOT_OFFERED) => titled(
             StatusCode::CONFLICT,
             "singularr.not_offered",
             "Not offered",
             format!("Not supported by {name}."),
         ),
-        Ok(ActsDone {
-            last: Acted::Refused(words),
-            ..
-        }) => problem(
+        (_, outbox::REFUSED) => titled(
             StatusCode::UNPROCESSABLE_ENTITY,
             "singularr.refused",
             "Refused",
-            if words.is_empty() {
+            if error.is_empty() || error == "Refused" {
                 format!("{name} refused the change.")
             } else {
-                format!("{name} refused the change: {words}")
+                format!("{name} refused the change: {error}")
             },
         ),
-        // The access was taken back while this was on its way.
-        Err(EngineError::Outbound(OutboundError::NotAllowed { .. })) => {
-            let access = state.engines.access.of(processor.id());
-            not_allowed(read_only_words(access.label(word), name))
+        // A read proved the change did not take place.
+        (_, outbox::ABSENT) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not done",
+            format!("{name}: {error}."),
+        ),
+        (_, outbox::UNAVAILABLE) => {
+            AppError::not_found(format!("{name} is not configured.")).problem()
         }
-        Err(e) => could_not_reach(name, &e),
-    }
+        // Its send's job ended without sending it: nothing went out.
+        (_, outbox::STRANDED) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            format!("Never sent to {name}."),
+        ),
+        _ => AppError::Upstream(format!("Could not reach {name}: {error}")).problem(),
+    };
+    p.with_act(act.id).into_response()
 }
 
 /// The node of a worker by its id, as the worker answers now, with its name.
@@ -276,24 +370,33 @@ fn either(result: Result<Response, Stop>) -> Response {
 // Handlers ------------------------------------------------------------------------------------
 
 /// Set how many workers of one kind a node runs: `{"kind": "transcodeGpu", "to": 3}`. The
-/// worker takes a limit one step at a time, so a change of three is three calls. The owner
-/// alone, while the worker's `limits` has write access.
+/// worker takes a limit one step at a time: a change of three is three calls, one act. The
+/// steps go from the node's limit when the act is sent. The owner alone, while the worker's
+/// `limits` has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/nodes/{node}/limits", tag = "processing",
-    params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id")),
+    params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     request_body = LimitRequest,
-    responses((status = 200, body = ActAnswer), (status = 400, body = ProblemDoc),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = ActView),
+        (status = 400, body = ProblemDoc),
         (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker is read-only", body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 422, description = "`singularr.refused`: the worker said no", body = ProblemDoc),
-        (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.busy`: another change of the node's limit is on its way", body = ProblemDoc),
+        (status = 422, description = "`singularr.refused`: the worker said no", body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer; the worker may have taken it", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_limits(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath((service, node)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<LimitRequest>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "limits")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::LIMITS)?;
             let kind = WorkerKind::parse(&body.kind).ok_or_else(|| {
                 AppError::bad_request(format!(
                     "`kind` is transcodeGpu, transcodeCpu, healthGpu or healthCpu, not `{}`.",
@@ -309,21 +412,8 @@ async fn worker_limits(
             }
             let found = node_of(&processor, &name, &node).await?;
             let from = kind.of(&found.limits);
-            let up = body.to > from;
-            let steps = (body.to - from).unsigned_abs() as usize;
-            let acts = vec![
-                WorkerAct::Limit {
-                    node: node.clone(),
-                    kind,
-                    up,
-                };
-                steps
-            ];
-            let about = json!({
-                "node": node, "node_name": found.name, "kind": kind.as_str(),
-                "from": from, "to": body.to,
-            });
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let change = Change::limits(processor.id(), &node, &found.name, kind, from, body.to);
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )
@@ -332,26 +422,29 @@ async fn worker_limits(
 /// Pause a node (`{"paused": true}`) or resume it. The owner alone, while the worker's `pause`
 /// has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/nodes/{node}/pause", tag = "processing",
-    params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id")),
+    params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     request_body = PauseRequest,
-    responses((status = 200, body = ActAnswer), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.busy`: another change of the node is on its way", body = ProblemDoc),
+        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_pause(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath((service, node)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<PauseRequest>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "pause")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::PAUSE)?;
             let found = node_of(&processor, &name, &node).await?;
-            let acts = [WorkerAct::Pause {
-                node: node.clone(),
-                paused: body.paused,
-            }];
-            let about = json!({"node": node, "node_name": found.name, "paused": body.paused});
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let change = Change::pause(processor.id(), &node, &found.name, body.paused);
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )
@@ -361,17 +454,23 @@ async fn worker_pause(
 /// write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/nodes/{node}/workers/{worker}/cancel", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id"),
-        ("worker" = String, Path, description = "The worker's own id, as `workers[].id` names it")),
-    responses((status = 200, body = ActAnswer), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        ("worker" = String, Path, description = "The worker's own id, as `workers[].id` names it"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath((service, node, worker)): ApiPath<(String, String, String)>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "cancel")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::CANCEL)?;
             let busy = processor
                 .workers()
                 .await
@@ -386,15 +485,14 @@ async fn worker_cancel(
                     AppError::not_found(format!("No worker `{worker}` is busy on node `{node}`."))
                         .into_response()
                 })?;
-            let acts = [WorkerAct::Cancel {
-                node: node.clone(),
-                worker: worker.clone(),
-            }];
-            let about = json!({
-                "node": node, "node_name": on.node, "worker": worker,
-                "file": on.file.as_deref().map(file_name),
-            });
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let change = Change::cancel(
+                processor.id(),
+                &node,
+                on.node.as_deref(),
+                &worker,
+                on.file.as_deref(),
+            );
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )
@@ -404,19 +502,26 @@ async fn worker_cancel(
 /// folder of one of the worker's libraries), or by a run, whose file waits at its queue path.
 /// The owner alone, while the worker's `requeue` has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/requeue", tag = "processing",
-    params(("service" = String, Path, description = "The worker's integration id")),
+    params(("service" = String, Path, description = "The worker's integration id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     request_body = RequeueRequest,
-    responses((status = 200, body = ActAnswer), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer; a requeue is never sent again", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_requeue(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath(service): ApiPath<String>,
     ApiJson(body): ApiJson<RequeueRequest>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "requeue")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::REQUEUE)?;
             let word = |v: &Option<String>| {
                 v.as_deref()
                     .map(str::trim)
@@ -450,12 +555,14 @@ async fn worker_requeue(
                     AppError::bad_request(format!("`path` is in no library of {name}."))
                         .into_response()
                 })?;
-            let acts = [WorkerAct::Requeue { path: path.clone() }];
-            let about = json!({
-                "path": path, "file": file_name(&path), "library": library.id,
-                "library_name": library.name, "run": run_id,
-            });
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let change = Change::requeue(
+                processor.id(),
+                &path,
+                &library.id,
+                &library.name,
+                run_id.as_deref(),
+            );
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )
@@ -464,24 +571,26 @@ async fn worker_requeue(
 /// Look for new files in a library's folder. The owner alone, while the worker's `scan` has
 /// write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/scan", tag = "processing",
-    params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker")),
-    responses((status = 200, body = ActAnswer), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_scan(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath((service, library)): ApiPath<(String, String)>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "scan")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::SCAN)?;
             let (_, found) = library_of(&processor, &name, &library)?;
-            let acts = [WorkerAct::Scan {
-                library: found.id.clone(),
-                folder: found.folder.clone(),
-            }];
-            let about = json!({"library": found.id, "library_name": found.name});
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let change = Change::scan(processor.id(), &found.id, &found.name, &found.folder);
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )
@@ -490,27 +599,34 @@ async fn worker_scan(
 /// Watch a library's folder for new files (`{"on": true}`), or stop. The owner alone, while
 /// the worker's `watch` has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/watch", tag = "processing",
-    params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker")),
+    params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     request_body = WatchRequest,
-    responses((status = 200, body = ActAnswer), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_watch(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath((service, library)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<WatchRequest>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "watch")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::WATCH)?;
             let (_, found) = library_of(&processor, &name, &library)?;
-            let acts = [WorkerAct::Watch {
-                library: found.id.clone(),
-                folder: found.folder.clone(),
-                on: body.on,
-            }];
-            let about = json!({"library": found.id, "library_name": found.name, "on": body.on});
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let change = Change::watch(
+                processor.id(),
+                &found.id,
+                &found.name,
+                &found.folder,
+                body.on,
+            );
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )
@@ -519,19 +635,26 @@ async fn worker_watch(
 /// Run one of the worker's flows in a library: `{"flow": "<flow id>"}`. The owner alone,
 /// while the worker's `flow` has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/flow", tag = "processing",
-    params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker")),
+    params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     request_body = FlowRequest,
-    responses((status = 200, body = ActAnswer), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn worker_flow(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath((service, library)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<FlowRequest>,
 ) -> Response {
     either(
         async {
-            let (processor, name) = acting(&state, &caller, &service, "flow")?;
+            let (processor, name) = acting(&state, &caller, &service, worker_acts::FLOW)?;
             let (setup, found) = library_of(&processor, &name, &library)?;
             let wanted = body.flow.trim();
             let flow = setup.flow(wanted).cloned().ok_or_else(|| {
@@ -539,17 +662,20 @@ async fn worker_flow(
                     .into_response()
             })?;
             let before = found.flow_id.clone();
-            let acts = [WorkerAct::Flow {
-                library: found.id.clone(),
-                flow: flow.id.clone(),
-            }];
-            let about = json!({
-                "library": found.id, "library_name": found.name, "flow": flow.id,
-                "flow_name": flow.name,
-                "from": before,
-                "from_name": before.as_deref().and_then(|id| setup.flow(id)).map(|f| f.name.clone()),
-            });
-            Ok::<Response, Stop>(run(&state, &caller, &processor, &name, &acts, about).await)
+            let before_name = before
+                .as_deref()
+                .and_then(|id| setup.flow(id))
+                .map(|f| f.name.clone());
+            let change = Change::flow(
+                processor.id(),
+                &found.id,
+                &found.name,
+                &flow.id,
+                &flow.name,
+                before.as_deref(),
+                before_name.as_deref(),
+            );
+            Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
         .await,
     )

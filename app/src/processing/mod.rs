@@ -6,14 +6,16 @@
 //!
 //! The pass and the pages only read the services: they ask them through the `Processor` port
 //! (`engines`), with GET and with the reads a service takes in a POST (a worker's own
-//! records: its libraries, its flows, its totals, a file by its path). One thing is done to a
-//! service: a file is handed to one of its flows, an act of the outbox (`sends`). It is done when
-//! the owner or a rule asks for it while the integration's access is `act`. The words for a
-//! service's flows and triggers are its adapter's. So is the tag that keeps a title away from it:
-//! this module knows the states of a run and nothing of any one service.
+//! records: its libraries, its flows, its totals, a file by its path). A file is handed to one of
+//! a bridge's flows, an act of the outbox (`sends`), when the owner or a rule asks for it. The
+//! owner changes a worker, an act of the outbox too (`worker_acts`). Each is done while the
+//! integration's access for it is `act`. The words for a service's flows and triggers are its
+//! adapter's. So is the tag that keeps a title away from it: this module knows the states of a
+//! run and nothing of any one service.
 
 pub mod model;
 pub mod rules;
 pub mod sends;
 pub mod service;
 pub mod store;
+pub mod worker_acts;

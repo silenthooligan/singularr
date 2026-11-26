@@ -2576,6 +2576,67 @@ mod outbox_tests {
         t.drop_db().await;
     }
 
+    /// An action confirmed by its answer or by a read is confirmed at its 2xx. No read is made.
+    /// One without a clear answer is read: the read confirms it.
+    #[tokio::test]
+    async fn an_act_its_answer_confirms_is_read_only_without_a_clear_answer() {
+        let Some(t) = TestDb::new("outbox_answer_or_read").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let plan = Plan {
+            confirm: ConfirmBy::AnswerOrRead {
+                first: Duration::ZERO,
+                every: Duration::from_secs(5),
+                window: Duration::from_secs(120),
+            },
+            resend: Resend::Never,
+            hold: Hold::UntilSettled,
+        };
+        let d = Scripted::new(
+            plan,
+            vec![
+                Delivered::Answered(json!({"steps": 1})),
+                Delivered::Unknown {
+                    error: "No clear answer".to_string(),
+                },
+            ],
+            vec![Confirmation::Done(json!({"paused": true}))],
+        );
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "pause", d.clone());
+        let mut answered = new_act("api:o:p1", "/a.mkv");
+        answered.kind = "worker".to_string();
+        answered.action = "pause".to_string();
+        let answered = enqueue(&t.pool, &journal, &outbox, answered)
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(answered.id).await.unwrap(), "Confirmed");
+        let reads: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'act.confirm' AND (payload->>'act')::bigint = $1",
+        )
+        .bind(answered.id)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(reads, 0, "no read of an answered act");
+        let mut unclear = new_act("api:o:p2", "/b.mkv");
+        unclear.kind = "worker".to_string();
+        unclear.action = "pause".to_string();
+        let unclear = enqueue(&t.pool, &journal, &outbox, unclear)
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let read = state_of(&t.pool, unclear.id).await;
+        assert_eq!(
+            (read.state.as_str(), read.result),
+            ("confirmed", Some(json!({"confirmed": {"paused": true}})))
+        );
+        t.drop_db().await;
+    }
+
     /// An act whose action's access was taken back fails before anything is sent. A pending act
     /// is cancelled before a worker takes it. An action confirmed by its answer is confirmed at
     /// once.

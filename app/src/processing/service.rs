@@ -49,9 +49,8 @@ use crate::core::runtime::{Cx, Done, Failed, Handler};
 use crate::core::units;
 use crate::engines::service::{EngineSet, PassOk};
 use crate::engines::{
-    Acted, EngineError, FileAnswer, Processor, ProcessorFlow, ProcessorRun, ProcessorStatus,
-    Refusal, SENDER, Sent, TriggerWords, WorkerAct, WorkerFile, WorkerFlow, WorkerLibrary,
-    WorkerReport,
+    EngineError, FileAnswer, Processor, ProcessorFlow, ProcessorRun, ProcessorStatus, Refusal,
+    SENDER, Sent, TriggerWords, WorkerFile, WorkerFlow, WorkerLibrary, WorkerReport,
 };
 use crate::lifecycle::claims;
 use crate::lifecycle::sync::{Last, Run as PassRun, end_run};
@@ -1641,80 +1640,6 @@ pub fn flow_modes(engines: &EngineSet, service: Option<&str>, flow: &str) -> Vec
     modes.sort();
     modes.dedup();
     modes
-}
-
-/// What acts on a worker service came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActsDone {
-    /// How many the service took, in order.
-    pub done: usize,
-    /// How the last one asked for ended: `Done` when it took them all.
-    pub last: Acted,
-}
-
-/// Change something in a worker service: the acts go out one after the other (each refused
-/// on the way out unless the integration's access is `act`), stopping at the first the
-/// service does not take. What it took is one `processing_worker_changed` event, with
-/// `about` (what the act names, in the words the journal shows) and how many it took. The
-/// caller decides whether the acts may be asked for: the owner, and an act the adapter lists.
-pub async fn worker_acts(
-    pool: &PgPool,
-    journal: &Journal,
-    processor: &Arc<dyn Processor>,
-    acts: &[WorkerAct],
-    actor: &str,
-    about: serde_json::Value,
-) -> Result<ActsDone, EngineError> {
-    let mut done = 0;
-    let mut last = Acted::Done;
-    let mut failed = None;
-    for act in acts {
-        match processor.act(act).await {
-            Ok(Acted::Done) => done += 1,
-            Ok(other) => {
-                last = other;
-                break;
-            }
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
-        }
-    }
-    if done > 0 {
-        let service = processor.id();
-        let mut body = json!({
-            "service": service,
-            "act": acts.first().map(WorkerAct::word),
-            "steps": done,
-        });
-        if let (Some(into), serde_json::Value::Object(extra)) = (body.as_object_mut(), about) {
-            into.extend(extra);
-        }
-        // What the service did stands whatever happens here: a journal that cannot be written
-        // is logged.
-        let journaled: Result<(), sqlx::Error> = async {
-            let mut tx = journal.begin(pool).await?;
-            tx.append_one(event(
-                "processing_worker_changed",
-                "engine",
-                service,
-                actor,
-                body,
-            ))
-            .await?;
-            tx.commit().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = journaled {
-            tracing::error!(service, error = %e, "a worker was changed and the journal could not record it");
-        }
-    }
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(ActsDone { done, last }),
-    }
 }
 
 /// The reports a worker keeps of the jobs it ran on a run's file.

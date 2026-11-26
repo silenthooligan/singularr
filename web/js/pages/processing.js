@@ -58,6 +58,14 @@
   /* A field that cannot change: disabled, its tooltip on what holds it. */
   const held = (ok, name, field) => (ok ? field : html`<span data-tip="${tip(name)}">${field}</span>`);
   const failed = (r, what) => MQ.toast(r.data?.detail || what, 'bad');
+  /* A change of a worker that outlasts the route's wait: followed until it rests, then answered as the route would.
+     The reads end with `el`, what shows the change. */
+  const rested = async (r, el) => {
+    if (r.status !== 202) return r;
+    MQ.toast('Sending', 'info');
+    const act = await MQ.follow(r.data?.id, () => el.isConnected);
+    return act ? MQ.actAnswer(act) : r;
+  };
 
   MQ.page({
     id: 'processing', title: 'Processing',
@@ -147,6 +155,7 @@
           else if (b.dataset.pause) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/pause`, { paused: b.dataset.pause === '1' });
           else if (b.dataset.cancel) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/workers/${encodeURIComponent(b.dataset.cancel)}/cancel`);
           else return;
+          r = await rested(r, view);
           if (!r.ok) { failed(r, "Couldn't change worker"); return; }
           delete pages[w.id]; worker();
         };
@@ -173,12 +182,12 @@
         const at = id => `/processing/workers/${encodeURIComponent(w.id)}/libraries/${encodeURIComponent(id)}`;
         const done = (r, word) => { if (!r.ok) { failed(r, `Couldn't ${word}`); } else { MQ.toast('Saved', 'ok'); delete pages[w.id]; } };
         view.onchange = async e => {
-          const f = e.target.closest('[data-flow]'); if (f && f.value) done(await MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: f.value }), 'assign flow');
-          const s = e.target.closest('[data-watch]'); if (s) done(await MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: s.checked }), 'switch watching');
+          const f = e.target.closest('[data-flow]'); if (f && f.value) done(await rested(await MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: f.value }), view), 'assign flow');
+          const s = e.target.closest('[data-watch]'); if (s) done(await rested(await MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: s.checked }), view), 'switch watching');
         };
         view.onclick = async e => {
           const b = e.target.closest('[data-scan]'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
-          const r = await MQ.send('POST', `${at(b.dataset.scan)}/scan`);
+          const r = await rested(await MQ.send('POST', `${at(b.dataset.scan)}/scan`), view);
           if (r.ok) MQ.toast('Scan started', 'ok'); else failed(r, "Couldn't scan");
         };
       }
