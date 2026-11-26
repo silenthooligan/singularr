@@ -167,6 +167,35 @@ pub struct DownloadRef<'a> {
     pub name: &'a str,
 }
 
+/// What a grab asks, its identity: the title, the release and whether it is asked again on
+/// purpose. The route has it before it reads anything.
+pub fn grab_ask(title_id: i64, guid: &str, indexer_id: i64, again: bool) -> Value {
+    json!({"title": title_id, "guid": guid, "indexer_id": indexer_id, "again": again})
+}
+
+/// What a search of a title asks: the title, the season and the episode numbers.
+pub fn search_ask(title_id: i64, season: Option<i32>, episodes: &[i32]) -> Value {
+    json!({"title": title_id, "season": season, "episodes": episodes})
+}
+
+/// What an import asks: the download.
+pub fn import_ask(hash: &str) -> Value {
+    json!({"download": hash.to_ascii_uppercase()})
+}
+
+/// What a search of the wanted list asks: its items as given.
+pub fn wanted_ask(items: &[crate::acquire::service::WantedItem]) -> Value {
+    json!({"items": items
+        .iter()
+        .map(|i| json!({"title": i.title.trim(), "season": i.season, "episode": i.episode}))
+        .collect::<Vec<_>>()})
+}
+
+/// What a removal asks: the download and the blocklist.
+pub fn remove_ask(hash: &str, blocklist: bool) -> Value {
+    json!({"download": hash.to_ascii_uppercase(), "blocklist": blocklist})
+}
+
 /// A grab of a release a search found. Its key comes from the caller.
 pub fn grab(
     manager: &str,
@@ -183,6 +212,12 @@ pub fn grab(
         kind: KIND.to_string(),
         action: GRAB.to_string(),
         key: String::new(),
+        ask: Some(grab_ask(
+            title_id.unwrap_or(0),
+            &release.guid,
+            release.indexer_id,
+            again,
+        )),
         open_key: Some(release_key(
             manager,
             title_id.unwrap_or(0),
@@ -269,6 +304,7 @@ pub fn search(
         kind: KIND.to_string(),
         action: SEARCH.to_string(),
         key: String::new(),
+        ask: Some(search_ask(title_id.unwrap_or(0), of.season, &of.episodes)),
         open_key: Some(scope_key(manager, call)),
         request: json!({
             "scope": scope_json(call),
@@ -368,6 +404,7 @@ pub fn import(
         kind: KIND.to_string(),
         action: IMPORT.to_string(),
         key: String::new(),
+        ask: Some(import_ask(download.hash)),
         open_key: Some(format!("import:{manager}:{}", download.hash)),
         request: json!({
             "download": {"hash": download.hash, "name": download.name},
@@ -400,6 +437,7 @@ pub fn remove(
         kind: KIND.to_string(),
         action: REMOVE.to_string(),
         key: String::new(),
+        ask: Some(remove_ask(download.hash, blocklist)),
         open_key: Some(format!("remove:{manager}:{}", download.hash)),
         request: json!({
             "download": {"hash": download.hash, "name": download.name},
@@ -784,6 +822,7 @@ impl Deliver for ManagerActs {
             Err(e) if e.act_settled_no() => no(&e.to_string(), UNREACHABLE),
             Err(_) => Delivered::Unknown {
                 error: NO_CLEAR_ANSWER.to_string(),
+                result: None,
             },
         }
     }

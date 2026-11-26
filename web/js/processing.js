@@ -315,7 +315,7 @@
       if (code === 'singularr.unconfirmed') {
         const act = r.data?.act;
         $('#proc-error', dlg.el).innerHTML = String(html`${MQ.callout('Unconfirmed', r.data?.detail || '', 'warn')}${act ? html`<button type="button" class="mq-btn mq-btn--sm" data-notsent="${act}">Mark not sent</button>` : ''}`);
-        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { $('#proc-error', dlg.el).innerHTML = ''; btn.disabled = false; }));
+        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { $('#proc-error', dlg.el).innerHTML = ''; btn.disabled = false; }, 'Rules can send this file again.'));
         return;
       }
       btn.disabled = false;

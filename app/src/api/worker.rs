@@ -14,7 +14,7 @@
 //! the worker took is one `processing_worker_changed` event. `core::outbound` holds the same line
 //! on the way out, each call in the one form its adapter declares.
 
-use super::acts::{ActView, key_of, mismatch};
+use super::acts::{ActView, IDEMPOTENCY_KEY, fresh_key, key_of, mismatch, named_by_key, same_ask};
 use super::processing::{
     NodeView, SEND_WAIT, SYNC_OFF, ServiceView, WorkerQueueView, not_allowed, problem, titled,
 };
@@ -38,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use utoipa::{OpenApi, ToSchema};
@@ -174,10 +175,40 @@ fn could_not_reach(name: &str, e: &EngineError) -> Response {
     AppError::Upstream(format!("Could not reach {name}: {e}")).into_response()
 }
 
+/// What a route answers for a change its `Idempotency-Key` names already, as the act stands: before the worker is read: a repeat of a change that took place is that change. `same` says whether
+/// the act is this ask's. `None` without the header or for a key not used yet.
+async fn named(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller: &Caller,
+    processor: &Arc<dyn Processor>,
+    name: &str,
+    same: impl Fn(&Act) -> bool,
+) -> Option<Response> {
+    match named_by_key(state, headers, &caller.actor(), None).await {
+        Err(r) => Some(*r),
+        Ok(None) => None,
+        Ok(Some(act)) if act.integration != processor.id() || !same(&act) => Some(mismatch(&act)),
+        Ok(Some(act)) => Some(
+            match outbox::rested(&state.pool, act.id, Duration::ZERO, SEND_WAIT).await {
+                Ok(Some(act)) => answered(state, processor, name, &act).await,
+                Ok(None) => AppError::Internal(format!("act {} is gone", act.id)).into_response(),
+                Err(e) => AppError::from(e).into_response(),
+            },
+        ),
+    }
+}
+
+/// The act is this change of `action`, by its identity.
+fn same_change(act: &Act, action: &str, ask: &Value) -> bool {
+    same_ask(act, &act.integration, action, ask)
+}
+
 /// Enqueue one change as an act. The answer is the act as it stands once it rests or the wait
-/// is over.
-/// Its key is the caller's `Idempotency-Key`, else the request's hash and its 5 min bucket. A
-/// change of a thing another open change holds is that act when it asks the same, else 409.
+/// is over. Its key is the caller's `Idempotency-Key`. Without one a cancel and a requeue take the
+/// request's hash and its 5 min bucket: a double click is one change. Every other change is one
+/// of its own: on, off, on are three. An open change of the same thing joins a repeat. One that
+/// asks something else answers 409. So does any request while the open change is unknown.
 async fn settle(
     state: &AppState,
     headers: &HeaderMap,
@@ -188,10 +219,22 @@ async fn settle(
 ) -> Response {
     let actor = caller.actor();
     let mut act = change.act(processor.id(), name, &actor);
-    let hash = outbox::request_hash(&act.integration, &act.action, &act.request);
-    act.key = match key_of(headers, &actor, &hash) {
-        Ok(key) => key,
-        Err(e) => return e.into_response(),
+    let hash = outbox::request_hash(
+        &act.integration,
+        &act.action,
+        act.ask.as_ref().unwrap_or(&act.request),
+    );
+    let bucketed = matches!(
+        act.action.as_str(),
+        worker_acts::CANCEL | worker_acts::REQUEUE
+    );
+    act.key = if headers.contains_key(IDEMPOTENCY_KEY) || bucketed {
+        match key_of(headers, &actor, &hash) {
+            Ok(key) => key,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        fresh_key(&actor)
     };
     let enqueued: Result<Enqueued, Response> = async {
         let failed = |e: sqlx::Error| AppError::from(e).into_response();
@@ -209,18 +252,32 @@ async fn settle(
         Ok(enqueued) => enqueued,
         Err(r) => return r,
     };
-    // Another change of the same thing is on its way. It asks something else.
-    if let Enqueued::Open(open) = &enqueued
-        && open.request_hash != hash
-    {
-        return titled(
-            StatusCode::CONFLICT,
-            "singularr.busy",
-            "Busy",
-            format!("{} is on its way.", worker_acts::label(open)),
-        )
-        .with_act(open.id)
-        .into_response();
+    if let Enqueued::Open(open) = &enqueued {
+        // The open change waits for the owner: the request is sent to its item.
+        if open.state == outbox::UNKNOWN {
+            return titled(
+                StatusCode::CONFLICT,
+                "singularr.busy",
+                "Unconfirmed",
+                format!(
+                    "{} is unconfirmed: mark it not sent first.",
+                    worker_acts::label(open)
+                ),
+            )
+            .with_act(open.id)
+            .into_response();
+        }
+        // Another change of the same thing is on its way. It asks something else.
+        if open.request_hash != hash {
+            return titled(
+                StatusCode::CONFLICT,
+                "singularr.busy",
+                "Busy",
+                format!("{} is on its way.", worker_acts::label(open)),
+            )
+            .with_act(open.id)
+            .into_response();
+        }
     }
     let id = enqueued.act().id;
     match outbox::rested(&state.pool, id, Duration::ZERO, SEND_WAIT).await {
@@ -231,7 +288,8 @@ async fn settle(
 }
 
 /// What a route answers for its change's act: 200 with what the worker took, 202 with the act
-/// while it is on its way, a problem naming the act when it was not taken or not clearly.
+/// while it is on its way, a problem naming the act when it was not taken or not clearly. One
+/// sentence a class: the worker's own words stay on the act.
 async fn answered(
     state: &AppState,
     processor: &Arc<dyn Processor>,
@@ -239,6 +297,17 @@ async fn answered(
     act: &Act,
 ) -> Response {
     let error = act.error.as_deref().unwrap_or_default();
+    let steps = act
+        .result
+        .as_ref()
+        .and_then(|r| r.get("steps"))
+        .and_then(Value::as_i64)
+        .filter(|s| *s > 0);
+    let after = |words: String| match steps {
+        Some(1) => format!("{words} after 1 step."),
+        Some(n) => format!("{words} after {n} steps."),
+        None => format!("{words}."),
+    };
     let p = match (act.state.as_str(), act.error_class.as_deref().unwrap_or("")) {
         (outbox::PENDING | outbox::SENDING, _) => {
             return (StatusCode::ACCEPTED, Json(ActView::of(act))).into_response();
@@ -297,30 +366,49 @@ async fn answered(
             StatusCode::UNPROCESSABLE_ENTITY,
             "singularr.refused",
             "Refused",
-            if error.is_empty() || error == "Refused" {
-                format!("{name} refused the change.")
-            } else {
-                format!("{name} refused the change: {error}")
-            },
+            after(format!("{name} refused the change")),
         ),
-        // A read proved the change did not take place.
+        (_, worker_acts::MOVED_ON) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            "The worker moved on to another job.",
+        ),
+        (_, worker_acts::GONE) => titled(
+            StatusCode::NOT_FOUND,
+            "singularr.not_found",
+            "Not found",
+            format!("The node is gone from {name}."),
+        ),
+        // A read proved the change did not take place: Singularr's own words.
         (_, outbox::ABSENT) => titled(
             StatusCode::CONFLICT,
             "singularr.conflict",
             "Not done",
             format!("{name}: {error}."),
         ),
-        (_, outbox::UNAVAILABLE) => {
-            AppError::not_found(format!("{name} is not configured.")).problem()
-        }
-        // Its send's job ended without sending it: nothing went out.
+        (_, outbox::BY_HAND) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            "Marked not sent.",
+        ),
         (_, outbox::STRANDED) => titled(
             StatusCode::CONFLICT,
             "singularr.conflict",
             "Not sent",
             format!("Never sent to {name}."),
         ),
-        _ => AppError::Upstream(format!("Could not reach {name}: {error}")).problem(),
+        (_, outbox::UNAVAILABLE) => {
+            AppError::not_found(format!("{name} is not configured.")).problem()
+        }
+        (_, "error") => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            "The change names nothing to send.",
+        ),
+        _ => AppError::Upstream(after(format!("Could not reach {name}"))).problem(),
     };
     p.with_act(act.id).into_response()
 }
@@ -379,11 +467,11 @@ fn either(result: Result<Response, Stop>) -> Response {
     request_body = LimitRequest,
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = ActView),
-        (status = 400, body = ProblemDoc),
+        (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
         (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: another change of the node's limit is on its way", body = ProblemDoc),
-        (status = 422, description = "`singularr.refused`: the worker said no", body = ProblemDoc),
+        (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
         (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer; the worker may have taken it", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
@@ -410,6 +498,14 @@ async fn worker_limits(
                         .into_response(),
                 ));
             }
+            let ask = worker_acts::asks::limits(&node, kind, body.to);
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                same_change(a, worker_acts::LIMITS, &ask)
+            })
+            .await
+            {
+                return Ok(r);
+            }
             let found = node_of(&processor, &name, &node).await?;
             let from = kind.of(&found.limits);
             let change = Change::limits(processor.id(), &node, &found.name, kind, from, body.to);
@@ -427,9 +523,10 @@ async fn worker_limits(
     request_body = PauseRequest,
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: another change of the node is on its way", body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc), (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn worker_pause(
@@ -442,6 +539,14 @@ async fn worker_pause(
     either(
         async {
             let (processor, name) = acting(&state, &caller, &service, worker_acts::PAUSE)?;
+            let ask = worker_acts::asks::pause(&node, body.paused);
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                same_change(a, worker_acts::PAUSE, &ask)
+            })
+            .await
+            {
+                return Ok(r);
+            }
             let found = node_of(&processor, &name, &node).await?;
             let change = Change::pause(processor.id(), &node, &found.name, body.paused);
             Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
@@ -458,8 +563,9 @@ async fn worker_pause(
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 409, body = ProblemDoc), (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc), (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn worker_cancel(
@@ -471,6 +577,21 @@ async fn worker_cancel(
     either(
         async {
             let (processor, name) = acting(&state, &caller, &service, worker_acts::CANCEL)?;
+            let field = |a: &Act, key: &str| {
+                a.request
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                a.action == worker_acts::CANCEL
+                    && field(a, "node").as_deref() == Some(node.as_str())
+                    && field(a, "worker").as_deref() == Some(worker.as_str())
+            })
+            .await
+            {
+                return Ok(r);
+            }
             let busy = processor
                 .workers()
                 .await
@@ -485,11 +606,13 @@ async fn worker_cancel(
                     AppError::not_found(format!("No worker `{worker}` is busy on node `{node}`."))
                         .into_response()
                 })?;
+            let job = worker_acts::job_of(&on);
             let change = Change::cancel(
                 processor.id(),
                 &node,
                 on.node.as_deref(),
                 &worker,
+                job.as_deref(),
                 on.file.as_deref(),
             );
             Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
@@ -507,8 +630,9 @@ async fn worker_cancel(
     request_body = RequeueRequest,
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
-        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc),
+         (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
+        (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
         (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer; a requeue is never sent again", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
@@ -548,6 +672,14 @@ async fn worker_requeue(
                     ));
                 }
             };
+            let ask = worker_acts::asks::requeue(&path);
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                same_change(a, worker_acts::REQUEUE, &ask)
+            })
+            .await
+            {
+                return Ok(r);
+            }
             let library = processor
                 .setup()
                 .and_then(|s| s.library_of(&path).cloned())
@@ -575,8 +707,9 @@ async fn worker_requeue(
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 409, body = ProblemDoc), (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc), (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn worker_scan(
@@ -588,6 +721,14 @@ async fn worker_scan(
     either(
         async {
             let (processor, name) = acting(&state, &caller, &service, worker_acts::SCAN)?;
+            let ask = worker_acts::asks::scan(&library);
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                same_change(a, worker_acts::SCAN, &ask)
+            })
+            .await
+            {
+                return Ok(r);
+            }
             let (_, found) = library_of(&processor, &name, &library)?;
             let change = Change::scan(processor.id(), &found.id, &found.name, &found.folder);
             Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
@@ -604,8 +745,9 @@ async fn worker_scan(
     request_body = WatchRequest,
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 409, body = ProblemDoc), (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc), (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn worker_watch(
@@ -618,6 +760,14 @@ async fn worker_watch(
     either(
         async {
             let (processor, name) = acting(&state, &caller, &service, worker_acts::WATCH)?;
+            let ask = worker_acts::asks::watch(&library, body.on);
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                same_change(a, worker_acts::WATCH, &ask)
+            })
+            .await
+            {
+                return Ok(r);
+            }
             let (_, found) = library_of(&processor, &name, &library)?;
             let change = Change::watch(
                 processor.id(),
@@ -640,8 +790,9 @@ async fn worker_watch(
     request_body = FlowRequest,
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
-        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 422, body = ProblemDoc),
+         (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
+        (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
         (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
@@ -655,8 +806,16 @@ async fn worker_flow(
     either(
         async {
             let (processor, name) = acting(&state, &caller, &service, worker_acts::FLOW)?;
-            let (setup, found) = library_of(&processor, &name, &library)?;
             let wanted = body.flow.trim();
+            let ask = worker_acts::asks::flow(&library, wanted);
+            if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
+                same_change(a, worker_acts::FLOW, &ask)
+            })
+            .await
+            {
+                return Ok(r);
+            }
+            let (setup, found) = library_of(&processor, &name, &library)?;
             let flow = setup.flow(wanted).cloned().ok_or_else(|| {
                 AppError::bad_request(format!("There is no flow `{wanted}` on {name}."))
                     .into_response()

@@ -589,7 +589,9 @@ mod tests {
     fn every_follow_of_an_act_ends_with_its_page() {
         let js = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/js");
         let core = std::fs::read_to_string(js.join("core.js")).unwrap();
-        assert!(core.contains("MQ.follow = async (id, alive, { settle = 0 } = {}) => {"));
+        assert!(
+            core.contains("MQ.follow = async (id, alive, { settle = 0, unknown = 0 } = {}) => {")
+        );
         assert!(core.contains("if (id == null || typeof alive !== 'function') return null;"));
         let mut folders = vec![js];
         let mut follows = 0;

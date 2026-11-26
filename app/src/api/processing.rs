@@ -1597,6 +1597,26 @@ async fn send(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let (processor, name) = sender(state, asked)?;
+    // A key that names a send already is that send as it stands, however the files moved on.
+    let actor = caller.actor();
+    let identity = serde_json::json!({
+        "title": body.title.trim(), "file": body.file.trim(), "flow": body.flow.trim()
+    });
+    match super::acts::named_by_key(state, headers, &actor, None).await {
+        Err(r) => return Ok(*r),
+        Ok(Some(act)) if !super::acts::same_ask(&act, processor.id(), sends::ACTION, &identity) => {
+            return Ok(super::acts::mismatch(&act));
+        }
+        Ok(Some(act)) => {
+            let service = processor.id().to_string();
+            let label = state.engines.access.of(&service).label("send");
+            let act = outbox::rested(&state.pool, act.id, READ_WAIT, SEND_WAIT)
+                .await?
+                .ok_or_else(|| AppError::Internal(format!("act {} is gone", act.id)))?;
+            return send_answer(state, &service, &name, label, act).await;
+        }
+        Ok(None) => {}
+    }
     let (title_ref, held, path) = title_file(state, body.title.trim(), body.file.trim()).await?;
     let wanted = body.flow.trim();
     let offered = processor.flows();
@@ -1628,11 +1648,10 @@ async fn send(
     // The send is an act of the outbox: its row and its job commit here, a worker of the acts
     // queue sends it once. Its key is the caller's `Idempotency-Key`, else the request's hash
     // and its 5 min bucket. An open act of the file and the flow is that act.
-    let actor = caller.actor();
-    let request = sends::request(&title_ref, &path, &flow.id);
-    let hash = outbox::request_hash(&service, sends::ACTION, &request);
+    let hash = outbox::request_hash(&service, sends::ACTION, &identity);
     let key = super::acts::key_of(headers, &actor, &hash)?;
-    let asked = sends::by_hand(&service, &title_ref, &path, &flow.id, &actor, key);
+    let mut asked = sends::by_hand(&service, &title_ref, &path, &flow.id, &actor, key);
+    asked.ask = Some(identity);
     let mut tx = state.journal.begin(&state.pool).await?;
     let enqueued = match state.outbox().enqueue(&mut tx, asked).await {
         Ok(enqueued) => enqueued,
@@ -1646,6 +1665,17 @@ async fn send(
     let act = outbox::rested(&state.pool, id, READ_WAIT, SEND_WAIT)
         .await?
         .ok_or_else(|| AppError::Internal(format!("act {id} is gone")))?;
+    send_answer(state, &service, &name, access.label("send"), act).await
+}
+
+/// What the send route answers for its act as it stands.
+async fn send_answer(
+    state: &AppState,
+    service: &str,
+    name: &str,
+    label: &str,
+    act: Act,
+) -> AppResult<Response> {
     match act.state.as_str() {
         outbox::CONFIRMED | outbox::SENT => taken(state, &act).await,
         // The service may have taken the file: the words invite no second send.
@@ -1653,11 +1683,11 @@ async fn send(
             StatusCode::GATEWAY_TIMEOUT,
             "singularr.unconfirmed",
             "Unconfirmed",
-            unconfirmed_words(&name),
+            unconfirmed_words(name),
         )
         .with_act(act.id)
         .into_response()),
-        outbox::FAILED => not_taken(state, &service, &name, access.label("send"), &act).await,
+        outbox::FAILED => not_taken(state, service, name, label, &act).await,
         outbox::CANCELLED => Ok(titled(
             StatusCode::CONFLICT,
             "singularr.conflict",

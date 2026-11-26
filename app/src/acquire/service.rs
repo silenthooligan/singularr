@@ -542,6 +542,16 @@ impl<'a> Asker<'a> {
         Ok((ask, hold))
     }
 
+    /// The manager that owns a download, from what the downloads pass stored: before anything
+    /// is read of the manager.
+    pub async fn download_owner(&self, hash: &str) -> Option<String> {
+        downloads_store::one(self.pool, hash)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|d| d.owner)
+    }
+
     /// The download behind a queue row, and the manager that owns it, once the act's action has
     /// write access on that manager.
     async fn owned(&self, hash: &str, action: &str) -> Result<(Download, String), AcquireError> {
@@ -768,17 +778,19 @@ impl<'a> Asker<'a> {
                 ManagerAct::SearchEpisodes { episodes }
             };
             let command = arr::command_name(&call).unwrap_or("search");
+            let mut act = acts::search(
+                &manager,
+                &name,
+                &call,
+                acts::Searched {
+                    titles: labels,
+                    ..acts::Searched::default()
+                },
+                self.actor,
+            );
+            act.ask = Some(acts::wanted_ask(items));
             asks.push(Ask {
-                act: acts::search(
-                    &manager,
-                    &name,
-                    &call,
-                    acts::Searched {
-                        titles: labels,
-                        ..acts::Searched::default()
-                    },
-                    self.actor,
-                ),
+                act,
                 answer: ActAnswer {
                     act: acts::SEARCH.to_string(),
                     manager: manager.clone(),

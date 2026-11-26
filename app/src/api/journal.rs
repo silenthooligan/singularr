@@ -759,7 +759,9 @@ pub fn summary(e: &Event, names: &Names) -> String {
                     };
                     match (int(b, "from"), int(b, "to")) {
                         (Some(from), Some(to)) => {
-                            format!("Worker limit on {node}: {kind} {from} to {to}")
+                            let steps = int(b, "steps").unwrap_or((to - from).abs());
+                            let moved = from + (to - from).signum() * steps.min((to - from).abs());
+                            format!("Worker limit on {node}: {kind} {from} to {moved}")
                         }
                         _ => format!("Worker limit on {node} changed"),
                     }
@@ -808,8 +810,8 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 "act_unknown" => format!("No clear answer from {who}: {what}"),
                 "act_confirmed" => format!("Confirmed by {who}: {what}"),
                 "act_failed" => format!(
-                    "Failed on {who}: {}",
-                    text(b, "error").map(str::to_string).unwrap_or(what)
+                    "Failed on {who}: {what} \u{b7} {}",
+                    super::acts::reason(text(b, "error_class"), text(b, "error"))
                 ),
                 "act_cancelled" => format!("Cancelled: {what}"),
                 _ => format!("Queued again for {who}: {what}"),

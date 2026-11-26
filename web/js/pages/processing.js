@@ -58,13 +58,17 @@
   /* A field that cannot change: disabled, its tooltip on what holds it. */
   const held = (ok, name, field) => (ok ? field : html`<span data-tip="${tip(name)}">${field}</span>`);
   const failed = (r, what) => MQ.toast(r.data?.detail || what, 'bad');
-  /* A change of a worker that outlasts the route's wait: followed until it rests, then answered as the route would.
-     The reads end with `el`, what shows the change. */
+  /* The tab shown now: a follow ends with the tab that asked. */
+  let shownTab = null;
+  /* A change of a worker that outlasts the route's wait or got no clear answer: followed until its reads end (about
+     100 s), then answered as the route would. The reads end with `el` and with the tab that asked: null then: nothing is said of it. */
   const rested = async (r, el) => {
-    if (r.status !== 202) return r;
-    MQ.toast('Sending', 'info');
-    const act = await MQ.follow(r.data?.id, () => el.isConnected);
-    return act ? MQ.actAnswer(act) : r;
+    const unclear = r.status === 504 && r.data?.act != null;
+    if (r.status !== 202 && !unclear) return r;
+    MQ.toast(unclear ? 'Unconfirmed' : 'Sending', 'info');
+    const mine = shownTab;
+    const act = await MQ.follow(unclear ? r.data.act : r.data?.id, () => el.isConnected && shownTab === mine, { unknown: 50 });
+    return act ? MQ.actAnswer(act) : null;
   };
 
   MQ.page({
@@ -156,7 +160,9 @@
           else if (b.dataset.cancel) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/workers/${encodeURIComponent(b.dataset.cancel)}/cancel`);
           else return;
           r = await rested(r, view);
-          if (!r.ok) { failed(r, "Couldn't change worker"); return; }
+          if (!r) return;
+          /* Whatever came of it, the nodes show what the worker says now. */
+          if (!r.ok) failed(r, "Couldn't change worker");
           delete pages[w.id]; worker();
         };
       }
@@ -180,14 +186,26 @@
             { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => btn('Scan', `data-scan="${l.id}"`, can('scan'), name) },
           ] });
         const at = id => `/processing/workers/${encodeURIComponent(w.id)}/libraries/${encodeURIComponent(id)}`;
-        const done = (r, word) => { if (!r.ok) { failed(r, `Couldn't ${word}`); } else { MQ.toast('Saved', 'ok'); delete pages[w.id]; } };
+        /* A control shows the server's state on any no; a follow that ended says nothing. */
+        const done = (r, word, keep, undo) => {
+          if (!r) return;
+          if (!r.ok) { failed(r, `Couldn't ${word}`); undo(); return; }
+          keep(); MQ.toast('Saved', 'ok'); delete pages[w.id];
+        };
         view.onchange = async e => {
-          const f = e.target.closest('[data-flow]'); if (f && f.value) done(await rested(await MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: f.value }), view), 'assign flow');
-          const s = e.target.closest('[data-watch]'); if (s) done(await rested(await MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: s.checked }), view), 'switch watching');
+          const f = e.target.closest('[data-flow]');
+          if (f && f.value) {
+            const keep = () => [...f.options].forEach(o => { o.defaultSelected = o.value === f.value; });
+            const undo = () => { f.value = [...f.options].find(o => o.defaultSelected)?.value ?? ''; };
+            done(await rested(await MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: f.value }), view), 'assign flow', keep, undo);
+          }
+          const s = e.target.closest('[data-watch]');
+          if (s) done(await rested(await MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: s.checked }), view), 'switch watching', () => { s.defaultChecked = s.checked; }, () => { s.checked = s.defaultChecked; });
         };
         view.onclick = async e => {
           const b = e.target.closest('[data-scan]'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
           const r = await rested(await MQ.send('POST', `${at(b.dataset.scan)}/scan`), view);
+          if (!r) return;
           if (r.ok) MQ.toast('Scan started', 'ok'); else failed(r, "Couldn't scan");
         };
       }
@@ -228,7 +246,7 @@
            file's last run shows. A title that does not load opens nothing. */
         d.el.addEventListener('click', async e => {
           const n = e.target.closest('[data-notsent]');
-          if (n) { MQ.notSent(n.dataset.notsent, () => log(rule)); return; }
+          if (n) { MQ.notSent(n.dataset.notsent, () => log(rule), 'Rules can send this file again.'); return; }
           const b = e.target.closest('[data-resend]'); if (!b) return;
           const x = entries.find(y => y.path === b.dataset.resend); if (!x) return;
           const t = x.title?.id ? await MQ.title(x.title.id).catch(() => null) : null;
@@ -326,7 +344,7 @@
         { id: 'worker', label: 'Worker' },
         { id: 'libraries', label: 'Libraries' },
         { id: 'rules', label: 'Rules' },
-      ], tab => { view.onclick = null; view.onchange = null; TABS[tab](); });
+      ], tab => { shownTab = tab; view.onclick = null; view.onchange = null; TABS[tab](); });
     },
   });
 })();

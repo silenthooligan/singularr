@@ -596,20 +596,23 @@
   let pagesLeft = 0;
   addEventListener('pagehide', () => { pagesLeft += 1; });
   /** An act of the outbox read every 2 s until it rests: sent, confirmed, unconfirmed, failed or cancelled. A sent act
-      is read `settle` more times, for the read that confirms it. `alive` says whether what shows the act is still on
+      is read `settle` more times, for the read that confirms it, an unconfirmed one `unknown` more times, for the reads
+      that may settle it. `alive` says whether what shows the act is still on
       the page: once it is gone the reads end. It is required: no follow outlives its page. Null then, or after
       15 min. */
-  MQ.follow = async (id, alive, { settle = 0 } = {}) => {
+  MQ.follow = async (id, alive, { settle = 0, unknown = 0 } = {}) => {
     if (id == null || typeof alive !== 'function') return null;
     const end = Date.now() + 15 * 60000;
     const shown = pagesLeft;
     let sent = 0;
+    let unclear = 0;
     while (Date.now() < end) {
       await new Promise(go => setTimeout(go, 2000));
       if (shown !== pagesLeft || !alive()) return null;
       const act = await api(`/acts/${encodeURIComponent(id)}`);
       if (!act || act.state === 'pending' || act.state === 'sending') continue;
       if (act.state === 'sent' && sent++ < settle) continue;
+      if (act.state === 'unknown' && unclear++ < unknown) continue;
       return act;
     }
     return null;
@@ -621,13 +624,17 @@
     if (act.state === 'sent' || act.state === 'confirmed') return { ok: true, status: 200, data: { act_id: act.id, manager: act.integration, command: act.result?.command ?? null, state: act.state } };
     if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${name} gave no clear answer and may have taken it.` } };
     if (act.state === 'cancelled') return { ok: false, status: 409, data: { act: act.id, detail: 'Cancelled' } };
-    const status = { access: 403, refused: 422, not_offered: 409, sync_off: 409 }[act.errorClass] || 502;
-    return { ok: false, status, data: { act: act.id, detail: act.errorClass === 'refused' ? `${name} refused: ${act.error || ''}`.replace(/: $/, '.') : act.error || '' } };
+    const status = { access: 403, refused: 422, not_offered: 409, sync_off: 409, stranded: 409, by_hand: 409, moved_on: 409, absent: 409, gone: 404 }[act.errorClass] || 502;
+    /* One sentence a class: the service's own words stay on the act. */
+    const words = { access: `Read-only on ${name}.`, refused: `${name} refused.`, not_offered: `Not supported by ${name}.`, sync_off: 'Integration sync is off.',
+      stranded: `Never sent to ${name}.`, by_hand: 'Marked not sent.', moved_on: 'The worker moved on to another job.', gone: `The node is gone from ${name}.`,
+      unavailable: `${name} is not configured.`, absent: `${name}: ${act.error || 'Not done'}.` }[act.errorClass];
+    return { ok: false, status, data: { act: act.id, detail: words || `Could not reach ${name}.` } };
   };
   /** The owner's word that an unconfirmed send never reached the service: its file is free again, for the
       rules and for a new send. `done` runs once it is marked. */
-  MQ.notSent = (act, done) => {
-    const ask = MQ.dialog({ title: 'Mark as not sent?', body: html`<p>Rules can send this file again.</p>`,
+  MQ.notSent = (act, done, line = 'It can be asked for again.') => {
+    const ask = MQ.dialog({ title: 'Mark as not sent?', body: html`<p>${line}</p>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Mark not sent</button>` });
     $('[data-yes]', ask.el).addEventListener('click', async () => {
       const r = await MQ.send('POST', `/acts/${encodeURIComponent(act)}/not-sent`);

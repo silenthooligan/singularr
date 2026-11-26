@@ -12,7 +12,7 @@
 //! its way (`GET /api/v1/acts/{id}`). `core::outbound` holds the line on the way out, each act in
 //! the one form the arr adapter declares.
 
-use super::acts::{ActList, ActView, IDEMPOTENCY_KEY, key_of, mismatch};
+use super::acts::{ActList, ActView, IDEMPOTENCY_KEY, key_of, mismatch, named_by_key, same_ask};
 use super::processing::{SEND_WAIT, SYNC_OFF, not_allowed, problem, titled};
 use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
@@ -185,7 +185,11 @@ async fn settle(
     let mut ids = Vec::new();
     for ask in &asks {
         let mut act = ask.act.clone();
-        let hash = outbox::request_hash(&act.integration, &act.action, &act.request);
+        let hash = outbox::request_hash(
+            &act.integration,
+            &act.action,
+            act.ask.as_ref().unwrap_or(&act.request),
+        );
         let key = key_of(headers, actor, &hash).map_err(|e| Box::new(e.into_response()))?;
         act.key = if many {
             format!("{key}:{}", act.integration)
@@ -252,7 +256,11 @@ async fn earlier_grab(
     let Some(open) = ask.act.open_key.as_deref() else {
         return Ok(None);
     };
-    let hash = outbox::request_hash(&ask.act.integration, &ask.act.action, &ask.act.request);
+    let hash = outbox::request_hash(
+        &ask.act.integration,
+        &ask.act.action,
+        ask.act.ask.as_ref().unwrap_or(&ask.act.request),
+    );
     let Ok(key) = key_of(headers, actor, &hash) else {
         return Ok(None);
     };
@@ -269,6 +277,106 @@ async fn earlier_grab(
         .await
         .map_err(failed)?;
     Ok(found.map(|act| Json(taken(ask.answer.clone(), &act, true)).into_response()))
+}
+
+/// What a route answers for an act its key names already, as the act stands: before the manager
+/// is read. `None` without the header or for a key not used yet. A key of another request is 422.
+async fn named_answer(
+    state: &AppState,
+    headers: &HeaderMap,
+    actor: &str,
+    integration: &str,
+    action: &str,
+    ask: &serde_json::Value,
+) -> Option<Response> {
+    match named_by_key(state, headers, actor, None).await {
+        Err(r) => Some(*r),
+        Ok(None) => None,
+        Ok(Some(act)) if !same_ask(&act, integration, action, ask) => Some(mismatch(&act)),
+        Ok(Some(act)) => Some(match rest(state, act.id).await {
+            Ok(act) => answer_rested(state, vec![act])
+                .map_or_else(|r| *r, |mut a| Json(a.remove(0)).into_response()),
+            Err(r) => *r,
+        }),
+    }
+}
+
+/// An act as it stands once it rests or once the route's wait is over.
+async fn rest(state: &AppState, id: i64) -> Result<Act, Box<Response>> {
+    outbox::rested(&state.pool, id, Duration::ZERO, SEND_WAIT)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| Box::new(AppError::Internal(format!("act {id} is gone")).into_response()))
+}
+
+/// The answers of acts that rested, built from the acts alone: what each did, as the route that
+/// made it answered. A failure answers first, then an act on its way (202).
+fn answer_rested(state: &AppState, acts: Vec<Act>) -> Result<Vec<ActAnswer>, Box<Response>> {
+    let took = |a: &Act| a.state == outbox::SENT || a.state == outbox::CONFIRMED;
+    if let Some(act) = acts.iter().find(|a| a.rests() && !took(a)) {
+        return Err(Box::new(not_taken(state, act)));
+    }
+    if acts.iter().any(|a| !a.rests()) {
+        let list = ActList {
+            acts: acts.iter().map(ActView::of).collect(),
+        };
+        let r = if acts.len() == 1 {
+            (StatusCode::ACCEPTED, Json(ActView::of(&acts[0]))).into_response()
+        } else {
+            (StatusCode::ACCEPTED, Json(list)).into_response()
+        };
+        return Err(Box::new(r));
+    }
+    Ok(acts.iter().map(|a| taken(answer_of(a), a, false)).collect())
+}
+
+/// What a route answers for an act, from the act's own request: what it was, for which title.
+fn answer_of(act: &Act) -> ActAnswer {
+    let r = &act.request;
+    let text = |path: &[&str]| {
+        path.iter()
+            .try_fold(r, |v, k| v.get(*k))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let title = r.get("title").filter(|t| t.is_object()).map(|t| {
+        let kind = t
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("movie");
+        crate::acquire::model::SearchTitle {
+            id: t
+                .get("tmdb_id")
+                .and_then(serde_json::Value::as_i64)
+                .map(|id| format!("{kind}-{id}")),
+            kind: kind.to_string(),
+            title: t
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            year: t
+                .get("year")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|y| i32::try_from(y).ok()),
+        }
+    });
+    let detail = match act.action.as_str() {
+        manager_acts::GRAB => text(&["release", "name"]),
+        manager_acts::SEARCH => text(&["command"]),
+        _ => text(&["download", "name"]),
+    };
+    ActAnswer {
+        act: act.action.clone(),
+        manager: act.integration.clone(),
+        title,
+        detail: detail.unwrap_or_default(),
+        command: None,
+        act_id: 0,
+        state: String::new(),
+        earlier: false,
+        confirmed_at: None,
+    }
 }
 
 /// The answer for an act the manager did not take or took without a clear answer: the problem of
@@ -320,11 +428,7 @@ fn not_taken(state: &AppState, act: &Act) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             "singularr.refused",
             "Refused",
-            if error.is_empty() || error == "Refused" {
-                format!("{name} refused.")
-            } else {
-                format!("{name} refused: {error}")
-            },
+            format!("{name} refused."),
         ),
         // A read proved it did not take place: the same request asked again is that act.
         (_, outbox::ABSENT) => titled(
@@ -343,7 +447,7 @@ fn not_taken(state: &AppState, act: &Act) -> Response {
             "Not sent",
             format!("Never sent to {name}."),
         ),
-        _ => AppError::Upstream(format!("Could not reach {name}: {error}")).problem(),
+        _ => AppError::Upstream(format!("Could not reach {name}.")).problem(),
     };
     p.with_act(act.id).into_response()
 }
@@ -423,11 +527,24 @@ async fn title_grab(
     let policy = state.policy.current();
     let actor = caller.actor();
     let ask = asker(&state, &policy, &actor);
-    let made = async {
-        let t = ask.target(&id).await?;
-        ask.grab(&t, body.guid.trim(), body.indexer_id, body.again)
+    let t = match ask.target(&id).await {
+        Ok(t) => t,
+        Err(e) => return refused(e),
+    };
+    let wanted = manager_acts::grab_ask(t.title_id, body.guid.trim(), body.indexer_id, body.again);
+    if let Some(r) = named_answer(
+        &state,
+        &headers,
+        &actor,
+        &t.manager,
+        manager_acts::GRAB,
+        &wanted,
+    )
+    .await
+    {
+        return r;
     }
-    .await;
+    let made = ask.grab(&t, body.guid.trim(), body.indexer_id, body.again);
     match made {
         Ok(one) if !body.again => match earlier_grab(&state, &headers, &actor, &one).await {
             Ok(Some(earlier)) => earlier,
@@ -468,11 +585,24 @@ async fn title_search(
     let policy = state.policy.current();
     let actor = caller.actor();
     let ask = asker(&state, &policy, &actor);
-    let made = async {
-        let t = ask.target(&id).await?;
-        ask.search(&t, body.season, &body.episodes).await
+    let t = match ask.target(&id).await {
+        Ok(t) => t,
+        Err(e) => return refused(e),
+    };
+    let wanted = manager_acts::search_ask(t.title_id, body.season, &body.episodes);
+    if let Some(r) = named_answer(
+        &state,
+        &headers,
+        &actor,
+        &t.manager,
+        manager_acts::SEARCH,
+        &wanted,
+    )
+    .await
+    {
+        return r;
     }
-    .await;
+    let made = ask.search(&t, body.season, &body.episodes).await;
     match made {
         // The hold keeps a second search of the title out until the act is answered.
         Ok((one, _hold)) => answer_one(&state, &headers, &actor, one).await,
@@ -505,7 +635,21 @@ async fn queue_import(
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    match asker(&state, &policy, &actor).import(hash_of(&id)).await {
+    let ask = asker(&state, &policy, &actor);
+    if let Some(owner) = ask.download_owner(hash_of(&id)).await
+        && let Some(r) = named_answer(
+            &state,
+            &headers,
+            &actor,
+            &owner,
+            manager_acts::IMPORT,
+            &manager_acts::import_ask(hash_of(&id)),
+        )
+        .await
+    {
+        return r;
+    }
+    match ask.import(hash_of(&id)).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
     }
@@ -536,10 +680,22 @@ async fn queue_remove(
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    match asker(&state, &policy, &actor)
-        .remove(hash_of(&id), q.blocklist.unwrap_or(false))
+    let ask = asker(&state, &policy, &actor);
+    let blocklist = q.blocklist.unwrap_or(false);
+    if let Some(owner) = ask.download_owner(hash_of(&id)).await
+        && let Some(r) = named_answer(
+            &state,
+            &headers,
+            &actor,
+            &owner,
+            manager_acts::REMOVE,
+            &manager_acts::remove_ask(hash_of(&id), blocklist),
+        )
         .await
     {
+        return r;
+    }
+    match ask.remove(hash_of(&id), blocklist).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
     }
@@ -580,6 +736,35 @@ async fn search_many(
             episode: i.episode,
         })
         .collect();
+    let wanted = manager_acts::wanted_ask(&items);
+    let mut named = Vec::new();
+    for manager in state.engines.arr_ids() {
+        match named_by_key(&state, &headers, &actor, Some(&manager)).await {
+            Err(r) => return *r,
+            Ok(None) => {}
+            Ok(Some(act)) if !same_ask(&act, &manager, manager_acts::SEARCH, &wanted) => {
+                return mismatch(&act);
+            }
+            Ok(Some(act)) => named.push(act),
+        }
+    }
+    if !named.is_empty() {
+        let mut rested = Vec::new();
+        for act in named {
+            match rest(&state, act.id).await {
+                Ok(act) => rested.push(act),
+                Err(r) => return *r,
+            }
+        }
+        return match answer_rested(&state, rested) {
+            Ok(sent) => Json(SearchManyAnswer {
+                sent,
+                count: items.len(),
+            })
+            .into_response(),
+            Err(r) => *r,
+        };
+    }
     match asker(&state, &policy, &actor).search_many(&items).await {
         Ok((asks, _hold)) => match settle(&state, &headers, &actor, asks).await {
             Ok(Settled::Taken(sent)) => Json(SearchManyAnswer {

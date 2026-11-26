@@ -52,6 +52,9 @@ fn act_body(state: &str, error: Option<&str>) -> Value {
     if let Some(error) = error {
         b["error"] = json!(error);
     }
+    if state == "failed" {
+        b["error_class"] = json!("by_hand");
+    }
     b
 }
 
@@ -473,6 +476,7 @@ fn a_manager_s_act_reads_by_what_it_does() {
                            "release": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP"});
         if let Some(e) = error {
             b["error"] = json!(e);
+            b["error_class"] = json!("absent");
         }
         journal_event(&ev(kind, "title", "7", "user:owner@example.org", b), &names).summary
     };
@@ -482,7 +486,7 @@ fn a_manager_s_act_reads_by_what_it_does() {
     );
     assert_eq!(
         act("act_failed", "failed", Some("Not in queue")),
-        "Failed on Radarr HD: Not in queue"
+        "Failed on Radarr HD: Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP \u{b7} Not in queue"
     );
     assert_eq!(
         act("act_confirmed", "confirmed", None),
@@ -681,7 +685,10 @@ fn lines_name_what_happened() {
         by("act_unknown").summary,
         "No clear answer from The Bridge: Convert to HEVC for Breaking Bad - S01E03.mkv"
     );
-    assert_eq!(by("act_failed").summary, "Failed on The Bridge: Not sent");
+    assert_eq!(
+        by("act_failed").summary,
+        "Failed on The Bridge: Convert to HEVC for Breaking Bad - S01E03.mkv \u{b7} Marked not sent"
+    );
     assert_eq!(by("act_confirmed").subject.kind, "title");
     let sent = by("processing_sent");
     assert_eq!(sent.kind, "processing.sent");

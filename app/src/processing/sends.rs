@@ -95,6 +95,8 @@ pub fn by_hand(
         action: ACTION.to_string(),
         key,
         open_key: Some(open_key(service, path, flow)),
+        // The route names what was asked (`ask`): the title, the file and the flow.
+        ask: None,
         request: request(title, path, flow),
         subject: Some(("title".to_string(), title.id.to_string())),
         actor: actor.to_string(),
@@ -125,6 +127,7 @@ pub fn by_rule(s: RuleSend<'_>) -> NewAct {
         action: ACTION.to_string(),
         key: format!("rule:{}:{}:{}", s.rule, s.copy, s.claim),
         open_key: Some(open_key(s.service, s.path, s.flow)),
+        ask: None,
         request: request(s.title, s.path, s.flow),
         subject: Some(("title".to_string(), s.title.id.to_string())),
         actor: format!("rule:{}", s.rule),
@@ -261,6 +264,7 @@ impl Deliver for Sends {
             Ok(SendOutcome::NotOffered) => no("Sending not supported", NOT_OFFERED),
             Ok(SendOutcome::Unanswered) => Delivered::Unknown {
                 error: NO_CLEAR_ANSWER.to_string(),
+                result: None,
             },
             Ok(SendOutcome::Refused {
                 why,

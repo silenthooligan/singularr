@@ -52,6 +52,65 @@ pub fn key_of(headers: &HeaderMap, actor: &str, hash: &str) -> AppResult<String>
     Ok(outbox::api_key(actor, given))
 }
 
+/// A key of an act asked for without the caller's key that joins no other request: each one is
+/// a change of its own. While an act of the same thing is open its open key joins a repeat.
+pub fn fresh_key(actor: &str) -> String {
+    format!("once:{actor}:{}", uuid::Uuid::new_v4())
+}
+
+/// The act the caller's `Idempotency-Key` names already. `suffix` goes on the key when one ask makes several acts: a manager's id. A route looks it up before it reads the service: a
+/// repeat of a change that took place is that act, however the service moved on since. `None`
+/// without the header and for a key not used yet. A header that is no key answers 400.
+pub async fn named_by_key(
+    state: &super::state::AppState,
+    headers: &HeaderMap,
+    actor: &str,
+    suffix: Option<&str>,
+) -> Result<Option<Act>, Box<Response>> {
+    if !headers.contains_key(IDEMPOTENCY_KEY) {
+        return Ok(None);
+    }
+    let key = key_of(headers, actor, "").map_err(|e| Box::new(e.into_response()))?;
+    let key = match suffix {
+        Some(s) => format!("{key}:{s}"),
+        None => key,
+    };
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| Box::new(AppError::from(e).into_response()))?;
+    outbox::store::by_key(&mut conn, &key)
+        .await
+        .map_err(|e| Box::new(AppError::from(e).into_response()))
+}
+
+/// Why an act failed, in a word or two, for the surfaces (the attention list, the journal): never the service's own text. That stays on the act. Singularr's own words for an act a read proved
+/// absent.
+pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
+    match class.unwrap_or_default() {
+        outbox::ABSENT => error.unwrap_or("Not done"),
+        outbox::REFUSED => "Refused",
+        outbox::ACCESS => "Read-only",
+        outbox::UNAVAILABLE => "Not configured",
+        outbox::STRANDED => "Never sent",
+        outbox::BY_HAND => "Marked not sent",
+        outbox::CANCELLED => "Cancelled",
+        "sync_off" => "Sync off",
+        "not_offered" => "Not supported",
+        "unreachable" => "No connection",
+        "moved_on" => "Worker moved on",
+        "gone" => "Node gone",
+        _ => "Failed",
+    }
+    .to_string()
+}
+
+/// The act is this ask's: the same integration, the same action, the same identity.
+pub fn same_ask(act: &Act, integration: &str, action: &str, ask: &Value) -> bool {
+    act.request_hash == outbox::request_hash(integration, action, ask)
+}
+
 /// The answer to a key sent with another request than its act's.
 pub fn mismatch(act: &Act) -> Response {
     let mut p = Problem::new(
@@ -79,7 +138,7 @@ pub struct ActView {
     pub id: i64,
     /// The integration it is sent to.
     pub integration: String,
-    /// The kind of integration: `bridge`, `manager`.
+    /// The kind of integration: `bridge`, `manager`, `worker`.
     pub kind: String,
     /// The action: `send`.
     pub action: String,
@@ -195,7 +254,10 @@ fn item(outbox: &Outbox, act: &Act, integration: &str) -> Attention {
         detail: if unknown {
             format!("Unconfirmed: {what}")
         } else {
-            format!("Failed: {}", act.error.as_deref().unwrap_or(what.as_str()))
+            format!(
+                "Failed: {what} \u{b7} {}",
+                reason(act.error_class.as_deref(), act.error.as_deref())
+            )
         },
         tone: if unknown { "warn" } else { "bad" }.to_string(),
         since: if unknown {
@@ -325,7 +387,8 @@ mod tests {
     fn an_act_s_key_is_the_caller_s_or_the_request_s() {
         let mut headers = HeaderMap::new();
         let made = key_of(&headers, "user:o@x", "abc").unwrap();
-        assert!(made.starts_with("api:user:o@x:abc:"), "{made}");
+        assert!(made.starts_with("bucket:user:o@x:abc:"), "{made}");
+        assert_ne!(fresh_key("user:o@x"), fresh_key("user:o@x"));
         headers.insert(IDEMPOTENCY_KEY, HeaderValue::from_static("click-1"));
         assert_eq!(
             key_of(&headers, "user:o@x", "abc").unwrap(),

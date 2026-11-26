@@ -175,13 +175,15 @@ pub async fn queue_send(conn: &mut PgConnection, act: &Act, n: i32) -> Result<()
     .map(|_| ())
 }
 
-/// Queue a read of an act: the `read`th after its `send`th send, `after` from now.
+/// Queue a read of an act: the `read`th after its `send`th send, `after` from now. `base` is
+/// what its reads count from: the end of the send.
 pub async fn queue_read(
     conn: &mut PgConnection,
     act: &Act,
     send: i32,
     read: u32,
     after: Duration,
+    base: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     queue_job(
         conn,
@@ -189,7 +191,9 @@ pub async fn queue_read(
             kind: CONFIRM_KIND,
             queue: READ_QUEUE,
             integration: Some(&act.integration),
-            payload: json!({ "act": act.id, "send": send, "read": read }),
+            payload: json!({
+                "act": act.id, "send": send, "read": read, "base": base.timestamp_millis()
+            }),
             key: Some(format!("read:{}:{send}:{read}", act.id)),
             after,
             max_attempts: SEND_ATTEMPTS,

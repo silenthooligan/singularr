@@ -1987,6 +1987,7 @@ mod outbox_tests {
             if sends.is_empty() {
                 Delivered::Unknown {
                     error: "no answer scripted".to_string(),
+                    result: None,
                 }
             } else {
                 sends.remove(0)
@@ -2025,6 +2026,7 @@ mod outbox_tests {
             kind: "bridge".to_string(),
             action: "send".to_string(),
             key: key.to_string(),
+            ask: None,
             open_key: Some(format!("send:bridge:{path}:audio")),
             request: json!({"path": path, "flow": "audio"}),
             subject: Some(("title".to_string(), "7".to_string())),
@@ -2200,6 +2202,7 @@ mod outbox_tests {
             READ_NOW,
             vec![Delivered::Unknown {
                 error: "No clear answer".to_string(),
+                result: None,
             }],
             Vec::new(),
         );
@@ -2599,6 +2602,7 @@ mod outbox_tests {
                 Delivered::Answered(json!({"steps": 1})),
                 Delivered::Unknown {
                     error: "No clear answer".to_string(),
+                    result: None,
                 },
             ],
             vec![Confirmation::Done(json!({"paused": true}))],
@@ -2633,6 +2637,178 @@ mod outbox_tests {
         assert_eq!(
             (read.state.as_str(), read.result),
             ("confirmed", Some(json!({"confirmed": {"paused": true}})))
+        );
+        t.drop_db().await;
+    }
+
+    /// An act of `ConfirmBy::AnswerOrRead` without a clear answer: a read that proves it absent
+    /// at its last read fails it under `Never`. One that cannot tell leaves it unknown. A read
+    /// that sees it other than asked fails it in its words. One the sweep finds `sending` is
+    /// unknown, its reads queued. The reads count from the end of the send. A bucket's act that
+    /// failed answers no repeat: the repeat is a new act.
+    #[tokio::test]
+    async fn an_unclear_act_its_answer_would_confirm_is_settled_by_what_its_reads_see() {
+        let Some(t) = TestDb::new("outbox_unclear").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let plan = Plan {
+            confirm: ConfirmBy::AnswerOrRead {
+                first: Duration::from_secs(5),
+                every: Duration::from_secs(5),
+                window: Duration::from_secs(120),
+            },
+            resend: Resend::Never,
+            hold: Hold::UntilSettled,
+        };
+        let unclear = || Delivered::Unknown {
+            error: "No clear answer".to_string(),
+            result: Some(json!({"steps": 1})),
+        };
+        let act_with = |key: &str, path: &str| {
+            let mut a = new_act(key, path);
+            a.kind = "worker".to_string();
+            a.action = "limits".to_string();
+            a
+        };
+        let reads = vec![Confirmation::Absent; outbox::READS as usize];
+        let d = Scripted::new(plan, vec![unclear()], reads);
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let absent = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u1", "/a"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let failed = state_of(&t.pool, absent.id).await;
+        assert_eq!(
+            (
+                failed.state.as_str(),
+                failed.error_class.as_deref(),
+                failed.result.clone()
+            ),
+            ("failed", Some(outbox::ABSENT), Some(json!({"steps": 1})))
+        );
+        assert_eq!(d.sent.load(Ordering::SeqCst), 1, "never sent again");
+        // Reads that cannot tell: unknown it stays.
+        let d = Scripted::new(plan, vec![unclear()], Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let stays = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u2", "/b"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        assert_eq!(state_of(&t.pool, stays.id).await.state, "unknown");
+        // Seen other than asked: it fails in the read's words.
+        let reads = vec![Confirmation::Differs("Stopped at 3".to_string()); outbox::READS as usize];
+        let d = Scripted::new(plan, vec![unclear()], reads);
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let differs = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u3", "/c"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let stopped = state_of(&t.pool, differs.id).await;
+        assert_eq!(
+            (stopped.state.as_str(), stopped.error.as_deref()),
+            ("failed", Some("Stopped at 3"))
+        );
+        // Found sending by the sweep: unknown, its reads queued.
+        let d = Scripted::new(plan, Vec::new(), Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let lost = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u4", "/d"))
+            .await
+            .unwrap()
+            .into_act();
+        sqlx::query(
+            "UPDATE acts SET state = 'sending', attempts = 1, sent_at = now(),
+                    updated_at = now() - interval '11 minutes' WHERE id = $1",
+        )
+        .bind(lost.id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET state = 'dead' WHERE (payload->>'act')::bigint = $1")
+            .bind(lost.id)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox
+                .sweep(outbox::SWEEP_AFTER, outbox::SWEEP_MAX)
+                .await
+                .unwrap(),
+            1
+        );
+        let swept = state_of(&t.pool, lost.id).await;
+        assert_eq!(
+            (swept.state.as_str(), swept.error_class.as_deref()),
+            ("unknown", Some(outbox::UNRECORDED))
+        );
+        let read: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM jobs WHERE kind = 'act.confirm' AND state = 'queued'
+             AND (payload->>'act')::bigint = $1",
+        )
+        .bind(lost.id)
+        .fetch_optional(&t.pool)
+        .await
+        .unwrap();
+        let read = read.expect("its first read is queued");
+        assert!(read["base"].is_i64(), "{read}");
+        // The reads count from the end of the send: a send that lasted 30 s moves them on.
+        sqlx::query("UPDATE acts SET sent_at = now() - interval '30 seconds' WHERE id = $1")
+            .bind(lost.id)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        let base =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(read["base"].as_i64().unwrap());
+        outbox.confirm_from(lost.id, 1, 1, base).await.unwrap();
+        let wait: f64 = sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM run_at - now())::float8 FROM jobs
+             WHERE kind = 'act.confirm' AND (payload->>'read')::int = 2
+             AND (payload->>'act')::bigint = $1",
+        )
+        .bind(lost.id)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert!(
+            wait > 5.0,
+            "the second read waits from the end of the send: {wait}"
+        );
+        // A bucket's act that failed answers no repeat.
+        let at = chrono::Utc::now();
+        let key = outbox::bucket_key("user:o", "h", at);
+        let refused = Scripted::new(
+            READ_NOW,
+            vec![
+                Delivered::No {
+                    error: "down".to_string(),
+                    class: "unreachable".to_string(),
+                    result: None,
+                },
+                Delivered::Answered(json!({})),
+            ],
+            vec![Confirmation::Done(json!({}))],
+        );
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", refused.clone());
+        let down = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        assert_eq!(state_of(&t.pool, down.id).await.state, "failed");
+        let again = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&again, Enqueued::New(a) if a.idempotency_key == format!("{key}:{}", down.id)),
+            "{again:?}"
         );
         t.drop_db().await;
     }

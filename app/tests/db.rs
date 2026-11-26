@@ -11969,7 +11969,13 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     .execute(&t.pool)
     .await
     .unwrap();
-    assert_eq!(st.outbox().confirm(act, 1, 2).await.unwrap(), "Confirmed");
+    // The first read's job runs at once: it may find the run before this read does. Either way a
+    // read confirms the act.
+    let line = st.outbox().confirm(act, 1, 2).await.unwrap();
+    assert!(
+        matches!(line.as_str(), "Confirmed" | "Settled meanwhile"),
+        "{line}"
+    );
     let confirmed = read(act).await;
     assert_eq!(
         (
@@ -14671,7 +14677,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
 
 /// Each change of the worker is an act of the outbox. Two posts with one key send it once. One
 /// without a clear answer is read: a limit and a cancel the reads do not find fail, never sent
-/// again. A requeue waits for the owner. A pause, a scan, folder watching and a flow are sent
+/// again. A requeue and a scan wait for the owner. A pause, folder watching and a flow are sent
 /// again. A second change of the same thing asking something else answers 409 while the first
 /// is open. An act whose access is taken back before its send fails with nothing sent.
 #[tokio::test]
@@ -14833,8 +14839,8 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
         (&json!("singularr.busy"), &json!(unclear[0]))
     );
     acts_running.stop().await;
-    // Every read, at once. The node's limit is not 5 and the worker is still on its file: those
-    // fail, never sent again. Nothing reads a requeue. The others are sent again.
+    // Every read, at once. The node's limit is still 4 and the worker is still on its job: those
+    // fail, never sent again. Nothing reads a requeue or a scan. The others are sent again.
     deliver_acts(&st).await;
     let mut ends = Vec::new();
     for id in &unclear {
@@ -14855,7 +14861,7 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
             end("pause", "confirmed", None),
             end("cancel", "failed", Some("Still running")),
             end("requeue", "unknown", Some("No clear answer")),
-            end("scan", "confirmed", None),
+            end("scan", "unknown", Some("No clear answer")),
             end("watch", "confirmed", None),
             end("flow", "confirmed", None),
         ]
@@ -14866,7 +14872,7 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
         .collect();
     assert_eq!(
         sends,
-        [2, 3, 2, 2, 3, 3, 3],
+        [2, 3, 2, 2, 2, 3, 3],
         "sent again only when harmless"
     );
     // Enqueued while the worker may be changed, its access taken back before the send: each fails,
@@ -14889,6 +14895,7 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
             Some("Tdarr-Node-5090"),
             "yearly-yak",
             None,
+            None,
         ),
         Change::requeue(
             "tdarr",
@@ -14897,11 +14904,13 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
             "TV - HUSH HEVC 1080p",
             None,
         ),
+        // The unknown scan of the TV library waits for the owner and holds its key: this scan is
+        // of the movies.
         Change::scan(
             "tdarr",
-            "HushShowHEVC_1080",
-            "TV - HUSH HEVC 1080p",
-            "/media/hush/queue/shows/hevc_1080p",
+            "HushMovHEVC_1080",
+            "Movies - HUSH HEVC 1080p",
+            "/media/hush/queue/movies/hevc_1080p",
         ),
         Change::watch(
             "tdarr",
@@ -14951,6 +14960,646 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
         );
     }
     assert_eq!(recorded.calls_sent().len(), before, "nothing was asked");
+    t.drop_db().await;
+}
+
+/// The worker's records as a test sets them: the busy nodes with TNUn37R's GPU limit, its pause
+/// and the job yearly-yak is on; the libraries with the TV library's watching and flow.
+fn tdarr_as(recorded: &Recorded, limit: i64, paused: bool, job: &str, watching: bool, flow: &str) {
+    let mut nodes: serde_json::Value =
+        serde_json::from_str(&fixture("tdarr_nodes_busy_live.json")).unwrap();
+    nodes["TNUn37R"]["workerLimits"]["transcodegpu"] = serde_json::json!(limit);
+    nodes["TNUn37R"]["nodePaused"] = serde_json::json!(paused);
+    nodes["TNUn37R"]["workers"]["yearly-yak"]["job"]["jobId"] = serde_json::json!(job);
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &nodes.to_string(),
+    );
+    let mut libraries: serde_json::Value =
+        serde_json::from_str(&fixture("tdarr_libraries.json")).unwrap();
+    for l in libraries.as_array_mut().unwrap() {
+        if l["_id"] == "HushShowHEVC_1080" {
+            l["folderWatching"] = serde_json::json!(watching);
+            l["flowId"] = serde_json::json!(flow);
+        }
+    }
+    recorded.answer_body(
+        Method::Post,
+        &format!("{TDARR}/api/v2/cruddb"),
+        "LibrarySettingsJSONDB",
+        200,
+        &libraries.to_string(),
+    );
+}
+
+/// A worker state with Tdarr's records as `tdarr_as` sets them, its libraries read, the worker
+/// writable.
+async fn tdarr_worker(t: &TestDb, journal: &Journal, recorded: &Arc<Recorded>) -> AppState {
+    use singularr::core::outbound::Access;
+    record_worker(recorded);
+    tdarr_as(recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    let out = outbound(recorded.clone());
+    let st = state_over(&t.pool, journal.clone(), &[("TDARR_URL", TDARR)], &out);
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    processing::pass(&t.pool, &worker, processing::Read::Whole)
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            journal,
+            "user:owner@example.com",
+            "tdarr",
+            Access::Act,
+        )
+        .await
+        .unwrap();
+    st
+}
+
+/// The calls that changed something at one path of Tdarr: none of its reads.
+fn tdarr_changes(recorded: &Recorded, endpoint: &str) -> usize {
+    recorded
+        .calls_sent()
+        .iter()
+        .filter(|c| c.method == Method::Post && c.url.ends_with(endpoint))
+        .filter(|c| {
+            let Sent::Json(text) = &c.body else {
+                return true;
+            };
+            let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            !matches!(body["data"]["mode"].as_str(), Some("getAll" | "getById"))
+                && !body["data"]["opts"].is_object()
+        })
+        .count()
+}
+
+/// A key names its change, however Tdarr moved on since: a limit, a flow and a cancel asked again
+/// under their keys after they took place are those changes: no 422, no 404. Without a key, on,
+/// off, on are three changes. A cancel whose worker moved to another job before its send fails
+/// before anything goes out. The open key of each of the seven joins a second ask while open.
+#[tokio::test]
+async fn a_key_names_its_change_however_tdarr_moved_on() {
+    let Some(t) = TestDb::new("worker_keys").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbox::Enqueued;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let limits = json!({"kind": "transcodeGpu", "to": 5}).to_string();
+    let flow = json!({"flow": "hush_movie_hevc_1080_v1"}).to_string();
+    let cancel = at("/nodes/TNUn37R/workers/yearly-yak/cancel");
+    let acts_running = acts_runtime(&st);
+    let mut first = Vec::new();
+    for (path, body, key) in [
+        (
+            at("/nodes/TNUn37R/limits"),
+            Some(limits.as_str()),
+            "k-limits",
+        ),
+        (
+            at("/libraries/HushShowHEVC_1080/flow"),
+            Some(flow.as_str()),
+            "k-flow",
+        ),
+        (cancel.clone(), None, "k-cancel"),
+    ] {
+        let (status, _, answer) = call(&app, "POST", &path, &keyed(key), body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        first.push((path, body, key, answer["act_id"].clone()));
+    }
+    // Tdarr moved on: the limit is 5, the flow is set, the worker is idle.
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "d99SYzi",
+        true,
+        "hush_movie_hevc_1080_v1",
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &fixture("tdarr_nodes_idle.json"),
+    );
+    for (path, body, key, act_id) in &first {
+        let (status, _, again) = call(&app, "POST", path, &keyed(key), *body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {again}");
+        assert_eq!(&again["act_id"], act_id, "{path}");
+    }
+    assert_eq!(
+        (
+            tdarr_changes(&recorded, "/api/v2/alter-worker-limit"),
+            tdarr_changes(&recorded, "/api/v2/cruddb"),
+            tdarr_changes(&recorded, "/api/v2/cancel-worker-item")
+        ),
+        (1, 1, 1),
+        "each sent once"
+    );
+    // Without a key, on, off, on are three changes.
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "d99SYzi",
+        true,
+        "hush_movie_hevc_1080_v1",
+    );
+    let mut ids = Vec::new();
+    for paused in [true, false, true] {
+        let (status, _, answer) = call(
+            &app,
+            "POST",
+            &at("/nodes/TNUn37R/pause"),
+            &session,
+            Some(&json!({"paused": paused}).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        ids.push(answer["act_id"].clone());
+    }
+    acts_running.stop().await;
+    assert!(
+        ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+        "{ids:?}"
+    );
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), 3);
+    // A cancel whose worker took another job before the send: nothing goes out.
+    let outbox = st.outbox();
+    let mut new = Change::cancel(
+        "tdarr",
+        "TNUn37R",
+        Some("Tdarr-Node-5090"),
+        "yearly-yak",
+        Some("d99SYzi"),
+        None,
+    )
+    .act("tdarr", "Tdarr", "user:owner@example.com");
+    new.key = "api:user:owner@example.com:moved".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let moved = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "AnOtherJob",
+        true,
+        "hush_movie_hevc_1080_v1",
+    );
+    assert_eq!(
+        outbox.send(moved.id).await.unwrap(),
+        "Failed: Worker moved on"
+    );
+    let moved = singularr::core::outbox::act(&t.pool, moved.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.error_class.as_deref(), Some("moved_on"));
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/cancel-worker-item"), 1);
+    // The open key of each of the seven: a second ask under a new key while the first is open is
+    // that act.
+    let changes = || {
+        [
+            Change::limits(
+                "tdarr",
+                "TNUn37R",
+                "Tdarr-Node-5090",
+                singularr::engines::WorkerKind::TranscodeGpu,
+                5,
+                6,
+            ),
+            Change::pause("tdarr", "TNUn37R", "Tdarr-Node-5090", false),
+            Change::cancel(
+                "tdarr",
+                "TNUn37R",
+                Some("Tdarr-Node-5090"),
+                "yearly-yak",
+                Some("AnOtherJob"),
+                None,
+            ),
+            Change::requeue(
+                "tdarr",
+                "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E03.mkv",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                None,
+            ),
+            Change::scan(
+                "tdarr",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                "/media/hush/queue/shows/hevc_1080p",
+            ),
+            Change::watch(
+                "tdarr",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                "/media/hush/queue/shows/hevc_1080p",
+                false,
+            ),
+            Change::flow(
+                "tdarr",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                "hush_tv_hevc_1080_v1",
+                "HUSH TV HEVC 1080p",
+                None,
+                None,
+            ),
+        ]
+    };
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    for (i, (one, two)) in changes().into_iter().zip(changes()).enumerate() {
+        let mut one = one.act("tdarr", "Tdarr", "user:owner@example.com");
+        one.key = format!("api:user:owner@example.com:open-{i}-a");
+        let mut two = two.act("tdarr", "Tdarr", "user:owner@example.com");
+        two.key = format!("api:user:owner@example.com:open-{i}-b");
+        let first = outbox.enqueue(&mut tx, one).await.unwrap().into_act();
+        let second = outbox.enqueue(&mut tx, two).await.unwrap();
+        assert!(
+            matches!(&second, Enqueued::Open(open) if open.id == first.id),
+            "{}: {second:?}",
+            first.action
+        );
+    }
+    tx.commit().await.unwrap();
+    t.drop_db().await;
+}
+
+/// Each read says what it saw. Without a clear answer a limit, a pause, folder watching and a
+/// flow are confirmed by a read that finds them done. A read Tdarr does not answer, a node or a
+/// library the list leaves out: the act stays unknown, nothing is sent again. A limit that stops
+/// part-way keeps its steps: refused after one step or unclear after one and seen at 5, it fails where it stopped. The journal says what moved. A limit already at its number sends nothing.
+#[tokio::test]
+async fn each_worker_read_says_what_it_saw() {
+    let Some(t) = TestDb::new("worker_reads").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let unclear = |path: String, body: serde_json::Value, endpoint: &'static str| {
+        let (app, recorded) = (app.clone(), recorded.clone());
+        async move {
+            recorded.fail_once(
+                Method::Post,
+                &format!("{TDARR}{endpoint}"),
+                "connection reset by peer",
+            );
+            let (status, _, problem) =
+                call(&app, "POST", &path, &session, Some(&body.to_string())).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {problem}");
+            problem["act"].as_i64().unwrap()
+        }
+    };
+    let library = "/libraries/HushShowHEVC_1080";
+    let acts_running = acts_runtime(&st);
+    let limit = unclear(
+        at("/nodes/TNUn37R/limits"),
+        json!({"kind": "transcodeGpu", "to": 5}),
+        "/api/v2/alter-worker-limit",
+    )
+    .await;
+    let pause = unclear(
+        at("/nodes/TNUn37R/pause"),
+        json!({"paused": true}),
+        "/api/v2/update-node",
+    )
+    .await;
+    let watch = unclear(
+        at(&format!("{library}/watch")),
+        json!({"on": false}),
+        "/api/v2/toggle-folder-watch",
+    )
+    .await;
+    let flow = unclear(
+        at(&format!("{library}/flow")),
+        json!({"flow": "hush_movie_hevc_1080_v1"}),
+        "/api/v2/cruddb",
+    )
+    .await;
+    acts_running.stop().await;
+    // Tdarr took every one of them: each read finds it done.
+    tdarr_as(
+        &recorded,
+        5,
+        true,
+        "d99SYzi",
+        false,
+        "hush_movie_hevc_1080_v1",
+    );
+    deliver_acts(&st).await;
+    for id in [limit, pause, watch, flow] {
+        let act = act_of(id).await;
+        assert_eq!(
+            (act.state.as_str(), act.attempts),
+            ("confirmed", 1),
+            "{}",
+            act.action
+        );
+    }
+    // Reads Tdarr does not answer, a library its list leaves out: unknown, nothing sent again.
+    tdarr_as(
+        &recorded,
+        5,
+        true,
+        "d99SYzi",
+        false,
+        "hush_movie_hevc_1080_v1",
+    );
+    let acts_running = acts_runtime(&st);
+    let limit = unclear(
+        at("/nodes/TNUn37R/limits"),
+        json!({"kind": "transcodeGpu", "to": 6}),
+        "/api/v2/alter-worker-limit",
+    )
+    .await;
+    let watch = unclear(
+        at(&format!("{library}/watch")),
+        json!({"on": true}),
+        "/api/v2/toggle-folder-watch",
+    )
+    .await;
+    acts_running.stop().await;
+    recorded.fail(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        "connection reset by peer",
+    );
+    recorded.answer_body(
+        Method::Post,
+        &format!("{TDARR}/api/v2/cruddb"),
+        "LibrarySettingsJSONDB",
+        200,
+        "[]",
+    );
+    deliver_acts(&st).await;
+    // A node its list leaves out: unknown too.
+    tdarr_as(
+        &recorded,
+        5,
+        true,
+        "d99SYzi",
+        false,
+        "hush_movie_hevc_1080_v1",
+    );
+    let acts_running = acts_runtime(&st);
+    let pause = unclear(
+        at("/nodes/TNUn37R/pause"),
+        json!({"paused": false}),
+        "/api/v2/update-node",
+    )
+    .await;
+    acts_running.stop().await;
+    recorded.answer(Method::Get, &format!("{TDARR}/api/v2/get-nodes"), 200, "{}");
+    deliver_acts(&st).await;
+    for id in [limit, watch, pause] {
+        let act = act_of(id).await;
+        assert_eq!(
+            (act.state.as_str(), act.attempts),
+            ("unknown", 1),
+            "{}",
+            act.action
+        );
+    }
+    assert_eq!(
+        (
+            tdarr_changes(&recorded, "/api/v2/update-node"),
+            tdarr_changes(&recorded, "/api/v2/toggle-folder-watch")
+        ),
+        (2, 2),
+        "never sent again"
+    );
+    // A limit 4 to 7 refused at its second step: it took one.
+    for id in [limit, pause, watch] {
+        st.outbox()
+            .not_sent(id, "user:owner@example.com")
+            .await
+            .unwrap();
+    }
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    let limits = format!("{TDARR}/api/v2/alter-worker-limit");
+    recorded.answer_once(Method::Post, &limits, 200, r#""OK""#, &[]);
+    recorded.answer_once(
+        Method::Post,
+        &limits,
+        400,
+        r#""Node missing, disconnected, or did not acknowledge""#,
+        &[],
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, refused) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &session,
+        Some(&json!({"kind": "transcodeGpu", "to": 7}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["detail"], "Tdarr refused the change after 1 step.");
+    // A limit 4 to 7 unclear at its second step: it took one, the read sees 5.
+    recorded.answer_once(Method::Post, &limits, 200, r#""OK""#, &[]);
+    recorded.fail_once(Method::Post, &limits, "connection reset by peer");
+    let (status, _, lost) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &session,
+        Some(&json!({"kind": "transcodeGpu", "to": 7}).to_string()),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    let lost = lost["act"].as_i64().unwrap();
+    assert_eq!(act_of(lost).await.result, Some(json!({"steps": 1})));
+    tdarr_as(&recorded, 5, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    deliver_acts(&st).await;
+    let stopped = act_of(lost).await;
+    assert_eq!(
+        (stopped.state.as_str(), stopped.error.as_deref()),
+        ("failed", Some("Stopped at 5"))
+    );
+    let moved: Vec<String> = core_store::events_after(&t.pool, 0, 500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "processing_worker_changed")
+        .map(|e| e.body["steps"].to_string())
+        .collect();
+    assert_eq!(moved, ["1", "1", "1", "1", "1", "1"], "what moved");
+    let page = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    assert!(page.to_string().contains("transcode GPU 4 to 5"), "{page}");
+    // A limit already at its number: nothing is sent, nothing is journaled.
+    let sent = tdarr_changes(&recorded, "/api/v2/alter-worker-limit");
+    let acts_running = acts_runtime(&st);
+    let (status, _, zero) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &session,
+        Some(&json!({"kind": "transcodeGpu", "to": 5}).to_string()),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{zero}");
+    assert_eq!(zero["steps"], 0);
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/alter-worker-limit"), sent);
+    t.drop_db().await;
+}
+
+/// A change past the route's wait answers 202 with its act. Its key answers it later as it stands. A change enqueued while the sync was on, sent while it is off, fails with nothing sent.
+#[tokio::test]
+async fn a_worker_change_past_the_wait_is_answered_by_its_key() {
+    let Some(t) = TestDb::new("worker_wait").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let keyed = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "late"),
+    ];
+    let path = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/pause";
+    let body = json!({"paused": true}).to_string();
+    let (status, _, waiting) = call(&app, "POST", path, &keyed, Some(&body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{waiting}");
+    assert_eq!(waiting["state"], "pending");
+    let acts_running = acts_runtime(&st);
+    acts_rest(&t.pool).await;
+    acts_running.stop().await;
+    let (status, _, later) = call(&app, "POST", path, &keyed, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    assert_eq!(later["act_id"], waiting["id"]);
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), 1);
+    // Sent while the sync is off: held back.
+    let mut new = Change::scan(
+        "tdarr",
+        "HushShowHEVC_1080",
+        "TV - HUSH HEVC 1080p",
+        "/media/hush/queue/shows/hevc_1080p",
+    )
+    .act("tdarr", "Tdarr", "user:owner@example.com");
+    new.key = "api:user:owner@example.com:sync-off".to_string();
+    let outbox = st.outbox();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let held = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    let off = singularr::lifecycle::jobs::outbox(&st.pool, &st.journal, &st.engines, false);
+    off.send(held.id).await.unwrap();
+    let held = singularr::core::outbox::act(&t.pool, held.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (held.state.as_str(), held.error_class.as_deref()),
+        ("failed", Some("sync_off"))
+    );
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/scan-files"), 0);
+    t.drop_db().await;
+}
+
+/// A manager's act asked again under its key after it took place is that act: a removal whose
+/// download left the queue answers as it ended: no 404. Without a key, a search that failed
+/// while Radarr was down answers no repeat in its bucket: the repeat is a new act. It is sent.
+#[tokio::test]
+async fn a_manager_s_act_is_named_by_its_key_and_a_failed_bucket_is_asked_again() {
+    let Some(t) = TestDb::new("acts_named").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let keyed = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "rm-named"),
+    ];
+    let path = format!(
+        "/api/v1/activity/queue/q-{}?blocklist=false",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, removed) = call(&app, "DELETE", &path, &keyed, None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[]),
+    );
+    let id = removed["act_id"].as_i64().unwrap();
+    assert_eq!(st.outbox().confirm(id, 1, 1).await.unwrap(), "Confirmed");
+    let (status, _, again) = call(&app, "DELETE", &path, &keyed, None).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        (&again["act_id"], &again["state"]),
+        (&json!(id), &json!("confirmed"))
+    );
+    // A search while Radarr refuses connections, then the same search once it is back.
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let search = "/api/v1/titles/movie-763215/search";
+    let commands = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/command")
+            .count()
+    };
+    recorded.fail_once(
+        Method::Post,
+        &format!("{RADARR}/api/v3/command"),
+        "connection refused or unreachable",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, down) = call(&app, "POST", search, &session, Some("{}")).await;
+    assert_ne!(status, StatusCode::OK, "{down}");
+    let failed = singularr::core::outbox::act(&t.pool, down["act"].as_i64().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, "failed", "{down}");
+    let (status, _, back) = call(&app, "POST", search, &session, Some("{}")).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert_ne!(back["act_id"], json!(failed.id));
+    assert_eq!(commands(), 2, "the repeat was sent");
     t.drop_db().await;
 }
 
@@ -16180,7 +16829,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["code"], "singularr.refused");
-    assert_eq!(problem["detail"], "Radarr refused: Movie does not exist");
+    assert_eq!(problem["detail"], "Radarr refused.");
     assert!(problem["act"].is_i64(), "{problem}");
     acts_running.stop().await;
     t.drop_db().await;
@@ -16765,7 +17414,10 @@ async fn a_grab_that_timed_out_fails_when_its_reads_never_find_it() {
     let item = act_item(&app, act).await;
     assert_eq!(
         (&item["detail"], &item["tone"]),
-        (&json!("Failed: Not in queue"), &json!("bad"))
+        (
+            &json!(format!("Failed: Grab of {GRAB_NAME} \u{b7} Not in queue")),
+            &json!("bad")
+        )
     );
     t.drop_db().await;
 }
@@ -16840,7 +17492,12 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
     let item = act_item(&app, act).await;
     assert_eq!(
         (&item["title"], &item["detail"]),
-        (&json!("Damsel"), &json!("Failed: Still in queue"))
+        (
+            &json!("Damsel"),
+            &json!(
+                "Failed: Removal of The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99 \u{b7} Still in queue"
+            )
+        )
     );
     // The same key is that act: it answers as it ended.
     let (status, _, same) = call(&app, "DELETE", &path, &keyed("rm-1"), None).await;

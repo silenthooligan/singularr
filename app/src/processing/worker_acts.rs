@@ -10,12 +10,15 @@
 //!   it twice does no harm.
 //! - A cancel: the worker is on another file or on none. It is never sent again: by then the
 //!   worker may be on the next file.
-//! - A requeue: nothing reads it. The owner settles it. It is never sent again: a file queued
-//!   twice is processed twice.
-//! - A scan: nothing shows a scan. It is sent again at the last read: a second scan of a folder
-//!   finds nothing new.
+//! - A requeue and a scan: nothing reads them. An unclear one waits for the owner. Neither is
+//!   sent again: a file queued twice is processed twice. Whether a second scan is harmless is not known.
 //! - Folder watching and a flow: the library's watching and its flow are as asked. Each is sent
 //!   again when it is not.
+//!
+//! A read that cannot see decides nothing: a node or a library missing from the worker's list, a
+//! worker no longer on the job. A cancel is sent only while the worker is still on the job the
+//! route saw: else it fails before anything goes out (`Worker moved on`). A limit keeps the steps
+//! it took, whatever its end.
 //!
 //! Each holds an open key until it is confirmed or failed: a node's limit of one kind, the node,
 //! the worker on its node, the file, the library. One change of each is open at a time: a second
@@ -30,7 +33,7 @@ use crate::core::outbox::{
     NewAct, Outbox, Plan, REFUSED, Resend, UNAVAILABLE,
 };
 use crate::engines::service::EngineSet;
-use crate::engines::{Acted, EngineError, Processor, WorkerAct, WorkerKind};
+use crate::engines::{Acted, EngineError, Processor, ProcessorWorker, WorkerAct, WorkerKind};
 use crate::processing::sends::{NO_CLEAR_ANSWER, NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -50,6 +53,10 @@ pub const FLOW: &str = "flow";
 pub const ACTIONS: [&str; 7] = [LIMITS, PAUSE, CANCEL, REQUEUE, SCAN, WATCH, FLOW];
 /// The role of a worker service.
 const WORKER: &str = "worker";
+/// The class of a cancel whose worker left the job the route saw before it was sent.
+pub const MOVED_ON: &str = "moved_on";
+/// The class of a change whose node is gone from the worker by its send.
+pub const GONE: &str = "gone";
 
 /// An act the worker answered is confirmed. One without a clear answer is read after 5 s, then
 /// 5 s on, twice as long each time: at 5, 10, 20, 40 and 80 s.
@@ -68,13 +75,13 @@ pub fn plan_of(action: &str) -> Plan {
             resend: Resend::Never,
             hold: Hold::UntilSettled,
         },
-        // Nothing reads a requeue. It is never sent twice.
-        REQUEUE => Plan {
+        // Nothing reads a requeue or a scan: an unclear one waits for the owner.
+        REQUEUE | SCAN => Plan {
             confirm: ConfirmBy::Answer,
             resend: Resend::Never,
             hold: Hold::UntilSettled,
         },
-        // Setting a state twice does no harm. Nor does a second scan.
+        // Setting a state twice does no harm.
         _ => Plan {
             confirm: READ_UNCLEAR,
             resend: Resend::WhenAbsent,
@@ -83,19 +90,58 @@ pub fn plan_of(action: &str) -> Plan {
     }
 }
 
-/// What one change asks, as the route found it: its words for the journal and the call it makes.
+/// What each change asks: its identity, hashed. The route has it before it reads the worker.
+pub mod asks {
+    use super::*;
+
+    pub fn limits(node: &str, kind: WorkerKind, to: i64) -> Value {
+        json!({"node": node, "kind": kind.as_str(), "to": to})
+    }
+
+    pub fn pause(node: &str, paused: bool) -> Value {
+        json!({"node": node, "paused": paused})
+    }
+
+    /// A cancel names the job the route saw the worker on.
+    pub fn cancel(node: &str, worker: &str, job: Option<&str>) -> Value {
+        json!({"node": node, "worker": worker, "job": job})
+    }
+
+    /// A requeue by its path or by its run is one request: the file.
+    pub fn requeue(path: &str) -> Value {
+        json!({"path": path})
+    }
+
+    pub fn scan(library: &str) -> Value {
+        json!({"library": library})
+    }
+
+    pub fn watch(library: &str, on: bool) -> Value {
+        json!({"library": library, "on": on})
+    }
+
+    pub fn flow(library: &str, flow: &str) -> Value {
+        json!({"library": library, "flow": flow})
+    }
+}
+
+/// What one change asks, as the route found it: its identity, its words for the journal and the
+/// call it makes.
 #[derive(Debug, Clone)]
 pub struct Change {
     pub action: &'static str,
     /// What holds while the change is on its way: `pause:tdarr:TNUn37R`.
     pub open_key: String,
+    /// What the caller asked and what it targets ([`asks`]): the act's identity.
+    pub ask: Value,
     /// The change and its words: `node`, `node_name`, `kind`, `from`, `to`, `library`,
-    /// `library_name`, `folder`, `path`, `file`, `worker`, `flow`, `flow_name`.
+    /// `library_name`, `folder`, `path`, `file`, `worker`, `job`, `flow`, `flow_name`. The values
+    /// the route saw (`from`, the names) stay out of the identity.
     pub request: Value,
 }
 
 impl Change {
-    /// A node's limit of one kind of worker, to `to`.
+    /// A node's limit of one kind of worker, to `to`. `from` is the limit the route saw.
     pub fn limits(
         service: &str,
         node: &str,
@@ -107,6 +153,7 @@ impl Change {
         Change {
             action: LIMITS,
             open_key: format!("limits:{service}:{node}:{}", kind.as_str()),
+            ask: asks::limits(node, kind, to),
             request: json!({"node": node, "node_name": node_name, "kind": kind.as_str(),
                             "from": from, "to": to}),
         }
@@ -117,22 +164,26 @@ impl Change {
         Change {
             action: PAUSE,
             open_key: format!("pause:{service}:{node}"),
+            ask: asks::pause(node, paused),
             request: json!({"node": node, "node_name": node_name, "paused": paused}),
         }
     }
 
-    /// What one worker of a node is on, cancelled. `file` is the path it is on now.
+    /// The job one worker of a node is on, cancelled. `job` is the job the route saw it on,
+    /// `file` the path of that job.
     pub fn cancel(
         service: &str,
         node: &str,
         node_name: Option<&str>,
         worker: &str,
+        job: Option<&str>,
         file: Option<&str>,
     ) -> Change {
         Change {
             action: CANCEL,
             open_key: format!("cancel:{service}:{node}:{worker}"),
-            request: json!({"node": node, "node_name": node_name, "worker": worker,
+            ask: asks::cancel(node, worker, job),
+            request: json!({"node": node, "node_name": node_name, "worker": worker, "job": job,
                             "path": file, "file": file.map(super::model::file_name)}),
         }
     }
@@ -148,6 +199,7 @@ impl Change {
         Change {
             action: REQUEUE,
             open_key: format!("requeue:{service}:{path}"),
+            ask: asks::requeue(path),
             request: json!({"path": path, "file": super::model::file_name(path), "library": library,
                             "library_name": library_name, "run": run}),
         }
@@ -158,6 +210,7 @@ impl Change {
         Change {
             action: SCAN,
             open_key: format!("scan:{service}:{library}"),
+            ask: asks::scan(library),
             request: json!({"library": library, "library_name": library_name, "folder": folder}),
         }
     }
@@ -173,12 +226,13 @@ impl Change {
         Change {
             action: WATCH,
             open_key: format!("watch:{service}:{library}"),
+            ask: asks::watch(library, on),
             request: json!({"library": library, "library_name": library_name, "folder": folder,
                             "on": on}),
         }
     }
 
-    /// The flow a library runs. `from` is the one it runs now.
+    /// The flow a library runs. `from` is the one the route saw it run.
     pub fn flow(
         service: &str,
         library: &str,
@@ -191,6 +245,7 @@ impl Change {
         Change {
             action: FLOW,
             open_key: format!("flow:{service}:{library}"),
+            ask: asks::flow(library, flow),
             request: json!({"library": library, "library_name": library_name, "flow": flow,
                             "flow_name": flow_name, "from": from, "from_name": from_name}),
         }
@@ -205,6 +260,7 @@ impl Change {
             kind: KIND.to_string(),
             action: self.action.to_string(),
             key: String::new(),
+            ask: Some(self.ask),
             open_key: Some(self.open_key),
             request,
             subject: Some(("engine".to_string(), service.to_string())),
@@ -212,6 +268,16 @@ impl Change {
             caused_by: None,
         }
     }
+}
+
+/// The job a worker is on: its job's id, else its footprint.
+pub fn job_of(w: &ProcessorWorker) -> Option<String> {
+    w.raw
+        .get("job")
+        .and_then(|j| j.get("jobId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| w.footprint.clone())
 }
 
 fn text<'a>(act: &'a Act, key: &str) -> Option<&'a str> {
@@ -242,11 +308,11 @@ pub fn label(act: &Act) -> String {
         LIMITS => format!("Worker limit on {}", node()),
         PAUSE if flag(act, "paused") == Some(false) => format!("Resume of {}", node()),
         PAUSE => format!("Pause of {}", node()),
-        CANCEL => format!("Cancel on {}", node()),
-        REQUEUE => format!(
-            "Requeue in {}",
-            text(act, "service_name").unwrap_or(act.integration.as_str())
-        ),
+        CANCEL => match text(act, "file") {
+            Some(file) => format!("Cancel of {file} on {}", node()),
+            None => format!("Cancel on {}", node()),
+        },
+        REQUEUE => format!("Requeue of {}", text(act, "file").unwrap_or("a file")),
         SCAN => format!("Scan of {}", library()),
         WATCH if flag(act, "on") == Some(false) => {
             format!("Folder watching off for {}", library())
@@ -289,7 +355,7 @@ async fn calls_of(processor: &Arc<dyn Processor>, act: &Act) -> Result<Vec<Worke
                 .into_iter()
                 .find(|n| n.id == node)
             else {
-                return Err(no("No such node", REFUSED));
+                return Err(no("No such node", GONE));
             };
             let from = kind.of(&found.limits);
             let up = to > from;
@@ -387,6 +453,34 @@ impl Deliver for WorkerActs {
                 result: None,
             };
         };
+        // A cancel goes out only while the worker is on the job the route saw.
+        if act.action == CANCEL {
+            let busy = match processor.workers().await {
+                Ok(busy) => busy,
+                Err(e) => {
+                    return Delivered::No {
+                        error: e.to_string(),
+                        class: UNREACHABLE.to_string(),
+                        result: None,
+                    };
+                }
+            };
+            let still = busy.iter().any(|w| {
+                w.id.as_deref() == text(act, "worker")
+                    && w.node_id.as_deref() == text(act, "node")
+                    && match text(act, "job") {
+                        Some(job) => job_of(w).as_deref() == Some(job),
+                        None => w.file.as_deref() == text(act, "path"),
+                    }
+            });
+            if !still {
+                return Delivered::No {
+                    error: "Worker moved on".to_string(),
+                    class: MOVED_ON.to_string(),
+                    result: None,
+                };
+            }
+        }
         let calls = match calls_of(processor, act).await {
             Ok(calls) => calls,
             Err(no) => return no,
@@ -411,9 +505,11 @@ impl Deliver for WorkerActs {
                     return no("Read-only", ACCESS, done);
                 }
                 Err(e) if e.act_settled_no() => return no(&e.to_string(), UNREACHABLE, done),
+                // The steps taken so far stay on the act.
                 Err(_) => {
                     return Delivered::Unknown {
                         error: NO_CLEAR_ANSWER.to_string(),
+                        result: (done > 0).then(|| json!({"steps": done})),
                     };
                 }
             }
@@ -436,46 +532,63 @@ impl Deliver for WorkerActs {
             LIMITS | PAUSE => {
                 let status = processor.status().await.map_err(|e| e.to_string())?;
                 let node = text(act, "node").unwrap_or_default();
+                // A node the list leaves out cannot be seen: the read cannot tell.
                 let Some(n) = status
                     .nodes
                     .unwrap_or_default()
                     .into_iter()
                     .find(|n| n.id == node)
                 else {
-                    return Ok(Confirmation::Absent);
+                    return Ok(Confirmation::NotYet);
                 };
-                Ok(if act.action == LIMITS {
-                    let kind = text(act, "kind").and_then(WorkerKind::parse);
-                    let now = kind.map(|k| k.of(&n.limits));
-                    found(now == number(act, "to"), json!({"limit": now}))
-                } else {
-                    found(
+                if act.action == PAUSE {
+                    return Ok(found(
                         Some(n.paused) == flag(act, "paused"),
                         json!({"paused": n.paused}),
-                    )
+                    ));
+                }
+                let Some(now) = text(act, "kind")
+                    .and_then(WorkerKind::parse)
+                    .map(|k| k.of(&n.limits))
+                else {
+                    return Ok(Confirmation::NotYet);
+                };
+                // The limit as it is: where it was asked, where it was or somewhere between.
+                Ok(if Some(now) == number(act, "to") {
+                    Confirmation::Done(json!({"limit": now}))
+                } else if Some(now) == number(act, "from") {
+                    Confirmation::Absent
+                } else {
+                    Confirmation::Differs(format!("Stopped at {now}"))
                 })
             }
             CANCEL => {
                 let busy = processor.workers().await.map_err(|e| e.to_string())?;
-                let on = busy.iter().find(|w| {
+                // Still on the job: the cancel did not take place. A worker off the job may have
+                // been cancelled or may have finished: the read cannot tell.
+                let still = busy.iter().any(|w| {
                     w.id.as_deref() == text(act, "worker")
                         && w.node_id.as_deref() == text(act, "node")
+                        && match text(act, "job") {
+                            Some(job) => job_of(w).as_deref() == Some(job),
+                            None => w.file.as_deref() == text(act, "path"),
+                        }
                 });
-                // Still on the file it was on: the cancel did not take place.
-                let still = on.is_some_and(|w| w.file.as_deref() == text(act, "path"));
-                Ok(found(
-                    !still,
-                    json!({"file": on.and_then(|w| w.file.clone())}),
-                ))
+                Ok(if still {
+                    Confirmation::Absent
+                } else {
+                    Confirmation::NotYet
+                })
             }
             WATCH | FLOW => {
                 processor.read_setup().await.map_err(|e| e.to_string())?;
                 let library = text(act, "library").unwrap_or_default();
+                // A library the list leaves out cannot be seen: the read cannot tell.
                 let Some(l) = processor
                     .setup()
                     .and_then(|s| s.libraries.iter().find(|l| l.id == library).cloned())
                 else {
-                    return Ok(Confirmation::Absent);
+                    return Ok(Confirmation::NotYet);
                 };
                 Ok(if act.action == WATCH {
                     found(
@@ -489,15 +602,15 @@ impl Deliver for WorkerActs {
                     )
                 })
             }
-            // Nothing shows a scan: one without a clear answer is sent again at the last read.
-            _ => Ok(Confirmation::Absent),
+            // Nothing shows a scan or a requeue: no read can tell.
+            _ => Ok(Confirmation::NotYet),
         }
     }
 
     fn words(&self, act: &Act) -> Map<String, Value> {
         let mut out = Map::new();
         out.insert("service".to_string(), json!(act.integration));
-        for key in ["service_name", "node_name", "library_name", "file"] {
+        for key in ["service_name", "node_name", "library_name"] {
             if let Some(v) = act.request.get(key).filter(|v| !v.is_null()) {
                 out.insert(key.to_string(), v.clone());
             }
@@ -509,7 +622,6 @@ impl Deliver for WorkerActs {
     fn not_done(&self, act: &Act) -> String {
         match act.action.as_str() {
             CANCEL => "Still running",
-            SCAN => "Not seen",
             _ => "Not changed",
         }
         .to_string()
@@ -527,6 +639,24 @@ impl Deliver for WorkerActs {
                     .is_some_and(|r| r.get("steps").is_some()),
                 _ => false,
             };
+        // A library's settings changed after the route answered: what the pages show and the
+        // next change's `from` are read again.
+        let late = act.attempts > 1
+            || act
+                .result
+                .as_ref()
+                .is_some_and(|r| r.get("confirmed").is_some());
+        if act.state == CONFIRMED
+            && late
+            && (act.action == WATCH || act.action == FLOW)
+            && let Some(processor) = self.worker(act).cloned()
+        {
+            tokio::spawn(async move {
+                if let Err(e) = processor.read_setup().await {
+                    tracing::warn!(service = %processor.id(), error = %e, "the worker's libraries could not be read again");
+                }
+            });
+        }
         if !took {
             return Ok(());
         }
@@ -612,7 +742,7 @@ mod tests {
                 Resend::WhenAbsent,
                 Resend::Never,
                 Resend::Never,
-                Resend::WhenAbsent,
+                Resend::Never,
                 Resend::WhenAbsent,
                 Resend::WhenAbsent
             ]

@@ -131,7 +131,7 @@ pub const ACT_RESENT: &str = "act_resent";
 pub struct Act {
     pub id: i64,
     pub integration: String,
-    /// The kind of integration it is for: `bridge`, `manager`.
+    /// The kind of integration it is for: `bridge`, `manager`, `worker`.
     pub kind: String,
     pub action: String,
     pub idempotency_key: String,
@@ -187,8 +187,13 @@ pub struct NewAct {
     pub kind: String,
     /// An action the integration's type declares: `send`.
     pub action: String,
-    /// What names the request: `api:<actor>:<key>`, `rule:<rule>:<file>:<claim>`.
+    /// What names the request: `api:<actor>:<key>`, `bucket:<actor>:<hash>:<bucket>`,
+    /// `rule:<rule>:<file>:<claim>`.
     pub key: String,
+    /// What the caller asked and what it targets: the request's identity, hashed. What the
+    /// route merely saw (names, the values before the change) stays out of it, in `request`
+    /// alone. `None`: the request is its own identity.
+    pub ask: Option<Value>,
     /// What holds while the act is pending, sending or unknown ([`HOLDING`]):
     /// `send:<integration>:<path>:<flow>`.
     pub open_key: Option<String>,
@@ -321,8 +326,12 @@ pub enum Delivered {
         class: String,
         result: Option<Value>,
     },
-    /// No clear answer: it may have taken place.
-    Unknown { error: String },
+    /// No clear answer: it may have taken place. `result` keeps what it is known to have done:
+    /// the steps of a change taken before the call that got no answer.
+    Unknown {
+        error: String,
+        result: Option<Value>,
+    },
 }
 
 /// What a read found.
@@ -334,6 +343,9 @@ pub enum Confirmation {
     NotYet,
     /// It did not take place.
     Absent,
+    /// The read saw it, other than asked: absent, in these words (`Stopped at 3`). An act that
+    /// fails at its last read fails in them.
+    Differs(String),
     /// The service said no, in its words: it fails at once. It is never sent again.
     Failed(String),
 }
@@ -404,12 +416,16 @@ pub fn api_key(actor: &str, given: &str) -> String {
 }
 
 /// A key of an act asked for without the caller's key: the request's hash and its 5 min bucket.
+/// An act of it that failed or was cancelled answers no repeat: the repeat is a new act.
 pub fn bucket_key(actor: &str, hash: &str, at: DateTime<Utc>) -> String {
     format!(
-        "api:{actor}:{hash}:{}",
+        "{BUCKET}{actor}:{hash}:{}",
         at.timestamp().div_euclid(BUCKET_SECS)
     )
 }
+
+/// What a bucket's key starts with.
+const BUCKET: &str = "bucket:";
 
 /// A value with every object's keys in order.
 fn canonical(v: &Value) -> Value {
@@ -547,10 +563,21 @@ impl Outbox {
     /// Enqueue an act in the caller's transaction: the row, the job of its send, the wake-up and
     /// the `act_requested` event. A key taken by an act of the same request is that act. One
     /// taken by an act of another request is refused. An open key another act holds is that act.
-    pub async fn enqueue(&self, tx: &mut JournalTx, new: NewAct) -> Result<Enqueued, EnqueueError> {
-        let hash = request_hash(&new.integration, &new.action, &new.request);
+    pub async fn enqueue(
+        &self,
+        tx: &mut JournalTx,
+        mut new: NewAct,
+    ) -> Result<Enqueued, EnqueueError> {
+        let hash = request_hash(
+            &new.integration,
+            &new.action,
+            new.ask.as_ref().unwrap_or(&new.request),
+        );
         // The act that holds the open key may settle between the insert and the read: once more.
-        for _ in 0..3 {
+        // A bucket's act that failed or was cancelled hands its key on: once more each time.
+        let mut tries = 0;
+        while tries < 3 {
+            tries += 1;
             if let Some(act) = store::insert(tx.conn(), &new, &hash).await? {
                 store::queue_send(tx.conn(), &act, 1).await?;
                 tx.append_one(self.event(ACT_REQUESTED, &act, &act.actor))
@@ -558,6 +585,11 @@ impl Outbox {
                 return Ok(Enqueued::New(act));
             }
             if let Some(act) = store::by_key(tx.conn(), &new.key).await? {
+                if new.key.starts_with(BUCKET) && (act.state == FAILED || act.state == CANCELLED) {
+                    new.key = format!("{}:{}", new.key, act.id);
+                    tries -= 1;
+                    continue;
+                }
                 return if act.request_hash == hash {
                     Ok(Enqueued::Same(act))
                 } else {
@@ -617,7 +649,9 @@ impl Outbox {
                 class,
                 result,
             } => (FAILED, result, Some(error), Some(class)),
-            Delivered::Unknown { error } => (UNKNOWN, None, Some(error), Some(UNKNOWN.to_string())),
+            Delivered::Unknown { error, result } => {
+                (UNKNOWN, result, Some(error), Some(UNKNOWN.to_string()))
+            }
         };
         let mut tx = self.journal.begin(&self.pool).await.map_err(db)?;
         let moved = store::moved(
@@ -726,8 +760,21 @@ impl Outbox {
         Ok("Unconfirmed: no answer recorded".to_string())
     }
 
-    /// The work of a read's job: the `read`th read after the act's `send`th send.
+    /// The work of a read's job: the `read`th read after the act's `send`th send, its waits
+    /// counted from the send's start.
     pub async fn confirm(&self, id: i64, send: i32, read: u32) -> Result<String, String> {
+        self.confirm_from(id, send, read, None).await
+    }
+
+    /// [`Outbox::confirm`] with its waits counted from `base`: the end of the send, as the read's
+    /// job carries it. `None`: from the send's start.
+    pub async fn confirm_from(
+        &self,
+        id: i64,
+        send: i32,
+        read: u32,
+        base: Option<DateTime<Utc>>,
+    ) -> Result<String, String> {
         let Some(act) = store::get(&self.pool, id).await.map_err(db)? else {
             return Ok("No such act".to_string());
         };
@@ -762,7 +809,7 @@ impl Outbox {
             Confirmation::Failed(why) => return self.fail_open(&act, &d, &why, REFUSED).await,
             _ => {}
         }
-        let since = act.sent_at.unwrap_or(act.created_at);
+        let since = base.unwrap_or(act.sent_at.unwrap_or(act.created_at));
         let elapsed = (Utc::now() - since).to_std().unwrap_or_default();
         let next = next_read(first, every, read);
         if read < READS && next <= window {
@@ -773,6 +820,7 @@ impl Outbox {
                 send,
                 read + 1,
                 next.saturating_sub(elapsed),
+                since,
             )
             .await
             .map_err(db)?;
@@ -792,6 +840,10 @@ impl Outbox {
                 let why = d.not_done(&act);
                 self.fail_open(&act, &d, &why, ABSENT).await
             }
+            (Confirmation::Differs(_), Resend::WhenAbsent) if act.attempts < SENDS => {
+                self.again(&act, &d).await
+            }
+            (Confirmation::Differs(why), _) => self.fail_open(&act, &d, &why, ABSENT).await,
             _ => Ok(format!(
                 "Not seen after {read} reads: it stays {}",
                 act.state
@@ -1011,10 +1063,11 @@ impl Outbox {
     }
 }
 
-/// Queue the first read after a send, for an act confirmed by a read.
+/// Queue the first read after a send, for an act confirmed by a read. The reads count from now:
+/// the end of the send.
 async fn first_read(conn: &mut PgConnection, act: &Act, plan: &Plan) -> Result<(), sqlx::Error> {
     if let Some((first, _, _)) = plan.confirm.reads() {
-        store::queue_read(conn, act, act.attempts, 1, first).await?;
+        store::queue_read(conn, act, act.attempts, 1, first, Utc::now()).await?;
     }
     Ok(())
 }
@@ -1071,11 +1124,13 @@ impl Handler for ConfirmJob {
         let id = payload_number(&cx, "act").ok_or_else(|| Failed::from("the job names no act"))?;
         let send = payload_number(&cx, "send").unwrap_or(1);
         let read = payload_number(&cx, "read").unwrap_or(1);
+        let base = payload_number(&cx, "base").and_then(DateTime::<Utc>::from_timestamp_millis);
         self.0
-            .confirm(
+            .confirm_from(
                 id,
                 i32::try_from(send).unwrap_or(1),
                 u32::try_from(read).unwrap_or(1),
+                base,
             )
             .await
             .map(Done::from)
