@@ -19,9 +19,18 @@
   /* What is asked of a download's manager: asked first, said in a toast, and the queue read again (the page sets
      reread). */
   let reread = () => {};
+  /* An act that outlasts the route's wait: followed until it rests, then answered as the route would. */
+  async function rested(r) {
+    if (r.status !== 202) return r;
+    MQ.toast('Sending', 'info');
+    const acts = Array.isArray(r.data?.acts) ? r.data.acts : [r.data];
+    const ends = await Promise.all(acts.map(a => MQ.follow(a?.id)));
+    const answers = ends.filter(Boolean).map(MQ.actAnswer);
+    return answers.find(x => !x.ok) || answers[0] || r;
+  }
   async function importAnyway(q, d) {
     if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;
-    const r = await MQ.send('POST', `/activity/queue/${encodeURIComponent(q.id)}/import`);
+    const r = await rested(await MQ.send('POST', `/activity/queue/${encodeURIComponent(q.id)}/import`));
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't import", 'bad'); return; }
     MQ.toast(`Import sent to ${q.manager || 'the manager'}`, 'ok');
     d?.close(); reread();
@@ -31,7 +40,7 @@
       ? await MQ.ask('Remove and blocklist this download?', 'Its release is not grabbed again', 'Remove and blocklist', { danger: true })
       : await MQ.ask('Remove this download?', 'Removes it from the queue and the download client', 'Remove', { danger: true });
     if (!asked) return;
-    const r = await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}`);
+    const r = await rested(await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}`));
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't remove", 'bad'); return; }
     MQ.toast(blocklist ? 'Removed and blocklisted' : 'Removed', 'ok');
     d?.close(); reread();
@@ -158,7 +167,7 @@
     const items = rows.filter(w => w.title?.id && !notOut(w)).map(w => (w.episode ? { title: w.title.id, season: w.episode.season, episode: w.episode.number } : { title: w.title.id }));
     if (!items.length) return;
     if (items.length > 50) { MQ.toast('At most 50 at a time', 'warn'); return; }
-    const r = await MQ.send('POST', '/search', { items });
+    const r = await rested(await MQ.send('POST', '/search', { items }));
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return; }
     MQ.toast(`Search sent for ${MQ.plural(items.length, rows[0].kind === 'show' ? 'episode' : 'movie')}`, 'ok');
   }

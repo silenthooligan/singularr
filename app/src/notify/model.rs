@@ -696,6 +696,9 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
             }
         }
         "act_unknown" | "act_failed" => {
+            if let Some(label) = text(body, "label") {
+                out.push(Fact::new("Action", label));
+            }
             if let Some(flow) = text(body, "flow_label").or_else(|| text(body, "flow")) {
                 out.push(Fact::new("Flow", flow));
             }

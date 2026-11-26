@@ -461,6 +461,35 @@ fn every_kind() -> Vec<Event> {
     ]
 }
 
+/// A manager's act reads by its label: what it does, then why it failed.
+#[test]
+fn a_manager_s_act_reads_by_what_it_does() {
+    let names = names();
+    let act = |kind: &str, state: &str, error: Option<&str>| {
+        let mut b = json!({"act": 12, "integration": "radarr", "action": "grab", "state": state,
+                           "title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396,
+                           "manager": "radarr", "manager_name": "Radarr HD",
+                           "label": "Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP",
+                           "release": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP"});
+        if let Some(e) = error {
+            b["error"] = json!(e);
+        }
+        journal_event(&ev(kind, "title", "7", "user:owner@example.org", b), &names).summary
+    };
+    assert_eq!(
+        act("act_unknown", "unknown", Some("No clear answer")),
+        "No clear answer from Radarr HD: Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP"
+    );
+    assert_eq!(
+        act("act_failed", "failed", Some("Not in queue")),
+        "Failed on Radarr HD: Not in queue"
+    );
+    assert_eq!(
+        act("act_confirmed", "confirmed", None),
+        "Confirmed by Radarr HD: Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP"
+    );
+}
+
 #[test]
 fn what_the_owner_asked_of_a_manager_reads_in_words() {
     let names = names();

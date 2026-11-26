@@ -1162,7 +1162,7 @@ pub const SEND_WAIT: Duration = Duration::from_secs(30);
 pub const READ_WAIT: Duration = Duration::from_secs(5);
 
 /// A problem document with a code of its own, to name an act on.
-fn titled(
+pub(super) fn titled(
     status: StatusCode,
     code: &str,
     title: &str,

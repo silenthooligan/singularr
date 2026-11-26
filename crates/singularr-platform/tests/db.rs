@@ -1844,6 +1844,96 @@ async fn a_marker_keeps_its_value() {
     t.drop_db().await;
 }
 
+/// A handler that holds the jobs of one integration until it is let go and ends the others at
+/// once. It notes how many of the held integration's jobs ran at once at most. It keeps the
+/// names of the jobs it ended, in order.
+struct Gate {
+    held: &'static str,
+    open: tokio::sync::watch::Receiver<bool>,
+    running: AtomicUsize,
+    most: AtomicUsize,
+    ended: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Handler for Gate {
+    async fn run(&self, cx: Cx) -> Result<Done, Failed> {
+        let name = cx.job.payload["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if cx.job.integration.as_deref() == Some(self.held) {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            let mut open = self.open.clone();
+            while !*open.borrow() {
+                if open.changed().await.is_err() {
+                    break;
+                }
+            }
+            self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.ended.lock().unwrap().push(name);
+        Ok(Done::from("ended"))
+    }
+}
+
+/// On a queue with a limit per integration, a slow integration holds that many workers at most:
+/// the jobs of the others run meanwhile. Its next job waits for its first.
+#[tokio::test]
+async fn a_slow_integration_holds_one_worker_of_a_queue_with_a_limit() {
+    let Some(t) = TestDb::new("runtime_fair").await else {
+        return;
+    };
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let handler = Arc::new(Gate {
+        held: "slow",
+        open: gate,
+        running: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        ended: Mutex::new(Vec::new()),
+    });
+    for (name, integration) in [
+        ("slow-1", "slow"),
+        ("slow-2", "slow"),
+        ("fast-1", "fast"),
+        ("fast-2", "fast"),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (kind, queue, integration, payload)
+             VALUES ('gate', 'fair', $1, jsonb_build_object('name', $2::text))",
+        )
+        .bind(integration)
+        .bind(name)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
+    let running = Runtime::new(t.pool.clone(), quick())
+        .handle("gate", handler.clone())
+        .workers("fair", 2)
+        .per_integration("fair", 1)
+        .start();
+    let ended = || handler.ended.lock().unwrap().clone();
+    assert!(
+        until(Duration::from_secs(10), || ended().len() == 2).await,
+        "the other integration's jobs ran: {:?}",
+        ended()
+    );
+    assert_eq!(ended(), vec!["fast-1", "fast-2"]);
+    let held: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM jobs WHERE integration = 'slow' ORDER BY id")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(held, vec!["running", "queued"], "its second job waits");
+    open.send(true).unwrap();
+    assert!(until(Duration::from_secs(10), || ended().len() == 4).await);
+    assert_eq!(handler.most.load(Ordering::SeqCst), 1, "one at a time");
+    running.stop().await;
+    t.drop_db().await;
+}
+
 /// The act outbox over its tables. Each test sets the answers of its delivery.
 mod outbox_tests {
     use super::*;

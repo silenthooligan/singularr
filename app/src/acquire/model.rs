@@ -223,6 +223,8 @@ pub struct ActAnswer {
     pub detail: String,
     /// The id of the command the manager queued, when it queued one.
     pub command: Option<i64>,
+    /// The act of the outbox it is (`GET /api/v1/acts/{id}`).
+    pub act_id: i64,
 }
 
 /// `POST /api/v1/search`: what each manager was asked.

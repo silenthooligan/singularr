@@ -73,8 +73,15 @@
 
   async function grab(t, btn, list) {
     btn.disabled = true;
-    const r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, { guid: btn.dataset.grab, indexerId: Number(btn.dataset.indexer) });
-    if (!r.ok) { btn.disabled = false; MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return; }
+    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, { guid: btn.dataset.grab, indexerId: Number(btn.dataset.indexer) });
+    /* The manager has not answered within the wait: the row follows the act until it rests. */
+    if (r.status === 202) {
+      btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
+      const act = await MQ.follow(r.data?.id, { alive: () => btn.isConnected });
+      if (!act) return;
+      r = MQ.actAnswer(act);
+    }
+    if (!r.ok) { btn.disabled = false; btn.innerHTML = String(html`${icon('download', 'mq-icon--sm')}Grab`); MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return; }
     btn.replaceWith(MQ.el(html`<span class="mq-badge" data-tone="info">Grabbed</span>`));
     MQ.toast(`Grab sent to ${list.manager?.name || nameOf(r.data?.manager)}`, 'ok');
   }
@@ -127,7 +134,14 @@
   /** Ask the title's manager to search: {} for a movie or a whole show, {season} or {season, episodes} for a show.
       Says what came of it in a toast. Resolves true when the manager took it. */
   async function search(t, body = {}) {
-    const r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/search`, body);
+    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/search`, body);
+    /* The manager has not answered within the wait: the act is followed until it rests. */
+    if (r.status === 202) {
+      MQ.toast('Sending', 'info');
+      const act = await MQ.follow(r.data?.id);
+      if (!act) return false;
+      r = MQ.actAnswer(act);
+    }
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return false; }
     MQ.toast(`Search sent to ${nameOf(r.data?.manager)}`, 'ok');
     return true;

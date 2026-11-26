@@ -47,6 +47,9 @@ pub const CONFIRM_KIND: &str = "act.confirm";
 pub const QUEUE: &str = "acts";
 /// The workers of the `acts` queue (section 4.2).
 pub const WORKERS: usize = 2;
+/// The jobs of one integration that run on the `acts` queue at once at most: a slow or silent
+/// service holds one worker. The others keep sending the acts of the rest.
+pub const PER_INTEGRATION: usize = 1;
 /// Reads after a send, at most (section 4.4).
 pub const READS: u32 = 6;
 /// Sends of an act at most, for an action sent again when a read proves it absent.
@@ -293,6 +296,12 @@ pub trait Deliver: Send + Sync + 'static {
     /// Words for its events, merged into each event's body: what the act is about.
     fn words(&self, _act: &Act) -> Map<String, Value> {
         Map::new()
+    }
+
+    /// Why an act a read proved absent at its last read did not take place: its error when it
+    /// fails then, a label such as `Not in queue`.
+    fn not_done(&self, _act: &Act) -> String {
+        "Not done".to_string()
     }
 
     /// A change of its state, in the transaction that makes it.
@@ -684,7 +693,10 @@ impl Outbox {
             (Confirmation::Absent, Resend::WhenAbsent) if act.attempts < SENDS => {
                 self.again(&act, &d).await
             }
-            (Confirmation::Absent, _) => self.fail_open(&act, &d, "Not done", ABSENT).await,
+            (Confirmation::Absent, _) => {
+                let why = d.not_done(&act);
+                self.fail_open(&act, &d, &why, ABSENT).await
+            }
             _ => Ok(format!(
                 "Not seen after {read} reads: it stays {}",
                 act.state

@@ -185,21 +185,6 @@
   }
 
   /* ------------------------------------------------------------- the hand-off */
-  /** A send's act read every 2 s until it rests: confirmed, unconfirmed, failed or cancelled. A sent act is read
-      three more times for the read that stores its run. Null once `el` leaves the page. */
-  async function follow(id, el) {
-    if (id == null) return null;
-    let sent = 0;
-    for (;;) {
-      await new Promise(go => setTimeout(go, 2000));
-      if (!el.isConnected) return null;
-      const act = await MQ.api(`/acts/${encodeURIComponent(id)}`);
-      if (!act || act.state === 'pending' || act.state === 'sending') continue;
-      if (act.state === 'sent' && sent++ < 3) continue;
-      return act;
-    }
-  }
-
   /** What the send route answers for an act at rest, in its shape ({ok, status, data}): the answer the dialog
       shows. A file the service took brings its run once a read stored it. */
   async function answerOf(act, service) {
@@ -309,7 +294,8 @@
       if (r.status === 202) {
         cached = null;
         $('#proc-error', dlg.el).innerHTML = String(MQ.callout('Sending', '', 'info'));
-        const act = await follow(r.data?.id, dlg.el);
+        /* A sent act is read three more times for the read that stores its run. */
+        const act = await MQ.follow(r.data?.id, { alive: () => dlg.el.isConnected, settle: 3 });
         if (!act) return;
         $('#proc-error', dlg.el).innerHTML = '';
         r = await answerOf(act, svcName);

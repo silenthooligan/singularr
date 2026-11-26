@@ -529,7 +529,11 @@ fn act_words(b: &Value) -> String {
     match (flow, text(b, "file")) {
         (Some(flow), Some(file)) => format!("{flow} for {file}"),
         (None, Some(file)) => file.to_string(),
-        _ => text(b, "action").unwrap_or("an act").to_string(),
+        // A manager's act says what it does: `Grab of Damsel.2024.1080p.WEB-DL`.
+        _ => text(b, "label")
+            .or_else(|| text(b, "action"))
+            .unwrap_or("an act")
+            .to_string(),
     }
 }
 

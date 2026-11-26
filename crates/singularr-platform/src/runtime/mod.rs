@@ -492,6 +492,8 @@ pub struct Runtime {
     me: String,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     queues: BTreeMap<String, usize>,
+    /// The queues whose jobs of one integration run so many at once at most.
+    per_integration: BTreeMap<String, usize>,
     timing: Timing,
 }
 
@@ -500,6 +502,7 @@ struct Shared {
     pool: PgPool,
     me: String,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
+    per_integration: BTreeMap<String, usize>,
     timing: Timing,
     tick: Notify,
     queues: BTreeMap<String, Notify>,
@@ -539,6 +542,7 @@ impl Runtime {
             me: uuid::Uuid::new_v4().to_string(),
             handlers: BTreeMap::new(),
             queues: BTreeMap::new(),
+            per_integration: BTreeMap::new(),
             timing,
         }
     }
@@ -559,6 +563,14 @@ impl Runtime {
     /// default 2.
     pub fn workers(mut self, queue: &str, n: usize) -> Runtime {
         self.queues.insert(queue.to_string(), n.max(1));
+        self
+    }
+
+    /// At most `n` jobs of one integration run at once on this queue, in every process: one slow
+    /// integration holds that many of the queue's workers at most. A job of no integration counts
+    /// toward no limit.
+    pub fn per_integration(mut self, queue: &str, n: usize) -> Runtime {
+        self.per_integration.insert(queue.to_string(), n.max(1));
         self
     }
 
@@ -584,6 +596,7 @@ impl Runtime {
             pool: self.pool,
             me: self.me,
             handlers: self.handlers,
+            per_integration: self.per_integration,
             timing: self.timing,
             tick: Notify::new(),
             queues: self
@@ -877,9 +890,10 @@ async fn work(shared: Arc<Shared>, queue: String, i: usize, mut stop: watch::Rec
     let Some(wake) = shared.queues.get(&queue) else {
         return;
     };
+    let limit = shared.per_integration.get(&queue).copied();
     while !stopped(&stop) {
         let asked = Instant::now();
-        match store::claim(&shared.pool, &queue, &locker, shared.timing.lease).await {
+        match store::claim(&shared.pool, &queue, &locker, shared.timing.lease, limit).await {
             Ok(Some(claimed)) => run(&shared, &locker, claimed, asked).await,
             Ok(None) => pause(wake, shared.timing.poll, &mut stop).await,
             Err(e) => {

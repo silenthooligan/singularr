@@ -29,8 +29,8 @@ use super::model::ArrParse;
 use super::{
     ArrNaming, CalendarEntry, EngineError, EngineInfo, EpisodeRef, FormatBook, FormatChanges,
     FoundRelease, GrabPage, HistoryEntry, ImportFile, ImportMode, KnownFormats, LibraryEngine,
-    ManagerAct, ManagerActed, ManagerEpisode, QueueEntry, QueueItem, ReleaseScope, WantedEntry,
-    WantedPage,
+    ManagerAct, ManagerActed, ManagerCommand, ManagerEpisode, QueueEntry, QueueItem, ReleaseScope,
+    WantedEntry, WantedPage,
 };
 use crate::catalog::ingest::{EngineRef, FileFacts, SeasonFacts, TitleFacts};
 use crate::catalog::model::{TitleAbout, TitleKind};
@@ -273,6 +273,31 @@ impl ArrClient {
         Ok(ManagerActed::Done { command })
     }
 
+    /// One command the manager queued, read now. `None` for one it does not know: a 404.
+    async fn command(&self, id: i64) -> Result<Option<ManagerCommand>, EngineError> {
+        let url = format!("{}{COMMAND_PATH}/{id}", self.base);
+        let res = self
+            .out
+            .send(OutRequest::get(&url).header("X-Api-Key", self.api_key.clone()))
+            .await?;
+        if res.status == 404 {
+            return Ok(None);
+        }
+        expect_ok(&url, &res)?;
+        let raw: RawCommand =
+            serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
+                engine: self.engine.id.clone(),
+                what: "command",
+                message: e.to_string(),
+            })?;
+        Ok(Some(ManagerCommand {
+            id: raw.id.unwrap_or(id),
+            name: raw.name.unwrap_or_default(),
+            status: raw.status.unwrap_or_default().to_ascii_lowercase(),
+            message: raw.message.filter(|m| !m.trim().is_empty()),
+        }))
+    }
+
     async fn grabs(&self, page: u32, page_size: u32) -> Result<GrabPage, EngineError> {
         let raw: RawHistoryPage = self
             .get(
@@ -497,6 +522,16 @@ struct RawFile {
     custom_format_score: Option<i32>,
     media_info: Option<serde_json::Value>,
     original_file_path: Option<String>,
+}
+
+/// A command as `/api/v3/command/{id}` answers it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommand {
+    id: Option<i64>,
+    name: Option<String>,
+    status: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1757,6 +1792,20 @@ impl LibraryEngine for Radarr {
         Ok(Vec::new())
     }
 
+    async fn title_files(&self, engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
+        Ok(self
+            .client
+            .movie_files(&[engine_title_id])
+            .await?
+            .into_values()
+            .map(|f| file_facts(f, true))
+            .collect())
+    }
+
+    async fn command(&self, id: i64) -> Result<Option<ManagerCommand>, EngineError> {
+        self.client.command(id).await
+    }
+
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
         self.client.queue("includeUnknownMovieItems").await
     }
@@ -1935,6 +1984,14 @@ impl LibraryEngine for Sonarr {
 
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
         self.0.queue("includeUnknownSeriesItems").await
+    }
+
+    async fn title_files(&self, engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
+        self.files(engine_title_id).await
+    }
+
+    async fn command(&self, id: i64) -> Result<Option<ManagerCommand>, EngineError> {
+        self.0.command(id).await
     }
 
     async fn grabs(&self, page: u32, page_size: u32) -> Result<GrabPage, EngineError> {

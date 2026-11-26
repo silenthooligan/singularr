@@ -592,6 +592,33 @@
     let box = $('.mq-toasts'); if (!box) { box = MQ.el('<div class="mq-toasts" role="status"></div>'); doc.body.append(box); }
     const t = MQ.el(html`<div class="mq-toast" data-tone="${tone}"><span>${text}</span></div>`); box.append(t); setTimeout(() => t.remove(), 4200);
   };
+  /** An act of the outbox read every 2 s until it rests: sent, confirmed, unconfirmed, failed or cancelled. A sent act
+      is read `settle` more times, for the read that confirms it. `alive` ends the reads when it turns false: a closed
+      dialog. Null then, or after 15 min. */
+  MQ.follow = async (id, { alive = () => true, settle = 0 } = {}) => {
+    if (id == null) return null;
+    const end = Date.now() + 15 * 60000;
+    let sent = 0;
+    while (Date.now() < end) {
+      await new Promise(go => setTimeout(go, 2000));
+      if (!alive()) return null;
+      const act = await api(`/acts/${encodeURIComponent(id)}`);
+      if (!act || act.state === 'pending' || act.state === 'sending') continue;
+      if (act.state === 'sent' && sent++ < settle) continue;
+      return act;
+    }
+    return null;
+  };
+  /** What a manager's route answers for an act at rest, in its shape ({ok, status, data}): the answer a page shows
+      when it followed the act past the route's wait. */
+  MQ.actAnswer = act => {
+    const name = (MQ.workspace?.integrations || []).find(i => i.id === act.integration)?.name || act.integration;
+    if (act.state === 'sent' || act.state === 'confirmed') return { ok: true, status: 200, data: { act_id: act.id, manager: act.integration, command: act.result?.command ?? null } };
+    if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${name} gave no clear answer and may have taken it.` } };
+    if (act.state === 'cancelled') return { ok: false, status: 409, data: { act: act.id, detail: 'Cancelled' } };
+    const status = { access: 403, refused: 422, not_offered: 409, sync_off: 409 }[act.errorClass] || 502;
+    return { ok: false, status, data: { act: act.id, detail: act.errorClass === 'refused' ? `${name} refused: ${act.error || ''}`.replace(/: $/, '.') : act.error || '' } };
+  };
   /** The owner's word that an unconfirmed send never reached the service: its file is free again, for the
       rules and for a new send. `done` runs once it is marked. */
   MQ.notSent = (act, done) => {

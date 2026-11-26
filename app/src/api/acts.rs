@@ -104,6 +104,12 @@ pub struct ActView {
     pub settled_at: Option<DateTime<Utc>>,
 }
 
+/// The acts of one ask as they stand: a search from the wanted list makes one per manager.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct ActList {
+    pub acts: Vec<ActView>,
+}
+
 impl ActView {
     pub fn of(a: &Act) -> ActView {
         ActView {
@@ -141,14 +147,26 @@ pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
         outbox::store::to_look_at(&state.pool, super::processing::SEND_WAIT, since, LOOK_MAX)
             .await?;
     let outbox = state.outbox();
-    Ok(acts.iter().map(|a| item(&outbox, a)).collect())
+    Ok(acts
+        .iter()
+        .map(|a| {
+            let name = state
+                .config
+                .integration(&a.integration)
+                .map_or(a.integration.as_str(), |i| i.name.as_str());
+            item(&outbox, a, name)
+        })
+        .collect())
 }
 
-/// One act as an item of the attention list: its title's name with the episode, else its file's.
-fn item(outbox: &Outbox, act: &Act) -> Attention {
+/// One act as an item of the attention list: its title's name with the episode, else its file's,
+/// its download's or its integration's name. What it does is its delivery's label (`Grab of
+/// Damsel.2024.1080p.WEB-DL`), else a send's flow.
+fn item(outbox: &Outbox, act: &Act, integration: &str) -> Attention {
     let words = outbox.words(act);
     let text = |key: &str| words.get(key).and_then(Value::as_str);
-    let what = text("flow_label")
+    let what = text("label")
+        .or_else(|| text("flow_label"))
         .or_else(|| text("flow"))
         .unwrap_or(act.action.as_str())
         .to_string();
@@ -159,7 +177,10 @@ fn item(outbox: &Outbox, act: &Act) -> Attention {
     let title = match (text("title"), episode) {
         (Some(t), Some((season, episode))) => format!("{t} S{season:02} E{episode:02}"),
         (Some(t), None) => t.to_string(),
-        (None, _) => text("file").unwrap_or(act.integration.as_str()).to_string(),
+        (None, _) => text("file")
+            .or_else(|| text("download"))
+            .unwrap_or(integration)
+            .to_string(),
     };
     let page = text("kind")
         .and_then(|kind| labels::title_id(kind, words.get("tmdb_id").and_then(Value::as_i64)));

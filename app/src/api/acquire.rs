@@ -2,27 +2,37 @@
 //! (`crate::acquire`).
 //!
 //! Every route is the owner's alone. The interactive search is a read and answers under read
-//! access too; every other route is an act: 403 `singularr.not_allowed` while Singularr may only
-//! read the manager, before anything is asked of it, and a journal event naming the title and
-//! the release once the manager took it. A second search of a title while one runs answers 409
-//! `singularr.busy`. `core::outbound` holds the same line on the way out, each act in the one
-//! form the arr adapter declares.
+//! access too; every other route is an act of the outbox: 403 `singularr.not_allowed` while
+//! Singularr may only read the manager, before anything is asked of it. A second search of a
+//! title while one is asked answers 409 `singularr.busy`. An act's key is the caller's
+//! `Idempotency-Key` header, else the request's hash and its 5 min bucket. A worker of the acts
+//! queue sends it once; the route waits for it as long as a slow manager takes at most. The
+//! answers are those of the manager's word, each naming the act: 200 once the manager took it,
+//! a problem when it did not or gave no clear answer (504), 202 with the act while it is still on
+//! its way (`GET /api/v1/acts/{id}`). `core::outbound` holds the line on the way out, each act in
+//! the one form the arr adapter declares.
 
-use super::processing::{SYNC_OFF, not_allowed, problem};
+use super::acts::{ActList, ActView, IDEMPOTENCY_KEY, key_of, mismatch};
+use super::processing::{SEND_WAIT, SYNC_OFF, not_allowed, problem, titled};
 use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
+use crate::acquire::acts as manager_acts;
 use crate::acquire::model::{ActAnswer, ReleaseList, SearchManyAnswer};
-use crate::acquire::service::{AcquireError, Asker, WantedItem};
+use crate::acquire::service::{AcquireError, Ask, Asker, WantedItem};
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
+use crate::core::outbox::{self, Act, EnqueueError};
 use crate::core::schema::ProblemDoc;
+use crate::engines::access::read_only_words;
 use crate::policy::ActivePolicy;
+use crate::processing::sends::NO_SYNC;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
+use std::time::Duration;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 /// `GET .../releases`: a show's season, and one episode of it.
@@ -124,7 +134,6 @@ fn not_the_owner(state: &AppState, caller: &Caller) -> Option<Response> {
 fn asker<'a>(state: &'a AppState, policy: &'a ActivePolicy, actor: &'a str) -> Asker<'a> {
     Asker {
         pool: &state.pool,
-        journal: &state.journal,
         engines: &state.engines,
         config: &state.config,
         policy,
@@ -142,6 +151,165 @@ fn answer<T: serde::Serialize>(result: Result<T, AcquireError>) -> Response {
 /// A queue row's download: `q-<hash>`, or the hash.
 fn hash_of(id: &str) -> &str {
     id.strip_prefix("q-").unwrap_or(id)
+}
+
+/// What the acts of one ask came to after the wait.
+enum Settled {
+    /// The manager took every one: the answers, each with its act's id and command.
+    Taken(Vec<ActAnswer>),
+    /// One or more are still on their way: the acts as they stand.
+    OnItsWay(Vec<Act>),
+}
+
+/// The answer that ends a settle early: boxed, the answer being large.
+fn failed(e: sqlx::Error) -> Box<Response> {
+    Box::new(AppError::from(e).into_response())
+}
+
+/// Enqueue the acts of one ask in one transaction and wait for them to rest, as long as a slow
+/// manager takes at most. An act's key is the caller's `Idempotency-Key` (with the manager's id
+/// when one ask makes several acts), else the request's hash and its 5 min bucket. An ask of an
+/// act whose open key holds is that act. A failure answers first, then an act on its way.
+async fn settle(
+    state: &AppState,
+    headers: &HeaderMap,
+    actor: &str,
+    asks: Vec<Ask>,
+) -> Result<Settled, Box<Response>> {
+    let many = asks.len() > 1 && headers.contains_key(IDEMPOTENCY_KEY);
+    let outbox = state.outbox();
+    let mut tx = state.journal.begin(&state.pool).await.map_err(failed)?;
+    let mut ids = Vec::new();
+    for ask in &asks {
+        let mut act = ask.act.clone();
+        let hash = outbox::request_hash(&act.integration, &act.action, &act.request);
+        let key = key_of(headers, actor, &hash).map_err(|e| Box::new(e.into_response()))?;
+        act.key = if many {
+            format!("{key}:{}", act.integration)
+        } else {
+            key
+        };
+        match outbox.enqueue(&mut tx, act).await {
+            Ok(enqueued) => ids.push(enqueued.act().id),
+            Err(EnqueueError::Mismatch(found)) => return Err(Box::new(mismatch(&found))),
+            Err(EnqueueError::Db(e)) => return Err(failed(e)),
+        }
+    }
+    tx.commit().await.map_err(failed)?;
+    let waits = ids
+        .iter()
+        .map(|id| outbox::rested(&state.pool, *id, Duration::ZERO, SEND_WAIT));
+    let mut acts = Vec::new();
+    for (id, rested) in ids.iter().zip(futures::future::join_all(waits).await) {
+        acts.push(rested.map_err(failed)?.ok_or_else(|| {
+            Box::new(AppError::Internal(format!("act {id} is gone")).into_response())
+        })?);
+    }
+    let taken = |a: &Act| a.state == outbox::SENT || a.state == outbox::CONFIRMED;
+    if let Some(act) = acts.iter().find(|a| a.rests() && !taken(a)) {
+        return Err(Box::new(not_taken(state, act)));
+    }
+    if acts.iter().any(|a| !a.rests()) {
+        return Ok(Settled::OnItsWay(acts));
+    }
+    Ok(Settled::Taken(
+        asks.into_iter()
+            .zip(&acts)
+            .map(|(ask, act)| ActAnswer {
+                command: manager_acts::command_of(act),
+                act_id: act.id,
+                ..ask.answer
+            })
+            .collect(),
+    ))
+}
+
+/// The answer for an act the manager did not take or took without a clear answer: the problem of
+/// each way it ends, naming the act.
+fn not_taken(state: &AppState, act: &Act) -> Response {
+    let name = state
+        .config
+        .integration(&act.integration)
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| act.integration.clone());
+    let error = act.error.clone().unwrap_or_default();
+    let p = match (act.state.as_str(), act.error_class.as_deref().unwrap_or("")) {
+        // The manager may have taken it: the words invite no second ask.
+        (outbox::UNKNOWN, _) => titled(
+            StatusCode::GATEWAY_TIMEOUT,
+            "singularr.unconfirmed",
+            "Unconfirmed",
+            format!("{name} gave no clear answer and may have taken it."),
+        ),
+        (outbox::CANCELLED, _) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Cancelled",
+            "The act was cancelled.",
+        ),
+        // The access was taken back while the act waited.
+        (_, outbox::ACCESS) => titled(
+            StatusCode::FORBIDDEN,
+            "singularr.not_allowed",
+            "Not allowed",
+            read_only_words(
+                state.engines.access.of(&act.integration).label(&act.action),
+                &name,
+            ),
+        ),
+        (_, NO_SYNC) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not asked",
+            format!("{SYNC_OFF}."),
+        ),
+        (_, manager_acts::NOT_OFFERED) => titled(
+            StatusCode::CONFLICT,
+            "singularr.not_offered",
+            "Not offered",
+            format!("Not supported by {name}."),
+        ),
+        (_, manager_acts::REFUSED) => titled(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "singularr.refused",
+            "Refused",
+            if error.is_empty() || error == "Refused" {
+                format!("{name} refused.")
+            } else {
+                format!("{name} refused: {error}")
+            },
+        ),
+        // A read proved it did not take place: the same request asked again is that act.
+        (_, outbox::ABSENT) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not done",
+            format!("{name}: {error}."),
+        ),
+        (_, outbox::SUPERSEDED) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Superseded",
+            "Replaced by a newer request.",
+        ),
+        (_, outbox::UNAVAILABLE) => {
+            AppError::not_found(format!("{name} is not configured.")).problem()
+        }
+        _ => AppError::Upstream(format!("Could not reach {name}: {error}")).problem(),
+    };
+    p.with_act(act.id).into_response()
+}
+
+/// One ask's act, enqueued and waited for: 200 with what the manager took, a problem naming the
+/// act or 202 with the act while it is on its way.
+async fn answer_one(state: &AppState, headers: &HeaderMap, actor: &str, ask: Ask) -> Response {
+    match settle(state, headers, actor, vec![ask]).await {
+        Ok(Settled::Taken(mut answers)) => Json(answers.remove(0)).into_response(),
+        Ok(Settled::OnItsWay(acts)) => {
+            (StatusCode::ACCEPTED, Json(ActView::of(&acts[0]))).into_response()
+        }
+        Err(r) => *r,
+    }
 }
 
 /// The manager's interactive search for a title: every release its indexers offer for the
@@ -177,18 +345,26 @@ async fn title_releases(
 }
 
 /// Grab a release the last search of the title found (kept 30 minutes), by its guid and its
-/// indexer. The owner alone, while the manager's `grab` has write access.
+/// indexer: an act of the outbox, sent once, confirmed when the manager's queue or history shows
+/// the grab. A second ask of the release while its act is unconfirmed is that act. The owner
+/// alone, while the manager's `grab` has write access.
 #[utoipa::path(post, path = "/api/v1/titles/{id}/grab", tag = "acquire",
-    params(("id" = String, Path, description = "The title's id")),
+    params(("id" = String, Path, description = "The title's id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same grab. 1 to 255 visible ASCII characters")),
     request_body = GrabRequest,
-    responses((status = 200, body = ActAnswer), (status = 400, body = ProblemDoc),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The manager has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = ActView),
+        (status = 400, body = ProblemDoc),
         (status = 403, description = "Not the owner; or `singularr.not_allowed`: the manager is read-only", body = ProblemDoc),
         (status = 404, description = "Not in the last search", body = ProblemDoc),
-        (status = 422, description = "`singularr.refused`: the manager said no", body = ProblemDoc),
-        (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 422, description = "`singularr.refused`: the manager said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer; the manager may have taken it", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn title_grab(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<GrabRequest>,
 ) -> Response {
@@ -198,28 +374,37 @@ async fn title_grab(
     let policy = state.policy.current();
     let actor = caller.actor();
     let ask = asker(&state, &policy, &actor);
-    answer(
-        async {
-            let t = ask.target(&id).await?;
-            ask.grab(&t, body.guid.trim(), body.indexer_id).await
-        }
-        .await,
-    )
+    let made = async {
+        let t = ask.target(&id).await?;
+        ask.grab(&t, body.guid.trim(), body.indexer_id)
+    }
+    .await;
+    match made {
+        Ok(one) => answer_one(&state, &headers, &actor, one).await,
+        Err(e) => refused(e),
+    }
 }
 
 /// Ask the manager to search for the title: the movie; a whole show, one season (`season`) or
-/// episodes of a season (`season` and `episodes`). The owner alone, while the manager's
-/// `search` has write access.
+/// episodes of a season (`season` and `episodes`). An act of the outbox, confirmed when its
+/// command completed, sent again when the manager no longer knows it. The owner alone, while the
+/// manager's `search` has write access.
 #[utoipa::path(post, path = "/api/v1/titles/{id}/search", tag = "acquire",
-    params(("id" = String, Path, description = "The title's id")),
+    params(("id" = String, Path, description = "The title's id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same search")),
     request_body = SearchRequest,
-    responses((status = 200, body = ActAnswer), (status = 400, body = ProblemDoc),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The manager has not answered within 30 s: the act goes on", body = ActView),
+        (status = 400, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: a search of the title runs now", body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn title_search(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<SearchRequest>,
 ) -> Response {
@@ -229,26 +414,36 @@ async fn title_search(
     let policy = state.policy.current();
     let actor = caller.actor();
     let ask = asker(&state, &policy, &actor);
-    answer(
-        async {
-            let t = ask.target(&id).await?;
-            ask.search(&t, body.season, &body.episodes).await
-        }
-        .await,
-    )
+    let made = async {
+        let t = ask.target(&id).await?;
+        ask.search(&t, body.season, &body.episodes).await
+    }
+    .await;
+    match made {
+        // The hold keeps a second search of the title out until the act is answered.
+        Ok((one, _hold)) => answer_one(&state, &headers, &actor, one).await,
+        Err(e) => refused(e),
+    }
 }
 
 /// Import a download its manager refused, as it is: the files its manual import offers, in the
-/// import mode its download client allows. The owner alone, while `import` has write access
-/// on the manager that owns the download.
+/// import mode its download client allows. An act of the outbox, confirmed when its command
+/// completed and the title holds the file. The owner alone, while `import` has write access on
+/// the manager that owns the download.
 #[utoipa::path(post, path = "/api/v1/activity/queue/{id}/import", tag = "acquire",
-    params(("id" = String, Path, description = "The queue row's id: `q-<hash>`")),
-    responses((status = 200, body = ActAnswer), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+    params(("id" = String, Path, description = "The queue row's id: `q-<hash>`"),
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same import")),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The manager has not answered within 30 s: the act goes on", body = ActView),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.not_offered`: no file to import", body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn queue_import(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> Response {
     if let Some(r) = not_the_owner(&state, &caller) {
@@ -256,19 +451,29 @@ async fn queue_import(
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    answer(asker(&state, &policy, &actor).import(hash_of(&id)).await)
+    match asker(&state, &policy, &actor).import(hash_of(&id)).await {
+        Ok(one) => answer_one(&state, &headers, &actor, one).await,
+        Err(e) => refused(e),
+    }
 }
 
 /// Take a download out of its manager's queue and the download client; with `blocklist=true`
-/// its release is not grabbed again. The owner alone, while `remove` has write access on the
-/// manager that owns the download.
+/// its release is not grabbed again. An act of the outbox, confirmed when the queue no longer
+/// lists the entry, sent again while it does. The owner alone, while `remove` has write access
+/// on the manager that owns the download.
 #[utoipa::path(delete, path = "/api/v1/activity/queue/{id}", tag = "acquire",
-    params(("id" = String, Path, description = "The queue row's id: `q-<hash>`"), RemoveQuery),
-    responses((status = 200, body = ActAnswer), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    params(("id" = String, Path, description = "The queue row's id: `q-<hash>`"), RemoveQuery,
+        ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same removal")),
+    responses((status = 200, body = ActAnswer),
+        (status = 202, description = "The manager has not answered within 30 s: the act goes on", body = ActView),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn queue_remove(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<RemoveQuery>,
 ) -> Response {
@@ -277,25 +482,34 @@ async fn queue_remove(
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    answer(
-        asker(&state, &policy, &actor)
-            .remove(hash_of(&id), q.blocklist.unwrap_or(false))
-            .await,
-    )
+    match asker(&state, &policy, &actor)
+        .remove(hash_of(&id), q.blocklist.unwrap_or(false))
+        .await
+    {
+        Ok(one) => answer_one(&state, &headers, &actor, one).await,
+        Err(e) => refused(e),
+    }
 }
 
 /// Search for titles of the wanted list: movies, and single episodes of shows (`season` and
-/// `episode`), at most 50, one command per manager. The owner alone, while `search` has write
-/// access on every manager named. Nothing is sent while one of them is read-only.
+/// `episode`), at most 50, one act per manager, enqueued together. The owner alone, while
+/// `search` has write access on every manager named. Nothing is asked while one of them is
+/// read-only.
 #[utoipa::path(post, path = "/api/v1/search", tag = "acquire",
+    params(("Idempotency-Key" = Option<String>, Header, description = "The acts' key: each manager's act takes it with the manager's id")),
     request_body = SearchManyRequest,
-    responses((status = 200, body = SearchManyAnswer), (status = 400, body = ProblemDoc),
+    responses((status = 200, body = SearchManyAnswer),
+        (status = 202, description = "A manager has not answered within 30 s: its act goes on", body = ActList),
+        (status = 400, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: one of the titles is searched now", body = ProblemDoc),
-        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
+        (status = 504, description = "`singularr.unconfirmed`: no clear answer from a manager", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn search_many(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<SearchManyRequest>,
 ) -> Response {
     if let Some(r) = not_the_owner(&state, &caller) {
@@ -312,7 +526,24 @@ async fn search_many(
             episode: i.episode,
         })
         .collect();
-    answer(asker(&state, &policy, &actor).search_many(&items).await)
+    match asker(&state, &policy, &actor).search_many(&items).await {
+        Ok((asks, _hold)) => match settle(&state, &headers, &actor, asks).await {
+            Ok(Settled::Taken(sent)) => Json(SearchManyAnswer {
+                sent,
+                count: items.len(),
+            })
+            .into_response(),
+            Ok(Settled::OnItsWay(acts)) => (
+                StatusCode::ACCEPTED,
+                Json(ActList {
+                    acts: acts.iter().map(ActView::of).collect(),
+                }),
+            )
+                .into_response(),
+            Err(r) => *r,
+        },
+        Err(e) => refused(e),
+    }
 }
 
 /// The routes, relative to `/api/v1`.
@@ -365,8 +596,14 @@ mod tests {
             "SingularrVerdict",
             "ActAnswer",
             "Refusal",
+            "ActList",
         ] {
             assert!(schemas.contains_key(name), "schema {name} is missing");
+        }
+        // Each act names its waits and its unclear end.
+        let grab = &paths["/api/v1/titles/{id}/grab"]["post"]["responses"];
+        for code in ["200", "202", "504"] {
+            assert!(grab.get(code).is_some(), "grab answers {code}");
         }
         assert_eq!(super::hash_of("q-abc"), "abc");
         assert_eq!(super::hash_of("abc"), "abc");

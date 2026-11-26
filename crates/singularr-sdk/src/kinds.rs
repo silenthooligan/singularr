@@ -375,6 +375,30 @@ pub enum ManagerActed {
     Refused(String),
 }
 
+/// A command a manager queued (a search, an import), as it answers now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerCommand {
+    pub id: i64,
+    /// `MoviesSearch`, `EpisodeSearch`, `ManualImport`.
+    pub name: String,
+    /// `queued`, `started`, `completed`, `failed`, `aborted`, `cancelled` or `orphaned`.
+    pub status: String,
+    /// The manager's message, when it gives one.
+    pub message: Option<String>,
+}
+
+impl ManagerCommand {
+    /// It ran to its end.
+    pub fn completed(&self) -> bool {
+        self.status == "completed"
+    }
+
+    /// It waits to run or runs now.
+    pub fn open(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "started")
+    }
+}
+
 /// A manager (Radarr, Sonarr): titles, files, queue, grab history, its own parser for the
 /// shadow comparison; its interactive search, its manual import offer; and the acts its
 /// adapter declares ([`LibraryEngine::act`]), which pass only with write access.
@@ -449,6 +473,16 @@ pub trait LibraryEngine: Send + Sync {
     /// integration's access is `act`.
     async fn act(&self, _act: &ManagerAct) -> Result<ManagerActed, EngineError> {
         Ok(ManagerActed::NotOffered)
+    }
+    /// A command the manager queued, read now: the read that confirms a search or an import.
+    /// `None`: the manager knows no command of this id.
+    async fn command(&self, _id: i64) -> Result<Option<ManagerCommand>, EngineError> {
+        Ok(None)
+    }
+    /// The files a title holds now, read now: a movie's file, a series' episode files. The read
+    /// that confirms an import.
+    async fn title_files(&self, _engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
+        Ok(Vec::new())
     }
 }
 

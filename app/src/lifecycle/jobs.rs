@@ -54,16 +54,18 @@ pub const WORKERS: [(&str, usize); 5] = [
 ];
 
 /// The outbox of a process: the deliveries of the actions it sends acts of. Every process
-/// delivers the processing sends. Without the sync (`sync` false) each is held back: it fails
-/// before anything is sent. Its claim is settled then.
+/// delivers the processing sends and the managers' acts (grab, search, import, remove). Without
+/// the sync (`sync` false) each is held back: it fails before anything is sent. A rule's claim
+/// is settled then.
 pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
-    crate::processing::sends::with(
+    let acts = crate::processing::sends::with(
         Outbox::new(pool.clone(), journal.clone()),
         pool,
         journal,
         engines,
         sync,
-    )
+    );
+    crate::acquire::acts::with(acts, engines, sync)
 }
 
 /// Where a schedule's interval comes from: its setting's source.
@@ -670,6 +672,8 @@ pub async fn start_with(
     for (queue, n) in workers(engines.as_deref()) {
         runtime = runtime.workers(queue, n);
     }
+    // One slow or silent service holds one worker of the acts queue at most.
+    runtime = runtime.per_integration(outbox::QUEUE, outbox::PER_INTEGRATION);
     let running = runtime.start();
     let triggers = vec![
         index::spawn_trigger(deps.pool.clone(), &deps.journal),
