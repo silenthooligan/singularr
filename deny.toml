@@ -1,0 +1,45 @@
+# What cargo-deny checks in Singularr's dependencies. tools/deps-audit.sh runs it.
+#
+#   advisories  every crate of Cargo.lock against the RustSec advisory database
+#   licenses    every crate's license against the list below
+#   bans        no wildcard version requirement; a crate in two versions is reported
+#   sources     every crate comes from crates.io
+
+[graph]
+# The images are built for these two targets.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# An advisory that is accepted goes here with its reason.
+ignore = [
+    # 26 Nov 2026. A notice that chrono has no maintainer (chronotope/chrono issue 1768). No
+    # vulnerability is reported in it. The database layer (sqlx), the API document (utoipa) and
+    # every timestamp of the code use chrono. It stays until a maintained crate replaces it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, no vulnerability reported" },
+]
+
+[licenses]
+# Licenses a dependency may carry. Singularr itself is Apache-2.0.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own crates name each other by path.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

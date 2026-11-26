@@ -142,7 +142,9 @@ docker buildx build --target check --output type=cacheonly .
 ```
 
 `python3 tools/blockcheck.py` checks that the default lists of uBlock Origin, AdGuard and Brave block
-none of the client's own requests. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+none of the client's own requests. `bash tools/deps-audit.sh` checks every dependency against the
+RustSec advisory database and the rules in `deny.toml`: its license, its source and its version
+requirement. CI runs it every morning and on every change of the dependencies. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
 ## Brand
 

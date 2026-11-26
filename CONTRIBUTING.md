@@ -60,6 +60,8 @@ tests need PostgreSQL 18 (`tools/gate.sh` starts a throwaway one).
 - **Interface text:** follows [docs/copy.md](docs/copy.md). Controls have labels. The interface never
   addresses the person.
 - **Routes:** a new route must pass the blocker lists (`python3 tools/blockcheck.py`).
+- **Dependencies:** a new dependency must pass `bash tools/deps-audit.sh`: no open advisory, a license
+  listed in `deny.toml`, crates.io as its source.
 - **Tests:** every change needs tests against recorded answers in `app/tests/fixtures`. No test calls a
   real service.
 
