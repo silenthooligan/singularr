@@ -1939,7 +1939,7 @@ mod outbox_tests {
     use super::*;
     use singularr_platform::journal::JournalTx;
     use singularr_platform::outbox::{
-        self, Act, ConfirmBy, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held,
+        self, Act, ConfirmBy, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held, Hold,
         NewAct, Outbox, Plan, Resend,
     };
 
@@ -2016,11 +2016,13 @@ mod outbox_tests {
             window: Duration::from_secs(600),
         },
         resend: Resend::Never,
+        hold: Hold::UntilSettled,
     };
 
     fn new_act(key: &str, path: &str) -> NewAct {
         NewAct {
             integration: "bridge".to_string(),
+            kind: "bridge".to_string(),
             action: "send".to_string(),
             key: key.to_string(),
             open_key: Some(format!("send:bridge:{path}:audio")),
@@ -2049,8 +2051,8 @@ mod outbox_tests {
         loop {
             let next: Option<(String, serde_json::Value)> = sqlx::query_as(
                 "UPDATE jobs SET state = 'done', finished_at = now()
-                 WHERE id = (SELECT id FROM jobs WHERE queue = 'acts' AND state = 'queued'
-                             ORDER BY id LIMIT 1)
+                 WHERE id = (SELECT id FROM jobs WHERE queue IN ('acts', 'acts.read')
+                             AND state = 'queued' ORDER BY id LIMIT 1)
                  RETURNING kind, payload",
             )
             .fetch_optional(pool)
@@ -2091,7 +2093,8 @@ mod outbox_tests {
                 Confirmation::Done(json!({"run": "bridge:j1"})),
             ],
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         let Enqueued::New(act) = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
             .unwrap()
@@ -2167,8 +2170,7 @@ mod outbox_tests {
             enqueue(&t.pool, &journal, &outbox, new_act("api:o:k3", "/a.mkv")).await,
             Ok(Enqueued::New(_))
         ));
-        // A sent act holds its open key no more: the service has the file. It refuses a second
-        // copy itself.
+        // A sent act holds its open key: a second ask of it is that act.
         let sent = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k4", "/d.mkv"))
             .await
             .unwrap()
@@ -2180,7 +2182,7 @@ mod outbox_tests {
             .unwrap();
         assert!(matches!(
             enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/d.mkv")).await,
-            Ok(Enqueued::New(_))
+            Ok(Enqueued::Open(open)) if open.id == sent.id
         ));
         t.drop_db().await;
     }
@@ -2201,7 +2203,8 @@ mod outbox_tests {
             }],
             Vec::new(),
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
             .unwrap()
@@ -2266,7 +2269,8 @@ mod outbox_tests {
         let journal = Journal::new();
         let absent = || vec![Confirmation::Absent; outbox::READS as usize];
         let never = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], absent());
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", never.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", never.clone());
         let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
             .unwrap()
@@ -2289,7 +2293,8 @@ mod outbox_tests {
             ],
             [absent(), absent(), absent()].concat(),
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", again.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", again.clone());
         let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/b.mkv"))
             .await
             .unwrap()
@@ -2309,76 +2314,96 @@ mod outbox_tests {
         t.drop_db().await;
     }
 
-    /// An act a read proved absent goes back to pending to be sent again. A newer act of its file
-    /// and flow that took the open key while it was sent stands for it: it fails. The job of the
-    /// read ends well. The newer act is left as it was.
+    /// An act holds its open key until it is confirmed or failed, `sent` included. An action whose
+    /// service refuses a repeat gives it up at its 2xx: a newer ask then is a new act. A read that
+    /// finds the service's no fails the act at once, never sent again. A sent act that holds its
+    /// key ends at its last read: one that cannot be seen is taken as absent.
     #[tokio::test]
-    async fn an_absent_act_whose_open_key_a_newer_act_holds_fails_as_superseded() {
-        let Some(t) = TestDb::new("outbox_superseded").await else {
+    async fn an_open_key_holds_until_its_act_settles() {
+        let Some(t) = TestDb::new("outbox_keys").await else {
             return;
         };
         let journal = Journal::new();
-        let d = Scripted::new(
+        // Given up at the 2xx: the bridge refuses a second copy itself.
+        let answered = Scripted::new(
+            Plan {
+                hold: Hold::UntilAnswered,
+                ..READ_NOW
+            },
+            vec![Delivered::Answered(json!({}))],
+            Vec::new(),
+        );
+        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver(
+            "bridge",
+            "send",
+            answered.clone(),
+        );
+        let first = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(first.id).await.unwrap(), "Sent");
+        assert_eq!(state_of(&t.pool, first.id).await.open_key, None);
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/a.mkv")).await,
+            Ok(Enqueued::New(_))
+        ));
+        // The jobs of these two are not run here.
+        sqlx::query("DELETE FROM jobs WHERE queue IN ('acts', 'acts.read')")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        // Held until settled: the service's no at a read fails it at once.
+        let held = Scripted::new(
             Plan {
                 resend: Resend::WhenAbsent,
                 ..READ_NOW
             },
             vec![Delivered::Answered(json!({}))],
-            vec![Confirmation::Absent; outbox::READS as usize],
+            vec![Confirmation::Failed(
+                "Search failed: no indexers".to_string(),
+            )],
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
-        let old = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", held.clone());
+        let refused = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k3", "/b.mkv"))
             .await
             .unwrap()
             .into_act();
-        assert_eq!(outbox.send(old.id).await.unwrap(), "Sent");
-        // A sent act holds its open key no more: a newer act of the file and the flow takes it.
-        let Enqueued::New(newer) =
-            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/a.mkv"))
-                .await
-                .unwrap()
-        else {
-            panic!("a new act")
-        };
-        // The old act's reads alone run: each proves it absent.
-        let mut last = String::new();
-        loop {
-            let next: Option<(i64, i64)> = sqlx::query_as(
-                "UPDATE jobs SET state = 'done', finished_at = now()
-                 WHERE id = (SELECT id FROM jobs WHERE kind = 'act.confirm' AND state = 'queued'
-                             AND (payload->>'act')::bigint = $1 ORDER BY id LIMIT 1)
-                 RETURNING (payload->>'send')::bigint, (payload->>'read')::bigint",
-            )
-            .bind(old.id)
-            .fetch_optional(&t.pool)
-            .await
-            .unwrap();
-            let Some((send, read)) = next else {
-                break;
-            };
-            last = outbox
-                .confirm(
-                    old.id,
-                    i32::try_from(send).unwrap(),
-                    u32::try_from(read).unwrap(),
-                )
-                .await
-                .expect("the read's job ends well");
-        }
-        assert_eq!(last, "Failed: Superseded");
-        let failed = state_of(&t.pool, old.id).await;
+        run_acts(&t.pool, &outbox).await;
+        let failed = state_of(&t.pool, refused.id).await;
         assert_eq!(
             (
                 failed.state.as_str(),
                 failed.error_class.as_deref(),
-                failed.attempts
+                failed.error.as_deref()
             ),
-            ("failed", Some(outbox::SUPERSEDED), 1)
+            (
+                "failed",
+                Some(outbox::REFUSED),
+                Some("Search failed: no indexers")
+            )
         );
-        assert_eq!(state_of(&t.pool, newer.id).await.state, "pending");
-        assert_eq!(d.sent.load(Ordering::SeqCst), 1, "sent once");
-        assert!(bodies(&t.pool, "act_resent").await.is_empty());
-        assert_eq!(d.changes(), vec!["sent", "failed"]);
+        assert_eq!(held.sent.load(Ordering::SeqCst), 1, "never sent again");
+        // A sent act whose reads never see it: at its last read it is taken as absent.
+        let unseen = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", unseen.clone());
+        let lost = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k4", "/c.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let ended = state_of(&t.pool, lost.id).await;
+        assert_eq!(
+            (ended.state.as_str(), ended.error_class.as_deref()),
+            ("failed", Some(outbox::ABSENT))
+        );
+        // Its key is free once it failed.
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/c.mkv")).await,
+            Ok(Enqueued::New(_))
+        ));
         t.drop_db().await;
     }
 
@@ -2395,7 +2420,8 @@ mod outbox_tests {
             vec![Delivered::Answered(json!({}))],
             vec![Confirmation::Done(json!({}))],
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         for round in 0..5 {
             let path = format!("/race-{round}.mkv");
             let (a, b) = tokio::join!(
@@ -2452,11 +2478,13 @@ mod outbox_tests {
             Plan {
                 confirm: ConfirmBy::Answer,
                 resend: Resend::WhenAbsent,
+                hold: Hold::UntilSettled,
             },
             vec![Delivered::Answered(json!({"done": true}))],
             Vec::new(),
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         d.allows.store(false, Ordering::SeqCst);
         let refused = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await

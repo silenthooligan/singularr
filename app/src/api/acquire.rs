@@ -51,6 +51,9 @@ pub struct ReleasesQuery {
 pub struct GrabRequest {
     pub guid: String,
     pub indexer_id: i64,
+    /// Grab it although a grab of it went through within the last day.
+    #[serde(default)]
+    pub again: bool,
 }
 
 /// `POST .../search`: the movie; a show, one of its seasons, or episodes of a season.
@@ -205,8 +208,8 @@ async fn settle(
             Box::new(AppError::Internal(format!("act {id} is gone")).into_response())
         })?);
     }
-    let taken = |a: &Act| a.state == outbox::SENT || a.state == outbox::CONFIRMED;
-    if let Some(act) = acts.iter().find(|a| a.rests() && !taken(a)) {
+    let took = |a: &Act| a.state == outbox::SENT || a.state == outbox::CONFIRMED;
+    if let Some(act) = acts.iter().find(|a| a.rests() && !took(a)) {
         return Err(Box::new(not_taken(state, act)));
     }
     if acts.iter().any(|a| !a.rests()) {
@@ -215,12 +218,53 @@ async fn settle(
     Ok(Settled::Taken(
         asks.into_iter()
             .zip(&acts)
-            .map(|(ask, act)| ActAnswer {
-                command: manager_acts::command_of(act),
-                act_id: act.id,
-                ..ask.answer
-            })
+            .map(|(ask, act)| taken(ask.answer, act, false))
             .collect(),
+    ))
+}
+
+/// What a route answers for an act the manager took: its command, its id, its state.
+fn taken(answer: ActAnswer, act: &Act, earlier: bool) -> ActAnswer {
+    ActAnswer {
+        command: manager_acts::command_of(act),
+        act_id: act.id,
+        state: act.state.clone(),
+        earlier,
+        confirmed_at: (act.state == outbox::CONFIRMED)
+            .then_some(act.settled_at)
+            .flatten(),
+        ..answer
+    }
+}
+
+/// How long a grab that went through answers for its release: a second grab of it in that time
+/// is asked for with `again`.
+const GRAB_KEPT_HOURS: i64 = 24;
+
+/// A grab of the release confirmed within the last day: the answer. Nothing is sent. The request
+/// that made it, sent again under its key, is that act as it stands: the settle answers it.
+async fn earlier_grab(
+    state: &AppState,
+    headers: &HeaderMap,
+    actor: &str,
+    ask: &Ask,
+) -> Result<Option<Response>, Box<Response>> {
+    let Some(open) = ask.act.open_key.as_deref() else {
+        return Ok(None);
+    };
+    let since = chrono::Utc::now() - chrono::Duration::hours(GRAB_KEPT_HOURS);
+    let Some(found) = outbox::store::confirmed_since(&state.pool, open, since)
+        .await
+        .map_err(failed)?
+    else {
+        return Ok(None);
+    };
+    let hash = outbox::request_hash(&ask.act.integration, &ask.act.action, &ask.act.request);
+    if key_of(headers, actor, &hash).is_ok_and(|key| key == found.idempotency_key) {
+        return Ok(None);
+    }
+    Ok(Some(
+        Json(taken(ask.answer.clone(), &found, true)).into_response(),
     ))
 }
 
@@ -286,12 +330,6 @@ fn not_taken(state: &AppState, act: &Act) -> Response {
             "Not done",
             format!("{name}: {error}."),
         ),
-        (_, outbox::SUPERSEDED) => titled(
-            StatusCode::CONFLICT,
-            "singularr.conflict",
-            "Superseded",
-            "Replaced by a newer request.",
-        ),
         (_, outbox::UNAVAILABLE) => {
             AppError::not_found(format!("{name} is not configured.")).problem()
         }
@@ -345,9 +383,10 @@ async fn title_releases(
 }
 
 /// Grab a release the last search of the title found (kept 30 minutes), by its guid and its
-/// indexer: an act of the outbox, sent once, confirmed when the manager's queue or history shows
-/// the grab. A second ask of the release while its act is unconfirmed is that act. The owner
-/// alone, while the manager's `grab` has write access.
+/// indexer: an act of the outbox, sent once, confirmed when the manager's queue or its grab
+/// records show the grab. A second ask of the release while its act is open is that act. A grab
+/// of it confirmed within the last day answers with that act (`earlier`) and sends nothing:
+/// `again` asks for a new one. The owner alone, while the manager's `grab` has write access.
 #[utoipa::path(post, path = "/api/v1/titles/{id}/grab", tag = "acquire",
     params(("id" = String, Path, description = "The title's id"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same grab. 1 to 255 visible ASCII characters")),
@@ -380,6 +419,11 @@ async fn title_grab(
     }
     .await;
     match made {
+        Ok(one) if !body.again => match earlier_grab(&state, &headers, &actor, &one).await {
+            Ok(Some(earlier)) => earlier,
+            Ok(None) => answer_one(&state, &headers, &actor, one).await,
+            Err(r) => *r,
+        },
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
     }

@@ -452,6 +452,9 @@ impl<'a> Asker<'a> {
                 detail: release.name,
                 command: None,
                 act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
             },
         })
     }
@@ -523,6 +526,9 @@ impl<'a> Asker<'a> {
                 detail: command.to_string(),
                 command: None,
                 act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
             },
         };
         Ok((ask, hold))
@@ -619,6 +625,9 @@ impl<'a> Asker<'a> {
                 detail: d.name,
                 command: None,
                 act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
             },
         })
     }
@@ -657,6 +666,9 @@ impl<'a> Asker<'a> {
                 detail: d.name,
                 command: None,
                 act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
             },
         })
     }
@@ -766,6 +778,9 @@ impl<'a> Asker<'a> {
                     detail: command.to_string(),
                     command: None,
                     act_id: 0,
+                    state: String::new(),
+                    earlier: false,
+                    confirmed_at: None,
                 },
             });
         }

@@ -43,14 +43,16 @@ pub const LEASE: Duration = Duration::from_secs(120);
 
 /// The workers of each queue but the sync's. The scan queue has one for each folder scan: a scan
 /// asked for from the API never waits behind another folder's scan. The default queue has three:
-/// the intents, the processing rules and the location database. The acts queue has two: the
-/// sends and the reads of the outbox. The others are the design's defaults (section 4.2).
-pub const WORKERS: [(&str, usize); 5] = [
+/// the intents, the processing rules and the location database. The acts queue has two for the
+/// sends of the outbox, its reads' queue two more: a slow read delays no send. The others are the
+/// design's defaults (section 4.2).
+pub const WORKERS: [(&str, usize); 6] = [
     ("scan", 3),
     ("index", 1),
     ("notify", 2),
     ("default", 3),
     (outbox::QUEUE, outbox::WORKERS),
+    (outbox::READ_QUEUE, outbox::READ_WORKERS),
 ];
 
 /// The outbox of a process: the deliveries of the actions it sends acts of. Every process
@@ -672,8 +674,10 @@ pub async fn start_with(
     for (queue, n) in workers(engines.as_deref()) {
         runtime = runtime.workers(queue, n);
     }
-    // One slow or silent service holds one worker of the acts queue at most.
-    runtime = runtime.per_integration(outbox::QUEUE, outbox::PER_INTEGRATION);
+    // One slow or silent service holds one worker of each acts queue at most.
+    runtime = runtime
+        .per_integration(outbox::QUEUE, outbox::PER_INTEGRATION)
+        .per_integration(outbox::READ_QUEUE, outbox::PER_INTEGRATION);
     let running = runtime.start();
     let triggers = vec![
         index::spawn_trigger(deps.pool.clone(), &deps.journal),
@@ -752,7 +756,7 @@ mod tests {
             (listed("seerr:accounts"), listed("seerr:discover")),
             (None, None)
         );
-        assert_eq!(connections(None), 25);
+        assert_eq!(connections(None), 29);
 
         let without_roots = Config::from(&BTreeMap::from([(
             "DATABASE_URL",

@@ -3944,7 +3944,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         async move {
             for sql in [
                 "DELETE FROM processing_rule_log",
-                "DELETE FROM jobs WHERE queue = 'acts'",
+                "DELETE FROM jobs WHERE queue IN ('acts', 'acts.read')",
                 "DELETE FROM acts",
             ] {
                 sqlx::query(sql).execute(&pool).await.unwrap();
@@ -11707,7 +11707,9 @@ fn acts_runtime(st: &AppState) -> runtime::Running {
     .handle(outbox::SEND_KIND, Arc::new(outbox::SendJob(acts.clone())))
     .handle(outbox::CONFIRM_KIND, Arc::new(outbox::ConfirmJob(acts)))
     .workers(outbox::QUEUE, outbox::WORKERS)
+    .workers(outbox::READ_QUEUE, outbox::READ_WORKERS)
     .per_integration(outbox::QUEUE, outbox::PER_INTEGRATION)
+    .per_integration(outbox::READ_QUEUE, outbox::PER_INTEGRATION)
     .start()
 }
 
@@ -11716,7 +11718,7 @@ async fn acts_rest(pool: &PgPool) {
     for _ in 0..300 {
         let busy: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM acts WHERE state IN ('pending', 'sending'))
-                  + (SELECT count(*) FROM jobs WHERE queue = 'acts'
+                  + (SELECT count(*) FROM jobs WHERE queue IN ('acts', 'acts.read')
                      AND (state = 'running' OR (state = 'queued' AND run_at <= now())))",
         )
         .fetch_one(pool)
@@ -11738,7 +11740,8 @@ async fn deliver_acts(st: &AppState) {
     loop {
         let next: Option<(String, serde_json::Value)> = sqlx::query_as(
             "UPDATE jobs SET state = 'done', finished_at = now()
-             WHERE id = (SELECT id FROM jobs WHERE queue = 'acts' AND state = 'queued'
+             WHERE id = (SELECT id FROM jobs WHERE queue IN ('acts', 'acts.read')
+                         AND state = 'queued'
                          ORDER BY id LIMIT 1)
              RETURNING kind, payload",
         )
@@ -12769,14 +12772,24 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     assert!(own);
     // The act holds the file and the flow: a second act of them is refused by the index.
     let second = sqlx::query(
-        "INSERT INTO acts (integration, action, idempotency_key, open_key, request_hash, request,
-                           actor)
-         VALUES ('hush', 'send', 'api:x:k', $1, 'h', '{}', 'user:o')",
+        "INSERT INTO acts (integration, kind, action, idempotency_key, open_key, request_hash,
+                           request, actor)
+         VALUES ('hush', 'bridge', 'send', 'api:x:k', $1, 'h', '{}', 'user:o')",
     )
     .bind(act.open_key.as_deref())
     .execute(&t.pool)
     .await;
-    assert!(second.is_err(), "the open key holds");
+    let code = second
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code())
+        .map(|c| c.to_string());
+    assert_eq!(
+        code.as_deref(),
+        Some("23505"),
+        "the open key holds: {second:?}"
+    );
     let gone: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM information_schema.columns
                  WHERE table_name = 'processing_rule_log' AND column_name = 'job_id'),
@@ -12786,6 +12799,88 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     .await
     .unwrap();
     assert_eq!(gone, (0, 0));
+    t.drop_db().await;
+}
+
+/// Migration 0030: an open key holds through `sent`. The sends of B10a in `sent` give theirs up,
+/// the bridge refusing a repeat itself. Every act names the kind of integration it is for.
+#[tokio::test]
+async fn the_act_keys_migration_frees_the_sent_sends_and_names_each_act_s_kind() {
+    let Some(t) = TestDb::bare("m0030").await else {
+        return;
+    };
+    db::MIGRATOR
+        .run_to(29, &t.pool)
+        .await
+        .expect("the migrations before 0030 apply");
+    let pending = db::pending_migrations(&t.pool).await.unwrap();
+    assert!(pending[0].starts_with("30 "), "{pending:?}");
+    let send = |key: &'static str, open: &'static str, state: &'static str| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO acts (integration, action, idempotency_key, open_key, request_hash,
+                               request, actor, state)
+             VALUES ('hush', 'send', $1, $2, 'h', '{}', 'rule:1', $3) RETURNING id",
+        )
+        .bind(key)
+        .bind(open)
+        .bind(state)
+        .fetch_one(&t.pool)
+    };
+    let sent = send("rule:1:7:1", "send:hush:/a.mkv:audio", "sent")
+        .await
+        .unwrap();
+    let waiting = send("rule:1:7:2", "send:hush:/b.mkv:audio", "pending")
+        .await
+        .unwrap();
+    db::migrate(&t.pool).await.expect("0030 applies");
+    assert!(db::pending_migrations(&t.pool).await.unwrap().is_empty());
+    let row = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<String>, String)>(
+                "SELECT open_key, kind FROM acts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(row(sent).await, (None, "bridge".to_string()));
+    assert_eq!(
+        row(waiting).await,
+        (
+            Some("send:hush:/b.mkv:audio".to_string()),
+            "bridge".to_string()
+        )
+    );
+    // A sent act holds its open key now: a second act with it is refused by the index.
+    let act = |key: &'static str, open: &'static str, state: &'static str| {
+        sqlx::query(
+            "INSERT INTO acts (integration, kind, action, idempotency_key, open_key, request_hash,
+                               request, actor, state)
+             VALUES ('radarr', 'manager', 'grab', $1, $2, 'h', '{}', 'user:o', $3)",
+        )
+        .bind(key)
+        .bind(open)
+        .bind(state)
+        .execute(&t.pool)
+    };
+    act("api:o:g-1", "grab:radarr:500:g:17", "sent")
+        .await
+        .unwrap();
+    let second = act("api:o:g-2", "grab:radarr:500:g:17", "pending").await;
+    let code = second
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code())
+        .map(|c| c.to_string());
+    assert_eq!(code.as_deref(), Some("23505"), "{second:?}");
+    // The key the sent send gave up is free.
+    act("api:o:s-1", "send:hush:/a.mkv:audio", "pending")
+        .await
+        .unwrap();
     t.drop_db().await;
 }
 
@@ -15295,7 +15390,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         (
             "POST",
             "/api/v1/search".to_string(),
-            Some(json!({"items": [{"title": "movie-763215"}]}).to_string()),
+            Some(json!({"items": [{"title": "movie-1495"}]}).to_string()),
         ),
     ];
 
@@ -15556,7 +15651,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
                 "/api/v3/queue/1374604330?removeFromClient=true&blocklist=true".to_string(),
                 None
             ),
-            post(json!({"name": "MoviesSearch", "movieIds": [500]})),
+            post(json!({"name": "MoviesSearch", "movieIds": [501]})),
         ]
     );
     // Each one journaled, naming the title and the release: a search and an import once the
@@ -15628,7 +15723,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     assert_eq!(forced.body["files"], json!(["The Devil Wears Prada.mkv"]));
     assert_eq!(events[5].body["blocklist"], true);
     assert_eq!(events[3].subject_type, "engine");
-    assert_eq!(events[3].body["titles"], json!(["Damsel"]));
+    assert_eq!(events[3].body["titles"], json!(["Kingdom of Heaven"]));
     // The journal reads them in words.
     let page = get_ok(&app, "/api/v1/journal?kind=release.grabbed").await;
     assert!(page.to_string().contains("Grabbed by Radarr"), "{page}");
@@ -15749,6 +15844,20 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
             "{path} {body}: nothing was sent"
         );
     }
+    // The search of the title above holds its scope until its command is seen: it completed.
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/command/501"),
+        200,
+        r#"{"id": 501, "name": "MoviesSearch", "status": "completed", "body": {"movieIds": [500]}}"#,
+    );
+    let searched = answers[1]["act_id"].as_i64().unwrap();
+    outbox.confirm(searched, 1, 1).await.unwrap();
+    let confirmed = singularr::core::outbox::act(&t.pool, searched)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.state, "confirmed");
     // The manager says no in its own words. A key of its own: the search of the title above is
     // the same request in the same 5 min.
     recorded.answer(
@@ -16073,10 +16182,12 @@ async fn act_item(app: &axum::Router, act: i64) -> serde_json::Value {
         .unwrap_or_else(|| panic!("act {act} is not in the bell: {ws}"))
 }
 
-/// A grab is an act: two posts with one key grab once. A grab whose answer is lost is
-/// unconfirmed. A second ask of the release then, under a fresh key, is that act: the release is
-/// grabbed once. A read that finds the release in the queue confirms it: `release_grabbed`
-/// follows. A double click is one act. A restart mid-send grabs nothing more.
+/// A grab is an act: two posts with one key grab once. A grab from a second tab while the first
+/// is not confirmed is that act: the release is grabbed once. A read that finds the grab confirms
+/// it, among the grab records alone: past a hundred records of other kinds. `release_grabbed`
+/// follows. A grab of it then answers with that act and sends nothing: a second grab on purpose
+/// asks with `again`. A grab whose answer is lost is unconfirmed: a retry is that act. A double
+/// click is one act. A restart mid-send grabs nothing more.
 #[tokio::test]
 async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
     let Some(t) = TestDb::new("acts_grab").await else {
@@ -16091,6 +16202,7 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
     let app = routes::router(st.clone());
     let path = "/api/v1/titles/movie-763215/grab";
     let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let again = json!({"guid": GRAB_GUID, "indexerId": 17, "again": true}).to_string();
     let keyed = |key: &'static str| {
         [
             ("x-auth-request-email", "owner@example.com"),
@@ -16103,60 +16215,115 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
             .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/release")
             .count()
     };
-    // Two posts with one key: one grab, one act.
+    // Two posts with one key: one grab, one act. The manager took it: it is sent.
     let (status, _, first) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    let (status, _, again) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
-    assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again["act_id"], first["act_id"]);
+    let (status, _, same) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["act_id"], first["act_id"]);
     assert_eq!(
-        (&first["act"], &first["detail"]),
-        (&json!("grab"), &json!(GRAB_NAME))
+        (&first["act"], &first["detail"], &first["state"]),
+        (&json!("grab"), &json!(GRAB_NAME), &json!("sent"))
     );
+    // A second tab, a key of its own: the first grab holds its release until it is confirmed.
+    let (status, _, tab) = call(&app, "POST", path, &keyed("g-2"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{tab}");
+    assert_eq!(tab["act_id"], first["act_id"]);
     assert_eq!(grabs(), 1);
-    // The answer is lost: unconfirmed. A second ask of the release is that act.
+    acts_running.stop().await;
+    // Nothing is journaled as grabbed before a read finds the grab.
+    assert!(bodies_of(&t.pool, "release_grabbed").await.is_empty());
+    // The grab records alone are read: past a hundred import records the grab is found.
+    let other: Vec<serde_json::Value> = (0..120)
+        .map(|i| {
+            json!({"id": 9000 + i, "movieId": 500, "eventType": "downloadFolderImported",
+                        "date": "2026-11-26T12:00:00Z", "sourceTitle": "Other.Release.mkv"})
+        })
+        .collect();
+    recorded.answer(
+        Method::Get,
+        &format!(
+            "{RADARR}/api/v3/history?page=1&pageSize=100&sortKey=date&sortDirection=descending"
+        ),
+        200,
+        &json!({"page": 1, "pageSize": 100, "totalRecords": 120, "records": other}).to_string(),
+    );
+    let grabbed_at = chrono::Utc::now().to_rfc3339();
+    recorded.answer(
+        Method::Get,
+        &format!(
+            "{RADARR}/api/v3/history?page=1&pageSize=100&sortKey=date&sortDirection=descending&eventType=1"
+        ),
+        200,
+        &json!({"page": 1, "pageSize": 100, "totalRecords": 1, "records": [
+            {"id": 77001, "movieId": 500, "eventType": "grabbed", "date": grabbed_at,
+             "sourceTitle": GRAB_NAME}
+        ]})
+        .to_string(),
+    );
+    let outbox = st.outbox();
+    let taken = first["act_id"].as_i64().unwrap();
+    assert_eq!(outbox.confirm(taken, 1, 1).await.unwrap(), "Confirmed");
+    let grabbed = bodies_of(&t.pool, "release_grabbed").await;
+    assert_eq!(grabbed.len(), 1);
+    assert_eq!(
+        (
+            &grabbed[0]["act"],
+            &grabbed[0]["release"],
+            &grabbed[0]["title"],
+            &grabbed[0]["confirmed"]["history"]
+        ),
+        (
+            &json!(taken),
+            &json!(GRAB_NAME),
+            &json!("Damsel"),
+            &json!(77001)
+        )
+    );
+    let page = get_ok(&app, "/api/v1/journal?kind=release.grabbed").await;
+    assert!(page.to_string().contains("Grabbed by Radarr"), "{page}");
+    // The first request again, under its key: that act as it stands.
+    let (status, _, replay) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(
+        (&replay["act_id"], &replay["earlier"], &replay["state"]),
+        (&first["act_id"], &json!(false), &json!("confirmed"))
+    );
+    // Grabbed within the last day: the answer is that act, nothing is sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, earlier) = call(&app, "POST", path, &keyed("g-3"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{earlier}");
+    assert_eq!(
+        (&earlier["act_id"], &earlier["earlier"], &earlier["state"]),
+        (&first["act_id"], &json!(true), &json!("confirmed"))
+    );
+    assert!(earlier["confirmed_at"].is_string());
+    assert_eq!(grabs(), 1, "nothing sent");
+    // A second grab on purpose. Its answer is lost: unconfirmed. A retry is that act.
     recorded.fail_once(
         Method::Post,
         &format!("{RADARR}/api/v3/release"),
         "connection reset by peer",
     );
-    let (status, _, lost) = call(&app, "POST", path, &keyed("g-2"), Some(&grab)).await;
+    let (status, _, lost) = call(&app, "POST", path, &keyed("g-4"), Some(&again)).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
     assert_eq!(lost["code"], "singularr.unconfirmed");
-    let (status, _, retry) = call(&app, "POST", path, &keyed("g-3"), Some(&grab)).await;
+    assert_ne!(lost["act"], first["act_id"]);
+    let (status, _, retry) = call(&app, "POST", path, &keyed("g-5"), Some(&again)).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{retry}");
     assert_eq!(retry["act"], lost["act"]);
     assert_eq!(grabs(), 2, "the retry grabbed nothing");
     acts_running.stop().await;
-    // Nothing is journaled as grabbed before a read finds the grab.
-    assert!(bodies_of(&t.pool, "release_grabbed").await.is_empty());
-    // The queue lists the release: each read confirms its grab. `release_grabbed` follows.
+    // Its read finds the release in the queue: confirmed.
     recorded.answer(
         Method::Get,
         &format!("{RADARR}/api/v3/queue"),
         200,
         &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
     );
-    let outbox = st.outbox();
     let unknown = lost["act"].as_i64().unwrap();
     assert_eq!(outbox.confirm(unknown, 1, 1).await.unwrap(), "Confirmed");
-    let taken = first["act_id"].as_i64().unwrap();
-    assert_eq!(outbox.confirm(taken, 1, 1).await.unwrap(), "Confirmed");
-    let grabbed = bodies_of(&t.pool, "release_grabbed").await;
-    assert_eq!(
-        grabbed.iter().map(|b| b["act"].clone()).collect::<Vec<_>>(),
-        vec![json!(unknown), json!(taken)]
-    );
-    assert_eq!(
-        (
-            &grabbed[0]["release"],
-            &grabbed[0]["title"],
-            &grabbed[0]["confirmed"]["queue"]
-        ),
-        (&json!(GRAB_NAME), &json!("Damsel"), &json!(77))
-    );
-    let page = get_ok(&app, "/api/v1/journal?kind=release.grabbed").await;
-    assert!(page.to_string().contains("Grabbed by Radarr"), "{page}");
+    assert_eq!(bodies_of(&t.pool, "release_grabbed").await.len(), 2);
     // A double click: two keys, one release, one act.
     let damsel = title_with_tmdb(&t.pool, 763215).await;
     let release = st
@@ -16415,15 +16582,18 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
     t.drop_db().await;
 }
 
-/// A search is sent again when its command is absent. A newer search of the same scope that took
-/// the open key while the first was sent stands for it: the first fails as superseded. The job of
-/// its read ends well. The newer act, pending when its manager's access is taken back, fails
-/// before anything leaves.
+/// A search is confirmed by its command. A second ask of its scope while it is sent is that act.
+/// A command the manager no longer knows is absent: the search is sent again at its last read. A
+/// command the manager failed is its no, in its words: the search fails at once and is never
+/// sent again. A search without a clear answer is looked for among the commands queued since its
+/// send: one of its name and scope confirms it. An act pending when its manager's access is taken
+/// back fails before anything leaves.
 #[tokio::test]
-async fn a_search_is_superseded_by_a_newer_one_and_an_act_waits_on_its_access() {
+async fn a_search_is_sent_again_only_when_its_command_is_gone() {
     let Some(t) = TestDb::new("acts_search").await else {
         return;
     };
+    use serde_json::json;
     use singularr::acquire::acts;
     use singularr::core::outbound::Access;
     use singularr::core::outbox::Enqueued;
@@ -16431,27 +16601,36 @@ async fn a_search_is_superseded_by_a_newer_one_and_an_act_waits_on_its_access() 
     let recorded = Recorded::new();
     let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
     let outbox = st.outbox();
-    let damsel = title_with_tmdb(&t.pool, 763215).await;
-    let call = singularr::engines::ManagerAct::SearchMovies { movies: vec![500] };
-    let ask = |key: &str| {
+    let radarr = |path: &str| format!("{RADARR}/api/v3{path}");
+    let ask = |movies: Vec<i64>, key: &str| {
+        let call = singularr::engines::ManagerAct::SearchMovies { movies };
         let mut act = acts::search(
             "radarr",
             "Radarr",
             &call,
-            acts::Searched {
-                title: Some(acts::title_json(
-                    damsel,
-                    "movie",
-                    Some(763215),
-                    "Damsel",
-                    Some(2024),
-                )),
-                ..acts::Searched::default()
-            },
+            acts::Searched::default(),
             "user:owner@example.com",
         );
         act.key = format!("api:user:owner@example.com:{key}");
         act
+    };
+    let enqueue = |new: singularr::core::outbox::NewAct| {
+        let (pool, journal, outbox) = (t.pool.clone(), journal.clone(), outbox.clone());
+        async move {
+            let mut tx = journal.begin(&pool).await.unwrap();
+            let enqueued = outbox.enqueue(&mut tx, new).await.unwrap();
+            tx.commit().await.unwrap();
+            enqueued
+        }
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
     };
     let commands = || {
         acts_sent(&recorded)
@@ -16459,42 +16638,118 @@ async fn a_search_is_superseded_by_a_newer_one_and_an_act_waits_on_its_access() 
             .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/command")
             .count()
     };
-    let mut tx = journal.begin(&t.pool).await.unwrap();
-    let first = outbox
-        .enqueue(&mut tx, ask("s-1"))
-        .await
-        .unwrap()
-        .into_act();
-    tx.commit().await.unwrap();
+    // Sent: its command is 501. A second ask of the scope while it is sent is that act.
+    let first = enqueue(ask(vec![500], "s-1")).await.into_act();
     assert_eq!(outbox.send(first.id).await.unwrap(), "Sent");
-    // A sent search holds its scope no more: a newer one takes it.
-    let mut tx = journal.begin(&t.pool).await.unwrap();
-    let Enqueued::New(newer) = outbox.enqueue(&mut tx, ask("s-2")).await.unwrap() else {
-        panic!("a new act")
-    };
-    tx.commit().await.unwrap();
-    // The manager no longer knows the first one's command: each read finds it absent.
-    recorded.answer(
-        Method::Get,
-        &format!("{RADARR}/api/v3/command/501"),
-        404,
-        "",
+    let second = enqueue(ask(vec![500], "s-2")).await;
+    assert!(
+        matches!(&second, Enqueued::Open(open) if open.id == first.id),
+        "{second:?}"
     );
+    // The manager no longer knows the command: each read finds it absent. The last sends it again.
+    recorded.answer(Method::Get, &radarr("/command/501"), 404, "");
     let mut last = String::new();
     for read in 1..=singularr::core::outbox::READS {
         last = outbox.confirm(first.id, 1, read).await.unwrap();
     }
-    assert_eq!(last, "Failed: Superseded");
-    let superseded = singularr::core::outbox::act(&t.pool, first.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (superseded.state.as_str(), superseded.error_class.as_deref()),
-        ("failed", Some("superseded"))
+    assert_eq!(last, "Absent: sent again");
+    assert_eq!(outbox.send(first.id).await.unwrap(), "Sent");
+    assert_eq!(commands(), 2);
+    assert_eq!(bodies_of(&t.pool, "act_resent").await.len(), 1);
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/501"),
+        200,
+        &json!({"id": 501, "name": "MoviesSearch", "status": "completed",
+                "body": {"movieIds": [500]}})
+        .to_string(),
     );
-    assert_eq!(commands(), 1);
-    // The newer act waits. Its manager's access is taken back: it fails, nothing leaves.
+    assert_eq!(outbox.confirm(first.id, 2, 1).await.unwrap(), "Confirmed");
+    assert_eq!(act_of(first.id).await.attempts, 2);
+    // A search the manager failed: its no, in its words. It is never sent again.
+    recorded.answer_once(
+        Method::Post,
+        &radarr("/command"),
+        201,
+        r#"{"id": 502, "status": "queued"}"#,
+        &[],
+    );
+    let refused = enqueue(ask(vec![501], "s-3")).await.into_act();
+    assert_eq!(outbox.send(refused.id).await.unwrap(), "Sent");
+    let words = "No indexers available with Interactive Search enabled";
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/502"),
+        200,
+        &json!({"id": 502, "name": "MoviesSearch", "status": "failed", "message": words,
+                "body": {"movieIds": [501]}})
+        .to_string(),
+    );
+    assert_eq!(
+        outbox.confirm(refused.id, 1, 1).await.unwrap(),
+        format!("Failed: {words}")
+    );
+    let failed = act_of(refused.id).await;
+    assert_eq!(
+        (
+            failed.state.as_str(),
+            failed.error_class.as_deref(),
+            failed.attempts
+        ),
+        ("failed", Some("refused"), 1)
+    );
+    for read in 2..=singularr::core::outbox::READS {
+        assert_eq!(
+            outbox.confirm(refused.id, 1, read).await.unwrap(),
+            "Already failed"
+        );
+    }
+    assert_eq!(commands(), 3, "never sent again");
+    // A search without a clear answer: looked for among the manager's commands. An older one of
+    // its scope and one of another name answer nothing. The one queued since its send confirms it.
+    recorded.fail_once(
+        Method::Post,
+        &radarr("/command"),
+        "connection reset by peer",
+    );
+    let unclear = enqueue(ask(vec![500, 501], "s-4")).await.into_act();
+    assert_eq!(outbox.send(unclear.id).await.unwrap(), "Unconfirmed");
+    let now = chrono::Utc::now().to_rfc3339();
+    let older = json!({"id": 480, "name": "MoviesSearch", "status": "completed",
+                       "queued": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+                       "body": {"movieIds": [500, 501]}});
+    let other = json!({"id": 481, "name": "RefreshMovie", "status": "started", "queued": now,
+                       "body": {"movieIds": [500, 501]}});
+    recorded.answer(
+        Method::Get,
+        &radarr("/command"),
+        200,
+        &json!([older, other]).to_string(),
+    );
+    assert_eq!(
+        outbox.confirm(unclear.id, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    let since = json!({"id": 503, "name": "MoviesSearch", "status": "started", "queued": now,
+                       "body": {"movieIds": [501, 500]}});
+    recorded.answer(
+        Method::Get,
+        &radarr("/command"),
+        200,
+        &json!([older, other, since]).to_string(),
+    );
+    assert_eq!(outbox.confirm(unclear.id, 1, 2).await.unwrap(), "Confirmed");
+    let found = act_of(unclear.id).await;
+    assert_eq!(
+        (
+            found.attempts,
+            &found.result.unwrap()["confirmed"]["command"]
+        ),
+        (1, &json!(503))
+    );
+    assert_eq!(commands(), 4, "the search was not sent again");
+    // An act pending when its manager's access is taken back: it fails, nothing leaves.
+    let waiting = enqueue(ask(vec![500], "s-5")).await.into_act();
     st.engines
         .access
         .set(
@@ -16507,19 +16762,535 @@ async fn a_search_is_superseded_by_a_newer_one_and_an_act_waits_on_its_access() 
         .await
         .unwrap();
     deliver_acts(&st).await;
-    let refused = singularr::core::outbox::act(&t.pool, newer.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let held = act_of(waiting.id).await;
     assert_eq!(
         (
-            refused.state.as_str(),
-            refused.error_class.as_deref(),
-            refused.attempts
+            held.state.as_str(),
+            held.error_class.as_deref(),
+            held.attempts
         ),
         ("failed", Some("access"), 0)
     );
-    assert_eq!(commands(), 1, "nothing left");
+    assert_eq!(commands(), 4, "nothing left");
+    t.drop_db().await;
+}
+
+/// An import is confirmed by a file of its own alone: one of its names, added since its send. A
+/// file the import did not bring and a command that completed confirm nothing. A second Import
+/// anyway while the first is open is that act: one ManualImport. A command the manager no longer
+/// knows leaves the answer to the file. A command that failed is the manager's no when no file
+/// is there. An import without a clear answer is journaled once its own file confirms it.
+#[tokio::test]
+async fn an_import_is_confirmed_by_its_own_file_alone() {
+    let Some(t) = TestDb::new("acts_import").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let radarr = |path: &str| format!("{RADARR}/api/v3{path}");
+    recorded.answer(
+        Method::Get,
+        &radarr("/manualimport"),
+        200,
+        &fixture("radarr_manualimport.json"),
+    );
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 900, "status": "queued"}"#,
+    );
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let path = format!(
+        "/api/v1/activity/queue/q-{}/import",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let imports = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, body)| {
+                *m == Method::Post
+                    && at == "/api/v3/command"
+                    && body.as_ref().is_some_and(|b| b["name"] == "ManualImport")
+            })
+            .count()
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let forced = || bodies_of(&t.pool, "download_import_forced");
+    // The movie's files as Radarr lists them, each added now: where it came from in the download.
+    let added = chrono::Utc::now().to_rfc3339();
+    let file = |id: i64, relative: &str, original: &str| {
+        json!({
+            "id": id, "movieId": 4806, "relativePath": relative,
+            "path": format!("/media/movies/The Devil Wears Prada (2006)/{relative}"),
+            "size": 7_911_378_658_i64, "dateAdded": added, "originalFilePath": original,
+            "quality": {
+                "quality": {"id": 7, "name": "Bluray-1080p"},
+                "revision": {"version": 1, "real": 0, "isRepack": false}
+            },
+            "languages": [{"id": 1, "name": "English"}],
+            "customFormats": [], "customFormatScore": 0
+        })
+    };
+    let download = "The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99";
+    let other = file(
+        30001,
+        "The Devil Wears Prada (2006) [Remux-1080p].mkv",
+        "The.Devil.Wears.Prada.2006.REMUX-FraMeSToR/the.devil.wears.prada.2006.remux.mkv",
+    );
+    let own = |id: i64| {
+        file(
+            id,
+            "The Devil Wears Prada (2006) [Bluray-1080p].mkv",
+            &format!("{download}/The Devil Wears Prada.mkv"),
+        )
+    };
+    let files = |listed: &[&serde_json::Value]| {
+        recorded.answer(
+            Method::Get,
+            &radarr("/moviefile?movieId=4806"),
+            200,
+            &json!(listed).to_string(),
+        );
+    };
+    // A second Import anyway from another tab while the first is open: that act.
+    let acts_running = acts_runtime(&st);
+    let (status, _, first) = call(&app, "POST", &path, &keyed("i-1"), None).await;
+    let (second_status, _, second) = call(&app, "POST", &path, &keyed("i-2"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert_eq!(
+        (&first["act"], &first["command"], &first["state"]),
+        (&json!("import"), &json!(900), &json!("sent"))
+    );
+    assert_eq!(second["act_id"], first["act_id"]);
+    assert_eq!(imports(), 1, "one ManualImport");
+    assert_eq!(forced().await.len(), 1);
+    // The command completed and a file the import did not bring is listed: nothing confirms it.
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/900"),
+        200,
+        r#"{"id": 900, "name": "ManualImport", "status": "completed"}"#,
+    );
+    files(&[&other]);
+    let import = first["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(import, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    // Its own file: confirmed. The import was journaled once, at its answer.
+    files(&[&other, &own(30002)]);
+    assert_eq!(outbox.confirm(import, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(
+        act_of(import).await.result.unwrap()["confirmed"]["file"],
+        "The Devil Wears Prada (2006) [Bluray-1080p].mkv"
+    );
+    assert_eq!(forced().await.len(), 1);
+    // An import whose command the manager no longer knows: its file decides.
+    let acts_running = acts_runtime(&st);
+    let (status, _, gone) = call(&app, "POST", &path, &keyed("i-3"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_ne!(gone["act_id"], first["act_id"]);
+    recorded.answer(Method::Get, &radarr("/command/900"), 404, "");
+    files(&[&other]);
+    let behind = gone["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(behind, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    files(&[&other, &own(30003)]);
+    assert_eq!(outbox.confirm(behind, 1, 2).await.unwrap(), "Confirmed");
+    // The command of the next import failed. No file is there: the manager's no, in its words.
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 901, "status": "queued"}"#,
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, refused) = call(&app, "POST", &path, &keyed("i-4"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    let words = "Import failed, path does not exist or is not accessible by Radarr";
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/901"),
+        200,
+        &json!({"id": 901, "name": "ManualImport", "status": "failed", "message": words})
+            .to_string(),
+    );
+    files(&[&other]);
+    let no = refused["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(no, 1, 1).await.unwrap(),
+        format!("Failed: {words}")
+    );
+    let failed = act_of(no).await;
+    assert_eq!(
+        (failed.error_class.as_deref(), failed.attempts),
+        (Some("refused"), 1)
+    );
+    // An import without a clear answer: nothing is journaled until its own file confirms it.
+    recorded.fail_once(
+        Method::Post,
+        &radarr("/command"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, lost) = call(&app, "POST", &path, &keyed("i-5"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    let unclear = lost["act"].as_i64().unwrap();
+    let journaled = forced().await.len();
+    assert_eq!(
+        outbox.confirm(unclear, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    assert_eq!(
+        forced().await.len(),
+        journaled,
+        "another file journals nothing"
+    );
+    files(&[&other, &own(30004)]);
+    assert_eq!(outbox.confirm(unclear, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(forced().await.len(), journaled + 1);
+    assert_eq!(imports(), 4);
+    t.drop_db().await;
+}
+
+/// A Sonarr season pack is one download with an entry in the queue for each episode. Its grab is
+/// confirmed by the first entry that lists it. Its import is confirmed by a file of one of its
+/// episodes added since the send: a new file of another episode confirms nothing. Its removal is
+/// one call, confirmed once the queue lists none of its entries.
+#[tokio::test]
+async fn a_season_pack_s_queue_entries_answer_for_one_download() {
+    let Some(t) = TestDb::new("acts_pack").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    const PACK: &str = "Avatar.The.Last.Airbender.2024.S01.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX";
+    const PACK_HASH: &str = "AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12";
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let outbox = st.outbox();
+    let app = routes::router(st.clone());
+    let sonarr = |path: &str| format!("{SONARR}/api/v3{path}");
+    let entry = |id: i64, episode: i64| {
+        json!({
+            "id": id, "seriesId": 7, "episodeId": episode, "seasonNumber": 1, "title": PACK,
+            "status": "completed", "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importPending", "statusMessages": [],
+            "downloadId": PACK_HASH, "protocol": "torrent", "indexer": "Indexer Two",
+            "downloadClient": "qBittorrent"
+        })
+    };
+    let queue = |records: &[serde_json::Value]| {
+        recorded.answer(
+            Method::Get,
+            &sonarr("/queue"),
+            200,
+            &json!({"page": 1, "pageSize": 500, "totalRecords": records.len(),
+                    "records": records})
+            .to_string(),
+        );
+    };
+    queue(&[entry(7001, 16846), entry(7002, 16847), entry(7003, 16848)]);
+    recorded.answer(Method::Post, &sonarr("/release"), 200, r#"{"guid": "g"}"#);
+    recorded.answer(Method::Delete, &sonarr("/queue/"), 200, "");
+    recorded.answer(
+        Method::Get,
+        &sonarr("/episode"),
+        200,
+        &json!([
+            {"id": 16846, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 1, "hasFile": true,
+             "monitored": true},
+            {"id": 16847, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 2, "hasFile": false,
+             "monitored": true},
+            {"id": 16848, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 3, "hasFile": false,
+             "monitored": true}
+        ])
+        .to_string(),
+    );
+    // The pack in the download client, its three entries claimed by Sonarr.
+    let torrent = singularr::engines::ClientDownload {
+        id: PACK_HASH.to_ascii_lowercase(),
+        download_id: PACK_HASH.to_string(),
+        protocol: singularr::engines::Protocol::Torrent,
+        name: PACK.to_string(),
+        category: Some("sonarr".to_string()),
+        status: singularr::engines::DownloadStatus::Seeding,
+        state: "uploading".to_string(),
+        progress: 1.0,
+        size_bytes: 14_042_331_136,
+        downloaded_bytes: None,
+        added_at: None,
+        completed_at: None,
+        save_path: Some("/downloads".to_string()),
+        speed: None,
+        upload_speed: None,
+        eta: None,
+        tracker: None,
+        seeds: None,
+        peers: None,
+        ratio: None,
+        seeding_seconds: 60,
+    };
+    let mut claims = Claims::default();
+    claims.queues.insert(
+        "sonarr".to_string(),
+        [7001, 7002, 7003]
+            .into_iter()
+            .map(|queue_id| singularr::engines::QueueItem {
+                queue_id,
+                engine_title_id: Some(7),
+                title: PACK.to_string(),
+                download_id: Some(PACK_HASH.to_string()),
+                status: Some("completed".to_string()),
+                tracked_state: Some("importPending".to_string()),
+                tracked_status: Some("warning".to_string()),
+                messages: Vec::new(),
+                indexer: Some("Indexer Two".to_string()),
+            })
+            .collect(),
+    );
+    reconcile(&t.pool, &journal, "qbittorrent", vec![torrent], &claims)
+        .await
+        .unwrap();
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // The grab of the pack: the first of its entries confirms it.
+    let avatar = title_with_tvdb(&t.pool, 385925).await;
+    let release = singularr::engines::FoundRelease {
+        guid: "https://indexer.example.org/guid/5e4a0c7d1b2f".to_string(),
+        indexer_id: 18,
+        indexer: Some("Indexer Two".to_string()),
+        name: PACK.to_string(),
+        protocol: Some("torrent".to_string()),
+        quality: Some("WEBDL-1080p".to_string()),
+        size: Some(14_042_331_136),
+        age_days: Some(1),
+        published: None,
+        seeders: Some(41),
+        leechers: Some(3),
+        languages: vec!["English".to_string()],
+        group: Some("FLUX".to_string()),
+        edition: None,
+        season: Some(1),
+        episodes: Vec::new(),
+        full_season: true,
+        formats: Vec::new(),
+        score: Some(0),
+        approved: true,
+        rejections: Vec::new(),
+        temporarily_rejected: false,
+    };
+    let mut new = acts::grab(
+        "sonarr",
+        "Sonarr",
+        acts::title_json(
+            avatar,
+            "show",
+            Some(82452),
+            "Avatar: The Last Airbender",
+            Some(2024),
+        ),
+        7,
+        &release,
+        "user:owner@example.com",
+    );
+    new.key = "api:user:owner@example.com:pack".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let grab = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    assert_eq!(outbox.send(grab.id).await.unwrap(), "Sent");
+    assert_eq!(outbox.confirm(grab.id, 1, 1).await.unwrap(), "Confirmed");
+    assert_eq!(
+        act_of(grab.id).await.result.unwrap()["confirmed"],
+        json!({"queue": 7001, "download": PACK_HASH})
+    );
+    // Import anyway and remove: each asks for the pack by its first entry.
+    let file = |path: &str, episode: i64| {
+        json!({
+            "path": path, "size": 2_340_388_522_i64, "series": {"id": 7}, "seasonNumber": 1,
+            "episodes": [{"id": episode}],
+            "quality": {
+                "quality": {"id": 3, "name": "WEBDL-1080p", "source": "web", "resolution": 1080},
+                "revision": {"version": 1, "real": 0, "isRepack": false}
+            },
+            "languages": [{"id": 1, "name": "English"}], "releaseGroup": "FLUX",
+            "downloadId": PACK_HASH, "indexerFlags": 0, "releaseType": "seasonPack",
+            "rejections": [{"reason": "Not an upgrade for existing episode file(s)",
+                            "type": "permanent"}]
+        })
+    };
+    recorded.answer(
+        Method::Get,
+        &sonarr("/manualimport"),
+        200,
+        &json!([
+            file(
+                &format!("/downloads/{PACK}/Avatar.The.Last.Airbender.2024.S01E01.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX.mkv"),
+                16846
+            ),
+            file(
+                &format!("/downloads/{PACK}/Avatar.The.Last.Airbender.2024.S01E02.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX.mkv"),
+                16847
+            ),
+        ])
+        .to_string(),
+    );
+    recorded.answer_body(
+        Method::Post,
+        &sonarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 950, "status": "queued"}"#,
+    );
+    let row = format!("q-{}", PACK_HASH.to_ascii_lowercase());
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let acts_running = acts_runtime(&st);
+    let (imported_status, _, imported) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/activity/queue/{row}/import"),
+        &session,
+        None,
+    )
+    .await;
+    let (removed_status, _, removed) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/activity/queue/{row}?blocklist=false"),
+        &session,
+        None,
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(imported_status, StatusCode::OK, "{imported}");
+    assert_eq!(removed_status, StatusCode::OK, "{removed}");
+    let sent = acts_sent(&recorded);
+    let manual: Vec<&serde_json::Value> = sent
+        .iter()
+        .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/command")
+        .filter_map(|(_, _, body)| body.as_ref())
+        .filter(|b| b["name"] == "ManualImport")
+        .collect();
+    assert_eq!(manual.len(), 1, "{sent:?}");
+    assert_eq!(
+        (
+            &manual[0]["importMode"],
+            &manual[0]["files"][0]["episodeIds"],
+            &manual[0]["files"][1]["episodeIds"]
+        ),
+        (&json!("copy"), &json!([16846]), &json!([16847]))
+    );
+    let removals: Vec<&str> = sent
+        .iter()
+        .filter(|(m, _, _)| *m == Method::Delete)
+        .map(|(_, at, _)| at.as_str())
+        .collect();
+    assert_eq!(
+        removals,
+        ["/api/v3/queue/7001?removeFromClient=true&blocklist=false"]
+    );
+    // The import: a new file of episode 5 is not the pack's. Episode 2's is.
+    let added = chrono::Utc::now().to_rfc3339();
+    let episode_file = |id: i64, relative: &str, at: &str| {
+        json!({
+            "id": id, "seriesId": 7, "seasonNumber": 1, "relativePath": relative,
+            "path": format!("{AVATAR_FOLDER}/{relative}"), "size": 2_340_388_522_i64,
+            "dateAdded": at,
+            "quality": {
+                "quality": {"id": 3, "name": "WEBDL-1080p"},
+                "revision": {"version": 1, "real": 0, "isRepack": false}
+            },
+            "languages": [{"id": 1, "name": "English"}],
+            "customFormats": [], "customFormatScore": 0
+        })
+    };
+    let held = episode_file(
+        34462,
+        &format!("Season 01/{AVATAR_FILE}"),
+        "2024-03-01T00:00:00Z",
+    );
+    let fifth = episode_file(
+        34470,
+        "Season 01/Avatar - The Last Airbender (2024) - S01E05 - Spirited Away [WEBDL-1080p][Opus 5.1][HEVC]-Kitsune.mkv",
+        &added,
+    );
+    let second = episode_file(
+        34471,
+        "Season 01/Avatar - The Last Airbender (2024) - S01E02 - Warriors [WEBDL-1080p][Opus 5.1][HEVC]-Kitsune.mkv",
+        &added,
+    );
+    recorded.answer(
+        Method::Get,
+        &sonarr("/command/950"),
+        200,
+        r#"{"id": 950, "name": "ManualImport", "status": "started"}"#,
+    );
+    let files = |listed: &[&serde_json::Value]| {
+        recorded.answer(
+            Method::Get,
+            &sonarr("/episodefile?seriesId=7"),
+            200,
+            &json!(listed).to_string(),
+        );
+    };
+    files(&[&held, &fifth]);
+    let import = imported["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(import, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    files(&[&held, &fifth, &second]);
+    assert_eq!(outbox.confirm(import, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(
+        act_of(import).await.result.unwrap()["confirmed"]["file"],
+        second["relativePath"]
+    );
+    // The removal: two entries of the pack still listed, then none.
+    queue(&[entry(7002, 16847), entry(7003, 16848)]);
+    let removal = removed["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(removal, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    queue(&[]);
+    assert_eq!(outbox.confirm(removal, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(bodies_of(&t.pool, "download_queue_removed").await.len(), 1);
     t.drop_db().await;
 }
 

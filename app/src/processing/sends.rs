@@ -21,7 +21,7 @@ use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::outbound::OutboundError;
 use crate::core::outbox::{
     ABSENT, ACCESS, Act, BY_HAND, CANCELLED, CONFIRMED, ConfirmBy, Confirmation, Deliver,
-    Delivered, FAILED, Held, NewAct, Outbox, Plan, Resend, UNAVAILABLE, UNKNOWN,
+    Delivered, FAILED, Held, Hold, NewAct, Outbox, Plan, Resend, UNAVAILABLE, UNKNOWN,
 };
 use crate::engines::service::EngineSet;
 use crate::engines::{EngineError, Refusal};
@@ -33,6 +33,8 @@ use std::time::Duration;
 
 /// The action of a send, as the bridge's adapter declares it.
 pub const ACTION: &str = "send";
+/// The kind of integration a send is for.
+pub const KIND: &str = "bridge";
 /// The first read of a send: at once. The bridge names its job in its answer.
 pub const FIRST_READ: Duration = Duration::ZERO;
 /// The reads after it: 30 s on, then twice as long each time. Six reads take 15.5 min.
@@ -51,7 +53,8 @@ pub const NO_SYNC: &str = "sync_off";
 /// Why a send is held back while the sync is off.
 pub const SYNC_IS_OFF: &str = "Integration sync is off";
 
-/// How a send is confirmed: by reads, never sent again on its own.
+/// How a send is confirmed: by reads, never sent again on its own. The bridge refuses a file an
+/// open run holds: a send gives its open key up at its 2xx.
 pub const PLAN: Plan = Plan {
     confirm: ConfirmBy::Read {
         first: FIRST_READ,
@@ -59,6 +62,7 @@ pub const PLAN: Plan = Plan {
         window: READ_WINDOW,
     },
     resend: Resend::Never,
+    hold: Hold::UntilAnswered,
 };
 
 /// What a send asks: the file, the flow and the title the file belongs to.
@@ -87,6 +91,7 @@ pub fn by_hand(
 ) -> NewAct {
     NewAct {
         integration: service.to_string(),
+        kind: KIND.to_string(),
         action: ACTION.to_string(),
         key,
         open_key: Some(open_key(service, path, flow)),
@@ -116,6 +121,7 @@ pub struct RuleSend<'a> {
 pub fn by_rule(s: RuleSend<'_>) -> NewAct {
     NewAct {
         integration: s.service.to_string(),
+        kind: KIND.to_string(),
         action: ACTION.to_string(),
         key: format!("rule:{}:{}:{}", s.rule, s.copy, s.claim),
         open_key: Some(open_key(s.service, s.path, s.flow)),
@@ -185,6 +191,7 @@ pub fn with(
     sync: bool,
 ) -> Outbox {
     outbox.deliver(
+        KIND,
         ACTION,
         Arc::new(Sends::new(
             pool.clone(),

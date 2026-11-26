@@ -385,6 +385,10 @@ pub struct ManagerCommand {
     pub status: String,
     /// The manager's message, when it gives one.
     pub message: Option<String>,
+    /// What it was asked, as the manager keeps it: `{"movieIds": [500]}`.
+    pub body: Value,
+    /// When the manager queued it.
+    pub queued: Option<DateTime<Utc>>,
 }
 
 impl ManagerCommand {
@@ -396,6 +400,11 @@ impl ManagerCommand {
     /// It waits to run or runs now.
     pub fn open(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "started")
+    }
+
+    /// It ran and failed: a clear no, in the manager's message.
+    pub fn failed(&self) -> bool {
+        self.status == "failed"
     }
 }
 
@@ -478,6 +487,16 @@ pub trait LibraryEngine: Send + Sync {
     /// `None`: the manager knows no command of this id.
     async fn command(&self, _id: i64) -> Result<Option<ManagerCommand>, EngineError> {
         Ok(None)
+    }
+    /// The commands the manager keeps now, lately queued ones among them. Each says what it was
+    /// asked. The read that finds a search sent without a clear answer.
+    async fn commands(&self) -> Result<Vec<ManagerCommand>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The newest `limit` grab records of the manager's history, newest first: the read that
+    /// confirms a grab. Records of other kinds are left out.
+    async fn grab_records(&self, _limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        Ok(Vec::new())
     }
     /// The files a title holds now, read now: a movie's file, a series' episode files. The read
     /// that confirms an import.

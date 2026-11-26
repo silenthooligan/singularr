@@ -290,12 +290,13 @@ impl ArrClient {
                 what: "command",
                 message: e.to_string(),
             })?;
-        Ok(Some(ManagerCommand {
-            id: raw.id.unwrap_or(id),
-            name: raw.name.unwrap_or_default(),
-            status: raw.status.unwrap_or_default().to_ascii_lowercase(),
-            message: raw.message.filter(|m| !m.trim().is_empty()),
-        }))
+        Ok(Some(manager_command(raw, id)))
+    }
+
+    /// The commands the manager keeps now.
+    async fn commands(&self) -> Result<Vec<ManagerCommand>, EngineError> {
+        let raw: Vec<RawCommand> = self.get("commands", "/command").await?;
+        Ok(raw.into_iter().map(|c| manager_command(c, 0)).collect())
     }
 
     async fn grabs(&self, page: u32, page_size: u32) -> Result<GrabPage, EngineError> {
@@ -532,6 +533,22 @@ struct RawCommand {
     name: Option<String>,
     status: Option<String>,
     message: Option<String>,
+    #[serde(default)]
+    body: Value,
+    queued: Option<String>,
+}
+
+/// A command as the manager answers it. `id` stands in when it names none.
+fn manager_command(raw: RawCommand, id: i64) -> ManagerCommand {
+    let queued = date(&raw.queued);
+    ManagerCommand {
+        id: raw.id.unwrap_or(id),
+        name: raw.name.unwrap_or_default(),
+        status: raw.status.unwrap_or_default().to_ascii_lowercase(),
+        message: raw.message.filter(|m| !m.trim().is_empty()),
+        body: raw.body,
+        queued,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1806,6 +1823,14 @@ impl LibraryEngine for Radarr {
         self.client.command(id).await
     }
 
+    async fn commands(&self) -> Result<Vec<ManagerCommand>, EngineError> {
+        self.client.commands().await
+    }
+
+    async fn grab_records(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.client.history_records(limit, "&eventType=1").await
+    }
+
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
         self.client.queue("includeUnknownMovieItems").await
     }
@@ -1992,6 +2017,16 @@ impl LibraryEngine for Sonarr {
 
     async fn command(&self, id: i64) -> Result<Option<ManagerCommand>, EngineError> {
         self.0.command(id).await
+    }
+
+    async fn commands(&self) -> Result<Vec<ManagerCommand>, EngineError> {
+        self.0.commands().await
+    }
+
+    async fn grab_records(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.0
+            .history_records(limit, "&includeEpisode=true&eventType=1")
+            .await
     }
 
     async fn grabs(&self, page: u32, page_size: u32) -> Result<GrabPage, EngineError> {

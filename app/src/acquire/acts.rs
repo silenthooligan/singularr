@@ -3,28 +3,31 @@
 //! `service` make them. A worker of the `acts` queue sends each once. Reads confirm each by what
 //! shows it took place:
 //!
-//! - A grab: the manager's queue lists the release for the title. Else its history records the
-//!   grab. The first read comes after 10 s, the last within 10 min. A grab is never sent again:
-//!   one neither listed nor recorded at the last read fails.
-//! - A search: the command it queued completed. A command that failed is absent. So is one the
-//!   manager no longer knows: the search is sent again, three sends at most. A search without a
-//!   clear answer names no command: it is sent again at the last read.
-//! - An import: its command completed and the title holds a file added since the send. It is
-//!   never sent again.
-//! - A removal: the queue no longer lists the entry. One still listed at the last read is sent
-//!   again, three sends at most.
+//! - A grab: the manager's queue lists the release for the title. Else its grab records hold it.
+//!   The first read comes after 10 s, the last within 10 min. A grab is never sent again: one
+//!   neither listed nor recorded at the last read fails.
+//! - A search: the manager lists its command as queued, started or completed. A command that
+//!   failed is the manager's no: it is never sent again. A command the manager no longer knows
+//!   is absent. So is one orphaned or aborted: the search is sent again, three sends at most. A
+//!   search without a clear answer is looked for among the commands queued since the send.
+//! - An import: the title holds a file of the import's own, added since the send: one of its
+//!   names or one of its episodes. A command the manager no longer knows leaves that to the
+//!   file. Only a command that failed is a no. It is never sent again.
+//! - A removal: the queue no longer lists the download. One still listed at the last read is
+//!   sent again, three sends at most.
 //!
-//! Each act holds an open key while Singularr does not know whether the manager has it: the
-//! release of a grab ([`release_key`]), the scope of a search ([`scope_key`]), the download of an
-//! import or a removal. A second ask of it then is that act. `release_grabbed` follows a grab's
-//! confirmation. `download_queue_removed` follows the read that finds the entry gone.
-//! `search_sent` and `download_import_forced` follow the manager's answer, as before the outbox.
+//! Each act holds an open key until it is confirmed or failed: the release of a grab
+//! ([`release_key`]), the scope of a search ([`scope_key`]), the download of an import or a
+//! removal. A second ask of it then is that act: a grab from a second tab, a second Import
+//! anyway. `release_grabbed` follows a grab's confirmation. `download_queue_removed` follows the
+//! read that finds the download gone. `search_sent` and `download_import_forced` follow the
+//! manager's answer, as before the outbox.
 
 use crate::core::journal::{JournalTx, NewEvent, event};
 use crate::core::outbound::OutboundError;
 use crate::core::outbox::{
-    ACCESS, Act, CONFIRMED, ConfirmBy, Confirmation, Deliver, Delivered, Held, NewAct, Outbox,
-    Plan, Resend, SENT, UNAVAILABLE,
+    ACCESS, Act, CONFIRMED, ConfirmBy, Confirmation, Deliver, Delivered, Held, Hold, NewAct,
+    Outbox, Plan, Resend, SENT, UNAVAILABLE,
 };
 use crate::core::units;
 use crate::engines::arr;
@@ -44,9 +47,11 @@ pub const IMPORT: &str = "import";
 pub const REMOVE: &str = "remove";
 /// The actions this delivery sends.
 pub const ACTIONS: [&str; 4] = [GRAB, SEARCH, IMPORT, REMOVE];
+/// The kind of integration these acts are for.
+pub const KIND: &str = "manager";
 
 /// The class of an act the manager refused, in its own words.
-pub const REFUSED: &str = "refused";
+pub use crate::core::outbox::REFUSED;
 /// The class of an act the manager does not offer.
 pub const NOT_OFFERED: &str = "not_offered";
 /// The class of an act whose call reached nothing: the manager is down or paused.
@@ -62,6 +67,7 @@ pub const GRAB_PLAN: Plan = Plan {
         window: Duration::from_secs(600),
     },
     resend: Resend::Never,
+    hold: Hold::UntilSettled,
 };
 /// A search: its command read after 10 s, then 20 s on, twice as long each time. Six reads take
 /// 10.5 min. Sent again when absent.
@@ -72,15 +78,18 @@ pub const SEARCH_PLAN: Plan = Plan {
         window: Duration::from_secs(900),
     },
     resend: Resend::WhenAbsent,
+    hold: Hold::UntilSettled,
 };
-/// An import: its command and then the file, read as a search's command is. Never sent again.
+/// An import: the file read after 10 s, then a minute on, twice as long each time. Six reads take
+/// 31 min: a large file takes a while to move. Never sent again.
 pub const IMPORT_PLAN: Plan = Plan {
     confirm: ConfirmBy::Read {
         first: Duration::from_secs(10),
-        every: Duration::from_secs(20),
-        window: Duration::from_secs(900),
+        every: Duration::from_secs(60),
+        window: Duration::from_secs(3600),
     },
     resend: Resend::Never,
+    hold: Hold::UntilSettled,
 };
 /// A removal: the queue read after 5 s, then 10 s on, twice as long each time. Six reads take
 /// 5.3 min. Sent again when absent.
@@ -91,13 +100,14 @@ pub const REMOVE_PLAN: Plan = Plan {
         window: Duration::from_secs(600),
     },
     resend: Resend::WhenAbsent,
+    hold: Hold::UntilSettled,
 };
 
 /// How far a manager's clock may run behind the database's: a record or a file made this long
 /// before the send answers for it.
 const CLOCK_ALLOWANCE_SECS: i64 = 60;
-/// The history records a grab's read looks through.
-const HISTORY_READ: u32 = 100;
+/// The grab records a grab's read looks through: of the grabs alone.
+const GRAB_RECORDS: u32 = 100;
 
 /// The key of a grab of one release for one title: a grab's open key. A grab a job makes takes
 /// it as its key for ever (section 4.6).
@@ -164,6 +174,7 @@ pub fn grab(
     let title_id = title_id_of(&title);
     NewAct {
         integration: manager.to_string(),
+        kind: KIND.to_string(),
         action: GRAB.to_string(),
         key: String::new(),
         open_key: Some(release_key(
@@ -248,6 +259,7 @@ pub fn search(
     let title_id = of.title.as_ref().and_then(title_id_of);
     NewAct {
         integration: manager.to_string(),
+        kind: KIND.to_string(),
         action: SEARCH.to_string(),
         key: String::new(),
         open_key: Some(scope_key(manager, call)),
@@ -346,6 +358,7 @@ pub fn import(
 ) -> NewAct {
     NewAct {
         integration: manager.to_string(),
+        kind: KIND.to_string(),
         action: IMPORT.to_string(),
         key: String::new(),
         open_key: Some(format!("import:{manager}:{}", download.hash)),
@@ -377,6 +390,7 @@ pub fn remove(
 ) -> NewAct {
     NewAct {
         integration: manager.to_string(),
+        kind: KIND.to_string(),
         action: REMOVE.to_string(),
         key: String::new(),
         open_key: Some(format!("remove:{manager}:{}", download.hash)),
@@ -512,16 +526,14 @@ impl ManagerActs {
                 json!({"queue": q.queue_id, "download": q.download_id}),
             ));
         }
-        let since =
-            act.sent_at.unwrap_or(act.created_at) - chrono::Duration::seconds(CLOCK_ALLOWANCE_SECS);
-        let history = engine
-            .history(HISTORY_READ)
+        let since = since_send(act);
+        let records = engine
+            .grab_records(GRAB_RECORDS)
             .await
             .map_err(|e| e.to_string())?;
         Ok(
-            match history.iter().find(|h| {
-                h.event == "grabbed"
-                    && h.source_title.as_deref().is_some_and(same)
+            match records.iter().find(|h| {
+                h.source_title.as_deref().is_some_and(same)
                     && (title.is_none() || h.engine_title_id == title)
                     && h.at >= since
             }) {
@@ -531,66 +543,187 @@ impl ManagerActs {
         )
     }
 
-    /// A command ran to its end. `Absent` for one that failed or that the manager no longer
-    /// knows. `None` while it waits or runs.
-    async fn command_ran(&self, act: &Act, id: i64) -> Result<Option<Confirmation>, String> {
+    /// A search took place: the manager lists its command as queued, started or completed. A
+    /// command that failed is a no in the manager's words. So is one cancelled. A command the
+    /// manager no longer knows is absent. So is one orphaned or aborted. A search without a clear
+    /// answer names no command: the manager's commands queued since the send are looked through
+    /// for one of its name and scope.
+    async fn searched(&self, act: &Act) -> Result<Confirmation, String> {
         let engine = self.manager(act)?;
-        Ok(match engine.command(id).await.map_err(|e| e.to_string())? {
-            Some(c) if c.completed() => Some(Confirmation::Done(
-                json!({"command": id, "status": c.status}),
-            )),
-            Some(c) if c.open() => None,
-            _ => Some(Confirmation::Absent),
+        let found = match command_of(act) {
+            Some(id) => engine.command(id).await.map_err(|e| e.to_string())?,
+            // Taken without a command to read: the answer is all there is.
+            None if answered(act) => return Ok(Confirmation::Done(json!({"command": null}))),
+            None => {
+                let since = since_send(act);
+                engine
+                    .commands()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|c| same_search(act, c) && c.queued.is_some_and(|q| q >= since))
+            }
+        };
+        Ok(match found {
+            Some(c) if c.failed() || c.status == "cancelled" => {
+                Confirmation::Failed(c.message.unwrap_or_else(|| format!("Search {}", c.status)))
+            }
+            Some(c) if matches!(c.status.as_str(), "orphaned" | "aborted") => Confirmation::Absent,
+            Some(c) => Confirmation::Done(json!({"command": c.id, "status": c.status})),
+            None => Confirmation::Absent,
         })
     }
 
-    /// An import took place: its command completed, then the title holds a file added since the
-    /// send. A command that failed is absent. One that completed without such a file is too.
+    /// An import took place: the title holds a file of the import's own, added since the send.
+    /// The command decides nothing but a no: one that failed, in the manager's message. One that
+    /// runs or completed waits for the file. So does one the manager no longer knows.
     async fn imported(&self, act: &Act) -> Result<Confirmation, String> {
-        if let Some(id) = command_of(act) {
-            match self.command_ran(act, id).await? {
-                Some(Confirmation::Done(_)) => {}
-                Some(other) => return Ok(other),
-                None => return Ok(Confirmation::NotYet),
-            }
+        if let Some(file) = self.own_file(act).await? {
+            return Ok(Confirmation::Done(
+                json!({"command": command_of(act), "file": file}),
+            ));
         }
-        let Some(title) = act.request.get("engine_title_id").and_then(Value::as_i64) else {
-            return Ok(Confirmation::Done(json!({"command": command_of(act)})));
+        let Some(id) = command_of(act) else {
+            return Ok(Confirmation::NotYet);
         };
-        let since =
-            act.sent_at.unwrap_or(act.created_at) - chrono::Duration::seconds(CLOCK_ALLOWANCE_SECS);
-        let files = self
-            .manager(act)?
-            .title_files(title)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(
-            match files
-                .iter()
-                .find(|f| f.date_added.is_some_and(|at| at >= since))
-            {
-                Some(f) => {
-                    Confirmation::Done(json!({"command": command_of(act), "file": f.relative_path}))
-                }
-                None => Confirmation::Absent,
-            },
-        )
+        let engine = self.manager(act)?;
+        Ok(match engine.command(id).await.map_err(|e| e.to_string())? {
+            Some(c) if c.failed() || c.status == "cancelled" => {
+                Confirmation::Failed(c.message.unwrap_or_else(|| format!("Import {}", c.status)))
+            }
+            _ => Confirmation::NotYet,
+        })
     }
 
-    /// A removal took place: the manager's queue no longer lists the entry.
+    /// The file of an import's own among the title's files, added since the send: its source
+    /// was one of the import's files. A file that holds one of its episodes is its own too.
+    async fn own_file(&self, act: &Act) -> Result<Option<String>, String> {
+        let Some(title) = act.request.get("engine_title_id").and_then(Value::as_i64) else {
+            return Ok(None);
+        };
+        let engine = self.manager(act)?;
+        let since = since_send(act);
+        let names: Vec<String> = act
+            .request
+            .get("names")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stem = |name: &str| {
+            name.rsplit_once('.')
+                .map_or(name, |(stem, _)| stem)
+                .to_string()
+        };
+        // The episodes the import names, by the manager's ids, as (season, number).
+        let ids: Vec<i64> = act
+            .request
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| f.get("episode_ids").and_then(Value::as_array))
+                    .flatten()
+                    .filter_map(Value::as_i64)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let episodes: Vec<(i32, i32)> = if ids.is_empty() {
+            Vec::new()
+        } else {
+            engine
+                .episodes(title, None)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|e| ids.contains(&e.id))
+                .map(|e| (e.season, e.number))
+                .collect()
+        };
+        let files = engine.title_files(title).await.map_err(|e| e.to_string())?;
+        Ok(files
+            .into_iter()
+            .filter(|f| f.date_added.is_some_and(|at| at >= since))
+            .find(|f| {
+                let named = [f.original_path.as_deref(), Some(f.relative_path.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .map(|p| file_name(p).to_ascii_lowercase())
+                    .any(|n| names.contains(&n));
+                let scene = f
+                    .scene_name
+                    .as_deref()
+                    .is_some_and(|s| names.iter().any(|n| stem(n) == s.to_ascii_lowercase()));
+                let episode = f.season_number.is_some_and(|s| {
+                    f.episode_numbers
+                        .iter()
+                        .any(|n| episodes.contains(&(s, *n)))
+                });
+                named || scene || episode
+            })
+            .map(|f| f.relative_path))
+    }
+
+    /// A removal took place: the manager's queue lists no entry of the download. A season pack
+    /// has one entry for each episode: all of them go.
     async fn removed(&self, act: &Act) -> Result<Confirmation, String> {
         let engine = self.manager(act)?;
         let hash = text(&act.request, &["download", "hash"]).unwrap_or_default();
-        let queue_id = act.request.get("queue_id").and_then(Value::as_i64);
         let entries = engine
             .queue_entries(hash)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(if entries.iter().any(|e| Some(e.queue_id) == queue_id) {
-            Confirmation::Absent
-        } else {
+        Ok(if entries.is_empty() {
             Confirmation::Done(json!({"listed": false}))
+        } else {
+            Confirmation::Absent
         })
+    }
+}
+
+/// When the reads of an act look back to: its send, less what a manager's clock may be behind.
+fn since_send(act: &Act) -> chrono::DateTime<chrono::Utc> {
+    act.sent_at.unwrap_or(act.created_at) - chrono::Duration::seconds(CLOCK_ALLOWANCE_SECS)
+}
+
+/// A command of the manager's is this search: its name and the ids it asks for.
+fn same_search(act: &Act, c: &crate::engines::ManagerCommand) -> bool {
+    let ids = |v: Option<&Value>| -> Vec<i64> {
+        let mut ids: Vec<i64> = v
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let Some(call) = call_of(act) else {
+        return false;
+    };
+    if arr::command_name(&call) != Some(c.name.as_str()) {
+        return false;
+    }
+    let body = &c.body;
+    match call {
+        ManagerAct::SearchMovies { movies } => {
+            ids(body.get("movieIds")) == ids(Some(&json!(movies)))
+        }
+        ManagerAct::SearchEpisodes { episodes } => {
+            ids(body.get("episodeIds")) == ids(Some(&json!(episodes)))
+        }
+        ManagerAct::SearchSeason { series, season } => {
+            body.get("seriesId").and_then(Value::as_i64) == Some(series)
+                && body.get("seasonNumber").and_then(Value::as_i64) == Some(i64::from(season))
+        }
+        ManagerAct::SearchSeries { series } => {
+            body.get("seriesId").and_then(Value::as_i64) == Some(series)
+        }
+        _ => false,
     }
 }
 
@@ -598,7 +731,7 @@ impl ManagerActs {
 pub fn with(outbox: Outbox, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
     let delivery: Arc<dyn Deliver> = Arc::new(ManagerActs::new(engines.clone(), sync));
     ACTIONS.iter().fold(outbox, |outbox, action| {
-        outbox.deliver(action, delivery.clone())
+        outbox.deliver(KIND, action, delivery.clone())
     })
 }
 
@@ -649,16 +782,7 @@ impl Deliver for ManagerActs {
     async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
         match act.action.as_str() {
             GRAB => self.grabbed(act).await,
-            SEARCH => match command_of(act) {
-                Some(id) => Ok(self
-                    .command_ran(act, id)
-                    .await?
-                    .unwrap_or(Confirmation::NotYet)),
-                // Taken without a command to read: the answer is all there is.
-                None if answered(act) => Ok(Confirmation::Done(json!({"command": null}))),
-                // No clear answer and no command to read: sent again at the last read.
-                None => Ok(Confirmation::Absent),
-            },
+            SEARCH => self.searched(act).await,
             IMPORT => self.imported(act).await,
             _ => self.removed(act).await,
         }
@@ -905,6 +1029,7 @@ mod tests {
         Act {
             id: 7,
             integration: new.integration,
+            kind: new.kind,
             action: new.action,
             idempotency_key: new.key,
             open_key: new.open_key,

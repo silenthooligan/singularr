@@ -295,7 +295,7 @@
         cached = null;
         $('#proc-error', dlg.el).innerHTML = String(MQ.callout('Sending', '', 'info'));
         /* A sent act is read three more times for the read that stores its run. */
-        const act = await MQ.follow(r.data?.id, { alive: () => dlg.el.isConnected, settle: 3 });
+        const act = await MQ.follow(r.data?.id, () => dlg.el.isConnected, { settle: 3 });
         if (!act) return;
         $('#proc-error', dlg.el).innerHTML = '';
         r = await answerOf(act, svcName);

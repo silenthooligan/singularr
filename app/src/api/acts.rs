@@ -79,6 +79,8 @@ pub struct ActView {
     pub id: i64,
     /// The integration it is sent to.
     pub integration: String,
+    /// The kind of integration: `bridge`, `manager`.
+    pub kind: String,
     /// The action: `send`.
     pub action: String,
     /// `pending`, `sending`, `sent`, `unknown`, `confirmed`, `failed` or `cancelled`.
@@ -115,6 +117,7 @@ impl ActView {
         ActView {
             id: a.id,
             integration: a.integration.clone(),
+            kind: a.kind.clone(),
             action: a.action.clone(),
             state: a.state.clone(),
             actor: a.actor.clone(),
