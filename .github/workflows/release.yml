@@ -1,8 +1,9 @@
 name: release
 
 # A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI, both native images verified and pushed, then the
-# GitHub release with the changelog's section for that version. Until 1.0 every release is a beta and
-# is published as a pre-release.
+# GitHub release with the changelog's section for that version. Until 1.0 every release is a beta. It
+# is published as the repository's latest release: the Releases box on the front page shows it. A
+# version with a suffix (0.2.0-rc.1) is published as a pre-release and never as the latest.
 
 on:
   push:
@@ -63,10 +64,10 @@ jobs:
           set -eu
           awk -v v="## $VERSION" 'index($0, v) == 1 {on = 1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           printf '\nImage: `ghcr.io/%s:%s`\n' "$GITHUB_REPOSITORY" "$VERSION" >> notes.md
-          prerelease=""
-          case "$VERSION" in 0.*|*-*) prerelease="--prerelease" ;; esac
+          flags="--latest"
+          case "$VERSION" in *-*) flags="--prerelease --latest=false" ;; esac
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "v$VERSION is already published"
           else
-            gh release create "v$VERSION" --title "Singularr $VERSION" --notes-file notes.md $prerelease --verify-tag
+            gh release create "v$VERSION" --title "Singularr $VERSION" --notes-file notes.md $flags --verify-tag
           fi
