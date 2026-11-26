@@ -226,6 +226,34 @@ pub async fn to_look_at<'c, E: PgExecutor<'c>>(
     .await
 }
 
+/// The open acts no job of their own will move: pending, sending or sent and holding a key. Each
+/// stood unchanged for `after` and has no queued or running send or read. The longest unchanged
+/// first, `limit` at most.
+pub async fn stranded<'c, E: PgExecutor<'c>>(
+    conn: E,
+    after: Duration,
+    limit: i64,
+) -> Result<Vec<Act>, sqlx::Error> {
+    sqlx::query_as::<_, Act>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM acts a
+         WHERE a.state IN ('pending', 'sending', 'sent')
+           AND (a.state <> 'sent' OR a.open_key IS NOT NULL)
+           AND a.updated_at < now() - make_interval(secs => $1::float8)
+           AND NOT EXISTS (
+               SELECT 1 FROM jobs j
+               WHERE j.kind IN ($2, $3) AND j.state IN ('queued', 'running')
+                 AND (j.payload->>'act')::bigint = a.id)
+         ORDER BY a.updated_at, a.id
+         LIMIT $4"
+    )))
+    .bind(after.as_secs_f64())
+    .bind(SEND_KIND)
+    .bind(CONFIRM_KIND)
+    .bind(limit)
+    .fetch_all(conn)
+    .await
+}
+
 /// Cancel the queued send of an act.
 pub async fn cancel_sends(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(

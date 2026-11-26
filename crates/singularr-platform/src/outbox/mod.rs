@@ -20,9 +20,13 @@
 //!   own: six reads at most, the first after its wait, each next wait twice the last, none past
 //!   the window. A read that finds it confirms it. A read that finds the service's no fails it at
 //!   once. A read that proves it absent at the last read fails it. An action sent again when
-//!   absent is sent again instead, three sends at most. A sent act that holds its key ends at its
-//!   last read: one not seen is taken as absent. Reads that never find an unknown act leave it as
-//!   it is: the owner settles it by hand.
+//!   absent is sent again instead, three sends at most. A read that cannot tell decides nothing:
+//!   a sent act that holds its key and is not seen by its last read is unknown, its key held
+//!   (class [`UNSEEN`]). Reads that never find an unknown act leave it as it is: the owner
+//!   settles it by hand.
+//! - The sweep settles an open act that no job of its own will move ([`Outbox::sweep`]): a
+//!   pending act whose send's job is gone fails before anything went out ([`STRANDED`]). A
+//!   sending act is unknown, its answer unrecorded. A sent act that holds its key is unknown.
 //! - Every change of state is an event: `act_requested`, `act_sent`, `act_unknown`,
 //!   `act_confirmed`, `act_failed`, `act_cancelled`, `act_resent`. The move to `sending` is none:
 //!   the move after it carries the answer. The domain hears of each change in the transaction that
@@ -96,6 +100,20 @@ pub const BY_HAND: &str = "by_hand";
 /// The class of an unknown act whose send has no answer recorded: its run's lease ran out, its
 /// process stopped or the write of its answer failed.
 pub const UNRECORDED: &str = "unrecorded";
+/// The class of an unknown act its reads could not see: the service took it with a 2xx, then no
+/// read could tell whether it took place.
+pub const UNSEEN: &str = "unseen";
+/// The class of a failed act whose send's job ended without sending it: nothing went out.
+pub const STRANDED: &str = "stranded";
+
+/// The kind of the job that settles the open acts no job of their own will move.
+pub const SWEEP_KIND: &str = "act.sweep";
+/// How often the sweep runs.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(300);
+/// How long an open act stays unchanged without a job of its own before the sweep settles it.
+pub const SWEEP_AFTER: Duration = Duration::from_secs(600);
+/// The acts one sweep settles at most.
+pub const SWEEP_MAX: i64 = 100;
 
 /// The events of an act's changes.
 pub const ACT_REQUESTED: &str = "act_requested";
@@ -732,14 +750,11 @@ impl Outbox {
             tx.commit().await.map_err(db)?;
             return Ok(format!("Not seen yet: read {read} of {READS}"));
         }
-        // A sent act that holds its key ends here: an act that cannot be seen by its last read is
-        // taken as absent. An unknown one waits for the owner.
-        let found = if found == Confirmation::NotYet && act.state == SENT && act.open_key.is_some()
-        {
-            Confirmation::Absent
-        } else {
-            found
-        };
+        // A read that cannot tell decides nothing: a sent act that holds its key is unknown now,
+        // its key held. An unknown one waits for the owner. A sent act without a key stays sent.
+        if found == Confirmation::NotYet && act.state == SENT && act.open_key.is_some() {
+            return self.unseen(&act, Some(&d)).await;
+        }
         match (found, plan.resend) {
             (Confirmation::Absent, Resend::WhenAbsent) if act.attempts < SENDS => {
                 self.again(&act, &d).await
@@ -780,6 +795,60 @@ impl Outbox {
         d.changed(&mut tx, &after).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok("Absent: sent again".to_string())
+    }
+
+    /// A sent act that holds its key, unknown now: its last read did not see it. The sweep makes
+    /// one unknown too when no job of its own will move it. Its key holds. It needs the owner's
+    /// look.
+    async fn unseen(&self, act: &Act, d: Option<&Arc<dyn Deliver>>) -> Result<String, String> {
+        let mut tx = self.journal.begin(&self.pool).await.map_err(db)?;
+        let moved = store::moved(
+            tx.conn(),
+            act.id,
+            &[SENT],
+            UNKNOWN,
+            Move {
+                result: None,
+                error: Some("Not seen"),
+                class: Some(UNSEEN),
+                free_key: false,
+            },
+        )
+        .await
+        .map_err(db)?;
+        let Some(after) = moved else {
+            return Ok("Settled meanwhile".to_string());
+        };
+        tx.append_one(self.event(ACT_UNKNOWN, &after, &after.actor))
+            .await
+            .map_err(db)?;
+        if let Some(d) = d {
+            d.changed(&mut tx, &after).await.map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok("Unconfirmed: not seen".to_string())
+    }
+
+    /// Settle the open acts no job of their own will move: unchanged for `after`, without a
+    /// queued or running send or read. A pending one fails before anything went out. A sending
+    /// one has no answer recorded: unknown. A sent one that holds its key is unknown, its key
+    /// held. `limit` acts at most. How many it settled.
+    pub async fn sweep(&self, after: Duration, limit: i64) -> Result<u64, String> {
+        let left = store::stranded(&self.pool, after, limit)
+            .await
+            .map_err(db)?;
+        let mut settled = 0;
+        for act in left {
+            let d = self.of(&act);
+            let line = match act.state.as_str() {
+                PENDING => self.refuse(&act, "Never sent", STRANDED).await?,
+                SENDING => self.lost(&act).await?,
+                _ => self.unseen(&act, d.as_ref()).await?,
+            };
+            tracing::warn!(target: "singularr::outbox", act = act.id, state = %act.state, line = %line, "an open act without a job of its own was settled");
+            settled += 1;
+        }
+        Ok(settled)
     }
 
     /// An act a read proved absent at its last read: failed. `why` and `class` say why.
@@ -947,6 +1016,20 @@ impl Handler for SendJob {
 
     fn retry(&self) -> Retry {
         retry()
+    }
+}
+
+/// `act.sweep`: the open acts no job of their own will move, settled ([`Outbox::sweep`]).
+pub struct SweepJob(pub Arc<Outbox>);
+
+#[async_trait]
+impl Handler for SweepJob {
+    async fn run(&self, _cx: Cx) -> Result<Done, Failed> {
+        self.0
+            .sweep(SWEEP_AFTER, SWEEP_MAX)
+            .await
+            .map(|n| Done::from(format!("Settled {n}")))
+            .map_err(Failed::from)
     }
 }
 

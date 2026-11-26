@@ -71,7 +71,8 @@
     });
   }
 
-  /* A grab's badge: Sent once the manager took it, Grabbed once its queue or history shows it. */
+  /* A grab's badge: Sent once the manager took it, Grabbed once its queue or history shows it, Unconfirmed when its
+     reads could not tell. */
   const badge = (state, tone = 'info') => MQ.el(html`<span class="mq-badge" data-tone="${tone}">${state}</span>`);
   async function grab(t, btn, list, again = false) {
     btn.disabled = true;
@@ -101,6 +102,7 @@
     /* Sent: Grabbed once a read finds it, Failed when none does. The reads end with the badge. */
     const act = await MQ.follow(r.data?.act_id, () => shown.isConnected, { settle: 300 });
     if (act?.state === 'confirmed') shown.replaceWith(badge('Grabbed'));
+    else if (act?.state === 'unknown') shown.replaceWith(badge('Unconfirmed', 'warn'));
     else if (act?.state === 'failed') { shown.replaceWith(badge('Failed', 'bad')); MQ.toast(act.error || "Couldn't grab", 'bad'); }
   }
 

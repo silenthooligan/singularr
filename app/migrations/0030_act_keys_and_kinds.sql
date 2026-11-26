@@ -10,6 +10,10 @@ CREATE UNIQUE INDEX acts_open_key ON acts (open_key)
 -- key among the confirmed acts.
 CREATE INDEX acts_confirmed_key ON acts (open_key, settled_at)
     WHERE open_key IS NOT NULL AND state = 'confirmed';
+-- The sweep looks for open acts no job of their own will move: pending, sending or sent, by when
+-- they last changed.
+CREATE INDEX acts_open_unchanged ON acts (updated_at)
+    WHERE state IN ('pending', 'sending', 'sent');
 
 -- The kind of integration an act is for: `bridge`, `manager`. The outbox finds the delivery of
 -- an act by its kind and its action: a manager's `remove` and a download client's `remove` are

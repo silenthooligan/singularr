@@ -40,6 +40,8 @@ use tokio::task::JoinHandle;
 
 /// The lease of each of these jobs. The heartbeat renews it every third of it.
 pub const LEASE: Duration = Duration::from_secs(120);
+/// The schedule of the outbox's sweep: the open acts no job of their own will move.
+pub const ACTS_SWEEP_JOB: &str = "singularr:acts-sweep";
 
 /// The workers of each queue but the sync's. The scan queue has one for each folder scan: a scan
 /// asked for from the API never waits behind another folder's scan. The default queue has three:
@@ -459,6 +461,21 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             });
         }
     }
+    // The outbox's sweep a minute after each start, then every 5 min, whatever this start runs:
+    // an open act that no job of its own will move is settled.
+    out.push(Schedule {
+        key: ACTS_SWEEP_JOB.to_string(),
+        kind: outbox::SWEEP_KIND.to_string(),
+        integration: None,
+        queue: "default".to_string(),
+        every: outbox::SWEEP_EVERY,
+        floor: outbox::SWEEP_EVERY,
+        first: Duration::from_secs(60),
+        jitter: Duration::ZERO,
+        on_start: true,
+        lease: LEASE,
+        source: Source::Default,
+    });
     // The location database once plays are read, whether or not the sync runs: 20 s after each
     // start, then once a day.
     if locations::plays_are_read(config) {
@@ -656,7 +673,11 @@ pub async fn start_with(
     ));
     runtime = runtime
         .handle(outbox::SEND_KIND, Arc::new(outbox::SendJob(acts.clone())))
-        .handle(outbox::CONFIRM_KIND, Arc::new(outbox::ConfirmJob(acts)));
+        .handle(
+            outbox::CONFIRM_KIND,
+            Arc::new(outbox::ConfirmJob(acts.clone())),
+        )
+        .handle(outbox::SWEEP_KIND, Arc::new(outbox::SweepJob(acts)));
     // A schedule whose handler this start lacks is not written: a part a start leaves out leaves
     // no job behind that no worker could run. The log names each.
     let (written, unrun): (Vec<Schedule>, Vec<Schedule>) =
@@ -722,6 +743,7 @@ mod tests {
                 ("singularr:index", "search.index", "index", 900),
                 ("singularr:notify-dispatch", "notify.dispatch", "notify", 60),
                 ("singularr:intents", "requests.intents", "default", 15),
+                ("singularr:acts-sweep", "act.sweep", "default", 300),
             ]
         );
         assert!(all.iter().all(|s| s.integration.is_none()));

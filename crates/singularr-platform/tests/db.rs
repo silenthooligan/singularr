@@ -2316,8 +2316,9 @@ mod outbox_tests {
 
     /// An act holds its open key until it is confirmed or failed, `sent` included. An action whose
     /// service refuses a repeat gives it up at its 2xx: a newer ask then is a new act. A read that
-    /// finds the service's no fails the act at once, never sent again. A sent act that holds its
-    /// key ends at its last read: one that cannot be seen is taken as absent.
+    /// finds the service's no fails the act at once, never sent again. Reads that cannot tell
+    /// decide nothing: a sent act its last read does not see is unknown, its key held. A second ask
+    /// of it is that act.
     #[tokio::test]
     async fn an_open_key_holds_until_its_act_settles() {
         let Some(t) = TestDb::new("outbox_keys").await else {
@@ -2385,7 +2386,8 @@ mod outbox_tests {
             )
         );
         assert_eq!(held.sent.load(Ordering::SeqCst), 1, "never sent again");
-        // A sent act whose reads never see it: at its last read it is taken as absent.
+        // A sent act whose reads cannot tell: at its last read it is unknown, its key held. Nothing
+        // is sent again.
         let unseen = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], Vec::new());
         let outbox =
             Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", unseen.clone());
@@ -2396,13 +2398,122 @@ mod outbox_tests {
         run_acts(&t.pool, &outbox).await;
         let ended = state_of(&t.pool, lost.id).await;
         assert_eq!(
-            (ended.state.as_str(), ended.error_class.as_deref()),
-            ("failed", Some(outbox::ABSENT))
+            (
+                ended.state.as_str(),
+                ended.error_class.as_deref(),
+                ended.error.as_deref(),
+                ended.open_key.is_some()
+            ),
+            ("unknown", Some(outbox::UNSEEN), Some("Not seen"), true)
         );
-        // Its key is free once it failed.
+        assert_eq!(unseen.sent.load(Ordering::SeqCst), 1, "never sent again");
+        assert_eq!(unseen.changes(), vec!["sent", "unknown"]);
+        assert_eq!(bodies(&t.pool, "act_unknown").await.len(), 1);
+        // A second ask of it is that act.
         assert!(matches!(
             enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/c.mkv")).await,
+            Ok(Enqueued::Open(open)) if open.id == lost.id
+        ));
+        t.drop_db().await;
+    }
+
+    /// The sweep settles an open act no job of its own will move, once it has stood unchanged
+    /// a while. A sent act holding its key whose read's job died is unknown, its key held: it
+    /// needs the owner's look. A pending act whose send's job is gone fails before anything went
+    /// out: its key is free. An act a job of its own still moves is left.
+    #[tokio::test]
+    async fn the_sweep_settles_an_open_act_no_job_will_move() {
+        let Some(t) = TestDb::new("outbox_sweep").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let d = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
+        let sent = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(sent.id).await.unwrap(), "Sent");
+        let pending = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/b.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        let moving = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k3", "/c.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        // The jobs of the first two died for good: the read of the sent act, the pending one's send.
+        sqlx::query(
+            "UPDATE jobs SET state = 'dead', finished_at = now()
+             WHERE state = 'queued' AND (payload->>'act')::bigint = ANY($1)",
+        )
+        .bind(vec![sent.id, pending.id])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        // Changed lately: the sweep leaves them.
+        assert_eq!(
+            outbox
+                .sweep(outbox::SWEEP_AFTER, outbox::SWEEP_MAX)
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::query("UPDATE acts SET updated_at = now() - interval '11 minutes'")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox
+                .sweep(outbox::SWEEP_AFTER, outbox::SWEEP_MAX)
+                .await
+                .unwrap(),
+            2
+        );
+        let unseen = state_of(&t.pool, sent.id).await;
+        assert_eq!(
+            (
+                unseen.state.as_str(),
+                unseen.error_class.as_deref(),
+                unseen.open_key.is_some()
+            ),
+            ("unknown", Some(outbox::UNSEEN), true)
+        );
+        let looked = outbox::store::to_look_at(
+            &t.pool,
+            Duration::from_secs(30),
+            chrono::Utc::now() - chrono::Duration::days(7),
+            50,
+        )
+        .await
+        .unwrap();
+        assert!(looked.iter().any(|a| a.id == sent.id), "{looked:?}");
+        let failed = state_of(&t.pool, pending.id).await;
+        assert_eq!(
+            (
+                failed.state.as_str(),
+                failed.error_class.as_deref(),
+                failed.error.as_deref(),
+                failed.attempts
+            ),
+            ("failed", Some(outbox::STRANDED), Some("Never sent"), 0)
+        );
+        // The one whose send's job still waits is left as it was.
+        assert_eq!(state_of(&t.pool, moving.id).await.state, "pending");
+        assert_eq!(
+            d.sent.load(Ordering::SeqCst),
+            1,
+            "nothing was sent by the sweep"
+        );
+        // The failed act's key is free. The unknown one's holds: a second ask of it is that act.
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k4", "/b.mkv")).await,
             Ok(Enqueued::New(_))
+        ));
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/a.mkv")).await,
+            Ok(Enqueued::Open(open)) if open.id == sent.id
         ));
         t.drop_db().await;
     }

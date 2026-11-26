@@ -426,8 +426,15 @@ impl<'a> Asker<'a> {
         )
     }
 
-    /// A grab of a release the last search of the title found, ready for the outbox.
-    pub fn grab(&self, t: &Target, guid: &str, indexer_id: i64) -> Result<Ask, AcquireError> {
+    /// A grab of a release the last search of the title found, ready for the outbox. `again`: a
+    /// grab of it on purpose, although one went through lately.
+    pub fn grab(
+        &self,
+        t: &Target,
+        guid: &str,
+        indexer_id: i64,
+        again: bool,
+    ) -> Result<Ask, AcquireError> {
         self.may_act(&t.manager, acts::GRAB)?;
         self.manager(&t.manager)?;
         let release = self
@@ -444,6 +451,7 @@ impl<'a> Asker<'a> {
                 t.engine_title_id,
                 &release,
                 self.actor,
+                again,
             ),
             answer: ActAnswer {
                 act: acts::GRAB.to_string(),

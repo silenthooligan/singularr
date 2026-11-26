@@ -5,14 +5,19 @@
 //!
 //! - A grab: the manager's queue lists the release for the title. Else its grab records hold it.
 //!   The first read comes after 10 s, the last within 10 min. A grab is never sent again: one
-//!   neither listed nor recorded at the last read fails.
+//!   neither listed nor recorded at the last read fails. A grab asked for again on purpose
+//!   carries `again` in its request: it is a request of its own.
 //! - A search: the manager lists its command as queued, started or completed. A command that
 //!   failed is the manager's no: it is never sent again. A command the manager no longer knows
 //!   is absent. So is one orphaned or aborted: the search is sent again, three sends at most. A
 //!   search without a clear answer is looked for among the commands queued since the send.
 //! - An import: the title holds a file of the import's own, added since the send: one of its
-//!   names or one of its episodes. A command the manager no longer knows leaves that to the
-//!   file. Only a command that failed is a no. It is never sent again.
+//!   names or one of its episodes. Without that file, a command that completed or that the
+//!   manager no longer knows is absent: the import fails at the last read. A command that failed
+//!   is the manager's no. A command still queued or started waits. It is never sent again.
+//!
+//! A read that cannot tell (the manager does not answer, an import still runs) decides nothing:
+//! an act its last read cannot see is unknown, its key held, until the owner settles it.
 //! - A removal: the queue no longer lists the download. One still listed at the last read is
 //!   sent again, three sends at most.
 //!
@@ -170,6 +175,7 @@ pub fn grab(
     engine_title_id: i64,
     release: &FoundRelease,
     actor: &str,
+    again: bool,
 ) -> NewAct {
     let title_id = title_id_of(&title);
     NewAct {
@@ -197,6 +203,7 @@ pub fn grab(
             },
             "title": title,
             "manager_name": manager_name,
+            "again": again,
         }),
         subject: title_id.map(|id| ("title".to_string(), id.to_string())),
         actor: actor.to_string(),
@@ -575,8 +582,9 @@ impl ManagerActs {
     }
 
     /// An import took place: the title holds a file of the import's own, added since the send.
-    /// The command decides nothing but a no: one that failed, in the manager's message. One that
-    /// runs or completed waits for the file. So does one the manager no longer knows.
+    /// Without it the command says the rest. One that failed is a no in the manager's message.
+    /// One still queued or started waits. One that completed without the file is absent. So is
+    /// one the manager no longer knows. An act that names no command waits.
     async fn imported(&self, act: &Act) -> Result<Confirmation, String> {
         if let Some(file) = self.own_file(act).await? {
             return Ok(Confirmation::Done(
@@ -591,7 +599,8 @@ impl ManagerActs {
             Some(c) if c.failed() || c.status == "cancelled" => {
                 Confirmation::Failed(c.message.unwrap_or_else(|| format!("Import {}", c.status)))
             }
-            _ => Confirmation::NotYet,
+            Some(c) if c.open() => Confirmation::NotYet,
+            _ => Confirmation::Absent,
         })
     }
 
@@ -1084,6 +1093,7 @@ mod tests {
             500,
             &release,
             "user:o",
+            false,
         ));
         assert_eq!(
             grabbed.open_key.as_deref(),

@@ -241,8 +241,8 @@ fn taken(answer: ActAnswer, act: &Act, earlier: bool) -> ActAnswer {
 /// is asked for with `again`.
 const GRAB_KEPT_HOURS: i64 = 24;
 
-/// A grab of the release confirmed within the last day: the answer. Nothing is sent. The request
-/// that made it, sent again under its key, is that act as it stands: the settle answers it.
+/// A grab of the release confirmed within the last day: the answer. Nothing is sent. A key that
+/// names an act already is the settle's to answer: the same request or another (422).
 async fn earlier_grab(
     state: &AppState,
     headers: &HeaderMap,
@@ -252,20 +252,23 @@ async fn earlier_grab(
     let Some(open) = ask.act.open_key.as_deref() else {
         return Ok(None);
     };
-    let since = chrono::Utc::now() - chrono::Duration::hours(GRAB_KEPT_HOURS);
-    let Some(found) = outbox::store::confirmed_since(&state.pool, open, since)
-        .await
-        .map_err(failed)?
-    else {
+    let hash = outbox::request_hash(&ask.act.integration, &ask.act.action, &ask.act.request);
+    let Ok(key) = key_of(headers, actor, &hash) else {
         return Ok(None);
     };
-    let hash = outbox::request_hash(&ask.act.integration, &ask.act.action, &ask.act.request);
-    if key_of(headers, actor, &hash).is_ok_and(|key| key == found.idempotency_key) {
+    let mut conn = state.pool.acquire().await.map_err(failed)?;
+    if outbox::store::by_key(&mut conn, &key)
+        .await
+        .map_err(failed)?
+        .is_some()
+    {
         return Ok(None);
     }
-    Ok(Some(
-        Json(taken(ask.answer.clone(), &found, true)).into_response(),
-    ))
+    let since = chrono::Utc::now() - chrono::Duration::hours(GRAB_KEPT_HOURS);
+    let found = outbox::store::confirmed_since(&mut *conn, open, since)
+        .await
+        .map_err(failed)?;
+    Ok(found.map(|act| Json(taken(ask.answer.clone(), &act, true)).into_response()))
 }
 
 /// The answer for an act the manager did not take or took without a clear answer: the problem of
@@ -333,6 +336,13 @@ fn not_taken(state: &AppState, act: &Act) -> Response {
         (_, outbox::UNAVAILABLE) => {
             AppError::not_found(format!("{name} is not configured.")).problem()
         }
+        // Its send's job ended without sending it: nothing went out.
+        (_, outbox::STRANDED) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            format!("Never sent to {name}."),
+        ),
         _ => AppError::Upstream(format!("Could not reach {name}: {error}")).problem(),
     };
     p.with_act(act.id).into_response()
@@ -415,7 +425,7 @@ async fn title_grab(
     let ask = asker(&state, &policy, &actor);
     let made = async {
         let t = ask.target(&id).await?;
-        ask.grab(&t, body.guid.trim(), body.indexer_id)
+        ask.grab(&t, body.guid.trim(), body.indexer_id, body.again)
     }
     .await;
     match made {

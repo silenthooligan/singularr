@@ -16339,6 +16339,7 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
             500,
             &release,
             "user:owner@example.com",
+            false,
         );
         act.key = format!("api:user:owner@example.com:{key}");
         act
@@ -16779,7 +16780,9 @@ async fn a_search_is_sent_again_only_when_its_command_is_gone() {
 /// file the import did not bring and a command that completed confirm nothing. A second Import
 /// anyway while the first is open is that act: one ManualImport. A command the manager no longer
 /// knows leaves the answer to the file. A command that failed is the manager's no when no file
-/// is there. An import without a clear answer is journaled once its own file confirms it.
+/// is there. An import without a clear answer is journaled once its own file confirms it. At the
+/// last read a command that completed without the file fails the import. One still running
+/// leaves it unconfirmed: a second Import anyway is that act.
 #[tokio::test]
 async fn an_import_is_confirmed_by_its_own_file_alone() {
     let Some(t) = TestDb::new("acts_import").await else {
@@ -16978,6 +16981,68 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
     assert_eq!(outbox.confirm(unclear, 1, 2).await.unwrap(), "Confirmed");
     assert_eq!(forced().await.len(), journaled + 1);
     assert_eq!(imports(), 4);
+    // The command completed and its file never came: at the last read the import failed.
+    let last_read = |id: i64| {
+        let outbox = outbox.clone();
+        async move {
+            let mut last = String::new();
+            for read in 1..=singularr::core::outbox::READS {
+                last = outbox.confirm(id, 1, read).await.unwrap();
+            }
+            last
+        }
+    };
+    files(&[&other]);
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 902, "status": "queued"}"#,
+    );
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/902"),
+        200,
+        r#"{"id": 902, "name": "ManualImport", "status": "completed"}"#,
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, done) = call(&app, "POST", &path, &keyed("i-6"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        last_read(done["act_id"].as_i64().unwrap()).await,
+        "Failed: Not imported"
+    );
+    // The command still runs at the last read: unconfirmed, the download held.
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 903, "status": "queued"}"#,
+    );
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/903"),
+        200,
+        r#"{"id": 903, "name": "ManualImport", "status": "started"}"#,
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, running) = call(&app, "POST", &path, &keyed("i-7"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{running}");
+    let running_id = running["act_id"].as_i64().unwrap();
+    assert_eq!(last_read(running_id).await, "Unconfirmed: not seen");
+    let unseen = act_of(running_id).await;
+    assert_eq!(
+        (unseen.state.as_str(), unseen.error_class.as_deref()),
+        ("unknown", Some("unseen"))
+    );
+    let (status, _, second) = call(&app, "POST", &path, &keyed("i-8"), None).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{second}");
+    assert_eq!(second["act"], json!(running_id));
+    assert_eq!(imports(), 6, "nothing more was sent");
     t.drop_db().await;
 }
 
@@ -17129,6 +17194,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
         7,
         &release,
         "user:owner@example.com",
+        false,
     );
     new.key = "api:user:owner@example.com:pack".to_string();
     let mut tx = journal.begin(&t.pool).await.unwrap();
@@ -17291,6 +17357,308 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
     queue(&[]);
     assert_eq!(outbox.confirm(removal, 1, 2).await.unwrap(), "Confirmed");
     assert_eq!(bodies_of(&t.pool, "download_queue_removed").await.len(), 1);
+    t.drop_db().await;
+}
+
+/// A read that cannot tell decides nothing. A grab the manager took, whose reads all fail, is
+/// unconfirmed at its last read, its release held: the bell offers Mark not sent. A second grab
+/// of the release is that act with nothing sent. A removal and a search whose reads fail
+/// are unconfirmed too, never sent again.
+#[tokio::test]
+async fn an_act_its_reads_cannot_see_is_unconfirmed_and_never_sent_again() {
+    let Some(t) = TestDb::new("acts_unseen").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let path = "/api/v1/titles/movie-763215/grab";
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let removal = format!(
+        "/api/v1/activity/queue/q-{}?blocklist=false",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, grabbed) = call(&app, "POST", path, &keyed("u-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let (status, _, removed) = call(&app, "DELETE", &removal, &keyed("u-2"), None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    acts_running.stop().await;
+    let scope = singularr::engines::ManagerAct::SearchMovies { movies: vec![501] };
+    let mut new = acts::search(
+        "radarr",
+        "Radarr",
+        &scope,
+        acts::Searched::default(),
+        "user:owner@example.com",
+    );
+    new.key = "api:user:owner@example.com:u-3".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let searched = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    assert_eq!(outbox.send(searched.id).await.unwrap(), "Sent");
+    // Radarr answers no read: its queue, its history and its commands fail.
+    for part in ["/api/v3/queue", "/api/v3/history", "/api/v3/command"] {
+        recorded.fail(
+            Method::Get,
+            &format!("{RADARR}{part}"),
+            "connection refused",
+        );
+    }
+    deliver_acts(&st).await;
+    let grab_id = grabbed["act_id"].as_i64().unwrap();
+    for (id, what) in [
+        (grab_id, "grab"),
+        (removed["act_id"].as_i64().unwrap(), "removal"),
+        (searched.id, "search"),
+    ] {
+        let act = singularr::core::outbox::act(&t.pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                act.state.as_str(),
+                act.error_class.as_deref(),
+                act.attempts,
+                act.open_key.is_some()
+            ),
+            ("unknown", Some("unseen"), 1, true),
+            "{what}"
+        );
+    }
+    let sent = || {
+        let calls = acts_sent(&recorded);
+        let count = |method: Method, at: &str| {
+            calls
+                .iter()
+                .filter(|(m, path, _)| *m == method && path.starts_with(at))
+                .count()
+        };
+        (
+            count(Method::Post, "/api/v3/release"),
+            count(Method::Delete, "/api/v3/queue/"),
+            count(Method::Post, "/api/v3/command"),
+        )
+    };
+    assert_eq!(sent(), (1, 1, 1), "each sent once");
+    // The bell offers Mark not sent.
+    let item = act_item(&app, grab_id).await;
+    assert_eq!(
+        (&item["tone"], &item["detail"]),
+        (
+            &json!("warn"),
+            &json!(format!("Unconfirmed: Grab of {GRAB_NAME}"))
+        )
+    );
+    // A second grab of the release is that act: nothing is sent.
+    let (status, _, again) = call(&app, "POST", path, &keyed("u-4"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{again}");
+    assert_eq!(
+        (&again["code"], &again["act"]),
+        (&json!("singularr.unconfirmed"), &json!(grab_id))
+    );
+    assert_eq!(sent(), (1, 1, 1), "nothing more was sent");
+    t.drop_db().await;
+}
+
+/// A grab on purpose (`again`) is a request of its own. Without a key, in the 5 min bucket of a
+/// grab that went through, it is a new act and it is sent. A second one in the bucket is that
+/// act. One key sent with and without `again` names two requests: 422.
+#[tokio::test]
+async fn a_grab_on_purpose_is_a_request_of_its_own() {
+    let Some(t) = TestDb::new("acts_grab_again").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let path = "/api/v1/titles/movie-763215/grab";
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let again = json!({"guid": GRAB_GUID, "indexerId": 17, "again": true}).to_string();
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let grabs = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/release")
+            .count()
+    };
+    // A grab without a key, confirmed by the queue.
+    let acts_running = acts_runtime(&st);
+    let (status, _, first) = call(&app, "POST", path, &session, Some(&grab)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
+    );
+    let first_id = first["act_id"].as_i64().unwrap();
+    assert_eq!(outbox.confirm(first_id, 1, 1).await.unwrap(), "Confirmed");
+    // On purpose, without a key, in the same bucket: an act of its own, sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, on_purpose) = call(&app, "POST", path, &session, Some(&again)).await;
+    assert_eq!(status, StatusCode::OK, "{on_purpose}");
+    assert_ne!(on_purpose["act_id"], first["act_id"]);
+    assert_eq!(
+        (&on_purpose["earlier"], &on_purpose["state"]),
+        (&json!(false), &json!("sent"))
+    );
+    assert_eq!(grabs(), 2);
+    // The same request again in the bucket is that act.
+    let (status, _, same) = call(&app, "POST", path, &session, Some(&again)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["act_id"], on_purpose["act_id"]);
+    assert_eq!(grabs(), 2, "nothing more was sent");
+    // One key with `again`, then without it: two requests.
+    let on_purpose_id = on_purpose["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(on_purpose_id, 1, 1).await.unwrap(),
+        "Confirmed"
+    );
+    let keyed: [(&str, &str); 2] = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "k-1"),
+    ];
+    let acts_running = acts_runtime(&st);
+    let (status, _, keyed_again) = call(&app, "POST", path, &keyed, Some(&again)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{keyed_again}");
+    assert_eq!(grabs(), 3);
+    let (status, _, mismatch) = call(&app, "POST", path, &keyed, Some(&grab)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mismatch}");
+    assert_eq!(mismatch["code"], "singularr.idempotency_mismatch");
+    assert_eq!(grabs(), 3);
+    t.drop_db().await;
+}
+
+/// The sweep settles an act no job of its own moves, once it stood unchanged a while. A grab the
+/// manager took whose read's job died is unconfirmed: the bell offers Mark not sent. A removal
+/// whose send's job is gone fails before anything went out: a new removal of the download is an
+/// act of its own. It is sent.
+#[tokio::test]
+async fn the_sweep_settles_an_act_no_job_moves() {
+    let Some(t) = TestDb::new("acts_sweep").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    use singularr::core::outbox::{SWEEP_AFTER, SWEEP_MAX};
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let acts_running = acts_runtime(&st);
+    let (status, _, grabbed) = call(
+        &app,
+        "POST",
+        "/api/v1/titles/movie-763215/grab",
+        &keyed("w-1"),
+        Some(&grab),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let grab_id = grabbed["act_id"].as_i64().unwrap();
+    // A removal of the refused download, left pending.
+    let mut new = acts::remove(
+        "radarr",
+        "Radarr",
+        None,
+        acts::DownloadRef {
+            hash: REFUSED_HASH,
+            name: "The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99",
+        },
+        1374604330,
+        false,
+        "user:owner@example.com",
+    );
+    new.key = "api:user:owner@example.com:w-2".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let removal = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    // The grab's read and the removal's send died for good. Both stood unchanged a while.
+    let ids = [grab_id, removal.id];
+    sqlx::query(
+        "UPDATE jobs SET state = 'dead', finished_at = now()
+         WHERE state = 'queued' AND (payload->>'act')::bigint = ANY($1)",
+    )
+    .bind(&ids[..])
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE acts SET updated_at = now() - interval '11 minutes' WHERE id = ANY($1)")
+        .bind(&ids[..])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox.sweep(SWEEP_AFTER, SWEEP_MAX).await.unwrap(), 2);
+    let item = act_item(&app, grab_id).await;
+    assert_eq!(
+        (&item["tone"], &item["detail"]),
+        (
+            &json!("warn"),
+            &json!(format!("Unconfirmed: Grab of {GRAB_NAME}"))
+        )
+    );
+    let failed = singularr::core::outbox::act(&t.pool, removal.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            failed.state.as_str(),
+            failed.error_class.as_deref(),
+            failed.attempts
+        ),
+        ("failed", Some("stranded"), 0)
+    );
+    // Its download is free: a new removal is an act of its own. It is sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, again) = call(
+        &app,
+        "DELETE",
+        &format!(
+            "/api/v1/activity/queue/q-{}?blocklist=false",
+            REFUSED_HASH.to_ascii_lowercase()
+        ),
+        &keyed("w-3"),
+        None,
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_ne!(again["act_id"], json!(removal.id));
+    let removals = acts_sent(&recorded)
+        .iter()
+        .filter(|(m, _, _)| *m == Method::Delete)
+        .count();
+    assert_eq!(removals, 1);
     t.drop_db().await;
 }
 
