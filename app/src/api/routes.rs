@@ -512,11 +512,18 @@ mod tests {
         for file in &files {
             routes_in(&std::fs::read_to_string(file).unwrap(), &mut routed);
         }
-        // The platform's routes: the app serves them under `/api/v1` too.
-        routes_in(
-            include_str!("../../../crates/singularr-platform/src/api.rs"),
-            &mut routed,
-        );
+        // The platform's routes, every file of them: the app serves them under `/api/v1` too.
+        let platform = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/singularr-platform/src/api");
+        let mut platform_files = 0;
+        for entry in std::fs::read_dir(&platform).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                routes_in(&std::fs::read_to_string(&path).unwrap(), &mut routed);
+                platform_files += 1;
+            }
+        }
+        assert!(platform_files > 0, "no route file of the platform read");
         assert!(routed.len() > 100, "the scan found {} routes", routed.len());
         // Every module with a router of its own is merged into this one. Only then are the routes
         // the scan counts served.

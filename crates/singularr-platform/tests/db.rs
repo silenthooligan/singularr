@@ -3014,7 +3014,8 @@ mod outbox_tests {
 
 /// The platform's routes stand alone: a router of the platform's state, the domain's report a
 /// fixed one. The health answers without a sign-in. Behind the read check: the caller, a key
-/// made, listed and revoked, the journal and its event of the key. No caller: 401.
+/// made, listed and revoked, the journal and its event of the key. No caller: 401. A key without
+/// `admin` revokes nothing: 403.
 #[tokio::test]
 async fn the_platform_s_routes_answer_on_their_own() {
     use axum::body::Body;
@@ -3053,11 +3054,14 @@ async fn the_platform_s_routes_answer_on_their_own() {
     let app = axum::Router::new()
         .nest("/api/v1", api::public().merge(protected))
         .with_state(state);
-    let ask = |method: &str, path: &str, owner: bool, body: Option<serde_json::Value>| {
+    let ask_as = |method: &str,
+                  path: &str,
+                  who: Option<(&'static str, String)>,
+                  body: Option<serde_json::Value>| {
         let app = app.clone();
         let mut req = Request::builder().method(method).uri(path);
-        if owner {
-            req = req.header("x-auth-request-email", "owner@example.com");
+        if let Some((name, value)) = who {
+            req = req.header(name, value);
         }
         let req = match body {
             Some(b) => req
@@ -3079,6 +3083,11 @@ async fn the_platform_s_routes_answer_on_their_own() {
             )
         }
     };
+    let owner = || Some(("x-auth-request-email", "owner@example.com".to_string()));
+    let ask =
+        |method: &'static str, path: &str, as_owner: bool, body: Option<serde_json::Value>| {
+            ask_as(method, path, as_owner.then(owner).flatten(), body)
+        };
     let (status, health) = ask("GET", "/api/v1/health", false, None).await;
     assert_eq!(
         (status, &health["status"], &health["policy_source"]),
@@ -3109,6 +3118,15 @@ async fn the_platform_s_routes_answer_on_their_own() {
         (StatusCode::OK, Some("key_created")),
         "{page}"
     );
+    let reader = format!("Bearer {}", made["secret"].as_str().unwrap());
+    let (status, refused) = ask_as(
+        "DELETE",
+        &format!("/api/v1/keys/{id}"),
+        Some(("authorization", reader)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     let (status, revoked) = ask("DELETE", &format!("/api/v1/keys/{id}"), true, None).await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
     assert!(revoked["revoked_at"].is_string(), "{revoked}");

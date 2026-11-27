@@ -1,8 +1,10 @@
 //! The platform's routes under `/api/v1`: the health of the program, who is calling, the journal
 //! (its history and its live stream) and the API keys.
 //!
-//! - [`public`] holds `/health`, which needs no sign-in. [`router`] holds the rest, behind
-//!   [`require_read`]. The app merges both into its router and [`openapi`] into its document.
+//! - [`public`] holds `/health`: it needs no sign-in. [`router`] holds the rest. It applies no
+//!   guard itself: the app layers [`require_read`] over it. Every handler of it takes the caller
+//!   ([`Caller`]): a router merged without the check answers 401 to everyone. The app merges both
+//!   into its router and [`openapi`] into its document.
 //! - Their state is [`PlatformState`]: the pool, the journal, the owners and the [`Report`] the
 //!   health route shows. The app's state gives it (`FromRef`).
 //! - [`require_read`] identifies the caller once for every protected route and leaves it in the
@@ -25,7 +27,7 @@ use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use futures::Stream;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -41,7 +43,8 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 #[async_trait]
 pub trait Report: Send + Sync + 'static {
     /// What `GET /api/v1/health` answers: the database, every integration's last call, the sync
-    /// and the policy in force.
+    /// and the policy in force. The answer is public: anyone who reaches the route reads it. The
+    /// route clears each integration's `last_error` before it answers.
     async fn health(&self) -> Health;
 }
 
@@ -96,13 +99,18 @@ pub async fn events_page(pool: &PgPool, q: &EventQuery) -> Result<Page<Event>, A
 #[utoipa::path(get, path = "/api/v1/health", tag = "system", security(()),
     responses((status = 200, description = "The program is up. `status` says whether everything it depends on is.", body = Health)))]
 async fn health(State(state): State<PlatformState>) -> Json<Health> {
-    Json(state.report.health().await)
+    let mut health = state.report.health().await;
+    // Why a call failed may name a host, a status or a path: never on the public route.
+    for e in &mut health.engines {
+        e.last_error = None;
+    }
+    Json(health)
 }
 
 /// Who the caller is and which scopes they hold.
 #[utoipa::path(get, path = "/api/v1/whoami", tag = "system",
     responses((status = 200, body = Whoami), (status = 401, body = ProblemDoc)))]
-async fn whoami(Extension(caller): Extension<Caller>) -> Json<Whoami> {
+async fn whoami(caller: Caller) -> Json<Whoami> {
     Json(caller.whoami())
 }
 
@@ -110,6 +118,7 @@ async fn whoami(Extension(caller): Extension<Caller>) -> Json<Whoami> {
 #[utoipa::path(get, path = "/api/v1/events", tag = "journal", params(EventQuery),
     responses((status = 200, body = Page<Event>), (status = 401, body = ProblemDoc)))]
 async fn events(
+    _caller: Caller,
     State(state): State<PlatformState>,
     ApiQuery(q): ApiQuery<EventQuery>,
 ) -> ApiResult<Page<Event>> {
@@ -138,6 +147,7 @@ fn frame(e: &Event) -> SseEvent {
         ("Last-Event-ID" = Option<i64>, Header, description = "The id of the last event the client saw")),
     responses((status = 200, description = "An event stream", content_type = "text/event-stream", body = String), (status = 401, body = ProblemDoc)))]
 async fn events_stream(
+    _caller: Caller,
     State(state): State<PlatformState>,
     headers: HeaderMap,
     ApiQuery(q): ApiQuery<StreamQuery>,
@@ -206,8 +216,8 @@ async fn events_stream(
 #[utoipa::path(get, path = "/api/v1/keys", tag = "keys",
     responses((status = 200, body = Listing<ApiKeyInfo>), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_list(
+    caller: Caller,
     State(state): State<PlatformState>,
-    Extension(caller): Extension<Caller>,
 ) -> ApiResult<Listing<ApiKeyInfo>> {
     require_admin(&caller)?;
     Ok(Json(Listing::new(auth::list_keys(&state.pool).await?)))
@@ -217,8 +227,8 @@ async fn keys_list(
 #[utoipa::path(post, path = "/api/v1/keys", tag = "keys", request_body = NewApiKey,
     responses((status = 201, body = CreatedApiKey), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_create(
+    caller: Caller,
     State(state): State<PlatformState>,
-    Extension(caller): Extension<Caller>,
     ApiJson(new): ApiJson<NewApiKey>,
 ) -> Result<(StatusCode, Json<CreatedApiKey>), AppError> {
     require_admin(&caller)?;
@@ -230,8 +240,8 @@ async fn keys_create(
 #[utoipa::path(delete, path = "/api/v1/keys/{id}", tag = "keys", params(("id" = i64, Path, description = "The key's id")),
     responses((status = 200, body = ApiKeyInfo), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_revoke(
+    caller: Caller,
     State(state): State<PlatformState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> ApiResult<ApiKeyInfo> {
     require_admin(&caller)?;
@@ -249,7 +259,9 @@ where
     Router::new().route("/health", get(health))
 }
 
-/// The routes behind [`require_read`], relative to `/api/v1`: the caller, the journal, the keys.
+/// The routes that need a caller, relative to `/api/v1`: the caller, the journal, the keys. It
+/// applies no guard: the app layers [`require_read`] over it. Each handler takes the caller and
+/// answers 401 without one.
 pub fn router<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -283,6 +295,157 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::EngineStatus;
+    use axum::body::Body;
+    use std::collections::BTreeSet;
+    use tower::ServiceExt;
+
+    /// A report with one integration whose last call failed, in words that name a host.
+    struct Failing;
+
+    #[async_trait]
+    impl Report for Failing {
+        async fn health(&self) -> Health {
+            Health {
+                status: "degraded".into(),
+                version: "test".into(),
+                database: false,
+                sync_enabled: true,
+                policy_hash: "h".into(),
+                policy_source: "builtin".into(),
+                engines: vec![EngineStatus {
+                    engine: "radarr".into(),
+                    kind: "radarr".into(),
+                    library: None,
+                    configured: true,
+                    ok: false,
+                    version: None,
+                    last_sync_at: None,
+                    last_ok_at: None,
+                    last_error: Some("10.0.0.5 answered 500 for /api/v3/system/status".into()),
+                    latency_ms: None,
+                    latency_ms_history: Vec::new(),
+                    counts: serde_json::json!({}),
+                    failures: 3,
+                }],
+            }
+        }
+    }
+
+    /// The platform's state over a database that is never reached: a request without a caller is
+    /// refused before the pool is touched.
+    fn state() -> PlatformState {
+        PlatformState {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy("postgres://x@127.0.0.1:1/x")
+                .unwrap(),
+            journal: Journal::new(),
+            owners: Allowlist::parse("owner@example.com"),
+            report: Arc::new(Failing),
+        }
+    }
+
+    /// A path of the document with each parameter filled: `/api/v1/keys/{id}` is `/api/v1/keys/1`.
+    fn filled(path: &str) -> String {
+        let mut out = String::new();
+        let mut inside = false;
+        for c in path.chars() {
+            match c {
+                '{' => {
+                    inside = true;
+                    out.push('1');
+                }
+                '}' => inside = false,
+                c if !inside => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    async fn ask(app: &Router, method: &str, path: &str) -> (StatusCode, serde_json::Value) {
+        let req = axum::http::Request::builder()
+            .method(method.to_ascii_uppercase().as_str())
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Every operation of the platform's document answers 401 without a caller, unless the
+    /// document marks it without security. Only `GET /api/v1/health` is. It holds with the read
+    /// check and without it: each protected handler takes the caller.
+    #[tokio::test]
+    async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
+        let state = state();
+        let guarded = Router::new()
+            .nest(
+                "/api/v1",
+                public().merge(router().layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    require_read,
+                ))),
+            )
+            .with_state(state.clone());
+        let bare = Router::new()
+            .nest("/api/v1", public().merge(router()))
+            .with_state(state);
+        let doc = serde_json::to_value(openapi()).unwrap();
+        let mut open = BTreeSet::new();
+        let mut asked = 0;
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let Some(op) = item.get(method) else {
+                    continue;
+                };
+                let unsecured = op["security"].as_array().is_some_and(|s| {
+                    s.iter()
+                        .any(|r| r.as_object().is_some_and(|o| o.is_empty()))
+                });
+                if unsecured {
+                    open.insert(format!("{} {path}", method.to_ascii_uppercase()));
+                    continue;
+                }
+                for (app, with) in [(&guarded, "the read check"), (&bare, "no read check")] {
+                    let (status, problem) = ask(app, method, &filled(path)).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::UNAUTHORIZED,
+                        "{method} {path} with {with}"
+                    );
+                    assert_eq!(problem["code"], "singularr.unauthorized", "{method} {path}");
+                }
+                asked += 1;
+            }
+        }
+        assert_eq!(open, BTreeSet::from(["GET /api/v1/health".to_string()]));
+        assert!(asked >= 6, "{asked} operations asked");
+    }
+
+    /// The public health answers without a caller and never says why a call failed.
+    #[tokio::test]
+    async fn the_public_health_names_no_failure_s_reason() {
+        let app = Router::new().nest("/api/v1", public()).with_state(state());
+        let (status, health) = ask(&app, "get", "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (
+                &health["engines"][0]["engine"],
+                &health["engines"][0]["failures"]
+            ),
+            (&serde_json::json!("radarr"), &serde_json::json!(3))
+        );
+        assert!(health["engines"][0]["last_error"].is_null(), "{health}");
+    }
 
     #[test]
     fn key_management_needs_the_owner_or_admin() {

@@ -3,7 +3,6 @@
 use super::model::{LaneSummary, Overview, PolicySummary};
 use crate::catalog::store as catalog_store;
 use crate::catalog::store::{LibraryWrite, Pruned};
-use crate::core::auth::{self, Caller};
 use crate::core::config::{ArrKind, Config, IntegrationType};
 use crate::core::error::AppResult;
 use crate::core::identity::Allowlist;
@@ -17,7 +16,6 @@ use crate::lifecycle::model::DownloadQuery;
 use crate::lifecycle::service as downloads;
 use crate::metadata::service::ProviderSet;
 use crate::policy::PolicyHandle;
-use axum::http::HeaderMap;
 use sqlx::PgPool;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -63,11 +61,6 @@ impl AppState {
             &self.engines,
             self.config.sync.enabled,
         )
-    }
-
-    /// Who sent these headers. Call only behind `strip_untrusted_identity`.
-    pub async fn caller(&self, headers: &HeaderMap) -> AppResult<Caller> {
-        auth::identify(headers, &self.pool, &self.owners).await
     }
 
     /// The policy's lanes placed in the libraries of the arrs they stand for.

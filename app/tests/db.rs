@@ -4605,6 +4605,66 @@ async fn call(
     (status, content_type, json)
 }
 
+/// A path of the API's document with each parameter filled: `/api/v1/titles/{id}` is
+/// `/api/v1/titles/1`.
+fn filled(path: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for c in path.chars() {
+        match c {
+            '{' => {
+                inside = true;
+                out.push('1');
+            }
+            '}' => inside = false,
+            c if !inside => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every operation of the API's document answers 401 without a caller, unless the document
+/// marks it without security: `GET /api/v1/health` alone. It needs no database: a request
+/// without credentials is refused before the pool is touched. The app's router without its read
+/// check fails it.
+#[tokio::test]
+async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://x@127.0.0.1:1/x")
+        .unwrap();
+    let app = routes::router(state(&pool, Journal::new()));
+    let doc = serde_json::to_value(routes::openapi()).unwrap();
+    let mut open = std::collections::BTreeSet::new();
+    let mut asked = 0;
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in ["get", "post", "put", "patch", "delete"] {
+            let Some(op) = item.get(method) else {
+                continue;
+            };
+            let unsecured = op["security"].as_array().is_some_and(|s| {
+                s.iter()
+                    .any(|r| r.as_object().is_some_and(|o| o.is_empty()))
+            });
+            if unsecured {
+                open.insert(format!("{} {path}", method.to_ascii_uppercase()));
+                continue;
+            }
+            let (status, _, problem) =
+                call(&app, &method.to_ascii_uppercase(), &filled(path), &[], None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(problem["code"], "singularr.unauthorized", "{method} {path}");
+            asked += 1;
+        }
+    }
+    assert_eq!(
+        open,
+        std::collections::BTreeSet::from(["GET /api/v1/health".to_string()])
+    );
+    assert!(asked > 100, "{asked} operations asked");
+}
+
 #[tokio::test]
 async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     let Some(t) = TestDb::new("api").await else {
@@ -4672,6 +4732,25 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     );
     let (status, _, _) = call(&app, "GET", "/api/v1/integrations", &[], None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A key without `admin` revokes no key, its own neither.
+    let (status, _, refused) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/keys/{}", writer.key.id),
+        &[("authorization", read.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, _, refused) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/keys/{}", reader.key.id),
+        &[("authorization", read.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     for path in [
         "/api/v1/titles",
         "/api/v1/libraries",
