@@ -641,7 +641,7 @@
   /** The owner's word that an unconfirmed act did take place: it is confirmed by hand and what a confirmation
       records is recorded. `done` runs once it is marked. */
   MQ.markDone = (act, done) => {
-    const ask = MQ.dialog({ title: 'Mark as done?', body: html`<p>Only when you saw it take place in the service.</p>`,
+    const ask = MQ.dialog({ title: 'Mark as done?', body: html`<p>For a change seen in the service. It is recorded as done by hand.</p>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Mark done</button>` });
     $('[data-yes]', ask.el).addEventListener('click', async () => {
       const r = await MQ.send('POST', `/acts/${encodeURIComponent(act)}/done`);
