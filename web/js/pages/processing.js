@@ -60,14 +60,18 @@
   const failed = (r, what) => MQ.toast(r.data?.detail || what, 'bad');
   /* The tab shown now: a follow ends with the tab that asked. */
   let shownTab = null;
-  /* A change of a worker that outlasts the route's wait or got no clear answer: followed until its reads end (about
-     100 s), then answered as the route would. The reads end with `el` and with the tab that asked: null then: nothing is said of it. */
-  const rested = async (r, el) => {
+  /* A change of a worker: `send` asks for it. One that outlasts the route's wait or got no clear answer is followed
+     until its reads end (about 100 s), then answered as the route would. The answer counts while `el` and the tab
+     that asked are shown, through the route's own wait and through the follow: null else: nothing is said of it. */
+  const rested = async (el, send) => {
+    const mine = shownTab;
+    const here = () => el.isConnected && shownTab === mine;
+    const r = await send();
+    if (!here()) return null;
     const unclear = r.status === 504 && r.data?.act != null;
     if (r.status !== 202 && !unclear) return r;
     MQ.toast(unclear ? 'Unconfirmed' : 'Sending', 'info');
-    const mine = shownTab;
-    const act = await MQ.follow(unclear ? r.data.act : r.data?.id, () => el.isConnected && shownTab === mine, { unknown: 50 });
+    const act = await MQ.follow(unclear ? r.data.act : r.data?.id, () => here(), { unknown: 50 });
     return act ? MQ.actAnswer(act) : null;
   };
 
@@ -132,7 +136,7 @@
             <b class="num">${n.limits?.[k] ?? 0}</b>
             <button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-limit="${k}" data-to="${(n.limits?.[k] || 0) + 1}" aria-label="More workers"${raw(can('limits') ? '' : need(name))}>${icon('plus', 'mq-icon--sm')}</button></span></div>`)}</div>
           <div class="pr-busy">${(n.workers || []).length ? n.workers.map(b => html`<div class="pr-busy-row"><span><code>${b.file ? b.file.split(/[\\/]/).pop() : ''}</code> <span class="pr-meta">${MQ.join([b.status, b.kind], ' · ')}</span></span>
-            <span>${MQ.progress(b.percent || 0, 'proc')}</span>${btn('Cancel file', `data-cancel="${b.id || ''}"`, can('cancel') && b.id, name)}</div>`) : html`<span class="pr-meta">No worker busy</span>`}</div></div>`;
+            <span>${MQ.progress(b.percent || 0, 'proc')}</span>${btn('Cancel file', `data-cancel="${b.id || ''}" data-job="${b.job || ''}"`, can('cancel') && b.id, name)}</div>`) : html`<span class="pr-meta">No worker busy</span>`}</div></div>`;
         const r = page.resources;
         view.innerHTML = String(html`${workers.length > 1 ? html`<div id="pick"></div>` : ''}
           ${page.unread?.length ? MQ.callout('Not read', page.unread.join(', '), 'warn') : ''}
@@ -154,12 +158,14 @@
           const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
           const nodeId = b.closest('[data-node]')?.dataset.node;
           const at = `/processing/workers/${encodeURIComponent(w.id)}`;
-          let r;
-          if (b.dataset.limit) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/limits`, { kind: b.dataset.limit, to: Number(b.dataset.to) });
-          else if (b.dataset.pause) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/pause`, { paused: b.dataset.pause === '1' });
-          else if (b.dataset.cancel) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/workers/${encodeURIComponent(b.dataset.cancel)}/cancel`);
+          const node = `${at}/nodes/${encodeURIComponent(nodeId)}`;
+          let send;
+          if (b.dataset.limit) send = () => MQ.send('POST', `${node}/limits`, { kind: b.dataset.limit, to: Number(b.dataset.to) });
+          else if (b.dataset.pause) send = () => MQ.send('POST', `${node}/pause`, { paused: b.dataset.pause === '1' });
+          /* A cancel names the job the page shows: a worker on the next one by then is left alone. */
+          else if (b.dataset.cancel) send = () => MQ.send('POST', `${node}/workers/${encodeURIComponent(b.dataset.cancel)}/cancel`, b.dataset.job ? { job: b.dataset.job } : {});
           else return;
-          r = await rested(r, view);
+          const r = await rested(view, send);
           if (!r) return;
           /* Whatever came of it, the nodes show what the worker says now. */
           if (!r.ok) failed(r, "Couldn't change worker");
@@ -186,7 +192,9 @@
             { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => btn('Scan', `data-scan="${l.id}"`, can('scan'), name) },
           ] });
         const at = id => `/processing/workers/${encodeURIComponent(w.id)}/libraries/${encodeURIComponent(id)}`;
-        /* A control shows the server's state on any no; a follow that ended says nothing. */
+        /* A control shows the server's state on any no; a follow that ended says nothing. What it shows is what the
+           change asked once it took place (`keep`), the state before every change on a no (`undo`): never what the
+           control happens to show when an answer comes. */
         const done = (r, word, keep, undo) => {
           if (!r) return;
           if (!r.ok) { failed(r, `Couldn't ${word}`); undo(); return; }
@@ -195,16 +203,22 @@
         view.onchange = async e => {
           const f = e.target.closest('[data-flow]');
           if (f && f.value) {
-            const keep = () => [...f.options].forEach(o => { o.defaultSelected = o.value === f.value; });
+            const asked = f.value;
+            const keep = () => { [...f.options].forEach(o => { o.defaultSelected = o.value === asked; }); f.value = asked; };
             const undo = () => { f.value = [...f.options].find(o => o.defaultSelected)?.value ?? ''; };
-            done(await rested(await MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: f.value }), view), 'assign flow', keep, undo);
+            done(await rested(view, () => MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: asked })), 'assign flow', keep, undo);
           }
           const s = e.target.closest('[data-watch]');
-          if (s) done(await rested(await MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: s.checked }), view), 'switch watching', () => { s.defaultChecked = s.checked; }, () => { s.checked = s.defaultChecked; });
+          if (s) {
+            const asked = s.checked;
+            const keep = () => { s.defaultChecked = asked; s.checked = asked; };
+            const undo = () => { s.checked = s.defaultChecked; };
+            done(await rested(view, () => MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: asked })), 'switch watching', keep, undo);
+          }
         };
         view.onclick = async e => {
           const b = e.target.closest('[data-scan]'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
-          const r = await rested(await MQ.send('POST', `${at(b.dataset.scan)}/scan`), view);
+          const r = await rested(view, () => MQ.send('POST', `${at(b.dataset.scan)}/scan`));
           if (!r) return;
           if (r.ok) MQ.toast('Scan started', 'ok'); else failed(r, "Couldn't scan");
         };

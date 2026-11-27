@@ -85,25 +85,11 @@ pub async fn named_by_key(
         .map_err(|e| Box::new(AppError::from(e).into_response()))
 }
 
-/// Why an act failed, in a word or two, for the surfaces (the attention list, the journal): never the service's own text. That stays on the act. Singularr's own words for an act a read proved
-/// absent.
+/// Why an act failed, in a word or two, for the surfaces (the attention list, the journal, the
+/// toasts): a refusal in the service's own words, one line; one short sentence for every other
+/// class. A connection's error stays on the act.
 pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
-    match class.unwrap_or_default() {
-        outbox::ABSENT => error.unwrap_or("Not done"),
-        outbox::REFUSED => "Refused",
-        outbox::ACCESS => "Read-only",
-        outbox::UNAVAILABLE => "Not configured",
-        outbox::STRANDED => "Never sent",
-        outbox::BY_HAND => "Marked not sent",
-        outbox::CANCELLED => "Cancelled",
-        "sync_off" => "Sync off",
-        "not_offered" => "Not supported",
-        "unreachable" => "No connection",
-        "moved_on" => "Worker moved on",
-        "gone" => "Node gone",
-        _ => "Failed",
-    }
-    .to_string()
+    outbox::reason(class, error)
 }
 
 /// The act is this ask's: the same integration, the same action, the same identity.
@@ -154,7 +140,8 @@ pub struct ActView {
     #[schema(value_type = Option<Object>)]
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
-    /// Why it failed, in a word: `refused`, `access`, `by_hand`.
+    /// Why it failed, in a word: `refused`, `access`, `by_hand`. A confirmed act the owner
+    /// marked done: `done_by_hand`.
     pub error_class: Option<String>,
     /// Its sends so far.
     pub attempts: i32,
@@ -328,6 +315,40 @@ async fn acts_cancel(
     }
 }
 
+/// Settle an unknown act as done: the owner's word that the service took it. It is confirmed by
+/// hand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a
+/// rule's claim is sent, a grab is journaled. The owner alone.
+#[utoipa::path(post, path = "/api/v1/acts/{id}/done", tag = "acts",
+    params(("id" = i64, Path, description = "The act's id")),
+    responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.conflict`: the act is still sending, was sent or is settled", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn acts_done(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Response> {
+    owner_only(&caller)?;
+    let act = found(&state, id).await?;
+    match state.outbox().done_by_hand(id, &caller.actor()).await? {
+        Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
+        None => {
+            let now = found(&state, id).await.unwrap_or(act);
+            Ok(not_now(&now, unsettled_title(&now)))
+        }
+    }
+}
+
+/// Why a hand on an act is refused: it is not unknown.
+fn unsettled_title(act: &Act) -> &'static str {
+    match act.state.as_str() {
+        outbox::PENDING | outbox::SENDING => "Still sending",
+        outbox::SENT | outbox::CONFIRMED => "Already sent",
+        _ => "Already settled",
+    }
+}
+
 /// Settle an unknown act as not sent: the owner's word that the service did not take it. It
 /// fails. Its file is free for the rules and for a new send. The owner alone.
 #[utoipa::path(post, path = "/api/v1/acts/{id}/not-sent", tag = "acts",
@@ -348,12 +369,7 @@ async fn acts_not_sent(
         None => {
             // The act as it stands now: it may have moved since it was read.
             let now = found(&state, id).await.unwrap_or(act);
-            let title = match now.state.as_str() {
-                outbox::PENDING | outbox::SENDING => "Still sending",
-                outbox::SENT | outbox::CONFIRMED => "Already sent",
-                _ => "Already settled",
-            };
-            Ok(not_now(&now, title))
+            Ok(not_now(&now, unsettled_title(&now)))
         }
     }
 }
@@ -364,11 +380,12 @@ pub fn router() -> Router<AppState> {
         .route("/acts/{id}", get(acts_one))
         .route("/acts/{id}/cancel", post(acts_cancel))
         .route("/acts/{id}/not-sent", post(acts_not_sent))
+        .route("/acts/{id}/done", post(acts_done))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(acts_one, acts_cancel, acts_not_sent),
+    paths(acts_one, acts_cancel, acts_not_sent, acts_done),
     tags((name = "acts", description = "What Singularr asked a service to do: each act as it was sent and settled"))
 )]
 struct ActsDoc;

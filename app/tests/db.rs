@@ -11949,7 +11949,18 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     let damsel = json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "audio"}).to_string();
     // The answer is lost: no clear answer.
     recorded.fail_once(Method::Post, &stage, "connection reset by peer");
-    let (status, _, lost) = send_click(&app, &damsel).await;
+    let lost_key = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "send-lost"),
+    ];
+    let (status, _, lost) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/runs",
+        &lost_key,
+        Some(&damsel),
+    )
+    .await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
     assert_eq!(lost["code"], "singularr.unconfirmed");
     let act = lost["act"].as_i64().expect("the problem names its act");
@@ -11969,11 +11980,14 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     .execute(&t.pool)
     .await
     .unwrap();
-    // The first read's job runs at once: it may find the run before this read does. Either way a
-    // read confirms the act.
+    // The first read's job runs at once: it may find the run before this read does, while it
+    // reads or before it starts. Either way a read confirms the act.
     let line = st.outbox().confirm(act, 1, 2).await.unwrap();
     assert!(
-        matches!(line.as_str(), "Confirmed" | "Settled meanwhile"),
+        matches!(
+            line.as_str(),
+            "Confirmed" | "Settled meanwhile" | "Already confirmed"
+        ),
         "{line}"
     );
     let confirmed = read(act).await;
@@ -11986,6 +12000,18 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     );
     let journaled = get_ok(&app, "/api/v1/journal?kind=processing.sent").await;
     assert_eq!(journaled["events"][0]["body"]["run"], "hush:j-lost");
+    assert_eq!(staged_calls(&recorded), 1);
+    // The send again under its key, its run open now: that act, nothing sent again.
+    let (status, _, replay) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/runs",
+        &lost_key,
+        Some(&damsel),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replay}");
+    assert_eq!(replay["act"], json!(act));
     assert_eq!(staged_calls(&recorded), 1);
 
     // A timeout: unknown. A second send of the file and the flow is that act: no second call.
@@ -15427,7 +15453,10 @@ async fn each_worker_read_says_what_it_saw() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(refused["detail"], "Tdarr refused the change after 1 step.");
+    assert_eq!(
+        refused["detail"],
+        "Tdarr refused the change after 1 step: Node missing, disconnected, or did not acknowledge"
+    );
     // A limit 4 to 7 unclear at its second step: it took one, the read sees 5.
     recorded.answer_once(Method::Post, &limits, 200, r#""OK""#, &[]);
     recorded.fail_once(Method::Post, &limits, "connection reset by peer");
@@ -15442,7 +15471,10 @@ async fn each_worker_read_says_what_it_saw() {
     acts_running.stop().await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
     let lost = lost["act"].as_i64().unwrap();
-    assert_eq!(act_of(lost).await.result, Some(json!({"steps": 1})));
+    assert_eq!(
+        act_of(lost).await.result,
+        Some(json!({"steps": 1, "start": 4}))
+    );
     tdarr_as(&recorded, 5, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
     deliver_acts(&st).await;
     let stopped = act_of(lost).await;
@@ -15573,6 +15605,20 @@ async fn a_manager_s_act_is_named_by_its_key_and_a_failed_bucket_is_asked_again(
         (&again["act_id"], &again["state"]),
         (&json!(id), &json!("confirmed"))
     );
+    // The downloads pass finds the download gone from its client and removes its row. The
+    // removal under its key is that act still: no 404.
+    reconcile(
+        &t.pool,
+        &journal,
+        "qbittorrent",
+        Vec::<singularr::engines::ClientDownload>::new(),
+        &Claims::default(),
+    )
+    .await
+    .unwrap();
+    let (status, _, gone) = call(&app, "DELETE", &path, &keyed, None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["act_id"], json!(id));
     // A search while Radarr refuses connections, then the same search once it is back.
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
     let search = "/api/v1/titles/movie-763215/search";
@@ -15600,6 +15646,25 @@ async fn a_manager_s_act_is_named_by_its_key_and_a_failed_bucket_is_asked_again(
     assert_eq!(status, StatusCode::OK, "{back}");
     assert_ne!(back["act_id"], json!(failed.id));
     assert_eq!(commands(), 2, "the repeat was sent");
+    // A title search under its key, then the same key again once it went out: that act,
+    // nothing sent. The search before it is settled first: its open act would join this one.
+    st.outbox()
+        .found(back["act_id"].as_i64().unwrap(), json!({}))
+        .await
+        .unwrap()
+        .expect("the search was sent");
+    let searched = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "s-named"),
+    ];
+    let acts_running = acts_runtime(&st);
+    let (status, _, first) = call(&app, "POST", search, &searched, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, _, replay) = call(&app, "POST", search, &searched, Some("{}")).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["act_id"], first["act_id"]);
+    assert_eq!(commands(), 3, "the replay sent nothing");
     t.drop_db().await;
 }
 
@@ -16829,7 +16894,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["code"], "singularr.refused");
-    assert_eq!(problem["detail"], "Radarr refused.");
+    assert_eq!(problem["detail"], "Radarr refused: Movie does not exist");
     assert!(problem["act"].is_i64(), "{problem}");
     acts_running.stop().await;
     t.drop_db().await;
@@ -18000,6 +18065,21 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{second}");
     assert_eq!(second["act"], json!(running_id));
     assert_eq!(imports(), 6, "nothing more was sent");
+    // The downloads pass finds the download gone from its client and removes its row. The first
+    // import under its key is that act still: no 404, nothing sent.
+    reconcile(
+        &t.pool,
+        &journal,
+        "qbittorrent",
+        Vec::<singularr::engines::ClientDownload>::new(),
+        &Claims::default(),
+    )
+    .await
+    .unwrap();
+    let (status, _, replay) = call(&app, "POST", &path, &keyed("i-1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["act_id"], first["act_id"]);
+    assert_eq!(imports(), 6, "nothing more was sent");
     t.drop_db().await;
 }
 
@@ -18732,6 +18812,273 @@ async fn a_silent_manager_holds_one_worker_and_the_other_s_acts_go_out() {
     assert_eq!(
         (state(ids[0]).await, state(ids[1]).await),
         ("sent".to_string(), "sent".to_string())
+    );
+    t.drop_db().await;
+}
+
+/// An unclear change is being checked while its reads run: a second ask answers 409
+/// `Unconfirmed, checking`. After its last read the answer sends the owner to its item. The owner
+/// marks it done: it is confirmed by hand, journaled in the owner's name with what the worker took. Its key is free. Only an unknown act takes that word.
+#[tokio::test]
+async fn an_unclear_change_is_checked_then_marked_done_by_the_owner() {
+    let Some(t) = TestDb::new("worker_checking").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let pause = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/pause";
+    let paused = json!({"paused": true}).to_string();
+    recorded.fail_once(
+        Method::Post,
+        &format!("{TDARR}/api/v2/update-node"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, unclear) = call(&app, "POST", pause, &session, Some(&paused)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{unclear}");
+    let id = unclear["act"].as_i64().unwrap();
+    // Its reads still to come: it is being checked.
+    let (status, _, checking) = call(&app, "POST", pause, &session, Some(&paused)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{checking}");
+    assert_eq!(
+        (&checking["title"], &checking["detail"], &checking["act"]),
+        (
+            &json!("Unconfirmed, checking"),
+            &json!("Pause of Tdarr-Node-5090 is being checked."),
+            &json!(id)
+        )
+    );
+    // Tdarr answers no read: after the last the act waits for the owner.
+    recorded.fail(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        "connection reset by peer",
+    );
+    deliver_acts(&st).await;
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    let unknown = singularr::core::outbox::act(&t.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((unknown.state.as_str(), unknown.attempts), ("unknown", 1));
+    let (status, _, waits) = call(&app, "POST", pause, &session, Some(&paused)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{waits}");
+    assert_eq!(
+        (&waits["title"], &waits["detail"]),
+        (
+            &json!("Unconfirmed"),
+            &json!(
+                "Pause of Tdarr-Node-5090 is unconfirmed: mark it done or not sent in Needs attention first."
+            )
+        )
+    );
+    // The owner saw it paused in Tdarr: Mark done.
+    let done_at = format!("/api/v1/acts/{id}/done");
+    let (status, _, done) = call(&app, "POST", &done_at, &session, None).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        (&done["state"], &done["errorClass"]),
+        (&json!("confirmed"), &json!("done_by_hand"))
+    );
+    let (status, _, twice) = call(&app, "POST", &done_at, &session, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{twice}");
+    assert_eq!(twice["title"], "Already sent");
+    let page = get_ok(&app, "/api/v1/journal?kind=act.confirmed").await;
+    assert!(
+        page.to_string()
+            .contains("Marked done on Tdarr: Pause of Tdarr-Node-5090"),
+        "{page}"
+    );
+    let changed = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    assert!(
+        changed.to_string().contains("Tdarr-Node-5090 paused"),
+        "{changed}"
+    );
+    // Its key is free: the next change is sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, resumed) = call(
+        &app,
+        "POST",
+        pause,
+        &session,
+        Some(&json!({"paused": false}).to_string()),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_ne!(resumed["act_id"], json!(id));
+    t.drop_db().await;
+}
+
+/// A cancel names the job the page shows: a worker on another job by then is left alone and
+/// nothing is enqueued. Its send reads the workers again: a read that fails sends nothing. A job without its id is named by its footprint. A cancel without a clear answer whose worker is
+/// off the job stays unknown: its read cannot tell. A limit confirmed by its read records the
+/// steps from its start to the limit seen: the event, the journal line and its replay say so.
+#[tokio::test]
+async fn a_cancel_names_its_job_and_a_limit_its_start() {
+    let Some(t) = TestDb::new("worker_jobs").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let cancel = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/workers/yearly-yak/cancel";
+    let cancels = || tdarr_changes(&recorded, "/api/v2/cancel-worker-item");
+    let count = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // The page shows a job the worker is no longer on: nothing is enqueued, nothing sent.
+    let before = count().await;
+    let (status, _, moved) = call(
+        &app,
+        "POST",
+        cancel,
+        &session,
+        Some(&json!({"job": "AnOtherJob"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{moved}");
+    assert_eq!(moved["detail"], "The worker moved on to another job.");
+    assert_eq!((count().await, cancels()), (before, 0));
+    // The send's read of the workers fails: nothing goes out.
+    let outbox = st.outbox();
+    let mut new = Change::cancel(
+        "tdarr",
+        "TNUn37R",
+        Some("Tdarr-Node-5090"),
+        "yearly-yak",
+        Some("d99SYzi"),
+        None,
+    )
+    .act("tdarr", "Tdarr", "user:owner@example.com");
+    new.key = "api:user:owner@example.com:blind".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let blind = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    recorded.fail(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        "connection reset by peer",
+    );
+    assert_eq!(
+        outbox.send(blind.id).await.unwrap(),
+        "Failed: No connection"
+    );
+    assert_eq!(cancels(), 0);
+    // A job without its id: its footprint names it, at the route and at the send.
+    let mut nodes: serde_json::Value =
+        serde_json::from_str(&fixture("tdarr_nodes_busy_live.json")).unwrap();
+    nodes["TNUn37R"]["workerLimits"]["transcodegpu"] = json!(4);
+    nodes["TNUn37R"]["workers"]["yearly-yak"]["job"]
+        .as_object_mut()
+        .unwrap()
+        .remove("jobId");
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &nodes.to_string(),
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, footprint) = call(&app, "POST", cancel, &session, None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{footprint}");
+    let by_footprint = act_of(footprint["act_id"].as_i64().unwrap()).await;
+    assert_eq!(by_footprint.request["job"], "QEdffjm");
+    assert_eq!(cancels(), 1);
+    // No clear answer, then the worker is off the job: the read cannot tell, the act stays.
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    recorded.fail_once(
+        Method::Post,
+        &format!("{TDARR}/api/v2/cancel-worker-item"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, unclear) = call(&app, "POST", cancel, &session, None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{unclear}");
+    let unclear = unclear["act"].as_i64().unwrap();
+    tdarr_as(
+        &recorded,
+        4,
+        false,
+        "AnOtherJob",
+        true,
+        "hush_tv_hevc_1080_v1",
+    );
+    deliver_acts(&st).await;
+    let off = act_of(unclear).await;
+    assert_eq!(
+        (off.state.as_str(), off.attempts, off.error.as_deref()),
+        ("unknown", 1, Some("No clear answer"))
+    );
+    assert_eq!(cancels(), 2, "never sent again");
+    // A limit 4 to 6 whose first step got no clear answer: the read sees 6. Its steps go from 4.
+    let keyed = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "lim-start"),
+    ];
+    let limits = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/limits";
+    let six = json!({"kind": "transcodeGpu", "to": 6}).to_string();
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    recorded.fail_once(
+        Method::Post,
+        &format!("{TDARR}/api/v2/alter-worker-limit"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, lost) = call(&app, "POST", limits, &keyed, Some(&six)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    let limit = lost["act"].as_i64().unwrap();
+    assert_eq!(
+        act_of(limit).await.result.unwrap(),
+        json!({"steps": 0, "start": 4})
+    );
+    tdarr_as(&recorded, 6, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    deliver_acts(&st).await;
+    let seen = act_of(limit).await;
+    assert_eq!(seen.state, "confirmed");
+    assert_eq!(
+        seen.result.unwrap()["confirmed"],
+        json!({"limit": 6, "steps": 2})
+    );
+    let changed = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    assert!(
+        changed
+            .to_string()
+            .contains("Worker limit on Tdarr-Node-5090: transcode GPU 4 to 6"),
+        "{changed}"
+    );
+    let (status, _, replay) = call(&app, "POST", limits, &keyed, Some(&six)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(
+        (&replay["act_id"], &replay["steps"]),
+        (&json!(limit), &json!(2))
     );
     t.drop_db().await;
 }

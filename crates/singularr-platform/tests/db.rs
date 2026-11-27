@@ -2780,35 +2780,146 @@ mod outbox_tests {
             wait > 5.0,
             "the second read waits from the end of the send: {wait}"
         );
-        // A bucket's act that failed answers no repeat.
+        // A bucket's act that failed answers no repeat: the repeat is a new act, under the key
+        // and one suffix (`:1`, `:2`). Eight acts of one bucket at most: then the last failure
+        // answers until the bucket rolls.
         let at = chrono::Utc::now();
         let key = outbox::bucket_key("user:o", "h", at);
+        let down = || Delivered::No {
+            error: "down".to_string(),
+            class: "unreachable".to_string(),
+            result: None,
+        };
         let refused = Scripted::new(
             READ_NOW,
-            vec![
-                Delivered::No {
-                    error: "down".to_string(),
-                    class: "unreachable".to_string(),
-                    result: None,
-                },
-                Delivered::Answered(json!({})),
-            ],
-            vec![Confirmation::Done(json!({}))],
+            (0..outbox::BUCKET_FAILS).map(|_| down()).collect(),
+            Vec::new(),
         );
         let outbox =
             Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", refused.clone());
-        let down = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
-            .await
-            .unwrap()
-            .into_act();
-        run_acts(&t.pool, &outbox).await;
-        assert_eq!(state_of(&t.pool, down.id).await.state, "failed");
-        let again = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
+        let mut keys = Vec::new();
+        let mut last = 0;
+        for _ in 0..outbox::BUCKET_FAILS {
+            let enqueued = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
+                .await
+                .unwrap();
+            let act = match enqueued {
+                Enqueued::New(act) => act,
+                other => panic!("a new act: {other:?}"),
+            };
+            run_acts(&t.pool, &outbox).await;
+            assert_eq!(state_of(&t.pool, act.id).await.state, "failed");
+            keys.push(act.idempotency_key.clone());
+            last = act.id;
+        }
+        assert_eq!(
+            keys[..3],
+            [key.clone(), format!("{key}:1"), format!("{key}:2")]
+        );
+        assert_eq!(keys[outbox::BUCKET_FAILS - 1], format!("{key}:7"));
+        let bound = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
             .await
             .unwrap();
         assert!(
-            matches!(&again, Enqueued::New(a) if a.idempotency_key == format!("{key}:{}", down.id)),
-            "{again:?}"
+            matches!(&bound, Enqueued::Same(a) if a.id == last && a.state == "failed"),
+            "{bound:?}"
+        );
+        assert_eq!(
+            refused.sent.load(Ordering::SeqCst),
+            outbox::BUCKET_FAILS,
+            "nothing more is sent"
+        );
+        t.drop_db().await;
+    }
+
+    /// An unknown act whose reads are queued is being checked. Once they ran, the owner marks it
+    /// done: it is confirmed by hand, the event names the owner, its delivery hears of it and its
+    /// open key is free. Only an unknown act takes that word. A refusal's words fit a surface.
+    #[tokio::test]
+    async fn an_unknown_act_is_checked_then_marked_done_by_its_owner() {
+        let Some(t) = TestDb::new("outbox_done").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let d = Scripted::new(
+            READ_NOW,
+            vec![Delivered::Unknown {
+                error: "No clear answer".to_string(),
+                result: None,
+            }],
+            Vec::new(),
+        );
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
+        let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:done", "/d"))
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(act.id).await.unwrap(), "Unconfirmed");
+        assert!(
+            outbox::checking(&t.pool, act.id).await.unwrap(),
+            "its reads are queued"
+        );
+        run_acts(&t.pool, &outbox).await;
+        assert_eq!(state_of(&t.pool, act.id).await.state, "unknown");
+        assert!(
+            !outbox::checking(&t.pool, act.id).await.unwrap(),
+            "its reads ran"
+        );
+        let done = outbox
+            .done_by_hand(act.id, "user:owner@example.org")
+            .await
+            .unwrap()
+            .expect("an unknown act is marked done");
+        assert_eq!(
+            (done.state.as_str(), done.error_class.as_deref()),
+            ("confirmed", Some(outbox::DONE_BY_HAND))
+        );
+        assert_eq!(
+            done.result.as_ref().unwrap()["confirmed"]["by"],
+            "user:owner@example.org"
+        );
+        assert_eq!(d.changes().last().map(String::as_str), Some("confirmed"));
+        let (actor, class): (String, Option<String>) = sqlx::query_as(
+            "SELECT actor, body->>'error_class' FROM events
+             WHERE kind = 'act_confirmed' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (actor.as_str(), class.as_deref()),
+            ("user:owner@example.org", Some(outbox::DONE_BY_HAND))
+        );
+        assert!(
+            outbox
+                .done_by_hand(act.id, "user:owner@example.org")
+                .await
+                .unwrap()
+                .is_none(),
+            "only an unknown act"
+        );
+        let next = enqueue(&t.pool, &journal, &outbox, new_act("api:o:next", "/d"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(next, Enqueued::New(_)),
+            "its key is free: {next:?}"
+        );
+        // A refusal in the service's words, one line; every other class in Singularr's.
+        assert_eq!(
+            outbox::reason(Some(outbox::REFUSED), Some("Movie does not\nexist\t")),
+            "Movie does not exist"
+        );
+        assert_eq!(
+            outbox::reason(Some("unreachable"), Some("10.0.0.60 answered 404 for /api")),
+            "No connection"
+        );
+        assert_eq!(outbox::reason(Some(outbox::REFUSED), Some(" ")), "Refused");
+        let long = "x".repeat(400);
+        assert_eq!(
+            outbox::said(&long).unwrap().chars().count(),
+            outbox::SAID_MAX
         );
         t.drop_db().await;
     }

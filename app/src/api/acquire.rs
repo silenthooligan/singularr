@@ -246,7 +246,8 @@ fn taken(answer: ActAnswer, act: &Act, earlier: bool) -> ActAnswer {
 const GRAB_KEPT_HOURS: i64 = 24;
 
 /// A grab of the release confirmed within the last day: the answer. Nothing is sent. A key that
-/// names an act already is the settle's to answer: the same request or another (422).
+/// names an open or confirmed act of the same ask is the settle's to answer: that act. One that
+/// names a failed or cancelled act skips nothing: the repeat may be a second grab.
 async fn earlier_grab(
     state: &AppState,
     headers: &HeaderMap,
@@ -268,7 +269,7 @@ async fn earlier_grab(
     if outbox::store::by_key(&mut conn, &key)
         .await
         .map_err(failed)?
-        .is_some()
+        .is_some_and(|a| a.request_hash == hash && (a.is_open() || a.state == outbox::CONFIRMED))
     {
         return Ok(None);
     }
@@ -280,19 +281,27 @@ async fn earlier_grab(
 }
 
 /// What a route answers for an act its key names already, as the act stands: before the manager
-/// is read. `None` without the header or for a key not used yet. A key of another request is 422.
+/// is read. `integration` is the manager the route knows before any read: `None` for an import
+/// or a removal, whose manager only the downloads say. The act's own is compared then: a removal
+/// that took place answers as it ended once its download left the list. `None` without the
+/// header or for a key not used yet. A key of another request is 422.
 async fn named_answer(
     state: &AppState,
     headers: &HeaderMap,
     actor: &str,
-    integration: &str,
+    integration: Option<&str>,
     action: &str,
     ask: &serde_json::Value,
 ) -> Option<Response> {
     match named_by_key(state, headers, actor, None).await {
         Err(r) => Some(*r),
         Ok(None) => None,
-        Ok(Some(act)) if !same_ask(&act, integration, action, ask) => Some(mismatch(&act)),
+        Ok(Some(act))
+            if act.kind != manager_acts::KIND
+                || !same_ask(&act, integration.unwrap_or(&act.integration), action, ask) =>
+        {
+            Some(mismatch(&act))
+        }
         Ok(Some(act)) => Some(match rest(state, act.id).await {
             Ok(act) => answer_rested(state, vec![act])
                 .map_or_else(|r| *r, |mut a| Json(a.remove(0)).into_response()),
@@ -428,7 +437,16 @@ fn not_taken(state: &AppState, act: &Act) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             "singularr.refused",
             "Refused",
-            format!("{name} refused."),
+            match outbox::said(&error) {
+                Some(words) => format!("{name} refused: {words}"),
+                None => format!("{name} refused."),
+            },
+        ),
+        (_, outbox::BY_HAND) => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            "Marked not sent.",
         ),
         // A read proved it did not take place: the same request asked again is that act.
         (_, outbox::ABSENT) => titled(
@@ -536,7 +554,7 @@ async fn title_grab(
         &state,
         &headers,
         &actor,
-        &t.manager,
+        Some(&t.manager),
         manager_acts::GRAB,
         &wanted,
     )
@@ -594,7 +612,7 @@ async fn title_search(
         &state,
         &headers,
         &actor,
-        &t.manager,
+        Some(&t.manager),
         manager_acts::SEARCH,
         &wanted,
     )
@@ -635,20 +653,19 @@ async fn queue_import(
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    let ask = asker(&state, &policy, &actor);
-    if let Some(owner) = ask.download_owner(hash_of(&id)).await
-        && let Some(r) = named_answer(
-            &state,
-            &headers,
-            &actor,
-            &owner,
-            manager_acts::IMPORT,
-            &manager_acts::import_ask(hash_of(&id)),
-        )
-        .await
+    if let Some(r) = named_answer(
+        &state,
+        &headers,
+        &actor,
+        None,
+        manager_acts::IMPORT,
+        &manager_acts::import_ask(hash_of(&id)),
+    )
+    .await
     {
         return r;
     }
+    let ask = asker(&state, &policy, &actor);
     match ask.import(hash_of(&id)).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
@@ -680,21 +697,20 @@ async fn queue_remove(
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    let ask = asker(&state, &policy, &actor);
     let blocklist = q.blocklist.unwrap_or(false);
-    if let Some(owner) = ask.download_owner(hash_of(&id)).await
-        && let Some(r) = named_answer(
-            &state,
-            &headers,
-            &actor,
-            &owner,
-            manager_acts::REMOVE,
-            &manager_acts::remove_ask(hash_of(&id), blocklist),
-        )
-        .await
+    if let Some(r) = named_answer(
+        &state,
+        &headers,
+        &actor,
+        None,
+        manager_acts::REMOVE,
+        &manager_acts::remove_ask(hash_of(&id), blocklist),
+    )
+    .await
     {
         return r;
     }
+    let ask = asker(&state, &policy, &actor);
     match ask.remove(hash_of(&id), blocklist).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
@@ -737,21 +753,33 @@ async fn search_many(
         })
         .collect();
     let wanted = manager_acts::wanted_ask(&items);
+    // A key names one manager's act (`K`) or one act a manager (`K:<manager>`): both are looked
+    // up before anything is read or held.
     let mut named = Vec::new();
-    for manager in state.engines.arr_ids() {
-        match named_by_key(&state, &headers, &actor, Some(&manager)).await {
-            Err(r) => return *r,
-            Ok(None) => {}
-            Ok(Some(act)) if !same_ask(&act, &manager, manager_acts::SEARCH, &wanted) => {
-                return mismatch(&act);
+    let same = |act: &Act, manager: &str| {
+        act.kind == manager_acts::KIND && same_ask(act, manager, manager_acts::SEARCH, &wanted)
+    };
+    match named_by_key(&state, &headers, &actor, None).await {
+        Err(r) => return *r,
+        Ok(None) => {}
+        Ok(Some(act)) if !same(&act, &act.integration) => return mismatch(&act),
+        Ok(Some(act)) => named.push(act),
+    }
+    if named.is_empty() {
+        for manager in state.engines.arr_ids() {
+            match named_by_key(&state, &headers, &actor, Some(&manager)).await {
+                Err(r) => return *r,
+                Ok(None) => {}
+                Ok(Some(act)) if !same(&act, &manager) => return mismatch(&act),
+                Ok(Some(act)) => named.push(act),
             }
-            Ok(Some(act)) => named.push(act),
         }
     }
     if !named.is_empty() {
+        let waits = named.iter().map(|act| rest(&state, act.id));
         let mut rested = Vec::new();
-        for act in named {
-            match rest(&state, act.id).await {
+        for r in futures::future::join_all(waits).await {
+            match r {
                 Ok(act) => rested.push(act),
                 Err(r) => return *r,
             }

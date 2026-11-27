@@ -103,7 +103,7 @@
       id: 'attention', toolbar: false, sticky: false, pageSize: 0, rows, rowHref: r => r.href,
       columns: [
         { key: 'title', label: 'Item', always: true, sort: false, width: '36%', render: what },
-        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}` },
+        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}` },
         { key: 'since', label: 'Since', m: 'side', sort: false, align: 'end', render: r => (r.since ? html`<span class="c-dim" data-tip="${fmt.datetime(r.since)}">${fmt.rel(r.since)}</span>` : '') },
       ],
       empty: d.real || d.queueKnown
@@ -111,6 +111,7 @@
         : { title: 'All integrations healthy', icon: 'check' },
     });
     host.onclick = e => {
+      const d = e.target.closest('[data-done]'); if (d) { MQ.markDone(d.dataset.done, () => location.reload()); return; }
       const b = e.target.closest('[data-notsent]'); if (!b) return;
       MQ.notSent(b.dataset.notsent, () => location.reload());
     };

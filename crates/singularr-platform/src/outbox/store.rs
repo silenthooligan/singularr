@@ -258,6 +258,21 @@ pub async fn stranded<'c, E: PgExecutor<'c>>(
     .await
 }
 
+/// A send or a read of the act is queued or running.
+pub async fn worked_on<'c, E: PgExecutor<'c>>(conn: E, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM jobs
+             WHERE kind IN ($1, $2) AND state IN ('queued', 'running')
+               AND (payload->>'act')::bigint = $3)",
+    )
+    .bind(SEND_KIND)
+    .bind(CONFIRM_KIND)
+    .bind(id)
+    .fetch_one(conn)
+    .await
+}
+
 /// Cancel the queued send of an act.
 pub async fn cancel_sends(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(

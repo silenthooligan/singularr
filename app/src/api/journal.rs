@@ -808,6 +808,11 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 "act_requested" => format!("Queued for {who}: {what}"),
                 "act_sent" => format!("Delivered to {who}: {what}"),
                 "act_unknown" => format!("No clear answer from {who}: {what}"),
+                "act_confirmed"
+                    if text(b, "error_class") == Some(crate::core::outbox::DONE_BY_HAND) =>
+                {
+                    format!("Marked done on {who}: {what}")
+                }
                 "act_confirmed" => format!("Confirmed by {who}: {what}"),
                 "act_failed" => format!(
                     "Failed on {who}: {what} \u{b7} {}",

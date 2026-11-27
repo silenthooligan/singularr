@@ -5,11 +5,13 @@
 //! confirms it (`ConfirmBy::AnswerOrRead`). One without a clear answer is read, act by act:
 //!
 //! - A limit: the node runs as many workers of the kind as asked. It is never sent again: a step
-//!   sent twice is one step too many. Its steps go from the node's limit at the send.
+//!   sent twice is one step too many. Its steps go from the node's limit at the send (`start`). A
+//!   read that confirms it records the steps from there to the limit it saw.
 //! - A pause: the node is paused or running as asked. It is sent again when it is not: setting
 //!   it twice does no harm.
-//! - A cancel: the worker is on another file or on none. It is never sent again: by then the
-//!   worker may be on the next file.
+//! - A cancel: a worker still on the job did not take it. One off the job may have been
+//!   cancelled or may have finished: the read cannot tell, the act waits for the owner. It is
+//!   never sent again: by then the worker may be on the next job.
 //! - A requeue and a scan: nothing reads them. An unclear one waits for the owner. Neither is
 //!   sent again: a file queued twice is processed twice. Whether a second scan is harmless is not known.
 //! - Folder watching and a flow: the library's watching and its flow are as asked. Each is sent
@@ -20,6 +22,8 @@
 //! route saw: else it fails before anything goes out (`Worker moved on`). A limit keeps the steps
 //! it took, whatever its end.
 //!
+//! Its key is the caller's `Idempotency-Key`. Without one a cancel and a requeue take the
+//! request's hash and its 5 min bucket, every other change a key of its own (`api::worker`).
 //! Each holds an open key until it is confirmed or failed: a node's limit of one kind, the node,
 //! the worker on its node, the file, the library. One change of each is open at a time: a second
 //! ask of the same change is that act. What the worker took is one `processing_worker_changed`
@@ -29,8 +33,8 @@ pub use crate::acquire::acts::{NOT_OFFERED, UNREACHABLE};
 use crate::core::journal::{JournalTx, event};
 use crate::core::outbound::OutboundError;
 use crate::core::outbox::{
-    ACCESS, Act, CONFIRMED, ConfirmBy, Confirmation, Deliver, Delivered, FAILED, Held, Hold,
-    NewAct, Outbox, Plan, REFUSED, Resend, UNAVAILABLE,
+    ACCESS, Act, CONFIRMED, ConfirmBy, Confirmation, DONE_BY_HAND, Deliver, Delivered, FAILED,
+    Held, Hold, NewAct, Outbox, Plan, REFUSED, Resend, UNAVAILABLE,
 };
 use crate::engines::service::EngineSet;
 use crate::engines::{Acted, EngineError, Processor, ProcessorWorker, WorkerAct, WorkerKind};
@@ -389,18 +393,31 @@ async fn calls_of(processor: &Arc<dyn Processor>, act: &Act) -> Result<Vec<Worke
     })
 }
 
-/// The calls the worker took for an act: its answer's, else its request's.
-pub fn steps_of(act: &Act) -> i64 {
-    match act
-        .result
+/// Where a limit's steps went from: the node's limit at the send, else the one the route saw.
+pub fn start_of(act: &Act) -> Option<i64> {
+    act.result
         .as_ref()
-        .and_then(|r| r.get("steps"))
+        .and_then(|r| r.get("start"))
         .and_then(Value::as_i64)
-    {
+        .or_else(|| number(act, "from"))
+}
+
+/// The calls the worker took for an act: what a read saw (the steps from the start to the limit
+/// it found), else its answer's, else its request's. A limit the owner marked done took every
+/// step from its start.
+pub fn steps_of(act: &Act) -> i64 {
+    let result = act.result.as_ref();
+    let seen = result
+        .and_then(|r| r.get("confirmed"))
+        .and_then(|c| c.get("steps"))
+        .and_then(Value::as_i64);
+    let whole = || (number(act, "to").unwrap_or(0) - start_of(act).unwrap_or(0)).abs();
+    if act.action == LIMITS && act.error_class.as_deref() == Some(DONE_BY_HAND) {
+        return whole();
+    }
+    match seen.or_else(|| result.and_then(|r| r.get("steps")).and_then(Value::as_i64)) {
         Some(steps) => steps,
-        None if act.action == LIMITS => {
-            (number(act, "to").unwrap_or(0) - number(act, "from").unwrap_or(0)).abs()
-        }
+        None if act.action == LIMITS => whole(),
         None => 1,
     }
 }
@@ -485,12 +502,29 @@ impl Deliver for WorkerActs {
             Ok(calls) => calls,
             Err(no) => return no,
         };
+        // Where a limit's steps go from: the node's limit now, as its calls were counted.
+        let start = (act.action == LIMITS).then(|| {
+            let to = number(act, "to").unwrap_or(0);
+            let n = i64::try_from(calls.len()).unwrap_or(0);
+            match calls.first() {
+                Some(WorkerAct::Limit { up: true, .. }) => to - n,
+                Some(WorkerAct::Limit { up: false, .. }) => to + n,
+                _ => to,
+            }
+        });
+        let took = |done: i64| {
+            let mut r = json!({"steps": done});
+            if let Some(s) = start {
+                r["start"] = json!(s);
+            }
+            r
+        };
         // The calls go one after the other, stopping at the first the worker does not take.
         let mut done = 0;
         let no = |error: &str, class: &str, done: i64| Delivered::No {
             error: error.to_string(),
             class: class.to_string(),
-            result: (done > 0).then(|| json!({"steps": done})),
+            result: (done > 0 || start.is_some()).then(|| took(done)),
         };
         for call in &calls {
             match processor.act(call).await {
@@ -509,12 +543,12 @@ impl Deliver for WorkerActs {
                 Err(_) => {
                     return Delivered::Unknown {
                         error: NO_CLEAR_ANSWER.to_string(),
-                        result: (done > 0).then(|| json!({"steps": done})),
+                        result: (done > 0 || start.is_some()).then(|| took(done)),
                     };
                 }
             }
         }
-        Delivered::Answered(json!({"steps": done}))
+        Delivered::Answered(took(done))
     }
 
     async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
@@ -553,9 +587,12 @@ impl Deliver for WorkerActs {
                 else {
                     return Ok(Confirmation::NotYet);
                 };
-                // The limit as it is: where it was asked, where it was or somewhere between.
+                // The limit as it is: where it was asked, where it was or somewhere between. Done,
+                // it took the steps from its start to the limit seen.
                 Ok(if Some(now) == number(act, "to") {
-                    Confirmation::Done(json!({"limit": now}))
+                    Confirmation::Done(
+                        json!({"limit": now, "steps": start_of(act).map(|s| (now - s).abs())}),
+                    )
                 } else if Some(now) == number(act, "from") {
                     Confirmation::Absent
                 } else {
@@ -639,15 +676,9 @@ impl Deliver for WorkerActs {
                     .is_some_and(|r| r.get("steps").is_some()),
                 _ => false,
             };
-        // A library's settings changed after the route answered: what the pages show and the
-        // next change's `from` are read again.
-        let late = act.attempts > 1
-            || act
-                .result
-                .as_ref()
-                .is_some_and(|r| r.get("confirmed").is_some());
+        // A library's settings changed, however late its answer came: what the pages show and
+        // the next change's `from` are read again.
         if act.state == CONFIRMED
-            && late
             && (act.action == WATCH || act.action == FLOW)
             && let Some(processor) = self.worker(act).cloned()
         {
@@ -662,6 +693,12 @@ impl Deliver for WorkerActs {
         }
         let mut body = json!({"service": act.integration, "act": act.action,
                               "steps": steps_of(act), "act_id": act.id});
+        // A limit's steps went from its start: the node's limit at the send.
+        if act.action == LIMITS
+            && let Some(start) = start_of(act)
+        {
+            body["from"] = json!(start);
+        }
         if let (Some(into), Value::Object(about)) = (body.as_object_mut(), act.request.clone()) {
             for (key, value) in about {
                 if key != "service_name" {

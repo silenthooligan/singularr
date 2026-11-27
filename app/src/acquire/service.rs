@@ -206,9 +206,14 @@ impl<'a> Asker<'a> {
         read_only_words(self.engines.access.of(id).label(action), &self.name(id))
     }
 
+    /// A manager that could not be read: one sentence. The error goes to the log: it may name a
+    /// host, a status or a path.
     fn upstream(&self, id: &str) -> impl Fn(EngineError) -> AcquireError {
         let name = self.name(id);
-        move |e| Upstream(format!("Could not reach {name}: {e}"))
+        move |e| {
+            tracing::warn!(manager = %name, error = %e, "the manager could not be read");
+            Upstream(format!("Could not reach {name}."))
+        }
     }
 
     fn busy(&self, title: &str) -> AcquireError {
@@ -371,7 +376,10 @@ impl<'a> Asker<'a> {
                     "Interactive search not supported by {name}."
                 )));
             }
-            Err(e) => return Err(Upstream(format!("Could not reach {name}: {e}"))),
+            Err(e) => {
+                tracing::warn!(manager = %name, error = %e, "the manager's search could not be read");
+                return Err(Upstream(format!("Could not reach {name}.")));
+            }
         };
         let took = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         self.engines.searches.keep(&key(t.title_id), found.clone());
@@ -540,16 +548,6 @@ impl<'a> Asker<'a> {
             },
         };
         Ok((ask, hold))
-    }
-
-    /// The manager that owns a download, from what the downloads pass stored: before anything
-    /// is read of the manager.
-    pub async fn download_owner(&self, hash: &str) -> Option<String> {
-        downloads_store::one(self.pool, hash)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|d| d.owner)
     }
 
     /// The download behind a queue row, and the manager that owns it, once the act's action has

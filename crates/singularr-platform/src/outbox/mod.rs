@@ -75,6 +75,11 @@ pub const SENDS: i32 = 3;
 pub(crate) const SEND_ATTEMPTS: i32 = 5;
 /// The window of a key made without the caller's: a double click within it is one act.
 pub const BUCKET_SECS: i64 = 300;
+/// The acts of one bucket that may fail before the last failure answers a repeat: until the
+/// bucket rolls nothing more is sent.
+pub const BUCKET_FAILS: usize = 8;
+/// The longest a service's own words run on a surface: a toast, a journal line, an item.
+pub const SAID_MAX: usize = 160;
 
 pub const PENDING: &str = "pending";
 pub const SENDING: &str = "sending";
@@ -99,6 +104,8 @@ pub const ABSENT: &str = "absent";
 pub const REFUSED: &str = "refused";
 /// The class of an unknown act the owner settled as not sent.
 pub const BY_HAND: &str = "by_hand";
+/// The class of an unknown act the owner settled as done: confirmed by hand.
+pub const DONE_BY_HAND: &str = "done_by_hand";
 /// The class of an unknown act whose send has no answer recorded: its run's lease ran out, its
 /// process stopped or the write of its answer failed.
 pub const UNRECORDED: &str = "unrecorded";
@@ -427,6 +434,62 @@ pub fn bucket_key(actor: &str, hash: &str, at: DateTime<Utc>) -> String {
 /// What a bucket's key starts with.
 const BUCKET: &str = "bucket:";
 
+/// A service's own words fit for a surface: one line, no control character, [`SAID_MAX`]
+/// characters at most. `None` when nothing is left.
+pub fn said(text: &str) -> Option<String> {
+    let line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= SAID_MAX {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(SAID_MAX - 1).collect();
+    Some(format!("{}\u{2026}", cut.trim_end()))
+}
+
+/// Why an act failed, in a word or two, for every surface (the Jobs page, the attention list,
+/// the journal, a notification): a refusal in the service's own words, Singularr's words for an
+/// act a read proved absent, one short sentence for every other class. A connection's error stays
+/// on the act: it may name a host, a status or a path.
+pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
+    let own = || error.and_then(said);
+    // An act without a class is open: its error is Singularr's (`No clear answer`).
+    let Some(class) = class else {
+        return own().unwrap_or_else(|| "Failed".to_string());
+    };
+    let word = match class {
+        ABSENT => return own().unwrap_or_else(|| "Not done".to_string()),
+        // A service's refusal: the bridge's words of it too.
+        REFUSED | "failed" => return own().unwrap_or_else(|| "Refused".to_string()),
+        "not_found" => return own().unwrap_or_else(|| "Not found".to_string()),
+        "already_staged" => return own().unwrap_or_else(|| "Already staged".to_string()),
+        "unauthorized" => return own().unwrap_or_else(|| "Unauthorized".to_string()),
+        ACCESS => "Read-only",
+        UNAVAILABLE => "Not configured",
+        STRANDED => "Never sent",
+        BY_HAND => "Marked not sent",
+        DONE_BY_HAND => "Marked done",
+        CANCELLED => "Cancelled",
+        UNRECORDED => "No answer recorded",
+        UNSEEN => "Not seen",
+        "sync_off" => "Sync off",
+        "not_offered" => "Not supported",
+        "unreachable" => "No connection",
+        "moved_on" => "Worker moved on",
+        "gone" => "Node gone",
+        "error" => "Not sent",
+        _ => "Failed",
+    };
+    word.to_string()
+}
+
 /// A value with every object's keys in order.
 fn canonical(v: &Value) -> Value {
     match v {
@@ -452,10 +515,11 @@ fn next_read(first: Duration, every: Duration, read: u32) -> Duration {
     first.saturating_add(every.saturating_mul((1u32 << read.min(20)) - 1))
 }
 
-/// An act's line on the Jobs page.
+/// An act's line on the Jobs page: why it failed in [`reason`]'s words, never a raw error.
 fn line(act: &Act) -> String {
-    match (act.state.as_str(), act.error.as_deref()) {
-        (FAILED, Some(why)) => format!("Failed: {why}"),
+    match (act.state.as_str(), act.error_class.as_deref()) {
+        (FAILED, class) => format!("Failed: {}", reason(class, act.error.as_deref())),
+        (CONFIRMED, Some(DONE_BY_HAND)) => "Marked done".to_string(),
         (UNKNOWN, _) => "Unconfirmed".to_string(),
         (state, _) => {
             let mut c = state.chars();
@@ -502,6 +566,12 @@ pub async fn rested(
 /// One act.
 pub async fn act(pool: &PgPool, id: i64) -> Result<Option<Act>, sqlx::Error> {
     store::get(pool, id).await
+}
+
+/// An act its jobs still work on: a send or a read of it is queued or running. An unknown one
+/// may yet settle by itself.
+pub async fn checking(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    store::worked_on(pool, id).await
 }
 
 impl Outbox {
@@ -574,7 +644,10 @@ impl Outbox {
             new.ask.as_ref().unwrap_or(&new.request),
         );
         // The act that holds the open key may settle between the insert and the read: once more.
-        // A bucket's act that failed or was cancelled hands its key on: once more each time.
+        // A bucket's act that failed or was cancelled hands its key on (`<key>:1`, `<key>:2`):
+        // once more each time, [`BUCKET_FAILS`] acts at most. Then the last failure answers.
+        let base = new.key.clone();
+        let mut hops = 0;
         let mut tries = 0;
         while tries < 3 {
             tries += 1;
@@ -585,8 +658,12 @@ impl Outbox {
                 return Ok(Enqueued::New(act));
             }
             if let Some(act) = store::by_key(tx.conn(), &new.key).await? {
-                if new.key.starts_with(BUCKET) && (act.state == FAILED || act.state == CANCELLED) {
-                    new.key = format!("{}:{}", new.key, act.id);
+                if new.key.starts_with(BUCKET)
+                    && (act.state == FAILED || act.state == CANCELLED)
+                    && hops + 1 < BUCKET_FAILS
+                {
+                    hops += 1;
+                    new.key = format!("{base}:{hops}");
                     tries -= 1;
                     continue;
                 }
@@ -1026,6 +1103,45 @@ impl Outbox {
         };
         store::cancel_sends(tx.conn(), id).await?;
         tx.append_one(self.event(ACT_CANCELLED, &after, actor))
+            .await?;
+        if let Some(d) = self.of(&after) {
+            d.changed(&mut tx, &after).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(after))
+    }
+
+    /// Settle an unknown act by hand as done: the owner's word that the service took it. It is
+    /// confirmed (class [`DONE_BY_HAND`]), its key is free and its delivery hears of it like of
+    /// any confirmation. The event names the owner. `None` when it is not unknown.
+    pub async fn done_by_hand(&self, id: i64, actor: &str) -> Result<Option<Act>, sqlx::Error> {
+        let mut tx = self.journal.begin(&self.pool).await?;
+        let Some(act) = store::get(tx.conn(), id).await? else {
+            return Ok(None);
+        };
+        let mut result = match act.result.clone() {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        result.insert("confirmed".to_string(), json!({"by": actor}));
+        let result = Value::Object(result);
+        let moved = store::moved(
+            tx.conn(),
+            id,
+            &[UNKNOWN],
+            CONFIRMED,
+            Move {
+                result: Some(&result),
+                error: None,
+                class: Some(DONE_BY_HAND),
+                free_key: false,
+            },
+        )
+        .await?;
+        let Some(after) = moved else {
+            return Ok(None);
+        };
+        tx.append_one(self.event(ACT_CONFIRMED, &after, actor))
             .await?;
         if let Some(d) = self.of(&after) {
             d.changed(&mut tx, &after).await?;

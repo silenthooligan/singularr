@@ -8,11 +8,14 @@
 //! owner's alone. It answers 403 `singularr.not_allowed` while Singularr may only read the
 //! integration, before anything is asked of the service. The route waits 30 s for its act and
 //! answers with what the worker took, the act's id added (`act_id`): 202 with the act after the
-//! wait, 504 without a clear answer. The act's key is the caller's `Idempotency-Key`, else the
-//! request's hash and its 5 min bucket. A change of a thing another open change holds is that
-//! act when it asks the same. It answers 409 `singularr.busy` when it asks something else. What
-//! the worker took is one `processing_worker_changed` event. `core::outbound` holds the same line
-//! on the way out, each call in the one form its adapter declares.
+//! wait, 504 without a clear answer. The act's key is the caller's `Idempotency-Key`, looked up
+//! before the worker is read. Without one a cancel and a requeue take the request's hash and its
+//! 5 min bucket: a double click is one change. Every other change is one of its own. A change of
+//! a thing another open change holds is that act when it asks the same. It answers 409
+//! `singularr.busy` when it asks something else. So does any ask while the open change is unconfirmed. A
+//! cancel names the job the caller saw, else the one the route reads. What the worker took is
+//! one `processing_worker_changed` event. `core::outbound` holds the same line on the way out,
+//! each call in the one form its adapter declares.
 
 use super::acts::{ActView, IDEMPOTENCY_KEY, fresh_key, key_of, mismatch, named_by_key, same_ask};
 use super::processing::{
@@ -64,6 +67,15 @@ pub struct LimitRequest {
 pub struct PauseRequest {
     /// True pauses the node; false resumes it.
     pub paused: bool,
+}
+
+/// `POST .../nodes/{node}/workers/{worker}/cancel`: the job the caller saw the worker on.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    /// The job as `workers[].job` names it. Left out, the job is the one the route reads.
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 /// `POST .../requeue`: one file, by its path in the worker or by the run that waits there.
@@ -171,8 +183,11 @@ fn acting(
     Ok((processor, name))
 }
 
+/// The worker could not be read before the change: one sentence. The error goes to the log: it
+/// may name a host, a status or a path.
 fn could_not_reach(name: &str, e: &EngineError) -> Response {
-    AppError::Upstream(format!("Could not reach {name}: {e}")).into_response()
+    tracing::warn!(worker = %name, error = %e, "the worker could not be read before a change");
+    AppError::Upstream(format!("Could not reach {name}.")).into_response()
 }
 
 /// What a route answers for a change its `Idempotency-Key` names already, as the act stands: before the worker is read: a repeat of a change that took place is that change. `same` says whether
@@ -253,19 +268,30 @@ async fn settle(
         Err(r) => return r,
     };
     if let Enqueued::Open(open) = &enqueued {
-        // The open change waits for the owner: the request is sent to its item.
+        // The open change has no clear answer. While its reads run they may settle it: it is
+        // being checked. After the last it waits for the owner: the request is sent to its item.
         if open.state == outbox::UNKNOWN {
-            return titled(
-                StatusCode::CONFLICT,
-                "singularr.busy",
-                "Unconfirmed",
-                format!(
-                    "{} is unconfirmed: mark it not sent first.",
-                    worker_acts::label(open)
-                ),
-            )
-            .with_act(open.id)
-            .into_response();
+            let checking = match outbox::checking(&state.pool, open.id).await {
+                Ok(checking) => checking,
+                Err(e) => return AppError::from(e).into_response(),
+            };
+            let (title, detail) = if checking {
+                (
+                    "Unconfirmed, checking",
+                    format!("{} is being checked.", worker_acts::label(open)),
+                )
+            } else {
+                (
+                    "Unconfirmed",
+                    format!(
+                        "{} is unconfirmed: mark it done or not sent in Needs attention first.",
+                        worker_acts::label(open)
+                    ),
+                )
+            };
+            return titled(StatusCode::CONFLICT, "singularr.busy", title, detail)
+                .with_act(open.id)
+                .into_response();
         }
         // Another change of the same thing is on its way. It asks something else.
         if open.request_hash != hash {
@@ -362,12 +388,19 @@ async fn answered(
             "Not offered",
             format!("Not supported by {name}."),
         ),
-        (_, outbox::REFUSED) => titled(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "singularr.refused",
-            "Refused",
-            after(format!("{name} refused the change")),
-        ),
+        // A refusal in the worker's own words, one line.
+        (_, outbox::REFUSED) => {
+            let refused = after(format!("{name} refused the change"));
+            titled(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "singularr.refused",
+                "Refused",
+                match outbox::said(error) {
+                    Some(words) => format!("{}: {words}", refused.trim_end_matches('.')),
+                    None => refused,
+                },
+            )
+        }
         (_, worker_acts::MOVED_ON) => titled(
             StatusCode::CONFLICT,
             "singularr.conflict",
@@ -556,11 +589,14 @@ async fn worker_pause(
 }
 
 /// Cancel what one worker of a node is on. The owner alone, while the worker's `cancel` has
-/// write access.
+/// write access. The body may name the job the caller saw the worker on (`workers[].job`): a
+/// worker on another job by then is left alone (409, the worker moved on). Without it the job is
+/// the one the route reads. The body may be left out.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/nodes/{node}/workers/{worker}/cancel", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id"),
         ("worker" = String, Path, description = "The worker's own id, as `workers[].id` names it"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
+    request_body = CancelRequest,
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on", body = ActView),
         (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
@@ -573,10 +609,25 @@ async fn worker_cancel(
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     ApiPath((service, node, worker)): ApiPath<(String, String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
     either(
         async {
             let (processor, name) = acting(&state, &caller, &service, worker_acts::CANCEL)?;
+            // The job the caller saw, when it names one. A body may be left out.
+            let asked: CancelRequest = if body.iter().all(u8::is_ascii_whitespace) {
+                CancelRequest::default()
+            } else {
+                serde_json::from_slice(&body).map_err(|e| {
+                    AppError::bad_request(format!("The body is no cancel: {e}")).into_response()
+                })?
+            };
+            let seen = asked
+                .job
+                .as_deref()
+                .map(str::trim)
+                .filter(|j| !j.is_empty())
+                .map(str::to_string);
             let field = |a: &Act, key: &str| {
                 a.request
                     .get(key)
@@ -587,26 +638,43 @@ async fn worker_cancel(
                 a.action == worker_acts::CANCEL
                     && field(a, "node").as_deref() == Some(node.as_str())
                     && field(a, "worker").as_deref() == Some(worker.as_str())
+                    && seen
+                        .as_deref()
+                        .is_none_or(|job| field(a, "job").as_deref() == Some(job))
             })
             .await
             {
                 return Ok(r);
             }
+            let moved_on = || {
+                titled(
+                    StatusCode::CONFLICT,
+                    "singularr.conflict",
+                    "Not sent",
+                    "The worker moved on to another job.",
+                )
+                .into_response()
+            };
             let busy = processor
                 .workers()
                 .await
                 .map_err(|e| could_not_reach(&name, &e))?;
-            let on = busy
-                .into_iter()
-                .find(|w| {
-                    w.id.as_deref() == Some(worker.as_str())
-                        && w.node_id.as_deref() == Some(node.as_str())
-                })
-                .ok_or_else(|| {
+            let Some(on) = busy.into_iter().find(|w| {
+                w.id.as_deref() == Some(worker.as_str())
+                    && w.node_id.as_deref() == Some(node.as_str())
+            }) else {
+                // A job named and no longer run: the worker moved on.
+                return Err(Stop::from(if seen.is_some() {
+                    moved_on()
+                } else {
                     AppError::not_found(format!("No worker `{worker}` is busy on node `{node}`."))
                         .into_response()
-                })?;
+                }));
+            };
             let job = worker_acts::job_of(&on);
+            if seen.is_some() && seen != job {
+                return Err(Stop::from(moved_on()));
+            }
             let change = Change::cancel(
                 processor.id(),
                 &node,
@@ -701,7 +769,8 @@ async fn worker_requeue(
 }
 
 /// Look for new files in a library's folder. The owner alone, while the worker's `scan` has
-/// write access.
+/// write access. Each request is a scan of its own: a caller's second scan is a second request.
+/// Singularr itself never repeats one: an unclear scan waits for the owner.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/scan", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
@@ -848,6 +917,8 @@ async fn worker_flow(
 pub struct BusyView {
     /// The worker's own id: what cancelling what it is on names.
     pub id: Option<String>,
+    /// The job it is on: its job's id, else its footprint. A cancel names it.
+    pub job: Option<String>,
     pub file: Option<String>,
     pub percent: Option<f64>,
     pub fps: Option<f64>,
@@ -1002,6 +1073,7 @@ async fn worker_page(
                         .filter(|w| w.worker.node_id.as_deref() == Some(n.id.as_str()))
                         .map(|w| BusyView {
                             id: w.worker.id.clone(),
+                            job: worker_acts::job_of(&w.worker),
                             file: w.worker.file.clone(),
                             percent: w.worker.percent,
                             fps: w.worker.fps,

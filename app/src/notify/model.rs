@@ -705,8 +705,13 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
             if let Some(file) = text(body, "file") {
                 out.push(Fact::new("File", file));
             }
-            if let Some(error) = text(body, "error") {
-                out.push(Fact::new("Reason", error));
+            // Why, in Singularr's words: a connection's error stays on the act.
+            let (class, error) = (text(body, "error_class"), text(body, "error"));
+            if class.is_some() || error.is_some() {
+                out.push(Fact::new(
+                    "Reason",
+                    crate::core::outbox::reason(class.as_deref(), error.as_deref()),
+                ));
             }
         }
         "engine_down" => {
