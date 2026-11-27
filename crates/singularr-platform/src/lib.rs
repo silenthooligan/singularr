@@ -5,7 +5,10 @@
 //! - `journal` and `store`: the events and the API keys. An event is appended in the
 //!   transaction that makes its change. It is published after the commit.
 //! - `auth` and `identity`: who is calling (through the edge or with a key) and what they may do.
-//! - `error` and `http`: problem documents, request ids, the health routes, the stop signal.
+//! - `error` and `http`: problem documents, request ids, the health routes, the stop signal, the
+//!   extractors that answer a malformed request with a problem. `api`: the platform's routes
+//!   under `/api/v1` (the health, the caller, the journal, the keys) and their part of the
+//!   OpenAPI document.
 //! - `outbound` sends every HTTP call over the SDK's rules. `smtp` sends every mail.
 //! - `checks`: the recent checks of each integration, this process's own. `observe`: the names
 //!   of the metrics.
@@ -28,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod api;
 pub mod auth;
 pub mod checks;
 pub mod config;

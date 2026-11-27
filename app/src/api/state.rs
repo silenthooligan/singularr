@@ -9,7 +9,7 @@ use crate::core::error::AppResult;
 use crate::core::identity::Allowlist;
 use crate::core::journal::Journal;
 use crate::core::journal::event;
-use crate::core::model::{Event, EventQuery, Page, Paging};
+use crate::core::model::{Event, EventQuery, Page};
 use crate::core::store as core_store;
 use crate::engines::model::Health;
 use crate::engines::service::{EngineSet, statuses};
@@ -147,9 +147,27 @@ impl AppState {
     }
 
     pub async fn events(&self, q: &EventQuery) -> AppResult<Page<Event>> {
-        let paging = Paging::new(q.page, q.per_page);
-        let (items, total) = core_store::list_events(&self.pool, q, paging).await?;
-        Ok(Page::new(items, paging, total))
+        singularr_platform::api::events_page(&self.pool, q).await
+    }
+}
+
+/// The platform's routes reach the pool, the journal and the owners of this state. The health
+/// route shows its report.
+impl axum::extract::FromRef<AppState> for singularr_platform::api::PlatformState {
+    fn from_ref(state: &AppState) -> Self {
+        singularr_platform::api::PlatformState {
+            pool: state.pool.clone(),
+            journal: state.journal.clone(),
+            owners: state.owners.clone(),
+            report: Arc::new(state.clone()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl singularr_platform::api::Report for AppState {
+    async fn health(&self) -> Health {
+        AppState::health(self).await
     }
 }
 

@@ -1,5 +1,5 @@
 //! The platform's tests that need a PostgreSQL: API keys, the journal, the migration runner, the
-//! settings, the access book, the job runtime and the markers.
+//! settings, the access book, the job runtime, the markers, the acts and the platform's routes.
 //!
 //! They run only when `SINGULARR_TEST_DATABASE_URL` names a server the tests may create
 //! databases on. Without it each test says so and passes. The gate (`tools/gate.sh`) starts a
@@ -3010,4 +3010,107 @@ mod outbox_tests {
         assert_eq!(rested.state, "confirmed");
         t.drop_db().await;
     }
+}
+
+/// The platform's routes stand alone: a router of the platform's state, the domain's report a
+/// fixed one. The health answers without a sign-in. Behind the read check: the caller, a key
+/// made, listed and revoked, the journal and its event of the key. No caller: 401.
+#[tokio::test]
+async fn the_platform_s_routes_answer_on_their_own() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use singularr_platform::api::{self, PlatformState, Report};
+    use singularr_platform::model::Health;
+    use tower::ServiceExt;
+    let Some(t) = TestDb::new("platform_api").await else {
+        return;
+    };
+    struct Fixed;
+    #[async_trait]
+    impl Report for Fixed {
+        async fn health(&self) -> Health {
+            Health {
+                status: "ok".into(),
+                version: "test".into(),
+                database: true,
+                sync_enabled: false,
+                policy_hash: "h".into(),
+                policy_source: "builtin".into(),
+                engines: Vec::new(),
+            }
+        }
+    }
+    let state = PlatformState {
+        pool: t.pool.clone(),
+        journal: Journal::new(),
+        owners: Allowlist::parse("owner@example.com"),
+        report: Arc::new(Fixed),
+    };
+    let protected = api::router().layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        api::require_read,
+    ));
+    let app = axum::Router::new()
+        .nest("/api/v1", api::public().merge(protected))
+        .with_state(state);
+    let ask = |method: &str, path: &str, owner: bool, body: Option<serde_json::Value>| {
+        let app = app.clone();
+        let mut req = Request::builder().method(method).uri(path);
+        if owner {
+            req = req.header("x-auth-request-email", "owner@example.com");
+        }
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        }
+    };
+    let (status, health) = ask("GET", "/api/v1/health", false, None).await;
+    assert_eq!(
+        (status, &health["status"], &health["policy_source"]),
+        (StatusCode::OK, &json!("ok"), &json!("builtin"))
+    );
+    let (status, _) = ask("GET", "/api/v1/whoami", false, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, me) = ask("GET", "/api/v1/whoami", true, None).await;
+    assert_eq!((status, &me["kind"]), (StatusCode::OK, &json!("owner")));
+    let (status, made) = ask(
+        "POST",
+        "/api/v1/keys",
+        true,
+        Some(json!({"name": "reader", "scopes": ["read"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["key"]["id"].as_i64().unwrap();
+    let (status, listed) = ask("GET", "/api/v1/keys", true, None).await;
+    assert_eq!(
+        (status, listed["items"][0]["id"].as_i64()),
+        (StatusCode::OK, Some(id)),
+        "{listed}"
+    );
+    let (status, page) = ask("GET", "/api/v1/events?kind=key_created", true, None).await;
+    assert_eq!(
+        (status, page["items"][0]["kind"].as_str()),
+        (StatusCode::OK, Some("key_created")),
+        "{page}"
+    );
+    let (status, revoked) = ask("DELETE", &format!("/api/v1/keys/{id}"), true, None).await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert!(revoked["revoked_at"].is_string(), "{revoked}");
+    t.drop_db().await;
 }

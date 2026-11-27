@@ -7,14 +7,10 @@ use crate::catalog::model::{
     CopyQuery, CopyView, TitleDetail, TitleEdition, TitleQuery, TitleSummary,
 };
 use crate::catalog::service as catalog;
-use crate::core::auth::{self, Caller};
 use crate::core::error::AppError;
-use crate::core::model::{
-    ApiKeyInfo, CreatedApiKey, Event, EventQuery, Listing, NewApiKey, Page, Scope, Whoami,
-};
+use crate::core::model::{Listing, Page};
 use crate::core::schema::ProblemDoc;
-use crate::core::store as core_store;
-use crate::engines::model::{Health, ShadowParseRequest, ShadowParseResponse};
+use crate::engines::model::{ShadowParseRequest, ShadowParseResponse};
 use crate::engines::service::shadow_parse;
 use crate::lifecycle::model::{Download, DownloadQuery};
 use crate::lifecycle::service as downloads;
@@ -26,18 +22,12 @@ use crate::releases::model::{
     ShadowResponse,
 };
 use crate::releases::service as releases;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::extract::{FromRef, State};
+use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Extension, Json, Router};
-use futures::Stream;
-use serde::Deserialize;
-use std::convert::Infallible;
-use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use singularr_platform::api::PlatformState;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -47,44 +37,7 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 // old paths.
 pub use crate::core::http::{ApiJson, ApiPath, ApiQuery};
 
-/// Every route below this layer needs a caller with the `read` scope: the owner's browser
-/// session through the edge, or an API key. The caller is left in the request for handlers
-/// that need more than `read`.
-async fn require_read(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
-    let caller = match state.caller(req.headers()).await {
-        Ok(caller) => caller,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(e) = caller.require(Scope::Read) {
-        return e.into_response();
-    }
-    req.extensions_mut().insert(caller);
-    next.run(req).await
-}
-
-/// Key management is for the owner, or a key that holds `admin`.
-fn require_admin(caller: &Caller) -> Result<(), AppError> {
-    match caller {
-        Caller::Owner { .. } => Ok(()),
-        key => key.require(Scope::Admin),
-    }
-}
-
 // Handlers ---------------------------------------------------------------------------------------
-
-/// Liveness and engine reachability. No sign-in needed.
-#[utoipa::path(get, path = "/api/v1/health", tag = "system", security(()),
-    responses((status = 200, description = "The program is up. `status` says whether everything it depends on is.", body = Health)))]
-async fn health(State(state): State<AppState>) -> Json<Health> {
-    Json(state.health().await)
-}
-
-/// Who the caller is and which scopes they hold.
-#[utoipa::path(get, path = "/api/v1/whoami", tag = "system",
-    responses((status = 200, body = Whoami), (status = 401, body = ProblemDoc)))]
-async fn whoami(Extension(caller): Extension<Caller>) -> Json<Whoami> {
-    Json(caller.whoami())
-}
 
 /// What needs attention: counts, engine state, stuck downloads, orphans, shadow differences.
 #[utoipa::path(get, path = "/api/v1/overview", tag = "system",
@@ -257,140 +210,6 @@ async fn metadata_compare(
     Ok(Json(compare(&state.metadata, &q).await?))
 }
 
-/// The journal: every change, newest first, filterable.
-#[utoipa::path(get, path = "/api/v1/events", tag = "journal", params(EventQuery),
-    responses((status = 200, body = Page<Event>), (status = 401, body = ProblemDoc)))]
-async fn events(
-    State(state): State<AppState>,
-    ApiQuery(q): ApiQuery<EventQuery>,
-) -> ApiResult<Page<Event>> {
-    Ok(Json(state.events(&q).await?))
-}
-
-#[derive(Debug, Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-struct StreamQuery {
-    /// Replay events after this id before going live. The `Last-Event-ID` header does the
-    /// same and wins when both are sent.
-    after: Option<i64>,
-}
-
-fn frame(e: &Event) -> SseEvent {
-    SseEvent::default()
-        .id(e.id.to_string())
-        .event(e.kind.clone())
-        .data(serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string()))
-}
-
-/// The journal as it happens (Server-Sent Events). Each event carries its journal id as
-/// the SSE id, its kind as the SSE event name and the journal entry as JSON data. A client
-/// that reconnects with `Last-Event-ID` gets everything it missed first.
-#[utoipa::path(get, path = "/api/v1/events/stream", tag = "journal", params(StreamQuery,
-        ("Last-Event-ID" = Option<i64>, Header, description = "The id of the last event the client saw")),
-    responses((status = 200, description = "An event stream", content_type = "text/event-stream", body = String), (status = 401, body = ProblemDoc)))]
-async fn events_stream(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    ApiQuery(q): ApiQuery<StreamQuery>,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let resume = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .or(q.after);
-    // Subscribe before reading the table, so nothing committed in between is lost; events
-    // that arrive both ways are dropped by id.
-    let mut live = state.journal.subscribe();
-    let pool = state.pool.clone();
-    let stream = async_stream::stream! {
-        let latest = core_store::latest_event_id(&pool).await.unwrap_or(0);
-        let mut sent = resume.unwrap_or(latest);
-        yield Ok(SseEvent::default()
-            .event("connected")
-            .data(serde_json::json!({ "latest": latest, "resume_from": resume }).to_string()));
-        let mut catch_up = resume.is_some();
-        loop {
-            if catch_up {
-                // Read what is in the table after the last event sent, page by page.
-                loop {
-                    match core_store::events_after(&pool, sent, 500).await {
-                        Ok(batch) if batch.is_empty() => break,
-                        Ok(batch) => {
-                            for e in &batch {
-                                sent = e.id;
-                                yield Ok(frame(e));
-                            }
-                        }
-                        Err(_) => {
-                            yield Ok(SseEvent::default().event("error").data("{\"detail\":\"Couldn't load the journal\"}"));
-                            break;
-                        }
-                    }
-                }
-                catch_up = false;
-            }
-            match live.recv().await {
-                Ok(e) if e.id > sent => {
-                    sent = e.id;
-                    yield Ok(frame(&e));
-                }
-                Ok(_) => {}
-                Err(RecvError::Lagged(missed)) => {
-                    // The reader fell behind the live channel: say so, then read the gap.
-                    yield Ok(SseEvent::default()
-                        .event("lagged")
-                        .data(serde_json::json!({ "missed": missed, "resync_from": sent }).to_string()));
-                    catch_up = true;
-                }
-                Err(RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("heartbeat"),
-    )
-}
-
-/// API keys, newest first. Secrets are never listed.
-#[utoipa::path(get, path = "/api/v1/keys", tag = "keys",
-    responses((status = 200, body = Listing<ApiKeyInfo>), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn keys_list(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> ApiResult<Listing<ApiKeyInfo>> {
-    require_admin(&caller)?;
-    Ok(Json(Listing::new(auth::list_keys(&state.pool).await?)))
-}
-
-/// Create an API key. The secret is in this answer and nowhere else.
-#[utoipa::path(post, path = "/api/v1/keys", tag = "keys", request_body = NewApiKey,
-    responses((status = 201, body = CreatedApiKey), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn keys_create(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiJson(new): ApiJson<NewApiKey>,
-) -> Result<(StatusCode, Json<CreatedApiKey>), AppError> {
-    require_admin(&caller)?;
-    let created = auth::create_key(&state.pool, &state.journal, &caller, &new).await?;
-    Ok((StatusCode::CREATED, Json(created)))
-}
-
-/// Revoke an API key. It stops working at once.
-#[utoipa::path(delete, path = "/api/v1/keys/{id}", tag = "keys", params(("id" = i64, Path, description = "The key's id")),
-    responses((status = 200, body = ApiKeyInfo), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn keys_revoke(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<i64>,
-) -> ApiResult<ApiKeyInfo> {
-    require_admin(&caller)?;
-    Ok(Json(
-        auth::revoke_key(&state.pool, &state.journal, &caller, id).await?,
-    ))
-}
-
 /// This document.
 #[utoipa::path(get, path = "/api/v1/openapi.json", tag = "system",
     responses((status = 200, description = "The OpenAPI 3.1 description of this API", body = Object), (status = 401, body = ProblemDoc)))]
@@ -430,12 +249,11 @@ impl Modify for KeyScheme {
         description = "Singularr, a media manager for a media server (Plex, Jellyfin or Emby). It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`), and the one act so far is sending a file to a processing flow. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200)."
     ),
     paths(
-        health, whoami, overview, titles, title, title_copies, title_editions,
+        overview, titles, title, title_copies, title_editions,
         copy_verdict,
         releases_parse, releases_score, releases_shadow, releases_shadow_parse,
         downloads_list, downloads_orphans, policy, policy_simulate, metadata_providers,
-        metadata_compare, events, events_stream, keys_list, keys_create, keys_revoke,
-        openapi_json
+        metadata_compare, openapi_json
     ),
     components(schemas(
         crate::core::schema::ParsedReleaseDoc,
@@ -462,6 +280,7 @@ struct ApiDoc;
 
 pub fn openapi() -> utoipa::openapi::OpenApi {
     ApiDoc::openapi()
+        .merge_from(singularr_platform::api::openapi())
         .merge_from(super::sections::openapi())
         .merge_from(super::metadata::openapi())
         .merge_from(super::server::openapi())
@@ -490,7 +309,6 @@ async fn docs_page() -> Html<&'static str> {
 /// `/api/v1` and `/api/docs`.
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
-        .route("/whoami", get(whoami))
         .route("/overview", get(overview))
         .route("/titles", get(titles))
         .route("/titles/{id}", get(title))
@@ -507,11 +325,9 @@ pub fn router(state: AppState) -> Router {
         .route("/policy/simulate", post(policy_simulate))
         .route("/metadata/providers", get(metadata_providers))
         .route("/metadata/compare", get(metadata_compare))
-        .route("/events", get(events))
-        .route("/events/stream", get(events_stream))
-        .route("/keys", get(keys_list).post(keys_create))
-        .route("/keys/{id}", delete(keys_revoke))
         .route("/openapi.json", get(openapi_json))
+        // The caller, the journal and the keys: the platform's.
+        .merge(singularr_platform::api::router())
         .merge(super::sections::router())
         .merge(super::metadata::router())
         .merge(super::server::router())
@@ -531,10 +347,13 @@ pub fn router(state: AppState) -> Router {
         .merge(super::acts::router())
         .fallback(|| async { AppError::not_found("Unknown route.") })
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_read,
+            PlatformState::from_ref(&state),
+            singularr_platform::api::require_read,
         ));
-    let v1 = Router::new().route("/health", get(health)).merge(protected);
+    // `/health` needs no sign-in.
+    let v1 = Router::new()
+        .merge(singularr_platform::api::public())
+        .merge(protected);
     Router::new()
         .nest("/api/v1", v1)
         .route("/api/docs", get(docs_page))
@@ -693,6 +512,11 @@ mod tests {
         for file in &files {
             routes_in(&std::fs::read_to_string(file).unwrap(), &mut routed);
         }
+        // The platform's routes: the app serves them under `/api/v1` too.
+        routes_in(
+            include_str!("../../../crates/singularr-platform/src/api.rs"),
+            &mut routed,
+        );
         assert!(routed.len() > 100, "the scan found {} routes", routed.len());
         // Every module with a router of its own is merged into this one. Only then are the routes
         // the scan counts served.
@@ -719,6 +543,12 @@ mod tests {
                 "{module}::router() is not merged into the API's router"
             );
             merged += 1;
+        }
+        for platform in [
+            ".merge(singularr_platform::api::public())",
+            ".merge(singularr_platform::api::router())",
+        ] {
+            assert!(this.contains(platform), "the router lacks `{platform}`");
         }
         assert!(merged > 10, "{merged} module routers");
         let doc = serde_json::to_value(openapi()).unwrap();
@@ -891,28 +721,5 @@ mod tests {
                 "the reference page must not reference `{needle}`"
             );
         }
-    }
-
-    #[test]
-    fn key_management_needs_the_owner_or_admin() {
-        let owner = Caller::Owner {
-            email: "o@example.com".into(),
-        };
-        let admin = Caller::Key {
-            id: 1,
-            name: "a".into(),
-            scopes: vec![Scope::Admin],
-        };
-        let reader = Caller::Key {
-            id: 2,
-            name: "r".into(),
-            scopes: vec![Scope::Read, Scope::Settings],
-        };
-        assert!(require_admin(&owner).is_ok());
-        assert!(require_admin(&admin).is_ok());
-        assert!(matches!(
-            require_admin(&reader),
-            Err(AppError::Forbidden(_))
-        ));
     }
 }

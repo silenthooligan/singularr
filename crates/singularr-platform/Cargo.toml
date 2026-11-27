@@ -21,6 +21,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "syn
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls-ring", "chrono", "migrate", "json"] }
 reqwest = { version = "0.13", features = ["json"] }
 async-trait = "0.1"
+# The journal's live stream (`GET /api/v1/events/stream`).
+async-stream = "0.3"
 # The runtime catches a panic of a handler or a task in place.
 futures = "0.3"
 tracing = "0.1"
