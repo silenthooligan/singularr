@@ -1,4 +1,5 @@
-//! Types shared by every layer and by the browser: pages, scopes, journal events, API keys.
+//! Types shared by every layer and by the browser: pages, scopes, journal events, API keys, the
+//! health of the program and of each integration.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,51 @@ pub struct Whoami {
     pub kind: String,
     pub name: String,
     pub scopes: Vec<Scope>,
+}
+
+/// One engine and how its last sync went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct EngineStatus {
+    /// The integration id.
+    pub engine: String,
+    /// `radarr`, `sonarr`, a download client's (`qbittorrent`, `transmission`, `deluge`,
+    /// `sabnzbd`, `nzbget`), `seerr`, `plex`, `jellyfin`, `emby`, `tdarr`, `hush` or
+    /// `tautulli`.
+    pub kind: String,
+    pub library: Option<String>,
+    /// False when its URL or key is not set; it is then not asked at all.
+    pub configured: bool,
+    /// The last call to it succeeded.
+    pub ok: bool,
+    pub version: Option<String>,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_ok_at: Option<DateTime<Utc>>,
+    /// Why the last call failed. Left out of the public health route.
+    pub last_error: Option<String>,
+    /// The round trip of the last call that succeeded, in milliseconds.
+    pub latency_ms: Option<i32>,
+    /// The last 20 round-trip times, oldest first.
+    pub latency_ms_history: Vec<i32>,
+    /// What the last passes counted: titles, files, queue items, torrents.
+    #[schema(value_type = Object)]
+    pub counts: serde_json::Value,
+    /// Failed calls in a row.
+    pub failures: i32,
+}
+
+/// The answer of `GET /api/v1/health`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Health {
+    /// `ok` when the database answers and every configured engine answered its last call,
+    /// otherwise `degraded`.
+    pub status: String,
+    pub version: String,
+    pub database: bool,
+    /// False when `SINGULARR_SYNC_ENABLED` is off: the catalog is served but not refreshed.
+    pub sync_enabled: bool,
+    pub policy_hash: String,
+    pub policy_source: String,
+    pub engines: Vec<EngineStatus>,
 }
 
 #[cfg(test)]

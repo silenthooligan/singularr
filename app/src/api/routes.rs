@@ -26,7 +26,7 @@ use crate::releases::model::{
     ShadowResponse,
 };
 use crate::releases::service as releases;
-use axum::extract::{FromRequest, FromRequestParts, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -43,19 +43,9 @@ use utoipa::{Modify, OpenApi};
 
 type ApiResult<T> = Result<Json<T>, AppError>;
 
-// Extractors that answer a malformed request with a problem document -------------------------
-
-#[derive(FromRequest)]
-#[from_request(via(Json), rejection(AppError))]
-pub struct ApiJson<T>(pub T);
-
-#[derive(FromRequestParts)]
-#[from_request(via(axum::extract::Query), rejection(AppError))]
-pub struct ApiQuery<T>(pub T);
-
-#[derive(FromRequestParts)]
-#[from_request(via(axum::extract::Path), rejection(AppError))]
-pub struct ApiPath<T>(pub T);
+// Extractors that answer a malformed request with a problem document: the platform's, at their
+// old paths.
+pub use crate::core::http::{ApiJson, ApiPath, ApiQuery};
 
 /// Every route below this layer needs a caller with the `read` scope: the owner's browser
 /// session through the edge, or an API key. The caller is left in the request for handlers

@@ -1,7 +1,6 @@
 //! Engine state and the arr's own reading of a name, as the API shows them.
 
 use crate::catalog::model::{ArrReading, SingularrReading};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use singularr_core::ParsedRelease;
 
@@ -13,36 +12,10 @@ pub const SITE: &str = "plex";
 /// SDK's types at their old paths.
 pub use singularr_sdk::model::{ArrParse, DiscoverList};
 
-/// One engine and how its last sync went.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
-pub struct EngineStatus {
-    /// The integration id.
-    pub engine: String,
-    /// `radarr`, `sonarr`, a download client's (`qbittorrent`, `transmission`, `deluge`,
-    /// `sabnzbd`, `nzbget`), `seerr`, `plex`, `jellyfin`, `emby`, `tdarr`, `hush` or
-    /// `tautulli`.
-    pub kind: String,
-    pub library: Option<String>,
-    /// False when its URL or key is not set; it is then not asked at all.
-    pub configured: bool,
-    /// The last call to it succeeded.
-    pub ok: bool,
-    pub version: Option<String>,
-    pub last_sync_at: Option<DateTime<Utc>>,
-    pub last_ok_at: Option<DateTime<Utc>>,
-    /// Why the last call failed. Left out of the public health route.
-    pub last_error: Option<String>,
-    /// The round trip of the last call that succeeded, in milliseconds.
-    pub latency_ms: Option<i32>,
-    /// The last 20 round-trip times, oldest first.
-    pub latency_ms_history: Vec<i32>,
-    /// What the last passes counted: titles, files, queue items, torrents.
-    #[cfg_attr(feature = "ssr", schema(value_type = Object))]
-    pub counts: serde_json::Value,
-    /// Failed calls in a row.
-    pub failures: i32,
-}
+/// One engine and how its last sync went, and the answer of `GET /api/v1/health`: the
+/// platform's, at their old paths.
+#[cfg(feature = "ssr")]
+pub use singularr_platform::model::{EngineStatus, Health};
 
 /// One thing Singularr can do to an integration beyond reading it: the platform's, at its old
 /// path.
@@ -87,22 +60,6 @@ pub struct IntegrationView {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct IntegrationList {
     pub integrations: Vec<IntegrationView>,
-}
-
-/// The answer of `GET /api/v1/health`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
-pub struct Health {
-    /// `ok` when the database answers and every configured engine answered its last call,
-    /// otherwise `degraded`.
-    pub status: String,
-    pub version: String,
-    pub database: bool,
-    /// False when `SINGULARR_SYNC_ENABLED` is off: the catalog is served but not refreshed.
-    pub sync_enabled: bool,
-    pub policy_hash: String,
-    pub policy_source: String,
-    pub engines: Vec<EngineStatus>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -15,7 +15,8 @@ thiserror.workspace = true
 # The instance file's keys the settings read.
 toml.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
-axum = "0.8"
+# `macros`: the extractors that answer a malformed request with a problem derive theirs.
+axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "process", "io-util"] }
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls-ring", "chrono", "migrate", "json"] }
 reqwest = { version = "0.13", features = ["json"] }
