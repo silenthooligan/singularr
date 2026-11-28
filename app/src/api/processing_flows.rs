@@ -6,7 +6,9 @@
 //! Reading needs a caller with `read`. Saving a flow and importing are the owner's alone, each a
 //! new version with a `processing_flow_saved` event. While the flows folder is the source
 //! (`system.flowsSource`), the flows are read-only: Import reads the folder's files in as the
-//! next versions and makes the saved flows the source.
+//! next versions and makes the saved flows the source. A save the checks refuse says where the
+//! problem lies (`spot`: the step, its part, the override's column and the field), and the
+//! form of every flow (`/processing/flows/schema`, made from the model) names those fields.
 //!
 //! Apply and Restore are the owner's alone and write Tdarr through the processing controller's
 //! acts (`processing::controller`), each while its action has write access and the sync runs:
@@ -46,7 +48,7 @@ use crate::processing::store::{self, FlowApply};
 use crate::settings::PatchError;
 use crate::settings::model::SettingsPatch;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -54,8 +56,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use singularr_core::flow::compile::{flow_id, library_id};
+use singularr_core::flow::schema::{self, Schema};
 use singularr_core::flow::words::{self, Setting};
-use singularr_core::flow::{Flow, FlowError, Height, Kind, Step, Video};
+use singularr_core::flow::{Flow, FlowError, Height, Kind, Spot, Step, Video};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
@@ -237,19 +240,42 @@ fn step_view(number: usize, step: &Step) -> StepView {
     }
 }
 
-/// Runs of a flow over the last 30 days. Runs name their flow from part P4: until then there
-/// are none.
+/// The controller's runs of a flow over the last 30 days.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowRuns {
     pub runs: i64,
-    /// The bytes the runs saved: the size change.
+    /// The bytes the runs whose output was imported or placed saved: the sources' sizes less
+    /// the outputs'.
     pub saved_bytes: i64,
+    /// The runs that failed or were refused.
     pub failed: i64,
 }
 
+/// How far back the Flows table counts runs.
+const RUNS_DAYS: i64 = 30;
+
+/// Each flow's runs over the last [`RUNS_DAYS`], by its key.
+async fn run_counts(state: &AppState) -> AppResult<BTreeMap<String, FlowRuns>> {
+    let since = Utc::now() - chrono::Duration::days(RUNS_DAYS);
+    Ok(store::flow_run_counts(&state.pool, since)
+        .await?
+        .into_iter()
+        .map(|c| {
+            (
+                c.flow_key,
+                FlowRuns {
+                    runs: c.runs,
+                    saved_bytes: c.saved_bytes,
+                    failed: c.failed,
+                },
+            )
+        })
+        .collect())
+}
+
 /// A flow as the Flows table lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowSummary {
     pub key: String,
@@ -263,9 +289,14 @@ pub struct FlowSummary {
     pub file: Option<String>,
     /// What it applies to, in words.
     pub applies: String,
+    /// What it applies to, as `PUT` takes it: a page words it with the form's fields.
+    #[schema(value_type = Object)]
+    pub condition: Value,
     /// Its steps, by name.
     pub steps: Vec<String>,
     pub steps_hash: String,
+    /// Its flow in Tdarr, which its runs name as theirs: `GET /processing/runs?flow=` lists them.
+    pub worker_flow: String,
     /// The queue roots it serves.
     pub roots: Vec<String>,
     pub runs: FlowRuns,
@@ -313,7 +344,7 @@ pub struct ControllerView {
 }
 
 /// `GET /api/v1/processing/flows`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct FlowList {
     pub flows: Vec<FlowSummary>,
     pub source: SourceView,
@@ -708,7 +739,7 @@ fn roots_of(flow: &Flow, folder: Option<&Folder>) -> Vec<String> {
     flow.served_roots(&all).into_iter().cloned().collect()
 }
 
-fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr) -> FlowSummary {
+fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, runs: FlowRuns) -> FlowSummary {
     let stored = f.stored.as_ref();
     let current = f.version.is_some();
     FlowSummary {
@@ -718,6 +749,7 @@ fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr) -> FlowSummary 
         source: stored.filter(|_| current).map(|s| s.source.clone()),
         file: f.file.clone(),
         applies: words::condition(&f.flow.applies),
+        condition: serde_json::to_value(&f.flow.applies).unwrap_or_default(),
         steps: f
             .flow
             .steps
@@ -725,19 +757,26 @@ fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr) -> FlowSummary 
             .map(|s| s.kind().label().to_string())
             .collect(),
         steps_hash: f.flow.steps_hash(),
+        worker_flow: flow_id(&f.flow.key),
         roots: roots_of(&f.flow, folder),
-        runs: FlowRuns::default(),
+        runs,
         tdarr,
         updated_at: stored.filter(|_| current).map(|s| s.at),
         updated_by: stored.filter(|_| current).map(|s| s.author.clone()),
     }
 }
 
-fn detail(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, editable: bool) -> FlowDetail {
+fn detail(
+    f: &InForce,
+    folder: Option<&Folder>,
+    tdarr: InTdarr,
+    runs: FlowRuns,
+    editable: bool,
+) -> FlowDetail {
     let mut output = Vec::new();
     words::output_settings(&f.flow.output, &mut output);
     FlowDetail {
-        summary: summary(f, folder, tdarr),
+        summary: summary(f, folder, tdarr, runs),
         flow: flows::body_of(&f.flow),
         cards: f
             .flow
@@ -811,25 +850,52 @@ fn pinned(state: &AppState) -> Response {
     )
 }
 
-/// The problem of a flow that does not pass the checks at save.
+/// A problem document with where in the flow it lies (`spot`), when it lies in one place.
+fn placed(problem: crate::core::http::Problem, spot: Option<Spot>) -> Response {
+    let status = problem.status_code();
+    let mut body = serde_json::to_value(&problem).unwrap_or_default();
+    if let Some(spot) = spot {
+        body["spot"] = serde_json::to_value(spot).unwrap_or_default();
+    }
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    res
+}
+
+/// The problem of a flow that does not pass the checks at save, with where it lies.
 fn refused(e: FlowError) -> Response {
+    let spot = e.spot();
     match e {
-        FlowError::Refused(r) => problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "singularr.flow_refused",
-            "Refused",
-            r.to_string(),
+        FlowError::Refused(r) => placed(
+            titled(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "singularr.flow_refused",
+                "Refused",
+                r.to_string(),
+            ),
+            spot,
         ),
-        other => AppError::BadRequest(other.to_string()).into_response(),
+        other => placed(AppError::BadRequest(other.to_string()).problem(), spot),
     }
 }
+
+/// The words below `/processing/flows` that name routes of their own, which no flow's key takes.
+const NOT_KEYS: [&str; 2] = ["import", "schema"];
 
 /// Hold a flow to the checks at save, with what the installation offers: the problem of the
 /// first check it fails, or none when it passes.
 fn refusal(flow: &Flow, folder: Option<&Folder>) -> Option<Response> {
-    // `import` is a route of its own below `/processing/flows`.
-    if flow.key == "import" {
-        return Some(AppError::bad_request("`import` cannot be a flow's key.").into_response());
+    if NOT_KEYS.contains(&flow.key.as_str()) {
+        return Some(placed(
+            AppError::bad_request(format!("`{}` cannot be a flow's key.", flow.key)).problem(),
+            Some(Spot {
+                field: Some("key".to_string()),
+                ..Spot::default()
+            }),
+        ));
     }
     let controller = folder.and_then(|f| f.controller.as_ref());
     flow.check(&flows::installation(controller))
@@ -863,6 +929,7 @@ async fn flows_list(
     let all = in_force(&state, folder.as_deref()).await?;
     let (named, setup) = worker(&state);
     let roots = installation_roots(folder.as_deref());
+    let mut runs = run_counts(&state).await?;
     Ok(Json(FlowList {
         flows: all
             .iter()
@@ -874,7 +941,8 @@ async fn flows_list(
                     setup.as_deref(),
                     &roots,
                 );
-                summary(f, folder.as_deref(), tdarr)
+                let runs = runs.remove(&f.flow.key).unwrap_or_default();
+                summary(f, folder.as_deref(), tdarr, runs)
             })
             .collect(),
         source: source_view(&state, &caller, folder.as_deref()),
@@ -896,7 +964,18 @@ async fn flows_one(
     let editable =
         flows::origin(&state.settings) == Origin::Saved && matches!(caller, Caller::Owner { .. });
     let tdarr = list_state(&state, &key, folder.as_deref()).await?;
-    Ok(Json(detail(&f, folder.as_deref(), tdarr, editable)))
+    let runs = run_counts(&state).await?.remove(&key).unwrap_or_default();
+    Ok(Json(detail(&f, folder.as_deref(), tdarr, runs, editable)))
+}
+
+/// The form of every flow, made from the model: each step kind with its settings (type, range,
+/// choices, unit, words), the columns a setting differs by (height, kind, both), the steps the
+/// compiler adds, the output's settings and the fields of a condition. A page draws the editor of
+/// a flow from it, and the `spot` of a refused save names its fields.
+#[utoipa::path(get, path = "/api/v1/processing/flows/schema", tag = "processing",
+    responses((status = 200, description = "The form of every flow", body = Object), (status = 401, body = ProblemDoc)))]
+async fn flows_schema() -> Json<Schema> {
+    Json(schema::schema())
 }
 
 /// Save a flow: its next version, or version 1 for a new key. The owner alone, while the saved
@@ -904,9 +983,11 @@ async fn flows_one(
 /// offers (the toolkit, its queue roots).
 #[utoipa::path(put, path = "/api/v1/processing/flows/{key}", tag = "processing", request_body = Object,
     params(("key" = String, Path, description = "The flow's key")),
-    responses((status = 200, body = FlowDetail), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
+    responses((status = 200, body = FlowDetail),
+        (status = 400, description = "A field is wrong; `spot` says where (step, part, column, field) when it lies in one place", body = ProblemDoc),
+        (status = 403, body = ProblemDoc),
         (status = 409, description = "`singularr.flows_folder`: the flows folder is in force", body = ProblemDoc),
-        (status = 422, description = "`singularr.flow_refused`: one of the refusals at save", body = ProblemDoc),
+        (status = 422, description = "`singularr.flow_refused`: one of the refusals at save, with its `spot`", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn flows_save(
     State(state): State<AppState>,
@@ -932,7 +1013,8 @@ async fn flows_save(
     flows::save(&state.pool, &state.journal, &flow, "saved", &caller.actor()).await?;
     let f = one(&state, &key, folder.as_deref()).await?;
     let tdarr = list_state(&state, &key, folder.as_deref()).await?;
-    Ok(Json(detail(&f, folder.as_deref(), tdarr, true)).into_response())
+    let runs = run_counts(&state).await?.remove(&key).unwrap_or_default();
+    Ok(Json(detail(&f, folder.as_deref(), tdarr, runs, true)).into_response())
 }
 
 /// Every version of a flow, newest first.
@@ -1729,6 +1811,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/processing/flows", get(flows_list))
         .route("/processing/flows/import", post(flows_import))
+        .route("/processing/flows/schema", get(flows_schema))
         .route(
             "/processing/flows/{key}",
             get(flows_one).put(flows_save).delete(flows_remove),
@@ -1744,6 +1827,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(paths(
     flows_list,
+    flows_schema,
     flows_one,
     flows_save,
     flows_versions,
@@ -1760,4 +1844,25 @@ struct FlowsDoc;
 /// The flows routes' part of the OpenAPI document.
 pub fn openapi() -> utoipa::openapi::OpenApi {
     FlowsDoc::openapi()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The demo's form of every flow (`web/data/processing-flow-schema.json`, copied to the
+    /// fixture) is the one the server serves. On a change of the form the failure prints the
+    /// server's, between its marks, for both files.
+    #[test]
+    fn the_demo_s_form_of_a_flow_is_the_server_s() {
+        let served = serde_json::to_value(schema::schema()).unwrap();
+        let sample: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/contract_flow_schema.json"
+        ))
+        .unwrap();
+        assert!(
+            sample == served,
+            "the sample of the form is not the server's. The server's:\nFORM_JSON_START{served}FORM_JSON_END"
+        );
+    }
 }

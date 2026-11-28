@@ -1,0 +1,2292 @@
+{
+ "added": [
+  {
+   "kind": "join",
+   "label": "Join",
+   "when": "Video and audio made apart"
+  },
+  {
+   "kind": "result",
+   "label": "Result",
+   "when": "Every flow"
+  },
+  {
+   "kind": "place",
+   "label": "Place",
+   "when": "Output in place or to a folder"
+  }
+ ],
+ "applies": [
+  {
+   "from": "managers",
+   "help": "The managers whose files it takes",
+   "key": "managers",
+   "label": "Managers",
+   "max": 120.0,
+   "type": "words",
+   "unset": "Every manager"
+  },
+  {
+   "from": "roots",
+   "key": "roots",
+   "label": "Queue roots",
+   "max": 120.0,
+   "type": "words",
+   "unset": "Every queue root"
+  }
+ ],
+ "columns": [
+  {
+   "always": true,
+   "height": "1080p",
+   "id": "1080p",
+   "kind": null,
+   "label": "1080p",
+   "path": [
+    "by_height",
+    "1080p"
+   ]
+  },
+  {
+   "always": true,
+   "height": "2160p",
+   "id": "2160p",
+   "kind": null,
+   "label": "2160p",
+   "path": [
+    "by_height",
+    "2160p"
+   ]
+  },
+  {
+   "always": true,
+   "height": null,
+   "id": "movie",
+   "kind": "movie",
+   "label": "Movie",
+   "path": [
+    "by_kind",
+    "movie"
+   ]
+  },
+  {
+   "always": true,
+   "height": null,
+   "id": "episode",
+   "kind": "episode",
+   "label": "Episode",
+   "path": [
+    "by_kind",
+    "episode"
+   ]
+  },
+  {
+   "always": false,
+   "height": "1080p",
+   "id": "movie 1080p",
+   "kind": "movie",
+   "label": "Movie 1080p",
+   "path": [
+    "by_kind",
+    "movie",
+    "by_height",
+    "1080p"
+   ]
+  },
+  {
+   "always": false,
+   "height": "2160p",
+   "id": "movie 2160p",
+   "kind": "movie",
+   "label": "Movie 2160p",
+   "path": [
+    "by_kind",
+    "movie",
+    "by_height",
+    "2160p"
+   ]
+  },
+  {
+   "always": false,
+   "height": "1080p",
+   "id": "episode 1080p",
+   "kind": "episode",
+   "label": "Episode 1080p",
+   "path": [
+    "by_kind",
+    "episode",
+    "by_height",
+    "1080p"
+   ]
+  },
+  {
+   "always": false,
+   "height": "2160p",
+   "id": "episode 2160p",
+   "kind": "episode",
+   "label": "Episode 2160p",
+   "path": [
+    "by_kind",
+    "episode",
+    "by_height",
+    "2160p"
+   ]
+  }
+ ],
+ "condition": [
+  {
+   "choices": [
+    {
+     "label": "H.264",
+     "value": "H264"
+    },
+    {
+     "label": "HEVC",
+     "value": "H265"
+    },
+    {
+     "label": "AV1",
+     "value": "Av1"
+    },
+    {
+     "label": "VC-1",
+     "value": "Vc1"
+    },
+    {
+     "label": "MPEG-2",
+     "value": "Mpeg2"
+    },
+    {
+     "label": "XviD",
+     "value": "Xvid"
+    },
+    {
+     "label": "VP9",
+     "value": "Vp9"
+    }
+   ],
+   "key": "file.video_codec",
+   "label": "Video codec",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "choices": [
+    {
+     "label": "480p",
+     "value": "480p"
+    },
+    {
+     "label": "576p",
+     "value": "576p"
+    },
+    {
+     "label": "720p",
+     "value": "720p"
+    },
+    {
+     "label": "1080p",
+     "value": "1080p"
+    },
+    {
+     "label": "1440p",
+     "value": "1440p"
+    },
+    {
+     "label": "2160p",
+     "value": "2160p"
+    }
+   ],
+   "key": "file.resolution",
+   "label": "Resolution",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "key": "height",
+   "label": "Height",
+   "max": 4294967295.0,
+   "min": 0.0,
+   "step": 1.0,
+   "type": "range",
+   "unit": "px"
+  },
+  {
+   "choices": [
+    {
+     "label": "Remux",
+     "value": "Remux"
+    },
+    {
+     "label": "Blu-ray",
+     "value": "BluRay"
+    },
+    {
+     "label": "WEB-DL",
+     "value": "WebDl"
+    },
+    {
+     "label": "WEBRip",
+     "value": "WebRip"
+    },
+    {
+     "label": "TV",
+     "value": "Tv"
+    },
+    {
+     "label": "DVD",
+     "value": "Dvd"
+    },
+    {
+     "label": "Disc",
+     "value": "Disc"
+    },
+    {
+     "label": "Screener",
+     "value": "Screener"
+    },
+    {
+     "label": "Telecine",
+     "value": "Telecine"
+    },
+    {
+     "label": "Telesync",
+     "value": "Telesync"
+    },
+    {
+     "label": "CAM",
+     "value": "Cam"
+    },
+    {
+     "label": "Workprint",
+     "value": "Workprint"
+    }
+   ],
+   "key": "file.source",
+   "label": "Source",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "choices": [
+    {
+     "label": "DV",
+     "value": "DolbyVision"
+    },
+    {
+     "label": "HDR10+",
+     "value": "Hdr10Plus"
+    },
+    {
+     "label": "HDR10",
+     "value": "Hdr10"
+    },
+    {
+     "label": "HLG",
+     "value": "Hlg"
+    },
+    {
+     "label": "PQ",
+     "value": "Pq"
+    },
+    {
+     "label": "HDR",
+     "value": "Hdr"
+    }
+   ],
+   "key": "file.hdr",
+   "label": "Dynamic range",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "choices": [
+    {
+     "label": "SDR",
+     "value": true
+    },
+    {
+     "label": "Not SDR",
+     "value": false
+    }
+   ],
+   "key": "file.sdr",
+   "label": "SDR",
+   "type": "flag"
+  },
+  {
+   "choices": [
+    {
+     "label": "4",
+     "value": 4
+    },
+    {
+     "label": "5",
+     "value": 5
+    },
+    {
+     "label": "7",
+     "value": 7
+    },
+    {
+     "label": "8",
+     "value": 8
+    },
+    {
+     "label": "9",
+     "value": 9
+    },
+    {
+     "label": "10",
+     "value": 10
+    }
+   ],
+   "key": "dolby_vision_profile",
+   "label": "Dolby Vision profile",
+   "type": "choices"
+  },
+  {
+   "key": "video_kbps",
+   "label": "Video bitrate",
+   "max": 4294967295.0,
+   "min": 0.0,
+   "step": 1.0,
+   "type": "range",
+   "unit": "kbps"
+  },
+  {
+   "key": "bitrate_kbps",
+   "label": "Bitrate",
+   "max": 4294967295.0,
+   "min": 0.0,
+   "step": 1.0,
+   "type": "range",
+   "unit": "kbps"
+  },
+  {
+   "choices": [
+    {
+     "label": "TrueHD",
+     "value": "TrueHd"
+    },
+    {
+     "label": "DTS:X",
+     "value": "DtsX"
+    },
+    {
+     "label": "DTS-HD MA",
+     "value": "DtsHdMa"
+    },
+    {
+     "label": "DTS-HD HRA",
+     "value": "DtsHdHra"
+    },
+    {
+     "label": "DTS",
+     "value": "Dts"
+    },
+    {
+     "label": "FLAC",
+     "value": "Flac"
+    },
+    {
+     "label": "PCM",
+     "value": "Pcm"
+    },
+    {
+     "label": "EAC3",
+     "value": "Eac3"
+    },
+    {
+     "label": "AC3",
+     "value": "Ac3"
+    },
+    {
+     "label": "AAC",
+     "value": "Aac"
+    },
+    {
+     "label": "Opus",
+     "value": "Opus"
+    },
+    {
+     "label": "MP3",
+     "value": "Mp3"
+    }
+   ],
+   "key": "file.audio_codec",
+   "label": "Audio codec",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "choices": [
+    {
+     "label": "Atmos",
+     "value": true
+    },
+    {
+     "label": "Not Atmos",
+     "value": false
+    }
+   ],
+   "key": "file.atmos",
+   "label": "Atmos",
+   "type": "flag"
+  },
+  {
+   "choices": [
+    {
+     "label": "1.0",
+     "value": "1.0"
+    },
+    {
+     "label": "1.1",
+     "value": "1.1"
+    },
+    {
+     "label": "2.0",
+     "value": "2.0"
+    },
+    {
+     "label": "2.1",
+     "value": "2.1"
+    },
+    {
+     "label": "3.0",
+     "value": "3.0"
+    },
+    {
+     "label": "3.1",
+     "value": "3.1"
+    },
+    {
+     "label": "4.0",
+     "value": "4.0"
+    },
+    {
+     "label": "4.1",
+     "value": "4.1"
+    },
+    {
+     "label": "5.0",
+     "value": "5.0"
+    },
+    {
+     "label": "5.1",
+     "value": "5.1"
+    },
+    {
+     "label": "6.0",
+     "value": "6.0"
+    },
+    {
+     "label": "6.1",
+     "value": "6.1"
+    },
+    {
+     "label": "7.0",
+     "value": "7.0"
+    },
+    {
+     "label": "7.1",
+     "value": "7.1"
+    }
+   ],
+   "key": "file.channels",
+   "label": "Channels",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "help": "Language codes: eng",
+   "key": "audio_languages",
+   "label": "Audio language",
+   "max": 120.0,
+   "type": "words"
+  },
+  {
+   "help": "Language codes: eng",
+   "key": "default_audio_language",
+   "label": "Default audio language",
+   "max": 120.0,
+   "type": "words"
+  },
+  {
+   "choices": [
+    {
+     "label": "In the original language",
+     "value": true
+    },
+    {
+     "label": "Not in the original language",
+     "value": false
+    }
+   ],
+   "key": "file.original_language",
+   "label": "Original language",
+   "type": "flag"
+  },
+  {
+   "choices": [
+    {
+     "label": "Movie",
+     "value": "Movie"
+    },
+    {
+     "label": "Episode",
+     "value": "Episode"
+    },
+    {
+     "label": "Season pack",
+     "value": "SeasonPack"
+    },
+    {
+     "label": "Unknown",
+     "value": "Unknown"
+    }
+   ],
+   "key": "file.kind",
+   "label": "Kind",
+   "negate": true,
+   "type": "choices"
+  },
+  {
+   "key": "file.group",
+   "label": "Release group",
+   "max": 120.0,
+   "negate": true,
+   "type": "words"
+  },
+  {
+   "key": "file.collective",
+   "label": "Collective",
+   "max": 120.0,
+   "negate": true,
+   "type": "words"
+  },
+  {
+   "key": "file.service",
+   "label": "Streaming service",
+   "max": 120.0,
+   "negate": true,
+   "type": "words"
+  },
+  {
+   "key": "file.edition",
+   "label": "Edition",
+   "max": 120.0,
+   "negate": true,
+   "type": "words"
+  },
+  {
+   "key": "file.language",
+   "label": "Language in the name",
+   "max": 120.0,
+   "negate": true,
+   "type": "words"
+  },
+  {
+   "key": "file.title_tag",
+   "label": "Tag",
+   "max": 120.0,
+   "negate": true,
+   "type": "words"
+  },
+  {
+   "help": "A pattern over the file's name, any case",
+   "key": "file.name",
+   "label": "Name",
+   "max": 400.0,
+   "type": "text"
+  },
+  {
+   "help": "As its extension: mkv",
+   "key": "container",
+   "label": "Container",
+   "max": 120.0,
+   "type": "words"
+  },
+  {
+   "key": "file.min_size_gb",
+   "label": "Size at least",
+   "min": 0.0,
+   "step": 0.001,
+   "type": "number",
+   "unit": "GiB"
+  },
+  {
+   "key": "file.max_size_gb",
+   "label": "Size at most",
+   "min": 0.0,
+   "step": 0.001,
+   "type": "number",
+   "unit": "GiB"
+  },
+  {
+   "key": "file.min_fps",
+   "label": "Frame rate at least",
+   "max": 65535.0,
+   "min": 0.0,
+   "step": 1.0,
+   "type": "number",
+   "unit": "fps"
+  },
+  {
+   "choices": [
+    {
+     "label": "AI upscaled",
+     "value": true
+    },
+    {
+     "label": "Not AI upscaled",
+     "value": false
+    }
+   ],
+   "key": "file.ai_upscaled",
+   "label": "AI upscaled",
+   "type": "flag"
+  },
+  {
+   "choices": [
+    {
+     "label": "Prerelease",
+     "value": true
+    },
+    {
+     "label": "Not prerelease",
+     "value": false
+    }
+   ],
+   "key": "file.prerelease",
+   "label": "Prerelease",
+   "type": "flag"
+  },
+  {
+   "choices": [
+    {
+     "label": "Proper or repack",
+     "value": true
+    },
+    {
+     "label": "Not a proper or repack",
+     "value": false
+    }
+   ],
+   "key": "file.proper_or_repack",
+   "label": "Proper or repack",
+   "type": "flag"
+  },
+  {
+   "from": "libraries",
+   "key": "libraries",
+   "label": "Library",
+   "max": 120.0,
+   "type": "words"
+  },
+  {
+   "from": "managers",
+   "key": "managers",
+   "label": "Manager",
+   "max": 120.0,
+   "type": "words"
+  }
+ ],
+ "flow": [
+  {
+   "help": "Lowercase letters, digits and hyphens",
+   "key": "key",
+   "label": "Key",
+   "max": 48.0,
+   "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+   "required": true,
+   "type": "text"
+  },
+  {
+   "key": "name",
+   "label": "Name",
+   "max": 120.0,
+   "required": true,
+   "type": "text"
+  }
+ ],
+ "output": [
+  {
+   "forms": [
+    {
+     "bare": true,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "max": 120.0,
+       "required": true,
+       "type": "template"
+      }
+     ],
+     "id": "one",
+     "label": "One name"
+    },
+    {
+     "fields": [
+      {
+       "key": "movie",
+       "label": "Movies",
+       "max": 120.0,
+       "type": "template"
+      },
+      {
+       "key": "episode",
+       "label": "Episodes",
+       "max": 120.0,
+       "type": "template"
+      }
+     ],
+     "id": "by_kind",
+     "label": "By kind"
+    }
+   ],
+   "key": "name",
+   "label": "Name",
+   "type": "one_of",
+   "unset": "The source's name"
+  },
+  {
+   "help": "The first the manager scores as high as the source",
+   "key": "group",
+   "label": "Release group",
+   "type": "groups"
+  },
+  {
+   "choices": [
+    {
+     "label": "Manager",
+     "value": "manager"
+    },
+    {
+     "label": "In place",
+     "value": "in_place"
+    },
+    {
+     "label": "Folder",
+     "value": "folder"
+    }
+   ],
+   "key": "to",
+   "label": "Destination",
+   "required": true,
+   "type": "choice"
+  },
+  {
+   "key": "folder",
+   "label": "Folder",
+   "max": 400.0,
+   "pattern": "^/",
+   "required": true,
+   "type": "text",
+   "with": {
+    "key": "to",
+    "values": [
+     "folder"
+    ]
+   }
+  },
+  {
+   "choices": [
+    {
+     "label": "Yes",
+     "value": true
+    },
+    {
+     "label": "No",
+     "value": false
+    }
+   ],
+   "key": "remove_source",
+   "label": "Remove source",
+   "type": "choice",
+   "with": {
+    "key": "to",
+    "values": [
+     "folder"
+    ]
+   }
+  },
+  {
+   "choices": [
+    {
+     "label": "Move",
+     "value": "move"
+    },
+    {
+     "label": "Copy",
+     "value": "copy"
+    }
+   ],
+   "key": "import_mode",
+   "label": "Import mode",
+   "type": "choice",
+   "unset": "Move",
+   "with": {
+    "key": "to",
+    "values": [
+     "manager"
+    ]
+   }
+  },
+  {
+   "fields": [
+    {
+     "key": "profile",
+     "label": "Quality profile",
+     "max": 120.0,
+     "required": true,
+     "type": "text"
+    }
+   ],
+   "help": "The quality profile and its root folder, once imported",
+   "key": "after",
+   "label": "After import",
+   "type": "list",
+   "with": {
+    "key": "to",
+    "values": [
+     "manager"
+    ]
+   }
+  }
+ ],
+ "steps": [
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": false,
+     "fields": [
+      {
+       "key": "when",
+       "label": "Condition",
+       "required": true,
+       "type": "condition"
+      },
+      {
+       "choices": [
+        {
+         "label": "Skip",
+         "value": "skip"
+        },
+        {
+         "label": "Stop",
+         "value": "stop"
+        }
+       ],
+       "key": "then",
+       "label": "Outcome",
+       "required": true,
+       "type": "choice",
+       "help": "Skip closes the run not needed; stop fails it"
+      },
+      {
+       "help": "The run's reason when the check holds",
+       "key": "reason",
+       "label": "Reason",
+       "max": 120.0,
+       "required": true,
+       "type": "text"
+      }
+     ],
+     "label": null
+    }
+   ],
+   "kind": "check",
+   "label": "Check",
+   "makes": null,
+   "most": null,
+   "start": {
+    "kind": "check",
+    "reason": "At most 50 MiB",
+    "then": "skip",
+    "when": {
+     "file": {
+      "max_size_gb": 0.048828125
+     }
+    }
+   },
+   "summary": [
+    "reason"
+   ]
+  },
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": true,
+     "fields": [
+      {
+       "choices": [
+        {
+         "label": "HEVC",
+         "value": "hevc"
+        },
+        {
+         "label": "AV1",
+         "value": "av1"
+        },
+        {
+         "label": "H.264",
+         "value": "h264"
+        },
+        {
+         "label": "Copy",
+         "value": "copy"
+        }
+       ],
+       "key": "codec",
+       "label": "Codec",
+       "required": true,
+       "type": "choice"
+      },
+      {
+       "forms": [
+        {
+         "fields": [
+          {
+           "key": "cq",
+           "label": "CQ",
+           "max": 63.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "cq",
+         "label": "CQ"
+        },
+        {
+         "fields": [
+          {
+           "key": "qp",
+           "label": "QP",
+           "max": 255.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "qp",
+         "label": "QP"
+        },
+        {
+         "fields": [
+          {
+           "key": "vbr_kbps",
+           "label": "Bitrate",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          },
+          {
+           "help": "At least the bitrate",
+           "key": "peak_kbps",
+           "label": "Peak",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          }
+         ],
+         "id": "vbr",
+         "label": "Bitrate"
+        }
+       ],
+       "key": "quality",
+       "label": "Quality",
+       "type": "one_of"
+      },
+      {
+       "fields": [
+        {
+         "help": "Share of the source's video bitrate",
+         "key": "of_source",
+         "label": "Of source",
+         "max": 1.0,
+         "min": 0.0,
+         "step": 0.01,
+         "type": "share",
+         "unit": "of source"
+        },
+        {
+         "key": "max_kbps",
+         "label": "At most",
+         "max": 4294967295.0,
+         "min": 1.0,
+         "step": 1.0,
+         "type": "number",
+         "unit": "kbps"
+        }
+       ],
+       "help": "The lower of the two holds",
+       "key": "cap",
+       "label": "Cap",
+       "type": "parts"
+      },
+      {
+       "choices": [
+        {
+         "label": "Source",
+         "value": "source"
+        },
+        {
+         "label": "10 bit",
+         "value": 10
+        }
+       ],
+       "key": "bit_depth",
+       "label": "Bit depth",
+       "type": "choice"
+      },
+      {
+       "help": "As the encoder names it: p7",
+       "key": "preset",
+       "label": "Preset",
+       "max": 120.0,
+       "type": "text"
+      },
+      {
+       "choices": [
+        {
+         "label": "1080p",
+         "value": "1080p"
+        }
+       ],
+       "key": "scale",
+       "label": "Scale",
+       "type": "choice",
+       "unset": "Source size"
+      },
+      {
+       "choices": [
+        {
+         "label": "Keep",
+         "value": "keep"
+        }
+       ],
+       "key": "hdr",
+       "label": "HDR",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Copy",
+         "value": "copy"
+        },
+        {
+         "label": "Drop RPU",
+         "value": "drop_rpu"
+        },
+        {
+         "label": "Stop",
+         "value": "stop"
+        }
+       ],
+       "key": "dolby_vision",
+       "label": "Dolby Vision",
+       "type": "choice"
+      }
+     ],
+     "label": null
+    }
+   ],
+   "kind": "video",
+   "label": "Video",
+   "makes": "video",
+   "most": 1,
+   "start": {
+    "codec": "hevc",
+    "kind": "video",
+    "quality": {
+     "cq": 23
+    }
+   },
+   "summary": [
+    "codec",
+    "quality"
+   ]
+  },
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": false,
+     "fields": [
+      {
+       "help": "The probe at or below it is clean",
+       "key": "threshold_kbps",
+       "label": "Threshold",
+       "max": 4294967295.0,
+       "min": 1.0,
+       "required": true,
+       "step": 1.0,
+       "type": "number",
+       "unit": "kbps"
+      },
+      {
+       "help": "These files take the grainy settings with no probe",
+       "key": "grainy_when",
+       "label": "Grainy when",
+       "type": "condition"
+      }
+     ],
+     "label": null
+    },
+    {
+     "at": "probe",
+     "columns": false,
+     "fields": [
+      {
+       "choices": [
+        {
+         "label": "HEVC",
+         "value": "hevc"
+        },
+        {
+         "label": "AV1",
+         "value": "av1"
+        },
+        {
+         "label": "H.264",
+         "value": "h264"
+        }
+       ],
+       "key": "codec",
+       "label": "Codec",
+       "required": true,
+       "type": "choice"
+      },
+      {
+       "forms": [
+        {
+         "fields": [
+          {
+           "key": "cq",
+           "label": "CQ",
+           "max": 63.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "cq",
+         "label": "CQ"
+        },
+        {
+         "fields": [
+          {
+           "key": "qp",
+           "label": "QP",
+           "max": 255.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "qp",
+         "label": "QP"
+        },
+        {
+         "fields": [
+          {
+           "key": "vbr_kbps",
+           "label": "Bitrate",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          },
+          {
+           "help": "At least the bitrate",
+           "key": "peak_kbps",
+           "label": "Peak",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          }
+         ],
+         "id": "vbr",
+         "label": "Bitrate"
+        }
+       ],
+       "key": "quality",
+       "label": "Quality",
+       "required": true,
+       "type": "one_of"
+      }
+     ],
+     "label": "Probe"
+    },
+    {
+     "at": "clean",
+     "columns": true,
+     "fields": [
+      {
+       "choices": [
+        {
+         "label": "HEVC",
+         "value": "hevc"
+        },
+        {
+         "label": "AV1",
+         "value": "av1"
+        },
+        {
+         "label": "H.264",
+         "value": "h264"
+        },
+        {
+         "label": "Copy",
+         "value": "copy"
+        }
+       ],
+       "key": "codec",
+       "label": "Codec",
+       "required": true,
+       "type": "choice"
+      },
+      {
+       "forms": [
+        {
+         "fields": [
+          {
+           "key": "cq",
+           "label": "CQ",
+           "max": 63.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "cq",
+         "label": "CQ"
+        },
+        {
+         "fields": [
+          {
+           "key": "qp",
+           "label": "QP",
+           "max": 255.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "qp",
+         "label": "QP"
+        },
+        {
+         "fields": [
+          {
+           "key": "vbr_kbps",
+           "label": "Bitrate",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          },
+          {
+           "help": "At least the bitrate",
+           "key": "peak_kbps",
+           "label": "Peak",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          }
+         ],
+         "id": "vbr",
+         "label": "Bitrate"
+        }
+       ],
+       "key": "quality",
+       "label": "Quality",
+       "type": "one_of"
+      },
+      {
+       "fields": [
+        {
+         "help": "Share of the source's video bitrate",
+         "key": "of_source",
+         "label": "Of source",
+         "max": 1.0,
+         "min": 0.0,
+         "step": 0.01,
+         "type": "share",
+         "unit": "of source"
+        },
+        {
+         "key": "max_kbps",
+         "label": "At most",
+         "max": 4294967295.0,
+         "min": 1.0,
+         "step": 1.0,
+         "type": "number",
+         "unit": "kbps"
+        }
+       ],
+       "help": "The lower of the two holds",
+       "key": "cap",
+       "label": "Cap",
+       "type": "parts"
+      },
+      {
+       "choices": [
+        {
+         "label": "Source",
+         "value": "source"
+        },
+        {
+         "label": "10 bit",
+         "value": 10
+        }
+       ],
+       "key": "bit_depth",
+       "label": "Bit depth",
+       "type": "choice"
+      },
+      {
+       "help": "As the encoder names it: p7",
+       "key": "preset",
+       "label": "Preset",
+       "max": 120.0,
+       "type": "text"
+      },
+      {
+       "choices": [
+        {
+         "label": "1080p",
+         "value": "1080p"
+        }
+       ],
+       "key": "scale",
+       "label": "Scale",
+       "type": "choice",
+       "unset": "Source size"
+      },
+      {
+       "choices": [
+        {
+         "label": "Keep",
+         "value": "keep"
+        }
+       ],
+       "key": "hdr",
+       "label": "HDR",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Copy",
+         "value": "copy"
+        },
+        {
+         "label": "Drop RPU",
+         "value": "drop_rpu"
+        },
+        {
+         "label": "Stop",
+         "value": "stop"
+        }
+       ],
+       "key": "dolby_vision",
+       "label": "Dolby Vision",
+       "type": "choice"
+      }
+     ],
+     "label": "Clean"
+    },
+    {
+     "at": "grainy",
+     "columns": true,
+     "fields": [
+      {
+       "choices": [
+        {
+         "label": "HEVC",
+         "value": "hevc"
+        },
+        {
+         "label": "AV1",
+         "value": "av1"
+        },
+        {
+         "label": "H.264",
+         "value": "h264"
+        },
+        {
+         "label": "Copy",
+         "value": "copy"
+        }
+       ],
+       "key": "codec",
+       "label": "Codec",
+       "required": true,
+       "type": "choice"
+      },
+      {
+       "forms": [
+        {
+         "fields": [
+          {
+           "key": "cq",
+           "label": "CQ",
+           "max": 63.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "cq",
+         "label": "CQ"
+        },
+        {
+         "fields": [
+          {
+           "key": "qp",
+           "label": "QP",
+           "max": 255.0,
+           "min": 0.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number"
+          }
+         ],
+         "id": "qp",
+         "label": "QP"
+        },
+        {
+         "fields": [
+          {
+           "key": "vbr_kbps",
+           "label": "Bitrate",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          },
+          {
+           "help": "At least the bitrate",
+           "key": "peak_kbps",
+           "label": "Peak",
+           "max": 4294967295.0,
+           "min": 1.0,
+           "required": true,
+           "step": 1.0,
+           "type": "number",
+           "unit": "kbps"
+          }
+         ],
+         "id": "vbr",
+         "label": "Bitrate"
+        }
+       ],
+       "key": "quality",
+       "label": "Quality",
+       "type": "one_of"
+      },
+      {
+       "fields": [
+        {
+         "help": "Share of the source's video bitrate",
+         "key": "of_source",
+         "label": "Of source",
+         "max": 1.0,
+         "min": 0.0,
+         "step": 0.01,
+         "type": "share",
+         "unit": "of source"
+        },
+        {
+         "key": "max_kbps",
+         "label": "At most",
+         "max": 4294967295.0,
+         "min": 1.0,
+         "step": 1.0,
+         "type": "number",
+         "unit": "kbps"
+        }
+       ],
+       "help": "The lower of the two holds",
+       "key": "cap",
+       "label": "Cap",
+       "type": "parts"
+      },
+      {
+       "choices": [
+        {
+         "label": "Source",
+         "value": "source"
+        },
+        {
+         "label": "10 bit",
+         "value": 10
+        }
+       ],
+       "key": "bit_depth",
+       "label": "Bit depth",
+       "type": "choice"
+      },
+      {
+       "help": "As the encoder names it: p7",
+       "key": "preset",
+       "label": "Preset",
+       "max": 120.0,
+       "type": "text"
+      },
+      {
+       "choices": [
+        {
+         "label": "1080p",
+         "value": "1080p"
+        }
+       ],
+       "key": "scale",
+       "label": "Scale",
+       "type": "choice",
+       "unset": "Source size"
+      },
+      {
+       "choices": [
+        {
+         "label": "Keep",
+         "value": "keep"
+        }
+       ],
+       "key": "hdr",
+       "label": "HDR",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Copy",
+         "value": "copy"
+        },
+        {
+         "label": "Drop RPU",
+         "value": "drop_rpu"
+        },
+        {
+         "label": "Stop",
+         "value": "stop"
+        }
+       ],
+       "key": "dolby_vision",
+       "label": "Dolby Vision",
+       "type": "choice"
+      }
+     ],
+     "label": "Grainy"
+    }
+   ],
+   "kind": "choose_by_probe",
+   "label": "Choose by probe",
+   "makes": "video",
+   "most": 1,
+   "start": {
+    "clean": {
+     "codec": "hevc",
+     "quality": {
+      "cq": 20
+     }
+    },
+    "grainy": {
+     "codec": "hevc",
+     "quality": {
+      "peak_kbps": 14000,
+      "vbr_kbps": 10000
+     }
+    },
+    "kind": "choose_by_probe",
+    "probe": {
+     "codec": "hevc",
+     "quality": {
+      "cq": 20
+     }
+    },
+    "threshold_kbps": 10000
+   },
+   "summary": [
+    "threshold_kbps"
+   ]
+  },
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": false,
+     "fields": [
+      {
+       "key": "vmaf_pooled",
+       "label": "VMAF pooled",
+       "max": 100.0,
+       "min": 0.0,
+       "step": 0.1,
+       "type": "number"
+      },
+      {
+       "key": "vmaf_sample",
+       "label": "VMAF sample",
+       "max": 100.0,
+       "min": 0.0,
+       "step": 0.1,
+       "type": "number"
+      },
+      {
+       "key": "cambi_rise",
+       "label": "CAMBI rise",
+       "min": 0.0,
+       "step": 0.1,
+       "type": "number"
+      },
+      {
+       "fields": [
+        {
+         "key": "from",
+         "label": "From",
+         "max": 63.0,
+         "min": 0.0,
+         "required": true,
+         "step": 1.0,
+         "type": "number"
+        },
+        {
+         "key": "to",
+         "label": "To",
+         "max": 63.0,
+         "min": 0.0,
+         "required": true,
+         "step": 1.0,
+         "type": "number"
+        },
+        {
+         "help": "Between from and to",
+         "key": "start",
+         "label": "Start",
+         "max": 63.0,
+         "min": 0.0,
+         "required": true,
+         "step": 1.0,
+         "type": "number"
+        }
+       ],
+       "key": "ladder",
+       "label": "Ladder",
+       "type": "parts"
+      }
+     ],
+     "label": null
+    }
+   ],
+   "kind": "quality_search",
+   "label": "Quality search",
+   "makes": "video",
+   "most": 1,
+   "start": {
+    "kind": "quality_search",
+    "ladder": {
+     "from": 18,
+     "start": 23,
+     "to": 30
+    },
+    "vmaf_pooled": 95.0
+   },
+   "summary": [
+    "vmaf_pooled"
+   ]
+  },
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": false,
+     "fields": [
+      {
+       "choices": [
+        {
+         "label": "Opus",
+         "value": "opus"
+        },
+        {
+         "label": "Copy",
+         "value": "copy"
+        }
+       ],
+       "key": "codec",
+       "label": "Codec",
+       "required": true,
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Original language",
+         "value": "original"
+        },
+        {
+         "label": "As the source",
+         "value": "keep"
+        }
+       ],
+       "key": "default",
+       "label": "Default track",
+       "type": "choice"
+      },
+      {
+       "forms": [
+        {
+         "id": "original",
+         "label": "Original",
+         "value": "original"
+        },
+        {
+         "fields": [
+          {
+           "help": "Language codes: eng",
+           "key": "original_and",
+           "label": "Languages",
+           "max": 120.0,
+           "required": true,
+           "type": "words"
+          }
+         ],
+         "id": "original_and",
+         "label": "Original and"
+        }
+       ],
+       "key": "languages",
+       "label": "Languages",
+       "type": "one_of"
+      },
+      {
+       "choices": [
+        {
+         "label": "1.0",
+         "value": "1.0"
+        },
+        {
+         "label": "1.1",
+         "value": "1.1"
+        },
+        {
+         "label": "2.0",
+         "value": "2.0"
+        },
+        {
+         "label": "2.1",
+         "value": "2.1"
+        },
+        {
+         "label": "3.0",
+         "value": "3.0"
+        },
+        {
+         "label": "3.1",
+         "value": "3.1"
+        },
+        {
+         "label": "4.0",
+         "value": "4.0"
+        },
+        {
+         "label": "4.1",
+         "value": "4.1"
+        },
+        {
+         "label": "5.0",
+         "value": "5.0"
+        },
+        {
+         "label": "5.1",
+         "value": "5.1"
+        },
+        {
+         "label": "6.0",
+         "value": "6.0"
+        },
+        {
+         "label": "6.1",
+         "value": "6.1"
+        },
+        {
+         "label": "7.0",
+         "value": "7.0"
+        },
+        {
+         "label": "7.1",
+         "value": "7.1"
+        }
+       ],
+       "fields": [
+        {
+         "key": "kbps",
+         "label": "Bitrate",
+         "max": 1536.0,
+         "min": 1.0,
+         "step": 1.0,
+         "type": "number"
+        }
+       ],
+       "key": "bitrates",
+       "label": "Bitrates",
+       "type": "map",
+       "unit": "kbps"
+      },
+      {
+       "fields": [
+        {
+         "choices": [
+          {
+           "label": "EAC3",
+           "value": "eac3"
+          },
+          {
+           "label": "AC3",
+           "value": "ac3"
+          },
+          {
+           "label": "AAC",
+           "value": "aac"
+          }
+         ],
+         "key": "codec",
+         "label": "Codec",
+         "required": true,
+         "type": "choice"
+        },
+        {
+         "choices": [
+          {
+           "label": "1.0",
+           "value": "1.0"
+          },
+          {
+           "label": "1.1",
+           "value": "1.1"
+          },
+          {
+           "label": "2.0",
+           "value": "2.0"
+          },
+          {
+           "label": "2.1",
+           "value": "2.1"
+          },
+          {
+           "label": "3.0",
+           "value": "3.0"
+          },
+          {
+           "label": "3.1",
+           "value": "3.1"
+          },
+          {
+           "label": "4.0",
+           "value": "4.0"
+          },
+          {
+           "label": "4.1",
+           "value": "4.1"
+          },
+          {
+           "label": "5.0",
+           "value": "5.0"
+          },
+          {
+           "label": "5.1",
+           "value": "5.1"
+          },
+          {
+           "label": "6.0",
+           "value": "6.0"
+          },
+          {
+           "label": "6.1",
+           "value": "6.1"
+          },
+          {
+           "label": "7.0",
+           "value": "7.0"
+          },
+          {
+           "label": "7.1",
+           "value": "7.1"
+          }
+         ],
+         "key": "channels",
+         "label": "Channels",
+         "required": true,
+         "type": "choice"
+        },
+        {
+         "key": "kbps",
+         "label": "Bitrate",
+         "max": 1536.0,
+         "min": 1.0,
+         "required": true,
+         "step": 1.0,
+         "type": "number",
+         "unit": "kbps"
+        }
+       ],
+       "help": "A second track beside the target one",
+       "key": "compat",
+       "label": "Compatibility track",
+       "type": "parts"
+      },
+      {
+       "choices": [
+        {
+         "label": "Yes",
+         "value": true
+        },
+        {
+         "label": "No",
+         "value": false
+        }
+       ],
+       "help": "A track already in the target codec and layout passes",
+       "key": "pass_target",
+       "label": "Target passthrough",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Yes",
+         "value": true
+        },
+        {
+         "label": "No",
+         "value": false
+        }
+       ],
+       "help": "Never above the source track's bitrate",
+       "key": "never_above_source",
+       "label": "Source bitrate limit",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Drop",
+         "value": "drop"
+        },
+        {
+         "label": "Keep",
+         "value": "keep"
+        }
+       ],
+       "key": "commentary",
+       "label": "Commentary",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Drop",
+         "value": "drop"
+        },
+        {
+         "label": "Keep",
+         "value": "keep"
+        }
+       ],
+       "key": "lossless",
+       "label": "Lossless",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Yes",
+         "value": true
+        },
+        {
+         "label": "No",
+         "value": false
+        }
+       ],
+       "help": "Confirms a track's language from its speech",
+       "key": "asr",
+       "label": "Language by speech",
+       "type": "choice"
+      }
+     ],
+     "label": null
+    }
+   ],
+   "kind": "audio",
+   "label": "Audio",
+   "makes": "audio",
+   "most": 1,
+   "start": {
+    "codec": "opus",
+    "kind": "audio"
+   },
+   "summary": [
+    "codec"
+   ]
+  },
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": false,
+     "fields": [
+      {
+       "forms": [
+        {
+         "id": "all",
+         "label": "All",
+         "value": true
+        },
+        {
+         "id": "none",
+         "label": "None",
+         "value": false
+        },
+        {
+         "bare": true,
+         "fields": [
+          {
+           "help": "Language codes: eng",
+           "key": "languages",
+           "label": "Languages",
+           "max": 120.0,
+           "required": true,
+           "type": "words"
+          }
+         ],
+         "id": "languages",
+         "label": "These languages"
+        }
+       ],
+       "key": "keep_text",
+       "label": "Text subtitles",
+       "type": "one_of"
+      },
+      {
+       "choices": [
+        {
+         "label": "Yes",
+         "value": true
+        },
+        {
+         "label": "No",
+         "value": false
+        }
+       ],
+       "key": "drop_bitmap",
+       "label": "Drop image subtitles",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Yes",
+         "value": true
+        },
+        {
+         "label": "No",
+         "value": false
+        }
+       ],
+       "help": "A track of only foreign lines is flagged forced",
+       "key": "flag_forced",
+       "label": "Flag forced",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Yes",
+         "value": true
+        },
+        {
+         "label": "No",
+         "value": false
+        }
+       ],
+       "help": "When a mux stalls",
+       "key": "retry_without",
+       "label": "Retry without subtitles",
+       "type": "choice"
+      }
+     ],
+     "label": null
+    }
+   ],
+   "kind": "subtitles",
+   "label": "Subtitles",
+   "makes": "subtitles",
+   "most": 1,
+   "start": {
+    "drop_bitmap": true,
+    "kind": "subtitles"
+   },
+   "summary": [
+    "keep_text"
+   ]
+  },
+  {
+   "groups": [
+    {
+     "at": "",
+     "columns": false,
+     "fields": [
+      {
+       "choices": [
+        {
+         "label": "Quick",
+         "value": "quick"
+        },
+        {
+         "label": "Thorough",
+         "value": "thorough"
+        }
+       ],
+       "key": "health",
+       "label": "Health check",
+       "type": "choice"
+      },
+      {
+       "forms": [
+        {
+         "bare": true,
+         "fields": [
+          {
+           "key": "seconds",
+           "label": "Seconds",
+           "max": 3600.0,
+           "min": 0.0,
+           "required": true,
+           "step": 0.1,
+           "type": "number",
+           "unit": "s"
+          }
+         ],
+         "id": "seconds",
+         "label": "Seconds"
+        },
+        {
+         "fields": [
+          {
+           "key": "share",
+           "label": "Share",
+           "max": 1.0,
+           "min": 0.0,
+           "required": true,
+           "step": 0.01,
+           "type": "share",
+           "unit": "of the longest track"
+          }
+         ],
+         "id": "share",
+         "label": "Share"
+        }
+       ],
+       "help": "How far audio and video may differ in length",
+       "key": "tracks_agree",
+       "label": "Track tolerance",
+       "type": "one_of"
+      },
+      {
+       "help": "Share of the source's running time",
+       "key": "video_coverage",
+       "label": "Video coverage",
+       "max": 1.0,
+       "min": 0.0,
+       "step": 0.01,
+       "type": "share",
+       "unit": "of source"
+      },
+      {
+       "fields": [
+        {
+         "key": "min_share",
+         "label": "At least",
+         "max": 10.0,
+         "min": 0.0,
+         "step": 0.01,
+         "type": "share"
+        },
+        {
+         "key": "max_share",
+         "label": "At most",
+         "max": 10.0,
+         "min": 0.0,
+         "step": 0.01,
+         "type": "share"
+        }
+       ],
+       "help": "The output's size against the source's",
+       "key": "size",
+       "label": "Size",
+       "type": "parts"
+      }
+     ],
+     "label": null
+    }
+   ],
+   "kind": "verify",
+   "label": "Verify",
+   "makes": null,
+   "most": 1,
+   "start": {
+    "health": "quick",
+    "kind": "verify"
+   },
+   "summary": [
+    "health"
+   ]
+  }
+ ],
+ "tokens": [
+  "title",
+  "year",
+  "edition",
+  "quality",
+  "audio",
+  "video",
+  "hdr",
+  "group",
+  "season",
+  "episode",
+  "episode_title",
+  "name"
+ ]
+}

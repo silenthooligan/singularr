@@ -1,4 +1,5 @@
-/* Processing: flows as cards, the worker's nodes, rules as cards and their editor. */
+/* Processing: the worker's nodes, rules as cards and their editor, the comparisons of documents and flows, and
+   the Flows pages (js/flows.js): the table, a flow's head and tabs, the editor of its steps. */
 .pr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
 .pr-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); display: flex; flex-direction: column; }
 .pr-card > header { background: var(--head); border-bottom: 1px solid var(--line); border-radius: var(--r-lg) var(--r-lg) 0 0; padding: 12px 16px; display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
@@ -26,23 +27,129 @@
 .pr-count { font-variant-numeric: tabular-nums; }
 .pr-matches { max-height: 180px; overflow: auto; font-size: 12px; display: grid; gap: 2px; }
 @media (max-width: 640px) { .pr-busy-row { grid-template-columns: 1fr; } }
-/* A flow's own description can run to a paragraph: four lines on the card, the whole text on hover and in its steps. */
-.pr-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
 /* Cards of one row share its height, so the row reads as one band. */
 .pr-cards { align-items: stretch; }
-/* A controller flow's page: its head, the settings some files take apart, the parity by library. */
-.pr-flow-head { display: grid; gap: 4px; margin-bottom: 8px; }
-.pr-flow-head h2 { font-size: 20px; margin: 0; }
-.pr-flow-head h2 small { color: var(--text-3); font-weight: 400; font-size: 13px; }
-.pr-variant { border-top: 1px solid var(--line); padding-top: 8px; display: grid; gap: 4px; }
-.pr-variant > small { color: var(--text-2); font-size: 12px; }
+/* Documents and flows side by side: Tdarr against what was written, a flow against the bridge's. */
 .pr-parity { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); margin-bottom: 8px; }
 .pr-parity > summary { padding: 10px 16px; cursor: pointer; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 .pr-parity-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .pr-parity-table th, .pr-parity-table td { text-align: left; padding: 6px 16px; border-top: 1px solid var(--line); vertical-align: top; }
 .pr-parity-table th { background: var(--head); font-weight: 600; color: var(--text-2); }
 .pr-parity-table tr.pr-same td { color: var(--text-3); }
-.pr-toml { width: 100%; font-family: var(--mono); font-size: 12.5px; }
-
 /* A file of the flows folder not in force, one after another in the callout. */
 .pr-problem + .pr-problem::before { content: ' \00B7  '; }
+
+/* ------------------------------------------------------------ the Flows table */
+.fl-listhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: var(--s3); }
+.fl-listhead h2 { display: flex; align-items: baseline; gap: 10px; font-size: var(--fs-xl); }
+.fl-listhead .mq-count, .fl-section .mq-count, .fl-compare .mq-count { color: var(--text-2); font-size: var(--fs-md); font-weight: 400; }
+.fl-pinned { margin: 0 0 var(--s3); color: var(--text-2); font-size: var(--fs-md); }
+.fl-pinned code { color: var(--text); }
+.fl-name { font-weight: 550; }
+.fl-unsaved { display: block; color: var(--text-2); font-size: 12px; font-weight: 400; }
+.fl-chain { color: var(--text-2); }
+
+/* ------------------------------------------------------------ a flow's head */
+.fl-back { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-md); margin-block-end: 6px; }
+.fl-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block-end: 6px; }
+.fl-head h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 20px; min-inline-size: 0; }
+.fl-head h2 small { color: var(--text-3); font-weight: 400; font-size: var(--fs-md); }
+.fl-version { color: var(--text-2); font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
+
+/* ------------------------------------------------------------ the editor: steps on the left, settings on the right */
+.fl-unplaced { margin-block-end: var(--s3); }
+.fl-editor { display: grid; grid-template-columns: minmax(250px, 300px) minmax(0, 1fr); gap: var(--s4); align-items: start; }
+.fl-list ol { margin: 0; padding: 4px 0; list-style: none; }
+.fl-list li:first-child { border-block-end: 1px solid var(--line); padding-block-end: 4px; margin-block-end: 4px; }
+.fl-list li:last-child { border-block-start: 1px solid var(--line); padding-block-start: 4px; margin-block-start: 4px; }
+.fl-item { display: flex; align-items: center; min-inline-size: 0; }
+.fl-item.is-on { background: var(--select); box-shadow: inset 2px 0 0 var(--accent); }
+.fl-pick, .fl-item.is-fixed { flex: 1; min-inline-size: 0; display: grid; grid-template-columns: 20px auto minmax(0, 1fr); align-items: baseline; gap: 8px; padding: 8px 12px; text-align: start; font-size: var(--fs-md); }
+.fl-pick { color: var(--text); }
+.fl-pick:hover { background: var(--head); }
+.fl-item.is-on .fl-pick:hover { background: transparent; }
+.fl-item.is-fixed { padding-block: 5px; color: var(--text-3); }
+.fl-item.is-fixed .fl-label { font-weight: 400; }
+.fl-item.is-bad .fl-label { color: var(--bad); }
+.fl-num { color: var(--text-3); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; text-align: end; }
+.fl-label { font-weight: 550; white-space: nowrap; }
+.fl-line { color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: end; }
+.fl-tools { display: flex; gap: 2px; padding-inline-end: 6px; }
+.fl-add { padding: 4px 8px; }
+.fl-settings .mq-panel-head h3 { display: flex; align-items: baseline; gap: 8px; }
+.fl-settings .mq-panel-head .fl-num { font-size: var(--fs-md); }
+.fl-body { display: grid; gap: var(--s3); }
+.fl-body > * { min-inline-size: 0; }
+.fl-gl { margin: 4px 0 -4px; font-size: var(--fs-xs); font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
+
+/* A table of settings: a row per setting, a column for All and for each height and kind. */
+.fl-tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
+.fl-set { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-md); }
+.fl-set thead th { block-size: 32px; padding: 0 10px; background: var(--head); color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; text-align: start; white-space: nowrap; border-block-end: 1px solid var(--line); }
+.fl-set tbody th { padding: 0 12px; inline-size: 1%; background: var(--panel); color: var(--text-2); font-weight: 500; text-align: start; white-space: nowrap; }
+.fl-set tbody tr + tr > * { border-block-start: 1px solid var(--line); }
+.fl-set :is(th, td) + :is(th, td) { border-inline-start: 1px solid var(--line); }
+.fl-set td { padding: 0; min-inline-size: 64px; }
+.fl-cell { display: block; inline-size: 100%; min-block-size: 34px; padding: 7px 10px; text-align: start; color: var(--text); overflow-wrap: anywhere; }
+.fl-cell.mono { font-size: var(--fs-sm); white-space: pre-line; }
+.fl-set td.fl-all .fl-cell:not(.mono) { white-space: nowrap; }
+button.fl-cell:hover { background: var(--head); }
+.fl-cell.is-blank { color: var(--text-3); }
+.fl-cell.is-over { font-weight: 600; }
+.fl-cell.is-required { color: var(--warn); }
+.fl-cell.is-changed { box-shadow: inset 2px 0 0 var(--accent); }
+.fl-cell.is-bad, .fl-set.is-bad { box-shadow: inset 0 0 0 1px var(--bad); }
+.fl-set .fl-x, .fl-set .fl-addcol { inline-size: 1%; min-inline-size: 0; padding: 0 4px; }
+.fl-addc { justify-self: start; }
+
+/* The editor of one value, under its cell. */
+.fl-pop { display: grid; gap: 10px; padding: 6px; min-inline-size: 260px; }
+.fl-pop-title { font-size: var(--fs-md); font-weight: 600; }
+.fl-pop-note { margin: 0; color: var(--text-2); font-size: var(--fs-sm); }
+.fl-pop-foot { display: flex; align-items: center; gap: 8px; }
+.fl-ctl { display: grid; gap: 8px; }
+.fl-ctl .mq-seg { justify-self: start; }
+.fl-part { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: center; gap: 8px; color: var(--text-2); font-size: var(--fs-md); }
+.fl-num-in { display: flex; align-items: center; gap: 6px; }
+.fl-num-in input { inline-size: 110px; }
+.fl-num-in select { inline-size: auto; }
+.fl-num-in span { color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; }
+.fl-err { margin: 0; color: var(--bad); font-size: var(--fs-sm); }
+.fl-err:empty { display: none; }
+.fl-chips, .fl-tokens { display: flex; flex-wrap: wrap; gap: 6px; }
+.fl-tokens .mq-chip { block-size: 24px; padding: 0 8px; font-family: var(--mono); font-size: var(--fs-xs); }
+.fl-template, .fl-map { display: grid; gap: 8px; }
+.fl-template textarea { min-block-size: 56px; font-size: var(--fs-sm); }
+.mq-menu:has(.fl-template) { min-inline-size: min(560px, calc(100vw - 16px)); max-inline-size: min(680px, calc(100vw - 16px)); }
+.fl-groups { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.fl-groups li { display: flex; align-items: center; gap: 2px; padding: 2px 4px 2px 10px; background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r); }
+.fl-groups li > span { flex: 1; }
+.fl-gadd { display: flex; gap: 6px; }
+
+/* ------------------------------------------------------------ Tdarr and History */
+.fl-tdarr { display: grid; gap: var(--s4); }
+.fl-tdarr .mq-panel-head { flex-wrap: wrap; padding-block: 6px; }
+.fl-needed { color: var(--warn); font-weight: 600; }
+#fl-runs .mq-tablebox + .mq-tablebox { margin-block-start: var(--s5); }
+.fl-section > h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 14px; }
+.fl-compare { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); }
+.fl-compare > summary { display: flex; align-items: baseline; gap: 10px; padding: 12px 16px; cursor: pointer; font-weight: 600; }
+.fl-compare > .pr-parity { margin: 0 12px 8px; background: var(--head); }
+.fl-diff { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-md); }
+.fl-diff th, .fl-diff td { padding: 6px 10px; border-block-start: 1px solid var(--line); text-align: start; vertical-align: top; }
+.fl-diff th { background: var(--head); color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }
+.fl-json { margin-block-start: 16px; }
+.fl-json > summary { cursor: pointer; color: var(--text-2); margin-block-end: 8px; }
+.fl-form { display: grid; gap: 12px; }
+.fl-toml { inline-size: 100%; font-size: var(--fs-sm); }
+.fl-export { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.fl-export li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+@media (max-width: 900px) {
+  .fl-editor { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  /* On a phone the settings' names stay in view while the columns scroll. */
+  .fl-set tbody th, .fl-set thead th:first-child { position: sticky; inset-inline-start: 0; z-index: 1; }
+  .fl-set tbody th { box-shadow: inset -1px 0 0 var(--line); }
+}

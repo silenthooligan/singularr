@@ -998,6 +998,37 @@ pub async fn flow(pool: &PgPool, key: &str) -> Result<Option<FlowRow>, sqlx::Err
     .await
 }
 
+/// The controller's runs of one flow since a moment, in numbers.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct FlowRunCount {
+    pub flow_key: String,
+    pub runs: i64,
+    /// The sources' sizes less the outputs', over the runs whose output was imported or placed.
+    pub saved_bytes: i64,
+    /// The runs that failed or were refused.
+    pub failed: i64,
+}
+
+/// The controller's runs started since `since`, counted by flow.
+pub async fn flow_run_counts(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<FlowRunCount>, sqlx::Error> {
+    sqlx::query_as::<_, FlowRunCount>(
+        "SELECT flow_key, count(*) AS runs,
+                COALESCE(sum(source_size - COALESCE(result_size, output_size))
+                    FILTER (WHERE state IN ('imported', 'placed')), 0)::bigint AS saved_bytes,
+                count(*) FILTER (WHERE state IN ('failed', 'refused')) AS failed
+         FROM processing_runs
+         WHERE controller AND flow_key IS NOT NULL AND created_at >= $1
+         GROUP BY flow_key
+         ORDER BY flow_key",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await
+}
+
 /// Mark a flow removed, by whom: it is no longer in force; its versions and applies are kept. A
 /// save of the key brings it back. `false` for a flow there is none of, or removed already.
 pub async fn remove_flow(

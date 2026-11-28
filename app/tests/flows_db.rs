@@ -354,7 +354,52 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
         )
     );
     assert_eq!(hevc["applies"], "video h264");
+    assert_eq!(
+        hevc["condition"],
+        json!({"file": {"video_codec": ["H264"]}})
+    );
+    assert_eq!(hevc["workerFlow"], "singularr-convert-hevc");
     assert_eq!(hevc["steps"], json!(["Video", "Audio", "Verify"]));
+    assert_eq!(
+        hevc["runs"],
+        json!({"runs": 0, "savedBytes": 0, "failed": 0})
+    );
+
+    // The form of every flow, made from the model.
+    let (status, _, form) = call(
+        &app,
+        "GET",
+        "/api/v1/processing/flows/schema",
+        &[OWNER],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{form}");
+    let kinds: Vec<&str> = form["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "check",
+            "video",
+            "choose_by_probe",
+            "quality_search",
+            "audio",
+            "subtitles",
+            "verify"
+        ]
+    );
+    assert_eq!(form["columns"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        form["steps"][1]["groups"][0]["fields"][0],
+        json!({"key": "codec", "label": "Codec", "type": "choice", "required": true,
+               "choices": [{"value": "hevc", "label": "HEVC"}, {"value": "av1", "label": "AV1"},
+                           {"value": "h264", "label": "H.264"}, {"value": "copy", "label": "Copy"}]})
+    );
     assert_eq!(hevc["roots"], json!(["media", "lib"]));
     assert_eq!(hevc["tdarr"], "missing");
     assert_eq!(all[1]["roots"], json!(["media"]));
@@ -534,6 +579,32 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["code"], "singularr.flow_refused");
+    // Where it lies: the step and its field.
+    assert_eq!(problem["spot"], json!({"step": 1, "field": "scale"}));
+    // A field out of its range, in the column of the files it is for.
+    let mut out_of_range = edited.clone();
+    out_of_range["steps"][0]["by_kind"]["episode"]["by_height"]["1080p"]["quality"] =
+        json!({"cq": 70});
+    let (status, _, problem) = call(
+        &app,
+        "PUT",
+        "/api/v1/processing/flows/convert-hevc",
+        &[OWNER],
+        Some(out_of_range),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "singularr.invalid_request");
+    assert_eq!(
+        problem["spot"],
+        json!({"step": 1, "over": "episode 1080p", "field": "quality"})
+    );
+    assert!(
+        problem["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("`cq` is 0 to 63")),
+        "{problem}"
+    );
     let mut unknown_root = edited.clone();
     unknown_root["roots"] = json!(["elsewhere"]);
     let (status, _, problem) = call(
@@ -545,6 +616,7 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["spot"], json!({"field": "roots"}));
     // A condition nested deeper than a flow's may is refused before the flow is read.
     let mut deep = edited.clone();
     let mut condition = json!({"group": ["GRP"]});
@@ -599,6 +671,16 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
     // The parser's and the checks' text are the owner's alone.
     assert_eq!(read["source"]["problems"][0]["file"], "bad.toml");
     assert_eq!(read["source"]["problems"][0]["detail"], Value::Null);
+    // The form is anyone's who reads.
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        "/api/v1/processing/flows/schema",
+        &[("authorization", bearer.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     // A flow file imported: a flow of its own, at version 1.
     let strip = r#"
@@ -623,8 +705,64 @@ to = "in_place"
     .await;
     assert_eq!(status, StatusCode::OK, "{imported}");
     assert_eq!(imported["saved"], json!([{"key": "strip", "version": 1}]));
+    // A key that names a route below the flows is no flow's.
+    let (status, _, problem) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        &[OWNER],
+        Some(json!({ "file": strip.replace("key = \"strip\"", "key = \"schema\"") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["spot"], json!({"field": "key"}));
+    // The controller's runs of the last 30 days, by flow: an import that saved 400 bytes and a
+    // failure count; a run of 40 days ago and a bridge's run do not.
+    for (id, state, days, controller) in [
+        ("tdarr:r1", "imported", 1, true),
+        ("tdarr:r2", "failed", 2, true),
+        ("tdarr:r3", "imported", 40, true),
+        ("hush:r4", "imported", 1, false),
+    ] {
+        sqlx::query(
+            "INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, raw,
+                                          source_size, output_size, controller, flow_key,
+                                          flow_version, class)
+             VALUES ($1, 'tdarr', $1, 'singularr-convert-hevc', $2,
+                     now() - make_interval(days => $3), '{}', 1000, 600, $4,
+                     CASE WHEN $4 THEN 'convert-hevc' END, CASE WHEN $4 THEN 1 END,
+                     CASE WHEN $4 THEN 'hand' END)",
+        )
+        .bind(id)
+        .bind(state)
+        .bind(days)
+        .bind(controller)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
     let (_, _, list) = call(&app, "GET", "/api/v1/processing/flows", &[OWNER], None).await;
     assert_eq!(list["flows"].as_array().unwrap().len(), 3);
+    let hevc = list["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "convert-hevc")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        hevc["runs"],
+        json!({"runs": 2, "savedBytes": 400, "failed": 1})
+    );
+    let (_, _, one) = call(
+        &app,
+        "GET",
+        "/api/v1/processing/flows/convert-hevc",
+        &[OWNER],
+        None,
+    )
+    .await;
+    assert_eq!(one["runs"], hevc["runs"]);
     let (_, _, versions) = call(
         &app,
         "GET",

@@ -26,6 +26,7 @@ pub mod compile;
 mod condition;
 pub mod name;
 pub mod run;
+pub mod schema;
 pub mod words;
 
 #[cfg(test)]
@@ -76,9 +77,93 @@ pub enum FlowError {
     /// A field is wrong; the text names it.
     #[error("{0}")]
     Invalid(String),
+    /// A field is wrong, and where it lies; the text names it.
+    #[error("{1}")]
+    At(Spot, String),
     /// One of the refusals at save.
     #[error("{0}")]
     Refused(Refusal),
+}
+
+impl FlowError {
+    /// Where the problem lies, when it lies in one place.
+    pub fn spot(&self) -> Option<Spot> {
+        match self {
+            FlowError::At(spot, _) => Some(spot.clone()),
+            FlowError::Refused(r) => Some(r.spot()),
+            FlowError::Read(_) | FlowError::Invalid(_) => None,
+        }
+    }
+
+    /// A field problem with no place of its own is put at `spot`; a placed one stays where it
+    /// is.
+    fn at(self, spot: Spot) -> FlowError {
+        match self {
+            FlowError::Invalid(why) => FlowError::At(spot, why),
+            other => other,
+        }
+    }
+
+    /// A field problem of an override's settings is put in the override's column.
+    fn over(self, column: String) -> FlowError {
+        match self {
+            FlowError::At(spot, why) if spot.over.is_none() => FlowError::At(
+                Spot {
+                    over: Some(column),
+                    ..spot
+                },
+                why,
+            ),
+            other => other,
+        }
+    }
+}
+
+/// Where a problem of a flow lies, so a page shows it at its field: a step, the part of it that
+/// holds the field, the column of an override, and the field. The field is named as the form of
+/// the flow names it ([`schema`]): a setting's key (`quality`), the output's (`output.to`), or
+/// the flow's own (`key`, `name`, `applies`, `steps`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Spot {
+    /// The step, from 1. `None`: the flow's own field, or the output's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    /// The part of a step its field sits in: a probe's `probe`, `clean` or `grainy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// The column of the override its field sits in: `2160p`, `episode`, `episode 1080p`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+impl Spot {
+    /// A field of the flow, or of its output (`output.to`).
+    fn field(field: &str) -> Spot {
+        Spot {
+            field: Some(field.to_string()),
+            ..Spot::default()
+        }
+    }
+
+    /// A step, from 1.
+    fn step(n: usize) -> Spot {
+        Spot {
+            step: Some(n),
+            ..Spot::default()
+        }
+    }
+
+    /// A field of a step, from 1, in a part of it: `video` or none is the step's own settings.
+    fn in_step(n: usize, part: &str, field: &str) -> Spot {
+        Spot {
+            step: Some(n),
+            part: (!part.is_empty() && part != "video").then(|| part.to_string()),
+            over: None,
+            field: Some(field.to_string()),
+        }
+    }
 }
 
 /// The refusals at save (`docs/processing-controller.md`, section 5).
@@ -116,8 +201,28 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl Refusal {
+    /// Where the refusal lies.
+    pub fn spot(&self) -> Spot {
+        match self {
+            Refusal::SmartWithoutToolkit { step, .. }
+            | Refusal::QualitySearchWithDolbyVisionCopy { step } => Spot::step(*step),
+            Refusal::CopyWithScale { step } => Spot {
+                field: Some("scale".to_string()),
+                ..Spot::step(*step)
+            },
+            Refusal::ManagerForFolderLibrary => Spot::field("output.to"),
+        }
+    }
+}
+
 fn invalid(why: impl Into<String>) -> FlowError {
     FlowError::Invalid(why.into())
+}
+
+/// A field problem, at the field of the flow or of its output it lies at.
+fn invalid_at(field: &str, why: impl Into<String>) -> FlowError {
+    FlowError::At(Spot::field(field), why.into())
 }
 
 /// A flow's key: lowercase letters, digits and hyphens, at most 48, starting and ending with a
@@ -1510,35 +1615,43 @@ impl Flow {
 
     fn check_fields(&self, at: &Installation<'_>) -> Result<(), FlowError> {
         if !valid_key(&self.key) {
-            return Err(invalid(format!(
-                "`key` is lowercase letters, digits and hyphens, at most 48, not `{}`.",
-                self.key
-            )));
+            return Err(invalid_at(
+                "key",
+                format!(
+                    "`key` is lowercase letters, digits and hyphens, at most 48, not `{}`.",
+                    self.key
+                ),
+            ));
         }
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > LONGEST || name != self.name {
-            return Err(invalid(
+            return Err(invalid_at(
+                "name",
                 "`name` is 1 to 120 characters, with no space at either end.",
             ));
         }
-        check_condition(&self.applies, "applies")?;
+        check_condition(&self.applies, "applies").map_err(|e| e.at(Spot::field("applies")))?;
         if let Some(managers) = &self.managers {
-            check_words(managers, "managers")?;
+            check_words(managers, "managers").map_err(|e| e.at(Spot::field("managers")))?;
         }
         if let Some(roots) = &self.roots {
             if roots.is_empty() || roots.len() > MOST_ITEMS {
-                return Err(invalid(format!(
-                    "`roots` names 1 to {MOST_ITEMS} queue roots."
-                )));
+                return Err(invalid_at(
+                    "roots",
+                    format!("`roots` names 1 to {MOST_ITEMS} queue roots."),
+                ));
             }
             for (i, r) in roots.iter().enumerate() {
                 if roots[..i].contains(r) {
-                    return Err(invalid(format!("`roots` names `{r}` twice.")));
+                    return Err(invalid_at("roots", format!("`roots` names `{r}` twice.")));
                 }
                 if !at.roots.is_empty() && !at.roots.iter().any(|x| &x.id == r) {
-                    return Err(invalid(format!(
-                        "`roots` names `{r}`, which is not a queue root of the installation."
-                    )));
+                    return Err(invalid_at(
+                        "roots",
+                        format!(
+                            "`roots` names `{r}`, which is not a queue root of the installation."
+                        ),
+                    ));
                 }
             }
         }
@@ -1549,50 +1662,62 @@ impl Flow {
                 .is_none_or(|named| named.contains(&r.id))
         }) {
             if root.reserved.contains(&self.key) {
-                return Err(invalid(format!(
-                    "`key` names `{}`, a folder the queue root `{}` holds already.",
-                    self.key, root.id
-                )));
+                return Err(invalid_at(
+                    "key",
+                    format!(
+                        "`key` names `{}`, a folder the queue root `{}` holds already.",
+                        self.key, root.id
+                    ),
+                ));
             }
         }
         if self.schedule.len() > MOST_ITEMS {
-            return Err(invalid(format!(
-                "A schedule has {MOST_ITEMS} windows at most."
-            )));
+            return Err(invalid_at(
+                "schedule",
+                format!("A schedule has {MOST_ITEMS} windows at most."),
+            ));
         }
         for w in &self.schedule {
             if w.from > 23 || w.to == 0 || w.to > 24 || w.from == w.to {
-                return Err(invalid(
+                return Err(invalid_at(
+                    "schedule",
                     "A schedule window runs from an hour 0 to 23 to a different hour 1 to 24.",
                 ));
             }
             for (i, d) in w.days.iter().enumerate() {
                 if w.days[..i].contains(d) {
-                    return Err(invalid("A schedule window names a day twice."));
+                    return Err(invalid_at(
+                        "schedule",
+                        "A schedule window names a day twice.",
+                    ));
                 }
             }
         }
         if self.steps.is_empty() || self.steps.len() > MOST_STEPS {
-            return Err(invalid(format!(
-                "A flow has 1 to {MOST_STEPS} steps, not {}.",
-                self.steps.len()
-            )));
+            return Err(invalid_at(
+                "steps",
+                format!(
+                    "A flow has 1 to {MOST_STEPS} steps, not {}.",
+                    self.steps.len()
+                ),
+            ));
         }
         let mut seen: Vec<StepKind> = Vec::new();
         for (i, step) in self.steps.iter().enumerate() {
             let n = i + 1;
             let kind = step.kind();
             if kind != StepKind::Check && seen.contains(&kind) {
-                return Err(invalid(format!(
-                    "Step {n}: a flow has one {} step at most.",
-                    kind.id()
-                )));
+                return Err(FlowError::At(
+                    Spot::step(n),
+                    format!("Step {n}: a flow has one {} step at most.", kind.id()),
+                ));
             }
             seen.push(kind);
-            check_step(step, n)?;
+            check_step(step, n).map_err(|e| e.at(Spot::step(n)))?;
         }
         if seen.contains(&StepKind::Video) && seen.contains(&StepKind::ChooseByProbe) {
-            return Err(invalid(
+            return Err(invalid_at(
+                "steps",
                 "A flow has a video step or a choose_by_probe step, not both.",
             ));
         }
@@ -1600,37 +1725,45 @@ impl Flow {
         if let Some(v) = self.steps.iter().position(|s| s.kind() == StepKind::Verify)
             && let Some(after) = self.steps[v + 1..].iter().find(|s| s.kind().makes())
         {
-            return Err(invalid(format!(
-                "Step {}: verify follows every step that makes video, audio or subtitles, and a {} step comes after it.",
-                v + 1,
-                after.kind().id()
-            )));
+            return Err(FlowError::At(
+                Spot::step(v + 1),
+                format!(
+                    "Step {}: verify follows every step that makes video, audio or subtitles, and a {} step comes after it.",
+                    v + 1,
+                    after.kind().id()
+                ),
+            ));
         }
-        check_output(&self.output)?;
+        check_output(&self.output).map_err(|e| e.at(Spot::field("output")))?;
         if self.replaces.len() > MOST_ITEMS {
-            return Err(invalid(format!(
-                "`replaces` holds {MOST_ITEMS} folders at most."
-            )));
+            return Err(invalid_at(
+                "replaces",
+                format!("`replaces` holds {MOST_ITEMS} folders at most."),
+            ));
         }
         for (i, r) in self.replaces.iter().enumerate() {
             if !r.folder.starts_with('/')
                 || r.folder.trim() != r.folder
                 || r.folder.chars().count() > LONGEST_TEXT
             {
-                return Err(invalid(format!(
-                    "`replaces` holds a folder that is no absolute path: `{}`.",
-                    r.folder
-                )));
+                return Err(invalid_at(
+                    "replaces",
+                    format!(
+                        "`replaces` holds a folder that is no absolute path: `{}`.",
+                        r.folder
+                    ),
+                ));
             }
             if self.replaces[..i].iter().any(|o| o.folder == r.folder) {
-                return Err(invalid(format!(
-                    "`replaces` holds the folder `{}` twice.",
-                    r.folder
-                )));
+                return Err(invalid_at(
+                    "replaces",
+                    format!("`replaces` holds the folder `{}` twice.", r.folder),
+                ));
             }
-            check_why(&r.why, "A `why` in `replaces`")?;
+            check_why(&r.why, "A `why` in `replaces`")
+                .map_err(|e| e.at(Spot::field("replaces")))?;
         }
-        check_why(&self.why, "A `why`")
+        check_why(&self.why, "A `why`").map_err(|e| e.at(Spot::field("why")))
     }
 
     fn check_refusals(&self, at: &Installation<'_>) -> Result<(), Refusal> {
@@ -1996,9 +2129,14 @@ fn layout(text: &str) -> bool {
 
 /// Video settings: `top` for a step's own and a probe's two, which name a codec.
 fn check_video(v: &Video, n: usize, what: &str, top: bool) -> Result<(), FlowError> {
-    let at = |why: &str| invalid(format!("Step {n}, {what}: {why}"));
+    let at = |field: &str, why: &str| {
+        FlowError::At(
+            Spot::in_step(n, what, field),
+            format!("Step {n}, {what}: {why}"),
+        )
+    };
     if top && v.codec.is_none() {
-        return Err(at("`codec` is hevc, av1, h264 or copy."));
+        return Err(at("codec", "`codec` is hevc, av1, h264 or copy."));
     }
     if let Some(q) = v.quality {
         let forms = [
@@ -2008,17 +2146,19 @@ fn check_video(v: &Video, n: usize, what: &str, top: bool) -> Result<(), FlowErr
         ];
         if forms.iter().filter(|f| **f).count() != 1 {
             return Err(at(
+                "quality",
                 "`quality` is one of { cq }, { qp } or { vbr_kbps, peak_kbps }.",
             ));
         }
         if q.cq.is_some_and(|c| c > 63) {
-            return Err(at("`cq` is 0 to 63."));
+            return Err(at("quality", "`cq` is 0 to 63."));
         }
         if q.vbr_kbps.is_some() || q.peak_kbps.is_some() {
             match (q.vbr_kbps, q.peak_kbps) {
                 (Some(vbr), Some(peak)) if vbr > 0 && peak >= vbr => {}
                 _ => {
                     return Err(at(
+                        "quality",
                         "`vbr_kbps` and `peak_kbps` are both set, and the peak is not below the bitrate.",
                     ));
                 }
@@ -2027,57 +2167,71 @@ fn check_video(v: &Video, n: usize, what: &str, top: bool) -> Result<(), FlowErr
     }
     if let Some(c) = v.cap {
         if c.of_source.is_some_and(|s| !share(s)) {
-            return Err(at("`of_source` is a share above 0, at most 1."));
+            return Err(at("cap", "`of_source` is a share above 0, at most 1."));
         }
         if c.max_kbps == Some(0) {
-            return Err(at("`max_kbps` is above 0."));
+            return Err(at("cap", "`max_kbps` is above 0."));
         }
     }
     if v.preset
         .as_ref()
         .is_some_and(|p| p.trim().is_empty() || p.chars().count() > LONGEST)
     {
-        return Err(at("`preset` names the encoder's preset."));
+        return Err(at("preset", "`preset` names the encoder's preset."));
     }
     if let Some(by) = v.by_height.as_deref() {
         if !top {
-            return Err(at("`by_height` holds settings, not another `by_height`."));
+            return Err(at(
+                "by_height",
+                "`by_height` holds settings, not another `by_height`.",
+            ));
         }
         for (label, over) in [("1080p", &by.p1080), ("2160p", &by.p2160)] {
             if let Some(o) = over {
                 if o.by_height.is_some() || o.by_kind.is_some() {
-                    return Err(at(&format!(
-                        "`by_height.{label}` holds settings, not `by_height` or `by_kind`."
-                    )));
+                    return Err(at(
+                        "by_height",
+                        &format!(
+                            "`by_height.{label}` holds settings, not `by_height` or `by_kind`."
+                        ),
+                    ));
                 }
-                check_video(o, n, what, false)?;
+                check_video(o, n, what, false).map_err(|e| e.over(label.to_string()))?;
             }
         }
     }
     if let Some(by) = v.by_kind.as_deref() {
         if !top {
-            return Err(at("`by_kind` sits on a step's own settings."));
+            return Err(at("by_kind", "`by_kind` sits on a step's own settings."));
         }
         for (label, over) in [("movie", &by.movie), ("episode", &by.episode)] {
             if let Some(o) = over {
                 if o.by_kind.is_some() {
-                    return Err(at(&format!(
-                        "`by_kind.{label}` holds settings and a `by_height`, not `by_kind`."
-                    )));
+                    return Err(at(
+                        "by_kind",
+                        &format!(
+                            "`by_kind.{label}` holds settings and a `by_height`, not `by_kind`."
+                        ),
+                    ));
                 }
                 let own = Video {
                     by_height: None,
                     ..o.clone()
                 };
-                check_video(&own, n, what, false)?;
+                check_video(&own, n, what, false).map_err(|e| e.over(label.to_string()))?;
                 if let Some(inner) = o.by_height.as_deref() {
-                    for o in [&inner.p1080, &inner.p2160].into_iter().flatten() {
+                    for (height, o) in [("1080p", &inner.p1080), ("2160p", &inner.p2160)] {
+                        let Some(o) = o else {
+                            continue;
+                        };
                         if o.by_height.is_some() || o.by_kind.is_some() {
                             return Err(at(
+                                "by_kind",
                                 "`by_kind` holds a `by_height` of settings, nothing deeper.",
                             ));
                         }
-                        check_video(o, n, what, false)?;
+                        check_video(o, n, what, false)
+                            .map_err(|e| e.over(format!("{label} {height}")))?;
                     }
                 }
             }
@@ -2087,41 +2241,65 @@ fn check_video(v: &Video, n: usize, what: &str, top: bool) -> Result<(), FlowErr
 }
 
 /// Copied video takes no quality, cap or preset, for a file of any height and kind.
-fn copy_takes_nothing(v: &Video, n: usize) -> Result<(), FlowError> {
+fn copy_takes_nothing(v: &Video, n: usize, what: &str) -> Result<(), FlowError> {
     let set = v.resolutions().into_iter().any(|r| {
         r.codec == Some(Codec::Copy)
             && (r.quality.is_some() || r.cap.is_some() || r.preset.is_some())
     });
     if set {
-        Err(invalid(format!(
-            "Step {n}: video that is copied takes no quality, cap or preset, for any height or kind."
-        )))
+        Err(FlowError::At(
+            Spot::in_step(n, what, "codec"),
+            format!(
+                "Step {n}: video that is copied takes no quality, cap or preset, for any height or kind."
+            ),
+        ))
     } else {
         Ok(())
     }
 }
 
 fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
-    let at = |why: &str| invalid(format!("Step {n}: {why}"));
+    // A problem at a field of the step's own settings; with no field, at the step.
+    let at = |field: &str, why: &str| {
+        let spot = if field.is_empty() {
+            Spot::step(n)
+        } else {
+            Spot::in_step(n, "", field)
+        };
+        FlowError::At(spot, format!("Step {n}: {why}"))
+    };
+    let placed = |field: &'static str| move |e: FlowError| e.at(Spot::in_step(n, "", field));
     match step {
         Step::Check(c) => {
             if c.when.is_empty() {
-                return Err(at("a check needs a condition in `when`."));
+                return Err(at("when", "a check needs a condition in `when`."));
             }
-            check_condition(&c.when, "when")?;
+            check_condition(&c.when, "when").map_err(placed("when"))?;
             let reason = c.reason.trim();
             if reason.is_empty() || reason.chars().count() > LONGEST {
-                return Err(at("`reason` is 1 to 120 characters."));
+                return Err(at("reason", "`reason` is 1 to 120 characters."));
             }
         }
         Step::Video(v) => {
             check_video(v, n, "video", true)?;
-            copy_takes_nothing(v, n)?;
+            copy_takes_nothing(v, n, "video")?;
         }
         Step::ChooseByProbe(p) => {
             let probe = &p.probe;
-            if matches!(probe.codec, None | Some(Codec::Copy)) || probe.quality.is_none() {
-                return Err(at("`probe` names a codec to encode and a quality."));
+            let in_probe = |field: &str, why: &str| {
+                FlowError::At(Spot::in_step(n, "probe", field), format!("Step {n}: {why}"))
+            };
+            if matches!(probe.codec, None | Some(Codec::Copy)) {
+                return Err(in_probe(
+                    "codec",
+                    "`probe` names a codec to encode and a quality.",
+                ));
+            }
+            if probe.quality.is_none() {
+                return Err(in_probe(
+                    "quality",
+                    "`probe` names a codec to encode and a quality.",
+                ));
             }
             let only = Video {
                 codec: probe.codec,
@@ -2129,21 +2307,27 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                 ..Video::default()
             };
             if *probe != only {
-                return Err(at("`probe` takes a codec and a quality alone."));
+                return Err(FlowError::At(
+                    Spot {
+                        part: Some("probe".to_string()),
+                        ..Spot::step(n)
+                    },
+                    format!("Step {n}: `probe` takes a codec and a quality alone."),
+                ));
             }
             check_video(probe, n, "probe", true)?;
             if p.threshold_kbps == 0 {
-                return Err(at("`threshold_kbps` is above 0."));
+                return Err(at("threshold_kbps", "`threshold_kbps` is above 0."));
             }
             check_video(&p.clean, n, "clean", true)?;
             check_video(&p.grainy, n, "grainy", true)?;
-            copy_takes_nothing(&p.clean, n)?;
-            copy_takes_nothing(&p.grainy, n)?;
+            copy_takes_nothing(&p.clean, n, "clean")?;
+            copy_takes_nothing(&p.grainy, n, "grainy")?;
             if let Some(when) = &p.grainy_when {
                 if when.is_empty() {
-                    return Err(at("`grainy_when` needs a condition."));
+                    return Err(at("grainy_when", "`grainy_when` needs a condition."));
                 }
-                check_condition(when, "grainy_when")?;
+                check_condition(when, "grainy_when").map_err(placed("grainy_when"))?;
             }
         }
         Step::QualitySearch(q) => {
@@ -2152,87 +2336,107 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                 ("vmaf_sample", q.vmaf_sample),
             ] {
                 if v.is_some_and(|v| !v.is_finite() || !(0.0..=100.0).contains(&v)) {
-                    return Err(at(&format!("`{field}` is 0 to 100.")));
+                    return Err(at(field, &format!("`{field}` is 0 to 100.")));
                 }
             }
             if q.cambi_rise.is_some_and(|v| !v.is_finite() || v < 0.0) {
-                return Err(at("`cambi_rise` is 0 or more."));
+                return Err(at("cambi_rise", "`cambi_rise` is 0 or more."));
             }
             if let Some(l) = q.ladder {
                 let (low, high) = (l.from.min(l.to), l.from.max(l.to));
                 if !(low..=high).contains(&l.start) || high > 63 {
                     return Err(at(
+                        "ladder",
                         "`ladder` runs from one quality to another up to 63, and starts between them.",
                     ));
                 }
             }
             if *q == QualitySearch::default() {
-                return Err(at("a quality search needs a VMAF target or a ladder."));
+                return Err(at("", "a quality search needs a VMAF target or a ladder."));
             }
         }
         Step::Audio(a) => {
             let Some(codec) = a.codec else {
-                return Err(at("`codec` is opus or copy."));
+                return Err(at("codec", "`codec` is opus or copy."));
             };
             if codec == AudioCodec::Copy && (!a.bitrates.is_empty() || a.compat.is_some()) {
                 return Err(at(
+                    "codec",
                     "audio that is copied takes no bitrates or compat track.",
                 ));
             }
             if a.bitrates.len() > MOST_ITEMS {
-                return Err(at(&format!(
-                    "`bitrates` holds {MOST_ITEMS} layouts at most."
-                )));
+                return Err(at(
+                    "bitrates",
+                    &format!("`bitrates` holds {MOST_ITEMS} layouts at most."),
+                ));
             }
             for (l, kbps) in &a.bitrates {
                 if !layout(l) || *kbps == 0 || *kbps > 1536 {
-                    return Err(at(&format!(
-                        "`bitrates` maps a layout such as 5.1 to 1 to 1536 kbps, not `{l}` = {kbps}."
-                    )));
+                    return Err(at(
+                        "bitrates",
+                        &format!(
+                            "`bitrates` maps a layout such as 5.1 to 1 to 1536 kbps, not `{l}` = {kbps}."
+                        ),
+                    ));
                 }
             }
             if let Some(c) = &a.compat
                 && (!layout(&c.channels) || c.kbps == 0 || c.kbps > 1536)
             {
                 return Err(at(
+                    "compat",
                     "`compat` names a codec, a layout such as 5.1 and 1 to 1536 kbps.",
                 ));
             }
             if let Some(Languages::OriginalAnd(list)) = &a.languages {
                 if list.is_empty() {
-                    return Err(at("`original_and` lists one language or more."));
+                    return Err(at(
+                        "languages",
+                        "`original_and` lists one language or more.",
+                    ));
                 }
-                check_words(list, "original_and")?;
+                check_words(list, "original_and").map_err(placed("languages"))?;
             }
         }
         Step::Subtitles(s) => {
             if *s == Subtitles::default() {
-                return Err(at("a subtitles step needs a setting."));
+                return Err(at("", "a subtitles step needs a setting."));
             }
             if let Some(TextTracks::Languages(list)) = &s.keep_text {
                 if list.is_empty() {
-                    return Err(at("`keep_text` is true, false or a list of languages."));
+                    return Err(at(
+                        "keep_text",
+                        "`keep_text` is true, false or a list of languages.",
+                    ));
                 }
-                check_words(list, "keep_text")?;
+                check_words(list, "keep_text").map_err(placed("keep_text"))?;
             }
         }
         Step::Verify(v) => {
             if *v == Verify::default() {
-                return Err(at("a verify step needs a check."));
+                return Err(at("", "a verify step needs a check."));
             }
             match v.tracks_agree {
                 Some(Tolerance::Seconds(s)) if !s.is_finite() || !(0.0..=3600.0).contains(&s) => {
                     return Err(at(
+                        "tracks_agree",
                         "`tracks_agree` is 0 to 3600 seconds, or { share } of the longest track.",
                     ));
                 }
                 Some(Tolerance::Share(s)) if !share(s) => {
-                    return Err(at("`tracks_agree.share` is a share above 0, at most 1."));
+                    return Err(at(
+                        "tracks_agree",
+                        "`tracks_agree.share` is a share above 0, at most 1.",
+                    ));
                 }
                 _ => {}
             }
             if v.video_coverage.is_some_and(|s| !share(s)) {
-                return Err(at("`video_coverage` is a share above 0, at most 1."));
+                return Err(at(
+                    "video_coverage",
+                    "`video_coverage` is a share above 0, at most 1.",
+                ));
             }
             if let Some(size) = v.size {
                 let ok = |s: Option<f64>| s.is_none_or(|s| s.is_finite() && s > 0.0 && s <= 10.0);
@@ -2243,6 +2447,7 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                 };
                 if !ok(size.min_share) || !ok(size.max_share) || !ordered {
                     return Err(at(
+                        "size",
                         "`size` holds a min_share, a max_share or both, above 0 and at most 10.",
                     ));
                 }
@@ -2298,27 +2503,40 @@ fn check_output(o: &Output) -> Result<(), FlowError> {
     if let Some(name) = &o.name {
         let templates = name.templates();
         if templates.is_empty() {
-            return Err(invalid(
+            return Err(invalid_at(
+                "output.name",
                 "`name` holds a template for movies, episodes or both.",
             ));
         }
         for t in templates {
             if t.trim().is_empty() || t.chars().count() > LONGEST {
-                return Err(invalid("A name template is 1 to 120 characters."));
+                return Err(invalid_at(
+                    "output.name",
+                    "A name template is 1 to 120 characters.",
+                ));
             }
-            template_tokens(t).map_err(|why| invalid(format!("The name template: {why}.")))?;
+            template_tokens(t)
+                .map_err(|why| invalid_at("output.name", format!("The name template: {why}.")))?;
             // Its own text is in every name it makes: a name holds no folder and is not hidden.
             if template_text(t).contains(['/', '\\']) || t.trim_start().starts_with('.') {
-                return Err(invalid(
+                return Err(invalid_at(
+                    "output.name",
                     "A name template's text holds no `/` or `\\` and does not start with `.`.",
                 ));
             }
         }
     }
-    if o.group.len() > MOST_ITEMS || o.after.len() > MOST_ITEMS {
-        return Err(invalid(format!(
-            "`group` and `after` hold {MOST_ITEMS} entries at most."
-        )));
+    if o.group.len() > MOST_ITEMS {
+        return Err(invalid_at(
+            "output.group",
+            format!("`group` and `after` hold {MOST_ITEMS} entries at most."),
+        ));
+    }
+    if o.after.len() > MOST_ITEMS {
+        return Err(invalid_at(
+            "output.after",
+            format!("`group` and `after` hold {MOST_ITEMS} entries at most."),
+        ));
     }
     for g in &o.group {
         let word = match g {
@@ -2326,9 +2544,12 @@ fn check_output(o: &Output) -> Result<(), FlowError> {
             Group::Fixed(g) => g,
             Group::When { group, when } => {
                 if when.is_empty() {
-                    return Err(invalid("A `group` with `when` needs a condition."));
+                    return Err(invalid_at(
+                        "output.group",
+                        "A `group` with `when` needs a condition.",
+                    ));
                 }
-                check_condition(when, "group")?;
+                check_condition(when, "group").map_err(|e| e.at(Spot::field("output.group")))?;
                 group
             }
         };
@@ -2341,32 +2562,45 @@ fn check_output(o: &Output) -> Result<(), FlowError> {
                 .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
             || word == SOURCE_GROUP
         {
-            return Err(invalid(format!(
-                "`group` holds release groups and `source`, not `{word}`."
-            )));
+            return Err(invalid_at(
+                "output.group",
+                format!("`group` holds release groups and `source`, not `{word}`."),
+            ));
         }
     }
     let folder_only = o.folder.is_some() || o.remove_source.is_some();
     match o.to {
         To::Folder => match &o.folder {
             Some(f) if f.starts_with('/') && f.chars().count() <= LONGEST_TEXT => {}
-            _ => return Err(invalid("`to = folder` takes a `folder`, an absolute path.")),
+            _ => {
+                return Err(invalid_at(
+                    "output.folder",
+                    "`to = folder` takes a `folder`, an absolute path.",
+                ));
+            }
         },
         _ if folder_only => {
-            return Err(invalid(
+            return Err(invalid_at(
+                "output.to",
                 "`folder` and `remove_source` go with `to = folder`.",
             ));
         }
         _ => {}
     }
     if o.to != To::Manager && (o.import_mode.is_some() || !o.after.is_empty()) {
-        return Err(invalid("`import_mode` and `after` go with `to = manager`."));
+        return Err(invalid_at(
+            "output.to",
+            "`import_mode` and `after` go with `to = manager`.",
+        ));
     }
     if o.after
         .iter()
         .any(|a| a.profile.trim().is_empty() || a.profile.chars().count() > LONGEST)
     {
-        return Err(invalid("`after` names a quality profile."));
+        return Err(invalid_at(
+            "output.after",
+            "`after` names a quality profile.",
+        ));
     }
     Ok(())
 }

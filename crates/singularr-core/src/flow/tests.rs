@@ -195,7 +195,7 @@ fn refused(flow: &Flow, at: &Installation<'_>) -> Option<Refusal> {
 fn invalid_text(flow: &Flow) -> String {
     let r = roots();
     match flow.check(&with_toolkit(&r)) {
-        Err(FlowError::Invalid(why)) => why,
+        Err(FlowError::Invalid(why) | FlowError::At(_, why)) => why,
         other => panic!("not refused as invalid: {other:?}"),
     }
 }
@@ -1405,4 +1405,388 @@ reserved = ["movies", "shows"]
     }
     assert!(valid_root_id("plex") && valid_root_id("lib2"));
     assert!(!valid_root_id("lib-2") && !valid_root_id(""));
+}
+
+/// Where a flow's check places its first problem.
+fn spot_of(flow: &Flow) -> Option<Spot> {
+    let r = roots();
+    flow.check(&with_toolkit(&r)).err().and_then(|e| e.spot())
+}
+
+fn spot(step: Option<usize>, part: Option<&str>, over: Option<&str>, field: Option<&str>) -> Spot {
+    Spot {
+        step,
+        part: part.map(str::to_string),
+        over: over.map(str::to_string),
+        field: field.map(str::to_string),
+    }
+}
+
+#[test]
+fn a_problem_is_placed_at_its_step_its_column_and_its_field() {
+    let mut f = example();
+    f.key = "Bad Key".to_string();
+    assert_eq!(spot_of(&f), Some(spot(None, None, None, Some("key"))));
+    // A quality out of range for episodes at 2160p: the video step, that column, its quality.
+    let mut f = example();
+    let Step::Video(v) = &mut f.steps[0] else {
+        panic!("a video step");
+    };
+    let episode = v
+        .by_kind
+        .as_mut()
+        .and_then(|k| k.episode.as_mut())
+        .expect("the example sets episodes apart");
+    episode.by_height.as_mut().expect("by height").p2160 = Some(Video {
+        quality: Some(Quality {
+            cq: Some(70),
+            ..Quality::default()
+        }),
+        ..Video::default()
+    });
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(Some(1), None, Some("episode 2160p"), Some("quality")))
+    );
+    // A height's own column.
+    let mut f = example();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Hevc),
+        by_height: Some(Box::new(ByHeight {
+            p1080: Some(Video {
+                cap: Some(Cap {
+                    of_source: Some(2.0),
+                    max_kbps: None,
+                }),
+                ..Video::default()
+            }),
+            ..ByHeight::default()
+        })),
+        ..Video::default()
+    });
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(Some(1), None, Some("1080p"), Some("cap")))
+    );
+    // A refusal at save: copied video that is scaled.
+    let mut f = example();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Copy),
+        scale: Some(Scale::P1080),
+        ..Video::default()
+    });
+    assert_eq!(spot_of(&f), Some(spot(Some(1), None, None, Some("scale"))));
+    // The audio step's bitrates, a probe's clean settings, a check's condition.
+    let mut f = example();
+    f.steps[1] = Step::Audio(Audio {
+        codec: Some(AudioCodec::Opus),
+        bitrates: [("surround".to_string(), 640)].into_iter().collect(),
+        ..Audio::default()
+    });
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(Some(2), None, None, Some("bitrates")))
+    );
+    let mut f = Flow::from_toml(PROBE).unwrap();
+    let Step::ChooseByProbe(p) = &mut f.steps[0] else {
+        panic!("a probe step");
+    };
+    p.clean.quality = Some(Quality {
+        cq: Some(70),
+        ..Quality::default()
+    });
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(Some(1), Some("clean"), None, Some("quality")))
+    );
+    let mut f = example();
+    f.steps.insert(
+        0,
+        Step::Check(Box::new(Check {
+            when: Condition::default(),
+            then: Then::Skip,
+            reason: "Small".to_string(),
+        })),
+    );
+    assert_eq!(spot_of(&f), Some(spot(Some(1), None, None, Some("when"))));
+    // A step kind twice is placed at the second.
+    let mut f = example();
+    f.steps.insert(2, f.steps[1].clone());
+    assert_eq!(spot_of(&f), Some(spot(Some(3), None, None, None)));
+    // The flow's own fields and the output's.
+    let mut f = example();
+    f.applies.file.name = Some("(unclosed".to_string());
+    assert_eq!(spot_of(&f), Some(spot(None, None, None, Some("applies"))));
+    let mut f = example();
+    f.output.name = Some(Name::One("{title} {resolution}".to_string()));
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(None, None, None, Some("output.name")))
+    );
+    let mut f = example();
+    f.output.to = To::Folder;
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(None, None, None, Some("output.folder")))
+    );
+    let mut f = example();
+    f.output.to = To::InPlace;
+    assert_eq!(spot_of(&f), Some(spot(None, None, None, Some("output.to"))));
+    // A placed problem says what an unplaced one said.
+    let mut f = example();
+    f.output.to = To::InPlace;
+    assert!(invalid_text(&f).contains("`import_mode`"));
+    // A problem before a flow is read has no place.
+    let deep = Flow::from_toml(&nested(DEEPEST_CONDITION + 1)).unwrap_err();
+    assert_eq!(deep.spot(), None);
+}
+
+/// A flow's JSON form with one step, an output and what it applies to.
+fn flow_json(
+    step: serde_json::Value,
+    output: serde_json::Value,
+    applies: serde_json::Value,
+) -> serde_json::Value {
+    json!({"key": "new-flow", "name": "New flow", "applies": applies, "steps": [step], "output": output})
+}
+
+#[test]
+fn every_new_step_of_the_form_passes_the_checks_at_save() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let form = schema::schema();
+    let kinds: Vec<&str> = form.steps.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "check",
+            "video",
+            "choose_by_probe",
+            "quality_search",
+            "audio",
+            "subtitles",
+            "verify"
+        ]
+    );
+    for step in &form.steps {
+        let flow = Flow::from_json(flow_json(
+            step.start.clone(),
+            json!({"to": "manager"}),
+            json!({}),
+        ))
+        .unwrap_or_else(|e| panic!("{}: {e}", step.kind));
+        assert_eq!(flow.steps[0].kind().id(), step.kind);
+        assert_eq!(flow.check(&at), Ok(()), "{}", step.kind);
+        // At most one of each kind but the check, as the checks at save hold it.
+        assert_eq!(step.most.is_none(), step.kind == "check", "{}", step.kind);
+        // Its line in a list names settings of its own.
+        let own: Vec<&str> = step
+            .groups
+            .iter()
+            .flat_map(|g| g.fields.iter().map(|f| f.key))
+            .collect();
+        for key in &step.summary {
+            assert!(own.contains(key), "{}: {key}", step.kind);
+        }
+    }
+    let added: Vec<&str> = form.added.iter().map(|a| a.kind).collect();
+    assert_eq!(added, ["join", "result", "place"]);
+    assert_eq!(form.tokens, NAME_TOKENS.to_vec());
+}
+
+/// The members of a JSON object.
+fn members(v: &serde_json::Value) -> Vec<String> {
+    v.as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn every_member_a_flow_has_is_a_field_of_the_form() {
+    let form = schema::schema();
+    let keys = |fields: &[schema::Field]| -> Vec<String> {
+        fields.iter().map(|f| f.key.to_string()).collect()
+    };
+    let condition = keys(&form.condition);
+    let in_condition = |c: &serde_json::Value, at: &str| {
+        for m in members(c) {
+            if m == "file" {
+                for inner in members(&c["file"]) {
+                    // `not` and `any` hold conditions of these fields.
+                    if inner != "not" && inner != "any" {
+                        assert!(
+                            condition.contains(&format!("file.{inner}")),
+                            "{at}.file.{inner}"
+                        );
+                    }
+                }
+            } else {
+                assert!(condition.contains(&m), "{at}.{m}");
+            }
+        }
+    };
+    for text in [EVERYTHING, PROBE, EXAMPLE] {
+        let flow = serde_json::to_value(Flow::from_toml(text).unwrap()).unwrap();
+        // The flow's own members: the form edits these, and keeps the rest as they are.
+        for m in members(&flow) {
+            let edited = keys(&form.flow).contains(&m) || keys(&form.applies).contains(&m);
+            let kept = ["applies", "steps", "output", "schedule", "replaces", "why"];
+            assert!(edited || kept.contains(&m.as_str()), "{m}");
+        }
+        in_condition(&flow["applies"], "applies");
+        for m in members(&flow["output"]) {
+            assert!(keys(&form.output).contains(&m), "output.{m}");
+        }
+        for group in flow["output"]["group"].as_array().into_iter().flatten() {
+            if group.is_object() {
+                in_condition(&group["when"], "output.group.when");
+            }
+        }
+        for step in flow["steps"].as_array().unwrap() {
+            let kind = step["kind"].as_str().unwrap();
+            let f = form.steps.iter().find(|s| s.kind == kind).unwrap();
+            for g in &f.groups {
+                let settings = if g.at.is_empty() { step } else { &step[g.at] };
+                let mut seen = members(settings);
+                if g.at.is_empty() {
+                    // The members that hold the other groups.
+                    seen.retain(|m| m != "kind" && !f.groups.iter().any(|x| x.at == m.as_str()));
+                }
+                for m in seen {
+                    if g.columns && (m == "by_height" || m == "by_kind") {
+                        continue;
+                    }
+                    assert!(keys(&g.fields).contains(&m), "{kind}.{}.{m}", g.at);
+                }
+                if !g.columns {
+                    continue;
+                }
+                // Every override sits in a column, with settings of the group.
+                for c in &form.columns {
+                    let mut over = settings;
+                    for p in &c.path {
+                        over = &over[*p];
+                    }
+                    for m in members(over) {
+                        if m != "by_height" {
+                            assert!(keys(&g.fields).contains(&m), "{kind} {}: {m}", c.id);
+                        }
+                    }
+                }
+                for h in members(&settings["by_height"]) {
+                    assert!(form.columns.iter().any(|c| c.id == h), "{kind}: {h}");
+                }
+                for k in members(&settings["by_kind"]) {
+                    assert!(form.columns.iter().any(|c| c.id == k), "{kind}: {k}");
+                }
+            }
+            for m in ["when", "grainy_when"] {
+                in_condition(&step[m], m);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_choice_of_the_form_reads_as_a_value_of_the_model() {
+    let form = schema::schema();
+    let video = form.steps[1].start.clone();
+    let manager = json!({"to": "manager"});
+    for f in &form.steps {
+        for g in &f.groups {
+            for field in g.fields.iter().filter(|x| x.kind == "choice") {
+                for c in &field.choices {
+                    let mut step = f.start.clone();
+                    if g.at.is_empty() {
+                        step[field.key] = c.value.clone();
+                    } else {
+                        step[g.at][field.key] = c.value.clone();
+                    }
+                    let read = Flow::from_json(flow_json(step, manager.clone(), json!({})));
+                    assert!(
+                        read.is_ok(),
+                        "{} {}: {}: {read:?}",
+                        f.kind,
+                        field.key,
+                        c.value
+                    );
+                }
+            }
+        }
+    }
+    for field in form.output.iter().filter(|x| x.kind == "choice") {
+        for c in &field.choices {
+            let mut output = manager.clone();
+            output[field.key] = c.value.clone();
+            let read = Flow::from_json(flow_json(video.clone(), output, json!({})));
+            assert!(read.is_ok(), "output.{}: {}: {read:?}", field.key, c.value);
+        }
+    }
+    for field in &form.condition {
+        let value = match field.kind {
+            "choices" => json!(
+                field
+                    .choices
+                    .iter()
+                    .map(|c| c.value.clone())
+                    .collect::<Vec<_>>()
+            ),
+            "flag" => json!(true),
+            "words" => json!(["x"]),
+            "range" => json!({"min": 1, "max": 2}),
+            "number" if field.step == Some(1.0) => json!(1),
+            "number" => json!(1.5),
+            "text" => json!("x"),
+            other => panic!("{}: a condition's field of type {other}", field.key),
+        };
+        let mut applies = json!({});
+        match field.key.split_once('.') {
+            Some((outer, inner)) => applies[outer][inner] = value,
+            None => applies[field.key] = value,
+        }
+        let read = Flow::from_json(flow_json(video.clone(), manager.clone(), applies.clone()));
+        assert!(read.is_ok(), "{applies}: {read:?}");
+        // A field that can be negated is the policy's, which `not` holds.
+        assert!(
+            !field.negate || field.key.starts_with("file."),
+            "{}",
+            field.key
+        );
+    }
+}
+
+#[test]
+fn a_setting_in_a_column_of_the_form_reaches_the_files_of_that_column() {
+    let form = schema::schema();
+    assert_eq!(form.columns.len(), 8);
+    for c in &form.columns {
+        // The quality 30 in the column, written along its path.
+        let mut over = json!({"quality": {"cq": 30}});
+        for p in c.path.iter().rev() {
+            let mut m = serde_json::Map::new();
+            m.insert((*p).to_string(), over);
+            over = serde_json::Value::Object(m);
+        }
+        let mut step = json!({"kind": "video", "codec": "hevc", "quality": {"cq": 23}});
+        step[c.path[0]] = over[c.path[0]].clone();
+        let flow = Flow::from_json(flow_json(step, json!({"to": "manager"}), json!({}))).unwrap();
+        let Step::Video(v) = &flow.steps[0] else {
+            panic!("a video step");
+        };
+        for h in Height::ALL {
+            for k in Kind::ALL {
+                let holds = c.height.is_none_or(|x| x == h.label())
+                    && c.kind.is_none_or(|x| x == k.label());
+                let cq = v.resolve(Some(h), Some(k)).quality.and_then(|q| q.cq);
+                assert_eq!(
+                    cq,
+                    Some(if holds { 30 } else { 23 }),
+                    "{} at {} {}",
+                    c.id,
+                    k.label(),
+                    h.label()
+                );
+            }
+        }
+    }
 }
