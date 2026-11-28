@@ -1272,11 +1272,12 @@ pub enum RetryError {
 }
 
 /// Cancel an open run, a run handing back included (for a hand-back that cannot go on). An act of
-/// the run on its way (an enqueue, a retry's record removal, an import or a profile change)
-/// settles first: the cancel is asked, and the settlement closes the run canceled. A hand-back's
-/// act not sent yet is canceled now, so nothing more goes to the manager. A worker on it: Tdarr's
-/// `cancel` act (refused while read-only), and the run closes once no worker is on it. Else
-/// canceled and closed now.
+/// the run on its way (an enqueue, a retry's record removal, an import) settles first: the cancel
+/// is asked, and the settlement closes the run canceled. A hand-back's import not sent yet is
+/// canceled now, so nothing goes to the manager. Once the import went through the cancel stops
+/// nothing: the profile change after it still goes, the cancel is noted on the run, and the
+/// hand-back closes it imported. A worker on it: Tdarr's `cancel` act (refused while read-only),
+/// and the run closes once no worker is on it. Else canceled and closed now.
 pub async fn cancel(
     deps: &RunsDeps,
     processor: &Arc<dyn Processor>,
@@ -1297,11 +1298,15 @@ pub async fn cancel(
     {
         let mut conn = deps.pool.acquire().await?;
         store::cancel_asked(&mut conn, id).await?;
+        // A profile change follows an import that went through: it still goes, the run says so.
+        if a.kind == super::handback::KIND && a.action == crate::engines::arr::EDIT {
+            store::note_run(&mut conn, id, Some(super::handback::CANCEL_NOTE)).await?;
+        }
         drop(conn);
-        // A hand-back's act not sent yet goes no further: its cancel closes the run.
+        // A hand-back's import not sent yet goes no further: its cancel closes the run.
         if a.state == outbox::PENDING
             && a.kind == super::handback::KIND
-            && super::handback::ACTIONS.contains(&a.action.as_str())
+            && a.action == crate::engines::arr::IMPORT_FILE
         {
             deps.outbox().cancel(a.id, actor).await?;
         }
@@ -1345,6 +1350,14 @@ pub async fn cancel(
             Ok(_) | Err(EnqueueError::Mismatch(_)) => {}
             Err(EnqueueError::Db(e)) => return Err(e.into()),
         }
+        tx.commit().await?;
+        return Ok(store::one(&deps.pool, id).await?.unwrap_or(run));
+    }
+    // An import that went through (looked at again in this transaction, after any act's
+    // settlement): the hand-back goes on, its profile change included, and closes the run
+    // imported with the cancel noted.
+    if run.state == HANDING_BACK && super::handback::went_through_in(tx.conn(), id).await? {
+        store::note_run(tx.conn(), id, Some(super::handback::CANCEL_NOTE)).await?;
         tx.commit().await?;
         return Ok(store::one(&deps.pool, id).await?.unwrap_or(run));
     }
@@ -1469,6 +1482,16 @@ pub async fn follow(
     let (Some(path), Some(folder)) = (run.queue_path.as_deref(), run.run_folder.as_deref()) else {
         return Ok(Moved::No);
     };
+    // A cancel asked once the import went through stops nothing: the hand-back pass finishes the
+    // run, its profile change included, and closes it imported.
+    if run.state == HANDING_BACK
+        && run.cancel_asked_at.is_some()
+        && super::handback::went_through(&deps.pool, &run.id)
+            .await
+            .map_err(db)?
+    {
+        return Ok(Moved::No);
+    }
     let record = match processor.file(path).await {
         Ok(FileAnswer::Known(f)) => Some(f),
         Ok(FileAnswer::Absent) => None,

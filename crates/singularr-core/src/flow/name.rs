@@ -419,11 +419,53 @@ pub fn facts(i: &NameInputs<'_>, plan: &Plan) -> NameFacts {
     }
 }
 
+/// The HDR words of the PQ family: what an output with a PQ transfer is named, by what its streams
+/// cannot tell when HDR10+ is not known.
+const PQ_WORDS: [&str; 3] = ["HDR10", "HDR10Plus", "PQ"];
+
+/// `{hdr}` as the main video stream's facts in result.json give it (the toolkit's `color_transfer`,
+/// `color_primaries`, `bit_depth`, `dolby_vision` and `hdr10_plus`), as the finalizers named it from
+/// the output and the managers read it: below 10 bits, none; a PQ transfer with BT.2020 primaries
+/// is `HDR10Plus` with HDR10+ metadata on its first frame and `HDR10` without (HDR10+ not known:
+/// the plan's word of that family, else `HDR10`); HLG with BT.2020 is `HLG`; any other is SDR,
+/// with no word; `DV` goes before it with a Dolby Vision configuration record (alone on an SDR
+/// base). `None` for a stream that does not carry the transfer and the Dolby Vision flag (a
+/// toolkit before them): the caller keeps its own rule.
+fn hdr_of(video: &Value, depth: Option<u8>, planned: Option<&str>) -> Option<Option<String>> {
+    let dv = video.get("dolby_vision").and_then(Value::as_bool)?;
+    let transfer = video.get("color_transfer")?;
+    if depth.is_some_and(|d| d < 10) {
+        return Some(None);
+    }
+    let word = |v: &Value| v.as_str().map(str::to_ascii_lowercase).unwrap_or_default();
+    let (transfer, primaries) = (word(transfer), word(&video["color_primaries"]));
+    let base = match (transfer.as_str(), primaries.as_str()) {
+        ("smpte2084", "bt2020") => Some(match video.get("hdr10_plus").and_then(Value::as_bool) {
+            Some(true) => "HDR10Plus".to_string(),
+            Some(false) => "HDR10".to_string(),
+            None => planned
+                .into_iter()
+                .flat_map(str::split_whitespace)
+                .find(|w| PQ_WORDS.iter().any(|p| p.eq_ignore_ascii_case(w)))
+                .unwrap_or("HDR10")
+                .to_string(),
+        }),
+        ("arib-std-b67" | "hlg", "bt2020") => Some("HLG".to_string()),
+        _ => None,
+    };
+    Some(match (dv, base) {
+        (true, Some(b)) => Some(format!("DV {b}")),
+        (true, None) => Some("DV".to_string()),
+        (false, base) => base,
+    })
+}
+
 /// The parts of a name the output's streams describe, as result.json gives them
 /// (`output.streams`: each with its `type` and `codec`, a video's `pix_fmt`, an audio track's
-/// `channels`): the main video's codec and bit depth, the first audio track's codec and layout.
-/// An 8-bit video carries no HDR. The streams name no transfer or Dolby Vision record, so an HDR
-/// part stays as planned otherwise, as does a part the streams do not tell.
+/// `channels`): the main video's codec and bit depth, the first audio track's codec and layout,
+/// and `{hdr}` from the main video's HDR facts when the streams carry them ([`hdr_of`]). Streams
+/// without those facts tell no HDR beyond its bit depth: an 8-bit video carries none, and
+/// otherwise the HDR part stays as planned, as does any part the streams do not tell.
 pub fn from_streams(planned: &NameFacts, streams: &[Value]) -> NameFacts {
     let mut f = planned.clone();
     let text = |s: &Value, key: &str| s.get(key).and_then(Value::as_str).map(str::to_string);
@@ -442,14 +484,21 @@ pub fn from_streams(planned: &NameFacts, streams: &[Value]) -> NameFacts {
     if let Some(v) = video
         && let Some(codec) = text(v, "codec")
     {
-        let depth = text(v, "pix_fmt").map(|p| depth_of(&p));
+        // The toolkit's bit depth, else the pixel format's.
+        let depth = v
+            .get("bit_depth")
+            .and_then(Value::as_u64)
+            .and_then(|d| u8::try_from(d).ok())
+            .or_else(|| text(v, "pix_fmt").map(|p| depth_of(&p)));
         let word = video_word(&codec);
         f.video = Some(match depth {
             Some(d) if d >= 10 => format!("{word} {d}bit"),
             _ => word,
         });
-        if depth.is_some_and(|d| d < 10) {
-            f.hdr = None;
+        match hdr_of(v, depth, planned.hdr.as_deref()) {
+            Some(hdr) => f.hdr = hdr,
+            None if depth.is_some_and(|d| d < 10) => f.hdr = None,
+            None => {}
         }
     }
     if let Some(a) = of_type("audio").next()
@@ -1148,5 +1197,123 @@ import_mode = "copy"
             "The Day After Tomorrow (2004) [WEB-DL-1080p][HDR10][Opus 2.0][HEVC 10bit HUSH]-[SHH]"
         );
         assert_ne!(again[0].name, n.name);
+    }
+
+    #[test]
+    fn the_output_s_hdr_facts_name_its_hdr_and_streams_without_them_keep_the_plan_s() {
+        use serde_json::json;
+        let planned = NameFacts {
+            hdr: Some("DV HDR10Plus".to_string()),
+            video: Some("HEVC 10bit".to_string()),
+            ..NameFacts::default()
+        };
+        // The main video as the toolkit writes it, with its transfer, primaries, bit depth,
+        // Dolby Vision record and HDR10+ on its first frame.
+        let video = |transfer: Value, primaries: &str, depth: u64, dv: bool, plus: Value| {
+            json!([{"type": "video", "codec": "hevc", "pix_fmt": "yuv420p10le",
+                    "color_transfer": transfer, "color_primaries": primaries, "bit_depth": depth,
+                    "dolby_vision": dv, "hdr10_plus": plus}])
+        };
+        let hdr = |streams: Value, planned: &NameFacts| {
+            from_streams(planned, streams.as_array().unwrap()).hdr
+        };
+        let pq = json!("smpte2084");
+        // PQ with BT.2020: HDR10, or HDR10Plus from the first frame; DV before it with the record.
+        for (dv, plus, want) in [
+            (false, false, "HDR10"),
+            (false, true, "HDR10Plus"),
+            (true, true, "DV HDR10Plus"),
+            (true, false, "DV HDR10"),
+        ] {
+            assert_eq!(
+                hdr(video(pq.clone(), "bt2020", 10, dv, json!(plus)), &planned).as_deref(),
+                Some(want)
+            );
+        }
+        // HDR10+ not known: the plan's word of the PQ family, else HDR10.
+        assert_eq!(
+            hdr(
+                video(pq.clone(), "bt2020", 10, false, Value::Null),
+                &planned
+            )
+            .as_deref(),
+            Some("HDR10Plus")
+        );
+        let sdr_plan = NameFacts {
+            hdr: None,
+            ..planned.clone()
+        };
+        assert_eq!(
+            hdr(
+                video(pq.clone(), "bt2020", 10, false, Value::Null),
+                &sdr_plan
+            )
+            .as_deref(),
+            Some("HDR10"),
+            "a PQ output the plan called SDR"
+        );
+        // HLG with BT.2020; PQ without BT.2020 and BT.709 are SDR; DV alone on such a base.
+        let hlg = json!("arib-std-b67");
+        assert_eq!(
+            hdr(
+                video(hlg.clone(), "bt2020", 10, false, json!(false)),
+                &planned
+            )
+            .as_deref(),
+            Some("HLG")
+        );
+        assert_eq!(
+            hdr(video(hlg, "bt2020", 10, true, json!(false)), &planned).as_deref(),
+            Some("DV HLG")
+        );
+        assert_eq!(
+            hdr(
+                video(pq.clone(), "bt709", 10, false, json!(false)),
+                &planned
+            ),
+            None
+        );
+        assert_eq!(
+            hdr(
+                video(json!("bt709"), "bt709", 10, false, json!(false)),
+                &planned
+            ),
+            None
+        );
+        assert_eq!(
+            hdr(video(Value::Null, "", 10, true, json!(false)), &planned).as_deref(),
+            Some("DV")
+        );
+        // Below 10 bits there is no HDR, whatever else the stream says.
+        assert_eq!(
+            hdr(video(pq.clone(), "bt2020", 8, true, json!(true)), &planned),
+            None
+        );
+        // A `DV SDR` source whose step dropped the RPU leaves the plan the word SDR: an SDR output
+        // names none.
+        let dropped = NameFacts {
+            hdr: Some("SDR".to_string()),
+            ..planned.clone()
+        };
+        assert_eq!(
+            hdr(
+                video(json!("bt709"), "bt709", 10, false, json!(false)),
+                &dropped
+            ),
+            None
+        );
+        // Streams without the facts (a toolkit before them): the plan's HDR, an 8-bit video none.
+        let old = json!([{"type": "video", "codec": "hevc", "pix_fmt": "yuv420p10le"}]);
+        assert_eq!(hdr(old, &planned).as_deref(), Some("DV HDR10Plus"));
+        let old8 = json!([{"type": "video", "codec": "hevc", "pix_fmt": "yuv420p"}]);
+        assert_eq!(hdr(old8, &planned), None);
+        // The toolkit's bit depth names the video before the pixel format does.
+        let twelve = video(pq, "bt2020", 12, false, json!(false));
+        assert_eq!(
+            from_streams(&planned, twelve.as_array().unwrap())
+                .video
+                .as_deref(),
+            Some("HEVC 12bit")
+        );
     }
 }

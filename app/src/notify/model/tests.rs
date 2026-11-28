@@ -144,6 +144,17 @@ fn journal_kinds_map_to_events() {
             Some("act.failed"),
         ),
         ("act_failed", json!({"error_class": "by_hand"}), None),
+        // A controller run's act: its run's closing event notifies, once.
+        (
+            "act_failed",
+            json!({"error_class": "refused", "run": "tdarr:20261128T120000Z-0a1b2c3d"}),
+            None,
+        ),
+        (
+            "act_unknown",
+            json!({"run": "tdarr:20261128T120000Z-0a1b2c3d"}),
+            Some("act.unconfirmed"),
+        ),
         ("act_sent", none.clone(), None),
         ("setting_changed", none.clone(), None),
         ("notification_channel_added", none.clone(), None),

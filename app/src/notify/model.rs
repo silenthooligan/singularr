@@ -492,8 +492,15 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         "engine_up" if flag("first_contact") != Some(true) => "integration.up",
         "integration_access_changed" => "integration.access",
         "act_unknown" => "act.unconfirmed",
-        // The owner who marks an act not sent knows it.
-        "act_failed" if text("error_class") != Some(crate::core::outbox::BY_HAND) => "act.failed",
+        // The owner who marks an act not sent knows it. An act of a processing controller's run
+        // (its events name the run) is told by the run: the run's closing event is the one
+        // notification a failed run sends.
+        "act_failed"
+            if text("error_class") != Some(crate::core::outbox::BY_HAND)
+                && text("run").is_none() =>
+        {
+            "act.failed"
+        }
         _ => return None,
     })
 }

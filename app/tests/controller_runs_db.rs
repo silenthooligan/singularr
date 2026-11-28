@@ -1425,6 +1425,132 @@ async fn the_planned_group_is_the_source_s_when_it_scores_as_high_else_the_last_
     assert_eq!(fake.arr.parses.lock().unwrap().len(), 3);
 }
 
+/// The hand back names `{hdr}` from the output's HDR facts in result.json: the plan named no HDR
+/// (the catalog knew no dynamic range of the source), the output is PQ with BT.2020 and HDR10+ on
+/// its first frame, so the name says HDR10Plus and the group is chosen again over Radarr's parse of
+/// each name made again; a Dolby Vision record puts DV before it; streams without the facts (a
+/// toolkit before them) leave the HDR as the plan had it.
+#[tokio::test]
+async fn the_output_s_hdr_facts_name_its_hdr_and_the_group_is_chosen_again() {
+    use singularr::processing::handback::{SourceOf, name_output, naming_now};
+    let fake = Arc::new(FakeTdarr::default());
+    let engines = engines_over(&fake);
+    let radarr = engines.arr("radarr").unwrap().clone();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record("/m/Film (2001)/x.mkv", 100)]);
+    for (g, s) in [("SHH", 700), ("GRP", 1200), ("SHT", 2200)] {
+        fake.arr.scores.lock().unwrap().insert(g.to_string(), s);
+    }
+    let flow = singularr_core::flow::Flow::from_toml(NAMED).unwrap();
+    let facts = movie_facts();
+    let plan = singularr_core::flow::run::plan(&flow, &facts, &Default::default()).unwrap();
+    let own = vec!["SHH".to_string(), "SHT".to_string(), "SHR".to_string()];
+    let editions = Vec::new();
+    let source = SourceOf {
+        kind: singularr_core::flow::Kind::Movie,
+        title_id: Some(MOVIE),
+        file_id: Some(456),
+        file: NAME,
+        title: "Film",
+        year: Some(2001),
+        season: None,
+        episodes: &[],
+        quality: Some("Bluray-1080p"),
+        formats: &[],
+        group: Some("GRP"),
+        score: None,
+        names: Vec::new(),
+        editions: &editions,
+        dynamic_range: None,
+        facts: &facts,
+        probe: None,
+        language: Some("eng"),
+        own: &own,
+    };
+    let planned = name_output(Some(&radarr), &flow, &plan, &source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        planned.name,
+        "Film (2001) [BluRay-1080p][Opus][HEVC HUSH]-[GRP]"
+    );
+    // The output as the toolkit read it: 10-bit HEVC, PQ with BT.2020, HDR10+ on its first frame.
+    let output = |dv: bool, plus: bool| {
+        json!({"output": {"streams": [
+            {"index": 0, "type": "video", "codec": "hevc", "pix_fmt": "yuv420p10le", "width": 1920,
+             "height": 1080, "color_transfer": "smpte2084", "color_primaries": "bt2020", "bit_depth": 10,
+             "dolby_vision": dv, "hdr10_plus": plus},
+            {"index": 1, "type": "audio", "codec": "opus", "channels": 6, "language": "eng"}]}})
+    };
+    // Radarr scores the source's group lower now: the group is chosen again, the last resort.
+    fake.arr
+        .scores
+        .lock()
+        .unwrap()
+        .insert("GRP".to_string(), 1100);
+    fake.arr.parses.lock().unwrap().clear();
+    let again = naming_now(
+        &radarr,
+        &planned,
+        &output(false, true),
+        singularr_core::flow::Kind::Movie,
+        MOVIE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        again.name,
+        "Film (2001) [BluRay-1080p][HDR10Plus][Opus 5.1][HEVC 10bit HUSH]-[SHT]"
+    );
+    assert_eq!(again.facts.hdr.as_deref(), Some("HDR10Plus"));
+    let verdicts: Vec<&str> = again.tried.iter().map(|t| t.verdict.as_str()).collect();
+    assert_eq!(verdicts, ["below", "below", "last_resort"]);
+    assert!(
+        fake.arr
+            .parses
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.contains("[HDR10Plus]")),
+        "each name made again parsed"
+    );
+    // A Dolby Vision record and no HDR10+: DV HDR10.
+    let dv = naming_now(
+        &radarr,
+        &planned,
+        &output(true, false),
+        singularr_core::flow::Kind::Movie,
+        MOVIE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(dv.name.contains("[DV HDR10][Opus 5.1]"), "{}", dv.name);
+    // Streams without the facts: the HDR stays as the plan had it, none.
+    let old = json!({"output": {"streams": [
+        {"index": 0, "type": "video", "codec": "hevc", "pix_fmt": "yuv420p10le"},
+        {"index": 1, "type": "audio", "codec": "opus", "channels": 6}]}});
+    let without = naming_now(
+        &radarr,
+        &planned,
+        &old,
+        singularr_core::flow::Kind::Movie,
+        MOVIE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        without.name,
+        "Film (2001) [BluRay-1080p][Opus 5.1][HEVC 10bit HUSH]-[SHT]"
+    );
+}
+
 /// The identity check: the title's file in its manager now against the run's source, by the file
 /// on disk (at the source's path its size and fingerprint, whatever the manager's record says; at
 /// another path the source's fingerprint); the output imported already by its size and
@@ -1992,6 +2118,32 @@ async fn episodes_are_imported_with_sonarr_s_ids_and_retried_after_nothing_was_i
         (run.failure.as_deref(), run.detail.as_deref()),
         (Some("import"), Some("Nothing imported"))
     );
+    // One notification of the failure, the run's: the act's own failure names the run, so the
+    // channels hear nothing of it.
+    let events: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT kind, body FROM events WHERE body->>'run' = $1
+         AND kind IN ('act_failed', 'processing_run_closed') ORDER BY kind, id",
+    )
+    .bind(&id)
+    .fetch_all(&st.pool)
+    .await
+    .unwrap();
+    let told: Vec<(&str, Option<&str>)> = events
+        .iter()
+        .map(|(kind, body)| {
+            (
+                kind.as_str(),
+                singularr::notify::model::event_of(kind, body),
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("act_failed", None),
+            ("processing_run_closed", Some("processing.failed"))
+        ]
+    );
     // Retry: handing back again, the import sent again; no new encode.
     let (status, retried) = call(
         &app,
@@ -2337,11 +2489,27 @@ async fn an_episode_file_s_episodes_are_the_ones_sonarr_maps_it_to() {
     t.drop_db().await;
 }
 
-/// A cancel asked while the import is on its way closes the run canceled once the import settled,
-/// with no profile change sent after it; a cancel while the profile change waits to be sent
-/// cancels that act, so nothing more goes to Radarr, and the run closes canceled.
+/// The cancel route for a run, as the owner asks it: answers the run.
+async fn cancel_run(app: &axum::Router, id: &str) -> Value {
+    let (status, run) = call(
+        app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    run
+}
+
+/// A cancel before the import went through: the import waiting to be sent is canceled with it,
+/// nothing goes to Radarr and the run closes canceled. Once the import went through the cancel
+/// stops nothing: asked while the import is on its way, while the profile change after it waits
+/// to be sent, or before the pass sends that change, the change still goes (the runs pass does
+/// not close the run canceled meanwhile) and the run closes imported, the cancel noted.
 #[tokio::test]
-async fn a_cancel_during_the_hand_back_closes_the_run_once_its_act_settled() {
+async fn a_cancel_once_the_import_went_through_closes_the_run_imported_with_the_cancel_noted() {
+    use singularr::processing::handback::{self, CANCEL_NOTE};
     let Some(t) = TestDb::new("controller_hand_cancel").await else {
         return;
     };
@@ -2349,9 +2517,20 @@ async fn a_cancel_during_the_hand_back_closes_the_run_once_its_act_settled() {
     std::fs::write(place.source(), vec![5u8; 4096]).unwrap();
     write_flows(&place);
     let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
     let size = std::fs::metadata(place.source()).unwrap().len();
-    let source = || vec![source_record(&place.source(), size)];
-    fake.arr.files.lock().unwrap().insert(MOVIE, source());
+    let movie = json!({"id": MOVIE, "title": "Film", "qualityProfileId": 8,
+        "path": place.movie_folder(), "rootFolderPath": place.at("media/movies"),
+        "monitored": true, "tags": [2], "year": 2001});
+    // Each run starts with the source as the title's file and the movie on its old profile.
+    let reset = || {
+        fake.arr
+            .files
+            .lock()
+            .unwrap()
+            .insert(MOVIE, vec![source_record(&place.source(), size)]);
+        fake.arr.movies.lock().unwrap().insert(MOVIE, movie.clone());
+    };
     let journal = Journal::new();
     let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
     let app = routes::router(st.clone());
@@ -2372,49 +2551,76 @@ async fn a_cancel_during_the_hand_back_closes_the_run_once_its_act_settled() {
     // No acts runtime: the test sends and reads each act itself.
     let outbox = st.outbox();
     let deps = deps_of(&st, &place);
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
     let downscale = format!("{NAMED}after = [{{ profile = \"HD-1080p\" }}]\n");
     let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
-    let act_of = |id: String| {
+    let name = Some("Film (2001) [x]-[SHH]");
+    let act_state = |id: i64| {
+        let pool = st.pool.clone();
+        async move { outbox::act(&pool, id).await.unwrap().unwrap().state }
+    };
+    let run_of = |id: String| {
+        let pool = st.pool.clone();
+        async move { store::one(&pool, &id).await.unwrap().unwrap() }
+    };
+    // The closed run's last closing event.
+    let closed_of = |id: String| {
         let pool = st.pool.clone();
         async move {
-            store::one(&pool, &id)
-                .await
-                .unwrap()
-                .unwrap()
-                .act_id
-                .unwrap()
+            sqlx::query_scalar::<_, Value>(
+                "SELECT body FROM events WHERE kind = 'processing_run_closed' AND body->>'run' = $1
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
         }
     };
 
-    // The import on its way, the cancel asked: once it settles the run closes canceled.
+    // Before the import went through: the import waiting to be sent is canceled with the run.
+    reset();
+    let (zero, _, _) = inserted_run(
+        &st,
+        &place,
+        "0000000c",
+        &downscale,
+        frame.clone(),
+        name,
+        Some("SHH"),
+        None,
+    )
+    .await;
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let import = run_of(zero.clone()).await.act_id.unwrap();
+    assert_eq!(act_state(import).await, "pending");
+    let canceled = cancel_run(&app, &zero).await;
+    assert_eq!(canceled["state"], json!("cancelled"), "{canceled}");
+    assert_eq!(act_state(import).await, "cancelled");
+    assert!(
+        fake.arr.posts.lock().unwrap().is_empty(),
+        "nothing went to Radarr"
+    );
+
+    // Asked while the import is on its way: it goes through, then the profile change still goes,
+    // and the run closes imported with the cancel noted.
+    reset();
     let (first, _, _) = inserted_run(
         &st,
         &place,
         "0000000d",
         &downscale,
         frame.clone(),
-        Some("Film (2001) [x]-[SHH]"),
+        name,
         Some("SHH"),
         None,
     )
     .await;
-    singularr::processing::handback::pass(&deps, "tdarr")
-        .await
-        .unwrap();
-    let import = act_of(first.clone()).await;
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let import = run_of(first.clone()).await.act_id.unwrap();
     outbox.send(import).await.unwrap();
-    assert_eq!(
-        outbox::act(&st.pool, import).await.unwrap().unwrap().state,
-        "sent"
-    );
-    let (status, asked) = call(
-        &app,
-        "POST",
-        &format!("/api/v1/processing/runs/{first}/cancel"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{asked}");
+    assert_eq!(act_state(import).await, "sent");
+    let asked = cancel_run(&app, &first).await;
     assert_eq!(
         asked["state"],
         json!("handing_back"),
@@ -2422,63 +2628,136 @@ async fn a_cancel_during_the_hand_back_closes_the_run_once_its_act_settled() {
     );
     fake.arr.finish("imported");
     outbox.confirm(import, 1, 1).await.unwrap();
-    let run = wait_for(&st.pool, &first, "cancelled").await;
-    assert!(run.act_id.is_none());
-    singularr::processing::handback::pass(&deps, "tdarr")
-        .await
-        .unwrap();
-    assert!(
-        fake.arr.puts.lock().unwrap().is_empty(),
-        "no profile change after a cancel"
+    wait_act(&st.pool, import, "confirmed").await;
+    let run = run_of(first.clone()).await;
+    assert_eq!(
+        (run.state.as_str(), run.detail.as_deref(), run.act_id),
+        ("handing_back", Some(CANCEL_NOTE), None),
+        "the run says so while its profile change goes"
+    );
+    // The runs pass leaves it to its hand-back, which sends the profile change.
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let edit = run_of(first.clone()).await.act_id.unwrap();
+    assert_ne!(edit, import);
+    outbox.send(edit).await.unwrap();
+    assert_eq!(
+        fake.arr.puts.lock().unwrap().len(),
+        1,
+        "the profile change went"
+    );
+    outbox.confirm(edit, 1, 1).await.unwrap();
+    let run = wait_for(&st.pool, &first, "imported").await;
+    assert_eq!(run.detail.as_deref(), Some(CANCEL_NOTE));
+    let closed = closed_of(first.clone()).await;
+    assert_eq!(
+        (&closed["state"], &closed["detail"]),
+        (&json!("imported"), &json!(CANCEL_NOTE))
+    );
+    assert_eq!(
+        singularr::notify::model::event_of("processing_run_closed", &closed),
+        Some("processing.finished")
+    );
+    let (_, detail) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/processing/runs/{first}"),
+        None,
+    )
+    .await;
+    let after = &detail["controller"]["handback"]["after"];
+    assert_eq!(
+        (&after["done"], &after["state"]),
+        (&json!(true), &json!("confirmed")),
+        "{detail}"
     );
 
-    // The import confirmed, the profile change waiting to be sent: the cancel cancels it.
-    fake.arr.files.lock().unwrap().insert(MOVIE, source());
+    // Asked while the profile change waits to be sent: the change is left to go, and goes.
+    reset();
     let (second, _, _) = inserted_run(
         &st,
         &place,
         "0000000e",
         &downscale,
-        frame,
-        Some("Film (2001) [x]-[SHH]"),
+        frame.clone(),
+        name,
         Some("SHH"),
         None,
     )
     .await;
-    singularr::processing::handback::pass(&deps, "tdarr")
-        .await
-        .unwrap();
-    let import = act_of(second.clone()).await;
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let import = run_of(second.clone()).await.act_id.unwrap();
     outbox.send(import).await.unwrap();
     fake.arr.finish("imported");
     outbox.confirm(import, 1, 1).await.unwrap();
     wait_act(&st.pool, import, "confirmed").await;
-    singularr::processing::handback::pass(&deps, "tdarr")
-        .await
-        .unwrap();
-    let edit = act_of(second.clone()).await;
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let edit = run_of(second.clone()).await.act_id.unwrap();
     assert_ne!(edit, import);
+    assert_eq!(act_state(edit).await, "pending");
+    let asked = cancel_run(&app, &second).await;
     assert_eq!(
-        outbox::act(&st.pool, edit).await.unwrap().unwrap().state,
-        "pending"
+        (&asked["state"], &asked["detail"]),
+        (&json!("handing_back"), &json!(CANCEL_NOTE)),
+        "{asked}"
     );
-    let (status, canceled) = call(
-        &app,
-        "POST",
-        &format!("/api/v1/processing/runs/{second}/cancel"),
+    assert_eq!(
+        act_state(edit).await,
+        "pending",
+        "the profile change is not canceled"
+    );
+    outbox.send(edit).await.unwrap();
+    assert_eq!(
+        fake.arr.puts.lock().unwrap().len(),
+        2,
+        "the profile change went"
+    );
+    outbox.confirm(edit, 1, 1).await.unwrap();
+    let run = wait_for(&st.pool, &second, "imported").await;
+    assert_eq!(run.detail.as_deref(), Some(CANCEL_NOTE));
+
+    // Asked before the pass sends the profile change, no act of the run on its way: the run
+    // stays handing back with the cancel noted, and the next pass sends the change.
+    reset();
+    let (third, _, _) = inserted_run(
+        &st,
+        &place,
+        "0000000f",
+        &downscale,
+        frame,
+        name,
+        Some("SHH"),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{canceled}");
-    assert_eq!(canceled["state"], json!("cancelled"), "{canceled}");
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let import = run_of(third.clone()).await.act_id.unwrap();
+    outbox.send(import).await.unwrap();
+    fake.arr.finish("imported");
+    outbox.confirm(import, 1, 1).await.unwrap();
+    wait_act(&st.pool, import, "confirmed").await;
+    assert!(run_of(third.clone()).await.act_id.is_none());
+    let asked = cancel_run(&app, &third).await;
     assert_eq!(
-        outbox::act(&st.pool, edit).await.unwrap().unwrap().state,
-        "cancelled"
+        (&asked["state"], &asked["detail"], &asked["act"]),
+        (&json!("handing_back"), &json!(CANCEL_NOTE), &Value::Null),
+        "{asked}"
     );
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let edit = run_of(third.clone()).await.act_id.unwrap();
+    assert_ne!(edit, import);
     outbox.send(edit).await.unwrap();
-    assert!(
-        fake.arr.puts.lock().unwrap().is_empty(),
-        "nothing more goes to Radarr"
+    assert_eq!(
+        fake.arr.puts.lock().unwrap().len(),
+        3,
+        "the profile change went"
+    );
+    outbox.confirm(edit, 1, 1).await.unwrap();
+    let run = wait_for(&st.pool, &third, "imported").await;
+    assert_eq!(run.detail.as_deref(), Some(CANCEL_NOTE));
+    assert_eq!(
+        fake.arr.posts.lock().unwrap().len(),
+        3,
+        "one import for each run that went through"
     );
     t.drop_db().await;
 }

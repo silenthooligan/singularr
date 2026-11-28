@@ -120,7 +120,7 @@
       head: html`<div class="mq-row" style="margin-top:6px">${mark(r)}${r.title?.id ? html`<a class="mq-link" style="font-size:13px" href="${MQ.link(r.title.id)}">Open title</a>` : ''}</div>`,
       body: html`
         <div id="proc-stuck">${stuckNote(r)}</div>
-        ${r.detail ? html`<div style="margin-top:14px">${MQ.callout(r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note', r.detail, isOpen(r) ? 'info' : 'bad')}</div>` : ''}
+        ${r.detail ? html`<div style="margin-top:14px">${MQ.callout(r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note', r.detail, isOpen(r) || tone(r) === 'ok' ? 'info' : 'bad')}</div>` : ''}
         ${r.worker ? html`<h4>Progress</h4><div class="mq-stack">${raw(String(MQ.progress(r.worker.percent || 0, 'proc')).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}${MQ.kv([['Worker', MQ.join([r.worker.node, r.worker.kind], ' · ')], ['Speed', r.worker.fps ? `${Math.round(r.worker.fps)} fps` : ''], ['Time left', r.worker.eta], ['Status', r.worker.status]])}</div>` : ''}
         <h4>Run</h4>
         ${MQ.kv([
@@ -179,6 +179,8 @@
   /* The import of the output: the identity check's verdict, the file the import made, the quality profile after it. */
   const IDENTITY = { match: 'Same file', match_content: 'Same content', imported: 'Imported', unreadable: 'Not readable', size_changed: 'Size changed', another_file: 'Another file', no_file: 'No file', unverified: 'Not verified' };
   const stateMark = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
+  /* The profile change's end: done, failed, canceled, else on its way. */
+  const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark('Sent', 'proc'));
   function handbackBlock(h) {
     if (!h || (!h.identity && !h.import && !h.placed && !h.kept)) return '';
     const id = h.identity; const imp = h.import; const file = imp?.file; const after = h.after;
@@ -186,7 +188,7 @@
       ['Identity check', id ? html`${IDENTITY[id.verdict] || fmt.cap(id.verdict)}${id.detail ? html` <span class="muted">${id.detail}</span>` : ''}` : ''],
       ['File', imp ? (file ? html`${stateMark('Imported', 'ok')} <code>${file.name || ''}</code>${file.size ? html` <span class="muted">${fmt.size(file.size)}</span>` : ''}` : stateMark('Sent', 'proc')) : ''],
       ['Import mode', imp?.mode ? fmt.cap(imp.mode) : ''],
-      ['Quality profile', after ? html`${after.profile}${after.root ? html` <span class="muted">${after.root}</span>` : ''} ${after.done ? stateMark('Completed', 'ok') : stateMark('Sent', 'proc')}` : ''],
+      ['Quality profile', after ? html`${after.profile}${after.root ? html` <span class="muted">${after.root}</span>` : ''} ${afterMark(after)}` : ''],
       ['Placed', h.placed ? html`<code>${h.placed.path || ''}</code>` : ''],
       ['Kept in', h.kept?.folder ? html`<code>${h.kept.folder}</code>` : ''],
     ])}`;
@@ -203,14 +205,16 @@
       ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>Retry</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
   function controllerActions(el, run, d, opts) {
+    /* word: the toast's, or a function of the run as the answer gives it. */
     const again = async (path, word) => {
       const r = await MQ.send('POST', `/processing/runs/${encodeURIComponent(run.id)}/${path}`);
-      if (r.ok) { MQ.toast(word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
+      if (r.ok) { MQ.toast(typeof word === 'function' ? word(r.data || {}) : word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
       else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
     };
     const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', ['import', 'after', 'confirm'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
     const cancel = $('[data-cancel]', el);
-    if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', 'Canceled'); }));
+    /* A run that closes at once is Canceled; one whose act settles first, or whose import went through, goes on. */
+    if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', a => (a.state === 'cancelled' ? 'Canceled' : 'Cancel asked')); }));
   }
 
   /* ------------------------------------------------------------- the worker */

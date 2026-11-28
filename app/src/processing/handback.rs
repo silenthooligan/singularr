@@ -36,8 +36,11 @@
 //!   manager, whose own scan catches up.
 //! - **Close**: imported or placed, the closing event with the sizes, the times, the Tdarr jobs,
 //!   the name the output went under and the name the manager gave the file; the run folder and
-//!   Tdarr's record go with the close of part P4. A cancel asked meanwhile closes the run canceled
-//!   once its act settled; an act not sent yet is canceled, and nothing more goes out.
+//!   Tdarr's record go with the close of part P4. A cancel asked before the import went through
+//!   closes the run canceled once its act settled; an import not sent yet is canceled, and
+//!   nothing more goes out. Once the import went through (the file is the title's), a cancel
+//!   stops nothing: the profile change after it still goes, and the run closes imported with the
+//!   cancel noted ([`CANCEL_NOTE`]).
 //! - **Retry** of a failed hand-back hands the run back again without a new encode: the identity
 //!   check (with the output as recorded at its import when a move took it from the run folder)
 //!   and the import, or the profile change alone once the import was confirmed.
@@ -70,7 +73,7 @@ use singularr_core::flow::name::{
 };
 use singularr_core::flow::run::{Facts, Plan};
 use singularr_core::flow::{Flow, Group, Kind, To};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,6 +92,9 @@ pub const AFTER: &str = "after";
 pub const CONFIRM: &str = "confirm";
 /// The classes a retry hands back again.
 pub const RETRIED: [&str; 3] = [IMPORT, AFTER, CONFIRM];
+
+/// The note of a run whose cancel came once its import went through: it closes imported.
+pub const CANCEL_NOTE: &str = "Cancel asked after the import was sent";
 
 /// The identity check's verdicts. It passes on the first three; `unreadable` fails the hand-back
 /// for a retry; the rest refuse the run.
@@ -515,6 +521,23 @@ impl Handback {
     }
 }
 
+/// The run's import went through: a file of the title is the output (the import's confirmation,
+/// or the identity check finding it so). From then on a cancel stops nothing of its hand-back.
+pub async fn went_through(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    Ok(store::papers(pool, id)
+        .await?
+        .is_some_and(|p| Handback::of(p.handback.as_ref()).imported().is_some()))
+}
+
+/// The same in a transaction, the run's row locked first: an act that settles meanwhile has
+/// settled before this reads.
+pub async fn went_through_in(conn: &mut PgConnection, id: &str) -> Result<bool, sqlx::Error> {
+    store::run_for_update(&mut *conn, id).await?;
+    Ok(store::papers_in(conn, id)
+        .await?
+        .is_some_and(|p| Handback::of(p.handback.as_ref()).imported().is_some()))
+}
+
 /// The manager's ids the plan's frame names: `{integration, type, movie, file}` or
 /// `{integration, type, series, episode, file, season, episodes, episode_ids}`.
 struct Ids {
@@ -786,7 +809,8 @@ fn frame_of(plan: &Value) -> Value {
 /// Every run of this worker handing back, one step each: the identity check and the import, the
 /// profile change after it, a place's confirmation, the close. A run whose act is on its way waits
 /// for it; one whose act is unknown after its reads has it read once more. A cancel asked with no
-/// act on its way is the runs pass's (`runs::follow` closes it). Answers how many moved.
+/// act on its way is the runs pass's (`runs::follow` closes it), unless the run's import went
+/// through: its hand-back goes on to its close. Answers how many moved.
 pub async fn pass(deps: &RunsDeps, worker: &str) -> Result<usize, String> {
     let mut moved = 0;
     for run in store::controller_open(&deps.pool).await.map_err(db)? {
@@ -795,7 +819,11 @@ pub async fn pass(deps: &RunsDeps, worker: &str) -> Result<usize, String> {
         }
         let r = match (run.act_id, run.cancel_asked_at) {
             (Some(act), _) => read_again(deps, &run, act).await,
-            (None, Some(_)) => continue,
+            (None, Some(_)) => match went_through(&deps.pool, &run.id).await {
+                Ok(true) => hand_back(deps, &run).await,
+                Ok(false) => continue,
+                Err(e) => Err(db(e)),
+            },
             (None, None) => hand_back(deps, &run).await,
         };
         match r {
@@ -1187,7 +1215,10 @@ fn edit_act(run: &Run, ids: &Ids, profile: &str, root: Option<&str>) -> NewAct {
     }
 }
 
-/// After a confirmed import: the profile change when the flow asks for one, else the close.
+/// After a confirmed import: the profile change when the flow asks for one, else the close. A
+/// cancel asked meanwhile stops neither (the import went through), but a profile change that
+/// cannot go, for want of write access, is not waited for then: the run closes imported, the
+/// cancel noted.
 async fn after_import(
     deps: &RunsDeps,
     run: &Run,
@@ -1200,7 +1231,9 @@ async fn after_import(
             .as_ref()
             .is_some_and(|a| a["done"] == json!(true))
     });
-    let Some(profile) = pending else {
+    let canceled = run.cancel_asked_at.is_some();
+    let held = pending.is_some() && !deps.engines.access.allows(&ids.manager, EDIT);
+    let Some(profile) = pending.filter(|_| !(held && canceled)) else {
         let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
         store::set_handback(tx.conn(), &run.id, &p.hb.value())
             .await
@@ -1216,7 +1249,7 @@ async fn after_import(
         .controller()
         .await
         .and_then(|c| c.profile_roots.get(&profile).cloned());
-    if !deps.engines.access.allows(&ids.manager, EDIT) {
+    if held {
         save(
             deps,
             run,
@@ -1247,7 +1280,8 @@ async fn after_import(
     store::set_handback(tx.conn(), &run.id, &p.hb.value())
         .await
         .map_err(db)?;
-    store::note_run(tx.conn(), &run.id, None)
+    // A cancel asked: the run says so while its profile change goes.
+    store::note_run(tx.conn(), &run.id, canceled.then_some(CANCEL_NOTE))
         .await
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
@@ -1287,7 +1321,8 @@ fn closing(run: &Run, hb: &Handback, plan: Option<&Plan>, jobs: &[String]) -> Va
 }
 
 /// Close a run that handed back, in the caller's transaction: imported or placed, its closing
-/// event, and the sweep told to remove its folder and Tdarr's record now.
+/// event, and the sweep told to remove its folder and Tdarr's record now. An import that went
+/// through closes imported whatever cancel was asked meanwhile: the cancel is noted on the run.
 async fn close_in(
     tx: &mut JournalTx,
     run: &Run,
@@ -1295,7 +1330,11 @@ async fn close_in(
     hb: &Handback,
     plan: Option<&Plan>,
 ) -> Result<(), sqlx::Error> {
-    if let Some(c) = store::move_run(tx.conn(), &run.id, &[HANDING_BACK], to, None).await? {
+    let asked = store::run_for_update(tx.conn(), &run.id)
+        .await?
+        .is_some_and(|r| r.cancel_asked_at.is_some());
+    let note = (asked && to == IMPORTED).then_some(CANCEL_NOTE);
+    if let Some(c) = store::move_run(tx.conn(), &run.id, &[HANDING_BACK], to, note).await? {
         let jobs = store::run_jobs(tx.conn(), &run.id).await?;
         tx.append_one(run_event(CLOSED, &c, "sync", closing(&c, hb, plan, &jobs)))
             .await?;
@@ -1495,13 +1534,14 @@ fn no(error: &str, class: &str) -> Delivered {
 pub const OUT_OF_BOUNDS: &str = "outside";
 
 impl HandbackActs {
-    /// The run an act names, held to its bounds: open, handing back, this act its own, no cancel
-    /// asked (a cancel asked sends nothing more).
+    /// The run an act names, held to its bounds: open, handing back, this act its own, and for an
+    /// import no cancel asked (a cancel asked sends no import). A profile change follows an import
+    /// that went through, so a cancel does not stop it.
     async fn run_of(&self, act: &Act) -> Result<Run, Delivered> {
         let id = act.request["run"].as_str().unwrap_or_default();
         match store::one(&self.pool, id).await {
             Ok(Some(r)) if r.controller && r.state == HANDING_BACK && r.act_id == Some(act.id) => {
-                if r.cancel_asked_at.is_some() {
+                if r.cancel_asked_at.is_some() && act.action != EDIT {
                     Err(no("Canceled", CANCELLED))
                 } else {
                     Ok(r)
@@ -1906,8 +1946,9 @@ pub fn label(act: &Act) -> String {
 /// file and closes the run imported, or leaves the profile change to the next pass; a profile
 /// change confirmed closes it; an import failed because the title's file changed while it waited
 /// refuses the run; any other failure fails the run's hand-back for a retry. A cancel asked
-/// meanwhile closes the run canceled once its act settled, whatever the act's end: nothing more
-/// goes out.
+/// before the import went through closes the run canceled once its act settled: nothing more goes
+/// out. A cancel asked once it went through stops nothing: the profile change still goes, and the
+/// run closes imported whatever that change's end, the cancel noted ([`CANCEL_NOTE`]).
 pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {
     let Some(id) = act.request["run"].as_str() else {
         return Ok(());
@@ -1946,8 +1987,17 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
             hb.import = Some(json!({"act": act.id, "file": found.get("file")}));
         }
     }
+    // The profile change's end, for the run's page: confirmed, failed or canceled.
+    if act.action == EDIT
+        && let Some(a) = hb.after.as_mut()
+    {
+        a["state"] = json!(act.state);
+    }
     store::set_handback(tx.conn(), id, &hb.value()).await?;
-    if run.cancel_asked_at.is_some() {
+    let canceled = run.cancel_asked_at.is_some();
+    // A cancel asked before the import went through closes the run canceled once its act
+    // settled: nothing more goes out. Once the import went through it stops nothing.
+    if canceled && hb.imported().is_none() {
         if let Some(c) =
             store::move_run(tx.conn(), id, &[HANDING_BACK], RUN_CANCELLED, None).await?
         {
@@ -1962,6 +2012,11 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
             store::sweep_soon(tx.conn(), id).await?;
         }
         return Ok(());
+    }
+    if !confirmed && canceled {
+        // The profile change after an import that went through did not take place: the run
+        // closes imported all the same, the cancel noted, the change's end on its page.
+        return close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await;
     }
     if !confirmed {
         // The title's file changed while the import waited: refused, nothing imported.
@@ -1988,13 +2043,17 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
         return close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await;
     }
     // The import confirmed. The profile change after it is the next pass's: it reads the
-    // profile's root folder from the controller file.
+    // profile's root folder from the controller file. It goes whatever cancel was asked; the run
+    // says so meanwhile.
     let ids = Ids::of(&p.plan.as_ref().map(frame_of).unwrap_or(Value::Null));
     let after = match (&plan, &ids) {
         (Some(plan), Some(ids)) => after_profile(plan, ids).is_some(),
         _ => false,
     };
     if after {
+        if canceled {
+            store::note_run(tx.conn(), id, Some(CANCEL_NOTE)).await?;
+        }
         return Ok(());
     }
     close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await
