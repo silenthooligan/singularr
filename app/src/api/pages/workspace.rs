@@ -171,11 +171,12 @@ pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
         .collect())
 }
 
-/// What else needs the owner's look: the processing runs of [`run_attention`] and the acts of
-/// [`crate::api::acts::attention`].
+/// What else needs the owner's look: the processing runs of [`run_attention`], the acts of
+/// [`crate::api::acts::attention`] and the flows of [`crate::api::processing_flows::attention`].
 pub async fn more_attention(state: &AppState) -> AppResult<Vec<Attention>> {
     let mut out = run_attention(state).await?;
     out.extend(crate::api::acts::attention(state).await?);
+    out.extend(crate::api::processing_flows::attention(state).await?);
     Ok(out)
 }
 

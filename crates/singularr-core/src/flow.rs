@@ -7,7 +7,7 @@
 //! at save. [`Flow::resolve`] gives the settings one file gets by its height and kind, and
 //! [`words::settings`] says them in words, one per key, for the pages and for the parity with
 //! the worker flows a flow replaces. [`Flow::steps_hash`] names the order and kinds of the
-//! steps and the verify step's health check: the Tdarr graph of a toolkit flow depends on
+//! steps, and whether the node places the output: the Tdarr graph of a toolkit flow depends on
 //! nothing else. [`compile`] writes the Tdarr flow and libraries.
 //!
 //! A flow's text is held to how deep a flow nests before a parser reads it, and its conditions
@@ -21,6 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod compare;
 pub mod compile;
 mod condition;
 pub mod words;
@@ -356,7 +357,7 @@ pub enum Step {
     Verify(Verify),
 }
 
-/// The kind of a step a run goes through: the catalog's, and the two the compiler adds.
+/// The kind of a step a run goes through: the catalog's, and the three the compiler adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
@@ -369,8 +370,12 @@ pub enum StepKind {
     /// The compiler's: video, audio, subtitles, chapters and attachments into one file.
     Join,
     Verify,
-    /// The compiler's: the output becomes Tdarr's working file.
+    /// The compiler's: the output is left in the run folder and named in `result.json`.
     Result,
+    /// The compiler's, after Result when the node places the output (`to = in_place` or
+    /// `folder`): the output in the library file's place or in the folder, the source to the
+    /// recycle folder.
+    Place,
 }
 
 impl StepKind {
@@ -386,6 +391,7 @@ impl StepKind {
             StepKind::Join => "join",
             StepKind::Verify => "verify",
             StepKind::Result => "result",
+            StepKind::Place => "place",
         }
     }
 
@@ -401,6 +407,7 @@ impl StepKind {
             StepKind::Join => "Join",
             StepKind::Verify => "Verify",
             StepKind::Result => "Result",
+            StepKind::Place => "Place",
         }
     }
 
@@ -915,7 +922,7 @@ impl<'de> Deserialize<'de> for TextTracks {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verify {
-    /// Tdarr's health check of the output.
+    /// The health check of the output, which the toolkit runs: no node of Tdarr's graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
     /// How far the output's audio and video tracks may differ in length.
@@ -1430,8 +1437,14 @@ impl Flow {
         video && audio
     }
 
+    /// The node places the output itself: in the library file's place, or in a folder.
+    pub fn places(&self) -> bool {
+        matches!(self.output.to, To::InPlace | To::Folder)
+    }
+
     /// The steps a run goes through: the flow's own, with `join` right after the last step that
-    /// makes video, audio or subtitles when video and audio are made apart, then `result`.
+    /// makes video, audio or subtitles when video and audio are made apart, then `result`, then
+    /// `place` when the node places the output. They count from 0.
     pub fn run_steps(&self) -> Vec<RunStep> {
         let mut kinds: Vec<(StepKind, Option<usize>)> = self
             .steps
@@ -1447,6 +1460,9 @@ impl Flow {
             kinds.insert(at, (StepKind::Join, None));
         }
         kinds.push((StepKind::Result, None));
+        if self.places() {
+            kinds.push((StepKind::Place, None));
+        }
         kinds
             .into_iter()
             .enumerate()
@@ -1454,24 +1470,16 @@ impl Flow {
             .collect()
     }
 
-    /// What the flow's Tdarr graph depends on, hashed: the order and kinds of its steps and its
-    /// verify step's health check. Eight hex digits (FNV-1a, a change marker and not a seal). A
-    /// change of any other setting leaves it as it is.
+    /// What the flow's Tdarr graph depends on, hashed: the order and kinds of its steps, and
+    /// `place` after them when the node places the output (the graph's `join` and `result` follow
+    /// from the kinds). Eight hex digits (FNV-1a, a change marker and not a seal). A change of any
+    /// setting leaves it as it is, the verify step's health check too: the toolkit runs it.
     pub fn steps_hash(&self) -> String {
-        let kinds = self
-            .steps
-            .iter()
-            .map(|s| s.kind().id())
-            .collect::<Vec<_>>()
-            .join(",");
-        let health = self
-            .verify()
-            .and_then(|v| v.health)
-            .map_or("none", Health::id);
-        format!(
-            "{:08x}",
-            fnv1a(format!("{kinds};health={health}").as_bytes())
-        )
+        let mut kinds: Vec<&str> = self.steps.iter().map(|s| s.kind().id()).collect();
+        if self.places() {
+            kinds.push(StepKind::Place.id());
+        }
+        format!("{:08x}", fnv1a(kinds.join(",").as_bytes()))
     }
 
     /// The flow's verify step, when it has one.

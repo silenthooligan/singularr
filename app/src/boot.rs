@@ -318,6 +318,7 @@ async fn serve_owner() -> Result<(), String> {
         jitter: config.sync.jitter,
         settings: settings.clone(),
         policy: active.clone(),
+        flows: config.flows_path.clone(),
     });
     // The location database the statistics place addresses with, whether or not the sync runs,
     // once a media server or a play history gives plays to locate. A job of the runtime (below).

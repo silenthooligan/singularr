@@ -287,6 +287,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
     ("processing_flow_saved", "flow.saved"),
+    ("processing_flow_applied", "flow.applied"),
+    ("processing_flow_apply_failed", "flow.failed"),
+    ("processing_flow_in_tdarr", "flow.worker"),
+    ("processing_flow_removed", "flow.removed"),
     ("policy_loaded", "policy.changed"),
     ("policy_model_saved", "policy.saved"),
     ("key_created", "key.created"),
@@ -756,6 +760,57 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 Some(v) => format!("Flow {name} {how}, version {v}"),
                 None => format!("Flow {name} {how}"),
             }
+        }
+        // A flow's documents written to its worker: an apply of its version, or a restore of the
+        // documents last applied.
+        "processing_flow_applied" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let worker = text(b, "service")
+                .map(|s| names.integration(s))
+                .unwrap_or_else(|| "the worker".to_string());
+            match (text(b, "kind"), int(b, "version")) {
+                (Some("restore"), _) => format!("Flow {name} restored in {worker}"),
+                (_, Some(v)) => format!("Flow {name} applied to {worker}, version {v}"),
+                _ => format!("Flow {name} applied to {worker}"),
+            }
+        }
+        "processing_flow_apply_failed" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let what = if text(b, "kind") == Some("restore") {
+                "Restore"
+            } else {
+                "Apply"
+            };
+            match text(b, "reason") {
+                Some(reason) => format!("{what} of {name} failed: {reason}"),
+                None => format!("{what} of {name} failed"),
+            }
+        }
+        // What the setup pass found of a flow in its worker, since it last looked.
+        "processing_flow_in_tdarr" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let worker = text(b, "service")
+                .map(|s| names.integration(s))
+                .unwrap_or_else(|| "the worker".to_string());
+            // An apply that failed since the last look explains what the pass found: it is named,
+            // and the change is not put down to Tdarr.
+            match (text(b, "to"), int(b, "apply")) {
+                (Some("degraded"), Some(n)) => {
+                    format!("Flow {name} not as applied in {worker}: apply {n} failed")
+                }
+                (Some("missing"), Some(n)) => {
+                    format!("Flow {name} missing in {worker}: apply {n} failed")
+                }
+                (Some("degraded"), None) => format!("Flow {name} changed in {worker}"),
+                (Some("missing"), None) => format!("Flow {name} missing in {worker}"),
+                (Some("available"), _) => format!("Flow {name} as applied in {worker}"),
+                _ => format!("Flow {name} not read in {worker}"),
+            }
+        }
+        // A flow removed: no longer in force; its documents leave its worker.
+        "processing_flow_removed" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            format!("Flow {name} deleted")
         }
         // A change the owner made to a worker service.
         "processing_worker_changed" => {

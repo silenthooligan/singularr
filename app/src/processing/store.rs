@@ -970,18 +970,47 @@ const FLOW: &str = "SELECT f.key, f.name, f.current_version, f.source, f.created
      FROM processing_flows f
      JOIN processing_flow_versions v ON v.key = f.key AND v.version = f.current_version";
 
-/// Every flow with its current version, by key.
+/// Every flow with its current version, by key. A flow removed is not one of them.
 pub async fn flows(pool: &PgPool) -> Result<Vec<FlowRow>, sqlx::Error> {
-    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!("{FLOW} ORDER BY f.key")))
-        .fetch_all(pool)
-        .await
+    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!(
+        "{FLOW} WHERE f.removed_at IS NULL ORDER BY f.key"
+    )))
+    .fetch_all(pool)
+    .await
 }
 
-/// One flow with its current version.
+/// One flow with its current version. `None` for a flow removed.
 pub async fn flow(pool: &PgPool, key: &str) -> Result<Option<FlowRow>, sqlx::Error> {
-    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!("{FLOW} WHERE f.key = $1")))
-        .bind(key)
-        .fetch_optional(pool)
+    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!(
+        "{FLOW} WHERE f.key = $1 AND f.removed_at IS NULL"
+    )))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Mark a flow removed, by whom: it is no longer in force; its versions and applies are kept. A
+/// save of the key brings it back. `false` for a flow there is none of, or removed already.
+pub async fn remove_flow(
+    conn: &mut PgConnection,
+    key: &str,
+    by: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_flows SET removed_at = now(), removed_by = $2, updated_at = now()
+         WHERE key = $1 AND removed_at IS NULL",
+    )
+    .bind(key)
+    .bind(by)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// The keys of the flows marked removed.
+pub async fn removed_flows(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT key FROM processing_flows WHERE removed_at IS NOT NULL ORDER BY key")
+        .fetch_all(pool)
         .await
 }
 
@@ -1023,7 +1052,7 @@ pub async fn save_flow(
          VALUES ($1, $2, 1, $3)
          ON CONFLICT (key) DO UPDATE
          SET name = EXCLUDED.name, current_version = processing_flows.current_version + 1,
-             source = EXCLUDED.source, updated_at = now()
+             source = EXCLUDED.source, updated_at = now(), removed_at = NULL, removed_by = NULL
          RETURNING current_version",
     )
     .bind(key)
@@ -1045,24 +1074,261 @@ pub async fn save_flow(
     Ok(version)
 }
 
-/// What was last written to a Tdarr for a flow.
+/// One apply of a flow to a Tdarr, or a restore: the documents written, their hash, its acts.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct FlowApply {
+    pub id: i64,
     pub key: String,
     pub version: i32,
     pub integration: String,
+    /// The Tdarr flow written.
+    pub flow: serde_json::Value,
+    /// The libraries written: `[{root, id, document}]`.
+    pub libraries: serde_json::Value,
     pub hash: String,
+    /// The first of its acts: the flow's write.
     pub act_id: Option<i64>,
     pub applied_at: DateTime<Utc>,
     pub applied_by: String,
+    /// `apply` or `restore`.
+    pub kind: String,
+    /// `pending` while its acts are on their way, `applied`, `failed`.
+    pub state: String,
+    pub acts: Vec<i64>,
+    pub confirmed: Vec<i64>,
+    /// The libraries it removed: of a root the flow no longer serves.
+    pub removed: Vec<String>,
+    pub settled_at: Option<DateTime<Utc>>,
+    /// Why it failed: `{act, label, reason}`, the act left out when another change of one of
+    /// its libraries held it.
+    pub failure: Option<serde_json::Value>,
 }
 
-/// The last apply of each flow that was applied.
+const APPLY_COLUMNS: &str = "id, key, version, integration, flow, libraries, hash, act_id,
+        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure";
+
+const APPLY: &str = "SELECT id, key, version, integration, flow, libraries, hash, act_id,
+        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure
+     FROM processing_flow_applies";
+
+/// The last apply of each flow that went through.
 pub async fn last_applies(pool: &PgPool) -> Result<Vec<FlowApply>, sqlx::Error> {
-    sqlx::query_as::<_, FlowApply>(
-        "SELECT DISTINCT ON (key) key, version, integration, hash, act_id, applied_at, applied_by
-         FROM processing_flow_applies ORDER BY key, applied_at DESC, id DESC",
-    )
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT ON (key) * FROM ({APPLY} WHERE state = 'applied') a
+         ORDER BY key, applied_at DESC, id DESC"
+    )))
     .fetch_all(pool)
+    .await
+}
+
+/// The last apply of a flow that went through.
+pub async fn last_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND state = 'applied' ORDER BY applied_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The apply of a flow whose acts are on their way, when there is one.
+pub async fn open_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND state = 'pending' ORDER BY applied_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One apply by its id.
+pub async fn apply_by_id(pool: &PgPool, id: i64) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!("{APPLY} WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// One apply by its id, its row held until the transaction ends: two acts of it that settle at
+/// once change it one after the other.
+pub async fn apply_for_update(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The last apply of a flow to a worker that failed, settled after `since` when given.
+pub async fn last_failed_apply(
+    pool: &PgPool,
+    key: &str,
+    integration: &str,
+    since: Option<DateTime<Utc>>,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND integration = $2 AND state = 'failed'
+             AND ($3::timestamptz IS NULL OR settled_at > $3)
+         ORDER BY settled_at DESC NULLS LAST, id DESC LIMIT 1"
+    )))
+    .bind(key)
+    .bind(integration)
+    .bind(since)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether any apply of a flow was made to a worker, whatever became of it.
+pub async fn ever_applied(
+    pool: &PgPool,
+    key: &str,
+    integration: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM processing_flow_applies WHERE key = $1 AND integration = $2)",
+    )
+    .bind(key)
+    .bind(integration)
+    .fetch_one(pool)
+    .await
+}
+
+/// One of Singularr's libraries in a worker as the last apply that went through wrote it.
+pub async fn written_library(
+    pool: &PgPool,
+    integration: &str,
+    id: &str,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    let found: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT e -> 'document'
+         FROM processing_flow_applies a, jsonb_array_elements(a.libraries) e
+         WHERE a.state = 'applied' AND a.integration = $1 AND e ->> 'id' = $2
+         ORDER BY a.applied_at DESC, a.id DESC LIMIT 1",
+    )
+    .bind(integration)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.flatten())
+}
+
+/// An apply about to be written, before its acts.
+pub struct NewApply<'a> {
+    pub key: &'a str,
+    pub version: i32,
+    pub integration: &'a str,
+    pub flow: &'a serde_json::Value,
+    pub libraries: &'a serde_json::Value,
+    pub hash: &'a str,
+    pub by: &'a str,
+    /// `apply` or `restore`.
+    pub kind: &'a str,
+    pub removed: &'a [String],
+}
+
+/// Write an apply as `pending`, in the transaction that enqueues its acts. Answers its id.
+pub async fn insert_apply(conn: &mut PgConnection, a: &NewApply<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO processing_flow_applies
+             (key, version, integration, flow, libraries, hash, applied_by, kind, state, removed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
+         RETURNING id",
+    )
+    .bind(a.key)
+    .bind(a.version)
+    .bind(a.integration)
+    .bind(Json(a.flow))
+    .bind(Json(a.libraries))
+    .bind(a.hash)
+    .bind(a.by)
+    .bind(a.kind)
+    .bind(a.removed)
+    .fetch_one(conn)
+    .await
+}
+
+/// Acts named among an apply's after the first: its libraries' writes and removals, enqueued
+/// once its flow's write was confirmed.
+pub async fn add_apply_acts(
+    conn: &mut PgConnection,
+    id: i64,
+    acts: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_flow_applies SET acts = acts || $2::bigint[] WHERE id = $1")
+        .bind(id)
+        .bind(acts)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A pending apply failed with no act of its own failing (`failure` says why). Answers the apply
+/// after, `None` for one that was not pending.
+pub async fn fail_apply(
+    conn: &mut PgConnection,
+    id: i64,
+    failure: &serde_json::Value,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "UPDATE processing_flow_applies SET state = 'failed', settled_at = now(), failure = $2
+         WHERE id = $1 AND state = 'pending'
+         RETURNING {APPLY_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(Json(failure))
+    .fetch_optional(conn)
+    .await
+}
+
+/// The acts of an apply, in the order they were enqueued: the first is the flow's write.
+pub async fn set_apply_acts(
+    conn: &mut PgConnection,
+    id: i64,
+    acts: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_flow_applies SET acts = $2, act_id = ($2::bigint[])[1] WHERE id = $1",
+    )
+    .bind(id)
+    .bind(acts)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// One act of a pending apply settled: confirmed, or failed or cancelled (`failure` says why).
+/// The apply is `applied` once every one of its acts is confirmed, `failed` the moment one is
+/// not. Answers the apply as it is after, when it moved: `None` for an apply that was not pending
+/// or holds no such act.
+pub async fn apply_act_settled(
+    conn: &mut PgConnection,
+    id: i64,
+    act: i64,
+    confirmed: bool,
+    failure: Option<&serde_json::Value>,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    // The update's own answer: a statement that read the table after it would not see it.
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "UPDATE processing_flow_applies
+         SET confirmed = CASE WHEN $3 AND NOT ($2 = ANY (confirmed))
+                              THEN array_append(confirmed, $2) ELSE confirmed END,
+             state = CASE WHEN NOT $3 THEN 'failed'
+                          WHEN acts <@ array_append(confirmed, $2) THEN 'applied'
+                          ELSE state END,
+             settled_at = CASE WHEN NOT $3 OR acts <@ array_append(confirmed, $2)
+                               THEN now() ELSE settled_at END,
+             failure = CASE WHEN NOT $3 THEN $4 ELSE failure END
+         WHERE id = $1 AND state = 'pending' AND $2 = ANY (acts)
+         RETURNING {APPLY_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(act)
+    .bind(confirmed)
+    .bind(failure.map(Json))
+    .fetch_optional(conn)
     .await
 }

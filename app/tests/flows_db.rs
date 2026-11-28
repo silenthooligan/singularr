@@ -355,7 +355,7 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
     assert_eq!(hevc["applies"], "video h264");
     assert_eq!(hevc["steps"], json!(["Video", "Audio", "Verify"]));
     assert_eq!(hevc["roots"], json!(["media", "lib"]));
-    assert_eq!(hevc["tdarr"], "notApplied");
+    assert_eq!(hevc["tdarr"], "missing");
     assert_eq!(all[1]["roots"], json!(["media"]));
 
     // One flow: its steps as cards with their settings, the settings some files take apart.
@@ -437,11 +437,15 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tdarr}");
-    assert_eq!(tdarr["state"], "notApplied");
+    // Never applied, and no Tdarr to write to.
+    assert_eq!(tdarr["state"], "missing");
     assert_eq!(
-        tdarr["apply"],
-        json!({"enabled": false, "reason": "Needs write access to Tdarr"})
+        (&tdarr["apply"]["enabled"], &tdarr["apply"]["reason"]),
+        (&json!(false), &json!("Needs a Tdarr integration"))
     );
+    assert_eq!(tdarr["apply"]["needed"], true);
+    assert_eq!(tdarr["restore"]["enabled"], false);
+    assert_eq!(tdarr["open"], Value::Null);
     assert_eq!(tdarr["written"]["flow"]["_id"], "singularr-convert-hevc");
     assert_eq!(
         tdarr["written"]["libraries"][1]["library"]["folder"],

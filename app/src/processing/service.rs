@@ -363,6 +363,8 @@ pub struct Passed {
     /// A whole read that could not read what only a whole read reads, the service's own
     /// configuration: it does not stand, and the next pass makes it again.
     pub again: bool,
+    /// The pass read the worker's libraries and flows: a whole read's, or a start's first pass.
+    pub setup: bool,
     /// The runs this pass saw close: stored open, listed closed ([`journal_closed`]).
     pub closed: Vec<Run>,
 }
@@ -484,11 +486,15 @@ pub async fn pass(
     // read.
     let mut unread: Vec<String> = Vec::new();
     let mut again = false;
-    if (read == Read::Whole || processor.setup().is_none())
-        && let Err(e) = processor.read_setup().await
-    {
-        again = true;
-        unread.push(format!("Libraries and flows not read: {e}"));
+    let mut setup = false;
+    if read == Read::Whole || processor.setup().is_none() {
+        match processor.read_setup().await {
+            Ok(()) => setup = processor.setup().is_some(),
+            Err(e) => {
+                again = true;
+                unread.push(format!("Libraries and flows not read: {e}"));
+            }
+        }
     }
     if let Err(e) = processor.read_totals().await {
         unread.push(format!("Totals not read: {e}"));
@@ -643,6 +649,7 @@ pub async fn pass(
         detail,
         unread,
         again,
+        setup,
         closed,
     })
 }
@@ -772,6 +779,9 @@ pub struct ProcessingDeps {
     pub settings: Arc<Settings>,
     /// The policy in force: the traits a processing rule can name.
     pub policy: crate::policy::PolicyHandle,
+    /// The processing controller's flows folder (`SINGULARR_FLOWS`): the flows in force the
+    /// setup pass compares with what Tdarr holds.
+    pub flows: Option<String>,
 }
 
 /// How often a service's open runs are looked at for ones that went stuck: after a pass, when the
@@ -1020,6 +1030,37 @@ impl Handler for ProcessingJob {
             // A whole read stands only when it read what only a whole read reads.
             if read == Read::Whole && !p.again {
                 markers.push(WHOLE_AT);
+            }
+            // The controller's flows against what Tdarr holds, as its setup was just read: after
+            // a whole read, and after a start's first pass. The flows removed carry on leaving it.
+            if p.setup {
+                if let Err(e) = super::controller::look(
+                    &deps.pool,
+                    &fenced.journal,
+                    &deps.settings,
+                    deps.flows.as_deref(),
+                    &processor,
+                )
+                .await
+                {
+                    tracing::warn!(service = %id, error = %e, "the controller's flows were not compared with the worker");
+                }
+                match super::controller::carry_removals(
+                    &deps.pool,
+                    &fenced.journal,
+                    &deps.engines,
+                    &processor,
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(service = %id, acts = n, "the removal of flows went on in the worker")
+                    }
+                    Err(e) => {
+                        tracing::warn!(service = %id, error = %e, "the removal of flows did not go on: the next pass tries again")
+                    }
+                }
             }
             if !stands(stuck_at, STUCK_LOOK_EVERY) {
                 match journal_stuck(&fenced, &processor).await {

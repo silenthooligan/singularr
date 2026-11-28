@@ -189,7 +189,8 @@ impl ActView {
 /// The acts that need the owner's look, as items of the attention list. An unconfirmed act is
 /// `warn`: its item names the act for the control that marks it not sent. A send a person asked
 /// for that failed after its dialog closed is `bad` for seven days: it failed after the route's
-/// wait.
+/// wait. An act of an apply that sent nothing because another act of it failed is not one: the
+/// apply's failure says it.
 pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
     let since = Utc::now() - chrono::Duration::days(LOOK_DAYS);
     let acts =
@@ -198,6 +199,7 @@ pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
     let outbox = state.outbox();
     Ok(acts
         .iter()
+        .filter(|a| a.error_class.as_deref() != Some(crate::processing::controller_acts::STOPPED))
         .map(|a| {
             let name = state
                 .config

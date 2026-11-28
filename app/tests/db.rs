@@ -4512,6 +4512,7 @@ async fn start_jobs_with(st: &AppState, sync: Option<Arc<lifecycle_sync::SyncJob
                     jitter: st.config.sync.jitter,
                     settings: st.settings.clone(),
                     policy: st.policy.clone(),
+                    flows: st.config.flows_path.clone(),
                 }),
             sync,
             intents: request_rules(),
@@ -11330,7 +11331,13 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 {"id": "requeue", "label": "Requeue a file", "access": "read"},
                 {"id": "scan", "label": "Scan a library", "access": "read"},
                 {"id": "watch", "label": "Switch folder watching", "access": "read"},
-                {"id": "flow", "label": "Assign a flow to a library", "access": "read"}
+                {"id": "flow", "label": "Assign a flow to a library", "access": "read"},
+                {"id": "flow-write", "label": "Write Singularr's flows", "access": "read"},
+                {"id": "library-write", "label": "Write Singularr's libraries", "access": "read"},
+                {"id": "flow-remove", "label": "Remove Singularr's flows", "access": "read"},
+                {"id": "library-remove", "label": "Remove Singularr's libraries", "access": "read"},
+                {"id": "enqueue", "label": "Queue files in Singularr's libraries", "access": "read"},
+                {"id": "record-remove", "label": "Clear file records in Singularr's libraries", "access": "read"}
             ])
         )
     );
@@ -16046,7 +16053,8 @@ async fn the_worker_page_and_the_rules_routes_answer() {
     let page = get_ok(&app, "/api/v1/processing/workers/tdarr").await;
     assert_eq!(page["access"], "read");
     let actions = page["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 7, "{actions:?}");
+    // The worker's own seven and the processing controller's six.
+    assert_eq!(actions.len(), 13, "{actions:?}");
     assert!(actions.iter().all(|a| a["access"] == "read"));
     assert_eq!(page["service"]["id"], "tdarr");
     assert_eq!(

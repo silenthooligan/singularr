@@ -1,7 +1,8 @@
 /* Processing: the processing services on one page. Runs (as Activity shows them), Flows (the
    processing controller's flows as one table, each opening its page: what it applies to, its steps
    as cards with their settings, its output, the flow in Tdarr, the parity with the worker flows it
-   replaces, its versions; below the table each worker flow as a card), Worker
+   replaces, its versions, its state there with the difference, Apply, Restore and Open in Tdarr; below the
+   table each worker flow as a card), Worker
    (nodes with their limits, what each worker is on, the queue, the server's resources and
    history), Libraries (each with its folder, its flow and folder watching) and Rules (Singularr's
    own processing rules, each with its log). A control that changes a service is drawn as one
@@ -53,8 +54,9 @@
   const conditionChips = (c, ws) => FIELDS.map(f => [f, get(c || {}, f)]).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length));
 
   /* ------------------------------------------------- the controller's flows */
-  /* Tdarr's state of a flow, in the status words: not written there, written as it is, changed there since. */
-  const TDARR = { notApplied: ['Missing', 'mute'], applied: ['Available', 'ok'], changed: ['Degraded', 'warn'] };
+  /* Tdarr's state of a flow, in the status words: never applied or gone from Tdarr, as applied, changed there
+     since, not read. */
+  const TDARR = { missing: ['Missing', 'mute'], available: ['Available', 'ok'], degraded: ['Degraded', 'warn'], unknown: ['Offline', 'mute'] };
   const tdarrState = s => { const w = TDARR[s] || [fmt.cap(s || ''), 'mute']; return html`<span class="mq-state" data-tone="${w[1]}"><span class="mq-dot"></span>${w[0]}</span>`; };
   /* The labels of a setting's key: `clean.quality` is Clean, quality. */
   const FIELD = {
@@ -76,6 +78,16 @@
   const flowsRecord = () => (MQ.live ? MQ.api('/processing/flows') : MQ.maybe('processing-flows.json'));
   const flowRecord = (key, part, sample) => (MQ.live ? MQ.api(`/processing/flows/${encodeURIComponent(key)}${part}`) : MQ.maybe(sample));
   const json = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
+  /* One value of a document in a difference: text as it is, anything else as JSON. */
+  const docValue = v => (v == null ? html`<span class="faint">Not set</span>` : html`<code>${typeof v === 'string' ? v : JSON.stringify(v)}</code>`);
+  /* A flow's documents in Tdarr against what is written, each with its badge and its changed fields. A field only
+     Tdarr holds changes nothing written: it reads dim. */
+  const docDiffs = (docs, worker) => (docs || []).map(d => {
+    const badge = !d.inTdarr ? ['Missing', 'warn'] : !d.written ? ['Not written', 'warn'] : d.counted ? [MQ.plural(d.counted, 'difference'), 'warn'] : ['No differences', 'ok'];
+    return html`<details class="pr-parity"${raw(d.counted ? ' open' : '')}><summary><code class="mq-proc-id">${d.id}</code> <span class="pr-meta">${MQ.join([d.document === 'flow' ? 'Flow' : 'Library', d.root], ' · ')}</span> <span class="mq-badge" data-tone="${badge[1]}">${badge[0]}</span></summary>
+      ${(d.changes || []).length ? html`<table class="pr-parity-table"><thead><tr><th>Field</th><th>Written</th><th>${worker}</th></tr></thead><tbody>${d.changes.map(c => html`<tr${raw(c.counts ? '' : ' class="pr-same"')}><td class="mono">${c.at}</td><td>${docValue(c.written)}</td><td>${docValue(c.live)}</td></tr>`)}</tbody></table>` : ''}
+      ${d.more ? html`<p class="pr-meta">${MQ.plural(d.more, 'more field')}</p>` : ''}</details>`;
+  });
   /* A read that failed: its line, and Retry. */
   const again = what => MQ.empty(`Couldn't load ${what}`, '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-again>${icon('refresh', 'mq-icon--sm')}Retry</button>`);
   /* The folder's files that are not in force: each by name, the cause in its tooltip (the owner's alone). */
@@ -235,17 +247,39 @@
           ${settings(s.settings)}
           ${(s.variants || []).map(v => html`<div class="pr-variant"><small>${v.when}</small>${settings(v.settings)}</div>`)}</div></article>`;
         const libs = tdarr?.live?.libraries || [];
-        const tdarrCard = tdarr ? html`<article class="pr-card"><header><b>Tdarr</b>${tdarrState(tdarr.state)}</header><div>
-          ${MQ.kv([['Worker', tdarr.worker?.name || ''], ['Flow', html`<code class="mq-proc-id">${tdarr.live?.id || ''}</code>`], ['Libraries', libs.length ? html`${libs.map(l => html`<code class="mq-proc-id">${l.id}</code> `)}` : ''], ['Version applied', tdarr.appliedVersion != null ? String(tdarr.appliedVersion) : ''], ['Written', tdarr.writtenError || '']])}
-          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-apply aria-disabled="true" data-tip="${tdarr.apply?.reason || 'Not available'}">Apply</button>
-            <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-written${tdarr.written ? '' : raw(' aria-disabled="true" data-tip="Not available"')}>Show JSON</button></div></div></article>` : '';
+        const wname = tdarr?.worker?.name || 'Tdarr';
+        /* A button that cannot act: disabled, its tooltip on what it needs. The demo has no server to act on. */
+        const off = (ok, why) => (ok && MQ.live ? '' : raw(` aria-disabled="true" data-tip="${MQ.esc((MQ.live && why) || 'Not available')}"`));
+        const degraded = tdarr?.state === 'degraded';
+        const tdarrCard = tdarr ? html`<article class="pr-card"><header><b>${wname}</b>${tdarrState(tdarr.state)}</header><div>
+          ${MQ.kv([['Flow', html`<code class="mq-proc-id">${tdarr.live?.id || ''}</code>`], ['Libraries', libs.length ? html`${libs.map(l => html`<code class="mq-proc-id">${l.id}</code> `)}` : ''], ['Version applied', tdarr.appliedVersion != null ? String(tdarr.appliedVersion) : ''], ['Applied', tdarr.applied ? MQ.join([fmt.rel(tdarr.applied.at), tdarr.applied.by], ' · ') : ''], ['Apply', tdarr.pending ? 'Sent' : ''], ['Last apply', tdarr.failed ? html`<span class="mq-cell-two"><span>${MQ.stateDot('failed', `Failed: ${tdarr.failed.reason}`)}</span><small>${MQ.join([tdarr.failed.label, fmt.rel(tdarr.failed.at)], ' · ')}</small></span>` : ''], ['Written', tdarr.writtenError || '']])}
+          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-apply${off(tdarr.apply?.enabled, tdarr.apply?.reason)}>Apply</button>
+            ${degraded ? html`<button type="button" class="mq-btn mq-btn--sm" data-diff>Show difference</button><button type="button" class="mq-btn mq-btn--sm" data-restore${off(tdarr.restore?.enabled, tdarr.restore?.reason)}>Restore</button>` : ''}
+            <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-written${tdarr.written ? '' : raw(' aria-disabled="true" data-tip="Not available"')}>Show JSON</button>
+            ${tdarr.open ? html`<a class="mq-btn mq-btn--sm mq-btn--ghost" href="${tdarr.open}" target="_blank" rel="noopener">Open in ${wname}</a>` : ''}</div></div></article>` : '';
+        /* Apply and Restore ask first. Apply shows what it writes: Tdarr against the flow's documents now. */
+        const write = (path, word, done) => async () => {
+          const r = await MQ.send('POST', `/processing/flows/${encodeURIComponent(key)}/${path}`, path === 'apply' ? { hash: tdarr.apply?.hash } : undefined);
+          if (r.status === 202) MQ.toast('Sending', 'info');
+          else if (r.ok) {
+            /* What Tdarr holds after, in the card's words: Available is the write done; Offline when it could not be read back. */
+            const [said, tone] = TDARR[r.data?.state] || TDARR.unknown;
+            MQ.toast(r.data?.state === 'available' ? done : said, tone === 'mute' ? 'info' : tone);
+          } else failed(r, `Couldn't ${word}`);
+          flowPage(key);
+        };
+        const ask = (title, line, verb, then) => {
+          const dlg = MQ.dialog({ title, wide: true, body: line, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>${verb}</button>` });
+          $('[data-yes]', dlg.el).addEventListener('click', async () => { dlg.close(); await then(); });
+        };
         const replaced = tdarr?.replaces || [];
         const compared = c => html`<tr${raw(c.same ? ' class="pr-same"' : '')}><td>${settingWord(c.key)}</td><td>${c.flow ?? html`<span class="faint">Not set</span>`}</td><td title="${c.node || ''}">${c.live ?? html`<span class="faint">Not set</span>`}</td><td class="pr-meta">${c.same ? '' : c.why || html`<span class="mq-badge" data-tone="warn">Missing</span>`}</td></tr>`;
         const block = p => html`<details class="pr-parity"${raw(p.unexplained ? ' open' : '')}><summary><b>${p.library?.name || p.folder}</b> <span class="pr-meta">${MQ.join([p.flow?.name, p.kind, p.height], ' · ')}</span> <span class="mq-badge" data-tone="${p.unexplained ? 'warn' : p.differences ? 'info' : 'ok'}">${p.differences ? MQ.plural(p.differences, 'difference') : 'No differences'}</span></summary>
           <table class="pr-parity-table"><thead><tr><th>Setting</th><th>Flow</th><th>Worker flow</th><th>Why</th></tr></thead><tbody>${[...p.settings.filter(c => !c.same), ...p.settings.filter(c => c.same)].map(compared)}</tbody></table></details>`;
         view.innerHTML = String(html`<header class="pr-flow-head"><a class="mq-link" href="#tab=flows">${icon('chevron-left', 'mq-icon--sm')}Flows</a>
             <h2>${f.name} <small class="mono">${f.key}</small></h2>
-            <span class="pr-meta">${MQ.join([f.version != null ? `version ${f.version}` : '', f.file, f.source], ' · ')}</span></header>
+            <span class="pr-meta">${MQ.join([f.version != null ? `version ${f.version}` : '', f.file, f.source], ' · ')}</span>
+            ${f.editable ? html`<div class="mq-head-actions"><button type="button" class="mq-btn mq-btn--sm mq-btn--danger" data-delete${off(true, '')}>Delete flow</button></div>` : ''}</header>
           <section class="pr-section"><h3>Applies to</h3><p>${f.applies}</p></section>
           <section class="pr-section"><h3>Steps</h3><div class="pr-cards">${(f.cards || []).map(card)}</div></section>
           <section class="pr-section"><h3>Output</h3>${settings(f.output)}</section>
@@ -269,7 +303,17 @@
         view.onclick = e => {
           const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
           if (b.hasAttribute('data-again')) { flowPage(key); return; }
-          if (b.hasAttribute('data-written') && tdarr?.written) MQ.drawer({ title: 'Written JSON', label: f.name, wide: true, body: html`${json(tdarr.written)}${tdarr.live?.flow ? html`<h3>In Tdarr</h3>${json(tdarr.live.flow)}` : ''}` });
+          if (b.hasAttribute('data-written') && tdarr?.written) MQ.drawer({ title: 'Written JSON', label: f.name, wide: true, body: html`${json(tdarr.written)}${tdarr.live?.flow ? html`<h3>In ${wname}</h3>${json(tdarr.live.flow)}` : ''}` });
+          if (b.hasAttribute('data-diff') && tdarr) MQ.drawer({ title: 'Difference', label: f.name, wide: true, body: html`${docDiffs(tdarr.difference, wname)}` });
+          if (b.hasAttribute('data-apply') && tdarr) ask('Apply this flow?', html`<p>${tdarr.apply?.needed ? `Writes the flow and its libraries to ${wname}.` : `${wname} holds this version already.`}</p>${docDiffs(tdarr.apply?.difference, wname)}`, 'Apply', write('apply', 'apply', 'Applied'));
+          if (b.hasAttribute('data-restore') && tdarr) ask('Restore this flow?', html`<p>Writes the last applied version to ${wname} again.</p>`, 'Restore', write('restore', 'restore', 'Restored'));
+          if (b.hasAttribute('data-delete')) {
+            MQ.ask('Delete this flow?', `Its libraries in ${wname} stop at once, and leave ${wname} with the flow once no run is open.`, 'Delete flow', { danger: true }).then(async yes => {
+              if (!yes) return;
+              const r = await MQ.send('DELETE', `/processing/flows/${encodeURIComponent(key)}`);
+              if (r.ok) { MQ.toast('Deleted', 'ok'); MQ.hash.set({ flow: null }); } else failed(r, "Couldn't delete flow");
+            });
+          }
         };
       }
       /* A flow opens and closes in the address: the tab follows its key. */
@@ -339,15 +383,20 @@
         const can = action => may(page, action); const name = w.name;
         const libs = (page?.service?.libraries || w.libraries || []).slice().sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
         const flowsOf = page?.service?.flows || w.flows || [];
+        /* A library of a processing flow: its flow and its folder watching are written by the flow's Apply, and the controller
+           alone hands it files: no Scan. A flow of Singularr's runs in its own libraries alone: other libraries do not offer it. */
+        const ofFlow = l => String(l.id || '').startsWith('singularr-');
+        const theirs = flowsOf.filter(f => !String(f.id || '').startsWith('singularr-'));
+        const byApply = field => html`<span data-tip="Written by Apply">${field}</span>`;
         view.innerHTML = String(html`<div id="libs"></div>`);
         MQ.table($('#libs', view), { id: 'pr-libs', rows: libs, toolbar: false, pageSize: 0, empty: { title: 'No libraries' },
           columns: [
             { key: 'name', label: 'Library', always: true, render: l => html`<span class="mq-cell-two"><b>${l.name}</b><small class="mono">${l.folder || ''}</small></span>` },
-            { key: 'flow', label: 'Flow', value: l => l.flow?.name || '', render: l => held(can('flow'), name, html`<select class="mq-select" data-flow="${l.id}" aria-label="Flow"${raw(can('flow') ? '' : ' disabled')}>${!l.flow ? html`<option value="">None</option>` : ''}${flowsOf.map(f => html`<option value="${f.id}"${raw(f.id === l.flow?.id ? ' selected' : '')}>${f.name || f.id}</option>`)}${l.flow && !flowsOf.some(f => f.id === l.flow.id) ? html`<option value="${l.flow.id}" selected>${l.flow.name}</option>` : ''}</select>`) },
-            { key: 'watching', label: 'Watching', render: l => held(can('watch'), name, html`<input type="checkbox" class="mq-switch" data-watch="${l.id}" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')}${raw(can('watch') ? '' : ' disabled')}>`) },
+            { key: 'flow', label: 'Flow', value: l => l.flow?.name || '', render: l => (ofFlow(l) ? byApply(l.flow?.name || '') : held(can('flow'), name, html`<select class="mq-select" data-flow="${l.id}" aria-label="Flow"${raw(can('flow') ? '' : ' disabled')}>${!l.flow ? html`<option value="">None</option>` : ''}${theirs.map(f => html`<option value="${f.id}"${raw(f.id === l.flow?.id ? ' selected' : '')}>${f.name || f.id}</option>`)}${l.flow && !theirs.some(f => f.id === l.flow.id) ? html`<option value="${l.flow.id}" selected>${l.flow.name}</option>` : ''}</select>`)) },
+            { key: 'watching', label: 'Watching', render: l => (ofFlow(l) ? byApply(html`<input type="checkbox" class="mq-switch" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')} disabled>`) : held(can('watch'), name, html`<input type="checkbox" class="mq-switch" data-watch="${l.id}" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')}${raw(can('watch') ? '' : ' disabled')}>`)) },
             { key: 'transcodes', label: 'Transcodes', type: 'num', cls: 'hide-md' },
             { key: 'savedBytes', label: 'Saved', type: 'size', cls: 'hide-md' },
-            { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => btn('Scan', `data-scan="${l.id}"`, can('scan'), name) },
+            { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => (ofFlow(l) ? '' : btn('Scan', `data-scan="${l.id}"`, can('scan'), name)) },
           ] });
         const at = id => `/processing/workers/${encodeURIComponent(w.id)}/libraries/${encodeURIComponent(id)}`;
         /* A control shows the server's state on any no; a follow that ended says nothing. What it shows is what the

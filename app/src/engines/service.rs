@@ -1215,6 +1215,14 @@ mod tests {
                 (Method::Post, "/api/v2/scan-files", true),
                 (Method::Post, "/api/v2/toggle-folder-watch", true),
                 (Method::Post, "/api/v2/cruddb", true),
+                // The processing controller's: its flows and libraries written and removed, a
+                // run's file handed to a library, a file's record removed.
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/scan-files", true),
+                (Method::Post, "/api/v2/cruddb", true),
             ]
         );
         assert_eq!(

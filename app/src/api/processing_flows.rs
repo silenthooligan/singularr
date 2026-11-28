@@ -6,23 +6,43 @@
 //! Reading needs a caller with `read`. Saving a flow and importing are the owner's alone, each a
 //! new version with a `processing_flow_saved` event. While the flows folder is the source
 //! (`system.flowsSource`), the flows are read-only: Import reads the folder's files in as the
-//! next versions and makes the saved flows the source. Nothing here writes to Tdarr: Apply is
-//! part P3, and its button says what it needs.
+//! next versions and makes the saved flows the source.
+//!
+//! Apply and Restore are the owner's alone and write Tdarr through the processing controller's
+//! acts (`processing::controller`), each while its action has write access and the sync runs:
+//! Apply the documents the flow's version compiles to, Restore the documents last applied. The
+//! route waits 30 s for the acts and answers with what Tdarr holds after, read again: 202 with
+//! the apply while its acts are on their way. The flow in Tdarr says its state there (Missing,
+//! Available, Degraded, read now; `unknown` while Tdarr cannot be read), how Tdarr differs from
+//! what was last applied, what Apply would change, and the last apply that failed.
+//!
+//! Delete removes a flow: it is no longer in force, and in Tdarr its libraries' processing is
+//! turned off at once and its documents are removed once no open run names them.
 //!
 //! The folder is read on a blocking thread and again only when one of its files changed. Its
 //! problems name files, never paths; the parser's text in them is the owner's alone.
 
-use super::processing::problem;
+use super::pages::model::Attention;
+use super::processing::{SYNC_OFF, problem, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
+use crate::core::journal::event;
+use crate::core::outbox::{self, Act};
 use crate::core::schema::ProblemDoc;
-use crate::engines::WorkerSetup;
+use crate::engines::access::read_only_words;
+use crate::engines::{Processor, WorkerSetup};
+use crate::processing::controller::{
+    self, Ask, DocumentDifference, Documents, Held, InTdarr, Outcome, RemovalError, RemovalStep,
+};
+use crate::processing::controller_acts::{
+    self, FLOW_REMOVE, FLOW_WRITE, LIBRARY_REMOVE, LIBRARY_WRITE,
+};
 use crate::processing::flows::{
     self, Folder, FolderProblem, InForce, LibraryParity, Named, Origin, ReplacedLibrary,
 };
-use crate::processing::store;
+use crate::processing::store::{self, FlowApply};
 use crate::settings::PatchError;
 use crate::settings::model::SettingsPatch;
 use axum::extract::State;
@@ -40,10 +60,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 
-/// The kind of worker the controller writes to.
-const WORKER: &str = "tdarr";
-/// What Apply needs, as its disabled button says.
-const APPLY_NEEDS: &str = "Needs write access to Tdarr";
+/// What a write needs, as its disabled button says.
+fn needs_access(name: &str) -> String {
+    format!("Needs write access to {name}")
+}
 
 /// One setting in words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -249,8 +269,9 @@ pub struct FlowSummary {
     /// The queue roots it serves.
     pub roots: Vec<String>,
     pub runs: FlowRuns,
-    /// Tdarr's state of the flow: `notApplied`, `applied`.
-    pub tdarr: String,
+    /// The flow's state in Tdarr as its setup was last read: `missing` (never applied, or gone
+    /// from Tdarr), `available` (as applied), `degraded` (changed in Tdarr), `unknown` (not read).
+    pub tdarr: InTdarr,
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<String>,
 }
@@ -352,11 +373,99 @@ pub struct LiveView {
     pub libraries: Vec<LiveLibrary>,
 }
 
-/// Apply, and why it cannot act.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+/// Apply: whether it can act, why not, whether it would change Tdarr, what it writes.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ApplyView {
     pub enabled: bool,
+    /// What it needs, while it cannot act.
     pub reason: Option<String>,
+    /// Tdarr does not hold what the compiler writes now, or the flow was never applied.
+    pub needed: bool,
+    /// The hash of what it writes: sent back with Apply, it writes nothing once the flow changed.
+    pub hash: Option<String>,
+    /// What Tdarr holds against what the compiler writes now, document by document.
+    pub difference: Vec<DocumentDifference>,
+}
+
+/// Restore: whether it can act and why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct RestoreView {
+    pub enabled: bool,
+    pub reason: Option<String>,
+}
+
+/// One apply of a flow, or a restore.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedView {
+    pub id: i64,
+    pub version: i32,
+    /// `apply` or `restore`.
+    pub kind: String,
+    /// `pending` while its acts are on their way, `applied`, `failed`.
+    pub state: String,
+    /// The hash of what it wrote.
+    pub hash: String,
+    pub at: DateTime<Utc>,
+    pub by: String,
+    /// Its acts (`GET /api/v1/acts/{id}`), the flow's write first.
+    pub acts: Vec<i64>,
+    /// The libraries it removed: of a root the flow no longer serves.
+    pub removed: Vec<String>,
+}
+
+impl AppliedView {
+    fn of(a: &FlowApply) -> AppliedView {
+        AppliedView {
+            id: a.id,
+            version: a.version,
+            kind: a.kind.clone(),
+            state: a.state.clone(),
+            hash: a.hash.clone(),
+            at: a.applied_at,
+            by: a.applied_by.clone(),
+            acts: a.acts.clone(),
+            removed: a.removed.clone(),
+        }
+    }
+}
+
+/// An apply that failed, and why: the act that failed, what it did and its reason.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedView {
+    pub id: i64,
+    pub version: i32,
+    /// `apply` or `restore`.
+    pub kind: String,
+    /// When it failed.
+    pub at: DateTime<Utc>,
+    pub by: String,
+    /// The act that failed (`GET /api/v1/acts/{id}`). `None`: another change of one of its
+    /// libraries held it back.
+    pub act: Option<i64>,
+    /// What that act did: `Write of singularr-convert-hevc-media`.
+    pub label: Option<String>,
+    /// Why, in a word or two.
+    pub reason: String,
+}
+
+impl FailedView {
+    fn of(a: &FlowApply) -> FailedView {
+        let failure = a.failure.as_ref();
+        let text = |key: &str| failure.and_then(|f| f[key].as_str()).map(str::to_string);
+        FailedView {
+            id: a.id,
+            version: a.version,
+            kind: a.kind.clone(),
+            at: a.settled_at.unwrap_or(a.applied_at),
+            by: a.applied_by.clone(),
+            act: failure.and_then(|f| f["act"].as_i64()),
+            label: text("label"),
+            reason: text("reason").unwrap_or_else(|| "Failed".to_string()),
+        }
+    }
 }
 
 /// `GET /api/v1/processing/flows/{key}/tdarr`: the flow in Tdarr.
@@ -366,12 +475,24 @@ pub struct TdarrCard {
     pub key: String,
     /// The worker the flow is written to, when one is configured.
     pub worker: Option<Named>,
-    /// The worker's configuration was read.
+    /// Tdarr's documents were read now. `false`: Tdarr could not be read, or the sync is off.
     pub read: bool,
-    /// `notApplied`, or `applied` with the version last applied.
-    pub state: String,
+    /// `missing` (never applied, or gone from Tdarr), `available` (as applied), `degraded`
+    /// (changed in Tdarr since), `unknown` (Tdarr not read now).
+    pub state: InTdarr,
     pub applied_version: Option<i32>,
+    /// The last apply that went through.
+    pub applied: Option<AppliedView>,
+    /// The apply whose acts are on their way.
+    pub pending: Option<AppliedView>,
+    /// The last apply that failed, while none went through after it.
+    pub failed: Option<FailedView>,
+    /// What Tdarr holds against what was last applied, document by document: Show difference.
+    pub difference: Vec<DocumentDifference>,
     pub apply: ApplyView,
+    pub restore: RestoreView,
+    /// Tdarr's own screen: the integration's web address, else its address.
+    pub open: Option<String>,
     /// What the compiler writes now: the Tdarr flow, a library per queue root, the steps' hash.
     #[schema(value_type = Option<Object>)]
     pub written: Option<Value>,
@@ -417,6 +538,46 @@ pub struct ImportAnswer {
 pub struct ImportedFlow {
     pub key: String,
     pub version: i32,
+}
+
+/// `POST /api/v1/processing/flows/{key}/apply`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyRequest {
+    /// The hash of what the caller was shown written (`apply.hash` of the flow in Tdarr). Given,
+    /// and not what the compiler writes now, nothing is written.
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
+/// What an apply or a restore wrote, and what Tdarr holds after it.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyAnswer {
+    pub key: String,
+    pub apply: AppliedView,
+    /// The flow's state in Tdarr after it, read again. `unknown` while its acts are on their way.
+    pub state: InTdarr,
+    /// What Tdarr holds after it against what was written, document by document. Empty while its
+    /// acts are on their way, or when Tdarr could not be read back (`state` is `unknown` then).
+    pub read_back: Vec<DocumentDifference>,
+}
+
+/// `DELETE /api/v1/processing/flows/{key}`: the flow removed, and where its removal stands in
+/// Tdarr.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveAnswer {
+    pub key: String,
+    /// The worker it was applied to, when it ever was.
+    pub worker: Option<Named>,
+    /// Tdarr was read for the removal. `false`: it could not be, and the removal goes on with the
+    /// setup pass.
+    pub read: bool,
+    /// Each document Tdarr still holds of the flow: its processing being turned off, being
+    /// removed, or waiting (for an open run, for its libraries, for write access). Empty once
+    /// Tdarr holds nothing of it.
+    pub tdarr: Vec<RemovalStep>,
 }
 
 // Reading ------------------------------------------------------------------------------------
@@ -474,22 +635,68 @@ fn controller_view(folder: Option<&Folder>) -> ControllerView {
     }
 }
 
-/// The Tdarr worker, and its configuration as last read.
-fn worker(state: &AppState) -> (Option<Named>, Option<Arc<WorkerSetup>>) {
-    let Some(p) = state.engines.processors.iter().find(|p| p.kind() == WORKER) else {
-        return (None, None);
-    };
+/// The Tdarr worker the flows are written to, with its name.
+fn tdarr(state: &AppState) -> Option<(Arc<dyn Processor>, Named)> {
+    let p = state
+        .engines
+        .processors
+        .iter()
+        .find(|p| p.kind() == controller::WORKER)?
+        .clone();
     let name = state
         .config
         .integration(p.id())
         .map_or_else(|| p.id().to_string(), |i| i.name.clone());
-    (
-        Some(Named {
-            id: p.id().to_string(),
-            name,
-        }),
-        p.setup(),
-    )
+    let named = Named {
+        id: p.id().to_string(),
+        name,
+    };
+    Some((p, named))
+}
+
+/// The Tdarr worker, and its configuration as last read.
+fn worker(state: &AppState) -> (Option<Named>, Option<Arc<WorkerSetup>>) {
+    match tdarr(state) {
+        Some((p, named)) => (Some(named), p.setup()),
+        None => (None, None),
+    }
+}
+
+/// The installation's queue roots, as its controller file names them.
+fn installation_roots(folder: Option<&Folder>) -> Vec<String> {
+    folder
+        .and_then(|f| f.controller.as_ref())
+        .map(|c| c.root_ids())
+        .unwrap_or_default()
+}
+
+/// A flow's last apply to this worker that went through, of the last applies of every flow.
+fn applied_of<'a>(
+    applied: &'a [FlowApply],
+    key: &str,
+    service: Option<&str>,
+) -> Option<&'a FlowApply> {
+    applied
+        .iter()
+        .find(|a| a.key == key && Some(a.integration.as_str()) == service)
+}
+
+/// A flow's state in Tdarr as the worker's setup was last read: what the Flows table shows,
+/// with no read of Tdarr of its own.
+fn cached_state(
+    key: &str,
+    applied: &[FlowApply],
+    worker: Option<&Named>,
+    setup: Option<&WorkerSetup>,
+    roots: &[String],
+) -> InTdarr {
+    let applied = applied_of(applied, key, worker.map(|w| w.id.as_str())).map(Documents::of_apply);
+    let probe = controller::roots_of(
+        roots,
+        &applied.as_ref().map(Documents::roots).unwrap_or_default(),
+    );
+    let held = setup.map(|s| controller::held_in(s, key, &probe));
+    controller::state_of(key, applied.as_ref(), held.as_ref())
 }
 
 /// The queue roots a flow serves, of the installation's.
@@ -501,7 +708,7 @@ fn roots_of(flow: &Flow, folder: Option<&Folder>) -> Vec<String> {
     flow.served_roots(&all).into_iter().cloned().collect()
 }
 
-fn summary(f: &InForce, folder: Option<&Folder>, applied: &[store::FlowApply]) -> FlowSummary {
+fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr) -> FlowSummary {
     let stored = f.stored.as_ref();
     let current = f.version.is_some();
     FlowSummary {
@@ -520,27 +727,17 @@ fn summary(f: &InForce, folder: Option<&Folder>, applied: &[store::FlowApply]) -
         steps_hash: f.flow.steps_hash(),
         roots: roots_of(&f.flow, folder),
         runs: FlowRuns::default(),
-        tdarr: if applied.iter().any(|a| a.key == f.flow.key) {
-            "applied"
-        } else {
-            "notApplied"
-        }
-        .to_string(),
+        tdarr,
         updated_at: stored.filter(|_| current).map(|s| s.at),
         updated_by: stored.filter(|_| current).map(|s| s.author.clone()),
     }
 }
 
-fn detail(
-    f: &InForce,
-    folder: Option<&Folder>,
-    applied: &[store::FlowApply],
-    editable: bool,
-) -> FlowDetail {
+fn detail(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, editable: bool) -> FlowDetail {
     let mut output = Vec::new();
     words::output_settings(&f.flow.output, &mut output);
     FlowDetail {
-        summary: summary(f, folder, applied),
+        summary: summary(f, folder, tdarr),
         flow: flows::body_of(&f.flow),
         cards: f
             .flow
@@ -552,6 +749,19 @@ fn detail(
         output: views(output, "output."),
         editable,
     }
+}
+
+/// One flow's state in Tdarr as the worker's setup was last read.
+async fn list_state(state: &AppState, key: &str, folder: Option<&Folder>) -> AppResult<InTdarr> {
+    let applied = store::last_applies(&state.pool).await?;
+    let (named, setup) = worker(state);
+    Ok(cached_state(
+        key,
+        &applied,
+        named.as_ref(),
+        setup.as_deref(),
+        &installation_roots(folder),
+    ))
 }
 
 async fn in_force(state: &AppState, folder: Option<&Folder>) -> AppResult<Vec<InForce>> {
@@ -651,10 +861,21 @@ async fn flows_list(
     let folder = folder_of(&state, false).await;
     let applied = store::last_applies(&state.pool).await?;
     let all = in_force(&state, folder.as_deref()).await?;
+    let (named, setup) = worker(&state);
+    let roots = installation_roots(folder.as_deref());
     Ok(Json(FlowList {
         flows: all
             .iter()
-            .map(|f| summary(f, folder.as_deref(), &applied))
+            .map(|f| {
+                let tdarr = cached_state(
+                    &f.flow.key,
+                    &applied,
+                    named.as_ref(),
+                    setup.as_deref(),
+                    &roots,
+                );
+                summary(f, folder.as_deref(), tdarr)
+            })
             .collect(),
         source: source_view(&state, &caller, folder.as_deref()),
         controller: controller_view(folder.as_deref()),
@@ -672,10 +893,10 @@ async fn flows_one(
 ) -> AppResult<Json<FlowDetail>> {
     let folder = folder_of(&state, false).await;
     let f = one(&state, &key, folder.as_deref()).await?;
-    let applied = store::last_applies(&state.pool).await?;
     let editable =
         flows::origin(&state.settings) == Origin::Saved && matches!(caller, Caller::Owner { .. });
-    Ok(Json(detail(&f, folder.as_deref(), &applied, editable)))
+    let tdarr = list_state(&state, &key, folder.as_deref()).await?;
+    Ok(Json(detail(&f, folder.as_deref(), tdarr, editable)))
 }
 
 /// Save a flow: its next version, or version 1 for a new key. The owner alone, while the saved
@@ -710,8 +931,8 @@ async fn flows_save(
     }
     flows::save(&state.pool, &state.journal, &flow, "saved", &caller.actor()).await?;
     let f = one(&state, &key, folder.as_deref()).await?;
-    let applied = store::last_applies(&state.pool).await?;
-    Ok(Json(detail(&f, folder.as_deref(), &applied, true)).into_response())
+    let tdarr = list_state(&state, &key, folder.as_deref()).await?;
+    Ok(Json(detail(&f, folder.as_deref(), tdarr, true)).into_response())
 }
 
 /// Every version of a flow, newest first.
@@ -866,9 +1087,43 @@ async fn flows_import(
     .into_response())
 }
 
-/// The flow in Tdarr: what the compiler writes now, what Tdarr holds under the flow's ids
-/// (nothing for a flow never applied), the worker libraries it replaces, and Apply with what
-/// it needs.
+/// Why a write of a flow's documents cannot go out now: the worker's actions it needs read, or
+/// the sync off. `None` when it can.
+fn cannot_write(state: &AppState, service: &str, name: &str, actions: &[&str]) -> Option<String> {
+    let access = state.engines.access.of(service);
+    if actions.iter().any(|a| !access.allows(a)) {
+        return Some(needs_access(name));
+    }
+    (!state.config.sync.enabled).then(|| SYNC_OFF.to_string())
+}
+
+/// What Tdarr holds under a flow's ids, read now while the sync runs. `None`: it could not be read,
+/// or the sync is off; what the setup pass read last is not shown in its place.
+async fn held_now(
+    state: &AppState,
+    processor: &Arc<dyn Processor>,
+    key: &str,
+    roots: &[String],
+) -> Option<Held> {
+    if !state.config.sync.enabled {
+        return None;
+    }
+    match controller::read_held(processor, key, roots).await {
+        Ok(held) => Some(held),
+        Err(e) => {
+            tracing::warn!(flow = %key, error = %e, "Tdarr could not be read for a flow");
+            None
+        }
+    }
+}
+
+/// The flow in Tdarr: its state there against what was last applied (Missing, Available,
+/// Degraded), how Tdarr differs from it (Show difference), what the compiler writes now and how
+/// Tdarr differs from that (what Apply writes), Apply and Restore with what each needs, the last
+/// apply that failed, the worker libraries the flow replaces, and Tdarr's own screen. Tdarr is
+/// read now while the sync runs; while it cannot be, the state is `unknown`. The libraries listed
+/// are those of the queue roots the flow serves, and one of another root only while Tdarr holds
+/// it.
 #[utoipa::path(get, path = "/api/v1/processing/flows/{key}/tdarr", tag = "processing",
     params(("key" = String, Path, description = "The flow's key")),
     responses((status = 200, body = TdarrCard), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -878,48 +1133,123 @@ async fn flows_tdarr(
 ) -> AppResult<Json<TdarrCard>> {
     let folder = folder_of(&state, false).await;
     let f = one(&state, &key, folder.as_deref()).await?;
-    let (worker, setup) = worker(&state);
-    let applied = store::last_applies(&state.pool)
+    let worker = tdarr(&state);
+    let service = worker.as_ref().map(|(p, _)| p.id().to_string());
+    let applied = store::last_apply(&state.pool, &key)
         .await?
-        .into_iter()
-        .find(|a| a.key == key);
-    let (written, written_error) = match flows::written(&f.flow, folder.as_deref()) {
-        Ok(c) => (serde_json::to_value(&c).ok(), None),
-        Err(why) => (None, Some(why)),
+        .filter(|a| Some(&a.integration) == service.as_ref());
+    let pending = store::open_apply(&state.pool, &key).await?;
+    // The last apply that failed, while none went through after it.
+    let failed = match &service {
+        Some(s) => store::last_failed_apply(&state.pool, &key, s, None)
+            .await?
+            .filter(|x| applied.as_ref().is_none_or(|a| x.id > a.id)),
+        None => None,
+    };
+    let compiled = flows::written(&f.flow, folder.as_deref());
+    let (written, written_error) = match &compiled {
+        Ok(c) => (serde_json::to_value(c).ok(), None),
+        Err(why) => (None, Some(why.clone())),
+    };
+    let now = compiled.as_ref().ok().map(Documents::of_compiled);
+    let last = applied.as_ref().map(Documents::of_apply);
+    let roots = controller::roots_of(
+        &installation_roots(folder.as_deref()),
+        &last.as_ref().map(Documents::roots).unwrap_or_default(),
+    );
+    let held = match &worker {
+        Some((p, _)) => held_now(&state, p, &key, &roots).await,
+        None => None,
+    };
+    let tdarr_state = controller::state_of(&key, last.as_ref(), held.as_ref());
+    let difference = match (&last, &held) {
+        (Some(l), Some(h)) => controller::differences(&key, l, h),
+        _ => Vec::new(),
+    };
+    let to_apply = match (&now, &held) {
+        (Some(w), Some(h)) => controller::differences(&key, w, h),
+        _ => Vec::new(),
+    };
+    let needed = now.as_ref().is_some_and(|w| {
+        last.as_ref().is_none_or(|l| l.hash() != w.hash()) || to_apply.iter().any(|d| !d.same())
+    });
+    let removes = to_apply.iter().any(|d| !d.written);
+    let (apply_reason, restore_reason) = match &worker {
+        Some((p, named)) => {
+            let mut actions = vec![FLOW_WRITE, LIBRARY_WRITE];
+            if removes {
+                actions.push(LIBRARY_REMOVE);
+            }
+            let held_back = cannot_write(&state, p.id(), &named.name, &actions);
+            // A restore whose update Tdarr does not take as written falls back to a replace: it
+            // needs the removals as well as the writes.
+            let restore_held = cannot_write(&state, p.id(), &named.name, &RESTORE_NEEDS);
+            let waiting = pending
+                .as_ref()
+                .map(|_| "Waiting for the last apply".to_string());
+            let apply = written_error
+                .clone()
+                .or_else(|| held_back.clone())
+                .or_else(|| waiting.clone());
+            let restore = if applied.is_none() {
+                Some("Never applied".to_string())
+            } else if tdarr_state == InTdarr::Available {
+                Some("Nothing to restore".to_string())
+            } else {
+                restore_held.or(waiting)
+            };
+            (apply, restore)
+        }
+        None => (
+            Some("Needs a Tdarr integration".to_string()),
+            Some("Needs a Tdarr integration".to_string()),
+        ),
     };
     let id = flow_id(&key);
+    // The roots the flow serves, and another root's library only while Tdarr holds it.
+    let served = roots_of(&f.flow, folder.as_deref());
     let live = LiveView {
-        flow: setup.as_ref().and_then(|s| s.flow_document(&id)).cloned(),
-        libraries: roots_of(&f.flow, folder.as_deref())
-            .into_iter()
-            .map(|root| {
-                let lib = library_id(&key, &root);
-                LiveLibrary {
-                    document: setup
-                        .as_ref()
-                        .and_then(|s| s.library_document(&lib))
-                        .cloned(),
+        flow: held.as_ref().and_then(|h| h.flow.clone()),
+        libraries: roots
+            .iter()
+            .filter_map(|root| {
+                let lib = library_id(&key, root);
+                let document = held.as_ref().and_then(|h| h.libraries.get(&lib).cloned());
+                (served.contains(root) || document.is_some()).then(|| LiveLibrary {
+                    document,
                     id: lib,
-                    root,
-                }
+                    root: root.clone(),
+                })
             })
             .collect(),
         id,
     };
+    let setup = worker.as_ref().and_then(|(p, _)| p.setup());
+    let open = service
+        .as_deref()
+        .and_then(|s| state.config.integration(s))
+        .and_then(|i| i.web_url.clone().or_else(|| i.url.clone()));
     Ok(Json(TdarrCard {
         key,
-        read: setup.is_some(),
-        state: if applied.is_some() {
-            "applied"
-        } else {
-            "notApplied"
-        }
-        .to_string(),
+        read: held.is_some(),
+        state: tdarr_state,
         applied_version: applied.as_ref().map(|a| a.version),
+        applied: applied.as_ref().map(AppliedView::of),
+        pending: pending.as_ref().map(AppliedView::of),
+        failed: failed.as_ref().map(FailedView::of),
+        difference,
         apply: ApplyView {
-            enabled: false,
-            reason: Some(APPLY_NEEDS.to_string()),
+            enabled: apply_reason.is_none(),
+            reason: apply_reason,
+            needed,
+            hash: now.as_ref().map(Documents::hash),
+            difference: to_apply,
         },
+        restore: RestoreView {
+            enabled: restore_reason.is_none(),
+            reason: restore_reason,
+        },
+        open,
         written,
         written_error,
         live,
@@ -927,8 +1257,442 @@ async fn flows_tdarr(
             .as_ref()
             .map(|s| flows::replaced(&f.flow, s))
             .unwrap_or_default(),
-        worker,
+        worker: worker.map(|(_, n)| n),
     }))
+}
+
+/// The problem of a write that cannot start: the owner alone, a worker, its access, the sync.
+/// The worker and its name when it can.
+fn writer(
+    state: &AppState,
+    caller: &Caller,
+    actions: &[&str],
+) -> Result<(Arc<dyn Processor>, String), Box<Response>> {
+    if !matches!(caller, Caller::Owner { .. }) {
+        return Err(Box::new(
+            AppError::Forbidden("Only the owner may change processing flows.".to_string())
+                .into_response(),
+        ));
+    }
+    let Some((processor, named)) = tdarr(state) else {
+        return Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "No worker",
+            "Needs a Tdarr integration.",
+        )));
+    };
+    let access = state.engines.access.of(processor.id());
+    if let Some(action) = actions.iter().find(|a| !access.allows(a)) {
+        return Err(Box::new(super::processing::not_allowed(read_only_words(
+            access.label(action),
+            &named.name,
+        ))));
+    }
+    if !state.config.sync.enabled {
+        return Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not changed",
+            format!("{SYNC_OFF}."),
+        )));
+    }
+    Ok((processor, named.name))
+}
+
+/// What Apply and Restore answer for how their write ended: 200 with what Tdarr holds after
+/// (`unknown` when it could not be read back), 202 while its acts are on their way, a problem
+/// naming the act that did not go through.
+fn written_answer(key: &str, name: &str, outcome: Outcome) -> Response {
+    match outcome {
+        Outcome::Done { apply, read_back } => {
+            let state = match &read_back {
+                None => InTdarr::Unknown,
+                Some(r) if r.iter().any(|d| d.written && !d.in_tdarr) => InTdarr::Missing,
+                Some(r) if r.iter().any(|d| !d.same()) => InTdarr::Degraded,
+                Some(_) => InTdarr::Available,
+            };
+            Json(ApplyAnswer {
+                key: key.to_string(),
+                apply: AppliedView::of(&apply),
+                state,
+                read_back: read_back.unwrap_or_default(),
+            })
+            .into_response()
+        }
+        Outcome::Pending { apply } => (
+            StatusCode::ACCEPTED,
+            Json(ApplyAnswer {
+                key: key.to_string(),
+                apply: AppliedView::of(&apply),
+                state: InTdarr::Unknown,
+                read_back: Vec::new(),
+            }),
+        )
+            .into_response(),
+        Outcome::Busy { act } => titled(
+            StatusCode::CONFLICT,
+            "singularr.busy",
+            "Busy",
+            format!("{} is on its way.", controller_acts::label(&act)),
+        )
+        .with_act(act.id)
+        .into_response(),
+        Outcome::Failed { act: Some(act), .. } => failed(name, &act),
+        // Its flow was written, and another change of one of its libraries held the rest back.
+        Outcome::Failed { apply, act: None } => {
+            let why = FailedView::of(&apply);
+            titled(
+                StatusCode::CONFLICT,
+                "singularr.busy",
+                "Busy",
+                format!(
+                    "{}: another change of it is on its way.",
+                    why.label.as_deref().unwrap_or("A library's write")
+                ),
+            )
+            .into_response()
+        }
+    }
+}
+
+/// The problem of an apply one of whose acts failed: one sentence, the act's own words kept on it.
+fn failed(name: &str, act: &Act) -> Response {
+    let reason = outbox::reason(act.error_class.as_deref(), act.error.as_deref());
+    let label = controller_acts::label(act);
+    let (status, code, title) = match act.error_class.as_deref().unwrap_or("") {
+        outbox::ACCESS => (
+            StatusCode::FORBIDDEN,
+            "singularr.not_allowed",
+            "Not allowed",
+        ),
+        outbox::REFUSED => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "singularr.refused",
+            "Refused",
+        ),
+        "unreachable" => (StatusCode::BAD_GATEWAY, "singularr.upstream", "Not reached"),
+        _ => (StatusCode::CONFLICT, "singularr.conflict", "Not applied"),
+    };
+    let detail = match act.error_class.as_deref() {
+        Some(outbox::REFUSED) => format!("{name} refused {label}: {reason}."),
+        Some("unreachable") => format!("Could not reach {name}."),
+        _ => format!("{label}: {reason}."),
+    };
+    titled(status, code, title, detail)
+        .with_act(act.id)
+        .into_response()
+}
+
+/// Write the flow's version to Tdarr: the Tdarr flow and a library per queue root the compiler
+/// writes now, and the removal of a library of a root the flow no longer serves. The owner alone,
+/// while the worker's `flow-write` and `library-write` (and `library-remove` for a removal) have
+/// write access and the sync runs. With `hash`, nothing is written once the flow writes another
+/// document than the caller was shown. Each document is an act: a read confirms that Tdarr holds
+/// it as written, and Tdarr is read again at the end. A document Tdarr's update leaves otherwise
+/// than written is replaced while its removal has write access; else its act fails with that
+/// reason.
+#[utoipa::path(post, path = "/api/v1/processing/flows/{key}/apply", tag = "processing", request_body = ApplyRequest,
+    params(("key" = String, Path, description = "The flow's key")),
+    responses((status = 200, body = ApplyAnswer),
+        (status = 202, description = "Its acts are on their way after 30 s", body = ApplyAnswer),
+        (status = 400, body = ProblemDoc),
+        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker's action is read-only", body = ProblemDoc),
+        (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.busy`: a change of one of its documents is on its way; `singularr.conflict`: the flow changed, writes nothing yet, the sync is off, or an act did not go through", body = ProblemDoc),
+        (status = 422, description = "`singularr.refused`: Tdarr said no", body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn flows_apply(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(req): ApiJson<ApplyRequest>,
+) -> AppResult<Response> {
+    owner_only(&caller)?;
+    let folder = folder_of(&state, false).await;
+    let f = one(&state, &key, folder.as_deref()).await?;
+    let (processor, name) = match writer(&state, &caller, &[FLOW_WRITE, LIBRARY_WRITE]) {
+        Ok(w) => w,
+        Err(r) => return Ok(*r),
+    };
+    let compiled = match flows::written(&f.flow, folder.as_deref()) {
+        Ok(c) => c,
+        Err(why) => {
+            return Ok(problem(
+                StatusCode::CONFLICT,
+                "singularr.conflict",
+                "Nothing to write",
+                format!("{why}."),
+            ));
+        }
+    };
+    let written = Documents::of_compiled(&compiled);
+    if req.hash.as_deref().is_some_and(|h| h != written.hash()) {
+        return Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Changed",
+            "The flow writes other documents than were shown.",
+        ));
+    }
+    let Some(version) = f.version else {
+        return Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not recorded",
+            "The flow's file changed since it was recorded.",
+        ));
+    };
+    // A library of a root the flow no longer serves is removed: what Tdarr holds at every root.
+    let last = store::last_apply(&state.pool, &key)
+        .await?
+        .filter(|a| a.integration == processor.id())
+        .map(|a| Documents::of_apply(&a));
+    let roots = controller::roots_of(
+        &installation_roots(folder.as_deref()),
+        &last.as_ref().map(Documents::roots).unwrap_or_default(),
+    );
+    let held = controller::read_held(&processor, &key, &roots)
+        .await
+        .map_err(|e| {
+            tracing::warn!(flow = %key, error = %e, "Tdarr could not be read before an apply");
+            AppError::Upstream(format!("Could not reach {name}."))
+        })?;
+    let remove: Vec<String> = controller::differences(&key, &written, &held)
+        .into_iter()
+        .filter(|d| !d.written && d.in_tdarr)
+        .map(|d| d.id)
+        .collect();
+    if !remove.is_empty()
+        && let Err(r) = writer(&state, &caller, &[LIBRARY_REMOVE])
+    {
+        return Ok(*r);
+    }
+    let outbox = state.outbox();
+    let actor = caller.actor();
+    let outcome = controller::write(
+        &state.pool,
+        &state.journal,
+        &outbox,
+        &processor,
+        &Ask {
+            key: &key,
+            version,
+            kind: "apply",
+            written: &written,
+            remove: &remove,
+            service: processor.id(),
+            actor: &actor,
+        },
+    )
+    .await?;
+    Ok(written_answer(&key, &name, outcome))
+}
+
+/// What Restore needs at write access: the writes, and the removals of the replace a write falls
+/// back to when Tdarr's update leaves the document otherwise than written.
+const RESTORE_NEEDS: [&str; 4] = [FLOW_WRITE, LIBRARY_WRITE, FLOW_REMOVE, LIBRARY_REMOVE];
+
+/// Write the documents last applied to Tdarr again: the flow changed in Tdarr is as applied after.
+/// The owner alone, while the worker's `flow-write`, `library-write`, `flow-remove` and
+/// `library-remove` have write access and the sync runs: a document Tdarr's update leaves
+/// otherwise than written is replaced, removed and inserted whole. A flow never applied has
+/// nothing to restore.
+#[utoipa::path(post, path = "/api/v1/processing/flows/{key}/restore", tag = "processing",
+    params(("key" = String, Path, description = "The flow's key")),
+    responses((status = 200, body = ApplyAnswer),
+        (status = 202, description = "Its acts are on their way after 30 s", body = ApplyAnswer),
+        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker's action is read-only", body = ProblemDoc),
+        (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.busy`: a change of one of its documents is on its way; `singularr.conflict`: never applied, the sync is off, or an act did not go through", body = ProblemDoc),
+        (status = 422, description = "`singularr.refused`: Tdarr said no", body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn flows_restore(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(key): ApiPath<String>,
+) -> AppResult<Response> {
+    owner_only(&caller)?;
+    let folder = folder_of(&state, false).await;
+    one(&state, &key, folder.as_deref()).await?;
+    let (processor, name) = match writer(&state, &caller, &RESTORE_NEEDS) {
+        Ok(w) => w,
+        Err(r) => return Ok(*r),
+    };
+    let Some(last) = store::last_apply(&state.pool, &key)
+        .await?
+        .filter(|a| a.integration == processor.id())
+    else {
+        return Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Never applied",
+            "The flow was never applied to this worker.",
+        ));
+    };
+    let written = Documents::of_apply(&last);
+    let outbox = state.outbox();
+    let actor = caller.actor();
+    let outcome = controller::write(
+        &state.pool,
+        &state.journal,
+        &outbox,
+        &processor,
+        &Ask {
+            key: &key,
+            version: last.version,
+            kind: "restore",
+            written: &written,
+            remove: &[],
+            service: processor.id(),
+            actor: &actor,
+        },
+    )
+    .await?;
+    Ok(written_answer(&key, &name, outcome))
+}
+
+/// Delete a flow: it is no longer in force; its versions and applies are kept, and a save of its
+/// key brings it back. In Tdarr each of its libraries' processing is turned off at once
+/// (`processLibrary` false), each library is removed once no open run lies in its folders, and the
+/// flow once no library of it is left; the route carries this as far as it goes within 30 s, and
+/// the setup pass carries on with what is left. The owner alone, while the saved flows are the
+/// source. A flow ever applied needs the worker's `library-write`, `library-remove` and
+/// `flow-remove` with write access, the sync, and Tdarr read: else nothing is removed.
+#[utoipa::path(delete, path = "/api/v1/processing/flows/{key}", tag = "processing",
+    params(("key" = String, Path, description = "The flow's key")),
+    responses((status = 200, body = RemoveAnswer),
+        (status = 403, description = "Not the owner; or `singularr.not_allowed`: one of the worker's actions is read-only", body = ProblemDoc),
+        (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.flows_folder`: the flows folder is in force; `singularr.busy`: an apply of it is on its way; `singularr.conflict`: the sync is off", body = ProblemDoc),
+        (status = 502, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn flows_remove(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(key): ApiPath<String>,
+) -> AppResult<Response> {
+    owner_only(&caller)?;
+    if flows::origin(&state.settings) == Origin::File {
+        return Ok(pinned(&state));
+    }
+    let Some(row) = store::flow(&state.pool, &key).await? else {
+        return Err(AppError::not_found(format!("There is no flow `{key}`.")));
+    };
+    if let Some(open) = store::open_apply(&state.pool, &key).await? {
+        return Ok(titled(
+            StatusCode::CONFLICT,
+            "singularr.busy",
+            "Busy",
+            format!("Apply {} of the flow is on its way.", open.id),
+        )
+        .into_response());
+    }
+    let worker = tdarr(&state);
+    let applied = match &worker {
+        Some((p, _)) => store::ever_applied(&state.pool, &key, p.id()).await?,
+        None => false,
+    };
+    // A flow that was ever applied is removed only while its libraries can be turned off now.
+    let writer_of = if applied {
+        let (processor, name) = match writer(
+            &state,
+            &caller,
+            &[LIBRARY_WRITE, LIBRARY_REMOVE, FLOW_REMOVE],
+        ) {
+            Ok(w) => w,
+            Err(r) => return Ok(*r),
+        };
+        if let Err(e) = processor.read_setup().await {
+            tracing::warn!(flow = %key, error = %e, "Tdarr could not be read before a flow's removal");
+            return Err(AppError::Upstream(format!("Could not reach {name}.")));
+        }
+        Some(processor)
+    } else {
+        None
+    };
+    let actor = caller.actor();
+    let mut tx = state.journal.begin(&state.pool).await?;
+    if !store::remove_flow(tx.conn(), &key, &actor).await? {
+        return Err(AppError::not_found(format!("There is no flow `{key}`.")));
+    }
+    tx.append_one(event(
+        controller::REMOVED,
+        "flow",
+        key.as_str(),
+        &actor,
+        json!({"key": key, "name": row.name}),
+    ))
+    .await?;
+    tx.commit().await?;
+    let (read, steps) = match &writer_of {
+        Some(p) => match controller::remove_now(
+            &state.pool,
+            &state.journal,
+            &state.engines,
+            p,
+            &key,
+            &actor,
+        )
+        .await
+        {
+            Ok(steps) => (true, steps),
+            Err(RemovalError::Unread(e)) => {
+                tracing::warn!(flow = %key, error = %e, "Tdarr could not be read for a flow's removal: the setup pass carries it on");
+                (false, Vec::new())
+            }
+            Err(RemovalError::Db(e)) => return Err(e.into()),
+        },
+        None => (true, Vec::new()),
+    };
+    Ok(Json(RemoveAnswer {
+        key,
+        worker: worker.map(|(_, n)| n).filter(|_| applied),
+        read,
+        tdarr: steps,
+    })
+    .into_response())
+}
+
+/// The flows that need the owner's look, as items of the attention list: each flow in force that
+/// was applied to a worker and that the setup pass last found Degraded or Missing there, since
+/// when it found it so. No push goes out for it.
+pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
+    let Some((processor, named)) = tdarr(state) else {
+        return Ok(Vec::new());
+    };
+    let seen = controller::seen(&state.pool, processor.id()).await?;
+    let applied = store::last_applies(&state.pool).await?;
+    let names: BTreeMap<String, String> = store::flows(&state.pool)
+        .await?
+        .into_iter()
+        .map(|f| (f.key, f.name))
+        .collect();
+    Ok(seen
+        .flows
+        .iter()
+        .filter(|(key, s)| {
+            matches!(s.state.as_str(), "degraded" | "missing")
+                && names.contains_key(*key)
+                && applied_of(&applied, key, Some(processor.id())).is_some()
+        })
+        .map(|(key, s)| Attention {
+            id: format!("flow-{key}"),
+            kind: "flow".to_string(),
+            title: names.get(key).cloned().unwrap_or_else(|| key.clone()),
+            detail: if s.state == "degraded" {
+                format!("Degraded in {}", named.name)
+            } else {
+                format!("Missing in {}", named.name)
+            },
+            tone: if s.state == "missing" { "bad" } else { "warn" }.to_string(),
+            since: Some(s.since),
+            act: None,
+            page: None,
+        })
+        .collect())
 }
 
 /// The flow's settings against the flows of the worker libraries it replaces: for each library,
@@ -965,10 +1729,15 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/processing/flows", get(flows_list))
         .route("/processing/flows/import", post(flows_import))
-        .route("/processing/flows/{key}", get(flows_one).put(flows_save))
+        .route(
+            "/processing/flows/{key}",
+            get(flows_one).put(flows_save).delete(flows_remove),
+        )
         .route("/processing/flows/{key}/versions", get(flows_versions))
         .route("/processing/flows/{key}/export", get(flows_export))
         .route("/processing/flows/{key}/tdarr", get(flows_tdarr))
+        .route("/processing/flows/{key}/apply", post(flows_apply))
+        .route("/processing/flows/{key}/restore", post(flows_restore))
         .route("/processing/flows/{key}/parity", get(flows_parity))
 }
 
@@ -981,6 +1750,9 @@ pub fn router() -> Router<AppState> {
     flows_export,
     flows_import,
     flows_tdarr,
+    flows_apply,
+    flows_restore,
+    flows_remove,
     flows_parity
 ))]
 struct FlowsDoc;

@@ -381,6 +381,10 @@ pub enum Expect {
     Each { max: usize, rule: BodyRule },
     /// A list of at most this many values, none of them a list or an object.
     Scalars(usize),
+    /// Text that begins with this and holds more after it: an id of a family of ids.
+    StartsWith(String),
+    /// Text that is not empty and does not begin with this: an id outside a family of ids.
+    NotStartsWith(String),
 }
 
 impl Expect {
@@ -422,6 +426,15 @@ impl Expect {
                         .iter()
                         .all(|v| !matches!(v, Value::Array(_) | Value::Object(_)))
             }),
+            Expect::StartsWith(prefix) => found
+                .as_str()
+                .is_some_and(|s| s.len() > prefix.len() && s.starts_with(prefix.as_str())),
+            Expect::NotStartsWith(prefix) => {
+                text(found)
+                    && found
+                        .as_str()
+                        .is_some_and(|s| !s.starts_with(prefix.as_str()))
+            }
         }
     }
 }
@@ -586,6 +599,16 @@ impl BodyRule {
     /// The value at `pointer` is a list of at most `max` values, none a list or an object.
     pub fn scalars(self, pointer: &str, max: usize) -> BodyRule {
         self.test(pointer, Expect::Scalars(max))
+    }
+
+    /// The value at `pointer` is text that begins with `prefix` and holds more after it.
+    pub fn starts_with(self, pointer: &str, prefix: &str) -> BodyRule {
+        self.test(pointer, Expect::StartsWith(prefix.to_string()))
+    }
+
+    /// The value at `pointer` is text that is not empty and does not begin with `prefix`.
+    pub fn not_starting_with(self, pointer: &str, prefix: &str) -> BodyRule {
+        self.test(pointer, Expect::NotStartsWith(prefix.to_string()))
     }
 
     /// The body's text holds `text` exactly once. A service that finds a member by searching

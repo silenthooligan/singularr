@@ -1606,6 +1606,34 @@ pub enum FileAnswer {
     Known(WorkerFile),
 }
 
+/// The kinds of a worker service's configuration documents that a controller writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentKind {
+    Flow,
+    Library,
+}
+
+impl DocumentKind {
+    /// Its word in the API: `flow`, `library`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DocumentKind::Flow => "flow",
+            DocumentKind::Library => "library",
+        }
+    }
+}
+
+/// The answer to a question about one configuration document, by its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentAnswer {
+    /// The service keeps no such documents that can be asked for.
+    NotOffered,
+    /// It holds no document of that id.
+    Absent,
+    /// The document whole, as the service holds it.
+    Known(Value),
+}
+
 /// One report a worker service keeps of one job it ran on a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerReport {
@@ -1769,6 +1797,28 @@ pub enum WorkerAct {
     },
     /// Run this flow in a library.
     Flow { library: String, flow: String },
+    /// Write one of a controller's flows whole: insert it when the service holds no flow of its
+    /// id, else update it.
+    FlowWrite {
+        id: String,
+        document: Value,
+        insert: bool,
+    },
+    /// Write one of a controller's libraries whole, as a flow is written.
+    LibraryWrite {
+        id: String,
+        document: Value,
+        insert: bool,
+    },
+    /// Remove one of a controller's flows.
+    FlowRemove { id: String },
+    /// Remove one of a controller's libraries. The files in its folder stay where they are.
+    LibraryRemove { id: String },
+    /// Hand files to a controller's library at once, as its folder watcher would on finding
+    /// them.
+    Enqueue { library: String, paths: Vec<String> },
+    /// Forget the service's record of one file of a controller's library.
+    RecordRemove { path: String },
 }
 
 impl WorkerAct {
@@ -1782,6 +1832,12 @@ impl WorkerAct {
             WorkerAct::Scan { .. } => "scan",
             WorkerAct::Watch { .. } => "watch",
             WorkerAct::Flow { .. } => "flow",
+            WorkerAct::FlowWrite { .. } => "flow-write",
+            WorkerAct::LibraryWrite { .. } => "library-write",
+            WorkerAct::FlowRemove { .. } => "flow-remove",
+            WorkerAct::LibraryRemove { .. } => "library-remove",
+            WorkerAct::Enqueue { .. } => "enqueue",
+            WorkerAct::RecordRemove { .. } => "record-remove",
         }
     }
 }
@@ -1865,6 +1921,15 @@ pub trait Processor: Send + Sync {
     /// under.
     async fn file(&self, _path: &str) -> Result<FileAnswer, EngineError> {
         Ok(FileAnswer::NotOffered)
+    }
+    /// One of the service's configuration documents by its id, read now and whole: what a
+    /// controller of the service compares with what it wrote. It only reads.
+    async fn document(
+        &self,
+        _kind: DocumentKind,
+        _id: &str,
+    ) -> Result<DocumentAnswer, EngineError> {
+        Ok(DocumentAnswer::NotOffered)
     }
     /// What the service would do with one file, for each of its flows. Asking changes
     /// nothing. `None`: it does not say.

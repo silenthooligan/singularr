@@ -983,6 +983,78 @@ fn patterns_queries_and_lists_say_exactly_what_passes() {
     assert_eq!(OutRequest::get(at("/m")).timeout, None);
 }
 
+/// An id of a family of ids: one act takes the ids that begin with the family's prefix and hold
+/// more, another every other id. One body is never both.
+#[test]
+fn a_prefix_holds_an_act_to_one_family_of_ids() {
+    let mut a = Allowlist::default();
+    a.allow_integration(
+        "w",
+        "http://10.0.0.6:8265",
+        Calls::default()
+            .act_with(
+                "own",
+                Method::Post,
+                "/db",
+                BodyRule::new()
+                    .only("/data", &["id"])
+                    .starts_with("/data/id", "mine-"),
+            )
+            .act_with(
+                "other",
+                Method::Post,
+                "/db",
+                BodyRule::new()
+                    .only("/data", &["id"])
+                    .not_starting_with("/data/id", "mine-"),
+            ),
+    )
+    .unwrap();
+    a.switch("w").unwrap().set_actions(["own"]);
+    let post = |id: serde_json::Value| {
+        a.classify(
+            Method::Post,
+            "http://10.0.0.6:8265/db",
+            &Body::Json(serde_json::json!({"data": {"id": id}}).to_string()),
+        )
+        .map(|(_, _, class)| class)
+    };
+    assert_eq!(
+        post(serde_json::json!("mine-a")).unwrap(),
+        Class::Act("own")
+    );
+    // Text with the prefix inside, or in another case, is another id.
+    for other in ["a-mine-b", "Mine-a", "x"] {
+        assert!(
+            matches!(
+                post(serde_json::json!(other)),
+                Err(OutboundError::NotAllowed { .. })
+            ),
+            "{other}"
+        );
+    }
+    a.switch("w").unwrap().set_actions(["other"]);
+    assert_eq!(post(serde_json::json!("x")).unwrap(), Class::Act("other"));
+    assert!(matches!(
+        post(serde_json::json!("mine-a")),
+        Err(OutboundError::NotAllowed { .. })
+    ));
+    // Neither takes the prefix alone (no id of the family, and no other id), an id that is no
+    // text, or empty text.
+    for odd in [
+        serde_json::json!("mine-"),
+        serde_json::json!(""),
+        serde_json::json!(" "),
+        serde_json::json!(7),
+        serde_json::json!(null),
+    ] {
+        assert!(
+            matches!(post(odd.clone()), Err(OutboundError::NotListed { .. })),
+            "{odd}"
+        );
+    }
+}
+
 /// A media server that takes a command on GET: the act passes only while the access is `act`,
 /// and it is that act. The GETs that read pass whatever the access.
 #[test]

@@ -5,18 +5,22 @@
 //!
 //! Every step becomes a node that runs the toolkit (`runCli` with the launcher): it finds its
 //! run folder from the queue path and its settings in `run.json`, so the graph depends on the
-//! order and kinds of the steps and on the verify step's health check alone (the flow's
-//! `steps_hash`), and a save that changes only settings writes the same documents. A flow's
-//! verify with `health` adds Tdarr's health check of the output. The compiler adds `join` when
-//! video and audio are made apart, and at the end `result` (the output becomes the working file)
-//! and Set Original File (which swaps it into the queue path). Basic steps, built from Tdarr's
-//! Community plugins, are part P10: they take another [`Form`].
+//! order and kinds of the steps alone (the flow's `steps_hash`), and a save that changes only
+//! settings writes the same documents. Each node passes the launcher `step <index> --file <queue
+//! path>` and nothing else, the one form the launcher takes. No step makes an output file of
+//! Tdarr's: Tdarr's working file stays the queue file from the first node to the last. The
+//! compiler adds `join` when video and audio are made apart, `result` after the flow's steps,
+//! which leaves the output in the run folder and names it in `result.json` for the hand back, and
+//! `place` after it when the node places the output (`to = in_place` or `folder`). The graph holds
+//! no Set Original File and no health check of Tdarr's: `verify.health` is the toolkit's. Basic
+//! steps, built from Tdarr's Community plugins, are part P10: they take another [`Form`].
 //!
 //! A library Singularr writes takes files only as Singularr sends them: no folder watching, no
 //! scan at start or by the hour, no holding of new files, and the run folders' work folders out
-//! of every scan.
+//! of every scan. It runs no health check of Tdarr's either: the toolkit's verify checks the file,
+//! and Tdarr's own would decode every queue file again.
 
-use super::{Day, Flow, FlowError, Health, LONGEST, MOST_ITEMS, RunStep, StepKind, valid_root_id};
+use super::{Day, Flow, FlowError, LONGEST, MOST_ITEMS, RunStep, valid_root_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -27,8 +31,6 @@ pub const ROW: i64 = 150;
 /// What a toolkit node passes the launcher after the step's index: the file Tdarr's library
 /// holds, which is the run's queue path.
 pub const FILE_ARGUMENT: &str = "--file \"{{{args.originalLibraryFile._id}}}\"";
-/// Where the result step writes the output: Tdarr's cache, where it becomes the working file.
-pub const OUTPUT_PATH: &str = "${cacheDir}/${fileName}.mkv";
 /// What the library fields of a captured library hold that a template must not: its counters,
 /// its statistics and its history. The compiler drops them from any template it is given.
 pub const NOT_IN_A_TEMPLATE: [&str; 6] = [
@@ -230,25 +232,16 @@ fn node(id: &str, name: &str, plugin: &str, inputs: Value, row: usize) -> Value 
     })
 }
 
-/// A step that runs the toolkit. The result step writes the output into Tdarr's cache, where it
-/// becomes the working file.
+/// A step that runs the toolkit. It makes no output file of Tdarr's: the working file stays the
+/// queue file, and the step finds its run from it.
 fn toolkit_node(launcher: &str, s: &RunStep, name: &str, row: usize) -> Value {
-    let result = s.kind == StepKind::Result;
-    let arguments = if result {
-        format!(
-            "step {} {FILE_ARGUMENT} --output \"${{outputFilePath}}\"",
-            s.index
-        )
-    } else {
-        format!("step {} {FILE_ARGUMENT}", s.index)
-    };
     let inputs = json!({
         "useCustomCliPath": "true",
         "customCliPath": launcher,
-        "cliArguments": arguments,
-        "outputFileBecomesWorkingFile": if result { "true" } else { "false" },
-        "doesCommandCreateOutputFile": if result { "true" } else { "false" },
-        "userOutputFilePath": if result { OUTPUT_PATH } else { "" },
+        "cliArguments": format!("step {} {FILE_ARGUMENT}", s.index),
+        "outputFileBecomesWorkingFile": "false",
+        "doesCommandCreateOutputFile": "false",
+        "userOutputFilePath": "",
     });
     node(&node_id(s), name, "runCli", inputs, row)
 }
@@ -311,26 +304,6 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             Form::Toolkit => toolkit_node(target.launcher, s, name, row),
         });
     }
-    if let Some(health) = flow.verify().and_then(|v| v.health) {
-        let kind = match health {
-            Health::Quick => "quick",
-            Health::Thorough => "thorough",
-        };
-        nodes.push(node(
-            "health",
-            "Health check",
-            "runHealthCheck",
-            json!({"type": kind}),
-            nodes.len(),
-        ));
-    }
-    nodes.push(node(
-        "set-original",
-        "Set Original File",
-        "replaceOriginalFile",
-        json!({}),
-        nodes.len(),
-    ));
     let edges: Vec<Value> = nodes
         .windows(2)
         .enumerate()
@@ -375,6 +348,9 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             map.insert("scheduledScanFindNew".into(), json!(false));
             map.insert("holdNewFiles".into(), json!(false));
             map.insert("foldersToIgnore".into(), json!(WORK_FOLDERS));
+            // The toolkit's verify checks the file: Tdarr's own health check would decode every
+            // queue file again.
+            map.insert("processHealthChecks".into(), json!(false));
             map.insert("processLibrary".into(), json!(true));
             map.insert("flowId".into(), json!(id));
             map.insert("schedule".into(), schedule(flow));

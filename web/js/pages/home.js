@@ -85,19 +85,22 @@
       const q = a.kind === 'queue' ? byQ.get(a.id) : null;
       const integ = a.kind === 'integration' ? (ws.integrations || []).find(i => i.id === a.id) : null;
       const proc = a.kind === 'processing';
-      /* An act leads to its title. An unconfirmed one carries the control that marks it not sent. */
+      /* An act leads to its title. An unconfirmed one carries the control that marks it not sent. A flow Degraded or
+         Missing in its worker leads to its Tdarr card. */
       const act = a.kind === 'act';
+      const flow = a.kind === 'flow';
       const href = q ? MQ.to('activity', null, { state: 'attention', kind: kindOf(q), q: a.title })
         : integ ? MQ.to('settings', null, { tab: 'integrations' })
           : proc ? MQ.to('activity', null, { tab: 'processing', state: a.tone === 'bad' ? 'problem' : 'stuck' })
-            : act && a.page ? MQ.link(a.page)
-              : MQ.to('activity', null, { state: 'attention', q: a.title });
+            : flow ? MQ.to('processing', null, { tab: 'flows', flow: String(a.id).replace(/^flow-/, '') })
+              : act && a.page ? MQ.link(a.page)
+                : MQ.to('activity', null, { state: 'attention', q: a.title });
       return { ...a, reason: a.reason || a.detail, q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
     host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open Activity'), html`<div data-t></div>`, 'home-tablepanel'));
     const what = r => {
       if (r.q) return MQ.titleCell(r.q.title, r.q.episode ? epText(r.q.episode) : r.q.pack ? `Season ${r.q.pack.season}` : r.q.edition && r.q.edition !== 'Theatrical' ? r.q.edition : 'Movie', { href: r.href });
-      return html`<a class="mq-cell-title mq-cell-title--square" href="${r.href}"><span class="mq-noart home-int">${icon(r.integ ? 'plug' : r.proc ? 'refresh' : 'alert')}</span><span><b>${r.title || ''}</b><small>${r.integ?.role || (r.integ ? 'Integration' : r.proc ? 'Processing' : '')}</small></span></a>`;
+      return html`<a class="mq-cell-title mq-cell-title--square" href="${r.href}"><span class="mq-noart home-int">${icon(r.integ ? 'plug' : r.proc ? 'refresh' : 'alert')}</span><span><b>${r.title || ''}</b><small>${r.integ?.role || (r.integ ? 'Integration' : r.proc ? 'Processing' : r.kind === 'flow' ? 'Flow' : '')}</small></span></a>`;
     };
     MQ.table($('[data-t]', host), {
       id: 'attention', toolbar: false, sticky: false, pageSize: 0, rows, rowHref: r => r.href,

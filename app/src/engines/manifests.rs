@@ -335,7 +335,9 @@ pub const TDARR: Manifest = Manifest {
     env_prefixes: &["TDARR"],
     secret: secret("apiKey", "API key", "API_KEY", true),
     takes_user: false,
-    web_url: false,
+    // Its own screen, where a flow's Open in Tdarr goes, when it is not at the address Singularr
+    // reads it at (the server port, 8266).
+    web_url: true,
     default_address: "http://tdarr:8265",
     max_instances: None,
     actions: super::tdarr::ACTIONS,
@@ -513,8 +515,9 @@ impl IntegrationType {
         self.manifest().fills(Kind::Processor)
     }
 
-    /// The types whose items open in the server's own web app, at an address of its own when one
-    /// is set (`<PREFIX>_WEB_URL`, the instance file's `web_url`): Jellyfin and Emby. A Plex item opens in Plex's web app (`SINGULARR_PLEX_WEB_URL`).
+    /// The types whose items open in the service's own web app, at an address of its own when one
+    /// is set (`<PREFIX>_WEB_URL`, the instance file's `web_url`): Jellyfin, Emby and Tdarr. A Plex
+    /// item opens in Plex's web app (`SINGULARR_PLEX_WEB_URL`).
     pub fn has_web_app(self) -> bool {
         self.manifest().web_url
     }

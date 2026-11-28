@@ -820,9 +820,9 @@ fn a_file_gets_the_settings_of_its_height_and_kind() {
 }
 
 #[test]
-fn the_steps_hash_names_the_order_and_kinds_of_the_steps_and_the_health_check() {
+fn the_steps_hash_names_the_order_and_kinds_of_the_steps() {
     let flow = example();
-    assert_eq!(flow.steps_hash(), "5b21d7ad");
+    assert_eq!(flow.steps_hash(), "36691f90");
     let mut other = flow.clone();
     let Step::Video(v) = &mut other.steps[0] else {
         panic!("a video step");
@@ -834,19 +834,26 @@ fn the_steps_hash_names_the_order_and_kinds_of_the_steps_and_the_health_check() 
     other.name = "Another name".to_string();
     assert_eq!(other.steps_hash(), flow.steps_hash());
     other.steps.swap(0, 1);
-    assert_eq!(other.steps_hash(), "abe07bd5");
-    // The health check is a node of the graph: another one is another graph.
+    assert_eq!(other.steps_hash(), "268d2918");
+    // The health check is the toolkit's, no node of the graph: another one is the same graph.
     let mut thorough = flow.clone();
     let Step::Verify(v) = &mut thorough.steps[3] else {
         panic!("a verify step");
     };
     v.health = Some(Health::Thorough);
-    assert_eq!(thorough.steps_hash(), "73b71644");
+    assert_eq!(thorough.steps_hash(), flow.steps_hash());
     let Step::Verify(v) = &mut thorough.steps[3] else {
         panic!("a verify step");
     };
     v.health = None;
-    assert_eq!(thorough.steps_hash(), "20ac9c40");
+    assert_eq!(thorough.steps_hash(), flow.steps_hash());
+    // The node placing the output is a node of the graph: another hash, the same for either place.
+    let mut in_place = flow.clone();
+    in_place.output.to = To::InPlace;
+    assert_eq!(in_place.steps_hash(), "9ec9ca6f");
+    let mut to_folder = flow.clone();
+    to_folder.output.to = To::Folder;
+    assert_eq!(to_folder.steps_hash(), in_place.steps_hash());
 }
 
 #[test]
@@ -883,6 +890,23 @@ fn a_run_joins_video_and_audio_after_the_last_step_that_makes_either() {
     let mut video_only = flow.clone();
     video_only.steps.remove(1);
     assert_eq!(kinds(&video_only), "video,subtitles,verify,result");
+    // An output the node places, in the file's place or in a folder: `place` after the result,
+    // counted with the rest. One the manager imports has none.
+    assert!(!flow.places());
+    for to in [To::InPlace, To::Folder] {
+        let mut placed = flow.clone();
+        placed.output.to = to;
+        assert!(placed.places());
+        assert_eq!(
+            kinds(&placed),
+            "video,audio,subtitles,join,verify,result,place"
+        );
+        let steps = placed.run_steps();
+        assert_eq!(
+            (steps[6].kind, steps[6].index, steps[6].step),
+            (StepKind::Place, 6, None)
+        );
+    }
 }
 
 fn value(settings: &[Setting], key: &str) -> Option<String> {
@@ -1154,7 +1178,7 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
     assert_eq!(f["name"], "Convert to HEVC (Singularr)");
     assert_eq!(
         f["description"],
-        "Singularr flow convert-hevc, steps 5b21d7ad"
+        "Singularr flow convert-hevc, steps 36691f90"
     );
     let nodes = f["flowPlugins"].as_array().unwrap();
     let names: Vec<&str> = nodes.iter().map(|n| n["name"].as_str().unwrap()).collect();
@@ -1167,9 +1191,7 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
             "Subtitles",
             "Join",
             "Verify",
-            "Result",
-            "Health check",
-            "Set Original File"
+            "Result"
         ]
     );
     // One column, 150 px apart, each step a toolkit node with its index.
@@ -1184,16 +1206,45 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
         video["cliArguments"],
         "step 0 --file \"{{{args.originalLibraryFile._id}}}\""
     );
-    let result = &nodes[6]["inputsDB"];
+    // No step makes an output file of Tdarr's, Result included: the working file stays the
+    // queue file, and the graph ends at Result, with no health check and no Set Original File.
+    for n in &nodes[1..] {
+        let inputs = &n["inputsDB"];
+        assert_eq!(n["pluginName"], "runCli", "{n}");
+        assert_eq!(inputs["outputFileBecomesWorkingFile"], "false", "{n}");
+        assert_eq!(inputs["doesCommandCreateOutputFile"], "false", "{n}");
+        assert_eq!(inputs["userOutputFilePath"], "", "{n}");
+    }
     assert_eq!(
-        result["cliArguments"],
-        "step 5 --file \"{{{args.originalLibraryFile._id}}}\" --output \"${outputFilePath}\""
+        nodes[6]["inputsDB"]["cliArguments"],
+        "step 5 --file \"{{{args.originalLibraryFile._id}}}\""
     );
-    assert_eq!(result["outputFileBecomesWorkingFile"], "true");
-    assert_eq!(result["userOutputFilePath"], "${cacheDir}/${fileName}.mkv");
-    assert_eq!(nodes[7]["pluginName"], "runHealthCheck");
-    assert_eq!(nodes[7]["inputsDB"]["type"], "quick");
-    assert_eq!(nodes[8]["pluginName"], "replaceOriginalFile");
+    // An output the node places: a Place node after Result, its step counted with the rest, in
+    // the same form. One the manager imports ends at Result.
+    let mut placed = flow.clone();
+    placed.output.to = To::InPlace;
+    let out = compile::compile(&placed, &target).unwrap();
+    let placed_nodes = out.flow["flowPlugins"].as_array().unwrap();
+    assert_eq!(placed_nodes.len(), nodes.len() + 1);
+    let place = &placed_nodes[7];
+    assert_eq!(
+        (&place["id"], &place["name"], &place["pluginName"]),
+        (&json!("step-6-place"), &json!("Place"), &json!("runCli"))
+    );
+    assert_eq!(
+        place["inputsDB"]["cliArguments"],
+        "step 6 --file \"{{{args.originalLibraryFile._id}}}\""
+    );
+    assert_eq!(place["inputsDB"]["doesCommandCreateOutputFile"], "false");
+    assert_eq!(place["position"], json!({"x": 0, "y": 1050}));
+    let placed_edges = out.flow["flowEdges"].as_array().unwrap();
+    assert_eq!(
+        (&placed_edges[6]["source"], &placed_edges[6]["target"]),
+        (&json!("step-5-result"), &json!("step-6-place"))
+    );
+    assert_eq!(out.steps_hash, placed.steps_hash());
+    assert_ne!(out.steps_hash, flow.steps_hash());
+    assert_eq!(nodes.last().unwrap()["name"], "Result");
     let edges = f["flowEdges"].as_array().unwrap();
     assert_eq!(edges.len(), nodes.len() - 1);
     for (e, pair) in edges.iter().zip(nodes.windows(2)) {
@@ -1219,7 +1270,8 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
     assert_eq!(lib["holdNewFiles"], false);
     assert_eq!(lib["foldersToIgnore"], "/work/");
     assert_eq!(lib["processLibrary"], true);
-    assert_eq!(lib["processHealthChecks"], true);
+    // The toolkit's verify does the health check, not Tdarr.
+    assert_eq!(lib["processHealthChecks"], false);
     assert_eq!(lib["priority"], 4);
     assert_eq!(lib["decisionMaker"]["settingsFlows"], true);
     assert_eq!(lib["decisionMaker"]["settingsPlugin"], false);
@@ -1263,13 +1315,18 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
     let again = compile::compile(&other, &target).unwrap();
     let first = compile::compile(&flow, &target).unwrap();
     assert_eq!(again, first);
-    // The health check is in the graph: another one writes another flow and hash.
+    // The health check is the toolkit's: another one writes the same documents and hash.
     let mut thorough = flow.clone();
     let Step::Verify(v) = &mut thorough.steps[3] else {
         panic!("a verify step");
     };
     v.health = Some(Health::Thorough);
     let other = compile::compile(&thorough, &target).unwrap();
+    assert_eq!(other, first);
+    // Another order of the steps is another graph and another hash.
+    let mut swapped = flow.clone();
+    swapped.steps.swap(0, 1);
+    let other = compile::compile(&swapped, &target).unwrap();
     assert_ne!(other.flow, first.flow);
     assert_ne!(other.steps_hash, first.steps_hash);
     // A template is a library without its own fields, counters and history.

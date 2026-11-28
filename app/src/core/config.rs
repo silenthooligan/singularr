@@ -142,8 +142,9 @@ pub struct Integration {
     pub role: String,
     /// The base address, without a trailing `/`.
     pub url: Option<String>,
-    /// Where people open the server's web app, for the links to its items (Jellyfin, Emby):
-    /// `<PREFIX>_WEB_URL` or the instance file's `web_url`. `None`: at `url`.
+    /// Where people open the service's web app, for the links to its items (Jellyfin, Emby) and
+    /// to its own screen (Tdarr): `<PREFIX>_WEB_URL` or the instance file's `web_url`. `None`: at
+    /// `url`.
     pub web_url: Option<String>,
     /// The sign-in name (qBittorrent, Transmission, NZBGet).
     pub user: Option<String>,
@@ -842,7 +843,7 @@ fn parse_instance(
         if let Some(u) = &web_url {
             if !m.web_url {
                 return Err(bad(format!(
-                    "integration `{id}`: `web_url` is read for jellyfin and emby alone"
+                    "integration `{id}`: `web_url` is read for jellyfin, emby and tdarr alone"
                 )));
             }
             if !(u.starts_with("http://") || u.starts_with("https://")) {

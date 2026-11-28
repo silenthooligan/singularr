@@ -61,6 +61,9 @@ const WORKER: &str = "worker";
 pub const MOVED_ON: &str = "moved_on";
 /// The class of a change whose node is gone from the worker by its send.
 pub const GONE: &str = "gone";
+/// The class of a change of one of Singularr's libraries or flows (`singularr-`): the processing
+/// controller's alone, nothing went out.
+pub const FLOWS_OWN: &str = "flows_own";
 
 /// An act the worker answered is confirmed. One without a clear answer is read after 5 s, then
 /// 5 s on, twice as long each time: at 5, 10, 20, 40 and 80 s.
@@ -470,6 +473,18 @@ impl Deliver for WorkerActs {
                 result: None,
             };
         };
+        // Singularr's libraries and flows are the controller's alone: a requeue, a scan, folder
+        // watching or a library's flow leaves them be, whatever the route saw.
+        let owned = |key: &str| text(act, key).is_some_and(super::controller_acts::owned);
+        if (matches!(act.action.as_str(), REQUEUE | SCAN | WATCH | FLOW) && owned("library"))
+            || (act.action == FLOW && owned("flow"))
+        {
+            return Delivered::No {
+                error: "Singularr's own: the processing controller writes it".to_string(),
+                class: FLOWS_OWN.to_string(),
+                result: None,
+            };
+        }
         // A cancel goes out only while the worker is on the job the route saw.
         if act.action == CANCEL {
             let busy = match processor.workers().await {

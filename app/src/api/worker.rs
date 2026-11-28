@@ -14,7 +14,8 @@
 //! a thing another open change holds is that act when it asks the same. It answers 409
 //! `singularr.busy` when it asks something else. So does any ask while the open change is unconfirmed. A
 //! cancel names the job the caller saw, else the one the route reads. What the worker took is
-//! one `processing_worker_changed` event. `core::outbound` holds the same line on the way out,
+//! one `processing_worker_changed` event. A library of a processing flow's takes neither a flow
+//! nor folder watching from here: its flow's Apply writes it (409). `core::outbound` holds the same line on the way out,
 //! each call in the one form its adapter declares.
 
 use super::acts::{ActView, IDEMPOTENCY_KEY, fresh_key, key_of, mismatch, named_by_key, same_ask};
@@ -465,6 +466,33 @@ async fn node_of(
     Ok(found)
 }
 
+/// A library of a processing flow's (`singularr-`): Apply writes it, its flow and its folder
+/// watching included, and the controller alone hands it files. One owner per library.
+fn flows_library(found: &crate::engines::WorkerLibrary) -> Result<(), Stop> {
+    if crate::processing::controller_acts::owned(&found.id) {
+        return Err(Stop::from(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not changed",
+            "The library belongs to a flow: Apply writes it.",
+        )));
+    }
+    Ok(())
+}
+
+/// A flow of a processing flow's (`singularr-`): its own libraries alone run it.
+fn flows_flow(flow: &str) -> Result<(), Stop> {
+    if crate::processing::controller_acts::owned(flow) {
+        return Err(Stop::from(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not changed",
+            "The flow belongs to Singularr: its own libraries alone run it.",
+        )));
+    }
+    Ok(())
+}
+
 /// The worker's configuration as last read, and one of its libraries.
 fn library_of(
     processor: &Arc<dyn Processor>,
@@ -691,7 +719,8 @@ async fn worker_cancel(
 
 /// Put one file back in the worker's transcode queue: by its path in the worker (it lies in the
 /// folder of one of the worker's libraries), or by a run, whose file waits at its queue path.
-/// The owner alone, while the worker's `requeue` has write access.
+/// The owner alone, while the worker's `requeue` has write access. A file of one of Singularr's
+/// libraries (`singularr-`) is refused: the controller alone hands them files.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/requeue", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
@@ -755,6 +784,7 @@ async fn worker_requeue(
                     AppError::bad_request(format!("`path` is in no library of {name}."))
                         .into_response()
                 })?;
+            flows_library(&library)?;
             let change = Change::requeue(
                 processor.id(),
                 &path,
@@ -770,7 +800,8 @@ async fn worker_requeue(
 
 /// Look for new files in a library's folder. The owner alone, while the worker's `scan` has
 /// write access. Each request is a scan of its own: a caller's second scan is a second request.
-/// Singularr itself never repeats one: an unclear scan waits for the owner.
+/// Singularr itself never repeats one: an unclear scan waits for the owner. One of Singularr's
+/// libraries (`singularr-`) is refused: the controller alone hands them files.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/scan", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
@@ -799,6 +830,7 @@ async fn worker_scan(
                 return Ok(r);
             }
             let (_, found) = library_of(&processor, &name, &library)?;
+            flows_library(&found)?;
             let change = Change::scan(processor.id(), &found.id, &found.name, &found.folder);
             Ok::<Response, Stop>(settle(&state, &headers, &caller, &processor, &name, change).await)
         }
@@ -838,6 +870,7 @@ async fn worker_watch(
                 return Ok(r);
             }
             let (_, found) = library_of(&processor, &name, &library)?;
+            flows_library(&found)?;
             let change = Change::watch(
                 processor.id(),
                 &found.id,
@@ -852,7 +885,8 @@ async fn worker_watch(
 }
 
 /// Run one of the worker's flows in a library: `{"flow": "<flow id>"}`. The owner alone,
-/// while the worker's `flow` has write access.
+/// while the worker's `flow` has write access. Neither one of Singularr's libraries nor one of
+/// its flows (`singularr-`): Apply writes those, each for the other.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/flow", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same change")),
@@ -885,6 +919,8 @@ async fn worker_flow(
                 return Ok(r);
             }
             let (setup, found) = library_of(&processor, &name, &library)?;
+            flows_library(&found)?;
+            flows_flow(wanted)?;
             let flow = setup.flow(wanted).cloned().ok_or_else(|| {
                 AppError::bad_request(format!("There is no flow `{wanted}` on {name}."))
                     .into_response()

@@ -652,6 +652,7 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
         jitter: Duration::ZERO,
         settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         policy: singularr::policy::PolicyCell::handle(singularr::policy::ActivePolicy::builtin()),
+        flows: None,
     };
     let ledger = fixture("hush_history.json");
     recorded.answer(

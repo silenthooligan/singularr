@@ -282,6 +282,34 @@ fn every_kind() -> Vec<Event> {
             json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "source": "file", "steps_hash": "f0f5980c"}),
         ),
         ev(
+            "processing_flow_applied",
+            "flow",
+            "convert-hevc",
+            "user:owner@example.org",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "hash": "ab12", "kind": "apply", "apply": 1, "service": "worker", "removed": []}),
+        ),
+        ev(
+            "processing_flow_apply_failed",
+            "flow",
+            "convert-hevc",
+            "user:owner@example.org",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "kind": "apply", "apply": 2, "service": "worker", "act": 9, "label": "Write of singularr-convert-hevc", "reason": "Not written"}),
+        ),
+        ev(
+            "processing_flow_in_tdarr",
+            "flow",
+            "convert-hevc",
+            "sync",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "service": "worker", "from": "available", "to": "degraded"}),
+        ),
+        ev(
+            "processing_flow_removed",
+            "flow",
+            "convert-hevc",
+            "user:owner@example.org",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC"}),
+        ),
+        ev(
             "processing_worker_changed",
             "engine",
             "worker",
@@ -715,6 +743,33 @@ fn lines_name_what_happened() {
         (sent.actor.kind.as_str(), sent.actor.id.as_str()),
         ("user", "owner@example.org")
     );
+    // What the setup pass found of a flow: a change in its worker, or what an apply that failed
+    // since the last look left; a flow deleted.
+    let changed = by("processing_flow_in_tdarr");
+    assert_eq!(changed.kind, "flow.worker");
+    assert!(
+        changed.summary.contains("changed in"),
+        "{}",
+        changed.summary
+    );
+    let after_failure = ev(
+        "processing_flow_in_tdarr",
+        "flow",
+        "convert-hevc",
+        "sync",
+        json!({"key": "convert-hevc", "name": "Convert to HEVC", "service": "worker", "from": "available",
+               "to": "degraded", "apply": 4, "failure": {"act": 9, "label": "Write of singularr-convert-hevc-media", "reason": "Refused"}}),
+    );
+    let line = journal_event(&after_failure, &names).summary;
+    assert!(
+        line.ends_with(": apply 4 failed") && !line.contains("changed"),
+        "{line}"
+    );
+    assert_eq!(
+        by("processing_flow_removed").summary,
+        "Flow Convert to HEVC deleted"
+    );
+    assert_eq!(by("processing_flow_removed").kind, "flow.removed");
     let taken_back = ev(
         "integration_access_changed",
         "engine",
