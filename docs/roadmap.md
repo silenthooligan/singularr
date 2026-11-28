@@ -3,8 +3,6 @@
 Singularr is built to manage a media library as one application in place of a set of single-purpose
 apps. It is designed for any media server (Plex, Jellyfin, Emby, Kodi) and any download client.
 
-<!-- draft: 0.2.0 counts the Flows pages and the Guides tab as done. Check both once they merge, then remove every draft comment. -->
-
 ## Releases
 
 **[0.2.0](https://github.com/silenthooligan/singularr/milestone/3), done:**
@@ -68,7 +66,7 @@ a time.
 | Import, renaming and upgrades | Radarr, Sonarr, import scripts | the managers | Singularr places, names, verifies and upgrades files (stage 2) |
 | Requests | Seerr, Jellyseerr | Singularr Requests in front of Seerr | Singularr fulfills them (stage 3) |
 | Play statistics | Tautulli | recorded from each media server's sessions, with a Tautulli import | |
-| Notifications | Notifiarr, Apprise | in 0.1 | |
+| Notifications | Notifiarr, Apprise | built in since 0.1 | |
 | Processing | import scripts, Tdarr's own screens | flows built in Singularr and run on Tdarr: Apply, runs started by hand, the output handed back through the managers. Rules send through the processing bridge | rules start runs, import checks as rules, every manager and plain folders, basic steps for a stock Tdarr (0.3.0) |
 | Subtitles | Bazarr | | stage 4 |
 | Retention | Maintainerr | | stage 4 |
