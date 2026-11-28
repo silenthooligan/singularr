@@ -47,8 +47,10 @@ keys from Settings, API, sent as `Authorization: Bearer <key>`. The scopes are `
 ## Integrations
 
 Each action of an integration is read only until the owner grants it write access in Settings,
-Integrations. Each integration sends only the calls its adapter declares. No adapter declares a call that deletes or edits a title or
-its files, shuts down or restarts a service, or changes a service's settings.
+Integrations. Each integration sends only the calls its adapter declares. No adapter declares a call that deletes a title or its
+files, shuts down or restarts a service, or changes a service's settings. The one change to a title is Radarr's `edit`: a movie's
+quality profile and root folder, after the import of a processed file. In Tdarr, Singularr writes and removes only its own flows
+and libraries, whose ids begin with `singularr-`.
 
 | Setting | Meaning |
 |---|---|
@@ -57,8 +59,8 @@ its files, shuts down or restarts a service, or changes a service's settings.
 | `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way as Jellyfin. Read only. Not tried against a real Emby server yet: its tests read answers made from Emby's API reference |
 | `JELLYFIN_WEB_URL`, `EMBY_WEB_URL` | where people open the server's web app, for the links to its items, when that is not the address Singularr reads it at. Default: the server's address |
 | `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
-| `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download |
-| `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the same as Radarr |
+| `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file, change a movie's profile and folder |
+| `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the same as Radarr without the change of a title |
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASS` | qBittorrent (id `qbittorrent`). Without a user and password Singularr does not sign in |
 | `TRANSMISSION_URL`, `TRANSMISSION_USER`, `TRANSMISSION_PASS` | Transmission (id `transmission`): its torrents through its RPC. The user and password are needed only when its RPC asks for them |
 | `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
@@ -66,7 +68,7 @@ its files, shuts down or restarts a service, or changes a service's settings.
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
 | `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`): requests and their accounts |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
-| `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, and a library's flow |
+| `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | listed as an integration. Not read yet |
 | `<TYPE>_ACCESS` | `read`, `act` (every action of that integration) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
@@ -74,8 +76,9 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 
 | Type | Actions |
 |---|---|
-| Radarr, Sonarr | `search` Search for releases, `grab` Grab a release, `import` Import a refused download, `remove` Remove a download |
-| Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library |
+| Radarr, Sonarr | `search` Search for releases, `grab` Grab a release, `import` Import a refused download, `remove` Remove a download, `import-file` Import a processed file |
+| Radarr | `edit` Change a movie's profile and folder |
+| Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
 
 Every other type has no action. Its access is `read` whatever is set.

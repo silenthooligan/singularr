@@ -108,6 +108,33 @@ the files Singularr downloads: the location database, once a month unless turned
 `search` holds Meilisearch's index. Singularr writes it again when it is lost.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
+### Verify an image
+
+From 0.2.0 on, the release workflow of this repository signs every release image with
+[Sigstore](https://www.sigstore.dev) (keyless) and attests where it was built: the workflow, the
+commit and the runner (SLSA build provenance). Both are made by `.github/workflows/docker.yml` at the
+release's tag. Either command below checks an image before it runs: the first needs cosign 3 or
+later, the second the GitHub CLI.
+
+```bash
+cosign verify ghcr.io/silenthooligan/singularr:0.2.0 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.2.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.2.0 \
+  --repo silenthooligan/singularr \
+  --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml
+```
+
+For another release, change the version in the image and in the identity (`@refs/tags/v<version>`).
+A tag that moves from release to release, such as `beta`, is checked against any release tag of the
+workflow:
+
+```bash
+cosign verify ghcr.io/silenthooligan/singularr:beta \
+  --certificate-identity-regexp '^https://github\.com/silenthooligan/singularr/\.github/workflows/docker\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
 ### Sign-in
 
 Built-in sign-in is on the roadmap. Until then, a reverse proxy signs the owner in and passes the
@@ -125,10 +152,17 @@ from Settings, API. Each key has its own scopes.
 - Every action of an integration starts with read access. The owner grants write access per action
   in Settings, Integrations. Each action has its own switch there.
 - Each adapter declares the exact calls it may send. Singularr refuses every other call before it is
-  sent. No adapter declares a call that deletes or edits a title or its files, shuts down or restarts
-  a service, or changes a service's settings or quality profiles.
-- Searches, grabs, imports and removals run only when the owner starts them. No background job starts
-  them.
+  sent. No adapter declares a call that deletes a title or its files, shuts down or restarts a
+  service, or changes a service's settings or quality profiles. The one change to a title is
+  Radarr's: a movie's quality profile and root folder, after the import of a processed file. In
+  Tdarr, Singularr writes and removes only its own flows and libraries (their ids begin with
+  `singularr-`).
+- Searches, grabs, imports of a download and removals run only when the owner starts them. No
+  background job starts them. The import of a processed file follows a run the owner started. It
+  replaces the file the run was made from, as the manager's own import of an upgrade does.
+- Every change Singularr asks of a service is written down before it is sent. It is sent once and
+  confirmed by reading the service afterwards. A change without a clear answer holds its release,
+  download or file until the owner marks it done or not sent.
 - Singularr Requests runs as its own process with its own database role. It reads only the views made
   for it and has no integration secrets.
 - The players' addresses in Statistics are the owner's alone: no API key reads them and Singularr

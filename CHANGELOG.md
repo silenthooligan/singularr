@@ -3,6 +3,25 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## 0.2.0 (beta)
+
+<!-- draft: the lines marked pending describe the Flows pages and the Guides tab as built on their branches. Check them and the migrations against main once both merge, then remove every draft comment. The release workflow refuses 0.2.0 while one remains. -->
+
+- Processing controller for Tdarr: flows edited in Singularr (what they apply to, their steps, their output) and written to Tdarr as one flow and one library per queue root, their ids beginning with `singularr-`. Nothing else in Tdarr changes. Apply shows the difference first. A flow changed in Tdarr's screens is Degraded, with Show difference and Restore.
+- Runs: a plan with each check's value and verdict, a queue with classes and limits, a folder per run (its `run.json`, the evidence of each step, the result), Retry and Cancel. A run's settings travel in its `run.json`: a new setting needs no Apply, a new step does. The output goes back through the title's manager: an identity check, then an import under the planned name and release group, then the movie's quality profile and root folder where the flow asks.
+- Smart steps need the processing toolkit on the Tdarr node. Basic steps for a stock Tdarr follow (#42). Runs start from Process; processing rules send through the processing bridge as before.
+- Flows: one table of every flow (what it applies to, its steps, its state in Tdarr, its runs in 30 days, what it saved) and a page per flow with Steps (an editor of each step's settings, by height and kind), Runs, Tdarr and History (versions compared and restored). New flow, Import and Export. <!-- draft: pending, the Flows pages -->
+- TRaSH Guides: custom formats, format groups, quality profiles, size tables and naming for Radarr and Sonarr from one commit of the guide repository, each file checked against its git blob id, a newer commit looked for once a day. Rules, Guides shows the guide, read only. `SINGULARR_GUIDES_DOWNLOAD` switches the download; `SINGULARR_GUIDES_PATH` reads a folder or a fork. <!-- draft: pending, the Guides tab -->
+- Act outbox: every change Singularr asks of a service (a send to processing, a grab, a search, an import, a removal, a change in Tdarr) is written down before it is sent, sent once and confirmed by reading the service. A double click, a second tab, a retry or a restart sends nothing twice. Write access is checked again at the send.
+- A change without a clear answer is Unconfirmed: its release, download or file stays held until the owner marks it done or not sent (attention list). A read that cannot tell decides nothing. A sweep settles a change whose jobs ended without settling it.
+- API: `Idempotency-Key` names a change; a repeat under the key answers with that change. `GET /api/v1/acts/{id}`, and `POST` on its `cancel`, `done` and `not-sent`.
+- Write actions, each read only until allowed: `import-file` (Radarr, Sonarr), `edit` (Radarr); `flow-write`, `library-write`, `flow-remove`, `library-remove`, `enqueue` and `record-remove` (Tdarr, on Singularr's own flows and libraries).
+- Failure messages: a refusal shows the service's own words on one line, every other failure one short sentence (No connection, Read-only, Not configured). A down integration says why the same way. No host, status code or path in a toast, a page or a notification: the full error stays on the act and in the log.
+- Settings: `SINGULARR_FLOWS`, `SINGULARR_FLOWS_SOURCE`, `TDARR_WEB_URL`.
+- Dependency audit: cargo-deny checks every crate of `Cargo.lock` each morning and on every change of the dependencies (RustSec advisories, licenses, sources, version requirements). `bash tools/deps-audit.sh` runs the same check.
+- Release images signed with Sigstore (keyless), with SLSA build provenance (README, Verify an image). A 0.x release is the repository's latest release; only a version with a suffix (0.2.0-rc.1) is a pre-release.
+- Migrations 0029 to 0035. An older build does not start on a database that ran them: restore a backup to go back. <!-- draft: 0035 is the Guides' migration -->
+
 ## 0.1.3 (beta)
 
 - Job runtime in PostgreSQL: schedules, jobs under leases, markers. Every background pass runs on it. Last runs and results survive a restart. A failing schedule backs off five intervals at most.

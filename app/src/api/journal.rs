@@ -718,12 +718,16 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("Removed from {who}")
             }
         }
+        // Why, in short: the error names a host, a status or a path. It stays on the event.
         "engine_down" => {
-            let why = text(b, "error").unwrap_or("no answer");
-            if flag(b, "first_contact") {
-                format!("Offline at first contact: {why}")
+            let line = if flag(b, "first_contact") {
+                "Offline at first contact"
             } else {
-                format!("Went offline: {why}")
+                "Went offline"
+            };
+            match text(b, "error").and_then(crate::core::outbound::short_reason) {
+                Some(why) => format!("{line}: {why}"),
+                None => line.to_string(),
             }
         }
         "engine_up" => match (flag(b, "first_contact"), text(b, "version")) {

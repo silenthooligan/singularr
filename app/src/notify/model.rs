@@ -9,6 +9,7 @@
 //! - A channel may narrow by **kind**: movies, shows, or both (no kind named). An event about
 //!   neither (an integration, the access) reaches every channel that subscribes to it.
 
+use crate::core::outbound::short_reason;
 use crate::core::smtp::Mailbox;
 use crate::core::units;
 use chrono::{DateTime, Utc};
@@ -736,8 +737,9 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
             }
         }
         "engine_down" => {
-            if let Some(error) = text(body, "error") {
-                out.push(Fact::new("Error", error));
+            // Why, in short: the error names a host, a status or a path. It stays on the event.
+            if let Some(why) = text(body, "error").as_deref().and_then(short_reason) {
+                out.push(Fact::new("Reason", why));
             }
         }
         "engine_up" => {

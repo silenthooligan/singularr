@@ -29,3 +29,10 @@ Describe the problem and the steps to reproduce it. Do not open a public issue f
 
 Run the workspace behind a reverse proxy that signs the owner in (README, Sign-in). Only that proxy
 should reach the workspace's port. Singularr Requests is the only part meant for viewers.
+
+## Release images
+
+From 0.2.0 on, every release image at `ghcr.io/silenthooligan/singularr` is signed with Sigstore
+(keyless) and carries a build provenance attestation. Both are made by this repository's release
+workflow at the release's tag. [README, Verify an image](README.md#verify-an-image) has the commands
+that check them. An image that fails either check was not built by this repository's release.

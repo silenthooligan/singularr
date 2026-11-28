@@ -118,6 +118,8 @@ struct FakeTdarr {
     docs: Mutex<BTreeMap<(String, String), Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     nodes: Mutex<Value>,
+    /// The nodes cannot be read: the connection is refused.
+    nodes_down: Mutex<bool>,
     reports: Mutex<Value>,
     arr: FakeArr,
 }
@@ -381,6 +383,9 @@ impl Transport for FakeTdarr {
         if req.method == Method::Get {
             return match path.as_str() {
                 "/api/v2/status" => ok(json!({"status": "good", "version": "3.10.00"}).to_string()),
+                "/api/v2/get-nodes" if *self.nodes_down.lock().unwrap() => {
+                    Err(singularr::core::outbound::UNREACHABLE.to_string())
+                }
                 "/api/v2/get-nodes" => ok(self.nodes.lock().unwrap().to_string()),
                 _ => Err(format!("no answer for GET {path}")),
             };
@@ -1167,6 +1172,21 @@ async fn a_failed_run_is_retried_a_cancelled_one_leaves_and_a_lost_one_fails() {
     assert_eq!(run.failure, None);
     let steps = store::steps_of(&st.pool, &id).await.unwrap();
     assert_eq!(steps[0].state, "done");
+
+    // Tdarr cannot be read for a cancel: one sentence, no host or path. Nothing changes.
+    *fake.nodes_down.lock().unwrap() = true;
+    let (status, unread) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/cancel"),
+        None,
+    )
+    .await;
+    *fake.nodes_down.lock().unwrap() = false;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{unread}");
+    assert_eq!(unread["detail"], json!("Could not reach the worker."));
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!((run.state.as_str(), run.cancel_asked_at), ("waiting", None));
 
     // Cancel with no worker on it: cancelled, its folder gone, Tdarr's record removed.
     let (status, cancelled) = call(

@@ -1,9 +1,14 @@
 name: release
 
-# A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI, both native images verified and pushed, then the
-# GitHub release with the changelog's section for that version. Until 1.0 every release is a beta. It
-# is published as the repository's latest release: the Releases box on the front page shows it. A
-# version with a suffix (0.2.0-rc.1) is published as a pre-release and never as the latest.
+# A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI, both native images verified, pushed, signed and
+# attested, then the GitHub release with the changelog's section for that version. Until 1.0 every
+# release is a beta. It is published as the repository's latest release: the Releases box on the front
+# page shows it. A version with a suffix (0.2.0-rc.1, 0.2.0-beta.2) is published as a pre-release and
+# never as the latest, whatever its major version.
+#
+# A release candidate runs every step a release runs. Its tag and the crates' version agree
+# (0.2.0-rc.1); its notes are its own section of the changelog, else the section of the release it
+# is a candidate for (## 0.2.0).
 
 on:
   push:
@@ -22,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      notes: ${{ steps.version.outputs.notes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The tag, the crate version and the changelog agree
@@ -29,10 +35,24 @@ jobs:
         run: |
           set -eu
           tag="${GITHUB_REF_NAME#v}"
+          echo "$tag" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "v$tag is no release tag"; exit 1; }
           crate="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           if [ "$tag" != "$crate" ]; then echo "tag v$tag but Cargo.toml says ${crate:-nothing}"; exit 1; fi
-          grep -q "^## $tag" CHANGELOG.md || { echo "CHANGELOG.md has no section ## $tag"; exit 1; }
+          # A section is its heading alone, or its heading and a word in parentheses: ## 0.2.0 (beta).
+          has() { awk -v v="## $1" '$0 == v || index($0, v " ") == 1 { found = 1 } END { exit !found }' CHANGELOG.md; }
+          notes="$tag"
+          case "$tag" in *-*) has "$tag" || notes="${tag%%-*}" ;; esac
+          has "$notes" || { echo "CHANGELOG.md has no section ## $notes"; exit 1; }
+          # A section still marked as a draft holds back a release; a release candidate may carry it.
+          case "$tag" in
+            *-*) ;;
+            *)
+              if awk -v v="## $notes" '$0 == v || index($0, v " ") == 1 { on = 1; next } /^## / && on { exit } on' CHANGELOG.md | grep -qi '<!-- *draft'; then
+                echo "the section ## $notes of CHANGELOG.md is still marked as a draft"; exit 1
+              fi ;;
+          esac
           echo "version=$tag" >> "$GITHUB_OUTPUT"
+          echo "notes=$notes" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: validate
@@ -44,6 +64,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     with:
       publish: true
       version: ${{ needs.validate.outputs.version }}
@@ -60,10 +82,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.validate.outputs.version }}
+          NOTES: ${{ needs.validate.outputs.notes }}
         run: |
           set -eu
-          awk -v v="## $VERSION" 'index($0, v) == 1 {on = 1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
-          printf '\nImage: `ghcr.io/%s:%s`\n' "$GITHUB_REPOSITORY" "$VERSION" >> notes.md
+          awk -v v="## $NOTES" '$0 == v || index($0, v " ") == 1 { on = 1; next } /^## / && on { exit } on' CHANGELOG.md > notes.md
+          printf '\nImage: `ghcr.io/%s:%s`, signed, with a record of its build ([how to check it](https://github.com/%s#verify-an-image)).\n' \
+            "$GITHUB_REPOSITORY" "$VERSION" "$GITHUB_REPOSITORY" >> notes.md
           flags="--latest"
           case "$VERSION" in *-*) flags="--prerelease --latest=false" ;; esac
           if gh release view "v$VERSION" >/dev/null 2>&1; then

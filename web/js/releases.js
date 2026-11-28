@@ -99,11 +99,12 @@
     btn.replaceWith(shown);
     MQ.toast(`Grab sent to ${list.manager?.name || nameOf(r.data?.manager)}`, 'ok');
     if (confirmed) return;
-    /* Sent: Grabbed once a read finds it, Failed when none does. The reads end with the badge. */
+    /* Sent: Grabbed once a read finds it, Failed when none does. The reads end with the badge. The toast says why in
+       the route's words: the act's own error may name a host, a status or a path. */
     const act = await MQ.follow(r.data?.act_id, () => shown.isConnected, { settle: 300 });
     if (act?.state === 'confirmed') shown.replaceWith(badge('Grabbed'));
     else if (act?.state === 'unknown') shown.replaceWith(badge('Unconfirmed', 'warn'));
-    else if (act?.state === 'failed') { shown.replaceWith(badge('Failed', 'bad')); MQ.toast(act.error || "Couldn't grab", 'bad'); }
+    else if (act?.state === 'failed') { shown.replaceWith(badge('Failed', 'bad')); MQ.toast(MQ.actAnswer(act).data?.detail || "Couldn't grab", 'bad'); }
   }
 
   /** Open the interactive search of a title: t is the title record ({id, title, kind}); scope {season, episode} for

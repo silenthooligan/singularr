@@ -718,7 +718,13 @@ async fn integration_test(
     let ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let (ok, version, detail) = match outcome {
         Ok((version, detail)) => (true, version, detail),
-        Err(why) => (false, None, why),
+        // A failed call in short: the way-out error names a host, a status or a path. It goes
+        // to the log.
+        Err(why) => {
+            tracing::warn!(integration = %id, error = %why, "an integration's test failed");
+            let short = crate::core::outbound::short_reason(&why).map(str::to_string);
+            (false, None, short.unwrap_or(why))
+        }
     };
     checks::recent().record(
         &id,

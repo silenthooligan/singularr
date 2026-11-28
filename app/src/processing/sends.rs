@@ -215,9 +215,11 @@ pub fn confirmed_run(act: &Act) -> Option<&str> {
     act.result.as_ref()?.get("confirmed")?.get("run")?.as_str()
 }
 
-/// What a rule's claim becomes when its act failed: an outcome of the rule's log and why.
+/// What a rule's claim becomes when its act failed: an outcome of the rule's log and why, in
+/// [`crate::core::outbox::reason`]'s words. A refusal is in the service's own words on one line.
+/// A connection's error stays on the act: it names a host, a status or a path.
 pub fn claim_outcome(act: &Act) -> (&'static str, String) {
-    let why = act.error.clone().unwrap_or_default();
+    let why = crate::core::outbox::reason(act.error_class.as_deref(), act.error.as_deref());
     match act.error_class.as_deref() {
         Some(NOT_OFFERED) => ("held", "Sending not supported".to_string()),
         Some(ACCESS) => ("held", "Read-only".to_string()),

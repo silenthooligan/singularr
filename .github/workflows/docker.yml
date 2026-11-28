@@ -2,7 +2,9 @@ name: docker
 
 # Builds the runtime image natively for each architecture, starts it against a throwaway PostgreSQL,
 # scans it, and only then (when asked to publish) pushes it by digest. The promote job puts the release
-# tags on the verified digests.
+# tags on the verified digests, then signs the release and each of its images (cosign, keyless) and
+# records where they were built (a build provenance attestation, pushed to the registry beside them).
+# Both name this workflow, the commit and the run. A release candidate runs the same steps.
 
 on:
   pull_request:
@@ -102,7 +104,7 @@ jobs:
           overwrite: true
 
   promote:
-    name: tag the verified images
+    name: tag, sign and attest the verified images
     if: inputs.publish
     needs: build
     runs-on: ubuntu-latest
@@ -110,6 +112,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write       # the signing certificate of this run (Sigstore's Fulcio)
+      attestations: write   # the build provenance attestation
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -138,3 +142,39 @@ jobs:
           esac
           docker buildx imagetools create $tags $sources
           docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}"
+      - name: The digest of the release
+        id: digest
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "$digest" | grep -Eq '^sha256:[a-f0-9]{64}$'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the release and each of its images
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: cosign sign --yes --recursive "${IMAGE_NAME}@${DIGEST}"
+      - name: Record where the release was built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs a repository an organization owns.
+          create-storage-record: false
+      - name: Check the signature and the attestation
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cosign verify "${IMAGE_NAME}@${DIGEST}" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/docker.yml@refs/tags/v${VERSION}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          gh attestation verify "oci://${IMAGE_NAME}@${DIGEST}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/docker.yml" > /dev/null
+          echo "signed and attested: ${IMAGE_NAME}@${DIGEST}"

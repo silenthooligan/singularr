@@ -188,7 +188,7 @@ fn every_kind() -> Vec<Event> {
             "engine",
             "radarr",
             "sync:radarr",
-            json!({"engine": "radarr", "pass": "titles", "error": "connection refused", "first_contact": false}),
+            json!({"engine": "radarr", "pass": "titles", "error": "10.0.0.61:7878 answered 503 for /api/v3/movie", "first_contact": false}),
         ),
         ev(
             "engine_up",
@@ -723,8 +723,9 @@ fn lines_name_what_happened() {
     let approved = by("request_status_changed");
     assert_eq!(approved.kind, "request.approved");
     assert_eq!(approved.summary, "Approved, was pending");
+    // Why it went offline, in short: the error's host, status and path stay on the event.
     let down = by("engine_down");
-    assert_eq!(down.summary, "Went offline: connection refused");
+    assert_eq!(down.summary, "Went offline: Service error");
     assert_eq!(down.subject.kind, "integration");
     assert_eq!(down.actor.kind, "integration");
     assert_eq!(down.actor.name, "Radarr HD");

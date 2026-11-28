@@ -1116,9 +1116,14 @@ fn refused(e: RetryError) -> Result<Response, AppError> {
             why,
         )),
         RetryError::Db(e) => Err(e.into()),
-        RetryError::Engine(e) => Err(AppError::Upstream(format!(
-            "Could not reach the worker: {e}"
-        ))),
+        // The error names a host, a status or a path: it goes to the log, the answer says it
+        // short.
+        RetryError::Engine(e) => {
+            tracing::warn!(error = %e, "the worker could not be read for a run's change");
+            Err(AppError::Upstream(
+                "Could not reach the worker.".to_string(),
+            ))
+        }
     }
 }
 

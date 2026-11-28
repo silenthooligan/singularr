@@ -991,8 +991,11 @@ async fn report_text(state: &AppState, id: &str, report: &str) -> AppResult<Repo
     }
     let live = live_for(state, std::slice::from_ref(&run)).await;
     let reading = reading(state, &live);
-    let unreachable =
-        |e: EngineError| AppError::Upstream(format!("Could not reach the worker: {e}"));
+    // The error names a host, a status or a path: it goes to the log, the answer says it short.
+    let unreachable = |e: EngineError| {
+        tracing::warn!(run = %id, error = %e, "the worker's report of a run could not be read");
+        AppError::Upstream("Could not reach the worker.".to_string())
+    };
     let found = processing::run_reports(&reading, &run)
         .await
         .map_err(unreachable)?
@@ -1363,14 +1366,15 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     let (lines, codec) = file_facts(state, &held).await?;
 
     // What the service would do with the file, flow by flow: asked now, with a GET that
-    // changes nothing, and only while the integrations are read.
-    let mut down: Option<String> = None;
+    // changes nothing, and only while the integrations are read. A service that does not answer
+    // is said so in short: its error names a host, a status or a path, and goes to the log.
+    let mut down = false;
     let said = if state.config.sync.enabled {
         match processor.options(&path).await {
             Ok(said) => said,
             Err(e) => {
                 tracing::warn!(service = %service, error = %e, "the service did not say what it would do with a file");
-                down = Some(e.to_string());
+                down = true;
                 None
             }
         }
@@ -1453,8 +1457,8 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
         Some(READ_ONLY.to_string())
     } else if !state.config.sync.enabled {
         Some(SYNC_OFF.to_string())
-    } else if let Some(why) = down {
-        Some(format!("No answer from {name}: {why}"))
+    } else if down {
+        Some(format!("No answer from {name}"))
     } else if !offers {
         Some(not_offered_words(&name))
     } else {
@@ -1479,8 +1483,9 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     })
 }
 
-/// A send's act that failed, as a problem naming the act: the service's own words where it said
-/// some, else its reason.
+/// A send's act that failed, as a problem naming the act: a refusal in the service's own words on
+/// one line, every other failure one sentence. A connection's error stays on the act: it names a
+/// host, a status or a path.
 async fn not_taken(
     state: &AppState,
     service: &str,
@@ -1488,15 +1493,17 @@ async fn not_taken(
     access_label: &str,
     act: &Act,
 ) -> AppResult<Response> {
-    let said = |key: &str| {
+    let answered = |key: &str| {
         act.result
             .as_ref()
             .and_then(|r| r.get(key))
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    let words = said("detail").or_else(|| said("reason"));
-    let error = act.error.clone().unwrap_or_default();
+    // The service's own words, on one line.
+    let words = answered("detail")
+        .or_else(|| answered("reason"))
+        .and_then(|w| outbox::said(&w));
     let p = match act.error_class.as_deref().unwrap_or_default() {
         sends::NOT_OFFERED => titled(
             StatusCode::CONFLICT,
@@ -1509,7 +1516,7 @@ async fn not_taken(
         ))
         .problem(),
         "already_staged" => {
-            let detail = match open_run_of(state, service, said("job").as_deref()).await? {
+            let detail = match open_run_of(state, service, answered("job").as_deref()).await? {
                 Some(run) => format!("{name} already has this file in run {run}."),
                 None => format!("{name} already has this file in a queue."),
             };
@@ -1557,7 +1564,15 @@ async fn not_taken(
             "Not sent",
             format!("{SYNC_OFF}."),
         ),
-        _ => AppError::Upstream(format!("{name} did not take the file: {error}")).problem(),
+        outbox::UNAVAILABLE => AppError::not_found(format!("{name} is not configured.")).problem(),
+        // Its send's job ended without sending it: nothing went out.
+        outbox::STRANDED => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            format!("Never sent to {name}."),
+        ),
+        _ => AppError::Upstream(format!("Could not reach {name}.")).problem(),
     };
     Ok(p.with_act(act.id).into_response())
 }

@@ -258,7 +258,17 @@
     if (act.state === 'confirmed' || act.state === 'sent') return { ok: true, status: 201, data: { act: act.id, run: run ? await MQ.api('/processing/runs/' + encodeURIComponent(run)) : null } };
     if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${service} gave no clear answer and may have taken the file.` } };
     const status = { access: 403, refused: 422, already_staged: 409, not_offered: 409, sync_off: 409, by_hand: 409 }[act.errorClass] || (act.state === 'cancelled' ? 409 : 502);
-    return { ok: false, status, data: { code: act.errorClass === 'already_staged' ? 'singularr.already_staged' : '', act: act.id, detail: act.error || '' } };
+    /* The route's words: a refusal in the service's own words, on one line; every other failure one sentence. The
+       act's own error stays on the act: it may name a host, a status or a path. */
+    const said = MQ.said(act.result?.detail || act.result?.reason || '');
+    const words = act.state === 'cancelled' ? 'The send was canceled.' : {
+      refused: said ? `${service} refused the file: ${said}` : `${service} refused the file.`,
+      failed: said ? `${service} failed to take the file: ${said}` : `${service} failed to take the file.`,
+      not_found: `${service} cannot find the file at its manager's path.`, already_staged: `${service} already has this file in a queue.`,
+      unauthorized: `${service} did not accept the API key.`, not_offered: `Sending not supported by ${service}.`, access: `Read-only on ${service}.`,
+      sync_off: 'Integration sync is off.', by_hand: 'Marked not sent.', unavailable: `${service} is not configured.`, stranded: `Never sent to ${service}.`,
+    }[act.errorClass];
+    return { ok: false, status, data: { code: act.errorClass === 'already_staged' ? 'singularr.already_staged' : '', act: act.id, detail: words || `Could not reach ${service}.` } };
   }
 
   /** The hand-off of one file to a processing service: the flows the service runs, what each has done to

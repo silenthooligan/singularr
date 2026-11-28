@@ -672,12 +672,7 @@ pub fn integration_view(
         match row {
             None => ("warn", "Not contacted".to_string()),
             Some(r) if r.ok => ("ok", counts_text(&r.counts)),
-            Some(r) => (
-                "down",
-                r.last_error
-                    .clone()
-                    .unwrap_or_else(|| "Last call failed".to_string()),
-            ),
+            Some(r) => ("down", down_reason(r.last_error.as_deref()).to_string()),
         }
     };
     IntegrationView {
@@ -692,6 +687,15 @@ pub fn integration_view(
         access_source: access.source.to_string(),
         actions: access.action_views(),
     }
+}
+
+/// Why an integration is down, in a short sentence for a line a person reads: the words of the
+/// way-out error its last failed pass recorded, else `Last call failed`. The error itself names a
+/// host, a status or a path: it stays on the integration's record and in the log.
+pub fn down_reason(error: Option<&str>) -> &'static str {
+    error
+        .and_then(crate::core::outbound::short_reason)
+        .unwrap_or("Last call failed")
 }
 
 /// What the last passes counted, counts only (`docs/copy.md`): `4,470 titles, 3 in queue`.
@@ -744,10 +748,11 @@ pub async fn shadow_parse(
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .or_else(|| first_lane_of_arr(&active.policy, arr_id));
-    let arr_parse = engine
-        .parse(name)
-        .await
-        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    // The error names a host, a status or a path: it goes to the log, the answer says it short.
+    let arr_parse = engine.parse(name).await.map_err(|e| {
+        tracing::warn!(manager = %slot.id, error = %e, "a manager's parse could not be read");
+        AppError::Upstream(format!("Could not reach {}.", slot.id))
+    })?;
     let (singularr, singularr_reading) = reading_of(active, name, lane.as_deref());
     let arr_reading = ArrReading {
         quality: arr_parse.quality.clone(),
@@ -1071,6 +1076,7 @@ mod tests {
         );
         assert!(sonarr.detail.contains("SONARR_API_KEY"));
         assert_eq!(view("radarr", None).detail, "Not contacted");
+        const DOWN: &str = "10.0.0.61:7878 did not answer: connection refused or unreachable";
         let row = |ok: bool| store::EngineStateRow {
             engine: "radarr".to_string(),
             kind: "radarr".to_string(),
@@ -1079,7 +1085,7 @@ mod tests {
             version: Some("6.0.4".to_string()),
             last_sync_at: None,
             last_ok_at: None,
-            last_error: (!ok).then(|| "connection refused".to_string()),
+            last_error: (!ok).then(|| DOWN.to_string()),
             latency_ms: None,
             latency_history: vec![],
             counts: serde_json::json!({ "titles": 4470 }),
@@ -1090,11 +1096,18 @@ mod tests {
             (up.state.as_str(), up.version.as_deref(), up.detail.as_str()),
             ("ok", Some("6.0.4"), "4,470 titles")
         );
+        // Down: why in short. The error names a host: it stays on the record.
         let down = view("radarr", Some(&row(false)));
         assert_eq!(
             (down.state.as_str(), down.detail.as_str()),
-            ("down", "connection refused")
+            ("down", "No connection")
         );
+        assert_eq!(
+            down_reason(Some("10.0.0.61:7878 answered 401 for /api/v3/movie")),
+            "Unauthorized"
+        );
+        assert_eq!(down_reason(Some("connection refused")), "Last call failed");
+        assert_eq!(down_reason(None), "Last call failed");
         let json = serde_json::to_value(&up).unwrap();
         assert_eq!(json["type"], "radarr");
         let mut keys: Vec<&String> = json.as_object().unwrap().keys().collect();

@@ -459,6 +459,10 @@ fn a_job_is_named_for_what_it_reads() {
         (v.last_result.as_deref(), v.last_detail.as_deref()),
         (Some("failed"), Some("connection refused"))
     );
+    // A failed call in short: no host, status or path.
+    titles.last_error = Some("10.0.0.61:7878 answered 401 for /api/v3/movie".to_string());
+    let v = schedule_view(&titles, "titles", &of);
+    assert_eq!(v.last_detail.as_deref(), Some("Unauthorized"));
     titles.open = Some("running".to_string());
     let v = schedule_view(&titles, "titles", &of);
     assert!(v.running && !v.can_run && v.next_run.is_none());
