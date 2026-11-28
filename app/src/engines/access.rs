@@ -104,11 +104,17 @@ mod tests {
                 kind.as_str()
             );
         }
-        // The managers: search, grab, import a refused download, remove a download.
-        for kind in [IntegrationType::Radarr, IntegrationType::Sonarr] {
-            let ids: Vec<&str> = actions_of(kind).iter().map(|a| a.id).collect();
-            assert_eq!(ids, ["search", "grab", "import", "remove"]);
-        }
+        // The managers: search, grab, import a refused download, remove a download, import a
+        // processed file; and Radarr's change of a movie.
+        let ids = |kind| -> Vec<&str> { actions_of(kind).iter().map(|a| a.id).collect() };
+        assert_eq!(
+            ids(IntegrationType::Radarr),
+            ["search", "grab", "import", "remove", "import-file", "edit"]
+        );
+        assert_eq!(
+            ids(IntegrationType::Sonarr),
+            ["search", "grab", "import", "remove", "import-file"]
+        );
         assert_eq!(
             actions_of(IntegrationType::Hush),
             &[Action {

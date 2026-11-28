@@ -144,6 +144,17 @@ fn journal_kinds_map_to_events() {
             Some("act.failed"),
         ),
         ("act_failed", json!({"error_class": "by_hand"}), None),
+        // A controller run's act: its run's closing event notifies, once.
+        (
+            "act_failed",
+            json!({"error_class": "refused", "run": "tdarr:20261128T120000Z-0a1b2c3d"}),
+            None,
+        ),
+        (
+            "act_unknown",
+            json!({"run": "tdarr:20261128T120000Z-0a1b2c3d"}),
+            Some("act.unconfirmed"),
+        ),
         ("act_sent", none.clone(), None),
         ("setting_changed", none.clone(), None),
         ("notification_channel_added", none.clone(), None),
@@ -516,10 +527,15 @@ fn facts_name_what_matters_of_each_event() {
             ("Took", "11 min")
         ])
     );
+    // Why an integration went offline, in short: no host, status or path.
     assert_eq!(
-        facts_of("engine_down", json!({"error": "connection refused"})),
-        pairs(&[("Error", "connection refused")])
+        facts_of(
+            "engine_down",
+            json!({"error": "10.0.0.61:7878 did not answer: connection refused or unreachable"})
+        ),
+        pairs(&[("Reason", "No connection")])
     );
+    assert!(facts_of("engine_down", json!({"error": "connection refused"})).is_empty());
     assert_eq!(
         facts_of("integration_access_changed", json!({"to": "act"})),
         pairs(&[("Access", "Write access")])

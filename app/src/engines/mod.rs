@@ -24,6 +24,13 @@ pub mod clients;
 pub mod deluge;
 #[cfg(feature = "ssr")]
 pub mod hush;
+// The processing bridge's worker flows, read for the parity of the controller's flows. Its
+// file is this repository's own: a build without `bridge-parity` has no worker flows to compare.
+// rustfmt loads a module's file whatever its cfg says, and the public tree has no such file:
+// it is formatted by the gate on its own where it exists (tools/gate.sh).
+#[cfg(feature = "bridge-parity")]
+#[rustfmt::skip]
+pub mod hush_flows;
 #[cfg(feature = "ssr")]
 pub mod jellyfin;
 #[cfg(feature = "ssr")]

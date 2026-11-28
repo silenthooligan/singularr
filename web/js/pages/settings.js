@@ -292,7 +292,7 @@
           art: mono(i.typeLabel || i.type, i.group),
           head: html`<div class="mq-row st-dhead">${MQ.badge(i.state)}<span class="muted">${i.detail || ''}</span></div>`,
           body: html`<div data-result></div>
-            ${i.error ? MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.error, i.state === 'down' ? 'bad' : 'warn') : ''}
+            ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${accessBlock(i)}
             <div class="st-dgroups">${conn.fields.length ? group(conn, { flush: true }) : ''}${sched.fields.length ? group(sched, { flush: true }) : ''}</div>
             ${!conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}

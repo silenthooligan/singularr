@@ -9,8 +9,10 @@
 //! - `verdict`: Singularr's verdict on each release, against the file held now (pure).
 //! - `refusal`: what a manager's refusal of an import says, in Singularr's terms (pure).
 //! - `model`: the answers.
-//! - `service`: the searches, grabs, imports and removals, each one journaled.
+//! - `service`: the searches, grabs, imports and removals, each made into an act.
+//! - `acts`: their delivery through the outbox: the send, the read that confirms it, the events.
 
+pub mod acts;
 pub mod model;
 pub mod refusal;
 pub mod service;

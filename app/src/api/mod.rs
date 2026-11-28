@@ -12,6 +12,8 @@ pub mod compress;
 #[cfg(feature = "ssr")]
 pub mod config;
 #[cfg(feature = "ssr")]
+pub mod guides;
+#[cfg(feature = "ssr")]
 pub mod journal;
 #[cfg(feature = "ssr")]
 pub mod metadata;
@@ -25,7 +27,10 @@ pub mod panels;
 #[cfg(feature = "ssr")]
 pub mod processing;
 #[cfg(feature = "ssr")]
+pub mod processing_flows;
+#[cfg(feature = "ssr")]
 pub mod processing_rules;
+pub mod processing_runs;
 pub mod profiles;
 #[cfg(feature = "ssr")]
 pub mod routes;

@@ -21,7 +21,7 @@ use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::outbound::OutboundError;
 use crate::core::outbox::{
     ABSENT, ACCESS, Act, BY_HAND, CANCELLED, CONFIRMED, ConfirmBy, Confirmation, Deliver,
-    Delivered, FAILED, Held, NewAct, Outbox, Plan, Resend, UNAVAILABLE, UNKNOWN,
+    Delivered, FAILED, Held, Hold, NewAct, Outbox, Plan, Resend, UNAVAILABLE, UNKNOWN,
 };
 use crate::engines::service::EngineSet;
 use crate::engines::{EngineError, Refusal};
@@ -33,6 +33,8 @@ use std::time::Duration;
 
 /// The action of a send, as the bridge's adapter declares it.
 pub const ACTION: &str = "send";
+/// The kind of integration a send is for.
+pub const KIND: &str = "bridge";
 /// The first read of a send: at once. The bridge names its job in its answer.
 pub const FIRST_READ: Duration = Duration::ZERO;
 /// The reads after it: 30 s on, then twice as long each time. Six reads take 15.5 min.
@@ -51,7 +53,8 @@ pub const NO_SYNC: &str = "sync_off";
 /// Why a send is held back while the sync is off.
 pub const SYNC_IS_OFF: &str = "Integration sync is off";
 
-/// How a send is confirmed: by reads, never sent again on its own.
+/// How a send is confirmed: by reads, never sent again on its own. The bridge refuses a file an
+/// open run holds: a send gives its open key up at its 2xx.
 pub const PLAN: Plan = Plan {
     confirm: ConfirmBy::Read {
         first: FIRST_READ,
@@ -59,6 +62,7 @@ pub const PLAN: Plan = Plan {
         window: READ_WINDOW,
     },
     resend: Resend::Never,
+    hold: Hold::UntilAnswered,
 };
 
 /// What a send asks: the file, the flow and the title the file belongs to.
@@ -87,9 +91,12 @@ pub fn by_hand(
 ) -> NewAct {
     NewAct {
         integration: service.to_string(),
+        kind: KIND.to_string(),
         action: ACTION.to_string(),
         key,
         open_key: Some(open_key(service, path, flow)),
+        // The route names what was asked (`ask`): the title, the file and the flow.
+        ask: None,
         request: request(title, path, flow),
         subject: Some(("title".to_string(), title.id.to_string())),
         actor: actor.to_string(),
@@ -116,9 +123,11 @@ pub struct RuleSend<'a> {
 pub fn by_rule(s: RuleSend<'_>) -> NewAct {
     NewAct {
         integration: s.service.to_string(),
+        kind: KIND.to_string(),
         action: ACTION.to_string(),
         key: format!("rule:{}:{}:{}", s.rule, s.copy, s.claim),
         open_key: Some(open_key(s.service, s.path, s.flow)),
+        ask: None,
         request: request(s.title, s.path, s.flow),
         subject: Some(("title".to_string(), s.title.id.to_string())),
         actor: format!("rule:{}", s.rule),
@@ -185,6 +194,7 @@ pub fn with(
     sync: bool,
 ) -> Outbox {
     outbox.deliver(
+        KIND,
         ACTION,
         Arc::new(Sends::new(
             pool.clone(),
@@ -205,9 +215,11 @@ pub fn confirmed_run(act: &Act) -> Option<&str> {
     act.result.as_ref()?.get("confirmed")?.get("run")?.as_str()
 }
 
-/// What a rule's claim becomes when its act failed: an outcome of the rule's log and why.
+/// What a rule's claim becomes when its act failed: an outcome of the rule's log and why, in
+/// [`crate::core::outbox::reason`]'s words. A refusal is in the service's own words on one line.
+/// A connection's error stays on the act: it names a host, a status or a path.
 pub fn claim_outcome(act: &Act) -> (&'static str, String) {
-    let why = act.error.clone().unwrap_or_default();
+    let why = crate::core::outbox::reason(act.error_class.as_deref(), act.error.as_deref());
     match act.error_class.as_deref() {
         Some(NOT_OFFERED) => ("held", "Sending not supported".to_string()),
         Some(ACCESS) => ("held", "Read-only".to_string()),
@@ -254,6 +266,7 @@ impl Deliver for Sends {
             Ok(SendOutcome::NotOffered) => no("Sending not supported", NOT_OFFERED),
             Ok(SendOutcome::Unanswered) => Delivered::Unknown {
                 error: NO_CLEAR_ANSWER.to_string(),
+                result: None,
             },
             Ok(SendOutcome::Refused {
                 why,
@@ -340,7 +353,7 @@ impl Deliver for Sends {
                 let (outcome, detail) = claim_outcome(act);
                 store::claim_settled(tx.conn(), act.id, outcome, &detail).await?;
             }
-            CANCELLED => store::claim_settled(tx.conn(), act.id, "held", "Cancelled").await?,
+            CANCELLED => store::claim_settled(tx.conn(), act.id, "held", "Canceled").await?,
             UNKNOWN => {
                 let why = act.error.as_deref().unwrap_or(NO_CLEAR_ANSWER);
                 store::claim_unclear(tx.conn(), act.id, why).await?

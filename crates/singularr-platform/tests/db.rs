@@ -1,5 +1,5 @@
 //! The platform's tests that need a PostgreSQL: API keys, the journal, the migration runner, the
-//! settings, the access book, the job runtime and the markers.
+//! settings, the access book, the job runtime, the markers, the acts and the platform's routes.
 //!
 //! They run only when `SINGULARR_TEST_DATABASE_URL` names a server the tests may create
 //! databases on. Without it each test says so and passes. The gate (`tools/gate.sh`) starts a
@@ -20,7 +20,7 @@ use singularr_platform::markers;
 use singularr_platform::model::{EventQuery, NewApiKey, Paging, Scope};
 use singularr_platform::outbound::{Access, Allowlist as Hosts};
 use singularr_platform::runtime::{
-    self, Cx, Done, Failed, Handler, Lease, Retry, RunNow, Runtime, Schedule, Source, Timing,
+    self, Asked, Cx, Done, Failed, Handler, Lease, Retry, RunNow, Runtime, Schedule, Source, Timing,
 };
 use singularr_platform::settings::model::SettingsPatch;
 use singularr_platform::settings::registry::{Fallback, Field, Group, Kind, Section};
@@ -867,6 +867,101 @@ async fn run_now_starts_within_a_second() {
         RunNow::Running
     );
     assert_eq!(running.run_now("nothing").await.unwrap(), RunNow::Unknown);
+    running.stop().await;
+    t.drop_db().await;
+}
+
+/// An ask names the job that makes the run: the new one, or the one that was queued already.
+/// Whoever follows the run reads it by that id until it ends, whatever the schedule's other
+/// runs do. A job of another schedule is no run of this one, whatever its id.
+#[tokio::test]
+async fn a_run_asked_for_is_named_and_read_by_its_id() {
+    let Some(t) = TestDb::new("jobs_run_of").await else {
+        return;
+    };
+    let music = every("folder:music", "scan.music", "scan", 3600, 60);
+    let index = every("singularr:index", "search.index", "index", 3600, 60);
+    Runtime::reconcile(&t.pool, &[music, index]).await.unwrap();
+    sqlx::query("UPDATE job_schedules SET next_run_at = now() + interval '1 hour'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime::latest_run(&t.pool, "folder:music").await.unwrap(),
+        None,
+        "it never ran"
+    );
+    assert_eq!(
+        runtime::ask(&t.pool, "nothing").await.unwrap(),
+        Asked::Unknown
+    );
+    let Asked::Queued { id: first, .. } = runtime::ask(&t.pool, "folder:music").await.unwrap()
+    else {
+        panic!("the ask queues a job");
+    };
+    assert_eq!(
+        runtime::ask(&t.pool, "folder:music").await.unwrap(),
+        Asked::Waiting(first)
+    );
+    let queued = runtime::run_of(&t.pool, "folder:music", first)
+        .await
+        .unwrap()
+        .expect("the run is the schedule's");
+    assert_eq!((queued.id, queued.now.state.as_str()), (first, "queued"));
+    assert_eq!(
+        runtime::latest_run(&t.pool, "folder:music").await.unwrap(),
+        Some(queued)
+    );
+    assert_eq!(
+        runtime::run_of(&t.pool, "singularr:index", first)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime::run_of(&t.pool, "folder:music", first + 1000)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // The first run fails. The second is asked for and held: the first is still read by its
+    // id as it ended. The open one is the latest.
+    let scans = Arc::new(counting(&[Act::Fail, Act::Hold]));
+    let running = Runtime::new(t.pool.clone(), quick())
+        .handle("scan.music", scans.clone())
+        .workers("scan", 1)
+        .start();
+    let ended = runtime::ended(&t.pool, first).await.unwrap().unwrap();
+    assert_eq!(ended.state, "failed");
+    let failed = runtime::run_of(&t.pool, "folder:music", first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (failed.now.state.as_str(), failed.now.error.as_deref()),
+        ("failed", Some("run 1 failed"))
+    );
+    let Asked::Queued { id: second, .. } = runtime::ask(&t.pool, "folder:music").await.unwrap()
+    else {
+        panic!("a schedule whose run ended takes a new ask");
+    };
+    assert!(second > first);
+    assert!(until(Duration::from_secs(2), || scans.runs() == 2).await);
+    assert_eq!(
+        runtime::ask(&t.pool, "folder:music").await.unwrap(),
+        Asked::Running(second)
+    );
+    let latest = runtime::latest_run(&t.pool, "folder:music")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.id, latest.now.state.as_str()), (second, "running"));
+    let again = runtime::run_of(&t.pool, "folder:music", first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, failed);
     running.stop().await;
     t.drop_db().await;
 }
@@ -1844,12 +1939,102 @@ async fn a_marker_keeps_its_value() {
     t.drop_db().await;
 }
 
+/// A handler that holds the jobs of one integration until it is let go and ends the others at
+/// once. It notes how many of the held integration's jobs ran at once at most. It keeps the
+/// names of the jobs it ended, in order.
+struct Gate {
+    held: &'static str,
+    open: tokio::sync::watch::Receiver<bool>,
+    running: AtomicUsize,
+    most: AtomicUsize,
+    ended: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Handler for Gate {
+    async fn run(&self, cx: Cx) -> Result<Done, Failed> {
+        let name = cx.job.payload["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if cx.job.integration.as_deref() == Some(self.held) {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            let mut open = self.open.clone();
+            while !*open.borrow() {
+                if open.changed().await.is_err() {
+                    break;
+                }
+            }
+            self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.ended.lock().unwrap().push(name);
+        Ok(Done::from("ended"))
+    }
+}
+
+/// On a queue with a limit per integration, a slow integration holds that many workers at most:
+/// the jobs of the others run meanwhile. Its next job waits for its first.
+#[tokio::test]
+async fn a_slow_integration_holds_one_worker_of_a_queue_with_a_limit() {
+    let Some(t) = TestDb::new("runtime_fair").await else {
+        return;
+    };
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let handler = Arc::new(Gate {
+        held: "slow",
+        open: gate,
+        running: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        ended: Mutex::new(Vec::new()),
+    });
+    for (name, integration) in [
+        ("slow-1", "slow"),
+        ("slow-2", "slow"),
+        ("fast-1", "fast"),
+        ("fast-2", "fast"),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (kind, queue, integration, payload)
+             VALUES ('gate', 'fair', $1, jsonb_build_object('name', $2::text))",
+        )
+        .bind(integration)
+        .bind(name)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
+    let running = Runtime::new(t.pool.clone(), quick())
+        .handle("gate", handler.clone())
+        .workers("fair", 2)
+        .per_integration("fair", 1)
+        .start();
+    let ended = || handler.ended.lock().unwrap().clone();
+    assert!(
+        until(Duration::from_secs(10), || ended().len() == 2).await,
+        "the other integration's jobs ran: {:?}",
+        ended()
+    );
+    assert_eq!(ended(), vec!["fast-1", "fast-2"]);
+    let held: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM jobs WHERE integration = 'slow' ORDER BY id")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(held, vec!["running", "queued"], "its second job waits");
+    open.send(true).unwrap();
+    assert!(until(Duration::from_secs(10), || ended().len() == 4).await);
+    assert_eq!(handler.most.load(Ordering::SeqCst), 1, "one at a time");
+    running.stop().await;
+    t.drop_db().await;
+}
+
 /// The act outbox over its tables. Each test sets the answers of its delivery.
 mod outbox_tests {
     use super::*;
     use singularr_platform::journal::JournalTx;
     use singularr_platform::outbox::{
-        self, Act, ConfirmBy, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held,
+        self, Act, ConfirmBy, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held, Hold,
         NewAct, Outbox, Plan, Resend,
     };
 
@@ -1897,6 +2082,7 @@ mod outbox_tests {
             if sends.is_empty() {
                 Delivered::Unknown {
                     error: "no answer scripted".to_string(),
+                    result: None,
                 }
             } else {
                 sends.remove(0)
@@ -1926,13 +2112,16 @@ mod outbox_tests {
             window: Duration::from_secs(600),
         },
         resend: Resend::Never,
+        hold: Hold::UntilSettled,
     };
 
     fn new_act(key: &str, path: &str) -> NewAct {
         NewAct {
             integration: "bridge".to_string(),
+            kind: "bridge".to_string(),
             action: "send".to_string(),
             key: key.to_string(),
+            ask: None,
             open_key: Some(format!("send:bridge:{path}:audio")),
             request: json!({"path": path, "flow": "audio"}),
             subject: Some(("title".to_string(), "7".to_string())),
@@ -1959,8 +2148,8 @@ mod outbox_tests {
         loop {
             let next: Option<(String, serde_json::Value)> = sqlx::query_as(
                 "UPDATE jobs SET state = 'done', finished_at = now()
-                 WHERE id = (SELECT id FROM jobs WHERE queue = 'acts' AND state = 'queued'
-                             ORDER BY id LIMIT 1)
+                 WHERE id = (SELECT id FROM jobs WHERE queue IN ('acts', 'acts.read')
+                             AND state = 'queued' ORDER BY id LIMIT 1)
                  RETURNING kind, payload",
             )
             .fetch_optional(pool)
@@ -2001,7 +2190,8 @@ mod outbox_tests {
                 Confirmation::Done(json!({"run": "bridge:j1"})),
             ],
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         let Enqueued::New(act) = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
             .unwrap()
@@ -2077,8 +2267,7 @@ mod outbox_tests {
             enqueue(&t.pool, &journal, &outbox, new_act("api:o:k3", "/a.mkv")).await,
             Ok(Enqueued::New(_))
         ));
-        // A sent act holds its open key no more: the service has the file. It refuses a second
-        // copy itself.
+        // A sent act holds its open key: a second ask of it is that act.
         let sent = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k4", "/d.mkv"))
             .await
             .unwrap()
@@ -2090,7 +2279,7 @@ mod outbox_tests {
             .unwrap();
         assert!(matches!(
             enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/d.mkv")).await,
-            Ok(Enqueued::New(_))
+            Ok(Enqueued::Open(open)) if open.id == sent.id
         ));
         t.drop_db().await;
     }
@@ -2108,10 +2297,12 @@ mod outbox_tests {
             READ_NOW,
             vec![Delivered::Unknown {
                 error: "No clear answer".to_string(),
+                result: None,
             }],
             Vec::new(),
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
             .unwrap()
@@ -2176,7 +2367,8 @@ mod outbox_tests {
         let journal = Journal::new();
         let absent = || vec![Confirmation::Absent; outbox::READS as usize];
         let never = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], absent());
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", never.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", never.clone());
         let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
             .unwrap()
@@ -2199,7 +2391,8 @@ mod outbox_tests {
             ],
             [absent(), absent(), absent()].concat(),
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", again.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", again.clone());
         let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/b.mkv"))
             .await
             .unwrap()
@@ -2219,76 +2412,207 @@ mod outbox_tests {
         t.drop_db().await;
     }
 
-    /// An act a read proved absent goes back to pending to be sent again. A newer act of its file
-    /// and flow that took the open key while it was sent stands for it: it fails. The job of the
-    /// read ends well. The newer act is left as it was.
+    /// An act holds its open key until it is confirmed or failed, `sent` included. An action whose
+    /// service refuses a repeat gives it up at its 2xx: a newer ask then is a new act. A read that
+    /// finds the service's no fails the act at once, never sent again. Reads that cannot tell
+    /// decide nothing: a sent act its last read does not see is unknown, its key held. A second ask
+    /// of it is that act.
     #[tokio::test]
-    async fn an_absent_act_whose_open_key_a_newer_act_holds_fails_as_superseded() {
-        let Some(t) = TestDb::new("outbox_superseded").await else {
+    async fn an_open_key_holds_until_its_act_settles() {
+        let Some(t) = TestDb::new("outbox_keys").await else {
             return;
         };
         let journal = Journal::new();
-        let d = Scripted::new(
+        // Given up at the 2xx: the bridge refuses a second copy itself.
+        let answered = Scripted::new(
+            Plan {
+                hold: Hold::UntilAnswered,
+                ..READ_NOW
+            },
+            vec![Delivered::Answered(json!({}))],
+            Vec::new(),
+        );
+        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver(
+            "bridge",
+            "send",
+            answered.clone(),
+        );
+        let first = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(first.id).await.unwrap(), "Sent");
+        assert_eq!(state_of(&t.pool, first.id).await.open_key, None);
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/a.mkv")).await,
+            Ok(Enqueued::New(_))
+        ));
+        // The jobs of these two are not run here.
+        sqlx::query("DELETE FROM jobs WHERE queue IN ('acts', 'acts.read')")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        // Held until settled: the service's no at a read fails it at once.
+        let held = Scripted::new(
             Plan {
                 resend: Resend::WhenAbsent,
                 ..READ_NOW
             },
             vec![Delivered::Answered(json!({}))],
-            vec![Confirmation::Absent; outbox::READS as usize],
+            vec![Confirmation::Failed(
+                "Search failed: no indexers".to_string(),
+            )],
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
-        let old = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", held.clone());
+        let refused = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k3", "/b.mkv"))
             .await
             .unwrap()
             .into_act();
-        assert_eq!(outbox.send(old.id).await.unwrap(), "Sent");
-        // A sent act holds its open key no more: a newer act of the file and the flow takes it.
-        let Enqueued::New(newer) =
-            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/a.mkv"))
-                .await
-                .unwrap()
-        else {
-            panic!("a new act")
-        };
-        // The old act's reads alone run: each proves it absent.
-        let mut last = String::new();
-        loop {
-            let next: Option<(i64, i64)> = sqlx::query_as(
-                "UPDATE jobs SET state = 'done', finished_at = now()
-                 WHERE id = (SELECT id FROM jobs WHERE kind = 'act.confirm' AND state = 'queued'
-                             AND (payload->>'act')::bigint = $1 ORDER BY id LIMIT 1)
-                 RETURNING (payload->>'send')::bigint, (payload->>'read')::bigint",
-            )
-            .bind(old.id)
-            .fetch_optional(&t.pool)
-            .await
-            .unwrap();
-            let Some((send, read)) = next else {
-                break;
-            };
-            last = outbox
-                .confirm(
-                    old.id,
-                    i32::try_from(send).unwrap(),
-                    u32::try_from(read).unwrap(),
-                )
-                .await
-                .expect("the read's job ends well");
-        }
-        assert_eq!(last, "Failed: Superseded");
-        let failed = state_of(&t.pool, old.id).await;
+        run_acts(&t.pool, &outbox).await;
+        let failed = state_of(&t.pool, refused.id).await;
         assert_eq!(
             (
                 failed.state.as_str(),
                 failed.error_class.as_deref(),
+                failed.error.as_deref()
+            ),
+            (
+                "failed",
+                Some(outbox::REFUSED),
+                Some("Search failed: no indexers")
+            )
+        );
+        assert_eq!(held.sent.load(Ordering::SeqCst), 1, "never sent again");
+        // A sent act whose reads cannot tell: at its last read it is unknown, its key held. Nothing
+        // is sent again.
+        let unseen = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", unseen.clone());
+        let lost = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k4", "/c.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let ended = state_of(&t.pool, lost.id).await;
+        assert_eq!(
+            (
+                ended.state.as_str(),
+                ended.error_class.as_deref(),
+                ended.error.as_deref(),
+                ended.open_key.is_some()
+            ),
+            ("unknown", Some(outbox::UNSEEN), Some("Not seen"), true)
+        );
+        assert_eq!(unseen.sent.load(Ordering::SeqCst), 1, "never sent again");
+        assert_eq!(unseen.changes(), vec!["sent", "unknown"]);
+        assert_eq!(bodies(&t.pool, "act_unknown").await.len(), 1);
+        // A second ask of it is that act.
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/c.mkv")).await,
+            Ok(Enqueued::Open(open)) if open.id == lost.id
+        ));
+        t.drop_db().await;
+    }
+
+    /// The sweep settles an open act no job of its own will move, once it has stood unchanged
+    /// a while. A sent act holding its key whose read's job died is unknown, its key held: it
+    /// needs the owner's look. A pending act whose send's job is gone fails before anything went
+    /// out: its key is free. An act a job of its own still moves is left.
+    #[tokio::test]
+    async fn the_sweep_settles_an_open_act_no_job_will_move() {
+        let Some(t) = TestDb::new("outbox_sweep").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let d = Scripted::new(READ_NOW, vec![Delivered::Answered(json!({}))], Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
+        let sent = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(sent.id).await.unwrap(), "Sent");
+        let pending = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k2", "/b.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        let moving = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k3", "/c.mkv"))
+            .await
+            .unwrap()
+            .into_act();
+        // The jobs of the first two died for good: the read of the sent act, the pending one's send.
+        sqlx::query(
+            "UPDATE jobs SET state = 'dead', finished_at = now()
+             WHERE state = 'queued' AND (payload->>'act')::bigint = ANY($1)",
+        )
+        .bind(vec![sent.id, pending.id])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        // Changed lately: the sweep leaves them.
+        assert_eq!(
+            outbox
+                .sweep(outbox::SWEEP_AFTER, outbox::SWEEP_MAX)
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::query("UPDATE acts SET updated_at = now() - interval '11 minutes'")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox
+                .sweep(outbox::SWEEP_AFTER, outbox::SWEEP_MAX)
+                .await
+                .unwrap(),
+            2
+        );
+        let unseen = state_of(&t.pool, sent.id).await;
+        assert_eq!(
+            (
+                unseen.state.as_str(),
+                unseen.error_class.as_deref(),
+                unseen.open_key.is_some()
+            ),
+            ("unknown", Some(outbox::UNSEEN), true)
+        );
+        let looked = outbox::store::to_look_at(
+            &t.pool,
+            Duration::from_secs(30),
+            chrono::Utc::now() - chrono::Duration::days(7),
+            50,
+        )
+        .await
+        .unwrap();
+        assert!(looked.iter().any(|a| a.id == sent.id), "{looked:?}");
+        let failed = state_of(&t.pool, pending.id).await;
+        assert_eq!(
+            (
+                failed.state.as_str(),
+                failed.error_class.as_deref(),
+                failed.error.as_deref(),
                 failed.attempts
             ),
-            ("failed", Some(outbox::SUPERSEDED), 1)
+            ("failed", Some(outbox::STRANDED), Some("Never sent"), 0)
         );
-        assert_eq!(state_of(&t.pool, newer.id).await.state, "pending");
-        assert_eq!(d.sent.load(Ordering::SeqCst), 1, "sent once");
-        assert!(bodies(&t.pool, "act_resent").await.is_empty());
-        assert_eq!(d.changes(), vec!["sent", "failed"]);
+        // The one whose send's job still waits is left as it was.
+        assert_eq!(state_of(&t.pool, moving.id).await.state, "pending");
+        assert_eq!(
+            d.sent.load(Ordering::SeqCst),
+            1,
+            "nothing was sent by the sweep"
+        );
+        // The failed act's key is free. The unknown one's holds: a second ask of it is that act.
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k4", "/b.mkv")).await,
+            Ok(Enqueued::New(_))
+        ));
+        assert!(matches!(
+            enqueue(&t.pool, &journal, &outbox, new_act("api:o:k5", "/a.mkv")).await,
+            Ok(Enqueued::Open(open)) if open.id == sent.id
+        ));
         t.drop_db().await;
     }
 
@@ -2305,7 +2629,8 @@ mod outbox_tests {
             vec![Delivered::Answered(json!({}))],
             vec![Confirmation::Done(json!({}))],
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         for round in 0..5 {
             let path = format!("/race-{round}.mkv");
             let (a, b) = tokio::join!(
@@ -2349,6 +2674,351 @@ mod outbox_tests {
         t.drop_db().await;
     }
 
+    /// An action confirmed by its answer or by a read is confirmed at its 2xx. No read is made.
+    /// One without a clear answer is read: the read confirms it.
+    #[tokio::test]
+    async fn an_act_its_answer_confirms_is_read_only_without_a_clear_answer() {
+        let Some(t) = TestDb::new("outbox_answer_or_read").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let plan = Plan {
+            confirm: ConfirmBy::AnswerOrRead {
+                first: Duration::ZERO,
+                every: Duration::from_secs(5),
+                window: Duration::from_secs(120),
+            },
+            resend: Resend::Never,
+            hold: Hold::UntilSettled,
+        };
+        let d = Scripted::new(
+            plan,
+            vec![
+                Delivered::Answered(json!({"steps": 1})),
+                Delivered::Unknown {
+                    error: "No clear answer".to_string(),
+                    result: None,
+                },
+            ],
+            vec![Confirmation::Done(json!({"paused": true}))],
+        );
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "pause", d.clone());
+        let mut answered = new_act("api:o:p1", "/a.mkv");
+        answered.kind = "worker".to_string();
+        answered.action = "pause".to_string();
+        let answered = enqueue(&t.pool, &journal, &outbox, answered)
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(answered.id).await.unwrap(), "Confirmed");
+        let reads: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'act.confirm' AND (payload->>'act')::bigint = $1",
+        )
+        .bind(answered.id)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(reads, 0, "no read of an answered act");
+        let mut unclear = new_act("api:o:p2", "/b.mkv");
+        unclear.kind = "worker".to_string();
+        unclear.action = "pause".to_string();
+        let unclear = enqueue(&t.pool, &journal, &outbox, unclear)
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let read = state_of(&t.pool, unclear.id).await;
+        assert_eq!(
+            (read.state.as_str(), read.result),
+            ("confirmed", Some(json!({"confirmed": {"paused": true}})))
+        );
+        t.drop_db().await;
+    }
+
+    /// An act of `ConfirmBy::AnswerOrRead` without a clear answer: a read that proves it absent
+    /// at its last read fails it under `Never`. One that cannot tell leaves it unknown. A read
+    /// that sees it other than asked fails it in its words. One the sweep finds `sending` is
+    /// unknown, its reads queued. The reads count from the end of the send. A bucket's act that
+    /// failed answers no repeat: the repeat is a new act.
+    #[tokio::test]
+    async fn an_unclear_act_its_answer_would_confirm_is_settled_by_what_its_reads_see() {
+        let Some(t) = TestDb::new("outbox_unclear").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let plan = Plan {
+            confirm: ConfirmBy::AnswerOrRead {
+                first: Duration::from_secs(5),
+                every: Duration::from_secs(5),
+                window: Duration::from_secs(120),
+            },
+            resend: Resend::Never,
+            hold: Hold::UntilSettled,
+        };
+        let unclear = || Delivered::Unknown {
+            error: "No clear answer".to_string(),
+            result: Some(json!({"steps": 1})),
+        };
+        let act_with = |key: &str, path: &str| {
+            let mut a = new_act(key, path);
+            a.kind = "worker".to_string();
+            a.action = "limits".to_string();
+            a
+        };
+        let reads = vec![Confirmation::Absent; outbox::READS as usize];
+        let d = Scripted::new(plan, vec![unclear()], reads);
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let absent = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u1", "/a"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let failed = state_of(&t.pool, absent.id).await;
+        assert_eq!(
+            (
+                failed.state.as_str(),
+                failed.error_class.as_deref(),
+                failed.result.clone()
+            ),
+            ("failed", Some(outbox::ABSENT), Some(json!({"steps": 1})))
+        );
+        assert_eq!(d.sent.load(Ordering::SeqCst), 1, "never sent again");
+        // Reads that cannot tell: unknown it stays.
+        let d = Scripted::new(plan, vec![unclear()], Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let stays = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u2", "/b"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        assert_eq!(state_of(&t.pool, stays.id).await.state, "unknown");
+        // Seen other than asked: it fails in the read's words.
+        let reads = vec![Confirmation::Differs("Stopped at 3".to_string()); outbox::READS as usize];
+        let d = Scripted::new(plan, vec![unclear()], reads);
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let differs = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u3", "/c"))
+            .await
+            .unwrap()
+            .into_act();
+        run_acts(&t.pool, &outbox).await;
+        let stopped = state_of(&t.pool, differs.id).await;
+        assert_eq!(
+            (stopped.state.as_str(), stopped.error.as_deref()),
+            ("failed", Some("Stopped at 3"))
+        );
+        // Found sending by the sweep: unknown, its reads queued.
+        let d = Scripted::new(plan, Vec::new(), Vec::new());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("worker", "limits", d.clone());
+        let lost = enqueue(&t.pool, &journal, &outbox, act_with("api:o:u4", "/d"))
+            .await
+            .unwrap()
+            .into_act();
+        sqlx::query(
+            "UPDATE acts SET state = 'sending', attempts = 1, sent_at = now(),
+                    updated_at = now() - interval '11 minutes' WHERE id = $1",
+        )
+        .bind(lost.id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET state = 'dead' WHERE (payload->>'act')::bigint = $1")
+            .bind(lost.id)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox
+                .sweep(outbox::SWEEP_AFTER, outbox::SWEEP_MAX)
+                .await
+                .unwrap(),
+            1
+        );
+        let swept = state_of(&t.pool, lost.id).await;
+        assert_eq!(
+            (swept.state.as_str(), swept.error_class.as_deref()),
+            ("unknown", Some(outbox::UNRECORDED))
+        );
+        let read: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM jobs WHERE kind = 'act.confirm' AND state = 'queued'
+             AND (payload->>'act')::bigint = $1",
+        )
+        .bind(lost.id)
+        .fetch_optional(&t.pool)
+        .await
+        .unwrap();
+        let read = read.expect("its first read is queued");
+        assert!(read["base"].is_i64(), "{read}");
+        // The reads count from the end of the send: a send that lasted 30 s moves them on.
+        sqlx::query("UPDATE acts SET sent_at = now() - interval '30 seconds' WHERE id = $1")
+            .bind(lost.id)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        let base =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(read["base"].as_i64().unwrap());
+        outbox.confirm_from(lost.id, 1, 1, base).await.unwrap();
+        let wait: f64 = sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM run_at - now())::float8 FROM jobs
+             WHERE kind = 'act.confirm' AND (payload->>'read')::int = 2
+             AND (payload->>'act')::bigint = $1",
+        )
+        .bind(lost.id)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert!(
+            wait > 5.0,
+            "the second read waits from the end of the send: {wait}"
+        );
+        // A bucket's act that failed answers no repeat: the repeat is a new act, under the key
+        // and one suffix (`:1`, `:2`). Eight acts of one bucket at most: then the last failure
+        // answers until the bucket rolls.
+        let at = chrono::Utc::now();
+        let key = outbox::bucket_key("user:o", "h", at);
+        let down = || Delivered::No {
+            error: "down".to_string(),
+            class: "unreachable".to_string(),
+            result: None,
+        };
+        let refused = Scripted::new(
+            READ_NOW,
+            (0..outbox::BUCKET_FAILS).map(|_| down()).collect(),
+            Vec::new(),
+        );
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", refused.clone());
+        let mut keys = Vec::new();
+        let mut last = 0;
+        for _ in 0..outbox::BUCKET_FAILS {
+            let enqueued = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
+                .await
+                .unwrap();
+            let act = match enqueued {
+                Enqueued::New(act) => act,
+                other => panic!("a new act: {other:?}"),
+            };
+            run_acts(&t.pool, &outbox).await;
+            assert_eq!(state_of(&t.pool, act.id).await.state, "failed");
+            keys.push(act.idempotency_key.clone());
+            last = act.id;
+        }
+        assert_eq!(
+            keys[..3],
+            [key.clone(), format!("{key}:1"), format!("{key}:2")]
+        );
+        assert_eq!(keys[outbox::BUCKET_FAILS - 1], format!("{key}:7"));
+        let bound = enqueue(&t.pool, &journal, &outbox, new_act(&key, "/e"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&bound, Enqueued::Same(a) if a.id == last && a.state == "failed"),
+            "{bound:?}"
+        );
+        assert_eq!(
+            refused.sent.load(Ordering::SeqCst),
+            outbox::BUCKET_FAILS,
+            "nothing more is sent"
+        );
+        t.drop_db().await;
+    }
+
+    /// An unknown act whose reads are queued is being checked. Once they ran, the owner marks it
+    /// done: it is confirmed by hand, the event names the owner, its delivery hears of it and its
+    /// open key is free. Only an unknown act takes that word. A refusal's words fit a surface.
+    #[tokio::test]
+    async fn an_unknown_act_is_checked_then_marked_done_by_its_owner() {
+        let Some(t) = TestDb::new("outbox_done").await else {
+            return;
+        };
+        let journal = Journal::new();
+        let d = Scripted::new(
+            READ_NOW,
+            vec![Delivered::Unknown {
+                error: "No clear answer".to_string(),
+                result: None,
+            }],
+            Vec::new(),
+        );
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
+        let act = enqueue(&t.pool, &journal, &outbox, new_act("api:o:done", "/d"))
+            .await
+            .unwrap()
+            .into_act();
+        assert_eq!(outbox.send(act.id).await.unwrap(), "Unconfirmed");
+        assert!(
+            outbox::checking(&t.pool, act.id).await.unwrap(),
+            "its reads are queued"
+        );
+        run_acts(&t.pool, &outbox).await;
+        assert_eq!(state_of(&t.pool, act.id).await.state, "unknown");
+        assert!(
+            !outbox::checking(&t.pool, act.id).await.unwrap(),
+            "its reads ran"
+        );
+        let done = outbox
+            .done_by_hand(act.id, "user:owner@example.org")
+            .await
+            .unwrap()
+            .expect("an unknown act is marked done");
+        assert_eq!(
+            (done.state.as_str(), done.error_class.as_deref()),
+            ("confirmed", Some(outbox::DONE_BY_HAND))
+        );
+        assert_eq!(
+            done.result.as_ref().unwrap()["confirmed"]["by"],
+            "user:owner@example.org"
+        );
+        assert_eq!(d.changes().last().map(String::as_str), Some("confirmed"));
+        let (actor, class): (String, Option<String>) = sqlx::query_as(
+            "SELECT actor, body->>'error_class' FROM events
+             WHERE kind = 'act_confirmed' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (actor.as_str(), class.as_deref()),
+            ("user:owner@example.org", Some(outbox::DONE_BY_HAND))
+        );
+        assert!(
+            outbox
+                .done_by_hand(act.id, "user:owner@example.org")
+                .await
+                .unwrap()
+                .is_none(),
+            "only an unknown act"
+        );
+        let next = enqueue(&t.pool, &journal, &outbox, new_act("api:o:next", "/d"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(next, Enqueued::New(_)),
+            "its key is free: {next:?}"
+        );
+        // A refusal in the service's words, one line; every other class in Singularr's.
+        assert_eq!(
+            outbox::reason(Some(outbox::REFUSED), Some("Movie does not\nexist\t")),
+            "Movie does not exist"
+        );
+        assert_eq!(
+            outbox::reason(Some("unreachable"), Some("10.0.0.60 answered 404 for /api")),
+            "No connection"
+        );
+        assert_eq!(outbox::reason(Some(outbox::REFUSED), Some(" ")), "Refused");
+        let long = "x".repeat(400);
+        assert_eq!(
+            outbox::said(&long).unwrap().chars().count(),
+            outbox::SAID_MAX
+        );
+        t.drop_db().await;
+    }
+
     /// An act whose action's access was taken back fails before anything is sent. A pending act
     /// is cancelled before a worker takes it. An action confirmed by its answer is confirmed at
     /// once.
@@ -2362,11 +3032,13 @@ mod outbox_tests {
             Plan {
                 confirm: ConfirmBy::Answer,
                 resend: Resend::WhenAbsent,
+                hold: Hold::UntilSettled,
             },
             vec![Delivered::Answered(json!({"done": true}))],
             Vec::new(),
         );
-        let outbox = Outbox::new(t.pool.clone(), journal.clone()).deliver("send", d.clone());
+        let outbox =
+            Outbox::new(t.pool.clone(), journal.clone()).deliver("bridge", "send", d.clone());
         d.allows.store(false, Ordering::SeqCst);
         let refused = enqueue(&t.pool, &journal, &outbox, new_act("api:o:k1", "/a.mkv"))
             .await
@@ -2433,4 +3105,125 @@ mod outbox_tests {
         assert_eq!(rested.state, "confirmed");
         t.drop_db().await;
     }
+}
+
+/// The platform's routes stand alone: a router of the platform's state, the domain's report a
+/// fixed one. The health answers without a sign-in. Behind the read check: the caller, a key
+/// made, listed and revoked, the journal and its event of the key. No caller: 401. A key without
+/// `admin` revokes nothing: 403.
+#[tokio::test]
+async fn the_platform_s_routes_answer_on_their_own() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use singularr_platform::api::{self, PlatformState, Report};
+    use singularr_platform::model::Health;
+    use tower::ServiceExt;
+    let Some(t) = TestDb::new("platform_api").await else {
+        return;
+    };
+    struct Fixed;
+    #[async_trait]
+    impl Report for Fixed {
+        async fn health(&self) -> Health {
+            Health {
+                status: "ok".into(),
+                version: "test".into(),
+                database: true,
+                sync_enabled: false,
+                policy_hash: "h".into(),
+                policy_source: "builtin".into(),
+                engines: Vec::new(),
+            }
+        }
+    }
+    let state = PlatformState {
+        pool: t.pool.clone(),
+        journal: Journal::new(),
+        owners: Allowlist::parse("owner@example.com"),
+        report: Arc::new(Fixed),
+    };
+    let protected = api::router().layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        api::require_read,
+    ));
+    let app = axum::Router::new()
+        .nest("/api/v1", api::public().merge(protected))
+        .with_state(state);
+    let ask_as = |method: &str,
+                  path: &str,
+                  who: Option<(&'static str, String)>,
+                  body: Option<serde_json::Value>| {
+        let app = app.clone();
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some((name, value)) = who {
+            req = req.header(name, value);
+        }
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        }
+    };
+    let owner = || Some(("x-auth-request-email", "owner@example.com".to_string()));
+    let ask =
+        |method: &'static str, path: &str, as_owner: bool, body: Option<serde_json::Value>| {
+            ask_as(method, path, as_owner.then(owner).flatten(), body)
+        };
+    let (status, health) = ask("GET", "/api/v1/health", false, None).await;
+    assert_eq!(
+        (status, &health["status"], &health["policy_source"]),
+        (StatusCode::OK, &json!("ok"), &json!("builtin"))
+    );
+    let (status, _) = ask("GET", "/api/v1/whoami", false, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, me) = ask("GET", "/api/v1/whoami", true, None).await;
+    assert_eq!((status, &me["kind"]), (StatusCode::OK, &json!("owner")));
+    let (status, made) = ask(
+        "POST",
+        "/api/v1/keys",
+        true,
+        Some(json!({"name": "reader", "scopes": ["read"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["key"]["id"].as_i64().unwrap();
+    let (status, listed) = ask("GET", "/api/v1/keys", true, None).await;
+    assert_eq!(
+        (status, listed["items"][0]["id"].as_i64()),
+        (StatusCode::OK, Some(id)),
+        "{listed}"
+    );
+    let (status, page) = ask("GET", "/api/v1/events?kind=key_created", true, None).await;
+    assert_eq!(
+        (status, page["items"][0]["kind"].as_str()),
+        (StatusCode::OK, Some("key_created")),
+        "{page}"
+    );
+    let reader = format!("Bearer {}", made["secret"].as_str().unwrap());
+    let (status, refused) = ask_as(
+        "DELETE",
+        &format!("/api/v1/keys/{id}"),
+        Some(("authorization", reader)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, revoked) = ask("DELETE", &format!("/api/v1/keys/{id}"), true, None).await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert!(revoked["revoked_at"].is_string(), "{revoked}");
+    t.drop_db().await;
 }

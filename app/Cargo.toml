@@ -31,7 +31,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "syn
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls-ring", "chrono", "migrate", "json"], optional = true }
 reqwest = { version = "0.13", features = ["json"], optional = true }
 async-trait = { version = "0.1", optional = true }
-async-stream = { version = "0.3", optional = true }
 futures = { version = "0.3", optional = true }
 thiserror = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
@@ -73,7 +72,6 @@ ssr = [
     "dep:sqlx",
     "dep:reqwest",
     "dep:async-trait",
-    "dep:async-stream",
     "dep:futures",
     "dep:thiserror",
     "dep:toml",
@@ -93,3 +91,7 @@ ssr = [
     "singularr-sdk/openapi",
     "singularr-sdk/sqlx",
 ]
+# The parity of the processing controller's flows with the processing bridge's own worker
+# flows: a reader of those flows' tools and their defaults, which only this repository holds.
+# Its image turns it on. A build without it has no worker flows to compare.
+bridge-parity = ["ssr"]

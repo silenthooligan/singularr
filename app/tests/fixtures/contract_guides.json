@@ -1,0 +1,1607 @@
+{
+  "_note": "A reduced copy of web/data/guides.json: one record of each shape, as the routes answer over third_party/trash-guides. Written by the example guide_sample of singularr-core.",
+  "guides": {
+    "apps": [
+      {
+        "app": "radarr",
+        "kinds": [
+          {
+            "available": 242,
+            "kind": "custom_format",
+            "refused": 0,
+            "rows": 242
+          },
+          {
+            "available": 39,
+            "kind": "quality_profile",
+            "refused": 0,
+            "rows": 39
+          },
+          {
+            "available": 4,
+            "kind": "size_table",
+            "refused": 0,
+            "rows": 4
+          },
+          {
+            "available": 24,
+            "kind": "naming",
+            "refused": 0,
+            "rows": 24
+          }
+        ],
+        "scoreSets": [
+          "default",
+          "anime-radarr",
+          "french-anime-multi",
+          "french-anime-vostfr",
+          "french-multi-vf",
+          "french-multi-vo",
+          "french-vostfr",
+          "german",
+          "german-anime",
+          "sqp-1-1080p",
+          "sqp-1-2160p",
+          "sqp-1-web-1080p",
+          "sqp-1-web-2160p",
+          "sqp-2",
+          "sqp-3",
+          "sqp-4",
+          "sqp-4-ma-hybrid",
+          "sqp-5"
+        ]
+      },
+      {
+        "app": "sonarr",
+        "kinds": [
+          {
+            "available": 235,
+            "kind": "custom_format",
+            "refused": 0,
+            "rows": 235
+          },
+          {
+            "available": 23,
+            "kind": "quality_profile",
+            "refused": 0,
+            "rows": 23
+          },
+          {
+            "available": 2,
+            "kind": "size_table",
+            "refused": 0,
+            "rows": 2
+          },
+          {
+            "available": 13,
+            "kind": "naming",
+            "refused": 0,
+            "rows": 13
+          }
+        ],
+        "scoreSets": [
+          "default",
+          "anime-sonarr",
+          "french-anime-multi",
+          "french-anime-vostfr",
+          "french-multi-vf",
+          "french-multi-vo",
+          "french-vostfr",
+          "german",
+          "german-anime"
+        ]
+      }
+    ],
+    "canCheck": true,
+    "canImport": false,
+    "download": true,
+    "job": "singularr:guides",
+    "sources": [
+      {
+        "changedAt": "2026-11-26T13:54:57Z",
+        "checkedAt": "2026-11-26T13:54:57Z",
+        "id": "trash",
+        "kind": "github",
+        "label": "TRaSH Guides",
+        "lastError": null,
+        "license": {
+          "copyright": "Copyright (c) 2021 TRaSH",
+          "name": "MIT License"
+        },
+        "link": "https://github.com/TRaSH-Guides/Guides",
+        "location": "TRaSH-Guides/Guides@master",
+        "revisedAt": "2026-11-26T10:54:57Z",
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "unread": null
+      }
+    ]
+  },
+  "item": {
+    "radarr": {
+      "custom_format": {
+        "3a3ff47579026e76d6504ebea39390de": {
+          "blob": "650629c9d055a03333694fbce467935045822313",
+          "description": "Groups that:\n\n- Have built a strong reputation for consistently delivering excellent quality releases\n- Pay exceptional attention to detail and carefully analyze all available sources\n- Follow the Contributing General Guidelines.",
+          "excludes": [],
+          "groups": [
+            {
+              "default": false,
+              "description": "A collection of English/International release groups.",
+              "key": "b2f2af430f73f3ad1f9948f33e0f0cf8",
+              "members": 12,
+              "name": "[Release Groups] HQ",
+              "picked": null,
+              "profiles": 1,
+              "required": false
+            }
+          ],
+          "inFileNames": false,
+          "key": "3a3ff47579026e76d6504ebea39390de",
+          "kind": "custom_format",
+          "links": [
+            {
+              "kind": "source",
+              "open": true,
+              "url": "https://github.com/TRaSH-Guides/Guides/blob/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/docs/json/radarr/cf/remux-tier-01.json"
+            }
+          ],
+          "name": "Remux Tier 01",
+          "path": "docs/json/radarr/cf/remux-tier-01.json",
+          "problem": null,
+          "problemDetail": null,
+          "profiles": [
+            {
+              "key": "9ca12ea80aa55ef916e3751f4b874151",
+              "name": "Remux + WEB 1080p",
+              "via": "profile"
+            },
+            {
+              "key": "fd161a61e3ab826d3a22d53f935696dd",
+              "name": "Remux + WEB 2160p",
+              "via": "profile"
+            },
+            {
+              "key": "dd3cd75deb9645bae838d1c5da6388d5",
+              "name": "Remux 2160p (Alternative)",
+              "via": "profile"
+            },
+            {
+              "key": "d1d310673359205736b4b84acd5ea8c8",
+              "name": "Remux 2160p (Combined)",
+              "via": "profile"
+            },
+            {
+              "key": "c13c33fdd2c306266b34cb9946de5919",
+              "name": "[German] HD Remux + WEB",
+              "via": "profile"
+            },
+            {
+              "key": "79faa9943cef2f510b997b1f2a9f3ea6",
+              "name": "[German] Remux + WEB 2160p",
+              "via": "profile"
+            },
+            {
+              "key": "6b93fe45f357e9a94228e5d4658e9bb5",
+              "name": "[French MULTi.VF] HD Remux (1080p)",
+              "via": "profile"
+            },
+            {
+              "key": "e64b266178c7f70e208f493f00e0e50a",
+              "name": "[French MULTi.VF] UHD Bluray + WEB",
+              "via": "profile"
+            },
+            {
+              "key": "595bb95c6b6970468880069dce23e1d2",
+              "name": "[French MULTi.VF] UHD Remux (2160p)",
+              "via": "profile"
+            },
+            {
+              "key": "c6460a102b312200c095a2d0982e0461",
+              "name": "[French MULTi.VO] HD Remux (1080p)",
+              "via": "profile"
+            },
+            {
+              "key": "92ead7022d13a7858d54e328e6a2f8f9",
+              "name": "[French MULTi.VO] UHD Bluray + WEB",
+              "via": "profile"
+            },
+            {
+              "key": "1fef28c8c919f31cd86283b1baf527d4",
+              "name": "[French MULTi.VO] UHD Remux (2160p)",
+              "via": "profile"
+            },
+            {
+              "key": "d98f20924b001e9f6b9595d5440abc87",
+              "name": "[French VOSTFR] HD Remux (1080p)",
+              "via": "profile"
+            },
+            {
+              "key": "525bf0513e2ac22fe116e8d7bec0a6b5",
+              "name": "[French VOSTFR] UHD Bluray + WEB",
+              "via": "profile"
+            },
+            {
+              "key": "9b32fc61d8ec83ed131f50f1db80505a",
+              "name": "[French VOSTFR] UHD Remux (2160p)",
+              "via": "profile"
+            },
+            {
+              "key": "722b624f9af1e492284c4bc842153a38",
+              "name": "[Anime] Remux-1080p",
+              "via": "profile"
+            },
+            {
+              "key": "c3933358ba2356bafc41524f81471069",
+              "name": "[SQP] SQP-2",
+              "via": "profile"
+            },
+            {
+              "key": "2cf36c1f0106ffac993be003ade51865",
+              "name": "[SQP] SQP-3",
+              "via": "profile"
+            },
+            {
+              "key": "0ada8e60cc3ddf2733b65de10f4a6c72",
+              "name": "[SQP] SQP-3 (Audio)",
+              "via": "profile"
+            },
+            {
+              "key": "013f89e6da27519fe56cf482702a2db9",
+              "name": "[SQP] SQP-4",
+              "via": "profile"
+            },
+            {
+              "key": "a7bb1539fd147256b21b1098f3dc2016",
+              "name": "[SQP] SQP-5",
+              "via": "profile"
+            },
+            {
+              "key": "92e9a65a52ae48478fb8e9f34238d823",
+              "name": "Base Profile",
+              "via": "group"
+            }
+          ],
+          "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+          "scores": [
+            {
+              "points": 1950,
+              "set": "default"
+            },
+            {
+              "points": 975,
+              "set": "anime-radarr"
+            },
+            {
+              "points": 0,
+              "set": "french-multi-vf"
+            }
+          ],
+          "specifications": [
+            {
+              "kind": "quality_modifier",
+              "name": "Remux",
+              "negate": false,
+              "required": true,
+              "value": "Remux"
+            },
+            {
+              "kind": "release_group",
+              "name": "3L",
+              "negate": false,
+              "required": false,
+              "value": "^(3L)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "ATELiER",
+              "negate": false,
+              "required": false,
+              "value": "^(ATELiER)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "BiZKiT",
+              "negate": false,
+              "required": false,
+              "value": "^(BiZKiT)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "BLURANiUM",
+              "negate": false,
+              "required": false,
+              "value": "^(BLURANiUM)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "BMF",
+              "negate": false,
+              "required": false,
+              "value": "^(BMF)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "CiNEPHiLES",
+              "negate": false,
+              "required": false,
+              "value": "^(CiNEPHiLES)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "FraMeSToR",
+              "negate": false,
+              "required": false,
+              "value": "^(FraMeSToR)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "PiRAMiDHEAD",
+              "negate": false,
+              "required": false,
+              "value": "^(PiRAMiDHEAD)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "PmP",
+              "negate": false,
+              "required": false,
+              "value": "^(PmP)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "WiLDCAT",
+              "negate": false,
+              "required": false,
+              "value": "^(WiLDCAT)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "ZQ",
+              "negate": false,
+              "required": false,
+              "value": "^(ZQ)$"
+            }
+          ],
+          "status": "available",
+          "title": "Remux Tier 01"
+        }
+      },
+      "quality_profile": {
+        "d1d67249d3890e49bc12e275d989a7e9": {
+          "blob": "409f22fd8ec4f217113d1b40e15a9b427ed21fb5",
+          "cutoff": "Bluray-1080p",
+          "cutoffFormatScore": 10000,
+          "description": "Quality Profile that covers:\n- WEBDL: 1080p\n- Bluray: 720p, 1080p",
+          "formats": [
+            {
+              "key": "ed27ebfef2f323e964fb1f61391bcb35",
+              "known": true,
+              "name": "HD Bluray Tier 01",
+              "points": 1800
+            },
+            {
+              "key": "c20c8647f2746a1f4c4262b0fbbeeeae",
+              "known": true,
+              "name": "HD Bluray Tier 02",
+              "points": 1750
+            },
+            {
+              "key": "5608c71bcebba0a5e666223bae8c9227",
+              "known": true,
+              "name": "HD Bluray Tier 03",
+              "points": 1700
+            },
+            {
+              "key": "c20f169ef63c5f40c2def54abaf4438e",
+              "known": true,
+              "name": "WEB Tier 01",
+              "points": 1700
+            },
+            {
+              "key": "403816d65392c79236dcb6dd591aeda4",
+              "known": true,
+              "name": "WEB Tier 02",
+              "points": 1650
+            },
+            {
+              "key": "af94e0fe497124d1f9ce732069ec8c3b",
+              "known": true,
+              "name": "WEB Tier 03",
+              "points": 1600
+            },
+            {
+              "key": "e7718d7a3ce595f289bfee26adc178f5",
+              "known": true,
+              "name": "Repack/Proper",
+              "points": 5
+            },
+            {
+              "key": "ae43b294509409a6a13919dedd4764c4",
+              "known": true,
+              "name": "Repack2",
+              "points": 6
+            },
+            {
+              "key": "5caaaa1c08c1742aa4342d8c4cc463f2",
+              "known": true,
+              "name": "Repack3",
+              "points": 7
+            }
+          ],
+          "group": "Standard",
+          "groups": [
+            {
+              "default": false,
+              "key": "bc3c13e52f2971319bc1748ffa3d1078",
+              "members": 4,
+              "name": "[Optional] Accessibility"
+            },
+            {
+              "default": true,
+              "key": "f8bf8eab4617f12dfdbd16303d8da245",
+              "members": 2,
+              "name": "[Optional] Golden Rule HD"
+            },
+            {
+              "default": false,
+              "key": "13856622cf7a6c9925d3a83f8812d679",
+              "members": 10,
+              "name": "[Optional] Language Profiles"
+            },
+            {
+              "default": false,
+              "key": "9337080378236ce4c0b183e35790d2a7",
+              "members": 12,
+              "name": "[Optional] Miscellaneous"
+            },
+            {
+              "default": false,
+              "key": "f4f1474b963b24cf983455743aa9906c",
+              "members": 11,
+              "name": "[Optional] Movie Versions"
+            },
+            {
+              "default": false,
+              "key": "f993ad37540147e4d00e66503545d81b",
+              "members": 2,
+              "name": "[Streaming Services] Anime"
+            },
+            {
+              "default": false,
+              "key": "b22449f789b16a4163b59f1b70cbc580",
+              "members": 18,
+              "name": "[Streaming Services] Asian"
+            },
+            {
+              "default": false,
+              "key": "088a792e0561c927fb396664b0db5c8f",
+              "members": 2,
+              "name": "[Streaming Services] Dutch"
+            },
+            {
+              "default": true,
+              "key": "d9cc9a504e5ede6294c8b973aad4f028",
+              "members": 19,
+              "name": "[Streaming Services] General"
+            },
+            {
+              "default": false,
+              "key": "9fc645b3cef52b149ec13ba3972245d1",
+              "members": 7,
+              "name": "[Streaming Services] Miscellaneous"
+            },
+            {
+              "default": false,
+              "key": "f737e18b5824d6ebb2d57b957ae2fd6c",
+              "members": 4,
+              "name": "[Streaming Services] UK"
+            },
+            {
+              "default": true,
+              "key": "a3ac6af01d78e4f21fcb75f601ac96df",
+              "members": 16,
+              "name": "[Unwanted] Unwanted Formats"
+            }
+          ],
+          "key": "d1d67249d3890e49bc12e275d989a7e9",
+          "kind": "quality_profile",
+          "language": "Original",
+          "links": [
+            {
+              "kind": "source",
+              "open": true,
+              "url": "https://github.com/TRaSH-Guides/Guides/blob/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/docs/json/radarr/quality-profiles/hd-bluray-web.json"
+            },
+            {
+              "kind": "guide",
+              "open": true,
+              "url": "https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#hd-bluray-web"
+            }
+          ],
+          "minFormatScore": 0,
+          "minUpgradeFormatScore": 1,
+          "name": "HD Bluray + WEB",
+          "path": "docs/json/radarr/quality-profiles/hd-bluray-web.json",
+          "problem": null,
+          "problemDetail": null,
+          "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+          "scoreSet": "default",
+          "sizeTable": null,
+          "status": "available",
+          "steps": [
+            {
+              "allowed": true,
+              "members": [],
+              "name": "Bluray-1080p"
+            },
+            {
+              "allowed": true,
+              "members": [
+                "WEBRip-1080p",
+                "WEBDL-1080p"
+              ],
+              "name": "WEB 1080p"
+            },
+            {
+              "allowed": true,
+              "members": [],
+              "name": "Bluray-720p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Raw-HD"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "BR-DISK"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Remux-2160p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-2160p"
+            },
+            {
+              "allowed": false,
+              "members": [
+                "WEBRip-2160p",
+                "WEBDL-2160p"
+              ],
+              "name": "WEB 2160p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "HDTV-2160p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Remux-1080p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "HDTV-1080p"
+            },
+            {
+              "allowed": false,
+              "members": [
+                "WEBRip-720p",
+                "WEBDL-720p"
+              ],
+              "name": "WEB 720p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "HDTV-720p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-576p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-480p"
+            },
+            {
+              "allowed": false,
+              "members": [
+                "WEBRip-480p",
+                "WEBDL-480p"
+              ],
+              "name": "WEB 480p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "DVD-R"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "DVD"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "SDTV"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "DVDSCR"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "REGIONAL"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "TELECINE"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "TELESYNC"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "CAM"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "WORKPRINT"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Unknown"
+            }
+          ],
+          "upgradeAllowed": true
+        }
+      },
+      "size_table": {
+        "c2aa9540a57d273a9e03a538efe0ca1b": {
+          "blob": "07c085a7db69b13c6992294f5796b69c9f657426",
+          "key": "c2aa9540a57d273a9e03a538efe0ca1b",
+          "kind": "size_table",
+          "links": [
+            {
+              "kind": "source",
+              "open": true,
+              "url": "https://github.com/TRaSH-Guides/Guides/blob/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/docs/json/radarr/quality-size/anime.json"
+            }
+          ],
+          "name": "anime",
+          "path": "docs/json/radarr/quality-size/anime.json",
+          "problem": null,
+          "problemDetail": null,
+          "qualities": [
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "SDTV"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "DVD"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "DVD-R"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBDL-480p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBRip-480p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Bluray-480p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Bluray-576p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "HDTV-720p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBDL-720p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBRip-720p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Bluray-720p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "HDTV-1080p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBDL-1080p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBRip-1080p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Bluray-1080p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Remux-1080p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "HDTV-2160p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBDL-2160p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "WEBRip-2160p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Bluray-2160p"
+            },
+            {
+              "max": 2000.0,
+              "maxGbPerHour": 117.19,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 1999.0,
+              "quality": "Remux-2160p"
+            }
+          ],
+          "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+          "status": "available"
+        }
+      }
+    },
+    "sonarr": {
+      "custom_format": {
+        "9965a052eb87b0d10313b1cea89eb451": {
+          "blob": "6881f6f45d9c4bfcc625781e67a77148cdf92af3",
+          "description": "Groups that:\n\n- Have built a strong reputation for consistently delivering excellent quality releases\n- Pay exceptional attention to detail and carefully analyze all available sources\n- Follow the Contributing General Guidelines.",
+          "excludes": [],
+          "groups": [
+            {
+              "default": false,
+              "description": "A collection of English/International release groups.",
+              "key": "b4a4353e3b3e6789dbef07677ff23686",
+              "members": 8,
+              "name": "[Release Groups] HQ",
+              "picked": null,
+              "profiles": 1,
+              "required": false
+            }
+          ],
+          "inFileNames": false,
+          "key": "9965a052eb87b0d10313b1cea89eb451",
+          "kind": "custom_format",
+          "links": [
+            {
+              "kind": "source",
+              "open": true,
+              "url": "https://github.com/TRaSH-Guides/Guides/blob/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/docs/json/sonarr/cf/remux-tier-01.json"
+            }
+          ],
+          "name": "Remux Tier 01",
+          "path": "docs/json/sonarr/cf/remux-tier-01.json",
+          "problem": null,
+          "problemDetail": null,
+          "profiles": [
+            {
+              "key": "fe9470e577c300a5ad9a3274f6d1cdf2",
+              "name": "Remux + WEB 1080p",
+              "via": "profile"
+            },
+            {
+              "key": "76a5053bdb2d1e4a8f16a69a37d46c12",
+              "name": "Remux + WEB 2160p",
+              "via": "profile"
+            },
+            {
+              "key": "911df0e05a395c19d8b3efc76a7467c1",
+              "name": "Remux 2160p (Combined)",
+              "via": "profile"
+            },
+            {
+              "key": "361717d531db5a6002e0f547ace46551",
+              "name": "Remux 2160p (Alternative)",
+              "via": "profile"
+            },
+            {
+              "key": "20e0fc959f1f1704bed501f23bdae76f",
+              "name": "[Anime] Remux-1080p",
+              "via": "profile"
+            },
+            {
+              "key": "e58cf4e090184db3b3d7c79c1a9e9b4a",
+              "name": "Base Profile",
+              "via": "group"
+            }
+          ],
+          "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+          "scores": [
+            {
+              "points": 1900,
+              "set": "default"
+            },
+            {
+              "points": 975,
+              "set": "anime-sonarr"
+            },
+            {
+              "points": 0,
+              "set": "french-multi-vf"
+            }
+          ],
+          "specifications": [
+            {
+              "kind": "source",
+              "name": "Remux",
+              "negate": false,
+              "required": true,
+              "value": "BlurayRaw"
+            },
+            {
+              "kind": "release_group",
+              "name": "BLURANiUM",
+              "negate": false,
+              "required": false,
+              "value": "^(BLURANiUM)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "BMF",
+              "negate": false,
+              "required": false,
+              "value": "^(BMF)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "FraMeSToR",
+              "negate": false,
+              "required": false,
+              "value": "^(FraMeSToR)$"
+            },
+            {
+              "kind": "release_group",
+              "name": "PmP",
+              "negate": false,
+              "required": false,
+              "value": "^(PmP)$"
+            }
+          ],
+          "status": "available",
+          "title": "Remux Tier 01"
+        }
+      },
+      "quality_profile": {
+        "72dae194fc92bf828f32cde7744e51a1": {
+          "blob": "850b7af0a152a9e63fa55a239c0a5192f1dd3de0",
+          "cutoff": "WEB 1080p",
+          "cutoffFormatScore": 10000,
+          "description": "Quality Profile that covers:\n- WEBDL: 1080p",
+          "formats": [
+            {
+              "key": "ec8fa7296b64e8cd390a1600981f3923",
+              "known": true,
+              "name": "Repack/Proper",
+              "points": 5
+            },
+            {
+              "key": "eb3d5cc0a2be0db205fb823640db6a3c",
+              "known": true,
+              "name": "Repack2",
+              "points": 6
+            },
+            {
+              "key": "44e7c4de10ae50265753082e5dc76047",
+              "known": true,
+              "name": "Repack3",
+              "points": 7
+            },
+            {
+              "key": "e6258996055b9fbab7e9cb2f75819294",
+              "known": true,
+              "name": "WEB Tier 01",
+              "points": 1700
+            },
+            {
+              "key": "58790d4e2fdcd9733aa7ae68ba2bb503",
+              "known": true,
+              "name": "WEB Tier 02",
+              "points": 1650
+            },
+            {
+              "key": "d84935abd3f8556dcd51d4f27e22d0a6",
+              "known": true,
+              "name": "WEB Tier 03",
+              "points": 1600
+            },
+            {
+              "key": "d0c516558625b04b363fa6c5c2c7cfd4",
+              "known": true,
+              "name": "WEB Scene",
+              "points": 1600
+            }
+          ],
+          "group": "Standard",
+          "groups": [
+            {
+              "default": false,
+              "key": "bad5bc85573a0134e1e1987c46f67e98",
+              "members": 4,
+              "name": "[Optional] Accessibility"
+            },
+            {
+              "default": true,
+              "key": "158188097a58d7687dee647e04af0da3",
+              "members": 2,
+              "name": "[Optional] Golden Rule HD"
+            },
+            {
+              "default": true,
+              "key": "74aff4168620ed49dcc67e92b2c2a5b4",
+              "members": 10,
+              "name": "[Optional] Language Profiles"
+            },
+            {
+              "default": false,
+              "key": "f4a0410a1df109a66d6e47dcadcce014",
+              "members": 14,
+              "name": "[Optional] Miscellaneous"
+            },
+            {
+              "default": false,
+              "key": "d920fd959d220306888f40b6f38e1578",
+              "members": 1,
+              "name": "[Optional] Season Packs"
+            },
+            {
+              "default": false,
+              "key": "f54985e5e96747cef58731f1cf4c9181",
+              "members": 9,
+              "name": "[Streaming Services] Anime"
+            },
+            {
+              "default": false,
+              "key": "35fb4585dcd9e2a5ac732e4309f5a45a",
+              "members": 19,
+              "name": "[Streaming Services] Asian"
+            },
+            {
+              "default": false,
+              "key": "f60f4401ce880aad62e9d21c8bb6b91a",
+              "members": 2,
+              "name": "[Streaming Services] Dutch"
+            },
+            {
+              "default": false,
+              "key": "848fd356c200568fc5a6248150e7e7ea",
+              "members": 3,
+              "name": "[Streaming Services] French"
+            },
+            {
+              "default": true,
+              "key": "abe720fab2d27682adc2a735136cec02",
+              "members": 19,
+              "name": "[Streaming Services] General"
+            },
+            {
+              "default": true,
+              "key": "85fae4a2294965b75710ef2989c850eb",
+              "members": 2,
+              "name": "[Streaming Services] HD/UHD boost"
+            },
+            {
+              "default": false,
+              "key": "7832db22b71ab669458c17a2850d6913",
+              "members": 10,
+              "name": "[Streaming Services] Miscellaneous"
+            },
+            {
+              "default": false,
+              "key": "ddab3095a5d2f436f369263840af34f9",
+              "members": 6,
+              "name": "[Streaming Services] UK"
+            },
+            {
+              "default": true,
+              "key": "59c3af66780d08332fdc64e68297098f",
+              "members": 13,
+              "name": "[Unwanted] Unwanted Formats"
+            }
+          ],
+          "key": "72dae194fc92bf828f32cde7744e51a1",
+          "kind": "quality_profile",
+          "language": null,
+          "links": [
+            {
+              "kind": "source",
+              "open": true,
+              "url": "https://github.com/TRaSH-Guides/Guides/blob/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/docs/json/sonarr/quality-profiles/web-1080p.json"
+            },
+            {
+              "kind": "guide",
+              "open": true,
+              "url": "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#web-1080p"
+            }
+          ],
+          "minFormatScore": 0,
+          "minUpgradeFormatScore": 1,
+          "name": "WEB-1080p",
+          "path": "docs/json/sonarr/quality-profiles/web-1080p.json",
+          "problem": null,
+          "problemDetail": null,
+          "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+          "scoreSet": "default",
+          "sizeTable": {
+            "key": "bef99584217af744e404ed44a33af589",
+            "name": "series"
+          },
+          "status": "available",
+          "steps": [
+            {
+              "allowed": true,
+              "members": [
+                "WEBRip-1080p",
+                "WEBDL-1080p"
+              ],
+              "name": "WEB 1080p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-2160p Remux"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-2160p"
+            },
+            {
+              "allowed": false,
+              "members": [
+                "WEBRip-2160p",
+                "WEBDL-2160p"
+              ],
+              "name": "WEB 2160p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "HDTV-2160p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-1080p Remux"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-1080p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-720p"
+            },
+            {
+              "allowed": false,
+              "members": [
+                "WEBRip-720p",
+                "WEBDL-720p"
+              ],
+              "name": "WEB 720p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Raw-HD"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "HDTV-1080p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "HDTV-720p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-576p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Bluray-480p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "DVD"
+            },
+            {
+              "allowed": false,
+              "members": [
+                "WEBRip-480p",
+                "WEBDL-480p"
+              ],
+              "name": "WEB 480p"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "SDTV"
+            },
+            {
+              "allowed": false,
+              "members": [],
+              "name": "Unknown"
+            }
+          ],
+          "upgradeAllowed": true
+        }
+      },
+      "size_table": {
+        "387e6278d8e06083d813358762e0ac63": {
+          "blob": "c17e3d627beec424af93e3783aa3ca2922362e44",
+          "key": "387e6278d8e06083d813358762e0ac63",
+          "kind": "size_table",
+          "links": [
+            {
+              "kind": "source",
+              "open": true,
+              "url": "https://github.com/TRaSH-Guides/Guides/blob/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/docs/json/sonarr/quality-size/anime.json"
+            }
+          ],
+          "name": "anime",
+          "path": "docs/json/sonarr/quality-size/anime.json",
+          "problem": null,
+          "problemDetail": null,
+          "qualities": [
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "SDTV"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBRip-480p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBDL-480p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "DVD"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-480p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-576p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "HDTV-720p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "HDTV-1080p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBRip-720p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBDL-720p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-720p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBRip-1080p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBDL-1080p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-1080p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-1080p Remux"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "HDTV-2160p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBRip-2160p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "WEBDL-2160p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-2160p"
+            },
+            {
+              "max": 1000.0,
+              "maxGbPerHour": 58.59,
+              "min": 5.0,
+              "minGbPerHour": 0.29,
+              "preferred": 995.0,
+              "quality": "Bluray-2160p Remux"
+            }
+          ],
+          "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+          "status": "available"
+        }
+      }
+    }
+  },
+  "items": {
+    "radarr": {
+      "custom_format": {
+        "items": [
+          {
+            "groups": [
+              "[Audio] Audio Channels"
+            ],
+            "key": "b124be9b146540f8e62f98fe32e49a2a",
+            "name": "1.0 Mono",
+            "path": "docs/json/radarr/cf/10-mono.json",
+            "problem": null,
+            "problemDetail": null,
+            "profiles": 1,
+            "scores": {
+              "sqp-4-ma-hybrid": 0
+            },
+            "specifications": 4,
+            "status": "available",
+            "summary": null
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 242
+      },
+      "naming": {
+        "items": [
+          {
+            "key": "~fc3a53a9acfd54043781",
+            "leftOut": [],
+            "name": "radarr-naming",
+            "nameKind": "movie_folder",
+            "path": "docs/json/radarr/naming/radarr-naming.json",
+            "problem": null,
+            "problemDetail": null,
+            "scheme": "default",
+            "status": "available",
+            "template": "{Clean Title} ({Year})",
+            "written": "{Movie CleanTitle} ({Release Year})"
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 24
+      },
+      "quality_profile": {
+        "items": [
+          {
+            "formats": 9,
+            "group": "Standard",
+            "key": "d1d67249d3890e49bc12e275d989a7e9",
+            "ladder": [
+              "Bluray-1080p",
+              "WEB 1080p",
+              "Bluray-720p"
+            ],
+            "name": "HD Bluray + WEB",
+            "path": "docs/json/radarr/quality-profiles/hd-bluray-web.json",
+            "problem": null,
+            "problemDetail": null,
+            "scoreSet": "default",
+            "status": "available"
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 39
+      },
+      "size_table": {
+        "items": [
+          {
+            "key": "c2aa9540a57d273a9e03a538efe0ca1b",
+            "name": "anime",
+            "path": "docs/json/radarr/quality-size/anime.json",
+            "problem": null,
+            "problemDetail": null,
+            "qualities": 21,
+            "status": "available"
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 4
+      }
+    },
+    "sonarr": {
+      "custom_format": {
+        "items": [
+          {
+            "groups": [
+              "[Audio] Audio Channels"
+            ],
+            "key": "bd6dd5e043aa27ff4696a08d011c7d96",
+            "name": "1.0 Mono",
+            "path": "docs/json/sonarr/cf/10-mono.json",
+            "problem": null,
+            "problemDetail": null,
+            "profiles": 1,
+            "scores": {},
+            "specifications": 4,
+            "status": "available",
+            "summary": null
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 235
+      },
+      "naming": {
+        "items": [
+          {
+            "key": "~0dbe691582910121597c",
+            "leftOut": [
+              "{Series CleanTitleWithoutYear}"
+            ],
+            "name": "sonarr-naming",
+            "nameKind": "series_folder",
+            "path": "docs/json/sonarr/naming/sonarr-naming.json",
+            "problem": null,
+            "problemDetail": null,
+            "scheme": "default",
+            "status": "available",
+            "template": " {(Year)}",
+            "written": "{Series CleanTitleWithoutYear} {(Series Year)}"
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 13
+      },
+      "quality_profile": {
+        "items": [
+          {
+            "formats": 7,
+            "group": "Standard",
+            "key": "72dae194fc92bf828f32cde7744e51a1",
+            "ladder": [
+              "WEB 1080p"
+            ],
+            "name": "WEB-1080p",
+            "path": "docs/json/sonarr/quality-profiles/web-1080p.json",
+            "problem": null,
+            "problemDetail": null,
+            "scoreSet": "default",
+            "status": "available"
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 23
+      },
+      "size_table": {
+        "items": [
+          {
+            "key": "387e6278d8e06083d813358762e0ac63",
+            "name": "anime",
+            "path": "docs/json/sonarr/quality-size/anime.json",
+            "problem": null,
+            "problemDetail": null,
+            "qualities": 20,
+            "status": "available"
+          }
+        ],
+        "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a",
+        "total": 2
+      }
+    }
+  }
+}

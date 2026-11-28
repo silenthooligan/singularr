@@ -223,6 +223,15 @@ pub struct ActAnswer {
     pub detail: String,
     /// The id of the command the manager queued, when it queued one.
     pub command: Option<i64>,
+    /// The act of the outbox it is (`GET /api/v1/acts/{id}`).
+    pub act_id: i64,
+    /// The act's state: `sent` once the manager took it, `confirmed` once a read found it done.
+    pub state: String,
+    /// An earlier act of the same, confirmed within the last day: nothing new was sent. A grab
+    /// of it again asks with `again`.
+    pub earlier: bool,
+    /// When the act was confirmed.
+    pub confirmed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `POST /api/v1/search`: what each manager was asked.

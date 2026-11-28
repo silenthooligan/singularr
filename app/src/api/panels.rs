@@ -8,6 +8,7 @@ use crate::catalog::store::LibraryHoldings;
 use crate::core::checks::Check;
 use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Scope;
+use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
 use crate::engines::model::{ActionView, IntegrationView};
 use crate::engines::store::EngineStateRow;
@@ -917,6 +918,10 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
             "Location database".to_string(),
             "DB-IP City Lite, monthly while the download is on",
         ),
+        "guides" => (
+            "Guide catalog".to_string(),
+            "TRaSH Guides, daily while the download is on",
+        ),
         "tidy" => (
             "Play housekeeping".to_string(),
             "Title links, retention, kept addresses",
@@ -949,8 +954,12 @@ pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
         last_result: s
             .last_run_at
             .map(|_| if failed { "failed" } else { "ok" }.to_string()),
+        // A failed call in short: the way-out error names a host, a status or a path.
         last_detail: if failed {
-            s.last_error.clone()
+            s.last_error.as_deref().map(|e| match short_reason(e) {
+                Some(why) => why.to_string(),
+                None => e.to_string(),
+            })
         } else {
             s.last_detail.clone()
         },

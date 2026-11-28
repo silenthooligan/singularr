@@ -77,6 +77,20 @@ step "clippy (ssr, workspace, all targets)" \
   cargo clippy --locked --workspace --all-targets --no-default-features --features ssr -- -D warnings
 step "tests (ssr, workspace)" \
   cargo test --locked --workspace --no-default-features --features ssr
+# The app's features beyond the public tree's (SINGULARR_GATE_FEATURES, comma separated, which a
+# tree that has them sets): clippy and the app's tests again with them on. The two steps above
+# are the build without them, as the public tree makes it.
+if [ -n "${SINGULARR_GATE_FEATURES:-}" ]; then
+  # A feature's own module that `cargo fmt` skips because the public tree lacks its file.
+  if [ -f app/src/engines/hush_flows.rs ]; then
+    step "fmt (bridge-parity module)" rustfmt --edition 2024 --check app/src/engines/hush_flows.rs
+  fi
+  step "clippy (ssr, $SINGULARR_GATE_FEATURES, all targets)" \
+    cargo clippy --locked -p singularr --all-targets --no-default-features \
+    --features "ssr,$SINGULARR_GATE_FEATURES" -- -D warnings
+  step "tests (ssr, $SINGULARR_GATE_FEATURES)" \
+    cargo test --locked -p singularr --no-default-features --features "ssr,$SINGULARR_GATE_FEATURES"
+fi
 # The SDK alone, with no feature: what a connector built on it compiles against.
 step "tests (singularr-sdk, no features)" \
   cargo test --locked -p singularr-sdk
@@ -95,6 +109,15 @@ no_app_in_platform() {
   fi
 }
 step "singularr-platform depends on no app" no_app_in_platform
+# The core is pure logic: no IO, no clock and no thread. It builds for the browser's target.
+step "singularr-core builds for wasm32-unknown-unknown" \
+  cargo build --locked -p singularr-core --target wasm32-unknown-unknown
+# The sample of the Guides tab is what the routes' functions give over the pinned copy of the
+# guide: the reduced copy the server's tests read and the demo's record. web/data is no part of
+# the check stage's tree. The demo's record is held there by its digest
+# (app/tests/fixtures/guides_sample.sha1). The check workflow holds the file to that digest.
+step "the guide sample is what the routes give" \
+  cargo run --locked -p singularr-core --example guide_sample -- --check
 if [ "$PG_STARTED" = 1 ]; then
   # Each database-backed test creates a database of its own (log_statement=ddl logs it). None
   # means they skipped themselves although a server was up: that is a failure, not a pass.

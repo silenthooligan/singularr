@@ -1016,6 +1016,7 @@ mod tests {
             "/api/v1/requests",
             "/api/v1/requests/intents",
             "/api/v1/keys",
+            "/api/v1/events",
             "/api/v1/events/stream",
             "/api/v1/openapi.json",
             "/api/docs",
@@ -1033,19 +1034,25 @@ mod tests {
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
             assert!(res.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
         }
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/sfn/key_create")
-                    .header("x-auth-request-email", "owner@example.com")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        for (method, path) in [
+            ("POST", "/sfn/key_create"),
+            ("POST", "/api/v1/keys"),
+            ("DELETE", "/api/v1/keys/1"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("x-auth-request-email", "owner@example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
     }
 
     #[tokio::test]

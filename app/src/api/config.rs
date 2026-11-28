@@ -116,6 +116,14 @@ async fn settings_patch(
     {
         super::profiles::apply_source(&state).await?;
     }
+    // The flows' source puts the flows folder in force at once: its changed flows are recorded.
+    if saved
+        .saved
+        .iter()
+        .any(|k| k == crate::processing::flows::SOURCE)
+    {
+        super::processing_flows::apply_source(&state).await?;
+    }
     // The location database's download, turned on or off: its job runs now.
     if saved
         .saved
@@ -123,6 +131,12 @@ async fn settings_patch(
         .any(|k| k == crate::plays::locations::DOWNLOAD)
     {
         crate::plays::locations::wake(&state.pool).await;
+    }
+    // The guide catalog's download, turned on or off: its job runs now.
+    if saved.saved.iter().any(|k| k == crate::guides::DOWNLOAD)
+        && let Err(e) = crate::guides::pass::wake(&state.pool).await
+    {
+        tracing::warn!(error = %e, "the guide catalog's job was not asked for");
     }
     // The histories' interval: their schedules take it now. The setting is saved either way: a
     // schedule that does not take it takes it at the next start.
@@ -704,7 +718,13 @@ async fn integration_test(
     let ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let (ok, version, detail) = match outcome {
         Ok((version, detail)) => (true, version, detail),
-        Err(why) => (false, None, why),
+        // A failed call in short: the way-out error names a host, a status or a path. It goes
+        // to the log.
+        Err(why) => {
+            tracing::warn!(integration = %id, error = %why, "an integration's test failed");
+            let short = crate::core::outbound::short_reason(&why).map(str::to_string);
+            (false, None, short.unwrap_or(why))
+        }
     };
     checks::recent().record(
         &id,

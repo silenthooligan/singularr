@@ -381,6 +381,10 @@ pub enum Expect {
     Each { max: usize, rule: BodyRule },
     /// A list of at most this many values, none of them a list or an object.
     Scalars(usize),
+    /// Text that begins with this and holds more after it: an id of a family of ids.
+    StartsWith(String),
+    /// Text that is not empty and does not begin with this: an id outside a family of ids.
+    NotStartsWith(String),
 }
 
 impl Expect {
@@ -422,6 +426,15 @@ impl Expect {
                         .iter()
                         .all(|v| !matches!(v, Value::Array(_) | Value::Object(_)))
             }),
+            Expect::StartsWith(prefix) => found
+                .as_str()
+                .is_some_and(|s| s.len() > prefix.len() && s.starts_with(prefix.as_str())),
+            Expect::NotStartsWith(prefix) => {
+                text(found)
+                    && found
+                        .as_str()
+                        .is_some_and(|s| !s.starts_with(prefix.as_str()))
+            }
         }
     }
 }
@@ -588,6 +601,16 @@ impl BodyRule {
         self.test(pointer, Expect::Scalars(max))
     }
 
+    /// The value at `pointer` is text that begins with `prefix` and holds more after it.
+    pub fn starts_with(self, pointer: &str, prefix: &str) -> BodyRule {
+        self.test(pointer, Expect::StartsWith(prefix.to_string()))
+    }
+
+    /// The value at `pointer` is text that is not empty and does not begin with `prefix`.
+    pub fn not_starting_with(self, pointer: &str, prefix: &str) -> BodyRule {
+        self.test(pointer, Expect::NotStartsWith(prefix.to_string()))
+    }
+
     /// The body's text holds `text` exactly once. A service that finds a member by searching
     /// its text (NZBGet finds `"method"` so) then reads the member the tests read.
     pub fn written_once(mut self, text: &str) -> BodyRule {
@@ -633,8 +656,10 @@ impl BodyRule {
 
 /// Whether `path` is the path `declared` names. A declared segment `{id}` stands for one
 /// segment of one to ten digits (a record's number), `{any}` for any one segment that is not
-/// empty; a segment with `{month}` in it for the same text around a month written `YYYY-MM`
-/// (`dbip-city-lite-{month}.mmdb.gz`). Every other segment is itself, exactly.
+/// empty; `{sha}` for a git commit or blob id written out (forty hexadecimal digits in lower
+/// case: a branch's name is none); a segment with `{month}` in it for the same text around a
+/// month written `YYYY-MM` (`dbip-city-lite-{month}.mmdb.gz`). Every other segment is itself,
+/// exactly.
 fn path_is(declared: &str, path: &str) -> bool {
     if !declared.contains('{') {
         return declared == path;
@@ -663,6 +688,12 @@ fn segment_is(declared: &str, segment: &str) -> bool {
     match declared {
         "{id}" => (1..=10).contains(&segment.len()) && segment.bytes().all(|b| b.is_ascii_digit()),
         "{any}" => !segment.is_empty(),
+        "{sha}" => {
+            segment.len() == 40
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
         with_month if with_month.contains("{month}") => month_segment(with_month, segment),
         exact => exact == segment,
     }
@@ -989,6 +1020,31 @@ impl Calls {
             method,
             path: path.to_string(),
             body: None,
+            query: Some(
+                keys.iter()
+                    .map(|(key, value)| QueryRule::of(key, *value))
+                    .collect(),
+            ),
+            parts: None,
+        });
+        self
+    }
+
+    /// The act `action` with its choices in the query and its JSON body held to `rule`: both
+    /// must hold, as [`Calls::act_with`] and [`Calls::act_query`] say.
+    pub fn act_with_query(
+        mut self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        rule: BodyRule,
+        keys: &[(&str, QueryValue)],
+    ) -> Calls {
+        self.acts.push(ActCall {
+            action,
+            method,
+            path: path.to_string(),
+            body: Some(rule),
             query: Some(
                 keys.iter()
                     .map(|(key, value)| QueryRule::of(key, *value))

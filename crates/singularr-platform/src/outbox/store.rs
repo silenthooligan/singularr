@@ -2,7 +2,10 @@
 //! of a send, the moves of its state, the jobs of its sends and its reads. The acts that need the
 //! owner's look.
 
-use super::{Act, BY_HAND, CONFIRM_KIND, HOLDING, NewAct, QUEUE, SEND_ATTEMPTS, SEND_KIND};
+use super::{
+    Act, BY_HAND, CONFIRM_KIND, CONFIRMED, HOLDING, NewAct, QUEUE, READ_QUEUE, SEND_ATTEMPTS,
+    SEND_KIND,
+};
 use crate::runtime::store::{NewJob, queue_job};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -10,9 +13,9 @@ use sqlx::{PgConnection, PgExecutor};
 use std::time::Duration;
 
 /// The columns of an act, in the order of [`Act`].
-const COLUMNS: &str = "id, integration, action, idempotency_key, open_key, request_hash, request,
-     subject_type, subject_id, state, attempts, result, error, error_class, actor, caused_by,
-     created_at, sent_at, settled_at";
+const COLUMNS: &str = "id, integration, kind, action, idempotency_key, open_key, request_hash,
+     request, subject_type, subject_id, state, attempts, result, error, error_class, actor,
+     caused_by, created_at, sent_at, settled_at";
 
 /// Write a new act. `None` when its key is taken. `None` too when another act holds its open key.
 pub async fn insert(
@@ -26,8 +29,8 @@ pub async fn insert(
     };
     sqlx::query_as::<_, Act>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO acts (integration, action, idempotency_key, open_key, request_hash, request,
-                           subject_type, subject_id, actor, caused_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                           subject_type, subject_id, actor, caused_by, kind)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT DO NOTHING
          RETURNING {COLUMNS}"
     )))
@@ -41,6 +44,7 @@ pub async fn insert(
     .bind(subject_id)
     .bind(&a.actor)
     .bind(a.caused_by)
+    .bind(&a.kind)
     .fetch_optional(conn)
     .await
 }
@@ -100,6 +104,8 @@ pub struct Move<'a> {
     pub result: Option<&'a Value>,
     pub error: Option<&'a str>,
     pub class: Option<&'a str>,
+    /// The act gives its open key up.
+    pub free_key: bool,
 }
 
 /// Move an act from one of `from` to `to`: its error and class as given, its result when one is
@@ -116,6 +122,7 @@ pub async fn moved(
         "UPDATE acts
          SET state = $3, result = COALESCE($4, result), error = $5, error_class = $6,
              settled_at = CASE WHEN $3 IN ('confirmed', 'failed', 'cancelled') THEN now() END,
+             open_key = CASE WHEN $7 THEN NULL ELSE open_key END,
              updated_at = now()
          WHERE id = $1 AND state = ANY($2)
          RETURNING {COLUMNS}"
@@ -126,6 +133,26 @@ pub async fn moved(
     .bind(m.result)
     .bind(m.error)
     .bind(m.class)
+    .bind(m.free_key)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The newest act of an open key confirmed since `since`: a grab of a release that went
+/// through lately.
+pub async fn confirmed_since<'c, E: PgExecutor<'c>>(
+    conn: E,
+    open_key: &str,
+    since: DateTime<Utc>,
+) -> Result<Option<Act>, sqlx::Error> {
+    sqlx::query_as::<_, Act>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM acts
+         WHERE open_key = $1 AND state = $2 AND settled_at >= $3
+         ORDER BY settled_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(open_key)
+    .bind(CONFIRMED)
+    .bind(since)
     .fetch_optional(conn)
     .await
 }
@@ -148,21 +175,25 @@ pub async fn queue_send(conn: &mut PgConnection, act: &Act, n: i32) -> Result<()
     .map(|_| ())
 }
 
-/// Queue a read of an act: the `read`th after its `send`th send, `after` from now.
+/// Queue a read of an act: the `read`th after its `send`th send, `after` from now. `base` is
+/// what its reads count from: the end of the send.
 pub async fn queue_read(
     conn: &mut PgConnection,
     act: &Act,
     send: i32,
     read: u32,
     after: Duration,
+    base: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     queue_job(
         conn,
         NewJob {
             kind: CONFIRM_KIND,
-            queue: QUEUE,
+            queue: READ_QUEUE,
             integration: Some(&act.integration),
-            payload: json!({ "act": act.id, "send": send, "read": read }),
+            payload: json!({
+                "act": act.id, "send": send, "read": read, "base": base.timestamp_millis()
+            }),
             key: Some(format!("read:{}:{send}:{read}", act.id)),
             after,
             max_attempts: SEND_ATTEMPTS,
@@ -196,6 +227,49 @@ pub async fn to_look_at<'c, E: PgExecutor<'c>>(
     .bind(limit)
     .bind(BY_HAND)
     .fetch_all(conn)
+    .await
+}
+
+/// The open acts no job of their own will move: pending, sending or sent and holding a key. Each
+/// stood unchanged for `after` and has no queued or running send or read. The longest unchanged
+/// first, `limit` at most.
+pub async fn stranded<'c, E: PgExecutor<'c>>(
+    conn: E,
+    after: Duration,
+    limit: i64,
+) -> Result<Vec<Act>, sqlx::Error> {
+    sqlx::query_as::<_, Act>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM acts a
+         WHERE a.state IN ('pending', 'sending', 'sent')
+           AND (a.state <> 'sent' OR a.open_key IS NOT NULL)
+           AND a.updated_at < now() - make_interval(secs => $1::float8)
+           AND NOT EXISTS (
+               SELECT 1 FROM jobs j
+               WHERE j.kind IN ($2, $3) AND j.state IN ('queued', 'running')
+                 AND (j.payload->>'act')::bigint = a.id)
+         ORDER BY a.updated_at, a.id
+         LIMIT $4"
+    )))
+    .bind(after.as_secs_f64())
+    .bind(SEND_KIND)
+    .bind(CONFIRM_KIND)
+    .bind(limit)
+    .fetch_all(conn)
+    .await
+}
+
+/// A send or a read of the act is queued or running.
+pub async fn worked_on<'c, E: PgExecutor<'c>>(conn: E, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM jobs
+             WHERE kind IN ($1, $2) AND state IN ('queued', 'running')
+               AND (payload->>'act')::bigint = $3)",
+    )
+    .bind(SEND_KIND)
+    .bind(CONFIRM_KIND)
+    .bind(id)
+    .fetch_one(conn)
     .await
 }
 

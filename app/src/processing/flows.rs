@@ -1,0 +1,676 @@
+//! The processing controller's flows (`docs/processing-controller.md`, sections 5, 6 and 14):
+//! what a person edits to say what processing does to a file, kept with a version per save.
+//!
+//! Where the flows in force come from is a setting, as the policy's source is
+//! (`system.flowsSource`): the folder `SINGULARR_FLOWS` names, read-only, with Import, or the
+//! saved flows. The folder holds one file per flow (`<key>.toml`) and the controller's files:
+//! `_controller.toml` (the toolkit's launcher, the queue roots with their caches and the folders
+//! they hold already, the library template's file) and the template. A folder's flow is in force
+//! only when it passes the checks a save holds it to; one that does not is a problem of the
+//! folder. The folder is read on a blocking thread, again only when one of its files changed.
+//! A start, and a switch of the source to the folder, record each pinned flow whose file changed
+//! as the flow's next version, so a run can name a version whatever the source.
+//!
+//! Nothing here writes to Tdarr. What the compiler writes is shown (it is what Apply will
+//! write), next to what Tdarr holds under the flow's ids and the worker libraries the flow
+//! replaces. The parity compares the settings those libraries' flows give a file with the flow's
+//! own for the file's height and kind; the reader of those worker flows is part of a build with
+//! the `bridge-parity` feature alone.
+
+use super::store::{self, FlowRow};
+use crate::core::journal::{Journal, event};
+use crate::engines::WorkerSetup;
+#[cfg(feature = "bridge-parity")]
+use crate::engines::hush_flows;
+use crate::settings::Settings;
+use serde_json::{Value, json};
+use singularr_core::flow::compile::{self, Compiled, Controller, Form, Root, Target};
+use singularr_core::flow::words::{self, Setting};
+use singularr_core::flow::{Flow, Height, Installation, Replaced};
+use sqlx::PgPool;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+/// The setting that says where the flows in force come from: `file` or `saved`.
+pub const SOURCE: &str = "system.flowsSource";
+/// The controller's file in the flows folder.
+pub const CONTROLLER_FILE: &str = "_controller.toml";
+/// The journal's kind for a new version of a flow.
+pub const SAVED: &str = "processing_flow_saved";
+/// The largest file of the flows folder that is read, in bytes.
+pub const LARGEST_FILE: u64 = 256 * 1024;
+/// This build reads the processing bridge's worker flows, so the parity has them to compare.
+pub const READS_WORKER_FLOWS: bool = cfg!(feature = "bridge-parity");
+
+/// Where the flows in force come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The flows folder, read-only.
+    File,
+    /// The saved flows.
+    Saved,
+}
+
+impl Origin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::File => "file",
+            Origin::Saved => "saved",
+        }
+    }
+}
+
+/// Where the flows in force come from, as the settings say now.
+pub fn origin(settings: &Settings) -> Origin {
+    match settings.text(SOURCE).as_deref() {
+        Some("file") => Origin::File,
+        _ => Origin::Saved,
+    }
+}
+
+/// A file of the flows folder that is not in force, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct FolderProblem {
+    /// The file's name in the folder.
+    pub file: String,
+    /// What is wrong, in a few words: `Couldn't read`, `Refused`, `Wrong file name`,
+    /// `Too large`, `Link outside the folder`, `Not a file`, `No library`, `Name not UTF-8`.
+    pub what: String,
+    /// The parser's or the check's own text, or the system's word for a read that failed. The
+    /// owner alone is shown it.
+    pub detail: Option<String>,
+}
+
+impl FolderProblem {
+    fn new(file: &str, what: &str, detail: Option<String>) -> FolderProblem {
+        FolderProblem {
+            file: file.to_string(),
+            what: what.to_string(),
+            detail,
+        }
+    }
+}
+
+/// What the flows folder holds.
+#[derive(Debug, Clone, Default)]
+pub struct Folder {
+    pub path: String,
+    /// The flows in force, by file name, in the order of their names: each read, named by its
+    /// key, and passing the checks at save.
+    pub flows: Vec<(String, Flow)>,
+    pub controller: Option<Controller>,
+    /// The library template the controller file names.
+    pub template: Option<Value>,
+    /// The files that are not in force, each with why.
+    pub problems: Vec<FolderProblem>,
+}
+
+/// One file of the folder `dir` (its own path, links resolved): no larger than [`LARGEST_FILE`],
+/// and a link only to a file inside the folder.
+fn read_file(dir: &Path, name: &str) -> Result<String, FolderProblem> {
+    let path = dir.join(name);
+    let failed =
+        |e: std::io::Error| FolderProblem::new(name, "Couldn't read", Some(e.kind().to_string()));
+    let link = std::fs::symlink_metadata(&path).map_err(failed)?;
+    if link.file_type().is_symlink() {
+        let target = std::fs::canonicalize(&path).map_err(failed)?;
+        if !target.starts_with(dir) {
+            return Err(FolderProblem::new(name, "Link outside the folder", None));
+        }
+    }
+    let meta = std::fs::metadata(&path).map_err(failed)?;
+    if !meta.is_file() {
+        return Err(FolderProblem::new(name, "Not a file", None));
+    }
+    if meta.len() > LARGEST_FILE {
+        return Err(FolderProblem::new(name, "Too large", None));
+    }
+    std::fs::read_to_string(&path).map_err(failed)
+}
+
+/// Read the flows folder: the controller's file first, then each flow, held to the checks at
+/// save with what the controller's file says. A file that does not read or pass is a problem of
+/// the folder, never a reason to read none of it. It reads files; call it off the async threads
+/// ([`folder`] does).
+pub fn read_folder(path: &str) -> Folder {
+    let mut out = Folder {
+        path: path.to_string(),
+        ..Folder::default()
+    };
+    let dir = match std::fs::canonicalize(path) {
+        Ok(dir) => dir,
+        Err(e) => {
+            out.problems.push(FolderProblem::new(
+                ".",
+                "Couldn't read",
+                Some(e.kind().to_string()),
+            ));
+            return out;
+        }
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.problems.push(FolderProblem::new(
+                ".",
+                "Couldn't read",
+                Some(e.kind().to_string()),
+            ));
+            return out;
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        match entry.file_name().into_string() {
+            Ok(name) => names.push(name),
+            Err(raw) => out.problems.push(FolderProblem::new(
+                &raw.to_string_lossy(),
+                "Name not UTF-8",
+                None,
+            )),
+        }
+    }
+    names.sort();
+    // The controller's file first: every flow is held to what it says.
+    let mut controller = None;
+    if names.iter().any(|n| n == CONTROLLER_FILE) {
+        let read = read_file(&dir, CONTROLLER_FILE).and_then(|t| {
+            Controller::from_toml(&t).map_err(|e| {
+                FolderProblem::new(CONTROLLER_FILE, "Couldn't read", Some(e.to_string()))
+            })
+        });
+        match read {
+            Ok(c) => {
+                if let Some(file) = &c.library_template {
+                    let template = read_file(&dir, file).and_then(|t| {
+                        serde_json::from_str::<Value>(&t).map_err(|e| {
+                            FolderProblem::new(file, "Couldn't read", Some(e.to_string()))
+                        })
+                    });
+                    match template {
+                        Ok(t) if t.is_object() => out.template = Some(t),
+                        Ok(_) => out
+                            .problems
+                            .push(FolderProblem::new(file, "No library", None)),
+                        Err(p) => out.problems.push(p),
+                    }
+                }
+                controller = Some(c);
+            }
+            Err(p) => out.problems.push(p),
+        }
+    }
+    let at = installation(controller.as_ref());
+    for name in names {
+        if name.starts_with('_') || !name.ends_with(".toml") {
+            continue;
+        }
+        let text = match read_file(&dir, &name) {
+            Ok(text) => text,
+            Err(p) => {
+                out.problems.push(p);
+                continue;
+            }
+        };
+        let flow = match Flow::from_toml(&text) {
+            Ok(flow) => flow,
+            Err(e) => {
+                out.problems.push(FolderProblem::new(
+                    &name,
+                    "Couldn't read",
+                    Some(e.to_string()),
+                ));
+                continue;
+            }
+        };
+        if format!("{}.toml", flow.key) != name {
+            out.problems.push(FolderProblem::new(
+                &name,
+                "Wrong file name",
+                Some(format!(
+                    "The file holds the flow `{}`: a flow's file is named by its key.",
+                    flow.key
+                )),
+            ));
+            continue;
+        }
+        if let Err(e) = flow.check(&at) {
+            out.problems
+                .push(FolderProblem::new(&name, "Refused", Some(e.to_string())));
+            continue;
+        }
+        out.flows.push((name, flow));
+    }
+    out.controller = controller;
+    out
+}
+
+/// What a read of the flows folder saw of its files: each one's name, size and time of change.
+type Fingerprint = Vec<(String, u64, Option<SystemTime>)>;
+
+struct Cached {
+    path: String,
+    fingerprint: Fingerprint,
+    folder: Arc<Folder>,
+}
+
+/// The flows folder as it was last read, with what its files were then.
+static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+fn fingerprint(path: &str) -> Fingerprint {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut out: Fingerprint = entries
+        .flatten()
+        .map(|e| {
+            let meta = std::fs::metadata(e.path()).ok();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                meta.as_ref().map_or(0, std::fs::Metadata::len),
+                meta.and_then(|m| m.modified().ok()),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn folder_now(path: &str, fresh: bool) -> Arc<Folder> {
+    let print = fingerprint(path);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !fresh
+        && let Some(c) = cache.as_ref()
+        && c.path == path
+        && c.fingerprint == print
+    {
+        return c.folder.clone();
+    }
+    let folder = Arc::new(read_folder(path));
+    *cache = Some(Cached {
+        path: path.to_string(),
+        fingerprint: print,
+        folder: folder.clone(),
+    });
+    folder
+}
+
+/// The flows folder, read again only when one of its files changed since the last read, or
+/// when `fresh` asks (Import). The files are read on a blocking thread.
+pub async fn folder(path: &str, fresh: bool) -> Arc<Folder> {
+    let path = path.to_string();
+    match tokio::task::spawn_blocking(move || folder_now(&path, fresh)).await {
+        Ok(folder) => folder,
+        Err(e) => {
+            tracing::warn!(error = %e, "the flows folder could not be read");
+            Arc::new(Folder {
+                problems: vec![FolderProblem::new(".", "Couldn't read", None)],
+                ..Folder::default()
+            })
+        }
+    }
+}
+
+/// The flow in its JSON form, as a version's body holds it.
+pub fn body_of(flow: &Flow) -> Value {
+    serde_json::to_value(flow).unwrap_or(Value::Null)
+}
+
+/// A flow in force, with what is stored of it.
+#[derive(Debug, Clone)]
+pub struct InForce {
+    pub flow: Flow,
+    /// The version that holds this content. `None`: the pinned file changed since a start
+    /// recorded it.
+    pub version: Option<i32>,
+    pub stored: Option<FlowRow>,
+    /// The pinned file it is read from.
+    pub file: Option<String>,
+}
+
+/// The flows in force: the folder's while it is the source, else the saved ones.
+pub async fn in_force(
+    pool: &PgPool,
+    origin: Origin,
+    folder: Option<&Folder>,
+) -> Result<Vec<InForce>, sqlx::Error> {
+    let rows = store::flows(pool).await?;
+    Ok(match (origin, folder) {
+        (Origin::File, Some(folder)) => folder
+            .flows
+            .iter()
+            .map(|(name, flow)| {
+                let row = rows.iter().find(|r| r.key == flow.key);
+                let body = body_of(flow);
+                InForce {
+                    version: row.filter(|r| r.body == body).map(|r| r.current_version),
+                    stored: row.cloned(),
+                    flow: flow.clone(),
+                    file: Some(name.clone()),
+                }
+            })
+            .collect(),
+        (Origin::File, None) => Vec::new(),
+        (Origin::Saved, _) => rows
+            .into_iter()
+            .filter_map(|r| match Flow::from_json(r.body.clone()) {
+                Ok(flow) => Some(InForce {
+                    flow,
+                    version: Some(r.current_version),
+                    stored: Some(r),
+                    file: None,
+                }),
+                Err(e) => {
+                    tracing::warn!(flow = %r.key, error = %e, "a saved flow does not read");
+                    None
+                }
+            })
+            .collect(),
+    })
+}
+
+/// Save flows as their next versions, each with its event, in one transaction: all of them or
+/// none. Answers each one's version, in the order given.
+pub async fn save_all(
+    pool: &PgPool,
+    journal: &Journal,
+    flows: &[&Flow],
+    source: &str,
+    author: &str,
+) -> Result<Vec<i32>, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let mut versions = Vec::with_capacity(flows.len());
+    for flow in flows {
+        let body = body_of(flow);
+        let hash = flow.steps_hash();
+        let version = store::save_flow(
+            tx.conn(),
+            &flow.key,
+            &flow.name,
+            &body,
+            &hash,
+            source,
+            author,
+        )
+        .await?;
+        tx.append_one(event(
+            SAVED,
+            "flow",
+            &flow.key,
+            author,
+            json!({"key": flow.key, "name": flow.name, "version": version, "source": source,
+                   "steps_hash": hash}),
+        ))
+        .await?;
+        versions.push(version);
+    }
+    tx.commit().await?;
+    Ok(versions)
+}
+
+/// Save a flow as its next version, with its event, in one transaction. Answers the version.
+pub async fn save(
+    pool: &PgPool,
+    journal: &Journal,
+    flow: &Flow,
+    source: &str,
+    author: &str,
+) -> Result<i32, sqlx::Error> {
+    let versions = save_all(pool, journal, &[flow], source, author).await?;
+    Ok(versions.first().copied().unwrap_or_default())
+}
+
+/// Record every pinned flow whose file differs from its newest version as the flow's next
+/// version (`file`, by `file:<name>`). A flow that cannot be recorded is named in the log, and
+/// the others are recorded all the same. Answers how many were recorded.
+pub async fn record_pinned(
+    pool: &PgPool,
+    journal: &Journal,
+    folder: &Folder,
+) -> Result<usize, sqlx::Error> {
+    let rows = store::flows(pool).await?;
+    let mut recorded = 0;
+    for (name, flow) in &folder.flows {
+        let body = body_of(flow);
+        if rows.iter().any(|r| r.key == flow.key && r.body == body) {
+            continue;
+        }
+        match save(pool, journal, flow, "file", &format!("file:{name}")).await {
+            Ok(_) => recorded += 1,
+            Err(e) => {
+                tracing::warn!(file = %name, error = %e, "a pinned processing flow could not be recorded");
+            }
+        }
+    }
+    Ok(recorded)
+}
+
+/// What the installation offers a flow at save: the controller's launcher and queue roots, with
+/// the folders each root holds already. The folder libraries come with part P8; until then there
+/// are none.
+pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
+    let roots: &[Root] = match controller {
+        Some(c) => &c.roots,
+        None => &[],
+    };
+    Installation {
+        toolkit: controller.is_some_and(|c| c.launcher.is_some()),
+        roots,
+        folder_libraries: &[],
+    }
+}
+
+/// What the compiler writes for the flow, with the folder's controller and template; why not
+/// when it cannot.
+pub fn written(flow: &Flow, folder: Option<&Folder>) -> Result<Compiled, String> {
+    let folder = folder.ok_or("No flows folder")?;
+    let controller = folder.controller.as_ref().ok_or("No controller file")?;
+    let launcher = controller
+        .launcher
+        .as_deref()
+        .ok_or("No toolkit launcher")?;
+    let template = folder.template.as_ref().ok_or("No library template")?;
+    let target = Target {
+        form: Form::Toolkit,
+        launcher,
+        template,
+        roots: &controller.roots,
+    };
+    compile::compile(flow, &target).map_err(|e| e.to_string())
+}
+
+/// A worker library or flow, by its id and its name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
+fn named(d: &Value) -> Named {
+    let id = d["_id"].as_str().unwrap_or_default().to_string();
+    Named {
+        name: d["name"]
+            .as_str()
+            .map_or_else(|| id.clone(), str::to_string),
+        id,
+    }
+}
+
+/// The worker library whose folder this is, as the worker holds it.
+fn library_at<'a>(setup: &'a WorkerSetup, folder: &str) -> Option<&'a Value> {
+    setup.documents.libraries.iter().find(|d| {
+        d["folder"]
+            .as_str()
+            .map(|f| f.trim_end_matches(['/', '\\']))
+            == Some(folder)
+    })
+}
+
+/// The worker flow of the library at this folder.
+fn runs_of<'a>(setup: &'a WorkerSetup, folder: &str) -> Option<&'a Value> {
+    library_at(setup, folder)
+        .and_then(|l| l["flowId"].as_str())
+        .and_then(|id| setup.flow_document(id))
+}
+
+/// A worker library a flow replaces, with the flow it runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct ReplacedLibrary {
+    pub folder: String,
+    /// `None`: the worker holds no library with this folder.
+    pub library: Option<Named>,
+    pub flow: Option<Named>,
+}
+
+/// The worker libraries a flow replaces, by their folders, with their flows.
+pub fn replaced(flow: &Flow, setup: &WorkerSetup) -> Vec<ReplacedLibrary> {
+    flow.replaces
+        .iter()
+        .map(|r| ReplacedLibrary {
+            folder: r.folder.clone(),
+            library: library_at(setup, &r.folder).map(named),
+            flow: runs_of(setup, &r.folder).map(named),
+        })
+        .collect()
+}
+
+/// One setting compared: the flow's value and the worker flow's.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct Compared {
+    pub key: String,
+    /// The flow's value. `None`: the flow does not set it.
+    pub flow: Option<String>,
+    /// The worker flow's value. `None`: its nodes do not give it.
+    pub live: Option<String>,
+    /// The worker flow's node it was read from.
+    pub node: Option<String>,
+    pub same: bool,
+    /// Why they differ, as the flow says. `None` for a setting that is the same, or a
+    /// difference the flow does not explain.
+    pub why: Option<String>,
+}
+
+/// One worker library a flow replaces, its flow, and the settings compared for its files.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct LibraryParity {
+    pub folder: String,
+    /// `movie` or `episode`: what the library's files are.
+    pub kind: Option<String>,
+    /// `1080p` or `2160p`.
+    pub height: Option<String>,
+    pub library: Option<Named>,
+    pub flow: Option<Named>,
+    pub settings: Vec<Compared>,
+    /// The settings that differ, and of those the ones the flow does not explain.
+    pub differences: usize,
+    pub unexplained: usize,
+}
+
+/// What a file of this height goes through in a worker flow, setting by setting, with the node
+/// each one is read from.
+#[cfg(feature = "bridge-parity")]
+fn worker_settings(
+    runs: Option<&Value>,
+    folder: &str,
+    height: Option<Height>,
+) -> Vec<(Setting, String)> {
+    runs.map(|f| {
+        hush_flows::settings(f, folder, height)
+            .into_iter()
+            .map(|r| (r.setting, r.node))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Without the bridge's reader, no worker flow is read.
+#[cfg(not(feature = "bridge-parity"))]
+fn worker_settings(
+    _runs: Option<&Value>,
+    _folder: &str,
+    _height: Option<Height>,
+) -> Vec<(Setting, String)> {
+    Vec::new()
+}
+
+/// The flow's settings against the flows of the worker libraries it replaces, library by
+/// library, for the height and kind of each library's files. A library that takes files of
+/// every height is compared at each height when either side's settings for its files differ by
+/// height: a setting by height is never compared at none. Empty in a build that reads no worker
+/// flows ([`READS_WORKER_FLOWS`]).
+pub fn parity(flow: &Flow, setup: &WorkerSetup) -> Vec<LibraryParity> {
+    if !READS_WORKER_FLOWS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in &flow.replaces {
+        let runs = runs_of(setup, &r.folder);
+        let by_height = r.height.is_none()
+            && (words::settings(flow, Some(Height::P1080), r.kind)
+                != words::settings(flow, Some(Height::P2160), r.kind)
+                || worker_settings(runs, &r.folder, Some(Height::P1080))
+                    != worker_settings(runs, &r.folder, Some(Height::P2160)));
+        if by_height {
+            out.extend(Height::ALL.map(|h| compare(flow, setup, r, Some(h))));
+        } else {
+            out.push(compare(flow, setup, r, r.height));
+        }
+    }
+    out
+}
+
+/// One replaced library's parity for its files of one height (`None`: of every height). Two
+/// values are the same when their words and their numbers are ([`words::same`]).
+fn compare(
+    flow: &Flow,
+    setup: &WorkerSetup,
+    r: &Replaced,
+    height: Option<Height>,
+) -> LibraryParity {
+    let mine = words::settings(flow, height, r.kind);
+    let runs = runs_of(setup, &r.folder);
+    let theirs = worker_settings(runs, &r.folder, height);
+    let mut keys: Vec<&str> = mine.iter().map(|s| s.key.as_str()).collect();
+    for (t, _) in &theirs {
+        if !keys.contains(&t.key.as_str()) {
+            keys.push(&t.key);
+        }
+    }
+    let settings: Vec<Compared> = keys
+        .into_iter()
+        .map(|key| {
+            let ours = mine.iter().find(|s| s.key == key).map(|s| s.value.clone());
+            let read = theirs.iter().find(|(t, _)| t.key == key);
+            let worker = read.map(|(t, _)| t.value.clone());
+            let same = match (&ours, &worker) {
+                (Some(a), Some(b)) => words::same(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            Compared {
+                key: key.to_string(),
+                why: (!same)
+                    .then(|| r.why.get(key).or_else(|| flow.why.get(key)).cloned())
+                    .flatten(),
+                flow: ours,
+                live: worker,
+                node: read.map(|(_, n)| n.clone()),
+                same,
+            }
+        })
+        .collect();
+    LibraryParity {
+        folder: r.folder.clone(),
+        kind: r.kind.map(|k| k.label().to_string()),
+        height: height.map(|h| h.label().to_string()),
+        library: library_at(setup, &r.folder).map(named),
+        flow: runs.map(named),
+        differences: settings.iter().filter(|c| !c.same).count(),
+        unexplained: settings
+            .iter()
+            .filter(|c| !c.same && c.why.is_none())
+            .count(),
+        settings,
+    }
+}

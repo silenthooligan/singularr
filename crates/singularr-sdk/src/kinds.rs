@@ -253,6 +253,8 @@ pub struct ManagerEpisode {
     pub number: i32,
     pub has_file: bool,
     pub monitored: bool,
+    /// The file that holds it, by the manager's id.
+    pub file_id: Option<i64>,
 }
 
 /// The manager's queue entry of one download, as it answers now.
@@ -346,6 +348,17 @@ pub enum ManagerAct {
     /// Take a download out of the queue and the download client, and with `blocklist` keep
     /// its release from being grabbed again.
     Remove { queue_id: i64, blocklist: bool },
+    /// Import one processed file into its title (the processing controller's hand-back): the
+    /// manual import of one path with the title's ids, its quality, languages and release group,
+    /// as the manager takes one file of a manual import (`file`), moved or copied.
+    ImportFile { file: Value, mode: ImportMode },
+    /// Change a movie: its record as the manager holds it with the changes laid over it, and
+    /// whether the manager moves its files to the record's path.
+    Edit {
+        movie: i64,
+        record: Value,
+        move_files: bool,
+    },
 }
 
 impl ManagerAct {
@@ -359,6 +372,8 @@ impl ManagerAct {
             | ManagerAct::SearchSeries { .. } => "search",
             ManagerAct::Import { .. } => "import",
             ManagerAct::Remove { .. } => "remove",
+            ManagerAct::ImportFile { .. } => "import-file",
+            ManagerAct::Edit { .. } => "edit",
         }
     }
 }
@@ -373,6 +388,39 @@ pub enum ManagerActed {
     NotOffered,
     /// The manager said no, in its own words.
     Refused(String),
+}
+
+/// A command a manager queued (a search, an import), as it answers now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerCommand {
+    pub id: i64,
+    /// `MoviesSearch`, `EpisodeSearch`, `ManualImport`.
+    pub name: String,
+    /// `queued`, `started`, `completed`, `failed`, `aborted`, `cancelled` or `orphaned`.
+    pub status: String,
+    /// The manager's message, when it gives one.
+    pub message: Option<String>,
+    /// What it was asked, as the manager keeps it: `{"movieIds": [500]}`.
+    pub body: Value,
+    /// When the manager queued it.
+    pub queued: Option<DateTime<Utc>>,
+}
+
+impl ManagerCommand {
+    /// It ran to its end.
+    pub fn completed(&self) -> bool {
+        self.status == "completed"
+    }
+
+    /// It waits to run or runs now.
+    pub fn open(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "started")
+    }
+
+    /// It ran and failed: a clear no, in the manager's message.
+    pub fn failed(&self) -> bool {
+        self.status == "failed"
+    }
 }
 
 /// A manager (Radarr, Sonarr): titles, files, queue, grab history, its own parser for the
@@ -449,6 +497,47 @@ pub trait LibraryEngine: Send + Sync {
     /// integration's access is `act`.
     async fn act(&self, _act: &ManagerAct) -> Result<ManagerActed, EngineError> {
         Ok(ManagerActed::NotOffered)
+    }
+    /// A command the manager queued, read now: the read that confirms a search or an import.
+    /// `None`: the manager knows no command of this id.
+    async fn command(&self, _id: i64) -> Result<Option<ManagerCommand>, EngineError> {
+        Ok(None)
+    }
+    /// The commands the manager keeps now, lately queued ones among them. Each says what it was
+    /// asked. The read that finds a search sent without a clear answer.
+    async fn commands(&self) -> Result<Vec<ManagerCommand>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The newest `limit` grab records of the manager's history, newest first: the read that
+    /// confirms a grab. Records of other kinds are left out.
+    async fn grab_records(&self, _limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The files a title holds now, read now: a movie's file, a series' episode files. The read
+    /// that confirms an import.
+    async fn title_files(&self, _engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The file records of a title as the manager writes them, read now (`/moviefile?movieId=`,
+    /// `/episodefile?seriesId=`): each with its path, size, names, quality, languages, custom
+    /// formats and score. `None`: not offered.
+    async fn file_records(&self, _engine_title_id: i64) -> Result<Option<Vec<Value>>, EngineError> {
+        Ok(None)
+    }
+    /// The manager's parse of a name as it writes it (`/parse?title=`): the title it matched, its
+    /// custom formats and score under that title's profile, its quality and languages. `None`: not
+    /// offered.
+    async fn parse_record(&self, _name: &str) -> Result<Option<Value>, EngineError> {
+        Ok(None)
+    }
+    /// The quality profiles as the manager writes them (`/qualityprofile`). `None`: not offered.
+    async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
+        Ok(None)
+    }
+    /// One movie's record as the manager writes it (`/movie/{id}`). `None`: not offered, or no
+    /// such movie.
+    async fn movie_record(&self, _movie: i64) -> Result<Option<Value>, EngineError> {
+        Ok(None)
     }
 }
 
@@ -1442,9 +1531,36 @@ pub struct WorkerFlow {
 pub struct WorkerSetup {
     pub libraries: Vec<WorkerLibrary>,
     pub flows: Vec<WorkerFlow>,
+    /// The same libraries and flows, each document whole as the service holds it: what a
+    /// controller of the service compares with what it writes.
+    pub documents: SetupDocuments,
+}
+
+/// A worker service's configuration documents, whole, as its record store gave them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupDocuments {
+    pub libraries: Vec<Value>,
+    pub flows: Vec<Value>,
+}
+
+/// The document of a list whose `_id` is this.
+fn by_id<'a>(documents: &'a [Value], id: &str) -> Option<&'a Value> {
+    documents
+        .iter()
+        .find(|d| d.get("_id").and_then(Value::as_str) == Some(id))
 }
 
 impl WorkerSetup {
+    /// A library's document, whole, by its id.
+    pub fn library_document(&self, id: &str) -> Option<&Value> {
+        by_id(&self.documents.libraries, id)
+    }
+
+    /// A flow's document, whole, by its id.
+    pub fn flow_document(&self, id: &str) -> Option<&Value> {
+        by_id(&self.documents.flows, id)
+    }
+
     /// The library whose folder holds this path: the one with the longest folder that
     /// the path lies below.
     pub fn library_of(&self, path: &str) -> Option<&WorkerLibrary> {
@@ -1524,6 +1640,34 @@ pub enum FileAnswer {
     /// It has no record of that file.
     Absent,
     Known(WorkerFile),
+}
+
+/// The kinds of a worker service's configuration documents that a controller writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentKind {
+    Flow,
+    Library,
+}
+
+impl DocumentKind {
+    /// Its word in the API: `flow`, `library`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DocumentKind::Flow => "flow",
+            DocumentKind::Library => "library",
+        }
+    }
+}
+
+/// The answer to a question about one configuration document, by its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentAnswer {
+    /// The service keeps no such documents that can be asked for.
+    NotOffered,
+    /// It holds no document of that id.
+    Absent,
+    /// The document whole, as the service holds it.
+    Known(Value),
 }
 
 /// One report a worker service keeps of one job it ran on a file.
@@ -1689,6 +1833,28 @@ pub enum WorkerAct {
     },
     /// Run this flow in a library.
     Flow { library: String, flow: String },
+    /// Write one of a controller's flows whole: insert it when the service holds no flow of its
+    /// id, else update it.
+    FlowWrite {
+        id: String,
+        document: Value,
+        insert: bool,
+    },
+    /// Write one of a controller's libraries whole, as a flow is written.
+    LibraryWrite {
+        id: String,
+        document: Value,
+        insert: bool,
+    },
+    /// Remove one of a controller's flows.
+    FlowRemove { id: String },
+    /// Remove one of a controller's libraries. The files in its folder stay where they are.
+    LibraryRemove { id: String },
+    /// Hand files to a controller's library at once, as its folder watcher would on finding
+    /// them.
+    Enqueue { library: String, paths: Vec<String> },
+    /// Forget the service's record of one file of a controller's library.
+    RecordRemove { path: String },
 }
 
 impl WorkerAct {
@@ -1702,6 +1868,12 @@ impl WorkerAct {
             WorkerAct::Scan { .. } => "scan",
             WorkerAct::Watch { .. } => "watch",
             WorkerAct::Flow { .. } => "flow",
+            WorkerAct::FlowWrite { .. } => "flow-write",
+            WorkerAct::LibraryWrite { .. } => "library-write",
+            WorkerAct::FlowRemove { .. } => "flow-remove",
+            WorkerAct::LibraryRemove { .. } => "library-remove",
+            WorkerAct::Enqueue { .. } => "enqueue",
+            WorkerAct::RecordRemove { .. } => "record-remove",
         }
     }
 }
@@ -1785,6 +1957,15 @@ pub trait Processor: Send + Sync {
     /// under.
     async fn file(&self, _path: &str) -> Result<FileAnswer, EngineError> {
         Ok(FileAnswer::NotOffered)
+    }
+    /// One of the service's configuration documents by its id, read now and whole: what a
+    /// controller of the service compares with what it wrote. It only reads.
+    async fn document(
+        &self,
+        _kind: DocumentKind,
+        _id: &str,
+    ) -> Result<DocumentAnswer, EngineError> {
+        Ok(DocumentAnswer::NotOffered)
     }
     /// What the service would do with one file, for each of its flows. Asking changes
     /// nothing. `None`: it does not say.

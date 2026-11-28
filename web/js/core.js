@@ -592,10 +592,67 @@
     let box = $('.mq-toasts'); if (!box) { box = MQ.el('<div class="mq-toasts" role="status"></div>'); doc.body.append(box); }
     const t = MQ.el(html`<div class="mq-toast" data-tone="${tone}"><span>${text}</span></div>`); box.append(t); setTimeout(() => t.remove(), 4200);
   };
+  /* A page left for another ends its follows, one kept by the browser to come back to included. */
+  let pagesLeft = 0;
+  addEventListener('pagehide', () => { pagesLeft += 1; });
+  /** An act of the outbox read every 2 s until it rests: sent, confirmed, unconfirmed, failed or cancelled. A sent act
+      is read `settle` more times, for the read that confirms it, an unconfirmed one `unknown` more times, for the reads
+      that may settle it. `alive` says whether what shows the act is still on
+      the page: once it is gone the reads end. It is required: no follow outlives its page. Null then, or after
+      15 min. */
+  MQ.follow = async (id, alive, { settle = 0, unknown = 0 } = {}) => {
+    if (id == null || typeof alive !== 'function') return null;
+    const end = Date.now() + 15 * 60000;
+    const shown = pagesLeft;
+    let sent = 0;
+    let unclear = 0;
+    while (Date.now() < end) {
+      await new Promise(go => setTimeout(go, 2000));
+      if (shown !== pagesLeft || !alive()) return null;
+      const act = await api(`/acts/${encodeURIComponent(id)}`);
+      if (!act || act.state === 'pending' || act.state === 'sending') continue;
+      if (act.state === 'sent' && sent++ < settle) continue;
+      if (act.state === 'unknown' && unclear++ < unknown) continue;
+      return act;
+    }
+    return null;
+  };
+  /** What a manager's route answers for an act at rest, in its shape ({ok, status, data}): the answer a page shows
+      when it followed the act past the route's wait. */
+  MQ.actAnswer = act => {
+    const name = (MQ.workspace?.integrations || []).find(i => i.id === act.integration)?.name || act.integration;
+    if (act.state === 'sent' || act.state === 'confirmed') return { ok: true, status: 200, data: { act_id: act.id, manager: act.integration, command: act.result?.command ?? null, state: act.state } };
+    if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${name} gave no clear answer and may have taken it.` } };
+    if (act.state === 'cancelled') return { ok: false, status: 409, data: { act: act.id, detail: 'Canceled' } };
+    const status = { access: 403, refused: 422, not_offered: 409, sync_off: 409, stranded: 409, by_hand: 409, moved_on: 409, absent: 409, gone: 404 }[act.errorClass] || 502;
+    /* One sentence a class. A refusal is in the service's own words, one line; a connection's error stays on the act. */
+    const said = MQ.said(act.error);
+    const words = { access: `Read-only on ${name}.`, refused: said ? `${name} refused: ${said}` : `${name} refused.`, not_offered: `Not supported by ${name}.`, sync_off: 'Integration sync is off.',
+      stranded: `Never sent to ${name}.`, by_hand: 'Marked not sent.', moved_on: 'The worker moved on to another job.', gone: `The node is gone from ${name}.`,
+      unavailable: `${name} is not configured.`, absent: `${name}: ${act.error || 'Not done'}.` }[act.errorClass];
+    return { ok: false, status, data: { act: act.id, detail: words || `Could not reach ${name}.` } };
+  };
+  /** A service's own words fit for a toast: one line, no control character, 160 characters at most. */
+  MQ.said = text => {
+    const plain = [...String(text ?? '')].map(c => { const n = c.codePointAt(0); return n < 32 || (n >= 127 && n < 160) ? ' ' : c; }).join('');
+    const line = plain.replace(/\s+/g, ' ').trim();
+    return line.length > 160 ? `${line.slice(0, 159).trimEnd()}\u2026` : line;
+  };
+  /** The owner's word that an unconfirmed act did take place: it is confirmed by hand and what a confirmation
+      records is recorded. `done` runs once it is marked. */
+  MQ.markDone = (act, done) => {
+    const ask = MQ.dialog({ title: 'Mark as done?', body: html`<p>For a change seen in the service. It is recorded as done by hand.</p>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Mark done</button>` });
+    $('[data-yes]', ask.el).addEventListener('click', async () => {
+      const r = await MQ.send('POST', `/acts/${encodeURIComponent(act)}/done`);
+      ask.close();
+      if (r.ok) { MQ.toast('Marked done', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't mark done", 'bad');
+    });
+  };
   /** The owner's word that an unconfirmed send never reached the service: its file is free again, for the
       rules and for a new send. `done` runs once it is marked. */
-  MQ.notSent = (act, done) => {
-    const ask = MQ.dialog({ title: 'Mark as not sent?', body: html`<p>Rules can send this file again.</p>`,
+  MQ.notSent = (act, done, line = 'It can be asked for again.') => {
+    const ask = MQ.dialog({ title: 'Mark as not sent?', body: html`<p>${line}</p>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Mark not sent</button>` });
     $('[data-yes]', ask.el).addEventListener('click', async () => {
       const r = await MQ.send('POST', `/acts/${encodeURIComponent(act)}/not-sent`);
@@ -771,7 +828,7 @@
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
       { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [sub('Overview'), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
       { group: 'Automate' },
-      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
+      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
       { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: MQ.SETTINGS.map(([id, label], n) => sub(label, n ? { tab: id } : {})) },
@@ -862,10 +919,11 @@
       const all = MQ.to('activity', null, { state: 'attention' });
       /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. */
       const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`;
-      const row = x => (x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
+      const row = x => (x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
       const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
         : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in Activity</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
       m?.el.addEventListener('click', ev => {
+        const d = ev.target.closest('[data-done]'); if (d) { m.close(); MQ.markDone(d.dataset.done, () => location.reload()); return; }
         const b = ev.target.closest('[data-notsent]'); if (!b) return;
         m.close(); MQ.notSent(b.dataset.notsent, () => location.reload());
       });

@@ -49,9 +49,8 @@ use crate::core::runtime::{Cx, Done, Failed, Handler};
 use crate::core::units;
 use crate::engines::service::{EngineSet, PassOk};
 use crate::engines::{
-    Acted, EngineError, FileAnswer, Processor, ProcessorFlow, ProcessorRun, ProcessorStatus,
-    Refusal, SENDER, Sent, TriggerWords, WorkerAct, WorkerFile, WorkerFlow, WorkerLibrary,
-    WorkerReport,
+    EngineError, FileAnswer, Processor, ProcessorFlow, ProcessorRun, ProcessorStatus, Refusal,
+    SENDER, Sent, TriggerWords, WorkerFile, WorkerFlow, WorkerLibrary, WorkerReport,
 };
 use crate::lifecycle::claims;
 use crate::lifecycle::sync::{Last, Run as PassRun, end_run};
@@ -364,6 +363,8 @@ pub struct Passed {
     /// A whole read that could not read what only a whole read reads, the service's own
     /// configuration: it does not stand, and the next pass makes it again.
     pub again: bool,
+    /// The pass read the worker's libraries and flows: a whole read's, or a start's first pass.
+    pub setup: bool,
     /// The runs this pass saw close: stored open, listed closed ([`journal_closed`]).
     pub closed: Vec<Run>,
 }
@@ -485,11 +486,15 @@ pub async fn pass(
     // read.
     let mut unread: Vec<String> = Vec::new();
     let mut again = false;
-    if (read == Read::Whole || processor.setup().is_none())
-        && let Err(e) = processor.read_setup().await
-    {
-        again = true;
-        unread.push(format!("Libraries and flows not read: {e}"));
+    let mut setup = false;
+    if read == Read::Whole || processor.setup().is_none() {
+        match processor.read_setup().await {
+            Ok(()) => setup = processor.setup().is_some(),
+            Err(e) => {
+                again = true;
+                unread.push(format!("Libraries and flows not read: {e}"));
+            }
+        }
     }
     if let Err(e) = processor.read_totals().await {
         unread.push(format!("Totals not read: {e}"));
@@ -644,6 +649,7 @@ pub async fn pass(
         detail,
         unread,
         again,
+        setup,
         closed,
     })
 }
@@ -773,6 +779,9 @@ pub struct ProcessingDeps {
     pub settings: Arc<Settings>,
     /// The policy in force: the traits a processing rule can name.
     pub policy: crate::policy::PolicyHandle,
+    /// The processing controller's flows folder (`SINGULARR_FLOWS`): the flows in force the
+    /// setup pass compares with what Tdarr holds.
+    pub flows: Option<String>,
 }
 
 /// How often a service's open runs are looked at for ones that went stuck: after a pass, when the
@@ -1021,6 +1030,37 @@ impl Handler for ProcessingJob {
             // A whole read stands only when it read what only a whole read reads.
             if read == Read::Whole && !p.again {
                 markers.push(WHOLE_AT);
+            }
+            // The controller's flows against what Tdarr holds, as its setup was just read: after
+            // a whole read, and after a start's first pass. The flows removed carry on leaving it.
+            if p.setup {
+                if let Err(e) = super::controller::look(
+                    &deps.pool,
+                    &fenced.journal,
+                    &deps.settings,
+                    deps.flows.as_deref(),
+                    &processor,
+                )
+                .await
+                {
+                    tracing::warn!(service = %id, error = %e, "the controller's flows were not compared with the worker");
+                }
+                match super::controller::carry_removals(
+                    &deps.pool,
+                    &fenced.journal,
+                    &deps.engines,
+                    &processor,
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(service = %id, acts = n, "the removal of flows went on in the worker")
+                    }
+                    Err(e) => {
+                        tracing::warn!(service = %id, error = %e, "the removal of flows did not go on: the next pass tries again")
+                    }
+                }
             }
             if !stands(stuck_at, STUCK_LOOK_EVERY) {
                 match journal_stuck(&fenced, &processor).await {
@@ -1641,80 +1681,6 @@ pub fn flow_modes(engines: &EngineSet, service: Option<&str>, flow: &str) -> Vec
     modes.sort();
     modes.dedup();
     modes
-}
-
-/// What acts on a worker service came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActsDone {
-    /// How many the service took, in order.
-    pub done: usize,
-    /// How the last one asked for ended: `Done` when it took them all.
-    pub last: Acted,
-}
-
-/// Change something in a worker service: the acts go out one after the other (each refused
-/// on the way out unless the integration's access is `act`), stopping at the first the
-/// service does not take. What it took is one `processing_worker_changed` event, with
-/// `about` (what the act names, in the words the journal shows) and how many it took. The
-/// caller decides whether the acts may be asked for: the owner, and an act the adapter lists.
-pub async fn worker_acts(
-    pool: &PgPool,
-    journal: &Journal,
-    processor: &Arc<dyn Processor>,
-    acts: &[WorkerAct],
-    actor: &str,
-    about: serde_json::Value,
-) -> Result<ActsDone, EngineError> {
-    let mut done = 0;
-    let mut last = Acted::Done;
-    let mut failed = None;
-    for act in acts {
-        match processor.act(act).await {
-            Ok(Acted::Done) => done += 1,
-            Ok(other) => {
-                last = other;
-                break;
-            }
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
-        }
-    }
-    if done > 0 {
-        let service = processor.id();
-        let mut body = json!({
-            "service": service,
-            "act": acts.first().map(WorkerAct::word),
-            "steps": done,
-        });
-        if let (Some(into), serde_json::Value::Object(extra)) = (body.as_object_mut(), about) {
-            into.extend(extra);
-        }
-        // What the service did stands whatever happens here: a journal that cannot be written
-        // is logged.
-        let journaled: Result<(), sqlx::Error> = async {
-            let mut tx = journal.begin(pool).await?;
-            tx.append_one(event(
-                "processing_worker_changed",
-                "engine",
-                service,
-                actor,
-                body,
-            ))
-            .await?;
-            tx.commit().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = journaled {
-            tracing::error!(service, error = %e, "a worker was changed and the journal could not record it");
-        }
-    }
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(ActsDone { done, last }),
-    }
 }
 
 /// The reports a worker keeps of the jobs it ran on a run's file.
@@ -2386,7 +2352,7 @@ mod tests {
         let runs = stored(&ledger());
         let staged = &runs[6];
         let queue = staged.queue_path.clone().unwrap();
-        assert!(queue.contains("/hush/queue/movies/audio_1080p/"));
+        assert!(queue.contains("/processing/queue/movies/audio_1080p/"));
         let workers = [worker("/somewhere/else.mkv"), worker(&queue)];
         let reading = Reading {
             engines: &engines,
@@ -2622,8 +2588,8 @@ mod tests {
         }
     }
 
-    const AUDIO_QUEUE: &str = "/media/hush/queue/movies/audio_1080p";
-    const SHOWS_QUEUE: &str = "/media/hush/queue/shows/hevc_1080p";
+    const AUDIO_QUEUE: &str = "/media/processing/queue/movies/audio_1080p";
+    const SHOWS_QUEUE: &str = "/media/processing/queue/shows/hevc_1080p";
 
     /// A worker's configuration: a library for each of two queue folders, and their flows.
     fn setup() -> Arc<WorkerSetup> {
@@ -2650,6 +2616,7 @@ mod tests {
                 about: Some("The quality work.".to_string()),
                 steps: vec!["Input".to_string(), "Encode".to_string()],
             }],
+            documents: Default::default(),
         })
     }
 
@@ -3010,7 +2977,7 @@ mod tests {
     }
 
     /// Where the run waited that a worker was on when the worker's answers were saved.
-    const TRON_QUEUE: &str = "/media/hush/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
+    const TRON_QUEUE: &str = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
 
     #[tokio::test]
     async fn a_run_is_working_while_its_worker_runs_a_flow_on_a_copy_of_its_file() {
@@ -3151,7 +3118,7 @@ mod tests {
             .map(|n| {
                 staged_at(
                     &format!("old-{n}"),
-                    &format!("/media/hush/queue/movies/audio_4k/Old {n}/old {n}.mkv"),
+                    &format!("/media/processing/queue/movies/audio_4k/Old {n}/old {n}.mkv"),
                 )
             })
             .collect();

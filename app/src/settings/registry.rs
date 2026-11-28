@@ -29,6 +29,15 @@ pub fn field(key: &str) -> Option<&'static Field> {
     kit::field::<Config>(key)
 }
 
+/// `file` when `SINGULARR_FLOWS` names a flows folder, `saved` otherwise.
+fn flows_source(c: &Config) -> Value {
+    json!(if c.flows_path.is_some() {
+        "file"
+    } else {
+        "saved"
+    })
+}
+
 /// `file` when `SINGULARR_POLICY` names a policy file, `saved` otherwise.
 fn policy_source(c: &Config) -> Value {
     json!(if c.policy_pinned { "file" } else { "saved" })
@@ -74,6 +83,8 @@ const THEMES: &[Choice] = &[
 ];
 
 const POLICY_SOURCES: &[Choice] = &[choice("saved", "Saved"), choice("file", "Policy file")];
+
+const FLOW_SOURCES: &[Choice] = &[choice("saved", "Saved"), choice("file", "Flows folder")];
 
 const DENSITIES: &[Choice] = &[
     choice("comfortable", "Comfortable"),
@@ -744,14 +755,101 @@ pub static SECTIONS: &[Section] = &[
                 id: "processing",
                 label: "Processing",
                 help: "",
-                fields: &[Field::new(
-                    "jobs.processing.stuckAfter",
-                    "Stuck threshold",
-                    Kind::Duration { min: 60 },
-                    "An open run with no worker is Stuck after this long",
-                )
-                .by_default(Fallback::Int(21_600))
-                .saves()],
+                fields: &[
+                    Field::new(
+                        "jobs.processing.stuckAfter",
+                        "Stuck threshold",
+                        Kind::Duration { min: 60 },
+                        "An open run with no worker is Stuck after this long",
+                    )
+                    .by_default(Fallback::Int(21_600))
+                    .saves(),
+                    // The processing controller's queue (docs/processing-controller.md,
+                    // section 8): runs in Tdarr per class and in all, and its pauses.
+                    Field::new(
+                        "jobs.processing.limitHand",
+                        "Runs in Tdarr, by hand",
+                        Kind::Number {
+                            min: 1,
+                            max: 32,
+                            unit: Some("runs"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(2))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.limitRule",
+                        "Runs in Tdarr, by rule",
+                        Kind::Number {
+                            min: 1,
+                            max: 32,
+                            unit: Some("runs"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(3))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.limitBatch",
+                        "Runs in Tdarr, by batch",
+                        Kind::Number {
+                            min: 1,
+                            max: 32,
+                            unit: Some("runs"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(2))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.limitAll",
+                        "Runs in Tdarr",
+                        Kind::Number {
+                            min: 0,
+                            max: 64,
+                            unit: Some("runs"),
+                        },
+                        "0: the node's workers plus one",
+                    )
+                    .by_default(Fallback::Int(0))
+                    .saves(),
+                    Field::new("jobs.processing.paused", "Queue paused", Kind::Bool, "")
+                        .by_default(Fallback::Bool(false))
+                        .saves(),
+                    Field::new(
+                        "jobs.processing.pausedHand",
+                        "Paused, by hand",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.pausedRule",
+                        "Paused, by rule",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.pausedBatch",
+                        "Paused, by batch",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.keepFailed",
+                        "Failed run folders kept",
+                        Kind::Duration { min: 3600 },
+                        "For Retry",
+                    )
+                    .by_default(Fallback::Int(604_800))
+                    .saves(),
+                ],
             },
             Group {
                 id: "plays",
@@ -800,6 +898,47 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .env(&["SINGULARR_GEOIP_PATH"])
                     .read(|c| opt(&c.geoip.path))
+                    .restart(),
+                ],
+            },
+            Group {
+                id: "guides",
+                label: "Guides",
+                help: "",
+                fields: &[
+                    Field::new(
+                        "jobs.guides.download",
+                        "Guide catalog download",
+                        Kind::Bool,
+                        "TRaSH Guides, daily, from GitHub",
+                    )
+                    .by_default(Fallback::Bool(true))
+                    .env(&["SINGULARR_GUIDES_DOWNLOAD"])
+                    .read(|c| json!(c.guides.download.unwrap_or(true)))
+                    .saves(),
+                    Field::new(
+                        "jobs.guides.repository",
+                        "Guide repository",
+                        Kind::Text,
+                        "GitHub owner and repository",
+                    )
+                    .by_default(Fallback::Text("TRaSH-Guides/Guides"))
+                    .env(&["SINGULARR_GUIDES_REPOSITORY"])
+                    .read(|c| json!(c.guides.repository))
+                    .restart(),
+                    Field::new("jobs.guides.branch", "Guide branch", Kind::Text, "")
+                        .by_default(Fallback::Text("master"))
+                        .env(&["SINGULARR_GUIDES_BRANCH"])
+                        .read(|c| json!(c.guides.branch))
+                        .restart(),
+                    Field::new(
+                        "jobs.guides.folder",
+                        "Guide folder",
+                        Kind::Path,
+                        "Replaces the download",
+                    )
+                    .env(&["SINGULARR_GUIDES_PATH"])
+                    .read(|c| opt(&c.guides.folder))
                     .restart(),
                 ],
             },
@@ -941,6 +1080,24 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .by_default(Fallback::Of(policy_source))
                     .env(&["SINGULARR_POLICY_SOURCE"])
+                    .saves(),
+                    Field::new(
+                        "system.flowsFolder",
+                        "Flows folder",
+                        Kind::Path,
+                        "Processing flows pinned in files, read-only, with Import",
+                    )
+                    .env(&["SINGULARR_FLOWS"])
+                    .read(|c| opt(&c.flows_path))
+                    .restart(),
+                    Field::new(
+                        "system.flowsSource",
+                        "Flows source",
+                        Kind::Select(FLOW_SOURCES),
+                        "Saved flows, or the flows folder read-only",
+                    )
+                    .by_default(Fallback::Of(flows_source))
+                    .env(&["SINGULARR_FLOWS_SOURCE"])
                     .saves(),
                     Field::new("system.webDir", "Web client folder", Kind::Path, "")
                         .by_default(Fallback::Text("/app/web"))

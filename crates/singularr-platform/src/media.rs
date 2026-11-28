@@ -289,6 +289,10 @@ pub struct Stream {
     /// Such as `language` and `title`.
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
+    /// What the stream carries beside its frames, as ffprobe writes it: the Dolby Vision
+    /// configuration record (`side_data_type`, `dv_profile`), mastering display data.
+    #[serde(default)]
+    pub side_data_list: Vec<serde_json::Value>,
 }
 
 /// Probes a file with ffprobe at [`FFPROBE`].

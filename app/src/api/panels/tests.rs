@@ -221,9 +221,13 @@ fn the_types_and_groups_are_data() {
             "Search for releases",
             "Grab a release",
             "Import a refused download",
-            "Remove a download"
+            "Remove a download",
+            "Import a processed file",
+            "Change a movie's profile and folder"
         ]
     );
+    let sonarr = kinds.iter().find(|k| k.kind == "sonarr").unwrap();
+    assert_eq!(sonarr.writes.last().unwrap(), "Import a processed file");
     let plex = kinds.iter().find(|k| k.kind == "plex").unwrap();
     assert_eq!(plex.max, Some(1));
     let tmdb = provider_panel(
@@ -455,6 +459,10 @@ fn a_job_is_named_for_what_it_reads() {
         (v.last_result.as_deref(), v.last_detail.as_deref()),
         (Some("failed"), Some("connection refused"))
     );
+    // A failed call in short: no host, status or path.
+    titles.last_error = Some("10.0.0.61:7878 answered 401 for /api/v3/movie".to_string());
+    let v = schedule_view(&titles, "titles", &of);
+    assert_eq!(v.last_detail.as_deref(), Some("Unauthorized"));
     titles.open = Some("running".to_string());
     let v = schedule_view(&titles, "titles", &of);
     assert!(v.running && !v.can_run && v.next_run.is_none());
@@ -474,6 +482,14 @@ fn a_job_is_named_for_what_it_reads() {
     assert_eq!(v.label, "Tautulli play history");
     let v = schedule_view(&state("plays:locations", None, 86_400), "locations", "");
     assert_eq!(v.label, "Location database");
+    let v = schedule_view(&state("singularr:guides", None, 86_400), "guides", "");
+    assert_eq!(
+        (v.label.as_str(), v.description.as_str()),
+        (
+            "Guide catalog",
+            "TRaSH Guides, daily while the download is on"
+        )
+    );
     let v = schedule_view(
         &state("singularr:processing-rules", None, 60),
         "processing-rules",

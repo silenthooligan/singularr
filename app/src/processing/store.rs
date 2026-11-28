@@ -1,9 +1,10 @@
-//! SQL over `processing_runs`, and over the processing rules: `processing_rules`, their
-//! versions, their log and the place their pass stands in the journal.
+//! SQL over `processing_runs`, over the processing rules (`processing_rules`, their versions,
+//! their log and the place their pass stands in the journal), and over the processing
+//! controller's flows (`processing_flows`, their versions, and what was applied to Tdarr).
 
 use super::model::{
     FlowStat, IMPORTED, MarkRow, Moment, OPEN_STATES, Run, RunFilter, STAGED, StateFilter,
-    StoredCounts,
+    StoredCounts, WAITING, WORKING,
 };
 use super::rules::{LogRow, NewLog, RuleBody, RuleRow};
 use chrono::{DateTime, Utc};
@@ -16,7 +17,10 @@ const SELECT: &str = "SELECT r.id, r.integration, r.job_id, r.flow, r.trigger_te
         r.created_at, r.updated_at, r.finished_at, r.queue_path, r.source_path, r.source_size,
         r.output_path, r.output_size, r.result_path, r.result_size, r.manager_file_id,
         r.replaced, r.detail, r.events, r.title_id, r.season_number, r.episode_number,
-        r.first_seen_at, r.last_seen_at
+        r.first_seen_at, r.last_seen_at, r.controller, r.flow_key, r.flow_name, r.flow_version, r.class,
+        r.run_folder, r.root, r.library, r.requested_by, r.handed_at, r.seen_in_tdarr_at,
+        r.failed_step, r.failure, r.act_id, r.cancel_asked_at, r.folder_removed_at,
+        r.record_removed_at, r.record_first
      FROM processing_runs r";
 
 fn open_states() -> Vec<String> {
@@ -157,24 +161,30 @@ fn filters(qb: &mut QueryBuilder<Postgres>, f: &RunFilter, moment: &Moment) {
                 .push_bind(open_states())
                 .push("))");
         }
+        // A service's staged run a worker is on, or a controller run that stores it.
         Some(StateFilter::Working) => {
-            qb.push(" AND r.state = ")
+            qb.push(" AND ((NOT r.controller AND r.state = ")
                 .push_bind(STAGED)
                 .push(" AND r.queue_path = ANY(")
                 .push_bind(moment.busy_paths.clone())
-                .push(")");
+                .push(")) OR (r.controller AND r.state = ")
+                .push_bind(WORKING)
+                .push("))");
         }
         // A run without a queue path has no worker on it: the comparison is then unknown,
-        // which counts as no.
+        // which counts as no. A controller run waits staged, or waiting in Tdarr.
         Some(StateFilter::Waiting) => {
-            qb.push(" AND r.state = ")
+            qb.push(" AND ((NOT r.controller AND r.state = ")
                 .push_bind(STAGED)
                 .push(" AND NOT COALESCE(r.queue_path = ANY(")
                 .push_bind(moment.busy_paths.clone())
-                .push("), false)");
+                .push("), false)) OR (r.controller AND r.state = ANY(")
+                .push_bind(vec![STAGED.to_string(), WAITING.to_string()])
+                .push(")))");
         }
+        // A controller run is never stuck this way: Tdarr losing it fails it as lost.
         Some(StateFilter::Stuck) => {
-            qb.push(" AND r.state = ANY(")
+            qb.push(" AND NOT r.controller AND r.state = ANY(")
                 .push_bind(open_states())
                 .push(") AND r.created_at < ")
                 .push_bind(moment.stuck_before)
@@ -340,7 +350,7 @@ pub async fn stuck_candidates(
 ) -> Result<Vec<Run>, sqlx::Error> {
     sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
         "{SELECT} WHERE r.integration = $1 AND r.state = ANY($2) AND r.created_at < $3
-           AND r.stuck_noted_at IS NULL
+           AND r.stuck_noted_at IS NULL AND NOT r.controller
          ORDER BY r.created_at, r.id LIMIT $4"
     )))
     .bind(integration)
@@ -941,6 +951,982 @@ pub async fn of_titles(pool: &PgPool, titles: &[i64], limit: i64) -> Result<Vec<
     )))
     .bind(titles.to_vec())
     .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+// The controller's flows --------------------------------------------------------------------
+
+/// A flow as stored: its row and its current version.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FlowRow {
+    pub key: String,
+    pub name: String,
+    pub current_version: i32,
+    /// `file`, `import` or `saved`: where the current version came from.
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// The current version: the flow in its JSON form, its steps' hash, who saved it and when.
+    pub body: serde_json::Value,
+    pub steps_hash: String,
+    pub author: String,
+    pub at: DateTime<Utc>,
+}
+
+const FLOW: &str = "SELECT f.key, f.name, f.current_version, f.source, f.created_at, f.updated_at,
+        v.body, v.steps_hash, v.author, v.at
+     FROM processing_flows f
+     JOIN processing_flow_versions v ON v.key = f.key AND v.version = f.current_version";
+
+/// Every flow with its current version, by key. A flow removed is not one of them.
+pub async fn flows(pool: &PgPool) -> Result<Vec<FlowRow>, sqlx::Error> {
+    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!(
+        "{FLOW} WHERE f.removed_at IS NULL ORDER BY f.key"
+    )))
+    .fetch_all(pool)
+    .await
+}
+
+/// One flow with its current version. `None` for a flow removed.
+pub async fn flow(pool: &PgPool, key: &str) -> Result<Option<FlowRow>, sqlx::Error> {
+    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!(
+        "{FLOW} WHERE f.key = $1 AND f.removed_at IS NULL"
+    )))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The controller's runs of one flow since a moment, in numbers.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct FlowRunCount {
+    pub flow_key: String,
+    pub runs: i64,
+    /// The sources' sizes less the outputs', over the runs whose output was imported or placed.
+    pub saved_bytes: i64,
+    /// The runs that failed or were refused.
+    pub failed: i64,
+}
+
+/// The controller's runs started since `since`, counted by flow.
+pub async fn flow_run_counts(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<FlowRunCount>, sqlx::Error> {
+    sqlx::query_as::<_, FlowRunCount>(
+        "SELECT flow_key, count(*) AS runs,
+                COALESCE(sum(source_size - COALESCE(result_size, output_size))
+                    FILTER (WHERE state IN ('imported', 'placed')), 0)::bigint AS saved_bytes,
+                count(*) FILTER (WHERE state IN ('failed', 'refused')) AS failed
+         FROM processing_runs
+         WHERE controller AND flow_key IS NOT NULL AND created_at >= $1
+         GROUP BY flow_key
+         ORDER BY flow_key",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await
+}
+
+/// Mark a flow removed, by whom: it is no longer in force; its versions and applies are kept. A
+/// save of the key brings it back. `false` for a flow there is none of, or removed already.
+pub async fn remove_flow(
+    conn: &mut PgConnection,
+    key: &str,
+    by: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_flows SET removed_at = now(), removed_by = $2, updated_at = now()
+         WHERE key = $1 AND removed_at IS NULL",
+    )
+    .bind(key)
+    .bind(by)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// The keys of the flows marked removed.
+pub async fn removed_flows(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT key FROM processing_flows WHERE removed_at IS NOT NULL ORDER BY key")
+        .fetch_all(pool)
+        .await
+}
+
+/// One version of a flow as it was saved.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FlowVersion {
+    pub version: i32,
+    pub body: serde_json::Value,
+    pub steps_hash: String,
+    pub author: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Every version of a flow, the newest first.
+pub async fn flow_versions(pool: &PgPool, key: &str) -> Result<Vec<FlowVersion>, sqlx::Error> {
+    sqlx::query_as::<_, FlowVersion>(
+        "SELECT version, body, steps_hash, author, at FROM processing_flow_versions
+         WHERE key = $1 ORDER BY version DESC",
+    )
+    .bind(key)
+    .fetch_all(pool)
+    .await
+}
+
+/// A flow's next version (version 1 for a new key), with the source it came from and its
+/// author. The flow's row and the version are written together; a second save of one key at
+/// the same time waits for the first. Answers the version.
+pub async fn save_flow(
+    conn: &mut PgConnection,
+    key: &str,
+    name: &str,
+    body: &serde_json::Value,
+    steps_hash: &str,
+    source: &str,
+    author: &str,
+) -> Result<i32, sqlx::Error> {
+    let version: i32 = sqlx::query_scalar(
+        "INSERT INTO processing_flows (key, name, current_version, source)
+         VALUES ($1, $2, 1, $3)
+         ON CONFLICT (key) DO UPDATE
+         SET name = EXCLUDED.name, current_version = processing_flows.current_version + 1,
+             source = EXCLUDED.source, updated_at = now(), removed_at = NULL, removed_by = NULL
+         RETURNING current_version",
+    )
+    .bind(key)
+    .bind(name)
+    .bind(source)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO processing_flow_versions (key, version, body, steps_hash, author)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(key)
+    .bind(version)
+    .bind(Json(body))
+    .bind(steps_hash)
+    .bind(author)
+    .execute(conn)
+    .await?;
+    Ok(version)
+}
+
+/// One apply of a flow to a Tdarr, or a restore: the documents written, their hash, its acts.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FlowApply {
+    pub id: i64,
+    pub key: String,
+    pub version: i32,
+    pub integration: String,
+    /// The Tdarr flow written.
+    pub flow: serde_json::Value,
+    /// The libraries written: `[{root, id, document}]`.
+    pub libraries: serde_json::Value,
+    pub hash: String,
+    /// The first of its acts: the flow's write.
+    pub act_id: Option<i64>,
+    pub applied_at: DateTime<Utc>,
+    pub applied_by: String,
+    /// `apply` or `restore`.
+    pub kind: String,
+    /// `pending` while its acts are on their way, `applied`, `failed`.
+    pub state: String,
+    pub acts: Vec<i64>,
+    pub confirmed: Vec<i64>,
+    /// The libraries it removed: of a root the flow no longer serves.
+    pub removed: Vec<String>,
+    pub settled_at: Option<DateTime<Utc>>,
+    /// Why it failed: `{act, label, reason}`, the act left out when another change of one of
+    /// its libraries held it.
+    pub failure: Option<serde_json::Value>,
+}
+
+const APPLY_COLUMNS: &str = "id, key, version, integration, flow, libraries, hash, act_id,
+        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure";
+
+const APPLY: &str = "SELECT id, key, version, integration, flow, libraries, hash, act_id,
+        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure
+     FROM processing_flow_applies";
+
+/// The last apply of each flow that went through.
+pub async fn last_applies(pool: &PgPool) -> Result<Vec<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT ON (key) * FROM ({APPLY} WHERE state = 'applied') a
+         ORDER BY key, applied_at DESC, id DESC"
+    )))
+    .fetch_all(pool)
+    .await
+}
+
+/// The last apply of a flow that went through.
+pub async fn last_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND state = 'applied' ORDER BY applied_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The apply of a flow whose acts are on their way, when there is one.
+pub async fn open_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND state = 'pending' ORDER BY applied_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One apply by its id.
+pub async fn apply_by_id(pool: &PgPool, id: i64) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!("{APPLY} WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// One apply by its id, its row held until the transaction ends: two acts of it that settle at
+/// once change it one after the other.
+pub async fn apply_for_update(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The last apply of a flow to a worker that failed, settled after `since` when given.
+pub async fn last_failed_apply(
+    pool: &PgPool,
+    key: &str,
+    integration: &str,
+    since: Option<DateTime<Utc>>,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND integration = $2 AND state = 'failed'
+             AND ($3::timestamptz IS NULL OR settled_at > $3)
+         ORDER BY settled_at DESC NULLS LAST, id DESC LIMIT 1"
+    )))
+    .bind(key)
+    .bind(integration)
+    .bind(since)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether any apply of a flow was made to a worker, whatever became of it.
+pub async fn ever_applied(
+    pool: &PgPool,
+    key: &str,
+    integration: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM processing_flow_applies WHERE key = $1 AND integration = $2)",
+    )
+    .bind(key)
+    .bind(integration)
+    .fetch_one(pool)
+    .await
+}
+
+/// One of Singularr's libraries in a worker as the last apply that went through wrote it.
+pub async fn written_library(
+    pool: &PgPool,
+    integration: &str,
+    id: &str,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    let found: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT e -> 'document'
+         FROM processing_flow_applies a, jsonb_array_elements(a.libraries) e
+         WHERE a.state = 'applied' AND a.integration = $1 AND e ->> 'id' = $2
+         ORDER BY a.applied_at DESC, a.id DESC LIMIT 1",
+    )
+    .bind(integration)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.flatten())
+}
+
+/// An apply about to be written, before its acts.
+pub struct NewApply<'a> {
+    pub key: &'a str,
+    pub version: i32,
+    pub integration: &'a str,
+    pub flow: &'a serde_json::Value,
+    pub libraries: &'a serde_json::Value,
+    pub hash: &'a str,
+    pub by: &'a str,
+    /// `apply` or `restore`.
+    pub kind: &'a str,
+    pub removed: &'a [String],
+}
+
+/// Write an apply as `pending`, in the transaction that enqueues its acts. Answers its id.
+pub async fn insert_apply(conn: &mut PgConnection, a: &NewApply<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO processing_flow_applies
+             (key, version, integration, flow, libraries, hash, applied_by, kind, state, removed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
+         RETURNING id",
+    )
+    .bind(a.key)
+    .bind(a.version)
+    .bind(a.integration)
+    .bind(Json(a.flow))
+    .bind(Json(a.libraries))
+    .bind(a.hash)
+    .bind(a.by)
+    .bind(a.kind)
+    .bind(a.removed)
+    .fetch_one(conn)
+    .await
+}
+
+/// Acts named among an apply's after the first: its libraries' writes and removals, enqueued
+/// once its flow's write was confirmed.
+pub async fn add_apply_acts(
+    conn: &mut PgConnection,
+    id: i64,
+    acts: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_flow_applies SET acts = acts || $2::bigint[] WHERE id = $1")
+        .bind(id)
+        .bind(acts)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A pending apply failed with no act of its own failing (`failure` says why). Answers the apply
+/// after, `None` for one that was not pending.
+pub async fn fail_apply(
+    conn: &mut PgConnection,
+    id: i64,
+    failure: &serde_json::Value,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "UPDATE processing_flow_applies SET state = 'failed', settled_at = now(), failure = $2
+         WHERE id = $1 AND state = 'pending'
+         RETURNING {APPLY_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(Json(failure))
+    .fetch_optional(conn)
+    .await
+}
+
+/// The acts of an apply, in the order they were enqueued: the first is the flow's write.
+pub async fn set_apply_acts(
+    conn: &mut PgConnection,
+    id: i64,
+    acts: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_flow_applies SET acts = $2, act_id = ($2::bigint[])[1] WHERE id = $1",
+    )
+    .bind(id)
+    .bind(acts)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// One act of a pending apply settled: confirmed, or failed or cancelled (`failure` says why).
+/// The apply is `applied` once every one of its acts is confirmed, `failed` the moment one is
+/// not. Answers the apply as it is after, when it moved: `None` for an apply that was not pending
+/// or holds no such act.
+pub async fn apply_act_settled(
+    conn: &mut PgConnection,
+    id: i64,
+    act: i64,
+    confirmed: bool,
+    failure: Option<&serde_json::Value>,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    // The update's own answer: a statement that read the table after it would not see it.
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "UPDATE processing_flow_applies
+         SET confirmed = CASE WHEN $3 AND NOT ($2 = ANY (confirmed))
+                              THEN array_append(confirmed, $2) ELSE confirmed END,
+             state = CASE WHEN NOT $3 THEN 'failed'
+                          WHEN acts <@ array_append(confirmed, $2) THEN 'applied'
+                          ELSE state END,
+             settled_at = CASE WHEN NOT $3 OR acts <@ array_append(confirmed, $2)
+                               THEN now() ELSE settled_at END,
+             failure = CASE WHEN NOT $3 THEN $4 ELSE failure END
+         WHERE id = $1 AND state = 'pending' AND $2 = ANY (acts)
+         RETURNING {APPLY_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(act)
+    .bind(confirmed)
+    .bind(failure.map(Json))
+    .fetch_optional(conn)
+    .await
+}
+
+// The controller's runs ----------------------------------------------------------------------
+
+/// A controller run about to be stored: queued, with its plan.
+pub struct NewControllerRun<'a> {
+    /// `<worker>:<run id>`.
+    pub id: &'a str,
+    /// The worker it is handed to.
+    pub integration: &'a str,
+    /// The run id, in the ledger's form.
+    pub job_id: &'a str,
+    /// The Tdarr flow it runs: `singularr-<key>`.
+    pub flow: &'a str,
+    pub flow_key: &'a str,
+    pub flow_name: &'a str,
+    pub flow_version: i32,
+    pub class: &'a str,
+    pub plan: &'a serde_json::Value,
+    pub chosen: &'a serde_json::Value,
+    pub source_path: &'a str,
+    pub source_size: i64,
+    pub title_id: Option<i64>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub requested_by: &'a str,
+    pub root: &'a str,
+    pub library: &'a str,
+    pub run_folder: &'a str,
+    pub queue_path: &'a str,
+}
+
+/// Store a run queued. `false` when an open run of the controller's holds the source already
+/// (`processing_runs_one_open_source`): nothing is stored then.
+pub async fn insert_controller_run(
+    conn: &mut PgConnection,
+    r: &NewControllerRun<'_>,
+) -> Result<bool, sqlx::Error> {
+    let stored: Option<String> = sqlx::query_scalar(
+        "INSERT INTO processing_runs (id, integration, job_id, flow, trigger_text, state,
+                                      created_at, updated_at, queue_path, source_path,
+                                      source_size, raw, title_id, season_number,
+                                      episode_number, controller, flow_key, flow_version,
+                                      class, plan, chosen, run_folder, root, library,
+                                      requested_by, flow_name)
+         VALUES ($1, $2, $3, $4, $6, 'queued', now(), now(), $5, $7, $8, '{}', $9, $10, $11,
+                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20)
+         ON CONFLICT DO NOTHING
+         RETURNING id",
+    )
+    .bind(r.id)
+    .bind(r.integration)
+    .bind(r.job_id)
+    .bind(r.flow)
+    .bind(r.queue_path)
+    .bind(r.class)
+    .bind(r.source_path)
+    .bind(r.source_size)
+    .bind(r.title_id)
+    .bind(r.season)
+    .bind(r.episode)
+    .bind(r.flow_key)
+    .bind(r.flow_version)
+    .bind(Json(r.plan))
+    .bind(Json(r.chosen))
+    .bind(r.run_folder)
+    .bind(r.root)
+    .bind(r.library)
+    .bind(r.requested_by)
+    .bind(r.flow_name)
+    .fetch_optional(conn)
+    .await?;
+    Ok(stored.is_some())
+}
+
+/// The open runs of any service, bridge or worker, the controller's included, staged from a
+/// source.
+pub async fn open_of_any_source(pool: &PgPool, source_path: &str) -> Result<Vec<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "{SELECT} WHERE r.source_path = $1 AND r.state = ANY($2) ORDER BY r.created_at"
+    )))
+    .bind(source_path)
+    .bind(open_states())
+    .fetch_all(pool)
+    .await
+}
+
+/// The controller's open runs: the queue, `hand` before `rule` before `batch`, the oldest first
+/// in each class.
+pub async fn controller_open(pool: &PgPool) -> Result<Vec<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "{SELECT} WHERE r.controller AND r.state = ANY($1)
+         ORDER BY CASE r.class WHEN 'hand' THEN 0 WHEN 'rule' THEN 1 ELSE 2 END,
+                  r.created_at, r.id"
+    )))
+    .bind(open_states())
+    .fetch_all(pool)
+    .await
+}
+
+/// The controller's closed runs whose folder or Tdarr record is still there: a failed or refused
+/// one once it closed before `failed_before` (its folder and record stay for Retry, or a refused
+/// output a person may take, until then), every other one
+/// at once; none whose place a close found half done (it waits for a person), none looked at
+/// since `touched_before` (a close tried again at most that often), the oldest first.
+pub async fn controller_leftovers(
+    pool: &PgPool,
+    failed_before: DateTime<Utc>,
+    touched_before: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "{SELECT} WHERE r.controller AND NOT (r.state = ANY($1))
+           AND (r.folder_removed_at IS NULL OR r.record_removed_at IS NULL)
+           AND (r.state NOT IN ('failed', 'refused') OR r.finished_at < $2)
+           AND r.failure IS DISTINCT FROM 'place'
+           AND COALESCE(r.updated_at, r.created_at) < $3
+         ORDER BY r.finished_at NULLS FIRST, r.id LIMIT $4"
+    )))
+    .bind(open_states())
+    .bind(failed_before)
+    .bind(touched_before)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// A run closed by an act's settlement: the next sweep closes it, with no wait.
+pub async fn sweep_soon(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET updated_at = now() - interval '1 day' WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A run was looked at by the sweep now.
+pub async fn touch_run(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A closed run failed after all, for a person to look at: its class and why. Answers the run
+/// after; `None` for a run that is open or not the controller's.
+pub async fn fail_closed(
+    conn: &mut PgConnection,
+    id: &str,
+    failure: &str,
+    detail: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "WITH failed AS (
+             UPDATE processing_runs
+             SET state = 'failed', failure = $3, detail = $4, updated_at = now(),
+                 finished_at = COALESCE(finished_at, now())
+             WHERE id = $1 AND controller AND NOT (state = ANY($2))
+             RETURNING *
+         ) {}",
+        SELECT.replace("FROM processing_runs r", "FROM failed r")
+    )))
+    .bind(id)
+    .bind(open_states())
+    .bind(failure)
+    .bind(detail)
+    .fetch_optional(conn)
+    .await
+}
+
+/// A run's mark that its record in Tdarr goes before it is handed over again.
+pub async fn set_record_first(
+    conn: &mut PgConnection,
+    id: &str,
+    first: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET record_first = $2 WHERE id = $1")
+        .bind(id)
+        .bind(first)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// One run, its row held until the transaction ends.
+pub async fn run_for_update(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "{SELECT} WHERE r.id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// What a controller run carries beside its row: its plan, the settings chosen, run.json as
+/// written, result.json as last read and its hand-back so far.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct RunPapers {
+    pub plan: Option<serde_json::Value>,
+    pub chosen: Option<serde_json::Value>,
+    pub run_json: Option<serde_json::Value>,
+    pub result: Option<serde_json::Value>,
+    pub handback: Option<serde_json::Value>,
+}
+
+const PAPERS: &str =
+    "SELECT plan, chosen, run_json, result, handback FROM processing_runs WHERE id = $1";
+
+pub async fn papers(pool: &PgPool, id: &str) -> Result<Option<RunPapers>, sqlx::Error> {
+    sqlx::query_as::<_, RunPapers>(PAPERS)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The same papers inside a transaction.
+pub async fn papers_in(
+    conn: &mut PgConnection,
+    id: &str,
+) -> Result<Option<RunPapers>, sqlx::Error> {
+    sqlx::query_as::<_, RunPapers>(PAPERS)
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// A run's hand-back as it stands now.
+pub async fn set_handback(
+    conn: &mut PgConnection,
+    id: &str,
+    handback: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET handback = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(handback))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A run's note while it waits in its hand-back (why it waits), without a move.
+pub async fn note_run(
+    conn: &mut PgConnection,
+    id: &str,
+    detail: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_runs SET detail = $2 WHERE id = $1 AND detail IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(detail)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A run refused at its hand-back: closed `refused`, with the class of the refusal and why.
+pub async fn refuse_run(
+    conn: &mut PgConnection,
+    id: &str,
+    failure: &str,
+    detail: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    let moved = move_run(conn, id, &OPEN_STATES, "refused", Some(detail)).await?;
+    if moved.is_some() {
+        sqlx::query("UPDATE processing_runs SET failure = $2 WHERE id = $1")
+            .bind(id)
+            .bind(failure)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(moved.map(|mut r| {
+        r.failure = Some(failure.to_string());
+        r
+    }))
+}
+
+/// A run whose hand-back failed, handing back again for a retry: open once more, its failure
+/// cleared; its folder, its steps and Tdarr's record kept, no new encode. A unique violation is
+/// another open run of its file, started since.
+pub async fn hand_back_again(
+    conn: &mut PgConnection,
+    id: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    let moved = move_run(conn, id, &["failed"], "handing_back", None).await?;
+    if moved.is_some() {
+        sqlx::query(
+            "UPDATE processing_runs SET failed_step = NULL, failure = NULL, cancel_asked_at = NULL
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(moved.map(|mut r| {
+        r.failure = None;
+        r.failed_step = None;
+        r
+    }))
+}
+
+/// A controller run moved from one of `from` to `to`, with why when it says. A closed state ends
+/// it now. Answers the run after; `None` when it was in no state of `from`.
+pub async fn move_run(
+    conn: &mut PgConnection,
+    id: &str,
+    from: &[&str],
+    to: &str,
+    detail: Option<&str>,
+) -> Result<Option<Run>, sqlx::Error> {
+    let from: Vec<String> = from.iter().map(|s| s.to_string()).collect();
+    let closed = !OPEN_STATES.contains(&to);
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "WITH moved AS (
+             UPDATE processing_runs
+             SET state = $3, detail = $4, updated_at = now(),
+                 finished_at = CASE WHEN $5 THEN now() ELSE NULL END
+             WHERE id = $1 AND controller AND state = ANY($2)
+             RETURNING *
+         ) {}",
+        SELECT.replace("FROM processing_runs r", "FROM moved r")
+    )))
+    .bind(id)
+    .bind(from)
+    .bind(to)
+    .bind(detail)
+    .bind(closed)
+    .fetch_optional(conn)
+    .await
+}
+
+/// A run failed: at a step when one says, with the class of its failure and why.
+pub async fn fail_run(
+    conn: &mut PgConnection,
+    id: &str,
+    step: Option<i32>,
+    failure: &str,
+    detail: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    let moved = move_run(conn, id, &OPEN_STATES, "failed", Some(detail)).await?;
+    if moved.is_some() {
+        sqlx::query("UPDATE processing_runs SET failed_step = $2, failure = $3 WHERE id = $1")
+            .bind(id)
+            .bind(step)
+            .bind(failure)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(moved.map(|mut r| {
+        r.failed_step = step;
+        r.failure = Some(failure.to_string());
+        r
+    }))
+}
+
+/// run.json as written at the stage.
+pub async fn set_run_json(
+    conn: &mut PgConnection,
+    id: &str,
+    run_json: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET run_json = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(run_json))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The act on its way for a run, or none.
+pub async fn set_run_act(
+    conn: &mut PgConnection,
+    id: &str,
+    act: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET act_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(act)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Tdarr holds a record of the run's file, or a worker is on it: `handed_at` once, the last time
+/// seen each time. The record stands again: a close removes it.
+pub async fn seen_in_tdarr(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_runs
+         SET handed_at = COALESCE(handed_at, now()), seen_in_tdarr_at = now(),
+             record_removed_at = NULL
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// result.json as the toolkit last wrote it, with the output it names.
+pub async fn set_result(
+    conn: &mut PgConnection,
+    id: &str,
+    result: &serde_json::Value,
+    output: Option<(&str, i64)>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_runs SET result = $2, output_path = $3, output_size = $4 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(Json(result))
+    .bind(output.map(|o| o.0))
+    .bind(output.map(|o| o.1))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A cancel was asked for the run.
+pub async fn cancel_asked(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET cancel_asked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The run folder is gone.
+pub async fn folder_removed(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET folder_removed_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Tdarr's record of the run's file is gone.
+pub async fn record_removed(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET record_removed_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A failed run queued again for a retry: open once more, its failure cleared, its folder and
+/// the steps it did kept, marked so that its record in Tdarr goes before it is handed over again.
+/// A unique violation is another open run of its file, started since.
+pub async fn requeue_run(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
+    let moved = move_run(conn, id, &["failed"], "queued", None).await?;
+    if moved.is_some() {
+        sqlx::query(
+            "UPDATE processing_runs SET failed_step = NULL, failure = NULL, result = NULL,
+                    seen_in_tdarr_at = NULL, cancel_asked_at = NULL, record_first = true,
+                    record_removed_at = NULL, folder_removed_at = NULL
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE processing_run_steps SET state = 'waiting', ended = NULL
+             WHERE run = $1 AND state IN ('failed', 'working')",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(moved)
+}
+
+/// One step of a controller run as stored.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct StepRow {
+    pub run: String,
+    pub index: i32,
+    pub kind: String,
+    pub state: String,
+    pub started: Option<DateTime<Utc>>,
+    pub ended: Option<DateTime<Utc>>,
+    pub evidence: Option<serde_json::Value>,
+    pub tdarr_job: Option<String>,
+}
+
+/// A run's steps, each `waiting`, in the order it runs them. A step stored already stays.
+pub async fn put_steps(
+    conn: &mut PgConnection,
+    run: &str,
+    steps: &[(i32, String)],
+) -> Result<(), sqlx::Error> {
+    let indexes: Vec<i32> = steps.iter().map(|s| s.0).collect();
+    let kinds: Vec<String> = steps.iter().map(|s| s.1.clone()).collect();
+    sqlx::query(
+        "INSERT INTO processing_run_steps (run, index, kind)
+         SELECT $1, i, k FROM unnest($2::int[], $3::text[]) AS s(i, k)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(run)
+    .bind(indexes)
+    .bind(kinds)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A step as the newest evidence says it is. Its evidence and its Tdarr job stay when none is
+/// given. Answers whether anything changed.
+pub async fn set_step(conn: &mut PgConnection, s: &StepRow) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_run_steps
+         SET state = $3, started = $4, ended = $5,
+             evidence = COALESCE($6, evidence), tdarr_job = COALESCE($7, tdarr_job)
+         WHERE run = $1 AND index = $2
+           AND (state IS DISTINCT FROM $3 OR started IS DISTINCT FROM $4
+                OR ended IS DISTINCT FROM $5
+                OR ($6::jsonb IS NOT NULL AND evidence IS DISTINCT FROM $6::jsonb)
+                OR ($7::text IS NOT NULL AND tdarr_job IS DISTINCT FROM $7::text))",
+    )
+    .bind(&s.run)
+    .bind(s.index)
+    .bind(&s.state)
+    .bind(s.started)
+    .bind(s.ended)
+    .bind(s.evidence.as_ref().map(Json))
+    .bind(&s.tdarr_job)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// The Tdarr jobs a run's steps ran in, in their order, each once: the job reports a closing
+/// event names. Inside a transaction.
+pub async fn run_jobs(conn: &mut PgConnection, run: &str) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT tdarr_job FROM processing_run_steps
+         WHERE run = $1 AND tdarr_job IS NOT NULL ORDER BY index",
+    )
+    .bind(run)
+    .fetch_all(conn)
+    .await?;
+    let mut jobs: Vec<String> = Vec::new();
+    for j in rows {
+        if !jobs.contains(&j) {
+            jobs.push(j);
+        }
+    }
+    Ok(jobs)
+}
+
+/// A run's steps, in order.
+pub async fn steps_of(pool: &PgPool, run: &str) -> Result<Vec<StepRow>, sqlx::Error> {
+    sqlx::query_as::<_, StepRow>(
+        "SELECT run, index, kind, state, started, ended, evidence, tdarr_job
+         FROM processing_run_steps WHERE run = $1 ORDER BY index",
+    )
+    .bind(run)
     .fetch_all(pool)
     .await
 }

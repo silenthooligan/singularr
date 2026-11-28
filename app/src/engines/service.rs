@@ -26,6 +26,7 @@ use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::observe;
 use crate::core::outbound::{Allowlist, Calls, Outbound, OutboundError};
 use crate::core::units;
+use crate::guides::source as guides;
 use crate::policy::{ActivePolicy, first_lane_of_arr};
 use crate::releases::service::{differences, reading_of};
 use serde_json::json;
@@ -235,12 +236,33 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     // environment turns the download off. Listed, the switch in Settings turns it off and on without a
     // restart. Nothing is sent while the download is off (`plays::locations`).
     if config.geoip.may_download() {
-        allow.allow_integration("db-ip", geoip::ORIGIN, geoip::calls())?;
+        allow.allow_integration(geoip::LABEL, geoip::ORIGIN, geoip::calls())?;
+    }
+    // The guide catalog: the commit of the configured branch and that commit's listing on
+    // GitHub's API, then files by that commit's id. A file's address by a branch's name is no
+    // listed call. The two addresses are listed unless a folder is named or the environment
+    // turns the download off. Listed, the switch in Settings turns it off and on without a
+    // restart. Nothing is sent while the download is off (`guides::pass`).
+    if config.guides.may_download() {
+        allow.allow_integration(
+            guides::LABEL,
+            &guides::api_address(&config.guides),
+            guides::api_calls(&config.guides.branch),
+        )?;
+        allow.allow_integration(
+            guides::LABEL,
+            &guides::raw_address(&config.guides),
+            guides::raw_calls(),
+        )?;
     }
     // Each integration is called by its type's profile.
     for i in &config.integrations {
         allow.set_profile(&i.id, i.kind.manifest().http);
     }
+    // The guide catalog's two hosts by their own. Its label and the location database's hold a
+    // colon: no integration's id can be either. No integration takes this profile or shares a
+    // pause with them.
+    allow.set_profile(guides::LABEL, guides::PROFILE);
     Ok(allow)
 }
 
@@ -650,12 +672,7 @@ pub fn integration_view(
         match row {
             None => ("warn", "Not contacted".to_string()),
             Some(r) if r.ok => ("ok", counts_text(&r.counts)),
-            Some(r) => (
-                "down",
-                r.last_error
-                    .clone()
-                    .unwrap_or_else(|| "Last call failed".to_string()),
-            ),
+            Some(r) => ("down", down_reason(r.last_error.as_deref()).to_string()),
         }
     };
     IntegrationView {
@@ -670,6 +687,15 @@ pub fn integration_view(
         access_source: access.source.to_string(),
         actions: access.action_views(),
     }
+}
+
+/// Why an integration is down, in a short sentence for a line a person reads: the words of the
+/// way-out error its last failed pass recorded, else `Last call failed`. The error itself names a
+/// host, a status or a path: it stays on the integration's record and in the log.
+pub fn down_reason(error: Option<&str>) -> &'static str {
+    error
+        .and_then(crate::core::outbound::short_reason)
+        .unwrap_or("Last call failed")
 }
 
 /// What the last passes counted, counts only (`docs/copy.md`): `4,470 titles, 3 in queue`.
@@ -722,10 +748,11 @@ pub async fn shadow_parse(
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .or_else(|| first_lane_of_arr(&active.policy, arr_id));
-    let arr_parse = engine
-        .parse(name)
-        .await
-        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    // The error names a host, a status or a path: it goes to the log, the answer says it short.
+    let arr_parse = engine.parse(name).await.map_err(|e| {
+        tracing::warn!(manager = %slot.id, error = %e, "a manager's parse could not be read");
+        AppError::Upstream(format!("Could not reach {}.", slot.id))
+    })?;
     let (singularr, singularr_reading) = reading_of(active, name, lane.as_deref());
     let arr_reading = ArrReading {
         quality: arr_parse.quality.clone(),
@@ -846,6 +873,7 @@ mod tests {
         );
         for (origin, rule) in allow.hosts() {
             // A manager has its acts and the paths it never takes; nothing else has an act.
+            // A movie's record takes the declared change alone; its bulk editor none.
             if rule.label.starts_with("radarr") {
                 assert_eq!(
                     rule.acts
@@ -856,19 +884,25 @@ mod tests {
                         (Method::Post, "/api/v3/release"),
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"),
+                        (Method::Post, "/api/v3/command"),
                         (Method::Delete, "/api/v3/queue/{id}"),
+                        (Method::Put, "/api/v3/movie/{id}"),
                     ],
                     "{origin}"
                 );
-                assert!(rule.never.iter().any(|p| p == "/api/v3/movie/{id}"));
+                assert!(rule.never.iter().any(|p| p == "/api/v3/movie/editor"));
+                assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/{id}"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");
             }
             // The location database's download is the one host held to a GET of its own: the
             // month's file.
-            if rule.label == "db-ip" {
+            // The guide catalog's two hosts are held to GETs of their own too.
+            if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
+            } else if rule.label == guides::LABEL {
+                assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
                 assert!(rule.gets.is_empty(), "{origin}");
             }
@@ -910,7 +944,7 @@ mod tests {
             allowlist(&Config::from(&e).unwrap())
                 .unwrap()
                 .hosts()
-                .any(|(h, r)| h.contains("download.db-ip.com") && r.label == "db-ip")
+                .any(|(h, r)| h.contains("download.db-ip.com") && r.label == geoip::LABEL)
         };
         // Listed by default: the download is on until the owner turns it off, in Settings
         // without a restart.
@@ -918,6 +952,107 @@ mod tests {
         assert!(listed(&[("SINGULARR_GEOIP_DOWNLOAD", "on")]));
         assert!(!listed(&[("SINGULARR_GEOIP_DOWNLOAD", "off")]));
         assert!(!listed(&[("SINGULARR_GEOIP_PATH", "/geo/city.mmdb")]));
+    }
+
+    /// The guide catalog's calls on the real list: the branch's commit and a commit's listing
+    /// on GitHub's API, files by a commit's id. Nothing else passes, a file by a branch's name
+    /// least of all.
+    #[test]
+    fn the_guide_catalog_is_asked_for_a_commit_and_its_files_alone() {
+        let listed = |extra: &[(&'static str, &'static str)]| {
+            let mut e = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
+            e.extend(extra.iter().copied());
+            allowlist(&Config::from(&e).unwrap()).unwrap()
+        };
+        const COMMIT: &str = "7316a2b6b9b81dd228512cfcd2a4de8698c7250a";
+        let allow = listed(&[]);
+        let api = "https://api.github.com/repos/TRaSH-Guides/Guides";
+        let raw = "https://raw.githubusercontent.com/TRaSH-Guides/Guides";
+        for passes in [
+            format!("{api}/commits/master"),
+            format!("{api}/git/trees/{COMMIT}?recursive=1"),
+            format!("{raw}/{COMMIT}/metadata.json"),
+            format!("{raw}/{COMMIT}/LICENSE"),
+            format!("{raw}/{COMMIT}/docs/json/radarr/conflicts.json"),
+            format!("{raw}/{COMMIT}/docs/json/sonarr/cf/amzn.json"),
+            format!("{raw}/{COMMIT}/includes/cf-descriptions/amzn.md"),
+        ] {
+            assert!(allow.check(Method::Get, &passes).is_ok(), "{passes}");
+            for method in [Method::Post, Method::Put, Method::Delete] {
+                assert!(allow.check(method, &passes).is_err(), "{passes}");
+            }
+        }
+        for refused in [
+            // A file by a branch's name, a tag or a short id.
+            format!("{raw}/master/metadata.json"),
+            format!("{raw}/master/docs/json/radarr/cf/amzn.json"),
+            format!("{raw}/refs/heads/master/metadata.json"),
+            format!("{raw}/7316a2b/metadata.json"),
+            // A path outside the declared ones.
+            format!("{raw}/{COMMIT}/README.md"),
+            format!("{raw}/{COMMIT}/docs/json/radarr/cf/deeper/amzn.json"),
+            format!("{raw}/{COMMIT}/docs/Radarr/index.md"),
+            format!("{raw}/{COMMIT}/includes/cf/amzn.md"),
+            // Another branch, another question, another repository.
+            format!("{api}/commits/main"),
+            format!("{api}/git/trees/{COMMIT}"),
+            format!("{api}/git/trees/{COMMIT}?recursive=1&page=2"),
+            format!("{api}/git/trees/master?recursive=1"),
+            format!("{api}/git/blobs/{COMMIT}"),
+            format!("{api}/contents/metadata.json"),
+            "https://api.github.com/repos/TRaSH-Guides/Other/commits/master".to_string(),
+            "https://api.github.com/user".to_string(),
+            format!("https://raw.githubusercontent.com/someone/else/{COMMIT}/metadata.json"),
+            "https://github.com/TRaSH-Guides/Guides".to_string(),
+        ] {
+            assert!(allow.check(Method::Get, &refused).is_err(), "{refused}");
+        }
+        // The two hosts are called by the catalog's own profile.
+        let profile = allow.profile_of(guides::LABEL);
+        assert_eq!(
+            (
+                profile.max_body,
+                profile.in_flight,
+                profile.rate.map(|r| r.calls)
+            ),
+            (8 << 20, 4, Some(10))
+        );
+        // A fork: its repository and its branch are the ones listed.
+        let fork = listed(&[
+            ("SINGULARR_GUIDES_REPOSITORY", "someone/fork"),
+            ("SINGULARR_GUIDES_BRANCH", "next"),
+        ]);
+        assert!(
+            fork.check(
+                Method::Get,
+                "https://api.github.com/repos/someone/fork/commits/next"
+            )
+            .is_ok()
+        );
+        assert!(
+            fork.check(Method::Get, &format!("{api}/commits/master"))
+                .is_err()
+        );
+        // Neither host is listed when the environment turns the download off, or names a
+        // folder, or names a repository no address can be built from.
+        for off in [
+            [("SINGULARR_GUIDES_DOWNLOAD", "off")],
+            [("SINGULARR_GUIDES_PATH", "/guides")],
+            [("SINGULARR_GUIDES_REPOSITORY", "not a repository")],
+        ] {
+            let allow = listed(&off);
+            assert!(
+                !allow
+                    .hosts()
+                    .any(|(h, r)| h.contains("github") || r.label == guides::LABEL),
+                "{off:?}"
+            );
+            assert!(
+                allow
+                    .check(Method::Get, &format!("{api}/commits/master"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -941,6 +1076,7 @@ mod tests {
         );
         assert!(sonarr.detail.contains("SONARR_API_KEY"));
         assert_eq!(view("radarr", None).detail, "Not contacted");
+        const DOWN: &str = "10.0.0.61:7878 did not answer: connection refused or unreachable";
         let row = |ok: bool| store::EngineStateRow {
             engine: "radarr".to_string(),
             kind: "radarr".to_string(),
@@ -949,7 +1085,7 @@ mod tests {
             version: Some("6.0.4".to_string()),
             last_sync_at: None,
             last_ok_at: None,
-            last_error: (!ok).then(|| "connection refused".to_string()),
+            last_error: (!ok).then(|| DOWN.to_string()),
             latency_ms: None,
             latency_history: vec![],
             counts: serde_json::json!({ "titles": 4470 }),
@@ -960,11 +1096,18 @@ mod tests {
             (up.state.as_str(), up.version.as_deref(), up.detail.as_str()),
             ("ok", Some("6.0.4"), "4,470 titles")
         );
+        // Down: why in short. The error names a host: it stays on the record.
         let down = view("radarr", Some(&row(false)));
         assert_eq!(
             (down.state.as_str(), down.detail.as_str()),
-            ("down", "connection refused")
+            ("down", "No connection")
         );
+        assert_eq!(
+            down_reason(Some("10.0.0.61:7878 answered 401 for /api/v3/movie")),
+            "Unauthorized"
+        );
+        assert_eq!(down_reason(Some("connection refused")), "Last call failed");
+        assert_eq!(down_reason(None), "Last call failed");
         let json = serde_json::to_value(&up).unwrap();
         assert_eq!(json["type"], "radarr");
         let mut keys: Vec<&String> = json.as_object().unwrap().keys().collect();
@@ -1214,6 +1357,14 @@ mod tests {
                 (Method::Post, "/api/v2/bulk-update-files", true),
                 (Method::Post, "/api/v2/scan-files", true),
                 (Method::Post, "/api/v2/toggle-folder-watch", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                // The processing controller's: its flows and libraries written and removed, a
+                // run's file handed to a library, a file's record removed.
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/scan-files", true),
                 (Method::Post, "/api/v2/cruddb", true),
             ]
         );

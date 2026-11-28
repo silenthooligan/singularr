@@ -10,10 +10,15 @@
 //! - [`profile`]: quality profiles, lists and advanced rules as a person edits them, compiled
 //!   into a policy, and a policy file imported into them.
 //! - [`convention`]: naming conventions: templates of tokens, the presets, the names they give.
+//! - [`flow`]: processing flows as a person edits them, held to the refusals at save, read and
+//!   written as TOML, and compiled into the Tdarr flow and libraries that run them.
+//! - [`guide`]: the files a guide repository publishes for Radarr and Sonarr, read into types.
 #![forbid(unsafe_code)]
 
 pub mod convention;
 pub mod edition;
+pub mod flow;
+pub mod guide;
 pub mod naming;
 pub mod policy;
 pub mod profile;

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use singularr_sdk::error::{
-    ConnectorError, OutboundError, Refusal, TIMED_OUT, TOO_LARGE, UNREACHABLE,
+    ConnectorError, OutboundError, Refusal, TIMED_OUT, TOO_LARGE, UNREACHABLE, short_reason,
 };
 pub use singularr_sdk::http::{
     Access, AccessSwitch, ActCall, Allowlist, Body, BodyRule, BodyTest, Breaker, Calls, Class,

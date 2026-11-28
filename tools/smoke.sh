@@ -175,6 +175,10 @@ check "api integrations, no sign-in" 401 "" "$BASE/api/v1/integrations"
 check "api server sessions, no Plex" 200 '"configured":false' "${OWNER[@]}" "$BASE/api/v1/server/sessions"
 check "api music from the server" 200 '"albums":[]' "${OWNER[@]}" "$BASE/api/v1/music"
 check "api search needs words" 400 "" "${OWNER[@]}" "$BASE/api/v1/search?q="
+# The guide catalog before its first pass. The sync is off: nothing is asked and nothing is held.
+check "api guides, nothing fetched" 200 '"download":false' "${OWNER[@]}" "$BASE/api/v1/guides"
+check "api guides, an empty table" 200 '"total":0' "${OWNER[@]}" "$BASE/api/v1/guides/items?app=radarr&kind=custom_format"
+check "api guides, no sign-in" 401 "" "$BASE/api/v1/guides"
 check "api reference page" 200 "Singularr API reference" "$BASE/api/docs"
 check "api parse" 200 '"quality":"Bluray-1080p"' "${OWNER[@]}" -H "content-type: application/json" \
   -d '{"name":"Movie.2004.1080p.BluRay.x265-QxR"}' "$BASE/api/v1/releases/parse"
@@ -212,6 +216,7 @@ for page in discover movies shows music requests activity calendar rules lab jou
 done
 check "client page file moves to its clean address" 308 "" "$BASE/movies.html?sort=year"
 check "client script" 200 "window.MQ" "$BASE/js/core.js"
+check "client script of the Guides tab" 200 "MQ.guides" "$BASE/js/guides.js"
 check "client stylesheet" 200 "@layer" "$BASE/css/singularr.css"
 check "client keeps its tools to itself" 404 "" "$BASE/tools/build_data.py"
 check "client stays inside its folder" 404 "" --path-as-is "$BASE/../rules/policy.toml"

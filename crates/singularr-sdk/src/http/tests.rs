@@ -859,6 +859,87 @@ fn an_act_with_a_body_rule_is_that_act_and_nothing_else() {
     ));
 }
 
+/// A declared segment `{sha}` is a git commit or blob id written out: forty hexadecimal
+/// digits in lower case. A call to a file at a commit passes. The same file by a branch's
+/// name, by a short id or by a tag does not: what a branch names can change between two calls.
+#[test]
+fn a_declared_commit_id_takes_no_branch_name() {
+    const COMMIT: &str = "7316a2b6b9b81dd228512cfcd2a4de8698c7250a";
+    assert!(path_is(
+        "/{sha}/metadata.json",
+        &format!("/{COMMIT}/metadata.json")
+    ));
+    for other in [
+        "master",
+        "main",
+        "HEAD",
+        "v1.0.0",
+        "7316a2b",
+        "7316a2b6b9b81dd228512cfcd2a4de8698c7250",
+        "7316a2b6b9b81dd228512cfcd2a4de8698c7250a0",
+        "7316A2B6B9B81DD228512CFCD2A4DE8698C7250A",
+        "7316a2b6b9b81dd228512cfcd2a4de8698c7250g",
+        "7316a2b6b9b81dd228512cfcd2a4de8698c7250%61",
+        "..",
+        "",
+    ] {
+        assert!(
+            !path_is("/{sha}/metadata.json", &format!("/{other}/metadata.json")),
+            "{other}"
+        );
+    }
+    assert!(
+        path_under("/{sha}", &format!("/{COMMIT}/docs")) && !path_under("/{sha}", "/master/docs")
+    );
+
+    // A host that declares its GETs by commit: the files of one commit and nothing else.
+    let mut a = Allowlist::default();
+    a.allow_integration(
+        "files",
+        "https://files.example.org/owner/repo",
+        Calls::default()
+            .get("/{sha}/metadata.json")
+            .get("/{sha}/docs/json/{any}/{any}"),
+    )
+    .unwrap();
+    let at = |reference: &str, path: &str| {
+        a.check(
+            Method::Get,
+            &format!("https://files.example.org/owner/repo/{reference}/{path}"),
+        )
+    };
+    assert!(at(COMMIT, "metadata.json").is_ok());
+    assert!(at(COMMIT, "docs/json/radarr/conflicts.json").is_ok());
+    for (reference, path) in [
+        ("master", "metadata.json"),
+        ("refs/heads/master", "metadata.json"),
+        (COMMIT, "README.md"),
+        (COMMIT, "docs/json/radarr/cf/amzn.json"),
+        (COMMIT, "docs/json/radarr"),
+        (COMMIT, "docs/json//conflicts.json"),
+    ] {
+        assert!(
+            matches!(at(reference, path), Err(OutboundError::NotListed { .. })),
+            "{reference}/{path}"
+        );
+    }
+    assert!(
+        a.check(
+            Method::Post,
+            &format!("https://files.example.org/owner/repo/{COMMIT}/metadata.json")
+        )
+        .is_err()
+    );
+    // Another repository at the same host has no rule.
+    assert!(
+        a.check(
+            Method::Get,
+            &format!("https://files.example.org/owner/other/{COMMIT}/metadata.json")
+        )
+        .is_err()
+    );
+}
+
 /// A declared path names a record by its number (`{id}`) or any one segment (`{any}`); an
 /// act can take its choices in the query, each listed key once and nothing else; a body
 /// rule reads ids, whole numbers and lists of objects.
@@ -981,6 +1062,78 @@ fn patterns_queries_and_lists_say_exactly_what_passes() {
     let call = OutRequest::get(at("/m")).timeout(Duration::from_secs(120));
     assert_eq!(call.timeout, Some(Duration::from_secs(120)));
     assert_eq!(OutRequest::get(at("/m")).timeout, None);
+}
+
+/// An id of a family of ids: one act takes the ids that begin with the family's prefix and hold
+/// more, another every other id. One body is never both.
+#[test]
+fn a_prefix_holds_an_act_to_one_family_of_ids() {
+    let mut a = Allowlist::default();
+    a.allow_integration(
+        "w",
+        "http://10.0.0.6:8265",
+        Calls::default()
+            .act_with(
+                "own",
+                Method::Post,
+                "/db",
+                BodyRule::new()
+                    .only("/data", &["id"])
+                    .starts_with("/data/id", "mine-"),
+            )
+            .act_with(
+                "other",
+                Method::Post,
+                "/db",
+                BodyRule::new()
+                    .only("/data", &["id"])
+                    .not_starting_with("/data/id", "mine-"),
+            ),
+    )
+    .unwrap();
+    a.switch("w").unwrap().set_actions(["own"]);
+    let post = |id: serde_json::Value| {
+        a.classify(
+            Method::Post,
+            "http://10.0.0.6:8265/db",
+            &Body::Json(serde_json::json!({"data": {"id": id}}).to_string()),
+        )
+        .map(|(_, _, class)| class)
+    };
+    assert_eq!(
+        post(serde_json::json!("mine-a")).unwrap(),
+        Class::Act("own")
+    );
+    // Text with the prefix inside, or in another case, is another id.
+    for other in ["a-mine-b", "Mine-a", "x"] {
+        assert!(
+            matches!(
+                post(serde_json::json!(other)),
+                Err(OutboundError::NotAllowed { .. })
+            ),
+            "{other}"
+        );
+    }
+    a.switch("w").unwrap().set_actions(["other"]);
+    assert_eq!(post(serde_json::json!("x")).unwrap(), Class::Act("other"));
+    assert!(matches!(
+        post(serde_json::json!("mine-a")),
+        Err(OutboundError::NotAllowed { .. })
+    ));
+    // Neither takes the prefix alone (no id of the family, and no other id), an id that is no
+    // text, or empty text.
+    for odd in [
+        serde_json::json!("mine-"),
+        serde_json::json!(""),
+        serde_json::json!(" "),
+        serde_json::json!(7),
+        serde_json::json!(null),
+    ] {
+        assert!(
+            matches!(post(odd.clone()), Err(OutboundError::NotListed { .. })),
+            "{odd}"
+        );
+    }
 }
 
 /// A media server that takes a command on GET: the act passes only while the access is `act`,

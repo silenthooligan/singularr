@@ -52,6 +52,51 @@ pub fn key_of(headers: &HeaderMap, actor: &str, hash: &str) -> AppResult<String>
     Ok(outbox::api_key(actor, given))
 }
 
+/// A key of an act asked for without the caller's key that joins no other request: each one is
+/// a change of its own. While an act of the same thing is open its open key joins a repeat.
+pub fn fresh_key(actor: &str) -> String {
+    format!("once:{actor}:{}", uuid::Uuid::new_v4())
+}
+
+/// The act the caller's `Idempotency-Key` names already. `suffix` goes on the key when one ask makes several acts: a manager's id. A route looks it up before it reads the service: a
+/// repeat of a change that took place is that act, however the service moved on since. `None`
+/// without the header and for a key not used yet. A header that is no key answers 400.
+pub async fn named_by_key(
+    state: &super::state::AppState,
+    headers: &HeaderMap,
+    actor: &str,
+    suffix: Option<&str>,
+) -> Result<Option<Act>, Box<Response>> {
+    if !headers.contains_key(IDEMPOTENCY_KEY) {
+        return Ok(None);
+    }
+    let key = key_of(headers, actor, "").map_err(|e| Box::new(e.into_response()))?;
+    let key = match suffix {
+        Some(s) => format!("{key}:{s}"),
+        None => key,
+    };
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| Box::new(AppError::from(e).into_response()))?;
+    outbox::store::by_key(&mut conn, &key)
+        .await
+        .map_err(|e| Box::new(AppError::from(e).into_response()))
+}
+
+/// Why an act failed, in a word or two, for the surfaces (the attention list, the journal, the
+/// toasts): a refusal in the service's own words, one line; one short sentence for every other
+/// class. A connection's error stays on the act.
+pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
+    outbox::reason(class, error)
+}
+
+/// The act is this ask's: the same integration, the same action, the same identity.
+pub fn same_ask(act: &Act, integration: &str, action: &str, ask: &Value) -> bool {
+    act.request_hash == outbox::request_hash(integration, action, ask)
+}
+
 /// The answer to a key sent with another request than its act's.
 pub fn mismatch(act: &Act) -> Response {
     let mut p = Problem::new(
@@ -79,6 +124,8 @@ pub struct ActView {
     pub id: i64,
     /// The integration it is sent to.
     pub integration: String,
+    /// The kind of integration: `bridge`, `manager`, `worker`.
+    pub kind: String,
     /// The action: `send`.
     pub action: String,
     /// `pending`, `sending`, `sent`, `unknown`, `confirmed`, `failed` or `cancelled`.
@@ -93,7 +140,8 @@ pub struct ActView {
     #[schema(value_type = Option<Object>)]
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
-    /// Why it failed, in a word: `refused`, `access`, `by_hand`.
+    /// Why it failed, in a word: `refused`, `access`, `by_hand`. A confirmed act the owner
+    /// marked done: `done_by_hand`.
     pub error_class: Option<String>,
     /// Its sends so far.
     pub attempts: i32,
@@ -104,11 +152,18 @@ pub struct ActView {
     pub settled_at: Option<DateTime<Utc>>,
 }
 
+/// The acts of one ask as they stand: a search from the wanted list makes one per manager.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct ActList {
+    pub acts: Vec<ActView>,
+}
+
 impl ActView {
     pub fn of(a: &Act) -> ActView {
         ActView {
             id: a.id,
             integration: a.integration.clone(),
+            kind: a.kind.clone(),
             action: a.action.clone(),
             state: a.state.clone(),
             actor: a.actor.clone(),
@@ -134,21 +189,35 @@ impl ActView {
 /// The acts that need the owner's look, as items of the attention list. An unconfirmed act is
 /// `warn`: its item names the act for the control that marks it not sent. A send a person asked
 /// for that failed after its dialog closed is `bad` for seven days: it failed after the route's
-/// wait.
+/// wait. An act of an apply that sent nothing because another act of it failed is not one: the
+/// apply's failure says it.
 pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
     let since = Utc::now() - chrono::Duration::days(LOOK_DAYS);
     let acts =
         outbox::store::to_look_at(&state.pool, super::processing::SEND_WAIT, since, LOOK_MAX)
             .await?;
     let outbox = state.outbox();
-    Ok(acts.iter().map(|a| item(&outbox, a)).collect())
+    Ok(acts
+        .iter()
+        .filter(|a| a.error_class.as_deref() != Some(crate::processing::controller_acts::STOPPED))
+        .map(|a| {
+            let name = state
+                .config
+                .integration(&a.integration)
+                .map_or(a.integration.as_str(), |i| i.name.as_str());
+            item(&outbox, a, name)
+        })
+        .collect())
 }
 
-/// One act as an item of the attention list: its title's name with the episode, else its file's.
-fn item(outbox: &Outbox, act: &Act) -> Attention {
+/// One act as an item of the attention list: its title's name with the episode, else its file's,
+/// its download's or its integration's name. What it does is its delivery's label (`Grab of
+/// Damsel.2024.1080p.WEB-DL`), else a send's flow.
+fn item(outbox: &Outbox, act: &Act, integration: &str) -> Attention {
     let words = outbox.words(act);
     let text = |key: &str| words.get(key).and_then(Value::as_str);
-    let what = text("flow_label")
+    let what = text("label")
+        .or_else(|| text("flow_label"))
         .or_else(|| text("flow"))
         .unwrap_or(act.action.as_str())
         .to_string();
@@ -159,7 +228,10 @@ fn item(outbox: &Outbox, act: &Act) -> Attention {
     let title = match (text("title"), episode) {
         (Some(t), Some((season, episode))) => format!("{t} S{season:02} E{episode:02}"),
         (Some(t), None) => t.to_string(),
-        (None, _) => text("file").unwrap_or(act.integration.as_str()).to_string(),
+        (None, _) => text("file")
+            .or_else(|| text("download"))
+            .unwrap_or(integration)
+            .to_string(),
     };
     let page = text("kind")
         .and_then(|kind| labels::title_id(kind, words.get("tmdb_id").and_then(Value::as_i64)));
@@ -171,7 +243,10 @@ fn item(outbox: &Outbox, act: &Act) -> Attention {
         detail: if unknown {
             format!("Unconfirmed: {what}")
         } else {
-            format!("Failed: {}", act.error.as_deref().unwrap_or(what.as_str()))
+            format!(
+                "Failed: {what} \u{b7} {}",
+                reason(act.error_class.as_deref(), act.error.as_deref())
+            )
         },
         tone: if unknown { "warn" } else { "bad" }.to_string(),
         since: if unknown {
@@ -242,6 +317,40 @@ async fn acts_cancel(
     }
 }
 
+/// Settle an unknown act as done: the owner's word that the service took it. It is confirmed by
+/// hand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a
+/// rule's claim is sent, a grab is journaled. The owner alone.
+#[utoipa::path(post, path = "/api/v1/acts/{id}/done", tag = "acts",
+    params(("id" = i64, Path, description = "The act's id")),
+    responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc),
+        (status = 409, description = "`singularr.conflict`: the act is still sending, was sent or is settled", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn acts_done(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Response> {
+    owner_only(&caller)?;
+    let act = found(&state, id).await?;
+    match state.outbox().done_by_hand(id, &caller.actor()).await? {
+        Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
+        None => {
+            let now = found(&state, id).await.unwrap_or(act);
+            Ok(not_now(&now, unsettled_title(&now)))
+        }
+    }
+}
+
+/// Why a hand on an act is refused: it is not unknown.
+fn unsettled_title(act: &Act) -> &'static str {
+    match act.state.as_str() {
+        outbox::PENDING | outbox::SENDING => "Still sending",
+        outbox::SENT | outbox::CONFIRMED => "Already sent",
+        _ => "Already settled",
+    }
+}
+
 /// Settle an unknown act as not sent: the owner's word that the service did not take it. It
 /// fails. Its file is free for the rules and for a new send. The owner alone.
 #[utoipa::path(post, path = "/api/v1/acts/{id}/not-sent", tag = "acts",
@@ -262,12 +371,7 @@ async fn acts_not_sent(
         None => {
             // The act as it stands now: it may have moved since it was read.
             let now = found(&state, id).await.unwrap_or(act);
-            let title = match now.state.as_str() {
-                outbox::PENDING | outbox::SENDING => "Still sending",
-                outbox::SENT | outbox::CONFIRMED => "Already sent",
-                _ => "Already settled",
-            };
-            Ok(not_now(&now, title))
+            Ok(not_now(&now, unsettled_title(&now)))
         }
     }
 }
@@ -278,11 +382,12 @@ pub fn router() -> Router<AppState> {
         .route("/acts/{id}", get(acts_one))
         .route("/acts/{id}/cancel", post(acts_cancel))
         .route("/acts/{id}/not-sent", post(acts_not_sent))
+        .route("/acts/{id}/done", post(acts_done))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(acts_one, acts_cancel, acts_not_sent),
+    paths(acts_one, acts_cancel, acts_not_sent, acts_done),
     tags((name = "acts", description = "What Singularr asked a service to do: each act as it was sent and settled"))
 )]
 struct ActsDoc;
@@ -301,7 +406,8 @@ mod tests {
     fn an_act_s_key_is_the_caller_s_or_the_request_s() {
         let mut headers = HeaderMap::new();
         let made = key_of(&headers, "user:o@x", "abc").unwrap();
-        assert!(made.starts_with("api:user:o@x:abc:"), "{made}");
+        assert!(made.starts_with("bucket:user:o@x:abc:"), "{made}");
+        assert_ne!(fresh_key("user:o@x"), fresh_key("user:o@x"));
         headers.insert(IDEMPOTENCY_KEY, HeaderValue::from_static("click-1"));
         assert_eq!(
             key_of(&headers, "user:o@x", "abc").unwrap(),

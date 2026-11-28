@@ -110,19 +110,5 @@ pub struct DecisionDoc {
     pub blocked_by: Option<String>,
 }
 
-/// An error, as RFC 9457 problem details (`application/problem+json`).
-#[derive(ToSchema)]
-#[schema(as = Problem)]
-pub struct ProblemDoc {
-    /// Always `about:blank`.
-    #[schema(rename = "type")]
-    pub kind: String,
-    pub title: String,
-    pub status: u16,
-    /// What went wrong, in a sentence.
-    pub detail: Option<String>,
-    /// A stable code, for example `singularr.not_found`.
-    pub code: String,
-    /// The act it is about, when there is one: `GET /api/v1/acts/{id}` reads it.
-    pub act: Option<i64>,
-}
+/// An error, as RFC 9457 problem details: the platform's, at its old path.
+pub use singularr_platform::http::ProblemDoc;

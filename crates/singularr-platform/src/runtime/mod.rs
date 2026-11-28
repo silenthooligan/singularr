@@ -451,6 +451,37 @@ pub async fn ended(pool: &PgPool, id: i64) -> Result<Option<Ended>, sqlx::Error>
     }
 }
 
+/// One run of a schedule, for whoever follows it: the job and how it stands. `now.state` is
+/// `queued` or `running` until the run ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub id: i64,
+    pub now: Ended,
+}
+
+/// What an ask for a run now found: the job that makes the run, new or already there.
+pub use store::Asked;
+
+/// Ask a schedule to run now and name the job: the new one, or the one that was queued or
+/// running already. A caller that follows the run reads it by that id ([`run_of`]).
+pub async fn ask(pool: &PgPool, key: &str) -> Result<Asked, sqlx::Error> {
+    store::ask(pool, key, json!({})).await
+}
+
+/// One run of a schedule by its job's id. `None`: the schedule has no such job.
+pub async fn run_of(pool: &PgPool, key: &str, id: i64) -> Result<Option<Run>, sqlx::Error> {
+    Ok(store::run_of(pool, key, Some(id))
+        .await?
+        .map(|(id, now)| Run { id, now }))
+}
+
+/// The run of a schedule that is queued or running, else its newest. `None`: it never ran.
+pub async fn latest_run(pool: &PgPool, key: &str) -> Result<Option<Run>, sqlx::Error> {
+    Ok(store::run_of(pool, key, None)
+        .await?
+        .map(|(id, now)| Run { id, now }))
+}
+
 /// A schedule as the Jobs page reads it: its row, the state of its open job, its runs since a
 /// moment.
 #[derive(Debug, Clone, PartialEq)]
@@ -492,6 +523,8 @@ pub struct Runtime {
     me: String,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     queues: BTreeMap<String, usize>,
+    /// The queues whose jobs of one integration run so many at once at most.
+    per_integration: BTreeMap<String, usize>,
     timing: Timing,
 }
 
@@ -500,6 +533,7 @@ struct Shared {
     pool: PgPool,
     me: String,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
+    per_integration: BTreeMap<String, usize>,
     timing: Timing,
     tick: Notify,
     queues: BTreeMap<String, Notify>,
@@ -539,6 +573,7 @@ impl Runtime {
             me: uuid::Uuid::new_v4().to_string(),
             handlers: BTreeMap::new(),
             queues: BTreeMap::new(),
+            per_integration: BTreeMap::new(),
             timing,
         }
     }
@@ -559,6 +594,14 @@ impl Runtime {
     /// default 2.
     pub fn workers(mut self, queue: &str, n: usize) -> Runtime {
         self.queues.insert(queue.to_string(), n.max(1));
+        self
+    }
+
+    /// At most `n` jobs of one integration run at once on this queue, in every process: one slow
+    /// integration holds that many of the queue's workers at most. A job of no integration counts
+    /// toward no limit.
+    pub fn per_integration(mut self, queue: &str, n: usize) -> Runtime {
+        self.per_integration.insert(queue.to_string(), n.max(1));
         self
     }
 
@@ -584,6 +627,7 @@ impl Runtime {
             pool: self.pool,
             me: self.me,
             handlers: self.handlers,
+            per_integration: self.per_integration,
             timing: self.timing,
             tick: Notify::new(),
             queues: self
@@ -877,9 +921,10 @@ async fn work(shared: Arc<Shared>, queue: String, i: usize, mut stop: watch::Rec
     let Some(wake) = shared.queues.get(&queue) else {
         return;
     };
+    let limit = shared.per_integration.get(&queue).copied();
     while !stopped(&stop) {
         let asked = Instant::now();
-        match store::claim(&shared.pool, &queue, &locker, shared.timing.lease).await {
+        match store::claim(&shared.pool, &queue, &locker, shared.timing.lease, limit).await {
             Ok(Some(claimed)) => run(&shared, &locker, claimed, asked).await,
             Ok(None) => pause(wake, shared.timing.poll, &mut stop).await,
             Err(e) => {

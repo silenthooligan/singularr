@@ -11,8 +11,8 @@
 //! `/api/v2/read-job-file` (the reports of the jobs it ran on a file, and one report's text),
 //! `/api/v2/stats/get-space-saved` and `/api/v2/stats/get-worker-verdict-hist` (its history)
 //! and `/api/v2/get-res-stats` (what its server uses now). No other mode of its record store
-//! is ever sent, and `core::outbound` refuses one. Its job history is not a list Singularr reads
-//! as runs: [`Processor::runs`] answers nothing.
+//! is sent but in the acts below, each in its one form, and `core::outbound` refuses any other.
+//! Its job history is not a list Singularr reads as runs: [`Processor::runs`] answers nothing.
 //!
 //! The libraries and flows are configuration: they are kept in memory and read again only
 //! when the port is told to ([`Processor::read_setup`]). The words Tdarr has for where a
@@ -24,13 +24,21 @@
 //! A worker that runs a flow works on a copy of the file in its cache folder, so the file it
 //! reports is not the path the file waits at. What ties the two is Tdarr's footprint of the
 //! file: the worker's `job` names it, and the record of the waiting file carries it.
+//!
+//! The processing controller's acts write Tdarr's configuration, and only the part that is
+//! Singularr's: the flows and libraries whose ids begin `singularr-` (each written whole,
+//! inserted or updated, or removed) and the files of those libraries (handed to a library at
+//! once, or their records removed). Each act's form names the id family, so the way out refuses
+//! the same call for any other id. The worker's own acts on a library (its flow, its folder
+//! watching) take every other library and none of Singularr's: one owner per library.
 
 use super::access::Action;
 use super::{
-    Acted, EngineError, FileAnswer, Processor, ProcessorFlow, ProcessorNode, ProcessorRun,
-    ProcessorStatus, ProcessorWorker, QueuedFile, ReportText, SavedBucket, VerdictBucket,
-    WorkerAct, WorkerCounts, WorkerFile, WorkerFlow, WorkerHistory, WorkerKind, WorkerLibrary,
-    WorkerQueue, WorkerReport, WorkerResources, WorkerSetup, WorkerTables, WorkerTotals,
+    Acted, DocumentAnswer, DocumentKind, EngineError, FileAnswer, Processor, ProcessorFlow,
+    ProcessorNode, ProcessorRun, ProcessorStatus, ProcessorWorker, QueuedFile, ReportText,
+    SavedBucket, SetupDocuments, VerdictBucket, WorkerAct, WorkerCounts, WorkerFile, WorkerFlow,
+    WorkerHistory, WorkerKind, WorkerLibrary, WorkerQueue, WorkerReport, WorkerResources,
+    WorkerSetup, WorkerTables, WorkerTotals,
 };
 use crate::core::config::ProcessorConfig;
 use crate::core::outbound::{
@@ -136,7 +144,40 @@ pub const ACTIONS: &[Action] = &[
         id: "flow",
         label: "Assign a flow to a library",
     },
+    Action {
+        id: "flow-write",
+        label: "Write Singularr's flows",
+    },
+    Action {
+        id: "library-write",
+        label: "Write Singularr's libraries",
+    },
+    Action {
+        id: "flow-remove",
+        label: "Remove Singularr's flows",
+    },
+    Action {
+        id: "library-remove",
+        label: "Remove Singularr's libraries",
+    },
+    Action {
+        id: "enqueue",
+        label: "Queue files in Singularr's libraries",
+    },
+    Action {
+        id: "record-remove",
+        label: "Clear file records in Singularr's libraries",
+    },
 ];
+
+/// The start of every id the controller's acts write: Singularr's own flows and libraries.
+const OWNED: &str = singularr_core::flow::compile::ID_PREFIX;
+/// The record store's modes that write one document whole.
+const WRITE_MODES: [&str; 2] = ["insert", "update"];
+/// The mode that removes one document.
+const REMOVE_MODE: &str = "removeOne";
+/// The scan that hands files to a library at once, as its folder watcher would.
+const ENQUEUE_MODE: &str = "scanFolderWatcher";
 
 /// A question about the whole server, with no filter: its body is `{"data": {}}`.
 fn whole() -> BodyRule {
@@ -146,8 +187,16 @@ fn whole() -> BodyRule {
 /// The acts, each in the one form the adapter sends it. Where one path does more than one
 /// thing, the form is the narrowest that does this act: a node's settings carry its pause
 /// alone, the files set are one and only put back in the queue, a scan only finds new files,
-/// and the record store takes the update of one library's flow and nothing else.
+/// and the record store takes the update of one library's flow and nothing else. A scan, folder
+/// watching and a library's flow take a library that is not Singularr's, and a library's flow a
+/// flow that is not Singularr's; the controller's acts take Singularr's ids alone
+/// ([`controller_acts`]).
 fn acts(calls: Calls) -> Calls {
+    controller_acts(worker_acts(calls))
+}
+
+/// The worker's own acts, which the owner makes from the worker's page.
+fn worker_acts(calls: Calls) -> Calls {
     calls
         .act_with(
             "limits",
@@ -196,7 +245,7 @@ fn acts(calls: Calls) -> Calls {
             BodyRule::new()
                 .only("/data", &["scanConfig"])
                 .only("/data/scanConfig", &["dbID", "mode", "arrayOrPath"])
-                .text("/data/scanConfig/dbID")
+                .not_starting_with("/data/scanConfig/dbID", OWNED)
                 .one_of("/data/scanConfig/mode", &["scanFindNew"])
                 .text("/data/scanConfig/arrayOrPath"),
         )
@@ -208,7 +257,7 @@ fn acts(calls: Calls) -> Calls {
                 .only("/data", &["auto", "folder", "dbID", "status"])
                 .equals("/data/auto", Value::Bool(false))
                 .text("/data/folder")
-                .text("/data/dbID")
+                .not_starting_with("/data/dbID", OWNED)
                 .flag("/data/status"),
         )
         .act_with(
@@ -219,9 +268,68 @@ fn acts(calls: Calls) -> Calls {
                 .only("/data", &["collection", "mode", "docID", "obj"])
                 .one_of("/data/collection", &[LIBRARIES])
                 .one_of("/data/mode", &["update"])
-                .text("/data/docID")
+                .not_starting_with("/data/docID", OWNED)
                 .only("/data/obj", &["flowId"])
-                .text("/data/obj/flowId"),
+                .not_starting_with("/data/obj/flowId", OWNED),
+        )
+}
+
+/// The processing controller's acts: Singularr's flows and libraries written whole or removed,
+/// files handed to its libraries and their records removed. Every id begins `singularr-`, a
+/// document's own `_id` as well as the one it is written under, and a library written runs one
+/// of Singularr's flows. Whether a file lies in the folder of the library it is named with is the
+/// delivery's to check: its rule cannot see the library.
+fn controller_acts(calls: Calls) -> Calls {
+    let write = |collection: &str| {
+        BodyRule::new()
+            .only("/data", &["collection", "mode", "docID", "obj"])
+            .one_of("/data/collection", &[collection])
+            .one_of("/data/mode", &WRITE_MODES)
+            .starts_with("/data/docID", OWNED)
+            .starts_with("/data/obj/_id", OWNED)
+    };
+    let remove = |collection: &str| {
+        BodyRule::new()
+            .only("/data", &["collection", "mode", "docID"])
+            .one_of("/data/collection", &[collection])
+            .one_of("/data/mode", &[REMOVE_MODE])
+            .starts_with("/data/docID", OWNED)
+    };
+    calls
+        .act_with("flow-write", Method::Post, RECORDS_PATH, write(FLOWS))
+        .act_with(
+            "library-write",
+            Method::Post,
+            RECORDS_PATH,
+            write(LIBRARIES).starts_with("/data/obj/flowId", OWNED),
+        )
+        .act_with("flow-remove", Method::Post, RECORDS_PATH, remove(FLOWS))
+        .act_with(
+            "library-remove",
+            Method::Post,
+            RECORDS_PATH,
+            remove(LIBRARIES),
+        )
+        .act_with(
+            "enqueue",
+            Method::Post,
+            SCAN_PATH,
+            BodyRule::new()
+                .only("/data", &["scanConfig"])
+                .only("/data/scanConfig", &["dbID", "mode", "arrayOrPath"])
+                .starts_with("/data/scanConfig/dbID", OWNED)
+                .one_of("/data/scanConfig/mode", &[ENQUEUE_MODE])
+                .texts("/data/scanConfig/arrayOrPath", 1),
+        )
+        .act_with(
+            "record-remove",
+            Method::Post,
+            RECORDS_PATH,
+            BodyRule::new()
+                .only("/data", &["collection", "mode", "docID"])
+                .one_of("/data/collection", &[FILES])
+                .one_of("/data/mode", &[REMOVE_MODE])
+                .text("/data/docID"),
         )
 }
 
@@ -264,7 +372,43 @@ fn act_body(act: &WorkerAct) -> (&'static str, Value) {
             RECORDS_PATH,
             json!({"data": {"collection": LIBRARIES, "mode": "update", "docID": library, "obj": {"flowId": flow}}}),
         ),
+        WorkerAct::FlowWrite {
+            id,
+            document,
+            insert,
+        } => (RECORDS_PATH, written(FLOWS, id, document, *insert)),
+        WorkerAct::LibraryWrite {
+            id,
+            document,
+            insert,
+        } => (RECORDS_PATH, written(LIBRARIES, id, document, *insert)),
+        WorkerAct::FlowRemove { id } => (
+            RECORDS_PATH,
+            json!({"data": {"collection": FLOWS, "mode": REMOVE_MODE, "docID": id}}),
+        ),
+        WorkerAct::LibraryRemove { id } => (
+            RECORDS_PATH,
+            json!({"data": {"collection": LIBRARIES, "mode": REMOVE_MODE, "docID": id}}),
+        ),
+        WorkerAct::Enqueue { library, paths } => (
+            SCAN_PATH,
+            json!({"data": {"scanConfig": {"dbID": library, "mode": ENQUEUE_MODE, "arrayOrPath": paths}}}),
+        ),
+        WorkerAct::RecordRemove { path } => (
+            RECORDS_PATH,
+            json!({"data": {"collection": FILES, "mode": REMOVE_MODE, "docID": path}}),
+        ),
     }
+}
+
+/// A document written whole under its id: inserted when Tdarr holds none of the id, else updated.
+fn written(collection: &str, id: &str, document: &Value, insert: bool) -> Value {
+    let mode = if insert {
+        WRITE_MODES[0]
+    } else {
+        WRITE_MODES[1]
+    };
+    json!({"data": {"collection": collection, "mode": mode, "docID": id, "obj": document}})
 }
 
 /// Tdarr's word for a kind of worker.
@@ -961,6 +1105,10 @@ impl Processor for Tdarr {
         let setup = WorkerSetup {
             libraries: self::libraries(&libraries),
             flows: self::flows(&flows),
+            documents: SetupDocuments {
+                libraries: documents(&libraries).into_iter().cloned().collect(),
+                flows: documents(&flows).into_iter().cloned().collect(),
+            },
         };
         *self.setup.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(setup));
         Ok(())
@@ -1003,6 +1151,35 @@ impl Processor for Tdarr {
             Some(file) => FileAnswer::Known(file),
             None => FileAnswer::Absent,
         })
+    }
+
+    /// A flow or a library by its id, whole. Tdarr answers an id it holds no document of with an
+    /// empty body, as it does a file.
+    async fn document(&self, kind: DocumentKind, id: &str) -> Result<DocumentAnswer, EngineError> {
+        let collection = match kind {
+            DocumentKind::Flow => FLOWS,
+            DocumentKind::Library => LIBRARIES,
+        };
+        let bytes = self
+            .ask(
+                RECORDS_PATH,
+                json!({"data": {"collection": collection, "mode": READ_MODES[1], "docID": id}}),
+            )
+            .await?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(DocumentAnswer::Absent);
+        }
+        let answer: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| self.unreadable("document", e.to_string()))?;
+        // `null` and an empty document are no document. One of another id, or of another shape,
+        // is no answer.
+        if answer.is_null() || answer.as_object().is_some_and(|m| m.is_empty()) {
+            return Ok(DocumentAnswer::Absent);
+        }
+        if !answer.is_object() || text(&answer, "_id").as_deref() != Some(id) {
+            return Err(self.unreadable("document", "the answer is not the document asked for"));
+        }
+        Ok(DocumentAnswer::Known(answer))
     }
 
     async fn reports(&self, footprint: &str) -> Result<Option<Vec<WorkerReport>>, EngineError> {
@@ -1159,7 +1336,7 @@ mod tests {
     }
 
     /// The path of the file whose record was saved.
-    const KNOWN_FILE: &str = "/media/hush/queue/shows/hevc_1080p/Avatar - The Last Airbender (2024) {tvdb-385925}/Season 01/Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv";
+    const KNOWN_FILE: &str = "/media/processing/queue/shows/hevc_1080p/Avatar - The Last Airbender (2024) {tvdb-385925}/Season 01/Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv";
 
     /// The worker's records as they were saved, each answered to the question that asks for
     /// it: a collection in whole, or one file by its path. Any other file has no record,
@@ -1186,7 +1363,7 @@ mod tests {
     }
 
     /// Where the file waited that a worker was on when its answers were saved.
-    const WAITING_FILE: &str = "/media/hush/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
+    const WAITING_FILE: &str = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
 
     #[tokio::test]
     async fn its_version_nodes_and_workers_are_read_with_get_alone() {
@@ -1384,7 +1561,7 @@ mod tests {
             WorkerLibrary {
                 id: "jGVfjOD1m".to_string(),
                 name: "Movies - HUSH 4K Downscale".to_string(),
-                folder: "/media/hush/queue/movies/downscale".to_string(),
+                folder: "/media/processing/queue/movies/downscale".to_string(),
                 flow_id: Some("hush_pipeline_movie_1080_master_v1".to_string()),
                 priority: Some(1),
                 held: false,
@@ -1470,13 +1647,13 @@ mod tests {
         );
         assert_eq!(
             setup
-                .library_of("/media/hush/queue/movies/hevc_1080p/A (2001)/a.mkv")
+                .library_of("/media/processing/queue/movies/hevc_1080p/A (2001)/a.mkv")
                 .map(|l| l.name.as_str()),
             Some("Movies - HUSH HEVC 1080p")
         );
         for outside in [
-            "/media/hush/queue/movies/hevc_1080p",
-            "/media/hush/queue/movies/hevc_1080p_old/a.mkv",
+            "/media/processing/queue/movies/hevc_1080p",
+            "/media/processing/queue/movies/hevc_1080p_old/a.mkv",
             "/media/movies/A (2001)/a.mkv",
             "a.mkv",
         ] {
@@ -1490,6 +1667,7 @@ mod tests {
                 {"name": "No id", "folder": "/queue/x"}
             ])),
             flows: Vec::new(),
+            documents: SetupDocuments::default(),
         };
         assert_eq!(nested.libraries.len(), 2);
         assert_eq!(nested.library_of("/queue/movies/a.mkv").unwrap().id, "b");
@@ -1583,7 +1761,7 @@ mod tests {
             })
         );
         // A file the worker has no record of: an empty body, which is an answer.
-        let unknown = "/media/hush/queue/movies/audio_1080p/A (2001)/a.mkv";
+        let unknown = "/media/processing/queue/movies/audio_1080p/A (2001)/a.mkv";
         assert_eq!(t.file(unknown).await.unwrap(), FileAnswer::Absent);
         let sent = recorded.calls_sent();
         let Body::Json(text) = &sent[2].body else {
@@ -2000,11 +2178,11 @@ mod tests {
             },
             WorkerAct::Scan {
                 library: "HushShowHEVC_1080".into(),
-                folder: "/media/hush/queue/shows/hevc_1080p".into(),
+                folder: "/media/processing/queue/shows/hevc_1080p".into(),
             },
             WorkerAct::Watch {
                 library: "HushShowHEVC_1080".into(),
-                folder: "/media/hush/queue/shows/hevc_1080p".into(),
+                folder: "/media/processing/queue/shows/hevc_1080p".into(),
                 on: false,
             },
             WorkerAct::Flow {
@@ -2078,11 +2256,11 @@ mod tests {
                 ),
                 (
                     SCAN_PATH.to_string(),
-                    json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFindNew", "arrayOrPath": "/media/hush/queue/shows/hevc_1080p"}}})
+                    json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFindNew", "arrayOrPath": "/media/processing/queue/shows/hevc_1080p"}}})
                 ),
                 (
                     WATCH_PATH.to_string(),
-                    json!({"data": {"auto": false, "folder": "/media/hush/queue/shows/hevc_1080p", "dbID": "HushShowHEVC_1080", "status": false}})
+                    json!({"data": {"auto": false, "folder": "/media/processing/queue/shows/hevc_1080p", "dbID": "HushShowHEVC_1080", "status": false}})
                 ),
                 (
                     RECORDS_PATH.to_string(),
@@ -2251,7 +2429,8 @@ mod tests {
     }
 
     /// The record store has one path for reading and for writing: only its reading modes are
-    /// listed, and nothing else that is not a GET reaches the worker.
+    /// listed as reads, and nothing else that is not a GET reaches the worker. A file's record
+    /// removed is an act, refused under `read`: its rule cannot tell an owned library's file.
     #[tokio::test]
     async fn nothing_but_its_two_reads_is_sent_with_post() {
         let recorded = records();
@@ -2267,6 +2446,13 @@ mod tests {
                         json!({"data": {"collection": collection, "mode": mode, "docID": "/q/a.mkv"}}),
                     ))
                     .await;
+                if (mode, collection) == (REMOVE_MODE, FILES) {
+                    assert!(
+                        matches!(refused, Err(OutboundError::NotAllowed { .. })),
+                        "{mode} {collection}: {refused:?}"
+                    );
+                    continue;
+                }
                 assert!(
                     matches!(refused, Err(OutboundError::NotListed { .. })),
                     "{mode} {collection}: {refused:?}"
@@ -2313,5 +2499,285 @@ mod tests {
             .is_ok()
         );
         assert_eq!(recorded.methods_seen(), vec![Method::Post]);
+    }
+
+    /// The controller's acts, each in its one form and only with its own action's access: a flow
+    /// and a library written whole (inserted or updated) or removed, a file handed to a library,
+    /// a file's record removed. Each takes Singularr's ids alone, and the worker's own folder
+    /// watching and flow take every library but Singularr's.
+    #[tokio::test]
+    async fn the_controller_s_acts_take_singularr_s_ids_alone() {
+        use crate::core::outbound::Access;
+        let recorded = Recorded::new();
+        recorded.answer(Method::Post, BASE, 200, r#""OK""#);
+        let t = tdarr(recorded.clone());
+        let flow = json!({"_id": "singularr-convert", "name": "Convert (Singularr)",
+                          "flowPlugins": [], "flowEdges": []});
+        let library = json!({"_id": "singularr-convert-plex", "name": "Convert (Singularr)",
+                             "folder": "/q/convert", "flowId": "singularr-convert"});
+        let queued = "/q/convert/20261127T193000Z-1a2b3c4d/a.mkv";
+        let every = [
+            WorkerAct::FlowWrite {
+                id: "singularr-convert".into(),
+                document: flow.clone(),
+                insert: true,
+            },
+            WorkerAct::FlowWrite {
+                id: "singularr-convert".into(),
+                document: flow.clone(),
+                insert: false,
+            },
+            WorkerAct::LibraryWrite {
+                id: "singularr-convert-plex".into(),
+                document: library.clone(),
+                insert: true,
+            },
+            WorkerAct::FlowRemove {
+                id: "singularr-convert".into(),
+            },
+            WorkerAct::LibraryRemove {
+                id: "singularr-convert-plex".into(),
+            },
+            WorkerAct::Enqueue {
+                library: "singularr-convert-plex".into(),
+                paths: vec![queued.into()],
+            },
+            WorkerAct::RecordRemove {
+                path: queued.into(),
+            },
+        ];
+        let not_allowed = |r: &Result<Acted, EngineError>| {
+            matches!(
+                r,
+                Err(EngineError::Outbound(OutboundError::NotAllowed { .. }))
+            )
+        };
+        // Under read nothing leaves.
+        for act in &every {
+            assert!(not_allowed(&t.act(act).await), "{act:?}");
+        }
+        assert!(recorded.calls_sent().is_empty());
+        // Each passes with its own action's access, and that access lets no other through.
+        let switch = t.out.allowlist().switch("tdarr").unwrap();
+        for act in &every {
+            switch.set_actions([act.word()]);
+            for other in every.iter().filter(|o| o.word() != act.word()) {
+                assert!(
+                    not_allowed(&t.act(other).await),
+                    "{} lets {} through",
+                    act.word(),
+                    other.word()
+                );
+            }
+            assert_eq!(t.act(act).await.unwrap(), Acted::Done, "{act:?}");
+        }
+        let sent: Vec<(String, Value)> = recorded
+            .calls_sent()
+            .iter()
+            .map(|c| {
+                let Body::Json(text) = &c.body else {
+                    panic!("{:?}", c.body)
+                };
+                (
+                    c.url.trim_start_matches(BASE).to_string(),
+                    serde_json::from_str(text).unwrap(),
+                )
+            })
+            .collect();
+        let records = RECORDS_PATH.to_string();
+        assert_eq!(
+            sent,
+            vec![
+                (
+                    records.clone(),
+                    json!({"data": {"collection": FLOWS, "mode": "insert", "docID": "singularr-convert", "obj": flow}})
+                ),
+                (
+                    records.clone(),
+                    json!({"data": {"collection": FLOWS, "mode": "update", "docID": "singularr-convert", "obj": flow}})
+                ),
+                (
+                    records.clone(),
+                    json!({"data": {"collection": LIBRARIES, "mode": "insert", "docID": "singularr-convert-plex", "obj": library}})
+                ),
+                (
+                    records.clone(),
+                    json!({"data": {"collection": FLOWS, "mode": "removeOne", "docID": "singularr-convert"}})
+                ),
+                (
+                    records.clone(),
+                    json!({"data": {"collection": LIBRARIES, "mode": "removeOne", "docID": "singularr-convert-plex"}})
+                ),
+                (
+                    SCAN_PATH.to_string(),
+                    json!({"data": {"scanConfig": {"dbID": "singularr-convert-plex", "mode": "scanFolderWatcher", "arrayOrPath": [queued]}}})
+                ),
+                (
+                    records,
+                    json!({"data": {"collection": FILES, "mode": "removeOne", "docID": queued}})
+                ),
+            ]
+        );
+
+        // Under act the same paths in other forms are refused before anything leaves.
+        switch.set(Access::Act);
+        let before = recorded.calls_sent().len();
+        let post = |path: &str, body: &Value| {
+            OutRequest::post(format!("{BASE}{path}"), Body::Json(body.to_string()))
+        };
+        for (path, body) in [
+            // A write under an id that is not Singularr's, or of a document whose own id is not.
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FLOWS, "mode": "insert", "docID": "hush_flow", "obj": {"_id": "hush_flow"}}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FLOWS, "mode": "update", "docID": "singularr-a", "obj": {"_id": "hush_flow"}}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FLOWS, "mode": "update", "docID": "singularr-a", "obj": {"name": "no id"}}}),
+            ),
+            // The prefix alone is no id of Singularr's.
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FLOWS, "mode": "insert", "docID": "singularr-", "obj": {"_id": "singularr-"}}}),
+            ),
+            // A library of Singularr's that runs a flow that is not.
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": LIBRARIES, "mode": "insert", "docID": "singularr-a-plex", "obj": {"_id": "singularr-a-plex", "flowId": "hush_flow"}}}),
+            ),
+            // Another mode, another collection, more than the document.
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FLOWS, "mode": "removeAll", "docID": "singularr-a"}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": STATISTICS, "mode": "update", "docID": "singularr-a", "obj": {"_id": "singularr-a"}}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FLOWS, "mode": "insert", "docID": "singularr-a", "obj": {"_id": "singularr-a"}, "filters": []}}),
+            ),
+            // A removal of a library that is not Singularr's, or one with a document.
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": LIBRARIES, "mode": "removeOne", "docID": "jGVfjOD1m"}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": LIBRARIES, "mode": "removeOne", "docID": "singularr-a-plex", "obj": {}}}),
+            ),
+            // Every file's record, or one with more than its path.
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FILES, "mode": "removeAll"}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": FILES, "mode": "removeOne", "docID": "/q/a.mkv", "filters": []}}),
+            ),
+            // Files handed to a library that is not Singularr's, two at once, a path as text, a
+            // fresh scan.
+            (
+                SCAN_PATH,
+                json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFolderWatcher", "arrayOrPath": ["/q/a.mkv"]}}}),
+            ),
+            (
+                SCAN_PATH,
+                json!({"data": {"scanConfig": {"dbID": "singularr-a-plex", "mode": "scanFolderWatcher", "arrayOrPath": ["/q/a.mkv", "/q/b.mkv"]}}}),
+            ),
+            (
+                SCAN_PATH,
+                json!({"data": {"scanConfig": {"dbID": "singularr-a-plex", "mode": "scanFolderWatcher", "arrayOrPath": "/q/a.mkv"}}}),
+            ),
+            (
+                SCAN_PATH,
+                json!({"data": {"scanConfig": {"dbID": "singularr-a-plex", "mode": "scanFresh", "arrayOrPath": "/q"}}}),
+            ),
+            // The worker's own scan, folder watching and flow on a library of Singularr's, and
+            // one of Singularr's flows put on another library.
+            (
+                SCAN_PATH,
+                json!({"data": {"scanConfig": {"dbID": "singularr-a-plex", "mode": "scanFindNew", "arrayOrPath": "/q"}}}),
+            ),
+            (
+                WATCH_PATH,
+                json!({"data": {"auto": false, "folder": "/q", "dbID": "singularr-a-plex", "status": true}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": LIBRARIES, "mode": "update", "docID": "singularr-a-plex", "obj": {"flowId": "hush_flow"}}}),
+            ),
+            (
+                RECORDS_PATH,
+                json!({"data": {"collection": LIBRARIES, "mode": "update", "docID": "jGVfjOD1m", "obj": {"flowId": "singularr-a"}}}),
+            ),
+        ] {
+            let refused = t.out.send(post(path, &body)).await;
+            assert!(
+                matches!(refused, Err(OutboundError::NotListed { .. })),
+                "{path} {body}: {refused:?}"
+            );
+        }
+        assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
+
+        // A document by its id, read with getById under any access: whole when Tdarr holds it,
+        // absent when it answers nothing.
+        let reads = Recorded::new();
+        reads.answer_body(Method::Post, RECORDS_PATH, FLOWS, 200, &flow.to_string());
+        reads.answer_body(Method::Post, RECORDS_PATH, LIBRARIES, 200, "");
+        let t = tdarr(reads.clone());
+        assert_eq!(
+            t.document(DocumentKind::Flow, "singularr-convert")
+                .await
+                .unwrap(),
+            DocumentAnswer::Known(flow.clone())
+        );
+        assert_eq!(
+            t.document(DocumentKind::Library, "singularr-convert-plex")
+                .await
+                .unwrap(),
+            DocumentAnswer::Absent
+        );
+        let asked: Vec<Value> = reads
+            .calls_sent()
+            .iter()
+            .map(|c| {
+                let Body::Json(text) = &c.body else {
+                    panic!("{:?}", c.body)
+                };
+                serde_json::from_str(text).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                json!({"data": {"collection": FLOWS, "mode": "getById", "docID": "singularr-convert"}}),
+                json!({"data": {"collection": LIBRARIES, "mode": "getById", "docID": "singularr-convert-plex"}}),
+            ]
+        );
+        // `null` and an empty document are no document. Another document, or a list, is no
+        // answer.
+        for (body, absent) in [
+            ("null", true),
+            ("{}", true),
+            (r#"{"_id": "hush_flow"}"#, false),
+            ("[]", false),
+        ] {
+            let odd = Recorded::new();
+            odd.answer(Method::Post, RECORDS_PATH, 200, body);
+            let answer = tdarr(odd)
+                .document(DocumentKind::Flow, "singularr-convert")
+                .await;
+            if absent {
+                assert_eq!(answer.unwrap(), DocumentAnswer::Absent, "{body}");
+            } else {
+                assert!(answer.is_err(), "{body}: {answer:?}");
+            }
+        }
     }
 }

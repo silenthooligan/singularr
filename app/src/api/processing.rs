@@ -400,6 +400,9 @@ pub struct RunDetail {
     /// text of each is asked on its own. Null when no worker holds a record of the file, or
     /// the worker keeps no reports.
     pub reports: Option<RunReportsView>,
+    /// A run of the processing controller's: its plan, its steps with their evidence, its
+    /// result. Null for a service's run.
+    pub controller: Option<super::processing_runs::ControllerDetail>,
 }
 
 /// `GET /api/v1/processing`.
@@ -966,11 +969,13 @@ async fn one(state: &AppState, id: &str) -> AppResult<RunDetail> {
     } else {
         None
     };
+    let controller = super::processing_runs::detail(state, &run).await?;
     Ok(RunDetail {
         run: view.run,
         title: view.title,
         raw,
         reports,
+        controller,
     })
 }
 
@@ -986,8 +991,11 @@ async fn report_text(state: &AppState, id: &str, report: &str) -> AppResult<Repo
     }
     let live = live_for(state, std::slice::from_ref(&run)).await;
     let reading = reading(state, &live);
-    let unreachable =
-        |e: EngineError| AppError::Upstream(format!("Could not reach the worker: {e}"));
+    // The error names a host, a status or a path: it goes to the log, the answer says it short.
+    let unreachable = |e: EngineError| {
+        tracing::warn!(run = %id, error = %e, "the worker's report of a run could not be read");
+        AppError::Upstream("Could not reach the worker.".to_string())
+    };
     let found = processing::run_reports(&reading, &run)
         .await
         .map_err(unreachable)?
@@ -1135,9 +1143,15 @@ pub struct SendRequest {
     /// The flow's id, as the options list it.
     pub flow: String,
     /// The integration id of the service to send through. Left out: the installation's
-    /// bridge.
+    /// bridge. The worker the processing controller writes to starts a run of the controller's:
+    /// `flow` is then a flow's key, applied to that worker.
     #[serde(default)]
     pub service: Option<String>,
+    /// For a run of the controller's: the settings chosen, by step kind (the audio step's alone:
+    /// `{"audio": {"languages": {"original_and": ["eng"]}}}` for dual audio).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub settings: Option<std::collections::BTreeMap<String, serde_json::Map<String, Value>>>,
 }
 
 /// A file that was sent.
@@ -1162,7 +1176,7 @@ pub const SEND_WAIT: Duration = Duration::from_secs(30);
 pub const READ_WAIT: Duration = Duration::from_secs(5);
 
 /// A problem document with a code of its own, to name an act on.
-fn titled(
+pub(super) fn titled(
     status: StatusCode,
     code: &str,
     title: &str,
@@ -1197,7 +1211,7 @@ fn not_offered_words(name: &str) -> String {
     format!("Sending not supported by {name}")
 }
 
-fn protected_words(tag: &str) -> String {
+pub(super) fn protected_words(tag: &str) -> String {
     format!("Protected by tag {tag}")
 }
 
@@ -1208,7 +1222,7 @@ fn unconfirmed_words(name: &str) -> String {
 
 /// The tag that keeps this file's title away from a service, when the title carries it in
 /// the manager whose file this is. The word is the service's adapter's.
-fn protected_by(processor: &dyn Processor, file: &TitleFile) -> Option<&'static str> {
+pub(super) fn protected_by(processor: &dyn Processor, file: &TitleFile) -> Option<&'static str> {
     let tag = processor.protecting_tag()?;
     file.tags
         .iter()
@@ -1246,7 +1260,7 @@ fn sender(state: &AppState, asked: Option<&str>) -> AppResult<(Arc<dyn Processor
 
 /// One file of a title, by the title's id and the file's name: the title, the file as the
 /// catalog holds it, and where it lies. The path never comes from the caller.
-async fn title_file(
+pub(super) async fn title_file(
     state: &AppState,
     title: &str,
     file: &str,
@@ -1352,14 +1366,15 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     let (lines, codec) = file_facts(state, &held).await?;
 
     // What the service would do with the file, flow by flow: asked now, with a GET that
-    // changes nothing, and only while the integrations are read.
-    let mut down: Option<String> = None;
+    // changes nothing, and only while the integrations are read. A service that does not answer
+    // is said so in short: its error names a host, a status or a path, and goes to the log.
+    let mut down = false;
     let said = if state.config.sync.enabled {
         match processor.options(&path).await {
             Ok(said) => said,
             Err(e) => {
                 tracing::warn!(service = %service, error = %e, "the service did not say what it would do with a file");
-                down = Some(e.to_string());
+                down = true;
                 None
             }
         }
@@ -1442,8 +1457,8 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
         Some(READ_ONLY.to_string())
     } else if !state.config.sync.enabled {
         Some(SYNC_OFF.to_string())
-    } else if let Some(why) = down {
-        Some(format!("No answer from {name}: {why}"))
+    } else if down {
+        Some(format!("No answer from {name}"))
     } else if !offers {
         Some(not_offered_words(&name))
     } else {
@@ -1468,8 +1483,9 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     })
 }
 
-/// A send's act that failed, as a problem naming the act: the service's own words where it said
-/// some, else its reason.
+/// A send's act that failed, as a problem naming the act: a refusal in the service's own words on
+/// one line, every other failure one sentence. A connection's error stays on the act: it names a
+/// host, a status or a path.
 async fn not_taken(
     state: &AppState,
     service: &str,
@@ -1477,15 +1493,17 @@ async fn not_taken(
     access_label: &str,
     act: &Act,
 ) -> AppResult<Response> {
-    let said = |key: &str| {
+    let answered = |key: &str| {
         act.result
             .as_ref()
             .and_then(|r| r.get(key))
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    let words = said("detail").or_else(|| said("reason"));
-    let error = act.error.clone().unwrap_or_default();
+    // The service's own words, on one line.
+    let words = answered("detail")
+        .or_else(|| answered("reason"))
+        .and_then(|w| outbox::said(&w));
     let p = match act.error_class.as_deref().unwrap_or_default() {
         sends::NOT_OFFERED => titled(
             StatusCode::CONFLICT,
@@ -1498,7 +1516,7 @@ async fn not_taken(
         ))
         .problem(),
         "already_staged" => {
-            let detail = match open_run_of(state, service, said("job").as_deref()).await? {
+            let detail = match open_run_of(state, service, answered("job").as_deref()).await? {
                 Some(run) => format!("{name} already has this file in run {run}."),
                 None => format!("{name} already has this file in a queue."),
             };
@@ -1546,7 +1564,15 @@ async fn not_taken(
             "Not sent",
             format!("{SYNC_OFF}."),
         ),
-        _ => AppError::Upstream(format!("{name} did not take the file: {error}")).problem(),
+        outbox::UNAVAILABLE => AppError::not_found(format!("{name} is not configured.")).problem(),
+        // Its send's job ended without sending it: nothing went out.
+        outbox::STRANDED => titled(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not sent",
+            format!("Never sent to {name}."),
+        ),
+        _ => AppError::Upstream(format!("Could not reach {name}.")).problem(),
     };
     Ok(p.with_act(act.id).into_response())
 }
@@ -1596,7 +1622,39 @@ async fn send(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // The worker the processing controller writes to: a run of the controller's.
+    if let Some(worker) = asked
+        .and_then(|id| state.engines.processor(id))
+        .filter(|p| p.kind() == crate::processing::controller::WORKER)
+    {
+        return super::processing_runs::start(state, caller, body, worker.clone()).await;
+    }
+    if body.settings.is_some() {
+        return Err(AppError::bad_request(
+            "`settings` are for a run of the processing controller.",
+        ));
+    }
     let (processor, name) = sender(state, asked)?;
+    // A key that names a send already is that send as it stands, however the files moved on.
+    let actor = caller.actor();
+    let identity = serde_json::json!({
+        "title": body.title.trim(), "file": body.file.trim(), "flow": body.flow.trim()
+    });
+    match super::acts::named_by_key(state, headers, &actor, None).await {
+        Err(r) => return Ok(*r),
+        Ok(Some(act)) if !super::acts::same_ask(&act, processor.id(), sends::ACTION, &identity) => {
+            return Ok(super::acts::mismatch(&act));
+        }
+        Ok(Some(act)) => {
+            let service = processor.id().to_string();
+            let label = state.engines.access.of(&service).label("send");
+            let act = outbox::rested(&state.pool, act.id, READ_WAIT, SEND_WAIT)
+                .await?
+                .ok_or_else(|| AppError::Internal(format!("act {} is gone", act.id)))?;
+            return send_answer(state, &service, &name, label, act).await;
+        }
+        Ok(None) => {}
+    }
     let (title_ref, held, path) = title_file(state, body.title.trim(), body.file.trim()).await?;
     let wanted = body.flow.trim();
     let offered = processor.flows();
@@ -1628,11 +1686,10 @@ async fn send(
     // The send is an act of the outbox: its row and its job commit here, a worker of the acts
     // queue sends it once. Its key is the caller's `Idempotency-Key`, else the request's hash
     // and its 5 min bucket. An open act of the file and the flow is that act.
-    let actor = caller.actor();
-    let request = sends::request(&title_ref, &path, &flow.id);
-    let hash = outbox::request_hash(&service, sends::ACTION, &request);
+    let hash = outbox::request_hash(&service, sends::ACTION, &identity);
     let key = super::acts::key_of(headers, &actor, &hash)?;
-    let asked = sends::by_hand(&service, &title_ref, &path, &flow.id, &actor, key);
+    let mut asked = sends::by_hand(&service, &title_ref, &path, &flow.id, &actor, key);
+    asked.ask = Some(identity);
     let mut tx = state.journal.begin(&state.pool).await?;
     let enqueued = match state.outbox().enqueue(&mut tx, asked).await {
         Ok(enqueued) => enqueued,
@@ -1646,6 +1703,17 @@ async fn send(
     let act = outbox::rested(&state.pool, id, READ_WAIT, SEND_WAIT)
         .await?
         .ok_or_else(|| AppError::Internal(format!("act {id} is gone")))?;
+    send_answer(state, &service, &name, access.label("send"), act).await
+}
+
+/// What the send route answers for its act as it stands.
+async fn send_answer(
+    state: &AppState,
+    service: &str,
+    name: &str,
+    label: &str,
+    act: Act,
+) -> AppResult<Response> {
     match act.state.as_str() {
         outbox::CONFIRMED | outbox::SENT => taken(state, &act).await,
         // The service may have taken the file: the words invite no second send.
@@ -1653,16 +1721,16 @@ async fn send(
             StatusCode::GATEWAY_TIMEOUT,
             "singularr.unconfirmed",
             "Unconfirmed",
-            unconfirmed_words(&name),
+            unconfirmed_words(name),
         )
         .with_act(act.id)
         .into_response()),
-        outbox::FAILED => not_taken(state, &service, &name, access.label("send"), &act).await,
+        outbox::FAILED => not_taken(state, service, name, label, &act).await,
         outbox::CANCELLED => Ok(titled(
             StatusCode::CONFLICT,
             "singularr.conflict",
-            "Cancelled",
-            "The send was cancelled.",
+            "Canceled",
+            "The send was canceled.",
         )
         .with_act(act.id)
         .into_response()),

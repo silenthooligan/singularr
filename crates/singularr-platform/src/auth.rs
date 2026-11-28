@@ -14,7 +14,9 @@ use super::error::AppError;
 use super::identity::{Allowlist, IDENTITY_HEADERS};
 use super::model::{Scope, Whoami};
 use super::store;
+use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
+use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use subtle::ConstantTimeEq;
@@ -33,6 +35,20 @@ pub enum Caller {
         name: String,
         scopes: Vec<Scope>,
     },
+}
+
+/// The caller the read check left in the request. A handler that takes it refuses a request
+/// without one (401): a router merged without the check answers nobody.
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Caller>()
+            .cloned()
+            .ok_or(AppError::Unauthorized)
+    }
 }
 
 impl Caller {

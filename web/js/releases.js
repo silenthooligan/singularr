@@ -71,12 +71,40 @@
     });
   }
 
-  async function grab(t, btn, list) {
+  /* A grab's badge: Sent once the manager took it, Grabbed once its queue or history shows it, Unconfirmed when its
+     reads could not tell. */
+  const badge = (state, tone = 'info') => MQ.el(html`<span class="mq-badge" data-tone="${tone}">${state}</span>`);
+  async function grab(t, btn, list, again = false) {
     btn.disabled = true;
-    const r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, { guid: btn.dataset.grab, indexerId: Number(btn.dataset.indexer) });
-    if (!r.ok) { btn.disabled = false; MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return; }
-    btn.replaceWith(MQ.el(html`<span class="mq-badge" data-tone="info">Grabbed</span>`));
+    const manager = list.manager?.name || 'the manager';
+    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, { guid: btn.dataset.grab, indexerId: Number(btn.dataset.indexer), again });
+    /* The manager has not answered within the wait: the row follows the act until it rests. */
+    if (r.status === 202) {
+      btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
+      const act = await MQ.follow(r.data?.id, () => btn.isConnected);
+      if (!act) return;
+      r = MQ.actAnswer(act);
+    }
+    const reset = () => { btn.disabled = false; btn.innerHTML = String(html`${icon('download', 'mq-icon--sm')}Grab`); };
+    if (!r.ok) { reset(); MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return; }
+    /* A grab of this release went through within the last day: a second one is asked for by name. */
+    if (r.data?.earlier) {
+      reset();
+      const when = fmt.rel(r.data.confirmed_at);
+      if (await MQ.ask('Grab this release again?', `Grabbed by ${manager} ${when === 'now' ? 'just now' : when}`, 'Grab again')) grab(t, btn, list, true);
+      return;
+    }
+    const confirmed = r.data?.state === 'confirmed';
+    const shown = badge(confirmed ? 'Grabbed' : 'Sent');
+    btn.replaceWith(shown);
     MQ.toast(`Grab sent to ${list.manager?.name || nameOf(r.data?.manager)}`, 'ok');
+    if (confirmed) return;
+    /* Sent: Grabbed once a read finds it, Failed when none does. The reads end with the badge. The toast says why in
+       the route's words: the act's own error may name a host, a status or a path. */
+    const act = await MQ.follow(r.data?.act_id, () => shown.isConnected, { settle: 300 });
+    if (act?.state === 'confirmed') shown.replaceWith(badge('Grabbed'));
+    else if (act?.state === 'unknown') shown.replaceWith(badge('Unconfirmed', 'warn'));
+    else if (act?.state === 'failed') { shown.replaceWith(badge('Failed', 'bad')); MQ.toast(MQ.actAnswer(act).data?.detail || "Couldn't grab", 'bad'); }
   }
 
   /** Open the interactive search of a title: t is the title record ({id, title, kind}); scope {season, episode} for
@@ -127,7 +155,15 @@
   /** Ask the title's manager to search: {} for a movie or a whole show, {season} or {season, episodes} for a show.
       Says what came of it in a toast. Resolves true when the manager took it. */
   async function search(t, body = {}) {
-    const r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/search`, body);
+    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/search`, body);
+    /* The manager has not answered within the wait: the act is followed until it rests, while its page is shown. */
+    if (r.status === 202) {
+      MQ.toast('Sending', 'info');
+      const page = document.querySelector('main.mq-page') || document.body;
+      const act = await MQ.follow(r.data?.id, () => page.isConnected);
+      if (!act) return false;
+      r = MQ.actAnswer(act);
+    }
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return false; }
     MQ.toast(`Search sent to ${nameOf(r.data?.manager)}`, 'ok');
     return true;

@@ -789,8 +789,8 @@
    {
     "at": "2026-11-22T23:00:00Z",
     "by": {
-     "id": "u-jordan-lee",
-     "name": "Jordan Lee"
+     "id": "u-devon-lee",
+     "name": "Devon Lee"
     },
     "counts": {
      "movies": 1
@@ -890,8 +890,8 @@
     "decided": {
      "at": "2026-11-23T17:47:00Z",
      "by": {
-      "id": "u-jordan-lee",
-      "name": "Jordan Lee"
+      "id": "u-devon-lee",
+      "name": "Devon Lee"
      }
     },
     "id": "r-47",
@@ -958,9 +958,9 @@
    },
    {
     "autoApprove": true,
-    "id": "u-jordan-lee",
+    "id": "u-devon-lee",
     "lastSeen": "2026-11-22T23:00:00Z",
-    "name": "Jordan Lee",
+    "name": "Devon Lee",
     "quota": {
      "movies": {
       "days": 7,

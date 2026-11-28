@@ -566,4 +566,59 @@ mod tests {
         }
         assert_eq!(content_type(Path::new("web/tools/build_data.py")), None);
     }
+
+    /// The text after the first argument of a call, from the text after its `(`: empty when the
+    /// call has one argument.
+    fn after_first_argument(call: &str) -> &str {
+        let mut depth = 0;
+        for (i, c) in call.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => return "",
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => return &call[i + 1..],
+                _ => {}
+            }
+        }
+        ""
+    }
+
+    /// Every follow of an act ends with what shows it: `MQ.follow` reads nothing without its
+    /// `alive`. Every call hands it one.
+    #[test]
+    fn every_follow_of_an_act_ends_with_its_page() {
+        let js = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/js");
+        let core = std::fs::read_to_string(js.join("core.js")).unwrap();
+        assert!(
+            core.contains("MQ.follow = async (id, alive, { settle = 0, unknown = 0 } = {}) => {")
+        );
+        assert!(core.contains("if (id == null || typeof alive !== 'function') return null;"));
+        let mut folders = vec![js];
+        let mut follows = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("js") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, call) in text.match_indices("MQ.follow(") {
+                    follows += 1;
+                    let rest = &text[at + call.len()..];
+                    let alive = after_first_argument(rest).trim_start();
+                    assert!(
+                        alive.starts_with("() =>"),
+                        "{}: MQ.follow({}",
+                        path.display(),
+                        rest.chars().take(80).collect::<String>()
+                    );
+                }
+            }
+        }
+        assert!(follows >= 5, "{follows} follows found");
+    }
 }

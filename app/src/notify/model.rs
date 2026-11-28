@@ -9,6 +9,7 @@
 //! - A channel may narrow by **kind**: movies, shows, or both (no kind named). An event about
 //!   neither (an integration, the access) reaches every channel that subscribes to it.
 
+use crate::core::outbound::short_reason;
 use crate::core::smtp::Mailbox;
 use crate::core::units;
 use chrono::{DateTime, Utc};
@@ -480,13 +481,27 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         "processing_finished" => "processing.finished",
         "processing_failed" => "processing.failed",
         "processing_stuck" => "processing.stuck",
+        // A run of the processing controller's that closed: its output in the library, or a run
+        // that failed or was refused (an identity check that kept the library file).
+        "processing_run_closed" => match text("state")? {
+            "imported" | "placed" => "processing.finished",
+            "failed" | "refused" => "processing.failed",
+            _ => return None,
+        },
         "engine_down" => "integration.down",
         // An integration that answers for the first time was never away.
         "engine_up" if flag("first_contact") != Some(true) => "integration.up",
         "integration_access_changed" => "integration.access",
         "act_unknown" => "act.unconfirmed",
-        // The owner who marks an act not sent knows it.
-        "act_failed" if text("error_class") != Some(crate::core::outbox::BY_HAND) => "act.failed",
+        // The owner who marks an act not sent knows it. An act of a processing controller's run
+        // (its events name the run) is told by the run: the run's closing event is the one
+        // notification a failed run sends.
+        "act_failed"
+            if text("error_class") != Some(crate::core::outbox::BY_HAND)
+                && text("run").is_none() =>
+        {
+            "act.failed"
+        }
         _ => return None,
     })
 }
@@ -675,8 +690,15 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
                 out.push(Fact::new("Size", units::size(bytes)));
             }
         }
-        "processing_sent" | "processing_finished" | "processing_failed" | "processing_stuck" => {
-            if let Some(flow) = text(body, "flow_label").or_else(|| text(body, "flow")) {
+        "processing_sent"
+        | "processing_finished"
+        | "processing_failed"
+        | "processing_stuck"
+        | "processing_run_closed" => {
+            if let Some(flow) = text(body, "flow_label")
+                .or_else(|| text(body, "flow_name"))
+                .or_else(|| text(body, "flow"))
+            {
                 out.push(Fact::new("Flow", flow));
             }
             if let Some(file) = text(body, "file") {
@@ -696,19 +718,28 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
             }
         }
         "act_unknown" | "act_failed" => {
+            if let Some(label) = text(body, "label") {
+                out.push(Fact::new("Action", label));
+            }
             if let Some(flow) = text(body, "flow_label").or_else(|| text(body, "flow")) {
                 out.push(Fact::new("Flow", flow));
             }
             if let Some(file) = text(body, "file") {
                 out.push(Fact::new("File", file));
             }
-            if let Some(error) = text(body, "error") {
-                out.push(Fact::new("Reason", error));
+            // Why, in Singularr's words: a connection's error stays on the act.
+            let (class, error) = (text(body, "error_class"), text(body, "error"));
+            if class.is_some() || error.is_some() {
+                out.push(Fact::new(
+                    "Reason",
+                    crate::core::outbox::reason(class.as_deref(), error.as_deref()),
+                ));
             }
         }
         "engine_down" => {
-            if let Some(error) = text(body, "error") {
-                out.push(Fact::new("Error", error));
+            // Why, in short: the error names a host, a status or a path. It stays on the event.
+            if let Some(why) = text(body, "error").as_deref().and_then(short_reason) {
+                out.push(Fact::new("Reason", why));
             }
         }
         "engine_up" => {

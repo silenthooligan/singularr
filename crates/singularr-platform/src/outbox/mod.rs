@@ -4,9 +4,11 @@
 //! - The caller enqueues it in its own transaction ([`Outbox::enqueue`]). The row, the job of its
 //!   send on the `acts` queue, the wake-up and the `act_requested` event commit together. Its key
 //!   names the request: a second request with the key is the same act. The key with another
-//!   request is refused ([`EnqueueError::Mismatch`]). An open key holds while Singularr does not
-//!   know whether the service has the act: pending, sending or unknown. A second act with it is
-//!   that act. A sent act holds it no more: the service refuses a second copy itself.
+//!   request is refused ([`EnqueueError::Mismatch`]). An open key holds until the act is
+//!   confirmed, failed or cancelled: pending, sending, sent or unknown. A second act with it is
+//!   that act. An action whose service refuses a repeat itself gives its key up at the 2xx
+//!   ([`Hold::UntilAnswered`]) when it is never sent again. No act is sent again under a key a
+//!   newer act holds.
 //! - A worker of the `acts` queue sends it by compare and set: `pending` becomes `sending` before
 //!   the call. An act is sent once. Its delivery says then whether it may go out
 //!   ([`Deliver::held`]). An act goes out only while the integration's access for its action is
@@ -16,14 +18,25 @@
 //!   job finds `sending` has no answer recorded: it is `unknown`, never `pending`.
 //! - A read confirms an act that was sent or is unknown ([`Deliver::confirm`]), in a job of its
 //!   own: six reads at most, the first after its wait, each next wait twice the last, none past
-//!   the window. A read that finds it confirms it. A read that proves it absent at the last read
-//!   fails it. An action sent again when absent is sent again instead, three sends at most. A
-//!   newer act that holds the open key by then stands for it: it fails. Reads that never find it
-//!   leave it as it is: the owner settles an unknown act by hand.
+//!   the window. A read that finds it confirms it. A read that finds the service's no fails it at
+//!   once. A read that proves it absent at the last read fails it. An action sent again when
+//!   absent is sent again instead, three sends at most. A read that cannot tell decides nothing:
+//!   a sent act that holds its key and is not seen by its last read is unknown, its key held
+//!   (class [`UNSEEN`]). Reads that never find an unknown act leave it as it is: the owner
+//!   settles it by hand.
+//! - The sweep settles an open act that no job of its own will move ([`Outbox::sweep`]): a
+//!   pending act whose send's job is gone fails before anything went out ([`STRANDED`]). A
+//!   sending act is unknown, its answer unrecorded. A sent act that holds its key is unknown.
 //! - Every change of state is an event: `act_requested`, `act_sent`, `act_unknown`,
 //!   `act_confirmed`, `act_failed`, `act_cancelled`, `act_resent`. The move to `sending` is none:
 //!   the move after it carries the answer. The domain hears of each change in the transaction that
 //!   makes it ([`Deliver::changed`]).
+//! - An act names the kind of integration it is for (`bridge`, `manager`, `worker`). Its
+//!   delivery is the one of its kind and its action ([`Outbox::deliver`]): one action word of two
+//!   kinds is two deliveries.
+//! - An action its answer confirms is confirmed at its 2xx ([`ConfirmBy::Answer`]). One of
+//!   [`ConfirmBy::AnswerOrRead`] is too. Without a clear answer it is read as a read confirms.
+//! - The reads run on a queue of their own ([`READ_QUEUE`]): a slow read delays no send.
 
 pub mod store;
 
@@ -43,10 +56,17 @@ use store::Move;
 pub const SEND_KIND: &str = "act.send";
 /// The kind of the job that reads whether an act took place.
 pub const CONFIRM_KIND: &str = "act.confirm";
-/// The queue of both.
+/// The queue of the sends.
 pub const QUEUE: &str = "acts";
 /// The workers of the `acts` queue (section 4.2).
 pub const WORKERS: usize = 2;
+/// The queue of the reads: a slow read delays no send.
+pub const READ_QUEUE: &str = "acts.read";
+/// The workers of the reads' queue.
+pub const READ_WORKERS: usize = 2;
+/// The jobs of one integration that run on the `acts` queue at once at most: a slow or silent
+/// service holds one worker. The others keep sending the acts of the rest.
+pub const PER_INTEGRATION: usize = 1;
 /// Reads after a send, at most (section 4.4).
 pub const READS: u32 = 6;
 /// Sends of an act at most, for an action sent again when a read proves it absent.
@@ -55,6 +75,11 @@ pub const SENDS: i32 = 3;
 pub(crate) const SEND_ATTEMPTS: i32 = 5;
 /// The window of a key made without the caller's: a double click within it is one act.
 pub const BUCKET_SECS: i64 = 300;
+/// The acts of one bucket that may fail before the last failure answers a repeat: until the
+/// bucket rolls nothing more is sent.
+pub const BUCKET_FAILS: usize = 8;
+/// The longest a service's own words run on a surface: a toast, a journal line, an item.
+pub const SAID_MAX: usize = 160;
 
 pub const PENDING: &str = "pending";
 pub const SENDING: &str = "sending";
@@ -65,9 +90,9 @@ pub const FAILED: &str = "failed";
 pub const CANCELLED: &str = "cancelled";
 /// The states of an act that is open: neither confirmed nor failed nor cancelled.
 pub const OPEN: [&str; 4] = [PENDING, SENDING, SENT, UNKNOWN];
-/// The states in which an act holds its open key: Singularr does not know whether the service has
-/// it. A sent act's service answered that it has it.
-pub const HOLDING: [&str; 3] = [PENDING, SENDING, UNKNOWN];
+/// The states in which an act holds its open key: every open one. An act of [`Hold::UntilAnswered`]
+/// has its key cleared at its 2xx.
+pub const HOLDING: [&str; 4] = [PENDING, SENDING, SENT, UNKNOWN];
 
 /// The class of a failed act whose action's access was taken back before its send.
 pub const ACCESS: &str = "access";
@@ -75,14 +100,29 @@ pub const ACCESS: &str = "access";
 pub const UNAVAILABLE: &str = "unavailable";
 /// The class of a failed act a read proved absent.
 pub const ABSENT: &str = "absent";
+/// The class of a failed act the service said no to: at its answer or at a read.
+pub const REFUSED: &str = "refused";
 /// The class of an unknown act the owner settled as not sent.
 pub const BY_HAND: &str = "by_hand";
+/// The class of an unknown act the owner settled as done: confirmed by hand.
+pub const DONE_BY_HAND: &str = "done_by_hand";
 /// The class of an unknown act whose send has no answer recorded: its run's lease ran out, its
 /// process stopped or the write of its answer failed.
 pub const UNRECORDED: &str = "unrecorded";
-/// The class of a failed act a read proved absent whose open key a newer act holds: the newer
-/// act stands for it.
-pub const SUPERSEDED: &str = "superseded";
+/// The class of an unknown act its reads could not see: the service took it with a 2xx, then no
+/// read could tell whether it took place.
+pub const UNSEEN: &str = "unseen";
+/// The class of a failed act whose send's job ended without sending it: nothing went out.
+pub const STRANDED: &str = "stranded";
+
+/// The kind of the job that settles the open acts no job of their own will move.
+pub const SWEEP_KIND: &str = "act.sweep";
+/// How often the sweep runs.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(300);
+/// How long an open act stays unchanged without a job of its own before the sweep settles it.
+pub const SWEEP_AFTER: Duration = Duration::from_secs(600);
+/// The acts one sweep settles at most.
+pub const SWEEP_MAX: i64 = 100;
 
 /// The events of an act's changes.
 pub const ACT_REQUESTED: &str = "act_requested";
@@ -98,6 +138,8 @@ pub const ACT_RESENT: &str = "act_resent";
 pub struct Act {
     pub id: i64,
     pub integration: String,
+    /// The kind of integration it is for: `bridge`, `manager`, `worker`.
+    pub kind: String,
     pub action: String,
     pub idempotency_key: String,
     pub open_key: Option<String>,
@@ -148,10 +190,17 @@ impl Act {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewAct {
     pub integration: String,
+    /// The kind of integration it is for: its delivery is the one of its kind and its action.
+    pub kind: String,
     /// An action the integration's type declares: `send`.
     pub action: String,
-    /// What names the request: `api:<actor>:<key>`, `rule:<rule>:<file>:<claim>`.
+    /// What names the request: `api:<actor>:<key>`, `bucket:<actor>:<hash>:<bucket>`,
+    /// `rule:<rule>:<file>:<claim>`.
     pub key: String,
+    /// What the caller asked and what it targets: the request's identity, hashed. What the
+    /// route merely saw (names, the values before the change) stays out of it, in `request`
+    /// alone. `None`: the request is its own identity.
+    pub ask: Option<Value>,
     /// What holds while the act is pending, sending or unknown ([`HOLDING`]):
     /// `send:<integration>:<path>:<flow>`.
     pub open_key: Option<String>,
@@ -212,6 +261,38 @@ pub enum ConfirmBy {
         every: Duration,
         window: Duration,
     },
+    /// Its answer: a 2xx confirms it at once. One without a clear answer is read as
+    /// [`ConfirmBy::Read`] reads.
+    AnswerOrRead {
+        first: Duration,
+        every: Duration,
+        window: Duration,
+    },
+}
+
+impl ConfirmBy {
+    /// A 2xx confirms the act at once.
+    pub fn by_answer(&self) -> bool {
+        !matches!(self, ConfirmBy::Read { .. })
+    }
+
+    /// The reads of an act: the first wait, the wait after it and the window. `None` for an act
+    /// its answer alone confirms.
+    pub fn reads(&self) -> Option<(Duration, Duration, Duration)> {
+        match *self {
+            ConfirmBy::Answer => None,
+            ConfirmBy::Read {
+                first,
+                every,
+                window,
+            }
+            | ConfirmBy::AnswerOrRead {
+                first,
+                every,
+                window,
+            } => Some((first, every, window)),
+        }
+    }
 }
 
 /// Whether an act a read proved absent is sent again.
@@ -223,11 +304,22 @@ pub enum Resend {
     WhenAbsent,
 }
 
-/// How one action's acts are confirmed and whether they are sent again.
+/// How long an act holds its open key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Until it is confirmed, failed or cancelled.
+    UntilSettled,
+    /// Until its 2xx: the service refuses a repeat itself.
+    UntilAnswered,
+}
+
+/// How one action's acts are confirmed, whether they are sent again and how long they hold their
+/// open key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
     pub confirm: ConfirmBy,
     pub resend: Resend,
+    pub hold: Hold,
 }
 
 /// What a send's answer said.
@@ -241,8 +333,12 @@ pub enum Delivered {
         class: String,
         result: Option<Value>,
     },
-    /// No clear answer: it may have taken place.
-    Unknown { error: String },
+    /// No clear answer: it may have taken place. `result` keeps what it is known to have done:
+    /// the steps of a change taken before the call that got no answer.
+    Unknown {
+        error: String,
+        result: Option<Value>,
+    },
 }
 
 /// What a read found.
@@ -254,6 +350,11 @@ pub enum Confirmation {
     NotYet,
     /// It did not take place.
     Absent,
+    /// The read saw it, other than asked: absent, in these words (`Stopped at 3`). An act that
+    /// fails at its last read fails in them.
+    Differs(String),
+    /// The service said no, in its words: it fails at once. It is never sent again.
+    Failed(String),
 }
 
 /// Why an act may not go out now. It fails before anything is sent.
@@ -295,6 +396,12 @@ pub trait Deliver: Send + Sync + 'static {
         Map::new()
     }
 
+    /// Why an act a read proved absent at its last read did not take place: its error when it
+    /// fails then, a label such as `Not in queue`.
+    fn not_done(&self, _act: &Act) -> String {
+        "Not done".to_string()
+    }
+
     /// A change of its state, in the transaction that makes it.
     async fn changed(&self, _tx: &mut JournalTx, _act: &Act) -> Result<(), sqlx::Error> {
         Ok(())
@@ -306,7 +413,8 @@ pub trait Deliver: Send + Sync + 'static {
 pub struct Outbox {
     pool: PgPool,
     journal: Journal,
-    by_action: BTreeMap<String, Arc<dyn Deliver>>,
+    /// The delivery of each kind of integration and action.
+    by_kind: BTreeMap<(String, String), Arc<dyn Deliver>>,
 }
 
 /// A key of an act asked for with the caller's own key (an `Idempotency-Key` header).
@@ -315,11 +423,79 @@ pub fn api_key(actor: &str, given: &str) -> String {
 }
 
 /// A key of an act asked for without the caller's key: the request's hash and its 5 min bucket.
+/// An act of it that failed or was cancelled answers no repeat: the repeat is a new act.
 pub fn bucket_key(actor: &str, hash: &str, at: DateTime<Utc>) -> String {
     format!(
-        "api:{actor}:{hash}:{}",
+        "{BUCKET}{actor}:{hash}:{}",
         at.timestamp().div_euclid(BUCKET_SECS)
     )
+}
+
+/// What a bucket's key starts with.
+const BUCKET: &str = "bucket:";
+
+/// A service's own words fit for a surface: one line, no control character, [`SAID_MAX`]
+/// characters at most. `None` when nothing is left.
+pub fn said(text: &str) -> Option<String> {
+    let line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= SAID_MAX {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(SAID_MAX - 1).collect();
+    Some(format!("{}\u{2026}", cut.trim_end()))
+}
+
+/// Why an act failed, in a word or two, for every surface (the Jobs page, the attention list,
+/// the journal, a notification): a refusal in the service's own words, Singularr's words for an
+/// act a read proved absent, one short sentence for every other class. A connection's error stays
+/// on the act: it may name a host, a status or a path.
+pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
+    let own = || error.and_then(said);
+    // An act without a class is open: its error is Singularr's (`No clear answer`).
+    let Some(class) = class else {
+        return own().unwrap_or_else(|| "Failed".to_string());
+    };
+    let word = match class {
+        ABSENT => return own().unwrap_or_else(|| "Not done".to_string()),
+        // A service's refusal: the bridge's words of it too.
+        REFUSED | "failed" => return own().unwrap_or_else(|| "Refused".to_string()),
+        "not_found" => return own().unwrap_or_else(|| "Not found".to_string()),
+        "already_staged" => return own().unwrap_or_else(|| "Already staged".to_string()),
+        "unauthorized" => return own().unwrap_or_else(|| "Unauthorized".to_string()),
+        ACCESS => "Read-only",
+        UNAVAILABLE => "Not configured",
+        STRANDED => "Never sent",
+        BY_HAND => "Marked not sent",
+        DONE_BY_HAND => "Marked done",
+        CANCELLED => "Cancelled",
+        UNRECORDED => "No answer recorded",
+        UNSEEN => "Not seen",
+        "sync_off" => "Sync off",
+        "not_offered" => "Not supported",
+        "unreachable" => "No connection",
+        "moved_on" => "Worker moved on",
+        "gone" => "Node gone",
+        "not_owned" => "Not Singularr's",
+        "outside" => "Outside the library",
+        "open_run" => "Run open",
+        "in_use" => "Flow in use",
+        "no_library" => "No such library",
+        "stopped" => "Apply stopped",
+        "recorded" => "Already recorded",
+        "flows_own" => "Singularr's own",
+        "error" => "Not sent",
+        _ => "Failed",
+    };
+    word.to_string()
 }
 
 /// A value with every object's keys in order.
@@ -347,10 +523,11 @@ fn next_read(first: Duration, every: Duration, read: u32) -> Duration {
     first.saturating_add(every.saturating_mul((1u32 << read.min(20)) - 1))
 }
 
-/// An act's line on the Jobs page.
+/// An act's line on the Jobs page: why it failed in [`reason`]'s words, never a raw error.
 fn line(act: &Act) -> String {
-    match (act.state.as_str(), act.error.as_deref()) {
-        (FAILED, Some(why)) => format!("Failed: {why}"),
+    match (act.state.as_str(), act.error_class.as_deref()) {
+        (FAILED, class) => format!("Failed: {}", reason(class, act.error.as_deref())),
+        (CONFIRMED, Some(DONE_BY_HAND)) => "Marked done".to_string(),
         (UNKNOWN, _) => "Unconfirmed".to_string(),
         (state, _) => {
             let mut c = state.chars();
@@ -399,37 +576,46 @@ pub async fn act(pool: &PgPool, id: i64) -> Result<Option<Act>, sqlx::Error> {
     store::get(pool, id).await
 }
 
+/// An act its jobs still work on: a send or a read of it is queued or running. An unknown one
+/// may yet settle by itself.
+pub async fn checking(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    store::worked_on(pool, id).await
+}
+
 impl Outbox {
     /// The outbox of a process. It has no delivery yet.
     pub fn new(pool: PgPool, journal: Journal) -> Outbox {
         Outbox {
             pool,
             journal,
-            by_action: BTreeMap::new(),
+            by_kind: BTreeMap::new(),
         }
     }
 
-    /// The delivery of one action's acts.
-    pub fn deliver(mut self, action: &str, delivery: Arc<dyn Deliver>) -> Outbox {
-        self.by_action.insert(action.to_string(), delivery);
+    /// The delivery of one action's acts to one kind of integration.
+    pub fn deliver(mut self, kind: &str, action: &str, delivery: Arc<dyn Deliver>) -> Outbox {
+        self.by_kind
+            .insert((kind.to_string(), action.to_string()), delivery);
         self
     }
 
-    /// The process delivers acts of this action.
-    pub fn delivers(&self, action: &str) -> bool {
-        self.by_action.contains_key(action)
+    /// The process delivers acts of this action to this kind of integration.
+    pub fn delivers(&self, kind: &str, action: &str) -> bool {
+        self.by_kind
+            .contains_key(&(kind.to_string(), action.to_string()))
     }
 
-    fn of(&self, action: &str) -> Option<Arc<dyn Deliver>> {
-        self.by_action.get(action).cloned()
+    /// The delivery of an act: the one of its kind and its action.
+    fn of(&self, act: &Act) -> Option<Arc<dyn Deliver>> {
+        self.by_kind
+            .get(&(act.kind.clone(), act.action.clone()))
+            .cloned()
     }
 
     /// The words of an act: what it is about, from its action's delivery. None for an action this
     /// process delivers no act of.
     pub fn words(&self, act: &Act) -> Map<String, Value> {
-        self.of(&act.action)
-            .map(|d| d.words(act))
-            .unwrap_or_default()
+        self.of(act).map(|d| d.words(act)).unwrap_or_default()
     }
 
     /// An event of an act's change, about the act's subject when it has one.
@@ -455,10 +641,24 @@ impl Outbox {
     /// Enqueue an act in the caller's transaction: the row, the job of its send, the wake-up and
     /// the `act_requested` event. A key taken by an act of the same request is that act. One
     /// taken by an act of another request is refused. An open key another act holds is that act.
-    pub async fn enqueue(&self, tx: &mut JournalTx, new: NewAct) -> Result<Enqueued, EnqueueError> {
-        let hash = request_hash(&new.integration, &new.action, &new.request);
+    pub async fn enqueue(
+        &self,
+        tx: &mut JournalTx,
+        mut new: NewAct,
+    ) -> Result<Enqueued, EnqueueError> {
+        let hash = request_hash(
+            &new.integration,
+            &new.action,
+            new.ask.as_ref().unwrap_or(&new.request),
+        );
         // The act that holds the open key may settle between the insert and the read: once more.
-        for _ in 0..3 {
+        // A bucket's act that failed or was cancelled hands its key on (`<key>:1`, `<key>:2`):
+        // once more each time, [`BUCKET_FAILS`] acts at most. Then the last failure answers.
+        let base = new.key.clone();
+        let mut hops = 0;
+        let mut tries = 0;
+        while tries < 3 {
+            tries += 1;
             if let Some(act) = store::insert(tx.conn(), &new, &hash).await? {
                 store::queue_send(tx.conn(), &act, 1).await?;
                 tx.append_one(self.event(ACT_REQUESTED, &act, &act.actor))
@@ -466,6 +666,15 @@ impl Outbox {
                 return Ok(Enqueued::New(act));
             }
             if let Some(act) = store::by_key(tx.conn(), &new.key).await? {
+                if new.key.starts_with(BUCKET)
+                    && (act.state == FAILED || act.state == CANCELLED)
+                    && hops + 1 < BUCKET_FAILS
+                {
+                    hops += 1;
+                    new.key = format!("{base}:{hops}");
+                    tries -= 1;
+                    continue;
+                }
                 return if act.request_hash == hash {
                     Ok(Enqueued::Same(act))
                 } else {
@@ -497,7 +706,7 @@ impl Outbox {
     }
 
     async fn deliver_now(&self, act: Act) -> Result<String, String> {
-        let Some(d) = self.of(&act.action) else {
+        let Some(d) = self.of(&act) else {
             return self
                 .refuse(&act, "No delivery for this action", UNAVAILABLE)
                 .await;
@@ -513,7 +722,7 @@ impl Outbox {
         let plan = d.plan(&taken);
         let (to, result, error, class) = match delivered {
             Delivered::Answered(v) => {
-                let to = if plan.confirm == ConfirmBy::Answer {
+                let to = if plan.confirm.by_answer() {
                     CONFIRMED
                 } else {
                     SENT
@@ -525,7 +734,9 @@ impl Outbox {
                 class,
                 result,
             } => (FAILED, result, Some(error), Some(class)),
-            Delivered::Unknown { error } => (UNKNOWN, None, Some(error), Some(UNKNOWN.to_string())),
+            Delivered::Unknown { error, result } => {
+                (UNKNOWN, result, Some(error), Some(UNKNOWN.to_string()))
+            }
         };
         let mut tx = self.journal.begin(&self.pool).await.map_err(db)?;
         let moved = store::moved(
@@ -537,6 +748,11 @@ impl Outbox {
                 result: result.as_ref(),
                 error: error.as_deref(),
                 class: class.as_deref(),
+                // A service that refuses a repeat itself holds the act now: its key is free. An
+                // act sent again when absent keeps it: a resend meets no newer act.
+                free_key: to == SENT
+                    && plan.hold == Hold::UntilAnswered
+                    && plan.resend == Resend::Never,
             },
         )
         .await
@@ -576,6 +792,7 @@ impl Outbox {
                 result: None,
                 error: Some(why),
                 class: Some(class),
+                free_key: false,
             },
         )
         .await
@@ -586,7 +803,7 @@ impl Outbox {
         tx.append_one(self.event(ACT_FAILED, &after, &after.actor))
             .await
             .map_err(db)?;
-        if let Some(d) = self.of(&after.action) {
+        if let Some(d) = self.of(&after) {
             d.changed(&mut tx, &after).await.map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
@@ -607,6 +824,7 @@ impl Outbox {
                 result: None,
                 error: Some("No answer recorded"),
                 class: Some(UNRECORDED),
+                free_key: false,
             },
         )
         .await
@@ -617,7 +835,7 @@ impl Outbox {
         tx.append_one(self.event(ACT_UNKNOWN, &after, &after.actor))
             .await
             .map_err(db)?;
-        if let Some(d) = self.of(&after.action) {
+        if let Some(d) = self.of(&after) {
             first_read(tx.conn(), &after, &d.plan(&after))
                 .await
                 .map_err(db)?;
@@ -627,8 +845,21 @@ impl Outbox {
         Ok("Unconfirmed: no answer recorded".to_string())
     }
 
-    /// The work of a read's job: the `read`th read after the act's `send`th send.
+    /// The work of a read's job: the `read`th read after the act's `send`th send, its waits
+    /// counted from the send's start.
     pub async fn confirm(&self, id: i64, send: i32, read: u32) -> Result<String, String> {
+        self.confirm_from(id, send, read, None).await
+    }
+
+    /// [`Outbox::confirm`] with its waits counted from `base`: the end of the send, as the read's
+    /// job carries it. `None`: from the send's start.
+    pub async fn confirm_from(
+        &self,
+        id: i64,
+        send: i32,
+        read: u32,
+        base: Option<DateTime<Utc>>,
+    ) -> Result<String, String> {
         let Some(act) = store::get(&self.pool, id).await.map_err(db)? else {
             return Ok("No such act".to_string());
         };
@@ -638,16 +869,11 @@ impl Outbox {
         if act.attempts != send {
             return Ok("A later send has reads of its own".to_string());
         }
-        let Some(d) = self.of(&act.action) else {
+        let Some(d) = self.of(&act) else {
             return Ok("No delivery for this action".to_string());
         };
         let plan = d.plan(&act);
-        let ConfirmBy::Read {
-            first,
-            every,
-            window,
-        } = plan.confirm
-        else {
+        let Some((first, every, window)) = plan.confirm.reads() else {
             return Ok("Confirmed by its answer".to_string());
         };
         let found = match d.confirm(&act).await {
@@ -657,13 +883,18 @@ impl Outbox {
                 Confirmation::NotYet
             }
         };
-        if let Confirmation::Done(value) = found {
-            return match self.found(id, value).await.map_err(db)? {
-                Some(after) => Ok(line(&after)),
-                None => Ok("Settled meanwhile".to_string()),
-            };
+        match found {
+            Confirmation::Done(value) => {
+                return match self.found(id, value).await.map_err(db)? {
+                    Some(after) => Ok(line(&after)),
+                    None => Ok("Settled meanwhile".to_string()),
+                };
+            }
+            // A clear no at a read: never sent again.
+            Confirmation::Failed(why) => return self.fail_open(&act, &d, &why, REFUSED).await,
+            _ => {}
         }
-        let since = act.sent_at.unwrap_or(act.created_at);
+        let since = base.unwrap_or(act.sent_at.unwrap_or(act.created_at));
         let elapsed = (Utc::now() - since).to_std().unwrap_or_default();
         let next = next_read(first, every, read);
         if read < READS && next <= window {
@@ -674,17 +905,30 @@ impl Outbox {
                 send,
                 read + 1,
                 next.saturating_sub(elapsed),
+                since,
             )
             .await
             .map_err(db)?;
             tx.commit().await.map_err(db)?;
             return Ok(format!("Not seen yet: read {read} of {READS}"));
         }
+        // A read that cannot tell decides nothing: a sent act that holds its key is unknown now,
+        // its key held. An unknown one waits for the owner. A sent act without a key stays sent.
+        if found == Confirmation::NotYet && act.state == SENT && act.open_key.is_some() {
+            return self.unseen(&act, Some(&d)).await;
+        }
         match (found, plan.resend) {
             (Confirmation::Absent, Resend::WhenAbsent) if act.attempts < SENDS => {
                 self.again(&act, &d).await
             }
-            (Confirmation::Absent, _) => self.fail_open(&act, &d, "Not done", ABSENT).await,
+            (Confirmation::Absent, _) => {
+                let why = d.not_done(&act);
+                self.fail_open(&act, &d, &why, ABSENT).await
+            }
+            (Confirmation::Differs(_), Resend::WhenAbsent) if act.attempts < SENDS => {
+                self.again(&act, &d).await
+            }
+            (Confirmation::Differs(why), _) => self.fail_open(&act, &d, &why, ABSENT).await,
             _ => Ok(format!(
                 "Not seen after {read} reads: it stays {}",
                 act.state
@@ -693,11 +937,10 @@ impl Outbox {
     }
 
     /// An act a read proved absent at its last read, of an action sent again when absent: pending
-    /// again, its next send queued. A sent act holds its open key no more: a newer act that took it
-    /// stands for this one. This one fails then ([`SUPERSEDED`]).
+    /// again, its next send queued. It held its open key all along: no newer act took it.
     async fn again(&self, act: &Act, d: &Arc<dyn Deliver>) -> Result<String, String> {
         let mut tx = self.journal.begin(&self.pool).await.map_err(db)?;
-        let moved = match store::moved(
+        let moved = store::moved(
             tx.conn(),
             act.id,
             &[SENT, UNKNOWN],
@@ -705,14 +948,7 @@ impl Outbox {
             Move::default(),
         )
         .await
-        {
-            Ok(moved) => moved,
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                drop(tx);
-                return self.fail_open(act, d, "Superseded", SUPERSEDED).await;
-            }
-            Err(e) => return Err(db(e)),
-        };
+        .map_err(db)?;
         let Some(after) = moved else {
             return Ok("Settled meanwhile".to_string());
         };
@@ -725,6 +961,60 @@ impl Outbox {
         d.changed(&mut tx, &after).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok("Absent: sent again".to_string())
+    }
+
+    /// A sent act that holds its key, unknown now: its last read did not see it. The sweep makes
+    /// one unknown too when no job of its own will move it. Its key holds. It needs the owner's
+    /// look.
+    async fn unseen(&self, act: &Act, d: Option<&Arc<dyn Deliver>>) -> Result<String, String> {
+        let mut tx = self.journal.begin(&self.pool).await.map_err(db)?;
+        let moved = store::moved(
+            tx.conn(),
+            act.id,
+            &[SENT],
+            UNKNOWN,
+            Move {
+                result: None,
+                error: Some("Not seen"),
+                class: Some(UNSEEN),
+                free_key: false,
+            },
+        )
+        .await
+        .map_err(db)?;
+        let Some(after) = moved else {
+            return Ok("Settled meanwhile".to_string());
+        };
+        tx.append_one(self.event(ACT_UNKNOWN, &after, &after.actor))
+            .await
+            .map_err(db)?;
+        if let Some(d) = d {
+            d.changed(&mut tx, &after).await.map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok("Unconfirmed: not seen".to_string())
+    }
+
+    /// Settle the open acts no job of their own will move: unchanged for `after`, without a
+    /// queued or running send or read. A pending one fails before anything went out. A sending
+    /// one has no answer recorded: unknown. A sent one that holds its key is unknown, its key
+    /// held. `limit` acts at most. How many it settled.
+    pub async fn sweep(&self, after: Duration, limit: i64) -> Result<u64, String> {
+        let left = store::stranded(&self.pool, after, limit)
+            .await
+            .map_err(db)?;
+        let mut settled = 0;
+        for act in left {
+            let d = self.of(&act);
+            let line = match act.state.as_str() {
+                PENDING => self.refuse(&act, "Never sent", STRANDED).await?,
+                SENDING => self.lost(&act).await?,
+                _ => self.unseen(&act, d.as_ref()).await?,
+            };
+            tracing::warn!(target: "singularr::outbox", act = act.id, state = %act.state, line = %line, "an open act without a job of its own was settled");
+            settled += 1;
+        }
+        Ok(settled)
     }
 
     /// An act a read proved absent at its last read: failed. `why` and `class` say why.
@@ -745,6 +1035,7 @@ impl Outbox {
                 result: None,
                 error: Some(why),
                 class: Some(class),
+                free_key: false,
             },
         )
         .await
@@ -783,6 +1074,7 @@ impl Outbox {
                 result: Some(&result),
                 error: None,
                 class: None,
+                free_key: false,
             },
         )
         .await?;
@@ -791,7 +1083,7 @@ impl Outbox {
         };
         tx.append_one(self.event(ACT_CONFIRMED, &after, &after.actor))
             .await?;
-        if let Some(d) = self.of(&after.action) {
+        if let Some(d) = self.of(&after) {
             d.changed(&mut tx, &after).await?;
         }
         tx.commit().await?;
@@ -810,6 +1102,7 @@ impl Outbox {
                 result: None,
                 error: Some("Cancelled"),
                 class: Some(CANCELLED),
+                free_key: false,
             },
         )
         .await?;
@@ -819,7 +1112,46 @@ impl Outbox {
         store::cancel_sends(tx.conn(), id).await?;
         tx.append_one(self.event(ACT_CANCELLED, &after, actor))
             .await?;
-        if let Some(d) = self.of(&after.action) {
+        if let Some(d) = self.of(&after) {
+            d.changed(&mut tx, &after).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(after))
+    }
+
+    /// Settle an unknown act by hand as done: the owner's word that the service took it. It is
+    /// confirmed (class [`DONE_BY_HAND`]), its key is free and its delivery hears of it like of
+    /// any confirmation. The event names the owner. `None` when it is not unknown.
+    pub async fn done_by_hand(&self, id: i64, actor: &str) -> Result<Option<Act>, sqlx::Error> {
+        let mut tx = self.journal.begin(&self.pool).await?;
+        let Some(act) = store::get(tx.conn(), id).await? else {
+            return Ok(None);
+        };
+        let mut result = match act.result.clone() {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        result.insert("confirmed".to_string(), json!({"by": actor}));
+        let result = Value::Object(result);
+        let moved = store::moved(
+            tx.conn(),
+            id,
+            &[UNKNOWN],
+            CONFIRMED,
+            Move {
+                result: Some(&result),
+                error: None,
+                class: Some(DONE_BY_HAND),
+                free_key: false,
+            },
+        )
+        .await?;
+        let Some(after) = moved else {
+            return Ok(None);
+        };
+        tx.append_one(self.event(ACT_CONFIRMED, &after, actor))
+            .await?;
+        if let Some(d) = self.of(&after) {
             d.changed(&mut tx, &after).await?;
         }
         tx.commit().await?;
@@ -839,6 +1171,7 @@ impl Outbox {
                 result: None,
                 error: Some("Not sent"),
                 class: Some(BY_HAND),
+                free_key: false,
             },
         )
         .await?;
@@ -846,7 +1179,7 @@ impl Outbox {
             return Ok(None);
         };
         tx.append_one(self.event(ACT_FAILED, &after, actor)).await?;
-        if let Some(d) = self.of(&after.action) {
+        if let Some(d) = self.of(&after) {
             d.changed(&mut tx, &after).await?;
         }
         tx.commit().await?;
@@ -854,10 +1187,11 @@ impl Outbox {
     }
 }
 
-/// Queue the first read after a send, for an act confirmed by a read.
+/// Queue the first read after a send, for an act confirmed by a read. The reads count from now:
+/// the end of the send.
 async fn first_read(conn: &mut PgConnection, act: &Act, plan: &Plan) -> Result<(), sqlx::Error> {
-    if let ConfirmBy::Read { first, .. } = plan.confirm {
-        store::queue_read(conn, act, act.attempts, 1, first).await?;
+    if let Some((first, _, _)) = plan.confirm.reads() {
+        store::queue_read(conn, act, act.attempts, 1, first, Utc::now()).await?;
     }
     Ok(())
 }
@@ -891,6 +1225,20 @@ impl Handler for SendJob {
     }
 }
 
+/// `act.sweep`: the open acts no job of their own will move, settled ([`Outbox::sweep`]).
+pub struct SweepJob(pub Arc<Outbox>);
+
+#[async_trait]
+impl Handler for SweepJob {
+    async fn run(&self, _cx: Cx) -> Result<Done, Failed> {
+        self.0
+            .sweep(SWEEP_AFTER, SWEEP_MAX)
+            .await
+            .map(|n| Done::from(format!("Settled {n}")))
+            .map_err(Failed::from)
+    }
+}
+
 /// `act.confirm`: one read of an act ([`Outbox::confirm`]).
 pub struct ConfirmJob(pub Arc<Outbox>);
 
@@ -900,11 +1248,13 @@ impl Handler for ConfirmJob {
         let id = payload_number(&cx, "act").ok_or_else(|| Failed::from("the job names no act"))?;
         let send = payload_number(&cx, "send").unwrap_or(1);
         let read = payload_number(&cx, "read").unwrap_or(1);
+        let base = payload_number(&cx, "base").and_then(DateTime::<Utc>::from_timestamp_millis);
         self.0
-            .confirm(
+            .confirm_from(
                 id,
                 i32::try_from(send).unwrap_or(1),
                 u32::try_from(read).unwrap_or(1),
+                base,
             )
             .await
             .map(Done::from)

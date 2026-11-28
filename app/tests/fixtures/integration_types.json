@@ -209,7 +209,9 @@
         "Search for releases",
         "Grab a release",
         "Import a refused download",
-        "Remove a download"
+        "Remove a download",
+        "Import a processed file",
+        "Change a movie's profile and folder"
       ]
     },
     {
@@ -256,7 +258,8 @@
         "Search for releases",
         "Grab a release",
         "Import a refused download",
-        "Remove a download"
+        "Remove a download",
+        "Import a processed file"
       ]
     },
     {
@@ -559,7 +562,13 @@
         "Requeue a file",
         "Scan a library",
         "Switch folder watching",
-        "Assign a flow to a library"
+        "Assign a flow to a library",
+        "Write Singularr's flows",
+        "Write Singularr's libraries",
+        "Remove Singularr's flows",
+        "Remove Singularr's libraries",
+        "Queue files in Singularr's libraries",
+        "Clear file records in Singularr's libraries"
       ]
     },
     {

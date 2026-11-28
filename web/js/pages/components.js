@@ -124,7 +124,7 @@
         ${demo('Quality', html`<span class="cp-row cp-row--tight">${MQ.quality({ resolution: 2160, source: 'Remux', hdr: 'DV HDR10' })}${MQ.quality({ resolution: 1080, source: 'WEB-DL' })}</span>`, 'MQ.quality(file)')}
         ${demo('Ratings', MQ.ratings(rec?.ratings || lead?.ratings || { tmdb: { score: 7.6, votes: 32000 }, imdb: { score: 7.9 } }), 'MQ.ratings(ratings)')}
         ${demo('Meta line', MQ.metaline([html`<span class="mq-cert">${rec?.certification || 'PG-13'}</span>`, fmt.dur(rec?.runtime || 125), (rec?.genres || ['Drama']).slice(0, 2).join(', ')]), 'MQ.metaline(parts)')}
-        ${demo('Avatar and person', html`<span class="cp-row cp-row--tight">${MQ.avatar('Jordan Lee')}${MQ.avatar('Sam Patel', 'mq-avatar--sm')}${MQ.user({ name: 'Alex Rivera' })}</span>`, 'MQ.avatar, MQ.user')}
+        ${demo('Avatar and person', html`<span class="cp-row cp-row--tight">${MQ.avatar('Devon Lee')}${MQ.avatar('Sam Patel', 'mq-avatar--sm')}${MQ.user({ name: 'Alex Rivera' })}</span>`, 'MQ.avatar, MQ.user')}
         ${demo('Title cell', movies[0] ? MQ.titleCell(movies[0], `${movies[0].resolution || ''}p ${movies[0].source || ''}`) : '', 'MQ.titleCell(card, line)')}
         ${demo('Keys', html`<kbd>Ctrl</kbd> <kbd>K</kbd>`, 'kbd')}</div>`)}
 

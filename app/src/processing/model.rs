@@ -18,12 +18,36 @@ pub const STAGED: &str = "staged";
 pub const VERIFYING: &str = "verifying";
 /// The result is in the library.
 pub const IMPORTED: &str = "imported";
-/// A staged run a worker is on is shown as this. It is never stored.
+/// A staged run a worker is on is shown as this. A service's run never stores it; a run of the
+/// processing controller does, while a worker in Tdarr is on it.
 pub const WORKING: &str = "working";
+/// The processing controller's own states (`docs/processing-controller.md`, section 8): a run
+/// waits in Singularr's queue, is handed to Tdarr and waits there, a worker is on it, its output
+/// is handed back. It closes imported, placed, not needed, refused, failed or cancelled.
+pub const QUEUED: &str = "queued";
+pub const WAITING: &str = "waiting";
+pub const HANDING_BACK: &str = "handing_back";
+pub const PLACED: &str = "placed";
+pub const NOT_NEEDED: &str = "not_needed";
+pub const FAILED: &str = "failed";
+pub const REFUSED: &str = "refused";
+pub const CANCELLED: &str = "cancelled";
 /// The states a run is open in. Every other state is closed.
-pub const OPEN_STATES: [&str; 2] = [STAGED, VERIFYING];
+pub const OPEN_STATES: [&str; 6] = [STAGED, VERIFYING, QUEUED, WAITING, WORKING, HANDING_BACK];
 /// The states a closed run can be in.
-pub const CLOSED_STATES: [&str; 5] = [IMPORTED, "failed", "refused", "pruned", "superseded"];
+pub const CLOSED_STATES: [&str; 8] = [
+    IMPORTED,
+    FAILED,
+    REFUSED,
+    "pruned",
+    "superseded",
+    PLACED,
+    NOT_NEEDED,
+    CANCELLED,
+];
+/// A controller run's open states while Tdarr holds it: staged (handed or about to be), waiting
+/// in Tdarr's queue, a worker on it. These count against the queue's limits.
+pub const IN_TDARR: [&str; 3] = [STAGED, WAITING, WORKING];
 
 pub fn is_open(state: &str) -> bool {
     OPEN_STATES.contains(&state)
@@ -77,6 +101,51 @@ pub struct Run {
     pub episode: Option<i32>,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
+    /// A run of the processing controller's own (`super::runs`). The fields below are its alone.
+    #[sqlx(default)]
+    pub controller: bool,
+    /// The flow and the version it runs with, and its queue class (`hand`, `rule`, `batch`).
+    #[sqlx(default)]
+    pub flow_key: Option<String>,
+    /// The flow's name when the run started.
+    #[sqlx(default)]
+    pub flow_name: Option<String>,
+    #[sqlx(default)]
+    pub flow_version: Option<i32>,
+    #[sqlx(default)]
+    pub class: Option<String>,
+    /// `<queue root>/<flow key>/<run id>`, the queue root by its id, the Tdarr library.
+    #[sqlx(default)]
+    pub run_folder: Option<String>,
+    #[sqlx(default)]
+    pub root: Option<String>,
+    #[sqlx(default)]
+    pub library: Option<String>,
+    #[sqlx(default)]
+    pub requested_by: Option<String>,
+    /// When Tdarr first held a record of its file, and when it last held one or had a worker on
+    /// it.
+    #[sqlx(default)]
+    pub handed_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub seen_in_tdarr_at: Option<DateTime<Utc>>,
+    /// The step it failed at and the class of its failure; `detail` says why.
+    #[sqlx(default)]
+    pub failed_step: Option<i32>,
+    #[sqlx(default)]
+    pub failure: Option<String>,
+    /// The act on its way for it: an enqueue, a record removal or a cancel.
+    #[sqlx(default)]
+    pub act_id: Option<i64>,
+    #[sqlx(default)]
+    pub cancel_asked_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub folder_removed_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub record_removed_at: Option<DateTime<Utc>>,
+    /// A retry: Tdarr's record of the file is removed before the run is handed over again.
+    #[sqlx(default)]
+    pub record_first: bool,
 }
 
 impl Run {
@@ -108,6 +177,24 @@ impl Run {
             episode: link.episode,
             first_seen_at: seen,
             last_seen_at: seen,
+            controller: false,
+            flow_key: None,
+            flow_name: None,
+            flow_version: None,
+            class: None,
+            run_folder: None,
+            root: None,
+            library: None,
+            requested_by: None,
+            handed_at: None,
+            seen_in_tdarr_at: None,
+            failed_step: None,
+            failure: None,
+            act_id: None,
+            cancel_asked_at: None,
+            folder_removed_at: None,
+            record_removed_at: None,
+            record_first: false,
         }
     }
 
@@ -254,9 +341,11 @@ pub fn shown_state(run: &Run, worked_on: bool) -> &str {
     }
 }
 
-/// Stuck: open, started longer ago than `after`, and no worker on it.
+/// Stuck: open, started longer ago than `after`, and no worker on it. A run of the controller's is
+/// never stuck this way: one Tdarr no longer holds with no worker on it past the setting fails as
+/// lost (`super::runs`).
 pub fn is_stuck(run: &Run, worked_on: bool, now: DateTime<Utc>, after: Duration) -> bool {
-    run.is_open() && !worked_on && now - run.created_at > after
+    !run.controller && run.is_open() && !worked_on && now - run.created_at > after
 }
 
 /// The bytes an imported run saved: its source's size less its result's. `None` unless it was
@@ -353,9 +442,11 @@ impl StateFilter {
             "open" => StateFilter::Open,
             "closed" => StateFilter::Closed,
             "working" => StateFilter::Working,
-            "staged" => StateFilter::Waiting,
+            "staged" | "waiting" => StateFilter::Waiting,
             "stuck" => StateFilter::Stuck,
-            s if s == VERIFYING || CLOSED_STATES.contains(&s) => StateFilter::Is(s.to_string()),
+            s if [VERIFYING, QUEUED, HANDING_BACK].contains(&s) || CLOSED_STATES.contains(&s) => {
+                StateFilter::Is(s.to_string())
+            }
             _ => return None,
         })
     }
@@ -477,7 +568,14 @@ mod tests {
             assert!(!is_open(state));
             assert!(!is_stuck(&listed(state, None), false, late, six_hours));
         }
-        assert!(is_open(STAGED) && is_open(VERIFYING) && !is_open(WORKING));
+        // A controller run stores the states it is in while it waits and works; none is stuck.
+        assert!(is_open(STAGED) && is_open(VERIFYING) && is_open(WORKING));
+        for state in [QUEUED, WAITING, HANDING_BACK] {
+            assert!(is_open(state));
+        }
+        let mut ours = listed(QUEUED, None);
+        ours.controller = true;
+        assert!(!is_stuck(&ours, false, late, six_hours));
     }
 
     #[test]

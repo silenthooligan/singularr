@@ -8,9 +8,10 @@ Notes from the parser, policy and corpus work on branch `core` (22 Nov 2026). Th
 cargo test -p singularr-core
 cargo clippy -p singularr-core --all-targets -- -D warnings
 cargo fmt --all -- --check
-cargo build -p singularr-core --target wasm32-unknown-unknown
+cargo build -p singularr-core --target wasm32-unknown-unknown   # a step of tools/gate.sh
 cargo run -p singularr-core --example corpus_report        # rewrites docs/corpus-report.md, a few minutes in a debug build
 cargo run -p singularr-core --example parse_name -- "Cam.2018.1080p.NF.WEB-DL.DDP5.1.x264-NTG"
+cargo run -p singularr-core --example guide_sample        # rewrites web/data/guides.json and its reduced copy; --check compares
 ```
 
 `corpus_report --dump <dir>` also writes every disagreement as TSV (`parse.tsv`, `scores.tsv`, `replay.tsv`).
@@ -75,6 +76,60 @@ cargo run -p singularr-core --example parse_name -- "Cam.2018.1080p.NF.WEB-DL.DD
 - `policy::decide_edition`: a lane holds one copy per wanted edition; the candidate is compared with the held copy of its own edition through `decide`, so protections still apply. A candidate of an edition the title does not want is held with that reason. `wanted = None` means the editions held. The open matte protection in `rules/policy.toml` stays, and `decide` keeps honoring it; `open_matte_is_kept_by_the_edition_rule_alone` shows the edition rule gives the same answer without it.
 - `naming::LibraryNaming`: Plex `{edition-Label}` after the ids, Jellyfin ` - Label` after the year. `parse_library_name` reads the Jellyfin form back when the label reads as an edition.
 - Corpus (docs/corpus-report.md, Editions): 600 of 4,409 movie files carry an edition (596 Radarr, 4 Radarr Jellyfin); Singularr's reading of the name alone agrees with Radarr's field on 4,324 of 4,409 files (98.1%).
+
+## Guide data
+
+`guide` reads the files of a guide repository in the TRaSH layout: `metadata.json`, one folder per kind of file and per manager, a folder of descriptions. It fetches nothing and stores nothing. The server's catalog job does both and answers a page from what these readers give. Every text of a guide is data from outside: no path, key, name or size in it is trusted.
+
+The copy and its tests:
+
+- `third_party/trash-guides` is a copy of those files at one commit. Its `SOURCE.txt` names the commit and the two addresses the copy came from. `tests/guide_snapshot.rs` reads every file of it. Every count in that test is a count of the copy and moves with a newer copy.
+- `hostile.rs` holds what the readers do with a repository that is broken or hostile, case by case: files built to be slow, a `metadata.json` that changes, markup put together to pass the reducer, characters nobody sees, file names outside the alphabet, files over a limit. Each of its tests fails when the fix it holds is taken out, in an optimized build too.
+
+Files and keys:
+
+- A reader asks an object for every key it knows. A key nobody asked for refuses the file by its name (`Unknown field: specifications[0].weight`). A key of the managers that this build cannot read may change what the item means. Two keys at the top of a file are excepted. `$schema` is skipped. A key that starts `trash_` is the guide's own note: it is noted as unread and the file still reads. The snapshot test asserts that no file has an unread key. A newer copy then shows a new key by its name.
+- Unread keys are text from outside (`UnreadKeys`). A key is kept by name only if it keeps the rule of keys. Eight names are kept at most, for one file and for a whole catalog. Every other one is counted.
+- A key is 1 to 64 characters of `A-Z a-z 0-9 . _ -`. A file that carries a `trash_id` that reads is keyed by it. Every other file is keyed by the token of its path (`path_key`): `~` and twenty hexadecimal digits of the SHA-1 of the whole path. A kind without a `trash_id`, a file that is no JSON, a file whose name is not read: each has such a key. A key is one plain segment of an address either way. No key of a guide can equal a token.
+- A file that does not read stays in the catalog under its key, beside its path and a name: its own where that reads, else its file name. The readers take bytes: a file that is no UTF-8 text, or holds a NUL, is refused by that name.
+- A reason opens with its words: a few, the first with a capital, none of them a place in the file. A place or a value follows a colon (`Missing field: trash_id`, `Not UTF-8 text`). A page shows the words (`Problem::words`). The rest is the detail behind them (`Problem::detail`). A reason is one line of 160 bytes at most without a control character (`Problem::new`): it can quote a key of the file. A test reads the readers' own source and holds every reason to the form.
+- The reader's JSON value (`guide::json`) keeps the order of an object's keys and refuses a key written twice. `formatItems`, the naming schemes and the profile groups are ordered data. `serde_json::Value` keeps the order only under a feature that changes the key order of every JSON value in the workspace.
+- `trash_scores` is walked once (`Fields::ints_opt`). A test counts the lookups by name of one read: they do not grow with the number of score sets.
+
+Names, patterns and what is shown:
+
+- A name, a label, the name of a score set, of a scheme, of a quality has 1 to 200 characters without its outer spaces (`item::name_rule`). It shows something: at least one character that is no space. It holds no control character (`is_control`: C0, DEL, C1, the bidirectional overrides and isolates, the two line separators) and no other character nobody sees (`is_unseen`: the characters of no width, the marks of direction, the soft hyphen, the fillers, the tag characters). The two joiners stay (`is_joiner`): Persian, the Indic scripts and emoji are written with them.
+- A template or an address has 1 to 4,096 characters and no control character. Whether a page may open an address is another rule (`text::is_link`).
+- A pattern is kept as written, 4,096 characters at most. It may hold a backspace and no other control character: `anime-web-tier-05.json` of both managers writes a backspace where a word boundary was meant (one backslash in JSON). A NUL written as a JSON escape would be such a character. No saved model holds one.
+- `text::escaped` shows a pattern with every character nobody sees written out as the escape a .NET pattern reads as that same character: a backslash, `u` and four hexadecimal digits. A backspace never shows as a backslash and `b`: that reads as the edge of a word. A backslash that only made such a character a literal one is left out. `text::visible` writes the same characters out in a path and leaves its backslashes.
+- `tables` names the managers' numbers. A reader checks no number against its table. A number without a name is shown as a number. A test pins every number beside its name.
+
+The layout and its limits:
+
+- A path segment of a file to read is 1 to 128 characters of `A-Z a-z 0-9 . _ -`. `metadata.json` may name `docs/json/<a>/<b>` alone: a folder, or one `.json` file.
+- `metadata.json` decides which files a catalog has. Its entry in the listing is checked before it is fetched (`layout::metadata_file`): once, a blob id, 64 KiB at most. A file that names no path is refused. A path it names that the listing lacks refuses the listing.
+- A key of `metadata.json` this build does not know is noted and what it names is left unread (`Metadata::unknown`): an app, a kind of an app, a key at the top. A new section of the guide stops no pass. The other direction is the refusal: `Catalog::dropped_by` names each kind a catalog has items of that a newer `metadata.json` no longer names.
+- `layout::wanted` picks the files and checks the limits of the whole on the listing: 4,000 readings, 32 MiB in all. A file read as two kinds counts twice and is fetched once (`Wanted::to_fetch`). The copy has 904 files, 28,040 bytes in the largest, 1,319,896 in all.
+- One file of a named folder that is not read is one `layout::Unread` with its reason. The other files are read. A name outside the letters this build takes or too long, an ending written another way (`X.JSON`), a file over 512 KiB: an item's file and a description alike. Its path is kept whole. A page shows it with each character nobody sees written out, 1,024 characters at most (`Unread::shown`). A license over the limit of one file is left out.
+- A custom format's description is looked for under `<name>-<app>.md` first, then under `<name>.md` (`layout::description_paths`). 221 of 242 Radarr formats and 223 of 235 Sonarr formats have one.
+
+Description text:
+
+- `text::plain` drops the markup it knows and renders nothing. The result is `text::Plain`: text from outside, to be escaped where it is drawn. It is no sanitizer: a tag never closed stays text. Every description goes through it as it is read: a description file and the `trash_description` of a format, a group or a profile, a note of the conflicts.
+- Tags, comments, includes, statements, macros and attribute lists go over the whole text, round after round, until a round changes nothing: eight rounds at most (`ROUNDS`). The text is stripped twice, before its markdown is read and after it: a mark is followed through sixteen rounds. One nested deeper stays in the text.
+- The entities are decoded once, last, after every tag is gone. Nothing reads what they wrote. An author who wrote a tag by its entities gets that tag as text. No depth of nesting makes a tag that is then taken for markup. A number of a control character writes nothing.
+- The title of an admonition stays as a line. A head without a title in quotes leaves its own words (`!!! warning` leaves `Warning`). A macro of the guide's site that asks for a format's name is replaced by the file's name (`{{ radarr['cf']['sdr']['name'] }}` gives `sdr`). Any other macro is dropped. A line that would end in the place of such a macro is dropped whole. An image leaves nothing. An asterisk marks emphasis only around words (`*.mkv` and `2*3*4` stay). The include mark of the guide's site counts at the start of a line or after a space (`5-8<-10` stays).
+- A title and the line under a name have 200 characters at most (`text::LINE_MAX`). A longer one is cut after a whole word and ends in an ellipsis.
+- A format's row carries `text::summary`: the first sentence of its description. A first line that ends with a colon takes the first item of the list under it (`Groups that: Have built a strong reputation ...`). 19 formats of the copy open that way. A text that opens with the head of an admonition without a title has its first sentence in the body under that head.
+- `text::is_link` decides whether a page may open an address of the guide: `https` on github.com, trash-guides.info or regex101.com, no user, no port, no quote or angle bracket. Any other address is shown as text.
+
+The catalog and what a page asks:
+
+- `catalog` holds the items of one revision by app, kind and key. It answers what a page asks across files: the groups that hold a format, the profiles that use it (by their own file, or through a group that names them), its description, what it excludes. Of two files that carry one key the first by path is kept. `twice` names the other.
+- `view` holds the rows and the items the server's routes answer. They are serialized as they are. `view::Tables` computes the rows of every table and the summary once for a catalog: a row of a format looks through every group and every profile. A row and an item carry the file's path, the reason of a refused file in its words and the detail behind them.
+- The link to an item's file is built from its path with each segment percent-encoded. No link is built for a path that cannot be one: a backslash or a character nobody sees in it, a path cut for showing, an address `text::is_link` refuses.
+- The example `guide_sample` writes the Guides tab's sample (`web/data/guides.json`) and its reduced copy (`app/tests/fixtures/contract_guides.json`) from the copy through `view`. Run it after a change to `view` or to the copy.
+- The blob id comes from the `sha1` crate. The lock file held it before through sqlx. The core builds for `wasm32-unknown-unknown`: `tools/gate.sh` builds it.
 
 ## Open items
 

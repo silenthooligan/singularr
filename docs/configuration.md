@@ -47,8 +47,10 @@ keys from Settings, API, sent as `Authorization: Bearer <key>`. The scopes are `
 ## Integrations
 
 Each action of an integration is read only until the owner grants it write access in Settings,
-Integrations. Each integration sends only the calls its adapter declares. No adapter declares a call that deletes or edits a title or
-its files, shuts down or restarts a service, or changes a service's settings.
+Integrations. Each integration sends only the calls its adapter declares. No adapter declares a call that deletes a title or its
+files, shuts down or restarts a service, or changes a service's settings. The one change to a title is Radarr's `edit`: a movie's
+quality profile and root folder, after the import of a processed file. In Tdarr, Singularr writes and removes only its own flows
+and libraries, whose ids begin with `singularr-`.
 
 | Setting | Meaning |
 |---|---|
@@ -56,8 +58,9 @@ its files, shuts down or restarts a service, or changes a service's settings.
 | `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, plays, music, sessions, users and images. The key is an API key from the server's dashboard. Read only |
 | `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way as Jellyfin. Read only. Not tried against a real Emby server yet: its tests read answers made from Emby's API reference |
 | `JELLYFIN_WEB_URL`, `EMBY_WEB_URL` | where people open the server's web app, for the links to its items, when that is not the address Singularr reads it at. Default: the server's address |
-| `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download |
-| `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the same as Radarr |
+| `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
+| `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file, change a movie's profile and folder |
+| `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the same as Radarr without the change of a title |
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASS` | qBittorrent (id `qbittorrent`). Without a user and password Singularr does not sign in |
 | `TRANSMISSION_URL`, `TRANSMISSION_USER`, `TRANSMISSION_PASS` | Transmission (id `transmission`): its torrents through its RPC. The user and password are needed only when its RPC asks for them |
 | `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
@@ -65,7 +68,7 @@ its files, shuts down or restarts a service, or changes a service's settings.
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
 | `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`): requests and their accounts |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
-| `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, and a library's flow |
+| `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | listed as an integration. Not read yet |
 | `<TYPE>_ACCESS` | `read`, `act` (every action of that integration) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
@@ -73,8 +76,9 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 
 | Type | Actions |
 |---|---|
-| Radarr, Sonarr | `search` Search for releases, `grab` Grab a release, `import` Import a refused download, `remove` Remove a download |
-| Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library |
+| Radarr, Sonarr | `search` Search for releases, `grab` Grab a release, `import` Import a refused download, `remove` Remove a download, `import-file` Import a processed file |
+| Radarr | `edit` Change a movie's profile and folder |
+| Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
 
 Every other type has no action. Its access is `read` whatever is set.
@@ -137,6 +141,30 @@ An address is never written to the log.
 IP geolocation by [DB-IP](https://db-ip.com), licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+## Guides
+
+Singularr reads the whole TRaSH Guides catalog for Radarr and Sonarr: custom formats, format
+groups, quality profiles, size tables and naming templates. A job asks GitHub once a day which
+commit the guide's branch is at. Nothing more is asked while that commit is the one it has.
+Otherwise it lists the commit's files and fetches the ones it lacks. Each file must have the git
+blob id the listing gives it. The files are kept in the database and listed under Rules, Guides.
+Nothing is imported: the catalog is read.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SINGULARR_GUIDES_DOWNLOAD` | unset (on) | the catalog is read from GitHub once a day. `off` turns the download off. `on` fixes it on. Unset, the switch in Settings, Jobs, Guides decides, on by default |
+| `SINGULARR_GUIDES_REPOSITORY` | `TRaSH-Guides/Guides` | the owner and the repository on GitHub: a fork in the same layout. A value that is no `owner/repository` turns the catalog off |
+| `SINGULARR_GUIDES_BRANCH` | `master` | the branch whose commit is read. A value that is no branch name turns the catalog off |
+| `SINGULARR_GUIDES_PATH` | unset | a folder that holds `metadata.json` at its root in the guide's layout, such as a checkout of the repository. Set, nothing is downloaded: for an installation without internet. An absolute path of a folder that is there at the start: any other value turns the catalog off. Check the repository out without line ending conversion (`git -c core.autocrlf=false clone`): a converted checkout has other blob ids than GitHub's |
+
+The calls are GETs to `api.github.com` (the branch's commit and that commit's listing) and to
+`raw.githubusercontent.com` (the files, each asked by the commit's id). No token, no cookie and
+nothing about the installation is sent. The first pass fetches 904 files, 1.3 MB. A pass that
+finds no new commit is one call. A folder is read in place: a path that leads out of it is refused.
+
+The catalog is [TRaSH Guides](https://github.com/TRaSH-Guides/Guides), licensed under the MIT
+License, Copyright (c) 2021 TRaSH.
+
 ## Metadata and search
 
 | Setting | Default | Meaning |
@@ -155,6 +183,8 @@ IP geolocation by [DB-IP](https://db-ip.com), licensed under
 |---|---|---|
 | `SINGULARR_POLICY` | `/app/rules/policy.toml` | the policy file. A missing file falls back to the built-in policy with a warning. An invalid file stops the start |
 | `SINGULARR_POLICY_SOURCE` | `file` when `SINGULARR_POLICY` is set, else `saved` | the source of the policy in force: the file (read only in Rules, with Import) or the saved quality profiles and lists |
+| `SINGULARR_FLOWS` | unset | the folder that pins the processing flows: one file per flow, beside the controller's `_controller.toml` and the library template it names |
+| `SINGULARR_FLOWS_SOURCE` | `file` when `SINGULARR_FLOWS` is set, else `saved` | the source of the processing flows in force: the folder (read only, with Import) or the saved flows |
 | `SINGULARR_EDITIONS` | `/app/rules/editions.toml` | the list of editions |
 | `SINGULARR_MOVIE_ROOTS`, `SINGULARR_MOVIE_SCAN_SECS` | unset, 21600 | movie folders mounted read only at Radarr's paths. Singularr scans them for files Radarr does not track |
 

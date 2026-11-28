@@ -3,13 +3,12 @@
 use super::model::{LaneSummary, Overview, PolicySummary};
 use crate::catalog::store as catalog_store;
 use crate::catalog::store::{LibraryWrite, Pruned};
-use crate::core::auth::{self, Caller};
 use crate::core::config::{ArrKind, Config, IntegrationType};
 use crate::core::error::AppResult;
 use crate::core::identity::Allowlist;
 use crate::core::journal::Journal;
 use crate::core::journal::event;
-use crate::core::model::{Event, EventQuery, Page, Paging};
+use crate::core::model::{Event, EventQuery, Page};
 use crate::core::store as core_store;
 use crate::engines::model::Health;
 use crate::engines::service::{EngineSet, statuses};
@@ -17,7 +16,6 @@ use crate::lifecycle::model::DownloadQuery;
 use crate::lifecycle::service as downloads;
 use crate::metadata::service::ProviderSet;
 use crate::policy::PolicyHandle;
-use axum::http::HeaderMap;
 use sqlx::PgPool;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -45,6 +43,8 @@ pub struct Inner {
     pub search: Arc<crate::search::Search>,
     /// The notification channels: their changes, their tests and their deliveries.
     pub notify: crate::notify::service::Notifier,
+    /// The guide catalog in memory: the items of one revision, read.
+    pub guides: crate::guides::Guides,
 }
 
 #[derive(Clone)]
@@ -63,11 +63,6 @@ impl AppState {
             &self.engines,
             self.config.sync.enabled,
         )
-    }
-
-    /// Who sent these headers. Call only behind `strip_untrusted_identity`.
-    pub async fn caller(&self, headers: &HeaderMap) -> AppResult<Caller> {
-        auth::identify(headers, &self.pool, &self.owners).await
     }
 
     /// The policy's lanes placed in the libraries of the arrs they stand for.
@@ -147,9 +142,27 @@ impl AppState {
     }
 
     pub async fn events(&self, q: &EventQuery) -> AppResult<Page<Event>> {
-        let paging = Paging::new(q.page, q.per_page);
-        let (items, total) = core_store::list_events(&self.pool, q, paging).await?;
-        Ok(Page::new(items, paging, total))
+        singularr_platform::api::events_page(&self.pool, q).await
+    }
+}
+
+/// The platform's routes reach the pool, the journal and the owners of this state. The health
+/// route shows its report.
+impl axum::extract::FromRef<AppState> for singularr_platform::api::PlatformState {
+    fn from_ref(state: &AppState) -> Self {
+        singularr_platform::api::PlatformState {
+            pool: state.pool.clone(),
+            journal: state.journal.clone(),
+            owners: state.owners.clone(),
+            report: Arc::new(state.clone()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl singularr_platform::api::Report for AppState {
+    async fn health(&self) -> Health {
+        AppState::health(self).await
     }
 }
 

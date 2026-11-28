@@ -203,6 +203,19 @@ def fill(path):
     return re.sub(r"\{([^}]+)\}", lambda m: SAMPLE.get(m.group(1).lower(), "1"), path)
 
 
+def guide_addresses():
+    """The addresses the Guides tab really asks for: the two managers, the four tables, an item by its key. A key
+    is a trash_id of the guide or the token of a file's path. fill() gives each route one address of sample words.
+    These carry the page's own."""
+    apps = ("radarr", "sonarr")
+    keys = ("b124be9b146540f8e62f98fe32e49a2a", "~0123456789abcdef0123")
+    out = [f"/api/v1/guides/items?app={app}&kind={kind}" for app in apps
+           for kind in ("custom_format", "quality_profile", "size_table", "naming")]
+    out += [f"/api/v1/guides/items/{app}/{kind}/{key}" for app in apps
+            for kind in ("custom_format", "quality_profile", "size_table") for key in keys]
+    return out
+
+
 def client_api():
     """The API addresses the client's code names, with any ${...} part filled: (path, method)."""
     found = set()
@@ -263,6 +276,7 @@ def main():
     allows = [r for r in rules if r.exception]
     tests = [(p, "xhr", m) for p, m in client_api()]
     tests += [(p, "xhr", m) for p, m in rust_paths()]
+    tests += [(p, "xhr", "GET") for p in guide_addresses()]
     if a.openapi:
         tests += [(p, "xhr", m) for p, m in openapi_paths(a.openapi)]
     tests += [(p, k, "GET") for p, k in client_files()]

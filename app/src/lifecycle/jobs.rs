@@ -20,6 +20,7 @@ use crate::core::journal::Journal;
 use crate::core::outbox::{self, Outbox};
 use crate::core::runtime::{self, Running, Runtime, Schedule, Source, Timing};
 use crate::engines::service::EngineSet;
+use crate::guides::{self, GuideDeps};
 use crate::homemovies::service::{self as homemovies, HomeMovies};
 use crate::lifecycle::claims;
 use crate::lifecycle::sync::{self, SyncJobs};
@@ -40,30 +41,43 @@ use tokio::task::JoinHandle;
 
 /// The lease of each of these jobs. The heartbeat renews it every third of it.
 pub const LEASE: Duration = Duration::from_secs(120);
+/// The schedule of the outbox's sweep: the open acts no job of their own will move.
+pub const ACTS_SWEEP_JOB: &str = "singularr:acts-sweep";
 
 /// The workers of each queue but the sync's. The scan queue has one for each folder scan: a scan
-/// asked for from the API never waits behind another folder's scan. The default queue has three:
-/// the intents, the processing rules and the location database. The acts queue has two: the
-/// sends and the reads of the outbox. The others are the design's defaults (section 4.2).
-pub const WORKERS: [(&str, usize); 5] = [
+/// asked for from the API never waits behind another folder's scan. The default queue has three
+/// for the intents, the processing rules, the controller's runs, the outbox's sweep and the two
+/// jobs that run once a day: the location database and the guide catalog. The acts queue has two
+/// for the sends of the outbox, its reads' queue two more: a slow read delays no send. The others
+/// are the design's defaults (section 4.2).
+pub const WORKERS: [(&str, usize); 6] = [
     ("scan", 3),
     ("index", 1),
     ("notify", 2),
     ("default", 3),
     (outbox::QUEUE, outbox::WORKERS),
+    (outbox::READ_QUEUE, outbox::READ_WORKERS),
 ];
 
 /// The outbox of a process: the deliveries of the actions it sends acts of. Every process
-/// delivers the processing sends. Without the sync (`sync` false) each is held back: it fails
-/// before anything is sent. Its claim is settled then.
+/// delivers the processing sends, the managers' acts (grab, search, import, remove), the
+/// worker's changes (limits, pause, cancel, requeue, scan, watch, flow), the processing
+/// controller's writes to the worker (its flows and libraries, its runs' files) and its runs'
+/// hand-back to their managers (a processed file's import, a movie's profile change). Without
+/// the sync (`sync` false) each is held back: it fails before anything is sent. A rule's claim
+/// is settled then.
 pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
-    crate::processing::sends::with(
+    let acts = crate::processing::sends::with(
         Outbox::new(pool.clone(), journal.clone()),
         pool,
         journal,
         engines,
         sync,
-    )
+    );
+    let acts = crate::acquire::acts::with(acts, engines, sync);
+    let acts = crate::processing::worker_acts::with(acts, engines, sync);
+    let acts = crate::processing::handback::with(acts, pool, engines, sync);
+    crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
 }
 
 /// Where a schedule's interval comes from: its setting's source.
@@ -120,12 +134,13 @@ pub fn connections(sync: Option<&EngineSet>) -> u32 {
 }
 
 /// The schedules of no integration the Jobs page lists, each with the pass its loop was named
-/// by: the folder scans and the processing rules.
-const LISTED: [(&str, &str); 4] = [
+/// by: the folder scans, the processing rules and the guide catalog.
+const LISTED: [(&str, &str); 5] = [
     (sync::MOVIE_FOLDERS_JOB, "movie-folders"),
     (music::JOB, "music"),
     (homemovies::JOB, "home-movies"),
     (processing::RULES_JOB, "processing-rules"),
+    (guides::JOB, guides::PASS),
 ];
 
 /// The plays passes the Jobs page lists that read no integration, by the names their loops had:
@@ -357,6 +372,27 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             source: source("jobs.processing.syncEvery"),
         });
     }
+    // The processing controller's runs every 15 s: with the sync, when a worker it writes to is
+    // configured. The queue's admission, the stages and the follow of the runs in Tdarr.
+    if sync.is_some_and(|e| {
+        e.processors
+            .iter()
+            .any(|p| p.kind() == crate::processing::controller::WORKER)
+    }) {
+        out.push(Schedule {
+            key: crate::processing::runs::JOB.to_string(),
+            kind: crate::processing::runs::KIND.to_string(),
+            integration: None,
+            queue: "default".to_string(),
+            every: crate::processing::runs::EVERY,
+            floor: crate::processing::runs::EVERY,
+            first: Duration::ZERO,
+            jitter: Duration::ZERO,
+            on_start: true,
+            lease: LEASE,
+            source: Source::Default,
+        });
+    }
     // The intents every 15 s, whether or not the sync runs. A `NOTIFY request_intents` asks for a
     // run at once (`intents::spawn_trigger`).
     out.push(Schedule {
@@ -455,6 +491,21 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             });
         }
     }
+    // The outbox's sweep a minute after each start, then every 5 min, whatever this start runs:
+    // an open act that no job of its own will move is settled.
+    out.push(Schedule {
+        key: ACTS_SWEEP_JOB.to_string(),
+        kind: outbox::SWEEP_KIND.to_string(),
+        integration: None,
+        queue: "default".to_string(),
+        every: outbox::SWEEP_EVERY,
+        floor: outbox::SWEEP_EVERY,
+        first: Duration::from_secs(60),
+        jitter: Duration::ZERO,
+        on_start: true,
+        lease: LEASE,
+        source: Source::Default,
+    });
     // The location database once plays are read, whether or not the sync runs: 20 s after each
     // start, then once a day.
     if locations::plays_are_read(config) {
@@ -472,6 +523,22 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             source: Source::Default,
         });
     }
+    // The guide catalog once a day, whether or not the sync runs: a folder is read either way.
+    // Its first run comes 90 s after the first start. A known schedule keeps its next run
+    // across starts: a restart asks GitHub nothing.
+    out.push(Schedule {
+        key: guides::JOB.to_string(),
+        kind: guides::KIND.to_string(),
+        integration: None,
+        queue: "default".to_string(),
+        every: guides::EVERY,
+        floor: guides::EVERY,
+        first: guides::FIRST_WAIT,
+        jitter: Duration::ZERO,
+        on_start: false,
+        lease: LEASE,
+        source: Source::Default,
+    });
     out
 }
 
@@ -500,6 +567,8 @@ pub struct JobsDeps {
     pub plays: Option<PlaysDeps>,
     /// The location database's job, once plays are read. It runs whether or not the sync does.
     pub locations: Option<LocationDeps>,
+    /// The guide catalog's job. It runs whether or not the sync does.
+    pub guides: Option<GuideDeps>,
     /// The request rules the intents are handled under. The intents run whether or not the sync
     /// does.
     pub intents: crate::requests::rules::Rules,
@@ -609,7 +678,13 @@ pub async fn start_with(
                 processing::PROCESSING,
                 Arc::new(processing::ProcessingJob(p.clone())),
             )
-            .handle(processing::RULES, Arc::new(processing::RulesJob(p.clone())));
+            .handle(processing::RULES, Arc::new(processing::RulesJob(p.clone())))
+            .handle(
+                crate::processing::runs::KIND,
+                Arc::new(crate::processing::runs::RunsJob(
+                    crate::processing::runs::RunsDeps::of(p),
+                )),
+            );
     }
     if let Some(p) = &deps.plays {
         runtime = runtime
@@ -633,6 +708,9 @@ pub async fn start_with(
             Arc::new(locations::LocationsJob(l.clone())),
         );
     }
+    if let Some(g) = &deps.guides {
+        runtime = runtime.handle(guides::KIND, Arc::new(guides::GuidesJob(g.clone())));
+    }
     runtime = runtime.handle(
         intents::KIND,
         Arc::new(intents::IntentsJob {
@@ -652,7 +730,11 @@ pub async fn start_with(
     ));
     runtime = runtime
         .handle(outbox::SEND_KIND, Arc::new(outbox::SendJob(acts.clone())))
-        .handle(outbox::CONFIRM_KIND, Arc::new(outbox::ConfirmJob(acts)));
+        .handle(
+            outbox::CONFIRM_KIND,
+            Arc::new(outbox::ConfirmJob(acts.clone())),
+        )
+        .handle(outbox::SWEEP_KIND, Arc::new(outbox::SweepJob(acts)));
     // A schedule whose handler this start lacks is not written: a part a start leaves out leaves
     // no job behind that no worker could run. The log names each.
     let (written, unrun): (Vec<Schedule>, Vec<Schedule>) =
@@ -670,6 +752,10 @@ pub async fn start_with(
     for (queue, n) in workers(engines.as_deref()) {
         runtime = runtime.workers(queue, n);
     }
+    // One slow or silent service holds one worker of each acts queue at most.
+    runtime = runtime
+        .per_integration(outbox::QUEUE, outbox::PER_INTEGRATION)
+        .per_integration(outbox::READ_QUEUE, outbox::PER_INTEGRATION);
     let running = runtime.start();
     let triggers = vec![
         index::spawn_trigger(deps.pool.clone(), &deps.journal),
@@ -714,8 +800,13 @@ mod tests {
                 ("singularr:index", "search.index", "index", 900),
                 ("singularr:notify-dispatch", "notify.dispatch", "notify", 60),
                 ("singularr:intents", "requests.intents", "default", 15),
+                ("singularr:acts-sweep", "act.sweep", "default", 300),
+                ("singularr:guides", "guides.sync", "default", 86_400),
             ]
         );
+        // The guide catalog keeps its next run across starts and is on the Jobs page.
+        assert!(!all[7].on_start && all[7].first == Duration::from_secs(90));
+        assert_eq!(listed("singularr:guides"), Some("guides"));
         assert!(all.iter().all(|s| s.integration.is_none()));
         assert_eq!(all[0].first, Duration::from_secs(180));
         assert_eq!(
@@ -748,7 +839,7 @@ mod tests {
             (listed("seerr:accounts"), listed("seerr:discover")),
             (None, None)
         );
-        assert_eq!(connections(None), 25);
+        assert_eq!(connections(None), 29);
 
         let without_roots = Config::from(&BTreeMap::from([(
             "DATABASE_URL",

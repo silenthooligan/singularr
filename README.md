@@ -23,16 +23,23 @@ a library today: Radarr, Sonarr, Seerr, Tautulli, Bazarr, Maintainerr and Cleanu
 covers the library, the quality rules and the interface. Each release verdict lists the rules behind it.
 
 Singularr connects to services by kind: media servers, download clients, indexers and transcoders.
-Each kind has one layer. Each service has an adapter on its layer. Version 0.1.1 has adapters for
+Each kind has one layer. Each service has an adapter on its layer. Version 0.2 has adapters for
 Plex, Jellyfin and Emby (media servers), qBittorrent, Transmission, Deluge, SABnzbd and NZBGet
 (download clients) and Tdarr (transcoder). Kodi is next.
 
 ## Status
 
-Singularr 0.1 is a beta and a work in progress. Version 0.1 still searches, grabs and
-imports through Radarr and Sonarr. Seerr still fulfills requests. Singularr scores every release
-itself and drives those apps through their APIs. It takes over each of those jobs in turn. Run 0.1
-beside an existing setup and retire each app when Singularr takes over its job.
+Singularr 0.2 is a beta and a work in progress. It still searches, grabs and imports through Radarr
+and Sonarr, and Seerr still fulfills requests: Singularr scores every release itself and drives
+those apps through their APIs. It takes over each of those jobs in turn. Run it beside an existing
+setup and retire each app when Singularr takes over its job.
+
+Version 0.2 brings the first half of a controller for Tdarr: flows built on the Flows pages, written
+to Tdarr and run there, their output handed back through the managers. Its smart steps run through a
+processing toolkit on the Tdarr node that is not published yet; basic steps for a stock Tdarr come in
+0.3.0. It also brings the TRaSH Guides catalog under Rules, Guides, an outbox that sends every change
+once and confirms it, and release images that are signed, with a record of their build
+([Verify an image](#verify-an-image)).
 
 The [roadmap](docs/roadmap.md) lists what works today and what comes next. The
 [project board](https://github.com/users/silenthooligan/projects/2) tracks each item. The work is grouped
@@ -65,11 +72,27 @@ season or a single episode. Sign-in with Jellyfin and Emby accounts is on the ro
 - **Search and grab:** interactive search through Radarr and Sonarr. Each release shows Singularr's
   verdict and score next to the manager's. Grab a release, import a download the manager refused, or
   remove a download and blocklist it.
+- **Changes:** every change Singularr asks of a service (a grab, a search, an import, a removal, a
+  send to processing, a change in Tdarr) is written down first, sent once and confirmed by reading
+  the service. A change without a clear answer is Unconfirmed until the owner marks it done or not
+  sent.
 - **Quality profiles:** profiles built from grouped lists of release groups and traits. A lab tests
   release names. Naming previews follow the managers' conventions.
+- **Guides:** the whole [TRaSH Guides](https://github.com/TRaSH-Guides/Guides) catalog for Radarr
+  and Sonarr, read once a day unless the owner turns that off. Custom formats with their
+  specifications, scores and descriptions, quality profiles, size tables and naming templates,
+  each in a table to sort and filter. The catalog is read: nothing is imported.
 - **Requests:** requests from the portal and from Seerr in one list. Each viewer may have a limited
   number of seasons of a show at a time.
-- **Processing:** Tdarr's flows, workers and libraries, and rules that pick the files for a flow.
+- **Processing:** the first half of a controller for Tdarr. Flows built in Singularr are written to
+  Tdarr as flows and libraries of Singularr's own (their ids begin with `singularr-`), and Apply shows
+  the difference first. Each run is planned, queued and followed in Singularr, and its output goes
+  back through the title's manager. The smart steps run through a processing toolkit on the Tdarr
+  node that is not published yet; basic steps for a stock Tdarr come in 0.3.0. Tdarr's workers and
+  libraries show beside them, and rules pick the files a processing bridge sends to its flows.
+- **Flows:** one table of every flow, and a page per flow with its steps, runs, state in Tdarr and
+  history. The step editor puts a setting's overrides by height and kind in one table. Save makes a
+  version; History compares the versions and restores one.
 - **Statistics:** every play of every media server, from its sessions, a Plex server's history or
   Tautulli's. Overview, History, Users, Libraries, Players and Graphs, each with the same filters.
   Each play names the media server, the player app and platform with their versions, the device,
@@ -104,6 +127,33 @@ the files Singularr downloads: the location database, once a month unless turned
 `search` holds Meilisearch's index. Singularr writes it again when it is lost.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
+### Verify an image
+
+From 0.2.0 on, the release workflow of this repository signs every release image with
+[Sigstore](https://www.sigstore.dev) (keyless) and attests where it was built: the workflow, the
+commit and the runner (SLSA build provenance). Both are made by `.github/workflows/docker.yml` at the
+release's tag. Either command below checks an image before it runs: the first needs cosign 3 or
+later, the second the GitHub CLI.
+
+```bash
+cosign verify ghcr.io/silenthooligan/singularr:0.2.0 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.2.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.2.0 \
+  --repo silenthooligan/singularr \
+  --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml
+```
+
+For another release, change the version in the image and in the identity (`@refs/tags/v<version>`).
+A tag that moves from release to release, such as `beta`, is checked against any release tag of the
+workflow:
+
+```bash
+cosign verify ghcr.io/silenthooligan/singularr:beta \
+  --certificate-identity-regexp '^https://github\.com/silenthooligan/singularr/\.github/workflows/docker\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
 ### Sign-in
 
 Built-in sign-in is on the roadmap. Until then, a reverse proxy signs the owner in and passes the
@@ -121,10 +171,17 @@ from Settings, API. Each key has its own scopes.
 - Every action of an integration starts with read access. The owner grants write access per action
   in Settings, Integrations. Each action has its own switch there.
 - Each adapter declares the exact calls it may send. Singularr refuses every other call before it is
-  sent. No adapter declares a call that deletes or edits a title or its files, shuts down or restarts
-  a service, or changes a service's settings or quality profiles.
-- Searches, grabs, imports and removals run only when the owner starts them. No background job starts
-  them.
+  sent. No adapter declares a call that deletes a title or its files, shuts down or restarts a
+  service, or changes a service's settings or quality profiles. The one change to a title is
+  Radarr's: a movie's quality profile and root folder, after the import of a processed file. In
+  Tdarr, Singularr writes and removes only its own flows and libraries (their ids begin with
+  `singularr-`).
+- Searches, grabs, imports of a download and removals run only when the owner starts them. No
+  background job starts them. The import of a processed file follows a run the owner started. It
+  replaces the file the run was made from, as the manager's own import of an upgrade does.
+- Every change Singularr asks of a service is written down before it is sent. It is sent once and
+  confirmed by reading the service afterwards. A change without a clear answer holds its release,
+  download or file until the owner marks it done or not sent.
 - Singularr Requests runs as its own process with its own database role. It reads only the views made
   for it and has no integration secrets.
 - The players' addresses in Statistics are the owner's alone: no API key reads them and Singularr
@@ -142,7 +199,9 @@ docker buildx build --target check --output type=cacheonly .
 ```
 
 `python3 tools/blockcheck.py` checks that the default lists of uBlock Origin, AdGuard and Brave block
-none of the client's own requests. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+none of the client's own requests. `bash tools/deps-audit.sh` checks every dependency against the
+RustSec advisory database and the rules in `deny.toml`: its license, its source and its version
+requirement. CI runs it every morning and on every change of the dependencies. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
 ## Brand
 

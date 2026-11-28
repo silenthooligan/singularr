@@ -98,13 +98,18 @@
       const h = MQ.hash.all();
       const [sk, sd] = (h[key('sort')] || '').split(':');
       const f = {};
-      for (const fc of facets) { const v = h[key('f.' + fc.key)]; if (v) f[fc.key] = v.split('|'); }
+      for (const fc of facets) { const v = h[key('f.' + fc.key)]; if (v) f[fc.key] = unpack(v); }
       return {
         q: h[key('q')] || '', view: (views.find(v => v.id === h[key('view')]) || views[0] || {}).id || '',
         sort: cols.some(c => c.key === sk) ? { key: sk, dir: sd === 'desc' ? 'desc' : 'asc' } : (views.find(v => v.id === h[key('view')]) || views[0] || {}).sort || cfg.sort || null,
         f, page: Math.max(1, parseInt(h[key('page')] || '1', 10) || 1), size: store('size') || cfg.pageSize || (cfg.pageSize === 0 ? 0 : 50),
       };
     };
+    /* The chosen values of a facet are one address value, joined with |. A value may hold any character: its own |
+       and % are written %7C and %25. A value's label is looked up among the facet's own labels alone. */
+    const pack = list => list.map(v => String(v).replaceAll('%', '%25').replaceAll('|', '%7C')).join('|');
+    const unpack = text => text.split('|').map(v => v.replaceAll('%7C', '|').replaceAll('%25', '%'));
+    const labelOf = (fc, v) => (fc.labels && Object.hasOwn(fc.labels, v) ? fc.labels[v] : v);
     const set = patch => MQ.hash.set(Object.fromEntries(Object.entries(patch).map(([k, v]) => [key(k), v])));
     const textOf = cfg.search || (r => cols.filter(c => !c.type || c.type === 'text').map(c => { const v = val(c, r); return Array.isArray(v) ? v.join(' ') : v ?? ''; }).join(' '));
     const facetVals = (fc, r) => { const v = fc.value ? fc.value(r) : r[fc.key]; return v == null || v === '' ? [] : Array.isArray(v) ? v : [String(v)]; };
@@ -143,7 +148,7 @@
       if (fn) fn.innerHTML = String(html`${MQ.join(facets.map(fc => html`<button class="mq-chip" data-facet="${fc.key}" data-active="${s.f[fc.key] ? 1 : 0}">${fc.label}${s.f[fc.key] ? html`<b>${s.f[fc.key].length}</b>` : ''}${icon('down')}</button>`))}${narrowed ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}`);
       const an = $('[data-chosen]', el);
       if (an) {
-        const chips = facets.flatMap(fc => (s.f[fc.key] || []).map(v => html`<button class="mq-chip" data-drop="${fc.key}" data-v="${v}" data-active="1">${fc.label}: <b>${fc.labels?.[v] || v}</b>${icon('x')}</button>`));
+        const chips = facets.flatMap(fc => (s.f[fc.key] || []).map(v => html`<button class="mq-chip" data-drop="${fc.key}" data-v="${v}" data-active="1">${fc.label}: <b>${labelOf(fc, v)}</b>${icon('x')}</button>`));
         an.hidden = !chips.length;
         an.innerHTML = chips.length ? String(html`${chips}`) : '';
       }
@@ -213,7 +218,7 @@
       const view = t.closest('[data-view]'); if (view) { e.preventDefault(); set({ view: view.dataset.view === views[0]?.id ? null : view.dataset.view, sort: null, page: null }); return; }
       const sort = t.closest('[data-sort]'); if (sort) { const s = st(); const k = sort.dataset.sort; const c = cols.find(x => x.key === k); const first = ['num', 'size', 'date', 'rel', 'progress'].includes(c?.type) ? 'desc' : 'asc'; const dir = s.sort?.key === k ? (s.sort.dir === 'asc' ? 'desc' : 'asc') : first; set({ sort: `${k}:${dir}`, page: null }); return; }
       const fb = t.closest('[data-facet]'); if (fb) { facetMenu(fb); return; }
-      const drop = t.closest('[data-drop]'); if (drop) { const s = st(); const left = (s.f[drop.dataset.drop] || []).filter(v => v !== drop.dataset.v); set({ ['f.' + drop.dataset.drop]: left.join('|') || null, page: null }); return; }
+      const drop = t.closest('[data-drop]'); if (drop) { const s = st(); const left = (s.f[drop.dataset.drop] || []).filter(v => v !== drop.dataset.v); set({ ['f.' + drop.dataset.drop]: pack(left) || null, page: null }); return; }
       if (t.closest('[data-clear]')) { if (q) q.value = ''; set({ ...Object.fromEntries(facets.map(f => ['f.' + f.key, null])), q: null, view: null, page: null }); return; }
       const pg = t.closest('[data-page]'); if (pg && !pg.disabled) { set({ page: pg.dataset.page === '1' ? null : pg.dataset.page }); el.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
       if (t.closest('button[data-columns]')) { columnMenu(t.closest('button[data-columns]')); return; }
@@ -242,7 +247,7 @@
         const s = st(); const counts = new Map();
         for (const r of filtered(s, fc.key)) for (const v of facetVals(fc, r)) counts.set(v, (counts.get(v) || 0) + 1);
         const order = fc.order ? [...counts.keys()].sort((a, b) => (fc.order.indexOf(a) + 1 || 999) - (fc.order.indexOf(b) + 1 || 999)) : [...counts.keys()].sort((a, b) => (fc.sort === 'count' ? counts.get(b) - counts.get(a) : cmp(a, b)));
-        return order.map(v => ({ label: fc.labels?.[v] || v, hint: fmt.num(counts.get(v)), checked: (s.f[fc.key] || []).includes(v), keepOpen: true, onClick() { const cur = new Set(st().f[fc.key] || []); cur.has(v) ? cur.delete(v) : cur.add(v); set({ ['f.' + fc.key]: [...cur].join('|') || null, page: null }); const m = btn._menu; m?.(); const again = $(`[data-facet="${fc.key}"]`, el); if (again) facetMenu(again); } }));
+        return order.map(v => ({ label: labelOf(fc, v), hint: fmt.num(counts.get(v)), checked: (s.f[fc.key] || []).includes(v), keepOpen: true, onClick() { const cur = new Set(st().f[fc.key] || []); cur.has(v) ? cur.delete(v) : cur.add(v); set({ ['f.' + fc.key]: pack([...cur]) || null, page: null }); const m = btn._menu; m?.(); const again = $(`[data-facet="${fc.key}"]`, el); if (again) facetMenu(again); } }));
       };
       const items = build();
       MQ.menu(btn, items.length ? items : html`<div class="mq-search-empty">No values</div>`);

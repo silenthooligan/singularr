@@ -1,31 +1,29 @@
 //! What is asked of a manager: an interactive search (a read, but it asks every indexer), a
 //! grab, a search command, an import of a refused download as it is, a removal from the queue.
-//! Every one but the interactive search is an act: refused here before anything is sent while
-//! the manager's access is `read` (and by `core::outbound` on the way out), and journaled once
-//! the manager took it. A second search of a title is refused while the first runs.
+//! Every one but the interactive search is an act of the outbox (`acts`). It is refused here
+//! before anything is enqueued while the manager's access is `read`. Its delivery checks the
+//! access again when it sends (`core::outbound` holds the line on the way out). A second search
+//! of a title is refused while the first is asked.
 
+use super::acts;
 use super::model::{
-    ActAnswer, ManagerScore, ProfileRef, ReleaseList, SearchManager, SearchManyAnswer, SearchScope,
-    SearchTitle,
+    ActAnswer, ManagerScore, ProfileRef, ReleaseList, SearchManager, SearchScope, SearchTitle,
 };
 use super::verdict::{Held, Judge, counts};
 use crate::catalog::model::{CopyQuery, TitleKind};
 use crate::catalog::store::{self as catalog_store, CopyRow};
 use crate::core::config::Config;
-use crate::core::journal::{Journal, event};
 use crate::core::model::Paging;
-use crate::core::outbound::OutboundError;
+use crate::core::outbox::NewAct;
 use crate::engines::access::read_only_words;
 use crate::engines::arr::{self, SEARCH_MAX};
-use crate::engines::service::EngineSet;
-use crate::engines::{
-    EngineError, ImportFile, LibraryEngine, ManagerAct, ManagerActed, ReleaseScope,
-};
+use crate::engines::service::{EngineSet, SearchHold};
+use crate::engines::{EngineError, ImportFile, LibraryEngine, ManagerAct, ReleaseScope};
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
 use crate::policy::{ActivePolicy, first_lane_of_arr, held_context};
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::PgPool;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -162,33 +160,17 @@ pub fn files_to_import(
     usable
 }
 
-/// What an act came to, as the asks answer it: the command the manager queued, or why not.
-fn acted(
-    name: &str,
-    read_only: String,
-    result: Result<ManagerActed, EngineError>,
-) -> Result<Option<i64>, AcquireError> {
-    match result {
-        Ok(ManagerActed::Done { command }) => Ok(command),
-        Ok(ManagerActed::NotOffered) => Err(NotOffered(format!("Not supported by {name}."))),
-        Ok(ManagerActed::Refused(words)) if words.is_empty() => {
-            Err(AcquireError::Refused(format!("{name} refused.")))
-        }
-        Ok(ManagerActed::Refused(words)) => {
-            Err(AcquireError::Refused(format!("{name} refused: {words}")))
-        }
-        // The access was taken back while the ask was on its way.
-        Err(EngineError::Outbound(OutboundError::NotAllowed { .. })) => {
-            Err(AcquireError::NotAllowed(read_only))
-        }
-        Err(e) => Err(Upstream(format!("Could not reach {name}: {e}"))),
-    }
+/// An ask of a manager, ready for the outbox: its act and the answer the route gives once the
+/// manager took it. The act's id and the command come from the act.
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub act: NewAct,
+    pub answer: ActAnswer,
 }
 
 /// What every ask is made with.
 pub struct Asker<'a> {
     pub pool: &'a PgPool,
-    pub journal: &'a Journal,
     pub engines: &'a EngineSet,
     pub config: &'a Config,
     pub policy: &'a ActivePolicy,
@@ -196,7 +178,7 @@ pub struct Asker<'a> {
     pub actor: &'a str,
 }
 
-impl Asker<'_> {
+impl<'a> Asker<'a> {
     fn name(&self, id: &str) -> String {
         self.config
             .integration(id)
@@ -224,29 +206,18 @@ impl Asker<'_> {
         read_only_words(self.engines.access.of(id).label(action), &self.name(id))
     }
 
+    /// A manager that could not be read: one sentence. The error goes to the log: it may name a
+    /// host, a status or a path.
     fn upstream(&self, id: &str) -> impl Fn(EngineError) -> AcquireError {
         let name = self.name(id);
-        move |e| Upstream(format!("Could not reach {name}: {e}"))
+        move |e| {
+            tracing::warn!(manager = %name, error = %e, "the manager could not be read");
+            Upstream(format!("Could not reach {name}."))
+        }
     }
 
     fn busy(&self, title: &str) -> AcquireError {
         Busy(format!("A search of {title} is running."))
-    }
-
-    /// Write one event. What the manager did stands whatever happens here: a journal that
-    /// cannot be written is logged.
-    async fn journal(&self, kind: &str, subject_type: &str, subject_id: &str, body: Value) {
-        let written: Result<(), sqlx::Error> = async {
-            let mut tx = self.journal.begin(self.pool).await?;
-            tx.append_one(event(kind, subject_type, subject_id, self.actor, body))
-                .await?;
-            tx.commit().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = written {
-            tracing::error!(kind, error = %e, "a manager took an act and the journal could not record it");
-        }
     }
 
     /// The title of an id (`movie-603`, `show-1396`, or a catalog number) and the first
@@ -405,7 +376,10 @@ impl Asker<'_> {
                     "Interactive search not supported by {name}."
                 )));
             }
-            Err(e) => return Err(Upstream(format!("Could not reach {name}: {e}"))),
+            Err(e) => {
+                tracing::warn!(manager = %name, error = %e, "the manager's search could not be read");
+                return Err(Upstream(format!("Could not reach {name}.")));
+            }
         };
         let took = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         self.engines.searches.keep(&key(t.title_id), found.clone());
@@ -449,80 +423,80 @@ impl Asker<'_> {
         })
     }
 
-    /// Grab a release the last search of the title found.
-    pub async fn grab(
+    /// The title an act is for, as its request keeps it.
+    fn title_value(t: &Target) -> Value {
+        acts::title_json(
+            t.title_id,
+            &t.card.kind,
+            t.tmdb_id,
+            &t.card.title,
+            t.card.year,
+        )
+    }
+
+    /// A grab of a release the last search of the title found, ready for the outbox. `again`: a
+    /// grab of it on purpose, although one went through lately.
+    pub fn grab(
         &self,
         t: &Target,
         guid: &str,
         indexer_id: i64,
-    ) -> Result<ActAnswer, AcquireError> {
-        self.may_act(&t.manager, "grab")?;
-        let engine = self.manager(&t.manager)?;
+        again: bool,
+    ) -> Result<Ask, AcquireError> {
+        self.may_act(&t.manager, acts::GRAB)?;
+        self.manager(&t.manager)?;
         let release = self
             .engines
             .searches
             .found(&key(t.title_id), guid, indexer_id)
             .ok_or_else(|| NotFound("Not in the last search of this title.".to_string()))?;
         let name = self.name(&t.manager);
-        acted(
-            &name,
-            self.read_only(&t.manager, "grab"),
-            engine
-                .act(&ManagerAct::Grab {
-                    guid: release.guid.clone(),
-                    indexer_id: release.indexer_id,
-                })
-                .await,
-        )?;
-        self.journal(
-            "release_grabbed",
-            "title",
-            &t.title_id.to_string(),
-            json!({
-                "title_id": t.title_id,
-                "title": t.card.title,
-                "kind": t.card.kind,
-                "tmdb_id": t.tmdb_id,
-                "manager": t.manager,
-                "manager_name": name,
-                "release": release.name,
-                "indexer": release.indexer,
-                "quality": release.quality,
-                "size_bytes": release.size,
-                "season": release.season,
-                "episodes": release.episodes,
-            }),
-        )
-        .await;
-        Ok(ActAnswer {
-            act: "grab".to_string(),
-            manager: t.manager.clone(),
-            title: Some(t.card.clone()),
-            detail: release.name,
-            command: None,
+        Ok(Ask {
+            act: acts::grab(
+                &t.manager,
+                &name,
+                Self::title_value(t),
+                t.engine_title_id,
+                &release,
+                self.actor,
+                again,
+            ),
+            answer: ActAnswer {
+                act: acts::GRAB.to_string(),
+                manager: t.manager.clone(),
+                title: Some(t.card.clone()),
+                detail: release.name,
+                command: None,
+                act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
+            },
         })
     }
 
-    /// Search for the title: a movie, a whole show, a season, or episodes of a season.
+    /// A search for the title, ready for the outbox: a movie, a whole show, a season or episodes
+    /// of a season. The hold that comes with it keeps a second search of the title out while it
+    /// is asked.
     pub async fn search(
         &self,
         t: &Target,
         season: Option<i32>,
         episodes: &[i32],
-    ) -> Result<ActAnswer, AcquireError> {
-        self.may_act(&t.manager, "search")?;
+    ) -> Result<(Ask, SearchHold<'a>), AcquireError> {
+        self.may_act(&t.manager, acts::SEARCH)?;
         let engine = self.manager(&t.manager)?;
         if episodes.len() > SEARCH_MAX {
             return Err(BadRequest(format!(
                 "At most {SEARCH_MAX} episodes are searched at once."
             )));
         }
-        let _hold = self
+        let hold = self
             .engines
             .searches
             .hold(&[key(t.title_id)])
             .ok_or_else(|| self.busy(&t.card.title))?;
-        let act = if t.is_movie() {
+        let call = if t.is_movie() {
             if season.is_some() || !episodes.is_empty() {
                 return Err(BadRequest("A movie has no seasons.".to_string()));
             }
@@ -547,37 +521,33 @@ impl Asker<'_> {
             }
         };
         let name = self.name(&t.manager);
-        let command = arr::command_name(&act).unwrap_or("search");
-        let id = acted(
-            &name,
-            self.read_only(&t.manager, "search"),
-            engine.act(&act).await,
-        )?;
-        self.journal(
-            "search_sent",
-            "title",
-            &t.title_id.to_string(),
-            json!({
-                "title_id": t.title_id,
-                "title": t.card.title,
-                "kind": t.card.kind,
-                "tmdb_id": t.tmdb_id,
-                "manager": t.manager,
-                "manager_name": name,
-                "command": command,
-                "command_id": id,
-                "season": season,
-                "episodes": episodes,
-            }),
-        )
-        .await;
-        Ok(ActAnswer {
-            act: "search".to_string(),
-            manager: t.manager.clone(),
-            title: Some(t.card.clone()),
-            detail: command.to_string(),
-            command: id,
-        })
+        let command = arr::command_name(&call).unwrap_or("search");
+        let ask = Ask {
+            act: acts::search(
+                &t.manager,
+                &name,
+                &call,
+                acts::Searched {
+                    title: Some(Self::title_value(t)),
+                    season,
+                    episodes: episodes.to_vec(),
+                    titles: Vec::new(),
+                },
+                self.actor,
+            ),
+            answer: ActAnswer {
+                act: acts::SEARCH.to_string(),
+                manager: t.manager.clone(),
+                title: Some(t.card.clone()),
+                detail: command.to_string(),
+                command: None,
+                act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
+            },
+        };
+        Ok((ask, hold))
     }
 
     /// The download behind a queue row, and the manager that owns it, once the act's action has
@@ -595,25 +565,40 @@ impl Asker<'_> {
         Ok((d, owner))
     }
 
-    async fn card_of(&self, title_id: Option<i64>) -> Result<Option<SearchTitle>, AcquireError> {
+    /// The title of a download, as the answer names it and as an act's request keeps it.
+    async fn title_of(
+        &self,
+        title_id: Option<i64>,
+    ) -> Result<(Option<SearchTitle>, Option<Value>), AcquireError> {
         let Some(id) = title_id else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        Ok(catalog_store::title(self.pool, id)
-            .await?
-            .map(|row| SearchTitle {
-                id: row.tmdb_id.map(|t| format!("{}-{t}", row.kind)),
-                kind: row.kind,
-                title: row.title,
-                year: row.year,
-            }))
+        Ok(match catalog_store::title(self.pool, id).await? {
+            Some(row) => (
+                Some(SearchTitle {
+                    id: row.tmdb_id.map(|t| format!("{}-{t}", row.kind)),
+                    kind: row.kind.clone(),
+                    title: row.title.clone(),
+                    year: row.year,
+                }),
+                Some(acts::title_json(
+                    id,
+                    &row.kind,
+                    row.tmdb_id,
+                    &row.title,
+                    row.year,
+                )),
+            ),
+            None => (None, None),
+        })
     }
 
-    /// Import a download the manager refused, as it is: the files its manual import offers,
-    /// in the import mode its download client allows. The manager is asked by the download id
-    /// its queue entry carries, in the manager's own case: its lookups match the id exactly.
-    pub async fn import(&self, hash: &str) -> Result<ActAnswer, AcquireError> {
-        let (d, owner) = self.owned(hash, "import").await?;
+    /// An import of a download the manager refused, as it is, ready for the outbox: the files
+    /// its manual import offers, in the import mode its download client allows. The manager is
+    /// asked by the download id its queue entry carries, in the manager's own case: its lookups
+    /// match the id exactly.
+    pub async fn import(&self, hash: &str) -> Result<Ask, AcquireError> {
+        let (d, owner) = self.owned(hash, acts::IMPORT).await?;
         let engine = self.manager(&owner)?;
         let name = self.name(&owner);
         let entries = engine
@@ -635,43 +620,38 @@ impl Asker<'_> {
             )));
         }
         let mode = arr::import_mode(entry);
-        let names: Vec<String> = files.iter().map(|f| file_name(&f.path)).collect();
-        let command = acted(
-            &name,
-            self.read_only(&owner, "import"),
-            engine.act(&ManagerAct::Import { files, mode }).await,
-        )?;
-        let card = self.card_of(d.title_id).await?;
-        self.journal(
-            "download_import_forced",
-            "download",
-            &d.hash,
-            json!({
-                "hash": d.hash,
-                "name": d.name,
-                "title_id": d.title_id,
-                "title": card.as_ref().map(|c| c.title.clone()),
-                "manager": owner,
-                "manager_name": name,
-                "files": names,
-                "mode": mode.as_str(),
-                "command_id": command,
-            }),
-        )
-        .await;
-        Ok(ActAnswer {
-            act: "import".to_string(),
-            manager: owner,
-            title: card,
-            detail: d.name,
-            command,
+        let (card, title) = self.title_of(d.title_id).await?;
+        Ok(Ask {
+            act: acts::import(
+                &owner,
+                &name,
+                title,
+                acts::DownloadRef {
+                    hash: &d.hash,
+                    name: &d.name,
+                },
+                &files,
+                mode,
+                self.actor,
+            ),
+            answer: ActAnswer {
+                act: acts::IMPORT.to_string(),
+                manager: owner,
+                title: card,
+                detail: d.name,
+                command: None,
+                act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
+            },
         })
     }
 
-    /// Take a download out of its manager's queue and the download client; with `blocklist`
-    /// its release is not grabbed again.
-    pub async fn remove(&self, hash: &str, blocklist: bool) -> Result<ActAnswer, AcquireError> {
-        let (d, owner) = self.owned(hash, "remove").await?;
+    /// A removal of a download from its manager's queue and the download client, ready for the
+    /// outbox. With `blocklist` its release is not grabbed again.
+    pub async fn remove(&self, hash: &str, blocklist: bool) -> Result<Ask, AcquireError> {
+        let (d, owner) = self.owned(hash, acts::REMOVE).await?;
         let engine = self.manager(&owner)?;
         let name = self.name(&owner);
         let entries = engine
@@ -681,47 +661,41 @@ impl Asker<'_> {
         let entry = entries
             .first()
             .ok_or_else(|| NotFound(format!("Not in the queue of {name}.")))?;
-        acted(
-            &name,
-            self.read_only(&owner, "remove"),
-            engine
-                .act(&ManagerAct::Remove {
-                    queue_id: entry.queue_id,
-                    blocklist,
-                })
-                .await,
-        )?;
-        let card = self.card_of(d.title_id).await?;
-        self.journal(
-            "download_queue_removed",
-            "download",
-            &d.hash,
-            json!({
-                "hash": d.hash,
-                "name": d.name,
-                "title_id": d.title_id,
-                "title": card.as_ref().map(|c| c.title.clone()),
-                "manager": owner,
-                "manager_name": name,
-                "blocklist": blocklist,
-            }),
-        )
-        .await;
-        Ok(ActAnswer {
-            act: "remove".to_string(),
-            manager: owner,
-            title: card,
-            detail: d.name,
-            command: None,
+        let (card, title) = self.title_of(d.title_id).await?;
+        Ok(Ask {
+            act: acts::remove(
+                &owner,
+                &name,
+                title,
+                acts::DownloadRef {
+                    hash: &d.hash,
+                    name: &d.name,
+                },
+                entry.queue_id,
+                blocklist,
+                self.actor,
+            ),
+            answer: ActAnswer {
+                act: acts::REMOVE.to_string(),
+                manager: owner,
+                title: card,
+                detail: d.name,
+                command: None,
+                act_id: 0,
+                state: String::new(),
+                earlier: false,
+                confirmed_at: None,
+            },
         })
     }
 
-    /// Search for titles of the wanted list: movies, and single episodes of shows. One command
-    /// per manager; every manager may act before anything is sent.
+    /// A search for titles of the wanted list, ready for the outbox: movies and single episodes
+    /// of shows. One act per manager. Every manager may act before anything is asked. The hold
+    /// keeps a second search of the titles out while they are asked.
     pub async fn search_many(
         &self,
         items: &[WantedItem],
-    ) -> Result<SearchManyAnswer, AcquireError> {
+    ) -> Result<(Vec<Ask>, SearchHold<'a>), AcquireError> {
         if items.is_empty() || items.len() > SEARCH_MANY_MAX {
             return Err(BadRequest(format!(
                 "`items` holds 1 to {SEARCH_MANY_MAX} titles or episodes."
@@ -744,12 +718,12 @@ impl Asker<'_> {
             wanted.push((t, episode));
         }
         for (t, _) in &wanted {
-            self.may_act(&t.manager, "search")?;
+            self.may_act(&t.manager, acts::SEARCH)?;
         }
         let mut keys: Vec<String> = wanted.iter().map(|(t, _)| key(t.title_id)).collect();
         keys.sort();
         keys.dedup();
-        let _hold = self
+        let hold = self
             .engines
             .searches
             .hold(&keys)
@@ -761,7 +735,7 @@ impl Asker<'_> {
                 managers.push(t.manager.clone());
             }
         }
-        let mut sent = Vec::new();
+        let mut asks = Vec::new();
         for manager in managers {
             let engine = self.manager(&manager)?;
             let name = self.name(&manager);
@@ -776,7 +750,7 @@ impl Asker<'_> {
                     None => t.card.title.clone(),
                 })
                 .collect();
-            let act = if engine.engine().kind == TitleKind::Movie {
+            let call = if engine.engine().kind == TitleKind::Movie {
                 let mut movies: Vec<i64> = mine.iter().map(|(t, _)| t.engine_title_id).collect();
                 movies.sort_unstable();
                 movies.dedup();
@@ -801,38 +775,34 @@ impl Asker<'_> {
                 episodes.dedup();
                 ManagerAct::SearchEpisodes { episodes }
             };
-            let command = arr::command_name(&act).unwrap_or("search");
-            let id = acted(
-                &name,
-                self.read_only(&manager, "search"),
-                engine.act(&act).await,
-            )?;
-            self.journal(
-                "search_sent",
-                "engine",
+            let command = arr::command_name(&call).unwrap_or("search");
+            let mut act = acts::search(
                 &manager,
-                json!({
-                    "manager": manager,
-                    "manager_name": name,
-                    "command": command,
-                    "command_id": id,
-                    "titles": labels,
-                    "count": labels.len(),
-                }),
-            )
-            .await;
-            sent.push(ActAnswer {
-                act: "search".to_string(),
-                manager: manager.clone(),
-                title: None,
-                detail: command.to_string(),
-                command: id,
+                &name,
+                &call,
+                acts::Searched {
+                    titles: labels,
+                    ..acts::Searched::default()
+                },
+                self.actor,
+            );
+            act.ask = Some(acts::wanted_ask(items));
+            asks.push(Ask {
+                act,
+                answer: ActAnswer {
+                    act: acts::SEARCH.to_string(),
+                    manager: manager.clone(),
+                    title: None,
+                    detail: command.to_string(),
+                    command: None,
+                    act_id: 0,
+                    state: String::new(),
+                    earlier: false,
+                    confirmed_at: None,
+                },
             });
         }
-        Ok(SearchManyAnswer {
-            sent,
-            count: items.len(),
-        })
+        Ok((asks, hold))
     }
 }
 

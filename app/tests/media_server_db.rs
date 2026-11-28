@@ -172,6 +172,7 @@ fn app_of(
         home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
         settings,
         pages: Default::default(),
+        guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, out)),
         notify: singularr::notify::service::Notifier::new(
             pool.clone(),

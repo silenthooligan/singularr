@@ -1,10 +1,11 @@
-/* Processing: the processing services on one page. Runs (as Activity shows them), Flows (each
-   worker flow as a card: what it does, its steps, the libraries that run it, what it did), Worker
-   (nodes with their limits, what each worker is on, the queue, the server's resources and
-   history), Libraries (each with its folder, its flow and folder watching) and Rules (Singularr's
-   own processing rules, each with its log). A control that changes a service is drawn as one
-   that cannot act until the service has write access; rules are Singularr's own and save for real.
-   Records: GET /api/v1/processing, /processing/workers/{id}, /processing/rules and their log. */
+/* Processing: the processing services on one page. Runs (as Activity shows them), Flows (the
+   processing controller's flows: the table and each flow's page, js/flows.js), Worker (nodes with their
+   limits, what each worker is on, the queue, the server's resources and history), Libraries (each with its
+   folder, its flow and folder watching) and Rules (Singularr's own processing rules, each with its log). A
+   control that changes a service is drawn as one that cannot act until the service has write access; rules
+   are Singularr's own and save for real.
+   Records: GET /api/v1/processing, /processing/flows (js/flows.js), /processing/workers/{id},
+   /processing/rules and their log. */
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
@@ -57,14 +58,32 @@
   const btn = (label, attrs, ok, name, cls = '') => html`<button type="button" class="mq-btn mq-btn--sm ${cls}" ${raw(attrs)}${raw(ok ? '' : need(name))}>${label}</button>`;
   /* A field that cannot change: disabled, its tooltip on what holds it. */
   const held = (ok, name, field) => (ok ? field : html`<span data-tip="${tip(name)}">${field}</span>`);
-  const failed = (r, what) => MQ.toast(r.data?.detail || what, 'bad');
+  /* A failure in a few words; the server's detail sits in its tooltip (copy rule 5). */
+  const failed = (r, what) => MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${what}</span>` : what, 'bad');
+  /* The tab shown now: a follow ends with the tab that asked. */
+  let shownTab = null;
+  /* The flows tab follows the flow in the address once, for the page's life. */
+  let flowsHashBound = false;
+  /* A change of a worker: `send` asks for it. One that outlasts the route's wait or got no clear answer is followed
+     until its reads end (about 100 s), then answered as the route would. The answer counts while `el` and the tab
+     that asked are shown, through the route's own wait and through the follow: null else: nothing is said of it. */
+  const rested = async (el, send) => {
+    const mine = shownTab;
+    const here = () => el.isConnected && shownTab === mine;
+    const r = await send();
+    if (!here()) return null;
+    const unclear = r.status === 504 && r.data?.act != null;
+    if (r.status !== 202 && !unclear) return r;
+    MQ.toast(unclear ? 'Unconfirmed' : 'Sending', 'info');
+    const act = await MQ.follow(unclear ? r.data.act : r.data?.id, () => here(), { unknown: 50 });
+    return act ? MQ.actAnswer(act) : null;
+  };
 
   MQ.page({
     id: 'processing', title: 'Processing',
     async render(root, ws) {
       const summary = (await P().summary()) || { services: [], flows: [], open: [], recent: [], counts: {} };
       const workers = (summary.services || []).filter(s => s.role === 'worker');
-      const bridges = (summary.services || []).filter(s => s.role === 'bridge');
       root.innerHTML = String(html`<div class="mq-wrap">
         <header class="mq-head"><h1>Processing<span class="mq-head-meta">${MQ.join((summary.services || []).map(s => s.name), ', ')}</span></h1>
           <div class="mq-head-actions"><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">${icon('activity', 'mq-icon--sm')}All runs</a></div></header>
@@ -78,31 +97,51 @@
       /* ---------------------------------------------------------- runs */
       function runs() {
         const rows = [...(summary.open || []), ...(summary.recent || [])].map(P().normalize);
-        view.innerHTML = String(html`<div class="mq-proc-services">${(summary.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span></span>`)}</div><div id="runs"></div>`);
+        view.innerHTML = String(html`<div class="mq-proc-services">${(summary.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span></span>`)}</div><div id="pr-queue"></div><div id="runs"></div>`);
+        queue($('#pr-queue', view));
         for (const [kind, label] of [['movie', 'Movies'], ['show', 'Shows']]) {
           MQ.table($('#runs', view), { id: `pr-runs-${kind}`, toolbar: 'mini', rows: rows.filter(r => r.kind === kind), columns: P().columns(kind), sort: { key: 'at', dir: 'desc' }, pageSize: 25,
             title: html`<span class="mq-kind-icon">${icon(kind)}</span>${label}`, onRow: r => P().drawer(r, { onClose: MQ.table.unmark }), empty: { title: 'No runs' }, api: 'GET /api/v1/processing' });
         }
       }
 
+      /* --------------------------------------------------------- queue */
+      /* The controller's queue: each class with its limit, its runs in the worker and the ones that wait, and its
+         pause. Read live; the demo has no queue. */
+      const CLASS_WORDS = { hand: 'By hand', rule: 'By rule', batch: 'By batch' };
+      async function queue(host) {
+        if (!MQ.live || !host) return;
+        const q = await MQ.api('/processing/queue');
+        /* Shown once a flow is applied, so Pause is there before runs are; a paused class shows too. */
+        if (!q || !(q.applied || q.settings?.paused || (q.classes || []).some(c => c.queued.length || c.inTdarr || c.paused))) { host.innerHTML = ''; return; }
+        const key = { hand: 'hand', rule: 'rule', batch: 'batch' };
+        host.innerHTML = String(html`<section class="pr-card"><header><b>Queue</b><small>${MQ.join([`${q.inAll} in the worker at most`, q.settings.paused ? 'Paused' : ''], ' · ')}</small>
+          <button type="button" class="mq-btn mq-btn--sm" data-pause-all="${q.settings.paused ? '0' : '1'}">${q.settings.paused ? 'Resume' : 'Pause'}</button></header>
+          ${MQ.kv(q.classes.map(c => [CLASS_WORDS[c.class] || c.class, html`${MQ.join([`${c.inTdarr} of ${c.limit} in the worker`, c.queued.length ? `${c.queued.length} queued` : '', c.paused ? 'Paused' : ''], ' · ')} <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-pause="${key[c.class]}" data-to="${c.paused ? '0' : '1'}">${c.paused ? 'Resume' : 'Pause'}</button>`]))}</section>`);
+        if (host.dataset.bound) return;
+        host.dataset.bound = '1';
+        host.addEventListener('click', async e => {
+          const b = e.target.closest('[data-pause],[data-pause-all]'); if (!b) return;
+          const paused = b.dataset.pauseAll ? { all: b.dataset.pauseAll === '1' } : { [b.dataset.pause]: b.dataset.to === '1' };
+          const r = await MQ.send('PATCH', '/processing/queue', { paused });
+          if (r.ok) { MQ.toast('Saved', 'ok'); queue(host); } else failed(r, "Couldn't change the queue");
+        });
+      }
+
       /* --------------------------------------------------------- flows */
-      function flows() {
-        const cards = workers.flatMap(w => (w.flows || []).map(f => {
-          const libs = (w.libraries || []).filter(l => l.flow?.id === f.id);
-          const done = libs.reduce((n, l) => n + (l.transcodes || 0), 0);
-          const saved = libs.reduce((n, l) => n + (l.savedBytes || 0), 0);
-          return html`<article class="pr-card"><header><b>${f.name || f.id}</b><small>${w.name}</small></header><div>
-            ${f.about && f.about !== f.name ? html`<p class="pr-meta pr-clamp" title="${f.about}">${f.about}</p>` : ''}
-            ${(f.steps || []).length ? html`<details><summary>${MQ.plural(f.steps.length, 'step')}</summary><ol>${f.steps.map(s => html`<li>${s}</li>`)}</ol></details>` : ''}
-            ${MQ.kv([['Libraries', libs.length ? libs.map(l => l.name).join(', ') : html`<span class="faint">None</span>`], ['Transcodes', done ? fmt.num(done) : ''], ['Saved', saved ? fmt.size(saved) : '']])}
-            <code class="mq-proc-id">${f.id}</code></div></article>`;
-        }));
-        const bridgeCards = (summary.flows || []).filter(f => bridges.some(b => b.id === f.service)).map(f => html`<article class="pr-card"><header><b>${f.label || f.id}</b><small>${bridges.find(b => b.id === f.service)?.name || f.service}</small></header><div>
-          ${f.about ? html`<p class="pr-meta">${f.about}</p>` : ''}
-          ${MQ.kv([['Runs', fmt.num(f.runs || 0)], ['Imported', fmt.num(f.imported || 0)], ['Saved', f.savedPercent != null ? `${Math.round(f.savedPercent)}%` : ''], ['Typical duration', f.medianSeconds != null ? P().span(f.medianSeconds) : ''], ['Tag', f.tag || '']])}</div></article>`);
-        view.innerHTML = String(html`${cards.length ? html`<section class="pr-section"><h3>Worker flows</h3><div class="pr-cards">${cards}</div></section>` : ''}
-          ${bridgeCards.length ? html`<section class="pr-section"><h3>Flows</h3><div class="pr-cards">${bridgeCards}</div></section>` : ''}
-          ${cards.length || bridgeCards.length ? '' : MQ.empty('No flows')}`);
+      /* The processing controller's flows (js/flows.js): the table, or a flow's page as a state of this tab
+         (#tab=flows&flow=<key>, its tab after `part`, its selected step after `item`). */
+      const flowsCtx = { here: () => shownTab === 'flows', workspace: ws };
+      async function flows() {
+        const key = MQ.hash.get('flow');
+        view.onclick = null;
+        if (key) await MQ.flows.page(view, key, flowsCtx); else await MQ.flows.list(view, flowsCtx);
+      }
+      /* A flow opens and closes in the address: the tab follows its key. */
+      if (!flowsHashBound) {
+        flowsHashBound = true;
+        let lastFlow = MQ.hash.get('flow');
+        addEventListener('mq:hash', () => { const k = MQ.hash.get('flow'); if (k !== lastFlow) { lastFlow = k; if (shownTab === 'flows') flows(); } });
       }
 
       /* -------------------------------------------------------- worker */
@@ -120,7 +159,7 @@
             <b class="num">${n.limits?.[k] ?? 0}</b>
             <button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-limit="${k}" data-to="${(n.limits?.[k] || 0) + 1}" aria-label="More workers"${raw(can('limits') ? '' : need(name))}>${icon('plus', 'mq-icon--sm')}</button></span></div>`)}</div>
           <div class="pr-busy">${(n.workers || []).length ? n.workers.map(b => html`<div class="pr-busy-row"><span><code>${b.file ? b.file.split(/[\\/]/).pop() : ''}</code> <span class="pr-meta">${MQ.join([b.status, b.kind], ' · ')}</span></span>
-            <span>${MQ.progress(b.percent || 0, 'proc')}</span>${btn('Cancel file', `data-cancel="${b.id || ''}"`, can('cancel') && b.id, name)}</div>`) : html`<span class="pr-meta">No worker busy</span>`}</div></div>`;
+            <span>${MQ.progress(b.percent || 0, 'proc')}</span>${btn('Cancel file', `data-cancel="${b.id || ''}" data-job="${b.job || ''}"`, can('cancel') && b.id, name)}</div>`) : html`<span class="pr-meta">No worker busy</span>`}</div></div>`;
         const r = page.resources;
         view.innerHTML = String(html`${workers.length > 1 ? html`<div id="pick"></div>` : ''}
           ${page.unread?.length ? MQ.callout('Not read', page.unread.join(', '), 'warn') : ''}
@@ -142,12 +181,17 @@
           const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
           const nodeId = b.closest('[data-node]')?.dataset.node;
           const at = `/processing/workers/${encodeURIComponent(w.id)}`;
-          let r;
-          if (b.dataset.limit) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/limits`, { kind: b.dataset.limit, to: Number(b.dataset.to) });
-          else if (b.dataset.pause) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/pause`, { paused: b.dataset.pause === '1' });
-          else if (b.dataset.cancel) r = await MQ.send('POST', `${at}/nodes/${encodeURIComponent(nodeId)}/workers/${encodeURIComponent(b.dataset.cancel)}/cancel`);
+          const node = `${at}/nodes/${encodeURIComponent(nodeId)}`;
+          let send;
+          if (b.dataset.limit) send = () => MQ.send('POST', `${node}/limits`, { kind: b.dataset.limit, to: Number(b.dataset.to) });
+          else if (b.dataset.pause) send = () => MQ.send('POST', `${node}/pause`, { paused: b.dataset.pause === '1' });
+          /* A cancel names the job the page shows: a worker on the next one by then is left alone. */
+          else if (b.dataset.cancel) send = () => MQ.send('POST', `${node}/workers/${encodeURIComponent(b.dataset.cancel)}/cancel`, b.dataset.job ? { job: b.dataset.job } : {});
           else return;
-          if (!r.ok) { failed(r, "Couldn't change worker"); return; }
+          const r = await rested(view, send);
+          if (!r) return;
+          /* Whatever came of it, the nodes show what the worker says now. */
+          if (!r.ok) failed(r, "Couldn't change worker");
           delete pages[w.id]; worker();
         };
       }
@@ -160,25 +204,50 @@
         const can = action => may(page, action); const name = w.name;
         const libs = (page?.service?.libraries || w.libraries || []).slice().sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
         const flowsOf = page?.service?.flows || w.flows || [];
+        /* A library of a processing flow: its flow and its folder watching are written by the flow's Apply, and the controller
+           alone hands it files: no Scan. A flow of Singularr's runs in its own libraries alone: other libraries do not offer it. */
+        const ofFlow = l => String(l.id || '').startsWith('singularr-');
+        const theirs = flowsOf.filter(f => !String(f.id || '').startsWith('singularr-'));
+        const byApply = field => html`<span data-tip="Written by Apply">${field}</span>`;
         view.innerHTML = String(html`<div id="libs"></div>`);
         MQ.table($('#libs', view), { id: 'pr-libs', rows: libs, toolbar: false, pageSize: 0, empty: { title: 'No libraries' },
           columns: [
             { key: 'name', label: 'Library', always: true, render: l => html`<span class="mq-cell-two"><b>${l.name}</b><small class="mono">${l.folder || ''}</small></span>` },
-            { key: 'flow', label: 'Flow', value: l => l.flow?.name || '', render: l => held(can('flow'), name, html`<select class="mq-select" data-flow="${l.id}" aria-label="Flow"${raw(can('flow') ? '' : ' disabled')}>${!l.flow ? html`<option value="">None</option>` : ''}${flowsOf.map(f => html`<option value="${f.id}"${raw(f.id === l.flow?.id ? ' selected' : '')}>${f.name || f.id}</option>`)}${l.flow && !flowsOf.some(f => f.id === l.flow.id) ? html`<option value="${l.flow.id}" selected>${l.flow.name}</option>` : ''}</select>`) },
-            { key: 'watching', label: 'Watching', render: l => held(can('watch'), name, html`<input type="checkbox" class="mq-switch" data-watch="${l.id}" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')}${raw(can('watch') ? '' : ' disabled')}>`) },
+            { key: 'flow', label: 'Flow', value: l => l.flow?.name || '', render: l => (ofFlow(l) ? byApply(l.flow?.name || '') : held(can('flow'), name, html`<select class="mq-select" data-flow="${l.id}" aria-label="Flow"${raw(can('flow') ? '' : ' disabled')}>${!l.flow ? html`<option value="">None</option>` : ''}${theirs.map(f => html`<option value="${f.id}"${raw(f.id === l.flow?.id ? ' selected' : '')}>${f.name || f.id}</option>`)}${l.flow && !theirs.some(f => f.id === l.flow.id) ? html`<option value="${l.flow.id}" selected>${l.flow.name}</option>` : ''}</select>`)) },
+            { key: 'watching', label: 'Watching', render: l => (ofFlow(l) ? byApply(html`<input type="checkbox" class="mq-switch" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')} disabled>`) : held(can('watch'), name, html`<input type="checkbox" class="mq-switch" data-watch="${l.id}" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')}${raw(can('watch') ? '' : ' disabled')}>`)) },
             { key: 'transcodes', label: 'Transcodes', type: 'num', cls: 'hide-md' },
             { key: 'savedBytes', label: 'Saved', type: 'size', cls: 'hide-md' },
-            { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => btn('Scan', `data-scan="${l.id}"`, can('scan'), name) },
+            { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => (ofFlow(l) ? '' : btn('Scan', `data-scan="${l.id}"`, can('scan'), name)) },
           ] });
         const at = id => `/processing/workers/${encodeURIComponent(w.id)}/libraries/${encodeURIComponent(id)}`;
-        const done = (r, word) => { if (!r.ok) { failed(r, `Couldn't ${word}`); } else { MQ.toast('Saved', 'ok'); delete pages[w.id]; } };
+        /* A control shows the server's state on any no; a follow that ended says nothing. What it shows is what the
+           change asked once it took place (`keep`), the state before every change on a no (`undo`): never what the
+           control happens to show when an answer comes. */
+        const done = (r, word, keep, undo) => {
+          if (!r) return;
+          if (!r.ok) { failed(r, `Couldn't ${word}`); undo(); return; }
+          keep(); MQ.toast('Saved', 'ok'); delete pages[w.id];
+        };
         view.onchange = async e => {
-          const f = e.target.closest('[data-flow]'); if (f && f.value) done(await MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: f.value }), 'assign flow');
-          const s = e.target.closest('[data-watch]'); if (s) done(await MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: s.checked }), 'switch watching');
+          const f = e.target.closest('[data-flow]');
+          if (f && f.value) {
+            const asked = f.value;
+            const keep = () => { [...f.options].forEach(o => { o.defaultSelected = o.value === asked; }); f.value = asked; };
+            const undo = () => { f.value = [...f.options].find(o => o.defaultSelected)?.value ?? ''; };
+            done(await rested(view, () => MQ.send('POST', `${at(f.dataset.flow)}/flow`, { flow: asked })), 'assign flow', keep, undo);
+          }
+          const s = e.target.closest('[data-watch]');
+          if (s) {
+            const asked = s.checked;
+            const keep = () => { s.defaultChecked = asked; s.checked = asked; };
+            const undo = () => { s.checked = s.defaultChecked; };
+            done(await rested(view, () => MQ.send('POST', `${at(s.dataset.watch)}/watch`, { on: asked })), 'switch watching', keep, undo);
+          }
         };
         view.onclick = async e => {
           const b = e.target.closest('[data-scan]'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
-          const r = await MQ.send('POST', `${at(b.dataset.scan)}/scan`);
+          const r = await rested(view, () => MQ.send('POST', `${at(b.dataset.scan)}/scan`));
+          if (!r) return;
           if (r.ok) MQ.toast('Scan started', 'ok'); else failed(r, "Couldn't scan");
         };
       }
@@ -219,7 +288,7 @@
            file's last run shows. A title that does not load opens nothing. */
         d.el.addEventListener('click', async e => {
           const n = e.target.closest('[data-notsent]');
-          if (n) { MQ.notSent(n.dataset.notsent, () => log(rule)); return; }
+          if (n) { MQ.notSent(n.dataset.notsent, () => log(rule), 'Rules can send this file again.'); return; }
           const b = e.target.closest('[data-resend]'); if (!b) return;
           const x = entries.find(y => y.path === b.dataset.resend); if (!x) return;
           const t = x.title?.id ? await MQ.title(x.title.id).catch(() => null) : null;
@@ -317,7 +386,7 @@
         { id: 'worker', label: 'Worker' },
         { id: 'libraries', label: 'Libraries' },
         { id: 'rules', label: 'Rules' },
-      ], tab => { view.onclick = null; view.onchange = null; TABS[tab](); });
+      ], tab => { shownTab = tab; view.onclick = null; view.onchange = null; TABS[tab](); });
     },
   });
 })();

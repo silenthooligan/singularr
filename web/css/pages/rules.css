@@ -200,3 +200,59 @@
     .rl-name-line { grid-template-columns: minmax(0, 1fr); }
   }
 }
+
+/* guides: the choice of manager and kind beside the source, then one table; an item in the drawer */
+@layer pages {
+  .rl-g-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3) var(--s4); flex-wrap: wrap; margin-block-end: var(--s4); }
+  .rl-g-pick { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; min-inline-size: 0; max-inline-size: 100%; }
+  .rl-g-apps, .rl-g-kinds { display: flex; min-inline-size: 0; max-inline-size: 100%; overflow-x: auto; scrollbar-width: none; }
+  .rl-g-source { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: var(--fs-sm); }
+  .rl-g-source-name { display: inline-flex; align-items: baseline; gap: 8px; font-size: var(--fs-md); }
+  .rl-g-source code { color: var(--text-2); }
+  .rl-g-set > span { color: var(--text-2); font-size: var(--fs-md); white-space: nowrap; }
+  .rl-g-credit { margin-block-start: var(--s3); color: var(--text-2); font-size: var(--fs-sm); }
+  .rl-g-credit a { color: var(--text-2); text-decoration: underline; text-underline-offset: 2px; }
+  .rl-g-credit a:hover { color: var(--text); }
+  .rl-g-text { margin: 14px 0 0; white-space: pre-line; overflow-wrap: anywhere; line-height: 1.55; }
+  .rl-plain small.rl-g-text { margin: 0; }
+  .rl-g-facts { margin-block-start: 16px; }
+  .rl-g-specs, .rl-g-steps, .rl-g-scores { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .rl-g-specs li { display: grid; grid-template-columns: 116px minmax(96px, 0.45fr) minmax(0, 1fr) auto; grid-template-areas: "kind name value tags"; gap: 2px 10px; align-items: baseline; padding: 6px 8px; border-radius: var(--r); background: var(--sunk); font-size: var(--fs-md); }
+  .rl-g-spec-kind { grid-area: kind; color: var(--text-2); font-size: var(--fs-sm); }
+  .rl-g-spec-name { grid-area: name; font-weight: 550; overflow-wrap: anywhere; }
+  .rl-g-spec-value { grid-area: value; color: var(--text-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .rl-g-spec-tags { grid-area: tags; display: inline-flex; gap: 4px; }
+  .rl-g-spec-tags .mq-tag { block-size: 20px; padding: 0 6px; font-size: var(--fs-xs); }
+  .rl-g-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .rl-g-steps { counter-reset: step; }
+  .rl-g-steps li { counter-increment: step; display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 2px 8px; padding: 6px 8px; border-radius: var(--r); background: var(--sunk); font-size: var(--fs-md); }
+  .rl-g-steps li::before { content: counter(step); grid-row: 1 / span 2; color: var(--text-3); font-variant-numeric: tabular-nums; text-align: center; }
+  .rl-g-steps b { font-weight: 550; }
+  .rl-g-steps small { grid-column: 2; color: var(--text-2); font-size: var(--fs-sm); }
+  .rl-g-scores li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 8px; border-radius: var(--r); font-size: var(--fs-md); }
+  .rl-g-scores li:nth-child(odd) { background: var(--sunk); }
+  .rl-g-sizes { margin-block-start: 16px; }
+  .rl-g-sizes thead tr + tr th { border-radius: 0; }
+  .rl-g-links { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 22px 0 0; font-size: var(--fs-md); }
+  .rl-g-links code { color: var(--text-2); overflow-wrap: anywhere; }
+  /* a refused file: the reason under the status, the file's path under its name, the rest behind Details */
+  .rl-g-refused { display: inline-grid; gap: 2px; justify-items: start; }
+  .rl-g-why { color: var(--text-2); font-size: var(--fs-sm); white-space: normal; }
+  .rl-g-path { display: block; color: var(--text-2); font-size: var(--fs-sm); font-weight: 400; white-space: normal; overflow-wrap: anywhere; }
+  .rl-g-file { margin: 10px 0 0; font-size: var(--fs-sm); }
+  .rl-g-file code { color: var(--text-2); overflow-wrap: anywhere; }
+  .rl-g-detail { color: var(--text-2); font-size: var(--fs-sm); }
+  .rl-g-detail > summary { cursor: pointer; inline-size: fit-content; }
+  .rl-g-detail > code, .rl-g-detail > span { display: block; margin-block-start: 6px; white-space: normal; overflow-wrap: anywhere; }
+  .mq-drawer .rl-g-detail { margin-block-start: 8px; }
+  .rl-g-failed > summary { list-style: none; }
+  .rl-g-failed > summary::-webkit-details-marker { display: none; }
+  .rl-g-failed[open] { flex-basis: 100%; }
+  /* a name of a guide may be one long word: it wraps where the drawer ends */
+  .rl-g-scores li > span:first-child { min-inline-size: 0; overflow-wrap: anywhere; }
+  .rl-g-chips .mq-tag { block-size: auto; min-block-size: 24px; padding-block: 3px; white-space: normal; overflow-wrap: anywhere; }
+  .rl-g-steps b, .rl-g-steps small, .mq-drawer .rl-plain b { overflow-wrap: anywhere; }
+  @media (max-width: 720px) {
+    .rl-g-specs li { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "kind kind" "name tags" "value value"; }
+  }
+}

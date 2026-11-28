@@ -17,8 +17,11 @@
     staged: ['Waiting', 'proc'], working: ['Working', 'proc'], verifying: ['Verifying', 'proc'],
     imported: ['Imported', 'ok'], failed: ['Failed', 'bad'], refused: ['Refused', 'bad'],
     pruned: ['Cleared', 'mute'], superseded: ['Superseded', 'mute'],
+    /* The processing controller's own: queued in Singularr, waiting in the worker, handing back, closed. */
+    queued: ['Queued', 'info'], waiting: ['Waiting', 'proc'], handing_back: ['Importing', 'proc'],
+    placed: ['Completed', 'ok'], not_needed: ['Completed', 'mute'], cancelled: ['Canceled', 'mute'],
   };
-  const OPEN = ['staged', 'working', 'verifying'];
+  const OPEN = ['staged', 'working', 'verifying', 'queued', 'waiting', 'handing_back'];
   const isOpen = r => OPEN.includes(r.state);
   const word = r => (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
   const tone = r => (r.stuck ? 'warn' : (STATES[r.state] || ['', 'mute'])[1]);
@@ -117,7 +120,7 @@
       head: html`<div class="mq-row" style="margin-top:6px">${mark(r)}${r.title?.id ? html`<a class="mq-link" style="font-size:13px" href="${MQ.link(r.title.id)}">Open title</a>` : ''}</div>`,
       body: html`
         <div id="proc-stuck">${stuckNote(r)}</div>
-        ${r.detail ? html`<div style="margin-top:14px">${MQ.callout(r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note', r.detail, isOpen(r) ? 'info' : 'bad')}</div>` : ''}
+        ${r.detail ? html`<div style="margin-top:14px">${MQ.callout(r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note', r.detail, isOpen(r) || tone(r) === 'ok' ? 'info' : 'bad')}</div>` : ''}
         ${r.worker ? html`<h4>Progress</h4><div class="mq-stack">${raw(String(MQ.progress(r.worker.percent || 0, 'proc')).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}${MQ.kv([['Worker', MQ.join([r.worker.node, r.worker.kind], ' · ')], ['Speed', r.worker.fps ? `${Math.round(r.worker.fps)} fps` : ''], ['Time left', r.worker.eta], ['Status', r.worker.status]])}</div>` : ''}
         <h4>Run</h4>
         ${MQ.kv([
@@ -136,6 +139,7 @@
           ${(r.replaced || []).map(x => fileBlock('Replaced', x, x.stillThere ? 'On disk' : 'Removed'))}
         </div>
         ${r.events?.length ? html`<h4>Steps</h4><ol class="mq-timeline">${r.events.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${e.event === 'failed' || e.event === 'refused' ? 'bad' : e.event === 'promoted' ? 'ok' : 'mute'}"><b>${fmt.cap(String(e.event || '').replace(/_/g, ' '))}</b><p>${MQ.join([e.actor, e.note], ' · ')}</p></div></li>`)}</ol>` : ''}
+        <div id="proc-controller"></div>
         <h4>Record</h4>
         <p class="mq-proc-src">${MQ.join([svc?.name || fmt.cap(r.service || ''), html`<code class="mq-proc-id">${String(r.id).split(':').slice(1).join(':') || r.id}</code>`], ' · ')}</p>`,
       foot: html`${MQ.live ? html`<a class="mq-btn" href="/api/v1/processing/runs/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">${icon('api', 'mq-icon--sm')}Open API record</a>` : ''}<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">All runs${icon('right', 'mq-icon--sm')}</a>`,
@@ -147,8 +151,70 @@
       if (!full) return;
       const slot = $('#proc-inworker', d.el); if (slot && full.inWorker) slot.innerHTML = String(inWorkerBlock(full));
       const note = $('#proc-stuck', d.el); if (note && full.stuck && full.stuckWhy) note.innerHTML = String(stuckNote(full));
+      const ctl = $('#proc-controller', d.el); if (ctl && full.controller) { ctl.innerHTML = String(controllerBlock(full.controller)); controllerActions(ctl, full, d, opts); }
     });
     return d;
+  }
+
+  /* A run of the processing controller's: the plan's checks with the file's value and verdict, the steps with
+     their times and evidence as the toolkit wrote it, the result; Retry after a failure, Cancel before the
+     hand-back. */
+  /* A step's state in the status words: a skipped step is Completed, with the note that says why. */
+  const STEP_WORDS = { done: ['Completed', 'ok'], skipped: ['Completed', 'mute'], working: ['Working', 'proc'], waiting: ['Waiting', 'mute'], failed: ['Failed', 'bad'] };
+  const stepWord = s => (STEP_WORDS[s.state] || [fmt.cap(s.state), 'mute']);
+  const stepNote = s => (s.state === 'skipped' ? (s.evidence?.notes || [])[0] || 'Skipped' : s.evidence?.reason || '');
+  const code = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
+  /* The name and release group, with the scores the manager gave each name tried: the hand-back's when the
+     output's streams changed the planned name, else the plan's. */
+  const TRIED = { chosen: 'Chosen', below: 'Lower score', not_scored: 'Not scored', last_resort: 'Last resort', only: 'Only release group' };
+  function outputBlock(o, again) {
+    const n = again || o?.naming; if (!o || (!o.name && !n)) return '';
+    const name = again ? again.name : o.name; const group = again ? again.group : o.group;
+    return html`<h4>Output</h4>${MQ.kv([
+      ['Name', name ? html`<code>${name}</code>` : ''],
+      ['Release group', group ? html`${group}${n?.why ? html` <span class="muted">${n.why}</span>` : ''}` : ''],
+      ['Source score', n?.source?.score != null ? html`${n.source.score}${n.source.group ? html` <span class="muted">${n.source.group}</span>` : ''}` : ''],
+    ])}${n?.tried?.length ? html`<details class="mq-proc-steps"><summary>Scores</summary>${MQ.kv(n.tried.map(t => [t.group || 'None', html`${t.score ?? ''} <span class="muted">${TRIED[t.verdict] || t.verdict}</span>`]))}</details>` : ''}`;
+  }
+  /* The import of the output: the identity check's verdict, the file the import made, the quality profile after it. */
+  const IDENTITY = { match: 'Same file', match_content: 'Same content', imported: 'Imported', unreadable: 'Not readable', size_changed: 'Size changed', another_file: 'Another file', no_file: 'No file', unverified: 'Not verified' };
+  const stateMark = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
+  /* The profile change's end: done, failed, canceled, else on its way. */
+  const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark('Sent', 'proc'));
+  function handbackBlock(h) {
+    if (!h || (!h.identity && !h.import && !h.placed && !h.kept)) return '';
+    const id = h.identity; const imp = h.import; const file = imp?.file; const after = h.after;
+    return html`<h4>Import</h4>${MQ.kv([
+      ['Identity check', id ? html`${IDENTITY[id.verdict] || fmt.cap(id.verdict)}${id.detail ? html` <span class="muted">${id.detail}</span>` : ''}` : ''],
+      ['File', imp ? (file ? html`${stateMark('Imported', 'ok')} <code>${file.name || ''}</code>${file.size ? html` <span class="muted">${fmt.size(file.size)}</span>` : ''}` : stateMark('Sent', 'proc')) : ''],
+      ['Import mode', imp?.mode ? fmt.cap(imp.mode) : ''],
+      ['Quality profile', after ? html`${after.profile}${after.root ? html` <span class="muted">${after.root}</span>` : ''} ${afterMark(after)}` : ''],
+      ['Placed', h.placed ? html`<code>${h.placed.path || ''}</code>` : ''],
+      ['Kept in', h.kept?.folder ? html`<code>${h.kept.folder}</code>` : ''],
+    ])}`;
+  }
+  function controllerBlock(c) {
+    const checks = c.plan?.checks || [];
+    const steps = c.steps || [];
+    return html`
+      ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
+      ${outputBlock(c.plan?.output, c.handback?.naming)}
+      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
+      ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
+      ${handbackBlock(c.handback)}
+      ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>Retry</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
+  }
+  function controllerActions(el, run, d, opts) {
+    /* word: the toast's, or a function of the run as the answer gives it. */
+    const again = async (path, word) => {
+      const r = await MQ.send('POST', `/processing/runs/${encodeURIComponent(run.id)}/${path}`);
+      if (r.ok) { MQ.toast(typeof word === 'function' ? word(r.data || {}) : word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
+      else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
+    };
+    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', ['import', 'after', 'confirm'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
+    const cancel = $('[data-cancel]', el);
+    /* A run that closes at once is Canceled; one whose act settles first, or whose import went through, goes on. */
+    if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', a => (a.state === 'cancelled' ? 'Canceled' : 'Cancel asked')); }));
   }
 
   /* ------------------------------------------------------------- the worker */
@@ -185,21 +251,6 @@
   }
 
   /* ------------------------------------------------------------- the hand-off */
-  /** A send's act read every 2 s until it rests: confirmed, unconfirmed, failed or cancelled. A sent act is read
-      three more times for the read that stores its run. Null once `el` leaves the page. */
-  async function follow(id, el) {
-    if (id == null) return null;
-    let sent = 0;
-    for (;;) {
-      await new Promise(go => setTimeout(go, 2000));
-      if (!el.isConnected) return null;
-      const act = await MQ.api(`/acts/${encodeURIComponent(id)}`);
-      if (!act || act.state === 'pending' || act.state === 'sending') continue;
-      if (act.state === 'sent' && sent++ < 3) continue;
-      return act;
-    }
-  }
-
   /** What the send route answers for an act at rest, in its shape ({ok, status, data}): the answer the dialog
       shows. A file the service took brings its run once a read stored it. */
   async function answerOf(act, service) {
@@ -207,7 +258,17 @@
     if (act.state === 'confirmed' || act.state === 'sent') return { ok: true, status: 201, data: { act: act.id, run: run ? await MQ.api('/processing/runs/' + encodeURIComponent(run)) : null } };
     if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${service} gave no clear answer and may have taken the file.` } };
     const status = { access: 403, refused: 422, already_staged: 409, not_offered: 409, sync_off: 409, by_hand: 409 }[act.errorClass] || (act.state === 'cancelled' ? 409 : 502);
-    return { ok: false, status, data: { code: act.errorClass === 'already_staged' ? 'singularr.already_staged' : '', act: act.id, detail: act.error || '' } };
+    /* The route's words: a refusal in the service's own words, on one line; every other failure one sentence. The
+       act's own error stays on the act: it may name a host, a status or a path. */
+    const said = MQ.said(act.result?.detail || act.result?.reason || '');
+    const words = act.state === 'cancelled' ? 'The send was canceled.' : {
+      refused: said ? `${service} refused the file: ${said}` : `${service} refused the file.`,
+      failed: said ? `${service} failed to take the file: ${said}` : `${service} failed to take the file.`,
+      not_found: `${service} cannot find the file at its manager's path.`, already_staged: `${service} already has this file in a queue.`,
+      unauthorized: `${service} did not accept the API key.`, not_offered: `Sending not supported by ${service}.`, access: `Read-only on ${service}.`,
+      sync_off: 'Integration sync is off.', by_hand: 'Marked not sent.', unavailable: `${service} is not configured.`, stranded: `Never sent to ${service}.`,
+    }[act.errorClass];
+    return { ok: false, status, data: { code: act.errorClass === 'already_staged' ? 'singularr.already_staged' : '', act: act.id, detail: words || `Could not reach ${service}.` } };
   }
 
   /** The hand-off of one file to a processing service: the flows the service runs, what each has done to
@@ -309,7 +370,8 @@
       if (r.status === 202) {
         cached = null;
         $('#proc-error', dlg.el).innerHTML = String(MQ.callout('Sending', '', 'info'));
-        const act = await follow(r.data?.id, dlg.el);
+        /* A sent act is read three more times for the read that stores its run. */
+        const act = await MQ.follow(r.data?.id, () => dlg.el.isConnected, { settle: 3 });
         if (!act) return;
         $('#proc-error', dlg.el).innerHTML = '';
         r = await answerOf(act, svcName);
@@ -329,7 +391,7 @@
       if (code === 'singularr.unconfirmed') {
         const act = r.data?.act;
         $('#proc-error', dlg.el).innerHTML = String(html`${MQ.callout('Unconfirmed', r.data?.detail || '', 'warn')}${act ? html`<button type="button" class="mq-btn mq-btn--sm" data-notsent="${act}">Mark not sent</button>` : ''}`);
-        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { $('#proc-error', dlg.el).innerHTML = ''; btn.disabled = false; }));
+        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { $('#proc-error', dlg.el).innerHTML = ''; btn.disabled = false; }, 'Rules can send this file again.'));
         return;
       }
       btn.disabled = false;

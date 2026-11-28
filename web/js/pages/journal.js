@@ -18,6 +18,7 @@
     'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'],
     'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'],
     'key.created': ['Key created', 'info'], 'key.used': ['Key used', 'mute'], 'key.revoked': ['Key revoked', 'mute'], 'policy.changed': ['Policy changed', 'proc'], 'policy.saved': ['Profiles saved', 'proc'], 'setting.changed': ['Setting changed', 'proc'],
+    'guide.updated': ['Guide catalog updated', 'info'],
     'album.added': ['Album added', 'ok'], 'album.removed': ['Album removed', 'mute'],
     'tape.added': ['Recording added', 'ok'], 'tape.missing': ['Recording missing', 'bad'], 'tape.moved': ['Recording moved', 'mute'], 'tape.annotated': ['Notes changed', 'mute'],
     'download.grabbed': ['Grabbed', 'info'], 'download.failed': ['Download failed', 'bad'], 'file.imported': ['Imported', 'ok'], 'sync.completed': ['Synced', 'mute'],
@@ -27,7 +28,7 @@
   const kindDot = k => { const [label, tone] = kindOf(k); return MQ.stateDot(TONE_KEY[tone], label); };
   /* Live, a helper list comes from its own route only (never the sample set's). */
   const lean = (name, route, mark) => (MQ.live ? MQ.api(route).then(j => (j && mark(j) ? j : null)) : MQ.maybe(name));
-  const SUBJECT = { title: ['Title', 'movie'], request: ['Request', 'requests'], integration: ['Integration', 'plug'], download: ['Download', 'download'], key: ['API key', 'api'], policy: ['Policy', 'rules'], album: ['Album', 'album'], tape: ['Recording', 'homevideo'], setting: ['Setting', 'sliders'] };
+  const SUBJECT = { title: ['Title', 'movie'], request: ['Request', 'requests'], integration: ['Integration', 'plug'], download: ['Download', 'download'], key: ['API key', 'api'], policy: ['Policy', 'rules'], album: ['Album', 'album'], tape: ['Recording', 'homevideo'], setting: ['Setting', 'sliders'], guide: ['Guide', 'layers'] };
 
   MQ.page({
     id: 'journal', title: 'Journal',
@@ -71,6 +72,7 @@
           else if (o.kind === 'rule') y = { kind: 'rule', label: o.name || fmt.cap(String(o.id || '').replace(/-/g, ' ')), icon: 'rules', href: to.rules(ruleTab(o.id)), group: 'Rules' };
           else if (o.kind === 'key') y = { kind: 'key', label: o.name || o.id, icon: 'api', href: to.api, group: 'API keys' };
           else if (o.kind === 'integration') y = { kind: 'integration', label: o.name || o.id, icon: 'plug', href: to.integrations, group: 'Integrations' };
+          else if (o.id === 'guides') y = { kind: 'system', label: o.name || 'Guide catalog', icon: 'layers', href: to.rules('guides'), group: 'Singularr' };
           else y = { kind: 'system', label: o.name || 'Sync', icon: 'refresh', href: to.integrations, group: 'Singularr' };
           actorCache.set(a, y); return y;
         }
@@ -99,6 +101,7 @@
         if (s.type === 'download') return MQ.to('activity', null, { q: s.label });
         if (s.type === 'key') return to.api;
         if (s.type === 'policy') return to.rules();
+        if (s.type === 'guide') return to.rules('guides');
         if (s.type === 'album') return MQ.to('album', { id: s.id });
         if (s.type === 'setting') return MQ.to('settings');
         return '';

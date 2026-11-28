@@ -52,6 +52,9 @@ fn act_body(state: &str, error: Option<&str>) -> Value {
     if let Some(error) = error {
         b["error"] = json!(error);
     }
+    if state == "failed" {
+        b["error_class"] = json!("by_hand");
+    }
     b
 }
 
@@ -185,7 +188,7 @@ fn every_kind() -> Vec<Event> {
             "engine",
             "radarr",
             "sync:radarr",
-            json!({"engine": "radarr", "pass": "titles", "error": "connection refused", "first_contact": false}),
+            json!({"engine": "radarr", "pass": "titles", "error": "10.0.0.61:7878 answered 503 for /api/v3/movie", "first_contact": false}),
         ),
         ev(
             "engine_up",
@@ -270,6 +273,62 @@ fn every_kind() -> Vec<Event> {
             "3",
             "user:owner@example.org",
             json!({"rule": 3, "name": "HEVC for old files", "version": 2, "enabled": false, "when": "import", "service": "bridge", "flow": "convert"}),
+        ),
+        ev(
+            "processing_flow_saved",
+            "flow",
+            "convert-hevc",
+            "file:convert-hevc.toml",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "source": "file", "steps_hash": "f0f5980c"}),
+        ),
+        ev(
+            "processing_flow_applied",
+            "flow",
+            "convert-hevc",
+            "user:owner@example.org",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "hash": "ab12", "kind": "apply", "apply": 1, "service": "worker", "removed": []}),
+        ),
+        ev(
+            "processing_flow_apply_failed",
+            "flow",
+            "convert-hevc",
+            "user:owner@example.org",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "kind": "apply", "apply": 2, "service": "worker", "act": 9, "label": "Write of singularr-convert-hevc", "reason": "Not written"}),
+        ),
+        ev(
+            "processing_flow_in_tdarr",
+            "flow",
+            "convert-hevc",
+            "sync",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "service": "worker", "from": "available", "to": "degraded"}),
+        ),
+        ev(
+            "processing_flow_removed",
+            "flow",
+            "convert-hevc",
+            "user:owner@example.org",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC"}),
+        ),
+        ev(
+            "processing_run_started",
+            "title",
+            "1",
+            "user:owner@example.org",
+            json!({"run": "worker:20261128T120000Z-1a2b3c4d", "service": "worker", "flow": "convert-hevc", "flow_name": "Convert to HEVC", "class": "hand", "state": "queued", "file": "Arrival (2016).mkv"}),
+        ),
+        ev(
+            "processing_run_changed",
+            "title",
+            "1",
+            "sync",
+            json!({"run": "worker:20261128T120000Z-1a2b3c4d", "service": "worker", "flow": "convert-hevc", "class": "hand", "state": "waiting", "file": "Arrival (2016).mkv"}),
+        ),
+        ev(
+            "processing_run_closed",
+            "title",
+            "1",
+            "sync",
+            json!({"run": "worker:20261128T120000Z-1a2b3c4d", "service": "worker", "flow": "convert-hevc", "class": "hand", "state": "failed", "file": "Arrival (2016).mkv", "detail": "step 1 (video): the encode failed", "failure": "step", "step": 1}),
         ),
         ev(
             "processing_worker_changed",
@@ -371,6 +430,13 @@ fn every_kind() -> Vec<Event> {
             json!({"from": "old/1986 - Easter.mp4", "to": "1986 - Easter and spring.mp4", "size_bytes": 100}),
         ),
         ev(
+            "guides_updated",
+            "guide",
+            "trash",
+            "guides",
+            json!({"source": "trash", "label": "TRaSH Guides", "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a", "previous": "0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e", "items": 902, "added": 1, "changed": 3, "removed": 1, "refused": 0}),
+        ),
+        ev(
             "tape_annotated",
             "tape",
             "4",
@@ -461,6 +527,36 @@ fn every_kind() -> Vec<Event> {
     ]
 }
 
+/// A manager's act reads by its label: what it does, then why it failed.
+#[test]
+fn a_manager_s_act_reads_by_what_it_does() {
+    let names = names();
+    let act = |kind: &str, state: &str, error: Option<&str>| {
+        let mut b = json!({"act": 12, "integration": "radarr", "action": "grab", "state": state,
+                           "title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396,
+                           "manager": "radarr", "manager_name": "Radarr HD",
+                           "label": "Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP",
+                           "release": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP"});
+        if let Some(e) = error {
+            b["error"] = json!(e);
+            b["error_class"] = json!("absent");
+        }
+        journal_event(&ev(kind, "title", "7", "user:owner@example.org", b), &names).summary
+    };
+    assert_eq!(
+        act("act_unknown", "unknown", Some("No clear answer")),
+        "No clear answer from Radarr HD: Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP"
+    );
+    assert_eq!(
+        act("act_failed", "failed", Some("Not in queue")),
+        "Failed on Radarr HD: Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP \u{b7} Not in queue"
+    );
+    assert_eq!(
+        act("act_confirmed", "confirmed", None),
+        "Confirmed by Radarr HD: Grab of Breaking.Bad.S01E03.1080p.WEB-DL-GRP"
+    );
+}
+
 #[test]
 fn what_the_owner_asked_of_a_manager_reads_in_words() {
     let names = names();
@@ -543,6 +639,20 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let guides = by("guides_updated");
+    assert_eq!(guides.kind, "guide.updated");
+    assert_eq!(
+        guides.summary,
+        "Updated to 7316a2b: 1 added, 3 changed, 1 removed"
+    );
+    assert_eq!(
+        (guides.subject.kind.as_str(), guides.subject.label.as_str()),
+        ("guide", "TRaSH Guides")
+    );
+    assert_eq!(
+        (guides.actor.kind.as_str(), guides.actor.name.as_str()),
+        ("system", "Guide catalog")
+    );
 }
 
 #[test]
@@ -613,8 +723,9 @@ fn lines_name_what_happened() {
     let approved = by("request_status_changed");
     assert_eq!(approved.kind, "request.approved");
     assert_eq!(approved.summary, "Approved, was pending");
+    // Why it went offline, in short: the error's host, status and path stay on the event.
     let down = by("engine_down");
-    assert_eq!(down.summary, "Went offline: connection refused");
+    assert_eq!(down.summary, "Went offline: Service error");
     assert_eq!(down.subject.kind, "integration");
     assert_eq!(down.actor.kind, "integration");
     assert_eq!(down.actor.name, "Radarr HD");
@@ -652,7 +763,10 @@ fn lines_name_what_happened() {
         by("act_unknown").summary,
         "No clear answer from The Bridge: Convert to HEVC for Breaking Bad - S01E03.mkv"
     );
-    assert_eq!(by("act_failed").summary, "Failed on The Bridge: Not sent");
+    assert_eq!(
+        by("act_failed").summary,
+        "Failed on The Bridge: Convert to HEVC for Breaking Bad - S01E03.mkv \u{b7} Marked not sent"
+    );
     assert_eq!(by("act_confirmed").subject.kind, "title");
     let sent = by("processing_sent");
     assert_eq!(sent.kind, "processing.sent");
@@ -672,6 +786,33 @@ fn lines_name_what_happened() {
         (sent.actor.kind.as_str(), sent.actor.id.as_str()),
         ("user", "owner@example.org")
     );
+    // What the setup pass found of a flow: a change in its worker, or what an apply that failed
+    // since the last look left; a flow deleted.
+    let changed = by("processing_flow_in_tdarr");
+    assert_eq!(changed.kind, "flow.worker");
+    assert!(
+        changed.summary.contains("changed in"),
+        "{}",
+        changed.summary
+    );
+    let after_failure = ev(
+        "processing_flow_in_tdarr",
+        "flow",
+        "convert-hevc",
+        "sync",
+        json!({"key": "convert-hevc", "name": "Convert to HEVC", "service": "worker", "from": "available",
+               "to": "degraded", "apply": 4, "failure": {"act": 9, "label": "Write of singularr-convert-hevc-media", "reason": "Refused"}}),
+    );
+    let line = journal_event(&after_failure, &names).summary;
+    assert!(
+        line.ends_with(": apply 4 failed") && !line.contains("changed"),
+        "{line}"
+    );
+    assert_eq!(
+        by("processing_flow_removed").summary,
+        "Flow Convert to HEVC deleted"
+    );
+    assert_eq!(by("processing_flow_removed").kind, "flow.removed");
     let taken_back = ev(
         "integration_access_changed",
         "engine",

@@ -221,34 +221,55 @@ type ClaimRow = (
 );
 
 /// Claim the oldest ready job of a queue, with a lease of its schedule's length or `lease`.
+/// With `per_integration`, a job whose integration runs that many jobs of the queue now waits:
+/// the claims of the queue take turns under a lock of their own: two of them never both see an
+/// integration below its limit.
 pub async fn claim(
     pool: &PgPool,
     queue: &str,
     locker: &str,
     lease: Duration,
+    per_integration: Option<usize>,
 ) -> Result<Option<Claimed>, sqlx::Error> {
-    let row = sqlx::query_as::<_, ClaimRow>(
-        "UPDATE jobs
+    let sql = "UPDATE jobs
          SET state = 'running', locked_by = $2,
              locked_until = now() + make_interval(secs => COALESCE(
                  (SELECT s.lease_secs FROM job_schedules s WHERE s.key = jobs.schedule_key),
                  $3)::float8),
              attempts = attempts + 1, started_at = now()
          WHERE id = (
-             SELECT id FROM jobs
-             WHERE state = 'queued' AND queue = $1 AND run_at <= now()
-             ORDER BY priority DESC, run_at, id
+             SELECT j.id FROM jobs j
+             WHERE j.state = 'queued' AND j.queue = $1 AND j.run_at <= now()
+               AND ($4::bigint IS NULL OR j.integration IS NULL
+                    OR (SELECT count(*) FROM jobs r
+                        WHERE r.queue = $1 AND r.state = 'running'
+                          AND r.integration = j.integration) < $4)
+             ORDER BY j.priority DESC, j.run_at, j.id
              FOR UPDATE SKIP LOCKED
              LIMIT 1
          )
          RETURNING id, kind, schedule_key, integration, payload, attempts, max_attempts,
-                   EXTRACT(EPOCH FROM (locked_until - now()))::float8",
-    )
-    .bind(queue)
-    .bind(locker)
-    .bind(secs(lease))
-    .fetch_optional(pool)
-    .await?;
+                   EXTRACT(EPOCH FROM (locked_until - now()))::float8";
+    let limit = per_integration.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+    let query = || {
+        sqlx::query_as::<_, ClaimRow>(sql)
+            .bind(queue)
+            .bind(locker)
+            .bind(secs(lease))
+            .bind(limit)
+    };
+    let row = if limit.is_some() {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('singularr.claim:' || $1, 0))")
+            .bind(queue)
+            .execute(&mut *tx)
+            .await?;
+        let row = query().fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        row
+    } else {
+        query().fetch_optional(pool).await?
+    };
     Ok(row.map(
         |(id, kind, schedule, integration, payload, attempt, max_attempts, lease)| Claimed {
             job: Job {
@@ -472,6 +493,44 @@ pub async fn job(pool: &PgPool, id: i64) -> Result<Option<Ended>, sqlx::Error> {
             error,
             class,
         }
+    }))
+}
+
+/// One job of a schedule and how it stands: the job `id` names, or the schedule's open job,
+/// else its newest. `None` when the schedule has no such job. A job of another schedule is
+/// none of this one's, whatever its id.
+pub async fn run_of(
+    pool: &PgPool,
+    key: &str,
+    id: Option<i64>,
+) -> Result<Option<(i64, Ended)>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (i64, String, Option<Value>, Option<String>, Option<String>)>(
+        "SELECT id, state, result, last_error, error_class FROM jobs
+             WHERE schedule_key = $1 AND ($2::bigint IS NULL OR id = $2)
+             ORDER BY (state IN ('queued', 'running')) DESC, id DESC
+             LIMIT 1",
+    )
+    .bind(key)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id, state, result, error, class)| {
+        let detail = result
+            .as_ref()
+            .and_then(|r| r.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let value = result.and_then(|mut r| r.get_mut("value").map(Value::take));
+        (
+            id,
+            Ended {
+                state,
+                detail,
+                value,
+                error,
+                class,
+            },
+        )
     }))
 }
 

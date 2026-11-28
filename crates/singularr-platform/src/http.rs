@@ -11,6 +11,8 @@
 //! - [`check_health`] is `singularrd health`: it asks `/readyz` of the server at the listen
 //!   address. The images' health checks run it.
 //! - [`shutdown_signal`] resolves when the process is asked to stop.
+//! - [`ApiJson`], [`ApiQuery`] and [`ApiPath`] answer a malformed request with a problem.
+//!   [`ProblemDoc`] describes a problem in the OpenAPI document.
 
 use axum::{
     Json, Router,
@@ -28,6 +30,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::error::AppError;
 use super::outbound::{OutRequest, Outbound};
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -213,6 +216,37 @@ pub async fn shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+// Extractors that answer a malformed request with a problem document -------------------------
+
+#[derive(axum::extract::FromRequest)]
+#[from_request(via(Json), rejection(AppError))]
+pub struct ApiJson<T>(pub T);
+
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(AppError))]
+pub struct ApiQuery<T>(pub T);
+
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct ApiPath<T>(pub T);
+
+/// An error, as RFC 9457 problem details (`application/problem+json`).
+#[derive(utoipa::ToSchema)]
+#[schema(as = Problem)]
+pub struct ProblemDoc {
+    /// Always `about:blank`.
+    #[schema(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    /// What went wrong, in a sentence.
+    pub detail: Option<String>,
+    /// A stable code, for example `singularr.not_found`.
+    pub code: String,
+    /// The act it is about, when there is one: `GET /api/v1/acts/{id}` reads it.
+    pub act: Option<i64>,
 }
 
 #[cfg(test)]

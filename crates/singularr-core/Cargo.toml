@@ -12,6 +12,8 @@ serde_json.workspace = true
 toml.workspace = true
 regex.workspace = true
 thiserror.workspace = true
+# The git blob id of a guide file (guide::blob). The lock file holds it already.
+sha1 = "0.11"
 
 [dev-dependencies]
 fancy-regex = "0.20"

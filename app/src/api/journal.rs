@@ -280,14 +280,23 @@ pub const KINDS: &[(&str, &str)] = &[
     ("processing_finished", "processing.finished"),
     ("processing_failed", "processing.failed"),
     ("processing_stuck", "processing.stuck"),
+    ("processing_run_started", "processing.queued"),
+    ("processing_run_changed", "processing.moved"),
+    ("processing_run_closed", "processing.closed"),
     ("notification_channel_added", "notification.added"),
     ("notification_channel_changed", "notification.changed"),
     ("notification_channel_removed", "notification.removed"),
     ("processing_worker_changed", "processing.worker"),
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
+    ("processing_flow_saved", "flow.saved"),
+    ("processing_flow_applied", "flow.applied"),
+    ("processing_flow_apply_failed", "flow.failed"),
+    ("processing_flow_in_tdarr", "flow.worker"),
+    ("processing_flow_removed", "flow.removed"),
     ("policy_loaded", "policy.changed"),
     ("policy_model_saved", "policy.saved"),
+    ("guides_updated", "guide.updated"),
     ("key_created", "key.created"),
     ("key_revoked", "key.revoked"),
     ("request_added", "request.created"),
@@ -376,6 +385,7 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
         _ => match stored {
             "policy" => system("policy", "Policy"),
             "config" => system("config", "Configuration"),
+            "guides" => system("guides", "Guide catalog"),
             other => system(other, &humanize(other)),
         },
     }
@@ -495,6 +505,11 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             e.subject_id.clone(),
             text(b, "name").unwrap_or("A rule").to_string(),
         ),
+        "flow" => make(
+            "flow",
+            e.subject_id.clone(),
+            text(b, "name").unwrap_or("A flow").to_string(),
+        ),
         "config" => make(
             "integration",
             "integrations".to_string(),
@@ -504,6 +519,11 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             "channel",
             e.subject_id.clone(),
             text(b, "name").unwrap_or("A channel").to_string(),
+        ),
+        "guide" => make(
+            "guide",
+            e.subject_id.clone(),
+            text(b, "label").unwrap_or("A guide").to_string(),
         ),
         // An act of no subject, named by its action.
         "act" => make(
@@ -529,7 +549,11 @@ fn act_words(b: &Value) -> String {
     match (flow, text(b, "file")) {
         (Some(flow), Some(file)) => format!("{flow} for {file}"),
         (None, Some(file)) => file.to_string(),
-        _ => text(b, "action").unwrap_or("an act").to_string(),
+        // A manager's act says what it does: `Grab of Damsel.2024.1080p.WEB-DL`.
+        _ => text(b, "label")
+            .or_else(|| text(b, "action"))
+            .unwrap_or("an act")
+            .to_string(),
     }
 }
 
@@ -694,12 +718,16 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("Removed from {who}")
             }
         }
+        // Why, in short: the error names a host, a status or a path. It stays on the event.
         "engine_down" => {
-            let why = text(b, "error").unwrap_or("no answer");
-            if flag(b, "first_contact") {
-                format!("Offline at first contact: {why}")
+            let line = if flag(b, "first_contact") {
+                "Offline at first contact"
             } else {
-                format!("Went offline: {why}")
+                "Went offline"
+            };
+            match text(b, "error").and_then(crate::core::outbound::short_reason) {
+                Some(why) => format!("{line}: {why}"),
+                None => line.to_string(),
             }
         }
         "engine_up" => match (flag(b, "first_contact"), text(b, "version")) {
@@ -734,6 +762,70 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "processing_rule_removed" => {
             format!("Rule {} removed", text(b, "name").unwrap_or("A rule"))
         }
+        // A processing flow's new version: saved here, imported, or read from its pinned file.
+        "processing_flow_saved" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let how = match text(b, "source") {
+                Some("file") => "read from its file",
+                Some("import") => "imported",
+                _ => "saved",
+            };
+            match int(b, "version") {
+                Some(v) => format!("Flow {name} {how}, version {v}"),
+                None => format!("Flow {name} {how}"),
+            }
+        }
+        // A flow's documents written to its worker: an apply of its version, or a restore of the
+        // documents last applied.
+        "processing_flow_applied" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let worker = text(b, "service")
+                .map(|s| names.integration(s))
+                .unwrap_or_else(|| "the worker".to_string());
+            match (text(b, "kind"), int(b, "version")) {
+                (Some("restore"), _) => format!("Flow {name} restored in {worker}"),
+                (_, Some(v)) => format!("Flow {name} applied to {worker}, version {v}"),
+                _ => format!("Flow {name} applied to {worker}"),
+            }
+        }
+        "processing_flow_apply_failed" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let what = if text(b, "kind") == Some("restore") {
+                "Restore"
+            } else {
+                "Apply"
+            };
+            match text(b, "reason") {
+                Some(reason) => format!("{what} of {name} failed: {reason}"),
+                None => format!("{what} of {name} failed"),
+            }
+        }
+        // What the setup pass found of a flow in its worker, since it last looked.
+        "processing_flow_in_tdarr" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let worker = text(b, "service")
+                .map(|s| names.integration(s))
+                .unwrap_or_else(|| "the worker".to_string());
+            // An apply that failed since the last look explains what the pass found: it is named,
+            // and the change is not put down to Tdarr.
+            match (text(b, "to"), int(b, "apply")) {
+                (Some("degraded"), Some(n)) => {
+                    format!("Flow {name} not as applied in {worker}: apply {n} failed")
+                }
+                (Some("missing"), Some(n)) => {
+                    format!("Flow {name} missing in {worker}: apply {n} failed")
+                }
+                (Some("degraded"), None) => format!("Flow {name} changed in {worker}"),
+                (Some("missing"), None) => format!("Flow {name} missing in {worker}"),
+                (Some("available"), _) => format!("Flow {name} as applied in {worker}"),
+                _ => format!("Flow {name} not read in {worker}"),
+            }
+        }
+        // A flow removed: no longer in force; its documents leave its worker.
+        "processing_flow_removed" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            format!("Flow {name} deleted")
+        }
         // A change the owner made to a worker service.
         "processing_worker_changed" => {
             let who = text(b, "name")
@@ -755,7 +847,9 @@ pub fn summary(e: &Event, names: &Names) -> String {
                     };
                     match (int(b, "from"), int(b, "to")) {
                         (Some(from), Some(to)) => {
-                            format!("Worker limit on {node}: {kind} {from} to {to}")
+                            let steps = int(b, "steps").unwrap_or((to - from).abs());
+                            let moved = from + (to - from).signum() * steps.min((to - from).abs());
+                            format!("Worker limit on {node}: {kind} {from} to {moved}")
                         }
                         _ => format!("Worker limit on {node} changed"),
                     }
@@ -802,12 +896,17 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 "act_requested" => format!("Queued for {who}: {what}"),
                 "act_sent" => format!("Delivered to {who}: {what}"),
                 "act_unknown" => format!("No clear answer from {who}: {what}"),
+                "act_confirmed"
+                    if text(b, "error_class") == Some(crate::core::outbox::DONE_BY_HAND) =>
+                {
+                    format!("Marked done on {who}: {what}")
+                }
                 "act_confirmed" => format!("Confirmed by {who}: {what}"),
                 "act_failed" => format!(
-                    "Failed on {who}: {}",
-                    text(b, "error").map(str::to_string).unwrap_or(what)
+                    "Failed on {who}: {what} \u{b7} {}",
+                    super::acts::reason(text(b, "error_class"), text(b, "error"))
                 ),
-                "act_cancelled" => format!("Cancelled: {what}"),
+                "act_cancelled" => format!("Canceled: {what}"),
                 _ => format!("Queued again for {who}: {what}"),
             }
         }
@@ -837,6 +936,40 @@ pub fn summary(e: &Event, names: &Names) -> String {
                     ),
                     None => format!("Stuck in {flow}: {file}"),
                 },
+            }
+        }
+        // A run of the processing controller's: queued, moved on, closed.
+        "processing_run_started" | "processing_run_changed" | "processing_run_closed" => {
+            let flow = text(b, "flow_name")
+                .or_else(|| text(b, "flow"))
+                .unwrap_or("a flow");
+            let file = text(b, "file").unwrap_or("file");
+            match (e.kind.as_str(), text(b, "state")) {
+                ("processing_run_started", _) => format!("Queued for {flow}: {file}"),
+                (_, Some("queued")) => format!("Queued again for {flow}: {file}"),
+                (_, Some("staged")) if b.get("retry").is_some() => {
+                    format!("Queued again for {flow}: {file}")
+                }
+                (_, Some("staged")) => format!("Waiting for {flow}: {file}"),
+                (_, Some("waiting")) => {
+                    format!("Handed to {} for {flow}: {file}", integration("service"))
+                }
+                (_, Some("handing_back")) => format!("Handing back from {flow}: {file}"),
+                (_, Some("not_needed")) => format!("Not needed in {flow}: {file}"),
+                (_, Some("cancelled")) => format!("Canceled in {flow}: {file}"),
+                (_, Some("failed")) => {
+                    let why = text(b, "detail").unwrap_or(file);
+                    format!("Failed in {flow}: {why}")
+                }
+                (_, Some("refused")) => {
+                    let why = text(b, "detail").unwrap_or(file);
+                    format!("Refused in {flow}: {why}")
+                }
+                (_, Some("imported")) => match text(b, "imported_name") {
+                    Some(name) => format!("Imported from {flow}: {name}"),
+                    None => format!("Imported from {flow}: {file}"),
+                },
+                _ => format!("Finished {flow}: {file}"),
             }
         }
         // The owner's notification channels; the subject names the channel.
@@ -997,6 +1130,24 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 labeled("Annotated", what)
             } else {
                 labeled("Annotation changed", what)
+            }
+        }
+        "guides_updated" => {
+            let revision = text(b, "revision").unwrap_or("");
+            let short = revision.get(..7).unwrap_or(revision);
+            let n = |key: &str| int(b, key).unwrap_or(0);
+            if b.get("previous").is_none_or(Value::is_null) {
+                format!(
+                    "Fetched at {short}: {}",
+                    units::counted(n("items"), "item", "items")
+                )
+            } else {
+                format!(
+                    "Updated to {short}: {} added, {} changed, {} removed",
+                    n("added"),
+                    n("changed"),
+                    n("removed")
+                )
             }
         }
         "setting_changed" => {

@@ -1,8 +1,8 @@
-/* Rules: four tabs in place of long tables (docs/profiles.md, Pages). Quality profiles (js/profiles.js),
-   Lists (js/lists.js), Naming (js/naming.js) and More: editions, protections, request rules and the
-   compiled policy. Over the tabs, where the policy comes from: the saved model with its version and
-   history, or the pinned policy file, read-only, with Import. Nothing here knows this installation's
-   profiles, groups or names: they come from the data. */
+/* Rules: five tabs (docs/profiles.md, Pages). Quality profiles (js/profiles.js), Lists (js/lists.js),
+   Naming (js/naming.js), Guides (js/guides.js: the guide catalog, read) and More: editions,
+   protections, request rules and the compiled policy. Over the tabs, where the policy comes from: the
+   saved model with its version and history, or the pinned policy file, read-only, with Import. Nothing
+   here knows this installation's profiles, groups or names: they come from the data. */
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $ } = MQ;
@@ -42,7 +42,7 @@
         actions: html`<span class="rl-source-actions"></span><a class="mq-btn" href="${MQ.to('lab')}">${icon('wand', 'mq-icon--sm')}Release lab</a>`,
         sub: html`<span class="rl-source"></span>`,
       })}<div id="tabs"></div><div id="view"></div></div>`);
-      const view = $('#view', root);
+      let view = $('#view', root);
 
       /* Where the policy comes from, and what can be done about it. */
       function paintSource() {
@@ -142,13 +142,15 @@
 
       /* ============================================================ More */
       async function drawMore() {
+        /* This draw's own view: after the reads below, `view` may be another tab's. */
+        const pane = view;
         const rules = await MQ.maybe('rules.json');
         const policy = MQ.live ? await MQ.api('/policy') : null;
         const editions = rules?.editions || [];
         const protections = rules?.protections || [];
         const requestRules = rules?.requestRules || [];
         const sentence = c => Object.entries(c || {}).map(([k, v]) => `${k.replace(/_/g, ' ')} ${Array.isArray(v) ? v.join(', ') : typeof v === 'object' ? '(...)' : v}`).join('; ');
-        view.innerHTML = String(html`<div class="rl-more-grid">
+        pane.innerHTML = String(html`<div class="rl-more-grid">
           <section class="mq-panel" id="more-editions"><div class="mq-panel-head"><h3>Editions</h3><span class="mq-tag">${fmt.num(editions.length)}</span></div>
             <div class="mq-panel-body rl-editions">${editions.map(e => html`<span class="mq-tag" data-tip="${(e.aliases || []).join(', ')}">${e.label}${e.default ? html` <span class="mq-badge mq-badge--line">Default</span>` : ''}</span>`)}</div></section>
           <section class="mq-panel" id="more-protections"><div class="mq-panel-head"><h3>Protections</h3><span class="mq-tag">${fmt.num(protections.length)}</span></div>
@@ -162,7 +164,7 @@
         </div>`);
         const section = MQ.hash.get('section');
         const at = { editions: 'more-editions', protections: 'more-protections', requests: 'more-requests', traits: 'more-policy' }[section];
-        if (at) $(`#${at}`, view)?.scrollIntoView({ block: 'start' });
+        if (at) $(`#${at}`, pane)?.scrollIntoView({ block: 'start' });
       }
 
       /* ============================================================ tabs */
@@ -170,18 +172,24 @@
         profiles: () => MQ.profiles.draw(view, ctx),
         lists: () => MQ.lists.draw(view, ctx),
         naming: () => MQ.naming.draw(view, ctx),
+        guides: () => MQ.guides.draw(view),
         more: drawMore,
       };
       const show = tab => {
         MQ.drawer.current?.close();
-        /* Each tab wires the view itself; nothing of the tab before stays on it. */
-        for (const k of ['onclick', 'onkeydown', 'ondragstart', 'ondragend', 'ondragover', 'ondrop']) view[k] = null;
+        /* Each draw of a tab gets a view of its own and wires it itself. The view of the draw before leaves the
+           page with everything on it: an answer that comes late is written to a view nobody sees. */
+        const next = document.createElement('div');
+        next.id = 'view';
+        view.replaceWith(next);
+        view = next;
         DRAW[tab]?.();
       };
       const tabs = MQ.tabs.mount($('#tabs', root), [
         { id: 'profiles', label: 'Quality profiles', count: (ctx.profiles.profiles || []).length },
         { id: 'lists', label: 'Lists', count: (ctx.lists.lists || []).length },
         { id: 'naming', label: 'Naming' },
+        { id: 'guides', label: 'Guides' },
         { id: 'more', label: 'More' },
       ], show);
       /* Opening or closing a profile is a change of the address within the tab. */

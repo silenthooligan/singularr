@@ -28,6 +28,10 @@ pub const CREDIT: &str = "IP geolocation by DB-IP";
 pub const CREDIT_URL: &str = "https://db-ip.com";
 /// Where the database is downloaded from.
 pub const ORIGIN: &str = "https://download.db-ip.com";
+/// What the allowlist and the logs call that host. An integration's id is letters, digits and
+/// hyphens: the colon keeps this label from ever being one. An integration named `db-ip`
+/// keeps its own profile and its own pause.
+pub const LABEL: &str = "singularr:db-ip";
 /// The one path the download asks for: a month's file, `{month}` written `YYYY-MM`.
 pub const FILE_PATH: &str = "/free/dbip-city-lite-{month}.mmdb.gz";
 /// How long the download of one file may take: some 60 MB.
@@ -630,7 +634,7 @@ mod tests {
         assert_eq!(month_in("dbip-city-lite-2026-1.mmdb"), None);
         assert_eq!(month_in(".dbip-city-lite-2026-11.mmdb.part"), None);
         let mut allow = Allowlist::default();
-        allow.allow_integration("db-ip", ORIGIN, calls()).unwrap();
+        allow.allow_integration(LABEL, ORIGIN, calls()).unwrap();
         assert!(allow.check(Method::Get, &url_of("2026-11")).is_ok());
         for refused in [
             "https://download.db-ip.com/free/dbip-country-lite-2026-11.mmdb.gz",
@@ -690,7 +694,7 @@ mod tests {
         );
         recorded.answer_bytes(Method::Get, "dbip-city-lite-2026-08.mmdb.gz", 200, &mmdb);
         let mut allow = Allowlist::default();
-        allow.allow_integration("db-ip", ORIGIN, calls()).unwrap();
+        allow.allow_integration(LABEL, ORIGIN, calls()).unwrap();
         let out = Outbound::with_transport(allow, recorded.clone());
         let dir = std::env::temp_dir().join(format!(
             "singularr-geoip-{}-{}",

@@ -62,7 +62,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 const RADARR: &str = "http://192.0.2.61:7979";
@@ -2515,10 +2515,12 @@ async fn an_integration_is_down_while_any_pass_of_it_fails() {
         .await
         .unwrap();
 
+    // The line a person reads says why in short. The error, which names a host, a status and a
+    // path, stays on the integration's record.
     let shown = listed_integration(&app, &read, "radarr").await;
     assert_eq!(
         (shown["state"].as_str(), shown["detail"].as_str()),
-        (Some("down"), Some(DOWN))
+        (Some("down"), Some("Service error"))
     );
     let status = statuses(&t.pool, &st.engines).await.unwrap();
     let row = status.iter().find(|s| s.engine == "radarr").unwrap();
@@ -2650,6 +2652,12 @@ async fn the_runtimes_jobs_leave_the_pass_rows_alone() {
         schedules.iter().all(|s| s.integration.is_none()),
         "{schedules:?}"
     );
+    // The guide catalog's job has its own tests (`guides_db.rs`). This start has no handler for
+    // it: its schedule is not written.
+    let schedules: Vec<_> = schedules
+        .into_iter()
+        .filter(|s| s.kind != singularr::guides::KIND)
+        .collect();
     let jobs = start_jobs(&st).await;
     for s in &schedules {
         let ended = runtime::run_and_wait(&t.pool, &s.key, serde_json::json!({}))
@@ -3944,7 +3952,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         async move {
             for sql in [
                 "DELETE FROM processing_rule_log",
-                "DELETE FROM jobs WHERE queue = 'acts'",
+                "DELETE FROM jobs WHERE queue IN ('acts', 'acts.read')",
                 "DELETE FROM acts",
             ] {
                 sqlx::query(sql).execute(&pool).await.unwrap();
@@ -4074,6 +4082,23 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
     );
     assert_eq!(staged_calls(&recorded), 6);
 
+    // No connection before the call reached the bridge: the claim fails in Singularr's words.
+    // The connection's own error, which names a host and a path, stays on the act.
+    clear().await;
+    recorded.fail_once(Method::Post, &stage, singularr::core::outbound::UNREACHABLE);
+    run().await;
+    let unreached = newest(asked.id).await;
+    assert_eq!(
+        (unreached.outcome.as_str(), unreached.detail.as_deref()),
+        ("failed", Some("Not sent"))
+    );
+    let act = singularr::core::outbox::act(&t.pool, unreached.act_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(act.error.unwrap().contains("did not answer"));
+    assert_eq!(staged_calls(&recorded), 7);
+
     // A pass after one that was cut short reads the same import again. The claim of the same
     // rule and import is that pass's entry: no second entry, no second act. Its act is sent once.
     clear().await;
@@ -4167,7 +4192,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
             .await
             .unwrap();
     assert_eq!(acts_of_file, 1);
-    assert_eq!(staged_calls(&recorded), 7);
+    assert_eq!(staged_calls(&recorded), 8);
     acts.stop().await;
     t.drop_db().await;
 }
@@ -4305,14 +4330,17 @@ async fn each_action_of_a_manager_has_its_own_access() {
     );
     st.engines.access.load(&t.pool).await.unwrap();
     let sonarr = st.engines.access.of("sonarr");
-    assert_eq!(sonarr.acting, ["search", "grab", "import", "remove"]);
+    assert_eq!(
+        sonarr.acting,
+        ["search", "grab", "import", "remove", "import-file"]
+    );
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT action, access FROM integration_access WHERE integration = 'sonarr' ORDER BY action",
     )
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
     assert!(
         rows.iter()
             .all(|(action, access)| action != "*" && access == "act")
@@ -4362,7 +4390,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
         (Some("act".into()), Some("read".into()))
     );
 
-    // The word of the whole integration: one event for each of the three that change.
+    // The word of the whole integration: one event for each of the five that change.
     let before = core_store::latest_event_id(&t.pool).await.unwrap();
     let (status, _, _) = call(
         &app,
@@ -4373,7 +4401,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(kinds(&t.pool, before).await.len(), 3);
+    assert_eq!(kinds(&t.pool, before).await.len(), 5);
     assert!(out.check(Method::Delete, &remove, &Sent::None).is_ok());
     // An action the type does not have is refused.
     let (status, _, _) = call(
@@ -4420,7 +4448,7 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(recorded.len(), 8, "{recorded:?}");
+    assert_eq!(recorded.len(), 11, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -4502,6 +4530,8 @@ async fn start_jobs_with(st: &AppState, sync: Option<Arc<lifecycle_sync::SyncJob
             // The plays jobs have their own tests (`plays_db.rs`): their schedules are left out.
             plays: None,
             locations: None,
+            // The guide catalog's job has its own tests (`guides_db.rs`).
+            guides: None,
             processing: sync
                 .as_ref()
                 .map(|_| singularr::processing::service::ProcessingDeps {
@@ -4512,6 +4542,7 @@ async fn start_jobs_with(st: &AppState, sync: Option<Arc<lifecycle_sync::SyncJob
                     jitter: st.config.sync.jitter,
                     settings: st.settings.clone(),
                     policy: st.policy.clone(),
+                    flows: st.config.flows_path.clone(),
                 }),
             sync,
             intents: request_rules(),
@@ -4558,6 +4589,7 @@ fn state_over(pool: &PgPool, journal: Journal, extra: &[(&str, &str)], out: &Out
         home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
         settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         pages: Default::default(),
+        guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, out)),
         notify: singularr::notify::service::Notifier::new(
             pool.clone(),
@@ -4603,6 +4635,66 @@ async fn call(
         .unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, content_type, json)
+}
+
+/// A path of the API's document with each parameter filled: `/api/v1/titles/{id}` is
+/// `/api/v1/titles/1`.
+fn filled(path: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for c in path.chars() {
+        match c {
+            '{' => {
+                inside = true;
+                out.push('1');
+            }
+            '}' => inside = false,
+            c if !inside => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every operation of the API's document answers 401 without a caller, unless the document
+/// marks it without security: `GET /api/v1/health` alone. It needs no database: a request
+/// without credentials is refused before the pool is touched. The app's router without its read
+/// check fails it.
+#[tokio::test]
+async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://x@127.0.0.1:1/x")
+        .unwrap();
+    let app = routes::router(state(&pool, Journal::new()));
+    let doc = serde_json::to_value(routes::openapi()).unwrap();
+    let mut open = std::collections::BTreeSet::new();
+    let mut asked = 0;
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in ["get", "post", "put", "patch", "delete"] {
+            let Some(op) = item.get(method) else {
+                continue;
+            };
+            let unsecured = op["security"].as_array().is_some_and(|s| {
+                s.iter()
+                    .any(|r| r.as_object().is_some_and(|o| o.is_empty()))
+            });
+            if unsecured {
+                open.insert(format!("{} {path}", method.to_ascii_uppercase()));
+                continue;
+            }
+            let (status, _, problem) =
+                call(&app, &method.to_ascii_uppercase(), &filled(path), &[], None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(problem["code"], "singularr.unauthorized", "{method} {path}");
+            asked += 1;
+        }
+    }
+    assert_eq!(
+        open,
+        std::collections::BTreeSet::from(["GET /api/v1/health".to_string()])
+    );
+    assert!(asked > 100, "{asked} operations asked");
 }
 
 #[tokio::test]
@@ -4672,6 +4764,25 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     );
     let (status, _, _) = call(&app, "GET", "/api/v1/integrations", &[], None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A key without `admin` revokes no key, its own neither.
+    let (status, _, refused) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/keys/{}", writer.key.id),
+        &[("authorization", read.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, _, refused) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/keys/{}", reader.key.id),
+        &[("authorization", read.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     for path in [
         "/api/v1/titles",
         "/api/v1/libraries",
@@ -9777,7 +9888,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         assert_eq!(job["id"], "20261115T001015Z-cb34e7ec");
         job["state"] = serde_json::json!("output_staged");
         job["updated"] = serde_json::json!("2026-11-23T16:10:00Z");
-        job["staged_output"] = serde_json::json!("/media/hush/staging/movies/k.mkv");
+        job["staged_output"] = serde_json::json!("/media/processing/staging/movies/k.mkv");
         job["events"]
             .as_array_mut()
             .unwrap()
@@ -9827,7 +9938,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(verifying.state, "verifying");
     assert_eq!(
         verifying.output_path.as_deref(),
-        Some("/media/hush/staging/movies/k.mkv")
+        Some("/media/processing/staging/movies/k.mkv")
     );
     assert_eq!(verifying.events.len(), 2);
     assert_eq!(verifying.first_seen_at, staged.first_seen_at);
@@ -10231,7 +10342,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         worker_libraries[4],
         json!({
             "id": "HushMovHEVC_1080", "name": "Movies - HUSH HEVC 1080p",
-            "folder": "/media/hush/queue/movies/hevc_1080p",
+            "folder": "/media/processing/queue/movies/hevc_1080p",
             "flow": {"id": "hush_movie_hevc_1080_v1", "name": "HUSH Movie HEVC 1080p (SHH)"},
             "priority": 15, "held": false, "watching": true, "transcodes": 108,
             "savedBytes": 224_777_461_416_i64
@@ -10416,7 +10527,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let source = "Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv";
     let made = "Avatar - The Last Airbender (2024) - - S01E01 [NF WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[Kitsune].mkv";
     let staging =
-        "/media/hush/staging/shows/hevc_1080p/Avatar - The Last Airbender (2024) -/Season 01";
+        "/media/processing/staging/shows/hevc_1080p/Avatar - The Last Airbender (2024) -/Season 01";
     assert_eq!(
         recent[0],
         json!({
@@ -10583,11 +10694,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert!(one["episode"].is_null());
     let ledger_json: serde_json::Value = serde_json::from_str(&ledger).unwrap();
     assert_eq!(one["raw"], ledger_json["jobs"][2]);
-    // No worker holds a record of this run's file, so there are no reports of it.
+    // No worker holds a record of this run's file, so there are no reports of it. A service's run
+    // has no controller part.
     assert_eq!(one["reports"], json!(null));
+    assert_eq!(one["controller"], json!(null));
     let mut without_raw = one.clone();
     without_raw.as_object_mut().unwrap().remove("raw");
     without_raw.as_object_mut().unwrap().remove("reports");
+    without_raw.as_object_mut().unwrap().remove("controller");
     assert_eq!(
         keys(&without_raw),
         keys(&recent[0]),
@@ -11012,6 +11126,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let mut worked_on = untitled(&one);
     worked_on.as_object_mut().unwrap().remove("raw");
     worked_on.as_object_mut().unwrap().remove("reports");
+    worked_on.as_object_mut().unwrap().remove("controller");
     assert_eq!(
         (
             &record["processing"]["open"],
@@ -11211,12 +11326,18 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     };
     // Each action with its own access.
     let send = json!([{"id": "send", "label": "Send a file to a flow", "access": "read"}]);
-    let manager = json!([
+    let sonarr_actions = json!([
         {"id": "search", "label": "Search for releases", "access": "read"},
         {"id": "grab", "label": "Grab a release", "access": "read"},
         {"id": "import", "label": "Import a refused download", "access": "read"},
-        {"id": "remove", "label": "Remove a download", "access": "read"}
+        {"id": "remove", "label": "Remove a download", "access": "read"},
+        {"id": "import-file", "label": "Import a processed file", "access": "read"}
     ]);
+    // Radarr's are Sonarr's and the change of a movie.
+    let mut manager = sonarr_actions.clone();
+    manager.as_array_mut().unwrap().push(
+        json!({"id": "edit", "label": "Change a movie's profile and folder", "access": "read"}),
+    );
 
     // By default Singularr observes: every integration is read, and only the processing
     // services and the managers have actions that could be allowed.
@@ -11251,7 +11372,13 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 {"id": "requeue", "label": "Requeue a file", "access": "read"},
                 {"id": "scan", "label": "Scan a library", "access": "read"},
                 {"id": "watch", "label": "Switch folder watching", "access": "read"},
-                {"id": "flow", "label": "Assign a flow to a library", "access": "read"}
+                {"id": "flow", "label": "Assign a flow to a library", "access": "read"},
+                {"id": "flow-write", "label": "Write Singularr's flows", "access": "read"},
+                {"id": "library-write", "label": "Write Singularr's libraries", "access": "read"},
+                {"id": "flow-remove", "label": "Remove Singularr's flows", "access": "read"},
+                {"id": "library-remove", "label": "Remove Singularr's libraries", "access": "read"},
+                {"id": "enqueue", "label": "Queue files in Singularr's libraries", "access": "read"},
+                {"id": "record-remove", "label": "Clear file records in Singularr's libraries", "access": "read"}
             ])
         )
     );
@@ -11274,8 +11401,10 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 send.clone()
             } else if panel["id"] == "tdarr" {
                 worker["actions"].clone()
-            } else if panel["id"] == "radarr" || panel["id"] == "sonarr" {
+            } else if panel["id"] == "radarr" {
                 manager.clone()
+            } else if panel["id"] == "sonarr" {
+                sonarr_actions.clone()
             } else {
                 json!([])
             },
@@ -11707,6 +11836,9 @@ fn acts_runtime(st: &AppState) -> runtime::Running {
     .handle(outbox::SEND_KIND, Arc::new(outbox::SendJob(acts.clone())))
     .handle(outbox::CONFIRM_KIND, Arc::new(outbox::ConfirmJob(acts)))
     .workers(outbox::QUEUE, outbox::WORKERS)
+    .workers(outbox::READ_QUEUE, outbox::READ_WORKERS)
+    .per_integration(outbox::QUEUE, outbox::PER_INTEGRATION)
+    .per_integration(outbox::READ_QUEUE, outbox::PER_INTEGRATION)
     .start()
 }
 
@@ -11715,7 +11847,7 @@ async fn acts_rest(pool: &PgPool) {
     for _ in 0..300 {
         let busy: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM acts WHERE state IN ('pending', 'sending'))
-                  + (SELECT count(*) FROM jobs WHERE queue = 'acts'
+                  + (SELECT count(*) FROM jobs WHERE queue IN ('acts', 'acts.read')
                      AND (state = 'running' OR (state = 'queued' AND run_at <= now())))",
         )
         .fetch_one(pool)
@@ -11737,7 +11869,8 @@ async fn deliver_acts(st: &AppState) {
     loop {
         let next: Option<(String, serde_json::Value)> = sqlx::query_as(
             "UPDATE jobs SET state = 'done', finished_at = now()
-             WHERE id = (SELECT id FROM jobs WHERE queue = 'acts' AND state = 'queued'
+             WHERE id = (SELECT id FROM jobs WHERE queue IN ('acts', 'acts.read')
+                         AND state = 'queued'
                          ORDER BY id LIMIT 1)
              RETURNING kind, payload",
         )
@@ -11945,7 +12078,18 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     let damsel = json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "audio"}).to_string();
     // The answer is lost: no clear answer.
     recorded.fail_once(Method::Post, &stage, "connection reset by peer");
-    let (status, _, lost) = send_click(&app, &damsel).await;
+    let lost_key = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "send-lost"),
+    ];
+    let (status, _, lost) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/runs",
+        &lost_key,
+        Some(&damsel),
+    )
+    .await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
     assert_eq!(lost["code"], "singularr.unconfirmed");
     let act = lost["act"].as_i64().expect("the problem names its act");
@@ -11965,7 +12109,16 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     .execute(&t.pool)
     .await
     .unwrap();
-    assert_eq!(st.outbox().confirm(act, 1, 2).await.unwrap(), "Confirmed");
+    // The first read's job runs at once: it may find the run before this read does, while it
+    // reads or before it starts. Either way a read confirms the act.
+    let line = st.outbox().confirm(act, 1, 2).await.unwrap();
+    assert!(
+        matches!(
+            line.as_str(),
+            "Confirmed" | "Settled meanwhile" | "Already confirmed"
+        ),
+        "{line}"
+    );
     let confirmed = read(act).await;
     assert_eq!(
         (
@@ -11976,6 +12129,18 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     );
     let journaled = get_ok(&app, "/api/v1/journal?kind=processing.sent").await;
     assert_eq!(journaled["events"][0]["body"]["run"], "hush:j-lost");
+    assert_eq!(staged_calls(&recorded), 1);
+    // The send again under its key, its run open now: that act, nothing sent again.
+    let (status, _, replay) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/runs",
+        &lost_key,
+        Some(&damsel),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replay}");
+    assert_eq!(replay["act"], json!(act));
     assert_eq!(staged_calls(&recorded), 1);
 
     // A timeout: unknown. A second send of the file and the flow is that act: no second call.
@@ -12165,7 +12330,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
         .remove(0);
     assert_eq!(
         (freed.outcome.as_str(), freed.detail.as_deref()),
-        ("held", Some("Cancelled"))
+        ("held", Some("Canceled"))
     );
     assert!(
         processing_store::sent_paths(&t.pool, std::slice::from_ref(&damsel_path))
@@ -12768,14 +12933,24 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     assert!(own);
     // The act holds the file and the flow: a second act of them is refused by the index.
     let second = sqlx::query(
-        "INSERT INTO acts (integration, action, idempotency_key, open_key, request_hash, request,
-                           actor)
-         VALUES ('hush', 'send', 'api:x:k', $1, 'h', '{}', 'user:o')",
+        "INSERT INTO acts (integration, kind, action, idempotency_key, open_key, request_hash,
+                           request, actor)
+         VALUES ('hush', 'bridge', 'send', 'api:x:k', $1, 'h', '{}', 'user:o')",
     )
     .bind(act.open_key.as_deref())
     .execute(&t.pool)
     .await;
-    assert!(second.is_err(), "the open key holds");
+    let code = second
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code())
+        .map(|c| c.to_string());
+    assert_eq!(
+        code.as_deref(),
+        Some("23505"),
+        "the open key holds: {second:?}"
+    );
     let gone: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM information_schema.columns
                  WHERE table_name = 'processing_rule_log' AND column_name = 'job_id'),
@@ -12785,6 +12960,88 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     .await
     .unwrap();
     assert_eq!(gone, (0, 0));
+    t.drop_db().await;
+}
+
+/// Migration 0030: an open key holds through `sent`. The sends of B10a in `sent` give theirs up,
+/// the bridge refusing a repeat itself. Every act names the kind of integration it is for.
+#[tokio::test]
+async fn the_act_keys_migration_frees_the_sent_sends_and_names_each_act_s_kind() {
+    let Some(t) = TestDb::bare("m0030").await else {
+        return;
+    };
+    db::MIGRATOR
+        .run_to(29, &t.pool)
+        .await
+        .expect("the migrations before 0030 apply");
+    let pending = db::pending_migrations(&t.pool).await.unwrap();
+    assert!(pending[0].starts_with("30 "), "{pending:?}");
+    let send = |key: &'static str, open: &'static str, state: &'static str| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO acts (integration, action, idempotency_key, open_key, request_hash,
+                               request, actor, state)
+             VALUES ('hush', 'send', $1, $2, 'h', '{}', 'rule:1', $3) RETURNING id",
+        )
+        .bind(key)
+        .bind(open)
+        .bind(state)
+        .fetch_one(&t.pool)
+    };
+    let sent = send("rule:1:7:1", "send:hush:/a.mkv:audio", "sent")
+        .await
+        .unwrap();
+    let waiting = send("rule:1:7:2", "send:hush:/b.mkv:audio", "pending")
+        .await
+        .unwrap();
+    db::migrate(&t.pool).await.expect("0030 applies");
+    assert!(db::pending_migrations(&t.pool).await.unwrap().is_empty());
+    let row = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<String>, String)>(
+                "SELECT open_key, kind FROM acts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(row(sent).await, (None, "bridge".to_string()));
+    assert_eq!(
+        row(waiting).await,
+        (
+            Some("send:hush:/b.mkv:audio".to_string()),
+            "bridge".to_string()
+        )
+    );
+    // A sent act holds its open key now: a second act with it is refused by the index.
+    let act = |key: &'static str, open: &'static str, state: &'static str| {
+        sqlx::query(
+            "INSERT INTO acts (integration, kind, action, idempotency_key, open_key, request_hash,
+                               request, actor, state)
+             VALUES ('radarr', 'manager', 'grab', $1, $2, 'h', '{}', 'user:o', $3)",
+        )
+        .bind(key)
+        .bind(open)
+        .bind(state)
+        .execute(&t.pool)
+    };
+    act("api:o:g-1", "grab:radarr:500:g:17", "sent")
+        .await
+        .unwrap();
+    let second = act("api:o:g-2", "grab:radarr:500:g:17", "pending").await;
+    let code = second
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code())
+        .map(|c| c.to_string());
+    assert_eq!(code.as_deref(), Some("23505"), "{second:?}");
+    // The key the sent send gave up is free.
+    act("api:o:s-1", "send:hush:/a.mkv:audio", "pending")
+        .await
+        .unwrap();
     t.drop_db().await;
 }
 
@@ -12919,7 +13176,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             &json!(true),
             &json!(null),
             &json!(null),
-            &json!("/media/hush/queue/movies/hevc_1080p")
+            &json!("/media/processing/queue/movies/hevc_1080p")
         )
     );
     // The worker library whose folder holds that queue, and the flow it runs, with its steps.
@@ -12975,7 +13232,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (&av1["fits"], &av1["worker"], &av1["runs"], &av1["lastRun"]),
         (&json!(true), &json!(null), &json!(0), &json!(null))
     );
-    assert_eq!(av1["queue"], "/media/hush/queue/movies/av1_1080p");
+    assert_eq!(av1["queue"], "/media/processing/queue/movies/av1_1080p");
     let strip = option(&options, "strip");
     assert_eq!(
         (&strip["wouldSend"], &strip["queue"], &strip["worker"]),
@@ -13317,7 +13574,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let in_queue = |job: &str| {
         let taken = |flow: &str| {
             json!({"flow": flow, "mode": flow, "would_stage": false,
-                   "queue": format!("/media/hush/queue/movies/{flow}_1080p"),
+                   "queue": format!("/media/processing/queue/movies/{flow}_1080p"),
                    "queue_path": null, "reason": "already_staged", "job": job})
         };
         json!({"path": kingdom_path, "exists": true, "flows": [
@@ -13647,6 +13904,132 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
     old_acts.stop().await;
+    t.drop_db().await;
+}
+
+/// A send that fails says why in a line a person reads: the bridge's refusal in its own words on
+/// one line, every other failure one sentence. A connection's error, which names a host and a
+/// path, stays on the act and in the log.
+#[tokio::test]
+async fn a_send_that_fails_names_no_host_or_path() {
+    let Some(t) = TestDb::new("sendwords").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::{UNREACHABLE, encode_component};
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    ledger_catalog(&t.pool, &journal, &recorded).await;
+    record_processing(&recorded, "hush_health_live.json");
+    recorded.answer(
+        Method::Get,
+        &format!("{HUSH}/stage?path="),
+        200,
+        &fixture("hush_stage_movie_live.json"),
+    );
+    let out = outbound(recorded.clone());
+    let st = state_over(&t.pool, journal.clone(), &[("HUSH_URL", HUSH)], &out);
+    let app = routes::router(st.clone());
+    let acts = acts_runtime(&st);
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let bridge = st.engines.processor("hush").unwrap().clone();
+    processing::pass(&t.pool, &bridge, processing::Read::Whole)
+        .await
+        .unwrap();
+    let (status, _, allowed) = call(
+        &app,
+        "PATCH",
+        "/api/v1/integrations/hush",
+        &session,
+        Some(r#"{"access": "act"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    let send = json!({"title": "movie-1495", "file": KINGDOM_FILE, "flow": "hevc"}).to_string();
+    let stage = format!("{HUSH}/stage");
+
+    // A refusal: the bridge's own words, on one line.
+    recorded.answer_once(
+        Method::Post,
+        &stage,
+        422,
+        r#"{"staged": false, "reason": "refused", "detail": "hushq:\n  no such\tqueue"}"#,
+        &[],
+    );
+    let (status, _, refused) = send_click(&app, &send).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(
+        refused["detail"],
+        "HUSH refused the file: hushq: no such queue"
+    );
+
+    // No connection: one sentence. The act keeps the connection's own error.
+    recorded.fail_once(Method::Post, &stage, UNREACHABLE);
+    let (status, _, unreached) = send_click(&app, &send).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{unreached}");
+    assert_eq!(unreached["detail"], "Could not reach HUSH.");
+    let act = singularr::core::outbox::act(&t.pool, unreached["act"].as_i64().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(act.error_class.as_deref(), Some("error"));
+    assert!(act.error.unwrap().contains("10.0.0.60"));
+
+    // The options of the file while the bridge does not answer: said so, in short.
+    recorded.fail(Method::Get, &format!("{HUSH}/stage?path="), UNREACHABLE);
+    let options = get_ok(
+        &app,
+        &format!(
+            "/api/v1/processing/options?title=movie-1495&file={}",
+            encode_component(KINGDOM_FILE)
+        ),
+    )
+    .await;
+    assert_eq!(
+        (&options["canSend"], &options["why"]),
+        (&json!(false), &json!("No answer from HUSH"))
+    );
+    acts.stop().await;
+    t.drop_db().await;
+}
+
+/// A failed read of a manager outside an act says why in short on the lines a person reads: an
+/// integration's test and the Lab's parse. The error, which names a host, a status and a path,
+/// goes to the log.
+#[tokio::test]
+async fn a_failed_read_of_a_manager_names_no_host_or_path() {
+    let Some(t) = TestDb::new("readwords").await else {
+        return;
+    };
+    use serde_json::json;
+    let recorded = Recorded::new();
+    recorded.answer(Method::Get, "/api/v3/system/status", 401, "");
+    recorded.fail(
+        Method::Get,
+        "/api/v3/parse",
+        singularr::core::outbound::UNREACHABLE,
+    );
+    let out = outbound(recorded.clone());
+    let st = state_over(&t.pool, Journal::new(), &[("RADARR_API_KEY", "k")], &out);
+    let app = routes::router(st);
+    let owner: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let test = "/api/v1/integrations/radarr/test";
+    let (status, _, tested) = call(&app, "POST", test, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{tested}");
+    assert_eq!(
+        (&tested["ok"], &tested["detail"]),
+        (&json!(false), &json!("Unauthorized"))
+    );
+    let (status, _, parsed) = call(
+        &app,
+        "POST",
+        "/api/v1/releases/shadow/parse",
+        &owner,
+        Some(r#"{"name": "Damsel.2024.1080p.WEB-DL-FLUX", "arr": "radarr"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{parsed}");
+    assert_eq!(parsed["detail"], "Could not reach radarr.");
     t.drop_db().await;
 }
 
@@ -13983,7 +14366,7 @@ async fn a_run_is_working_while_a_worker_runs_a_flow_on_a_copy_of_its_file() {
     let recorded = Recorded::new();
     record_processing(&recorded, "hush_health.json");
     // The bridge's job: staged days ago, waiting at its queue path.
-    let queue = "/media/hush/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
+    let queue = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
     let job = json!({
         "id": "20261120T100000Z-0f0e0d0c", "created": "2026-11-20T10:00:00Z",
         "updated": "2026-11-20T10:00:05Z", "mode": "uhd-audio", "trigger": "tag:hush-audio",
@@ -14272,7 +14655,8 @@ fn record_worker(recorded: &Recorded) {
 
 /// The worker's changes are the owner's, each only while Singularr may act on the worker: under
 /// read access every route answers 403 `singularr.not_allowed` and nothing at all is asked of
-/// the worker; under write access each act goes in its one form and is journaled.
+/// the worker. Under write access each change is an act of the outbox: it goes in its one form,
+/// its answer names its act and it is journaled.
 #[tokio::test]
 async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     let Some(t) = TestDb::new("worker_acts").await else {
@@ -14313,7 +14697,8 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
             })
             .collect()
     };
-    let queue_file = "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
+    let queue_file =
+        "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
     let every: Vec<(String, Option<String>)> = vec![
         (
             at("/nodes/TNUn37R/limits"),
@@ -14451,6 +14836,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     assert!(changes(&recorded).is_empty(), "nothing was changed");
 
     // Each act, as the owner: the limit moves from 4 to 6 in two steps.
+    let acts_running = acts_runtime(&st);
     let mut answers = Vec::new();
     for (path, body) in &every {
         if path.ends_with("/cancel") {
@@ -14461,9 +14847,14 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         answers.push(answer);
     }
     assert_eq!(
-        answers[0],
-        json!({"act": "limits", "service": "tdarr", "steps": 2})
+        (
+            &answers[0]["act"],
+            &answers[0]["service"],
+            &answers[0]["steps"]
+        ),
+        (&json!("limits"), &json!("tdarr"), &json!(2))
     );
+    assert!(answers.iter().all(|a| a["act_id"].is_i64()), "{answers:?}");
     let sent = changes(&recorded);
     let paths: Vec<&str> = sent.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
@@ -14543,8 +14934,16 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         Some(r#"{"paused": false}"#),
     )
     .await;
+    acts_running.stop().await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["code"], "singularr.refused");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("Tdarr refused the change")),
+        "{refused}"
+    );
+    assert!(refused["act"].is_i64(), "{refused}");
     let later = core_store::events_after(&t.pool, after_access, 100)
         .await
         .unwrap();
@@ -14555,6 +14954,975 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
             .count(),
         6
     );
+    t.drop_db().await;
+}
+
+/// Each change of the worker is an act of the outbox. Two posts with one key send it once. One
+/// without a clear answer is read: a limit and a cancel the reads do not find fail, never sent
+/// again. A requeue and a scan wait for the owner. A pause, folder watching and a flow are sent
+/// again. A second change of the same thing asking something else answers 409 while the first
+/// is open. An act whose access is taken back before its send fails with nothing sent.
+#[tokio::test]
+async fn each_worker_change_is_an_act_sent_once_for_its_key() {
+    let Some(t) = TestDb::new("worker_outbox").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    record_worker(&recorded);
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &fixture("tdarr_nodes_busy_live.json"),
+    );
+    let out = outbound(recorded.clone());
+    let st = state_over(&t.pool, journal.clone(), &[("TDARR_URL", TDARR)], &out);
+    let app = routes::router(st.clone());
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    processing::pass(&t.pool, &worker, processing::Read::Whole)
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "tdarr",
+            Access::Act,
+        )
+        .await
+        .unwrap();
+    let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
+    let queue_file =
+        "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
+    // Each change: its action, its route and body, the call it makes.
+    let every: [(&str, String, Option<String>, &str); 7] = [
+        (
+            "limits",
+            at("/nodes/TNUn37R/limits"),
+            Some(json!({"kind": "transcodeGpu", "to": 5}).to_string()),
+            "/api/v2/alter-worker-limit",
+        ),
+        (
+            "pause",
+            at("/nodes/TNUn37R/pause"),
+            Some(json!({"paused": true}).to_string()),
+            "/api/v2/update-node",
+        ),
+        (
+            "cancel",
+            at("/nodes/TNUn37R/workers/yearly-yak/cancel"),
+            None,
+            "/api/v2/cancel-worker-item",
+        ),
+        (
+            "requeue",
+            at("/requeue"),
+            Some(json!({"path": queue_file}).to_string()),
+            "/api/v2/bulk-update-files",
+        ),
+        (
+            "scan",
+            at("/libraries/HushShowHEVC_1080/scan"),
+            None,
+            "/api/v2/scan-files",
+        ),
+        (
+            "watch",
+            at("/libraries/HushShowHEVC_1080/watch"),
+            Some(json!({"on": false}).to_string()),
+            "/api/v2/toggle-folder-watch",
+        ),
+        (
+            "flow",
+            at("/libraries/HushShowHEVC_1080/flow"),
+            Some(json!({"flow": "hush_movie_hevc_1080_v1"}).to_string()),
+            "/api/v2/cruddb",
+        ),
+    ];
+    // The calls that change something at one path: none of the worker's reads.
+    let changed = |endpoint: &str| {
+        recorded
+            .calls_sent()
+            .iter()
+            .filter(|c| c.method == Method::Post && c.url.ends_with(endpoint))
+            .filter(|c| {
+                let Sent::Json(text) = &c.body else {
+                    return true;
+                };
+                let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                !matches!(body["data"]["mode"].as_str(), Some("getAll" | "getById"))
+                    && !body["data"]["opts"].is_object()
+            })
+            .count()
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // Two posts with one key: one act, one call.
+    let acts_running = acts_runtime(&st);
+    for (action, path, body, endpoint) in &every {
+        let key = format!("{action}-1");
+        let headers = [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key.as_str()),
+        ];
+        let (status, _, first) = call(&app, "POST", path, &headers, body.as_deref()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {first}");
+        let (status, _, again) = call(&app, "POST", path, &headers, body.as_deref()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {again}");
+        assert_eq!(
+            (&first["act"], &first["service"], &again["act_id"]),
+            (&json!(action), &json!("tdarr"), &first["act_id"]),
+            "{path}"
+        );
+        assert_eq!(changed(endpoint), 1, "{path}: one call for two posts");
+    }
+    // Without a clear answer: each is unconfirmed, then read.
+    let mut unclear = Vec::new();
+    for (action, path, body, endpoint) in &every {
+        recorded.fail_once(
+            Method::Post,
+            &format!("{TDARR}{endpoint}"),
+            "connection reset by peer",
+        );
+        let key = format!("{action}-2");
+        let headers = [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key.as_str()),
+        ];
+        let (status, _, problem) = call(&app, "POST", path, &headers, body.as_deref()).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {problem}");
+        assert_eq!(problem["code"], "singularr.unconfirmed", "{path}");
+        unclear.push(problem["act"].as_i64().unwrap());
+    }
+    // A second change of the node's limit asking another number, while the first is open: busy.
+    let (status, _, busy) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &[("x-auth-request-email", "owner@example.com")],
+        Some(&json!({"kind": "transcodeGpu", "to": 7}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+    assert_eq!(
+        (&busy["code"], &busy["act"]),
+        (&json!("singularr.busy"), &json!(unclear[0]))
+    );
+    acts_running.stop().await;
+    // Every read, at once. The node's limit is still 4 and the worker is still on its job: those
+    // fail, never sent again. Nothing reads a requeue or a scan. The others are sent again.
+    deliver_acts(&st).await;
+    let mut ends = Vec::new();
+    for id in &unclear {
+        let act = act_of(*id).await;
+        ends.push((act.action, act.state, act.error));
+    }
+    let end = |action: &str, state: &str, error: Option<&str>| {
+        (
+            action.to_string(),
+            state.to_string(),
+            error.map(str::to_string),
+        )
+    };
+    assert_eq!(
+        ends,
+        [
+            end("limits", "failed", Some("Not changed")),
+            end("pause", "confirmed", None),
+            end("cancel", "failed", Some("Still running")),
+            end("requeue", "unknown", Some("No clear answer")),
+            end("scan", "unknown", Some("No clear answer")),
+            end("watch", "confirmed", None),
+            end("flow", "confirmed", None),
+        ]
+    );
+    let sends: Vec<usize> = every
+        .iter()
+        .map(|(_, _, _, endpoint)| changed(endpoint))
+        .collect();
+    assert_eq!(
+        sends,
+        [2, 3, 2, 2, 2, 3, 3],
+        "sent again only when harmless"
+    );
+    // Enqueued while the worker may be changed, its access taken back before the send: each fails,
+    // nothing is asked of the worker.
+    let outbox = st.outbox();
+    let other_file =
+        "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E02.mkv";
+    let changes = [
+        Change::limits(
+            "tdarr",
+            "TNUn37R",
+            "Tdarr-Node-5090",
+            singularr::engines::WorkerKind::TranscodeGpu,
+            4,
+            5,
+        ),
+        Change::pause("tdarr", "TNUn37R", "Tdarr-Node-5090", true),
+        Change::cancel(
+            "tdarr",
+            "TNUn37R",
+            Some("Tdarr-Node-5090"),
+            "yearly-yak",
+            None,
+            None,
+        ),
+        Change::requeue(
+            "tdarr",
+            other_file,
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            None,
+        ),
+        // The unknown scan of the TV library waits for the owner and holds its key: this scan is
+        // of the movies.
+        Change::scan(
+            "tdarr",
+            "HushMovHEVC_1080",
+            "Movies - HUSH HEVC 1080p",
+            "/media/processing/queue/movies/hevc_1080p",
+        ),
+        Change::watch(
+            "tdarr",
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            "/media/processing/queue/shows/hevc_1080p",
+            false,
+        ),
+        Change::flow(
+            "tdarr",
+            "HushShowHEVC_1080",
+            "TV - HUSH HEVC 1080p",
+            "hush_movie_hevc_1080_v1",
+            "HUSH Movie HEVC 1080p (SHH)",
+            None,
+            None,
+        ),
+    ];
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let mut held = Vec::new();
+    for (i, change) in changes.into_iter().enumerate() {
+        let mut new = change.act("tdarr", "Tdarr", "user:owner@example.com");
+        new.key = format!("api:user:owner@example.com:held-{i}");
+        held.push(outbox.enqueue(&mut tx, new).await.unwrap().into_act().id);
+    }
+    tx.commit().await.unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "tdarr",
+            Access::Read,
+        )
+        .await
+        .unwrap();
+    let before = recorded.calls_sent().len();
+    deliver_acts(&st).await;
+    for id in held {
+        let act = act_of(id).await;
+        assert_eq!(
+            (act.state.as_str(), act.error_class.as_deref(), act.attempts),
+            ("failed", Some("access"), 0),
+            "{}",
+            act.action
+        );
+    }
+    assert_eq!(recorded.calls_sent().len(), before, "nothing was asked");
+    t.drop_db().await;
+}
+
+/// The worker's records as a test sets them: the busy nodes with TNUn37R's GPU limit, its pause
+/// and the job yearly-yak is on; the libraries with the TV library's watching and flow.
+fn tdarr_as(recorded: &Recorded, limit: i64, paused: bool, job: &str, watching: bool, flow: &str) {
+    let mut nodes: serde_json::Value =
+        serde_json::from_str(&fixture("tdarr_nodes_busy_live.json")).unwrap();
+    nodes["TNUn37R"]["workerLimits"]["transcodegpu"] = serde_json::json!(limit);
+    nodes["TNUn37R"]["nodePaused"] = serde_json::json!(paused);
+    nodes["TNUn37R"]["workers"]["yearly-yak"]["job"]["jobId"] = serde_json::json!(job);
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &nodes.to_string(),
+    );
+    let mut libraries: serde_json::Value =
+        serde_json::from_str(&fixture("tdarr_libraries.json")).unwrap();
+    for l in libraries.as_array_mut().unwrap() {
+        if l["_id"] == "HushShowHEVC_1080" {
+            l["folderWatching"] = serde_json::json!(watching);
+            l["flowId"] = serde_json::json!(flow);
+        }
+    }
+    recorded.answer_body(
+        Method::Post,
+        &format!("{TDARR}/api/v2/cruddb"),
+        "LibrarySettingsJSONDB",
+        200,
+        &libraries.to_string(),
+    );
+}
+
+/// A worker state with Tdarr's records as `tdarr_as` sets them, its libraries read, the worker
+/// writable.
+async fn tdarr_worker(t: &TestDb, journal: &Journal, recorded: &Arc<Recorded>) -> AppState {
+    use singularr::core::outbound::Access;
+    record_worker(recorded);
+    tdarr_as(recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    let out = outbound(recorded.clone());
+    let st = state_over(&t.pool, journal.clone(), &[("TDARR_URL", TDARR)], &out);
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    processing::pass(&t.pool, &worker, processing::Read::Whole)
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            journal,
+            "user:owner@example.com",
+            "tdarr",
+            Access::Act,
+        )
+        .await
+        .unwrap();
+    st
+}
+
+/// The calls that changed something at one path of Tdarr: none of its reads.
+fn tdarr_changes(recorded: &Recorded, endpoint: &str) -> usize {
+    recorded
+        .calls_sent()
+        .iter()
+        .filter(|c| c.method == Method::Post && c.url.ends_with(endpoint))
+        .filter(|c| {
+            let Sent::Json(text) = &c.body else {
+                return true;
+            };
+            let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            !matches!(body["data"]["mode"].as_str(), Some("getAll" | "getById"))
+                && !body["data"]["opts"].is_object()
+        })
+        .count()
+}
+
+/// A key names its change, however Tdarr moved on since: a limit, a flow and a cancel asked again
+/// under their keys after they took place are those changes: no 422, no 404. Without a key, on,
+/// off, on are three changes. A cancel whose worker moved to another job before its send fails
+/// before anything goes out. The open key of each of the seven joins a second ask while open.
+#[tokio::test]
+async fn a_key_names_its_change_however_tdarr_moved_on() {
+    let Some(t) = TestDb::new("worker_keys").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbox::Enqueued;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let limits = json!({"kind": "transcodeGpu", "to": 5}).to_string();
+    let flow = json!({"flow": "hush_movie_hevc_1080_v1"}).to_string();
+    let cancel = at("/nodes/TNUn37R/workers/yearly-yak/cancel");
+    let acts_running = acts_runtime(&st);
+    let mut first = Vec::new();
+    for (path, body, key) in [
+        (
+            at("/nodes/TNUn37R/limits"),
+            Some(limits.as_str()),
+            "k-limits",
+        ),
+        (
+            at("/libraries/HushShowHEVC_1080/flow"),
+            Some(flow.as_str()),
+            "k-flow",
+        ),
+        (cancel.clone(), None, "k-cancel"),
+    ] {
+        let (status, _, answer) = call(&app, "POST", &path, &keyed(key), body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        first.push((path, body, key, answer["act_id"].clone()));
+    }
+    // Tdarr moved on: the limit is 5, the flow is set, the worker is idle.
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "d99SYzi",
+        true,
+        "hush_movie_hevc_1080_v1",
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &fixture("tdarr_nodes_idle.json"),
+    );
+    for (path, body, key, act_id) in &first {
+        let (status, _, again) = call(&app, "POST", path, &keyed(key), *body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {again}");
+        assert_eq!(&again["act_id"], act_id, "{path}");
+    }
+    assert_eq!(
+        (
+            tdarr_changes(&recorded, "/api/v2/alter-worker-limit"),
+            tdarr_changes(&recorded, "/api/v2/cruddb"),
+            tdarr_changes(&recorded, "/api/v2/cancel-worker-item")
+        ),
+        (1, 1, 1),
+        "each sent once"
+    );
+    // Without a key, on, off, on are three changes.
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "d99SYzi",
+        true,
+        "hush_movie_hevc_1080_v1",
+    );
+    let mut ids = Vec::new();
+    for paused in [true, false, true] {
+        let (status, _, answer) = call(
+            &app,
+            "POST",
+            &at("/nodes/TNUn37R/pause"),
+            &session,
+            Some(&json!({"paused": paused}).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        ids.push(answer["act_id"].clone());
+    }
+    acts_running.stop().await;
+    assert!(
+        ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+        "{ids:?}"
+    );
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), 3);
+    // A cancel whose worker took another job before the send: nothing goes out.
+    let outbox = st.outbox();
+    let mut new = Change::cancel(
+        "tdarr",
+        "TNUn37R",
+        Some("Tdarr-Node-5090"),
+        "yearly-yak",
+        Some("d99SYzi"),
+        None,
+    )
+    .act("tdarr", "Tdarr", "user:owner@example.com");
+    new.key = "api:user:owner@example.com:moved".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let moved = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "AnOtherJob",
+        true,
+        "hush_movie_hevc_1080_v1",
+    );
+    assert_eq!(
+        outbox.send(moved.id).await.unwrap(),
+        "Failed: Worker moved on"
+    );
+    let moved = singularr::core::outbox::act(&t.pool, moved.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.error_class.as_deref(), Some("moved_on"));
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/cancel-worker-item"), 1);
+    // The open key of each of the seven: a second ask under a new key while the first is open is
+    // that act.
+    let changes = || {
+        [
+            Change::limits(
+                "tdarr",
+                "TNUn37R",
+                "Tdarr-Node-5090",
+                singularr::engines::WorkerKind::TranscodeGpu,
+                5,
+                6,
+            ),
+            Change::pause("tdarr", "TNUn37R", "Tdarr-Node-5090", false),
+            Change::cancel(
+                "tdarr",
+                "TNUn37R",
+                Some("Tdarr-Node-5090"),
+                "yearly-yak",
+                Some("AnOtherJob"),
+                None,
+            ),
+            Change::requeue(
+                "tdarr",
+                "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E03.mkv",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                None,
+            ),
+            Change::scan(
+                "tdarr",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                "/media/processing/queue/shows/hevc_1080p",
+            ),
+            Change::watch(
+                "tdarr",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                "/media/processing/queue/shows/hevc_1080p",
+                false,
+            ),
+            Change::flow(
+                "tdarr",
+                "HushShowHEVC_1080",
+                "TV - HUSH HEVC 1080p",
+                "hush_tv_hevc_1080_v1",
+                "HUSH TV HEVC 1080p",
+                None,
+                None,
+            ),
+        ]
+    };
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    for (i, (one, two)) in changes().into_iter().zip(changes()).enumerate() {
+        let mut one = one.act("tdarr", "Tdarr", "user:owner@example.com");
+        one.key = format!("api:user:owner@example.com:open-{i}-a");
+        let mut two = two.act("tdarr", "Tdarr", "user:owner@example.com");
+        two.key = format!("api:user:owner@example.com:open-{i}-b");
+        let first = outbox.enqueue(&mut tx, one).await.unwrap().into_act();
+        let second = outbox.enqueue(&mut tx, two).await.unwrap();
+        assert!(
+            matches!(&second, Enqueued::Open(open) if open.id == first.id),
+            "{}: {second:?}",
+            first.action
+        );
+    }
+    tx.commit().await.unwrap();
+    t.drop_db().await;
+}
+
+/// Each read says what it saw. Without a clear answer a limit, a pause, folder watching and a
+/// flow are confirmed by a read that finds them done. A read Tdarr does not answer, a node or a
+/// library the list leaves out: the act stays unknown, nothing is sent again. A limit that stops
+/// part-way keeps its steps: refused after one step or unclear after one and seen at 5, it fails where it stopped. The journal says what moved. A limit already at its number sends nothing.
+#[tokio::test]
+async fn each_worker_read_says_what_it_saw() {
+    let Some(t) = TestDb::new("worker_reads").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let unclear = |path: String, body: serde_json::Value, endpoint: &'static str| {
+        let (app, recorded) = (app.clone(), recorded.clone());
+        async move {
+            recorded.fail_once(
+                Method::Post,
+                &format!("{TDARR}{endpoint}"),
+                "connection reset by peer",
+            );
+            let (status, _, problem) =
+                call(&app, "POST", &path, &session, Some(&body.to_string())).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {problem}");
+            problem["act"].as_i64().unwrap()
+        }
+    };
+    let library = "/libraries/HushShowHEVC_1080";
+    let acts_running = acts_runtime(&st);
+    let limit = unclear(
+        at("/nodes/TNUn37R/limits"),
+        json!({"kind": "transcodeGpu", "to": 5}),
+        "/api/v2/alter-worker-limit",
+    )
+    .await;
+    let pause = unclear(
+        at("/nodes/TNUn37R/pause"),
+        json!({"paused": true}),
+        "/api/v2/update-node",
+    )
+    .await;
+    let watch = unclear(
+        at(&format!("{library}/watch")),
+        json!({"on": false}),
+        "/api/v2/toggle-folder-watch",
+    )
+    .await;
+    let flow = unclear(
+        at(&format!("{library}/flow")),
+        json!({"flow": "hush_movie_hevc_1080_v1"}),
+        "/api/v2/cruddb",
+    )
+    .await;
+    acts_running.stop().await;
+    // Tdarr took every one of them: each read finds it done.
+    tdarr_as(
+        &recorded,
+        5,
+        true,
+        "d99SYzi",
+        false,
+        "hush_movie_hevc_1080_v1",
+    );
+    deliver_acts(&st).await;
+    for id in [limit, pause, watch, flow] {
+        let act = act_of(id).await;
+        assert_eq!(
+            (act.state.as_str(), act.attempts),
+            ("confirmed", 1),
+            "{}",
+            act.action
+        );
+    }
+    // Reads Tdarr does not answer, a library its list leaves out: unknown, nothing sent again.
+    tdarr_as(
+        &recorded,
+        5,
+        true,
+        "d99SYzi",
+        false,
+        "hush_movie_hevc_1080_v1",
+    );
+    let acts_running = acts_runtime(&st);
+    let limit = unclear(
+        at("/nodes/TNUn37R/limits"),
+        json!({"kind": "transcodeGpu", "to": 6}),
+        "/api/v2/alter-worker-limit",
+    )
+    .await;
+    let watch = unclear(
+        at(&format!("{library}/watch")),
+        json!({"on": true}),
+        "/api/v2/toggle-folder-watch",
+    )
+    .await;
+    acts_running.stop().await;
+    recorded.fail(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        "connection reset by peer",
+    );
+    recorded.answer_body(
+        Method::Post,
+        &format!("{TDARR}/api/v2/cruddb"),
+        "LibrarySettingsJSONDB",
+        200,
+        "[]",
+    );
+    deliver_acts(&st).await;
+    // A node its list leaves out: unknown too.
+    tdarr_as(
+        &recorded,
+        5,
+        true,
+        "d99SYzi",
+        false,
+        "hush_movie_hevc_1080_v1",
+    );
+    let acts_running = acts_runtime(&st);
+    let pause = unclear(
+        at("/nodes/TNUn37R/pause"),
+        json!({"paused": false}),
+        "/api/v2/update-node",
+    )
+    .await;
+    acts_running.stop().await;
+    recorded.answer(Method::Get, &format!("{TDARR}/api/v2/get-nodes"), 200, "{}");
+    deliver_acts(&st).await;
+    for id in [limit, watch, pause] {
+        let act = act_of(id).await;
+        assert_eq!(
+            (act.state.as_str(), act.attempts),
+            ("unknown", 1),
+            "{}",
+            act.action
+        );
+    }
+    assert_eq!(
+        (
+            tdarr_changes(&recorded, "/api/v2/update-node"),
+            tdarr_changes(&recorded, "/api/v2/toggle-folder-watch")
+        ),
+        (2, 2),
+        "never sent again"
+    );
+    // A limit 4 to 7 refused at its second step: it took one.
+    for id in [limit, pause, watch] {
+        st.outbox()
+            .not_sent(id, "user:owner@example.com")
+            .await
+            .unwrap();
+    }
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    let limits = format!("{TDARR}/api/v2/alter-worker-limit");
+    recorded.answer_once(Method::Post, &limits, 200, r#""OK""#, &[]);
+    recorded.answer_once(
+        Method::Post,
+        &limits,
+        400,
+        r#""Node missing, disconnected, or did not acknowledge""#,
+        &[],
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, refused) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &session,
+        Some(&json!({"kind": "transcodeGpu", "to": 7}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(
+        refused["detail"],
+        "Tdarr refused the change after 1 step: Node missing, disconnected, or did not acknowledge"
+    );
+    // A limit 4 to 7 unclear at its second step: it took one, the read sees 5.
+    recorded.answer_once(Method::Post, &limits, 200, r#""OK""#, &[]);
+    recorded.fail_once(Method::Post, &limits, "connection reset by peer");
+    let (status, _, lost) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &session,
+        Some(&json!({"kind": "transcodeGpu", "to": 7}).to_string()),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    let lost = lost["act"].as_i64().unwrap();
+    assert_eq!(
+        act_of(lost).await.result,
+        Some(json!({"steps": 1, "start": 4}))
+    );
+    tdarr_as(&recorded, 5, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    deliver_acts(&st).await;
+    let stopped = act_of(lost).await;
+    assert_eq!(
+        (stopped.state.as_str(), stopped.error.as_deref()),
+        ("failed", Some("Stopped at 5"))
+    );
+    let moved: Vec<String> = core_store::events_after(&t.pool, 0, 500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "processing_worker_changed")
+        .map(|e| e.body["steps"].to_string())
+        .collect();
+    assert_eq!(moved, ["1", "1", "1", "1", "1", "1"], "what moved");
+    let page = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    assert!(page.to_string().contains("transcode GPU 4 to 5"), "{page}");
+    // A limit already at its number: nothing is sent, nothing is journaled.
+    let sent = tdarr_changes(&recorded, "/api/v2/alter-worker-limit");
+    let acts_running = acts_runtime(&st);
+    let (status, _, zero) = call(
+        &app,
+        "POST",
+        &at("/nodes/TNUn37R/limits"),
+        &session,
+        Some(&json!({"kind": "transcodeGpu", "to": 5}).to_string()),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{zero}");
+    assert_eq!(zero["steps"], 0);
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/alter-worker-limit"), sent);
+    t.drop_db().await;
+}
+
+/// A change past the route's wait answers 202 with its act. Its key answers it later as it stands. A change enqueued while the sync was on, sent while it is off, fails with nothing sent.
+#[tokio::test]
+async fn a_worker_change_past_the_wait_is_answered_by_its_key() {
+    let Some(t) = TestDb::new("worker_wait").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let keyed = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "late"),
+    ];
+    let path = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/pause";
+    let body = json!({"paused": true}).to_string();
+    let (status, _, waiting) = call(&app, "POST", path, &keyed, Some(&body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{waiting}");
+    assert_eq!(waiting["state"], "pending");
+    let acts_running = acts_runtime(&st);
+    acts_rest(&t.pool).await;
+    acts_running.stop().await;
+    let (status, _, later) = call(&app, "POST", path, &keyed, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    assert_eq!(later["act_id"], waiting["id"]);
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), 1);
+    // Sent while the sync is off: held back.
+    let mut new = Change::scan(
+        "tdarr",
+        "HushShowHEVC_1080",
+        "TV - HUSH HEVC 1080p",
+        "/media/processing/queue/shows/hevc_1080p",
+    )
+    .act("tdarr", "Tdarr", "user:owner@example.com");
+    new.key = "api:user:owner@example.com:sync-off".to_string();
+    let outbox = st.outbox();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let held = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    let off = singularr::lifecycle::jobs::outbox(&st.pool, &st.journal, &st.engines, false);
+    off.send(held.id).await.unwrap();
+    let held = singularr::core::outbox::act(&t.pool, held.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (held.state.as_str(), held.error_class.as_deref()),
+        ("failed", Some("sync_off"))
+    );
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/scan-files"), 0);
+    t.drop_db().await;
+}
+
+/// A manager's act asked again under its key after it took place is that act: a removal whose
+/// download left the queue answers as it ended: no 404. Without a key, a search that failed
+/// while Radarr was down answers no repeat in its bucket: the repeat is a new act. It is sent.
+#[tokio::test]
+async fn a_manager_s_act_is_named_by_its_key_and_a_failed_bucket_is_asked_again() {
+    let Some(t) = TestDb::new("acts_named").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let keyed = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "rm-named"),
+    ];
+    let path = format!(
+        "/api/v1/activity/queue/q-{}?blocklist=false",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, removed) = call(&app, "DELETE", &path, &keyed, None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[]),
+    );
+    let id = removed["act_id"].as_i64().unwrap();
+    assert_eq!(st.outbox().confirm(id, 1, 1).await.unwrap(), "Confirmed");
+    let (status, _, again) = call(&app, "DELETE", &path, &keyed, None).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        (&again["act_id"], &again["state"]),
+        (&json!(id), &json!("confirmed"))
+    );
+    // The downloads pass finds the download gone from its client and removes its row. The
+    // removal under its key is that act still: no 404.
+    reconcile(
+        &t.pool,
+        &journal,
+        "qbittorrent",
+        Vec::<singularr::engines::ClientDownload>::new(),
+        &Claims::default(),
+    )
+    .await
+    .unwrap();
+    let (status, _, gone) = call(&app, "DELETE", &path, &keyed, None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["act_id"], json!(id));
+    // A search while Radarr refuses connections, then the same search once it is back.
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let search = "/api/v1/titles/movie-763215/search";
+    let commands = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/command")
+            .count()
+    };
+    recorded.fail_once(
+        Method::Post,
+        &format!("{RADARR}/api/v3/command"),
+        "connection refused or unreachable",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, down) = call(&app, "POST", search, &session, Some("{}")).await;
+    assert_ne!(status, StatusCode::OK, "{down}");
+    let failed = singularr::core::outbox::act(&t.pool, down["act"].as_i64().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, "failed", "{down}");
+    let (status, _, back) = call(&app, "POST", search, &session, Some("{}")).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert_ne!(back["act_id"], json!(failed.id));
+    assert_eq!(commands(), 2, "the repeat was sent");
+    // A title search under its key, then the same key again once it went out: that act,
+    // nothing sent. The search before it is settled first: its open act would join this one.
+    st.outbox()
+        .found(back["act_id"].as_i64().unwrap(), json!({}))
+        .await
+        .unwrap()
+        .expect("the search was sent");
+    let searched = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "s-named"),
+    ];
+    let acts_running = acts_runtime(&st);
+    let (status, _, first) = call(&app, "POST", search, &searched, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, _, replay) = call(&app, "POST", search, &searched, Some("{}")).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["act_id"], first["act_id"]);
+    assert_eq!(commands(), 3, "the replay sent nothing");
     t.drop_db().await;
 }
 
@@ -14854,7 +16222,8 @@ async fn the_worker_page_and_the_rules_routes_answer() {
     let page = get_ok(&app, "/api/v1/processing/workers/tdarr").await;
     assert_eq!(page["access"], "read");
     let actions = page["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 7, "{actions:?}");
+    // The worker's own seven and the processing controller's six.
+    assert_eq!(actions.len(), 13, "{actions:?}");
     assert!(actions.iter().all(|a| a["access"] == "read"));
     assert_eq!(page["service"]["id"], "tdarr");
     assert_eq!(
@@ -15098,6 +16467,11 @@ const REFUSED_HASH: &str = "147E6690379BCAC2718AAA6A0D4089BFED6737B2";
 /// The way out of `outbound()` with the managers listed as production lists them: GET, and
 /// their acts.
 fn acting_outbound(recorded: Arc<Recorded>) -> Outbound {
+    acting_outbound_over(recorded)
+}
+
+/// [`acting_outbound`] over another transport.
+fn acting_outbound_over(transport: Arc<dyn singularr::core::outbound::Transport>) -> Outbound {
     let mut allow = Allowlist::with_metadata_providers();
     allow
         .allow_integration(
@@ -15117,7 +16491,7 @@ fn acting_outbound(recorded: Arc<Recorded>) -> Outbound {
         .allow_engine("qbittorrent", QBIT, &["/api/v2/auth/login"])
         .unwrap();
     allow.allow_engine("seerr", SEERR, &[]).unwrap();
-    Outbound::with_transport(allow, recorded)
+    Outbound::with_transport(allow, transport)
 }
 
 /// Every call that is no GET, as (method, path and query, body).
@@ -15260,6 +16634,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         &out,
     );
     let app = routes::router(st.clone());
+    let acts_running = acts_runtime(&st);
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
     let row = format!("q-{}", REFUSED_HASH.to_ascii_lowercase());
     let grab = json!({"guid": "https://indexer.example.org/guid/9af2921d9d47", "indexerId": 17});
@@ -15288,7 +16663,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         (
             "POST",
             "/api/v1/search".to_string(),
-            Some(json!({"items": [{"title": "movie-763215"}]}).to_string()),
+            Some(json!({"items": [{"title": "movie-1495"}]}).to_string()),
         ),
     ];
 
@@ -15549,38 +16924,69 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
                 "/api/v3/queue/1374604330?removeFromClient=true&blocklist=true".to_string(),
                 None
             ),
-            post(json!({"name": "MoviesSearch", "movieIds": [500]})),
+            post(json!({"name": "MoviesSearch", "movieIds": [501]})),
         ]
     );
-    // Each one journaled, naming the title and the release.
-    let events = core_store::events_after(&t.pool, after_access, 100)
-        .await
-        .unwrap();
-    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    // Each one journaled, naming the title and the release: a search and an import once the
+    // manager took them, a grab and a removal once a read found them done.
+    let domain = || {
+        let pool = t.pool.clone();
+        async move {
+            core_store::events_after(&pool, after_access, 200)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| !e.kind.starts_with("act_"))
+                .collect::<Vec<_>>()
+        }
+    };
+    let kinds = |events: &[singularr::core::model::Event]| -> Vec<String> {
+        events.iter().map(|e| e.kind.clone()).collect()
+    };
     assert_eq!(
-        kinds,
+        kinds(&domain().await),
         [
-            "release_grabbed",
             "search_sent",
             "search_sent",
             "download_import_forced",
-            "download_queue_removed",
             "search_sent"
         ]
     );
-    let grabbed = &events[0];
+    // The reads: the queue lists the release and no longer the refused download.
+    acts_running.stop().await;
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
+    );
+    let outbox = st.outbox();
+    for answer in [&answers[0], &answers[4]] {
+        let act = answer["act_id"].as_i64().unwrap();
+        assert_eq!(outbox.confirm(act, 1, 1).await.unwrap(), "Confirmed");
+    }
+    let events = domain().await;
+    assert_eq!(
+        kinds(&events),
+        [
+            "search_sent",
+            "search_sent",
+            "download_import_forced",
+            "search_sent",
+            "release_grabbed",
+            "download_queue_removed"
+        ]
+    );
+    let grabbed = &events[4];
     assert_eq!(
         (grabbed.subject_type.as_str(), grabbed.subject_id.clone()),
         ("title", damsel.to_string())
     );
     assert_eq!(grabbed.actor, "user:owner@example.com");
     assert_eq!(grabbed.body["title"], "Damsel");
-    assert_eq!(
-        grabbed.body["release"],
-        "The Devil Wears Prada 2006 BluRay 1080p DTS-HD MA 5 1 AVC REMUX-FraMeSToR"
-    );
-    assert_eq!(events[2].body["episodes"], json!([1]));
-    let forced = &events[3];
+    assert_eq!(grabbed.body["release"], GRAB_NAME);
+    assert_eq!(events[1].body["episodes"], json!([1]));
+    let forced = &events[2];
     assert_eq!(
         (forced.subject_type.as_str(), forced.subject_id.as_str()),
         ("download", REFUSED_HASH)
@@ -15588,12 +16994,13 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     assert_eq!(forced.body["title"], "Damsel");
     assert_eq!(forced.body["mode"], "copy");
     assert_eq!(forced.body["files"], json!(["The Devil Wears Prada.mkv"]));
-    assert_eq!(events[4].body["blocklist"], true);
-    assert_eq!(events[5].subject_type, "engine");
-    assert_eq!(events[5].body["titles"], json!(["Damsel"]));
+    assert_eq!(events[5].body["blocklist"], true);
+    assert_eq!(events[3].subject_type, "engine");
+    assert_eq!(events[3].body["titles"], json!(["Kingdom of Heaven"]));
     // The journal reads them in words.
     let page = get_ok(&app, "/api/v1/journal?kind=release.grabbed").await;
     assert!(page.to_string().contains("Grabbed by Radarr"), "{page}");
+    let acts_running = acts_runtime(&st);
 
     // A second search of a title while one runs answers 409, and nothing is sent.
     {
@@ -15634,11 +17041,14 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     .await;
     assert_eq!(status, StatusCode::OK, "{many}");
     assert_eq!(many["count"], 3);
+    // The two managers' acts go out side by side: in either order.
+    let mut asked = acts_sent(&recorded)[before..].to_vec();
+    asked.sort_by_key(|(_, _, body)| body.as_ref().map(|b| b["name"].to_string()));
     assert_eq!(
-        acts_sent(&recorded)[before..].to_vec(),
+        asked,
         vec![
-            post(json!({"name": "MoviesSearch", "movieIds": [500, 501]})),
             post(json!({"name": "EpisodeSearch", "episodeIds": [16847]})),
+            post(json!({"name": "MoviesSearch", "movieIds": [500, 501]})),
         ]
     );
     // What cannot be asked: more than 50, none, a show without its episode, a movie's season,
@@ -15707,24 +17117,45 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
             "{path} {body}: nothing was sent"
         );
     }
-    // The manager says no in its own words.
+    // The search of the title above holds its scope until its command is seen: it completed.
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/command/501"),
+        200,
+        r#"{"id": 501, "name": "MoviesSearch", "status": "completed", "body": {"movieIds": [500]}}"#,
+    );
+    let searched = answers[1]["act_id"].as_i64().unwrap();
+    outbox.confirm(searched, 1, 1).await.unwrap();
+    let confirmed = singularr::core::outbox::act(&t.pool, searched)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.state, "confirmed");
+    // The manager says no in its own words. A key of its own: the search of the title above is
+    // the same request in the same 5 min.
     recorded.answer(
         Method::Post,
         &format!("{RADARR}/api/v3/command"),
         400,
         r#"[{"propertyName": "MovieIds", "errorMessage": "Movie does not exist"}]"#,
     );
+    let keyed: [(&str, &str); 2] = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "refused-1"),
+    ];
     let (status, _, problem) = call(
         &app,
         "POST",
         "/api/v1/titles/movie-763215/search",
-        &session,
+        &keyed,
         Some("{}"),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["code"], "singularr.refused");
     assert_eq!(problem["detail"], "Radarr refused: Movie does not exist");
+    assert!(problem["act"].is_i64(), "{problem}");
+    acts_running.stop().await;
     t.drop_db().await;
 }
 
@@ -15827,13 +17258,16 @@ async fn a_refused_usenet_download_is_imported_under_the_id_its_manager_wrote() 
         .await
         .unwrap();
     let app = routes::router(st.clone());
+    let acts_running = acts_runtime(&st);
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
     let path = format!(
         "/api/v1/activity/queue/q-{}/import",
         NZO.to_ascii_lowercase()
     );
     let (status, _, answer) = call(&app, "POST", &path, &session, None).await;
+    acts_running.stop().await;
     assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["command"], 502);
     assert_eq!(answer["act"], "import");
     let asked = recorded.urls_seen();
     assert!(
@@ -15848,6 +17282,2062 @@ async fn a_refused_usenet_download_is_imported_under_the_id_its_manager_wrote() 
     assert_eq!(
         (&body["importMode"], &body["files"][0]["downloadId"]),
         (&json!("move"), &json!(NZO))
+    );
+    t.drop_db().await;
+}
+
+// The managers' acts on the outbox -----------------------------------------------------------------
+
+/// The release of Damsel's interactive search the grabs name (`radarr_release.json`).
+const GRAB_GUID: &str = "https://indexer.example.org/guid/9af2921d9d47";
+const GRAB_NAME: &str = "The Devil Wears Prada 2006 BluRay 1080p DTS-HD MA 5 1 AVC REMUX-FraMeSToR";
+
+/// A queue page of Radarr's, as `/api/v3/queue` answers it.
+fn queue_page(records: &[serde_json::Value]) -> String {
+    serde_json::json!({"page": 1, "pageSize": 500, "totalRecords": records.len(), "records": records})
+        .to_string()
+}
+
+/// A record of Radarr's queue: the refused download of `radarr_queue_import_refused.json` with
+/// another id, movie, release name and download id.
+fn queue_record(id: i64, movie: i64, title: &str, download: &str) -> serde_json::Value {
+    let mut records: serde_json::Value =
+        serde_json::from_str(&fixture("radarr_queue_import_refused.json")).unwrap();
+    let mut r = records[0].take();
+    r["id"] = serde_json::json!(id);
+    r["movieId"] = serde_json::json!(movie);
+    r["title"] = serde_json::json!(title);
+    r["downloadId"] = serde_json::json!(download);
+    r["trackedDownloadState"] = serde_json::json!("downloading");
+    r["trackedDownloadStatus"] = serde_json::json!("ok");
+    r["statusMessages"] = serde_json::json!([]);
+    r
+}
+
+/// The managers as production lists them, over `out`. Singularr may act on both. Damsel's
+/// interactive search is done: a grab names a release of it. A grab, a search and a removal are
+/// answered 2xx. The queue and the history are empty until a test says otherwise. The state.
+async fn acting_managers(
+    t: &TestDb,
+    journal: &Journal,
+    recorded: &Arc<Recorded>,
+    out: &Outbound,
+) -> AppState {
+    use singularr::core::outbound::Access;
+    ledger_catalog(&t.pool, journal, recorded).await;
+    let radarr = |path: &str| format!("{RADARR}/api/v3{path}");
+    recorded.answer(
+        Method::Get,
+        &radarr("/release"),
+        200,
+        &fixture("radarr_release.json"),
+    );
+    recorded.answer(Method::Post, &radarr("/release"), 200, r#"{"guid": "g"}"#);
+    recorded.answer(
+        Method::Post,
+        &radarr("/command"),
+        201,
+        r#"{"id": 501, "status": "queued"}"#,
+    );
+    recorded.answer(
+        Method::Post,
+        &format!("{SONARR}/api/v3/command"),
+        201,
+        r#"{"id": 601, "status": "queued"}"#,
+    );
+    recorded.answer(Method::Delete, &radarr("/queue/"), 200, "");
+    recorded.answer(Method::Get, &radarr("/queue"), 200, &queue_page(&[]));
+    recorded.answer(
+        Method::Get,
+        &radarr("/history"),
+        200,
+        r#"{"page": 1, "pageSize": 100, "totalRecords": 0, "records": []}"#,
+    );
+    let st = state_over(
+        &t.pool,
+        journal.clone(),
+        &[("RADARR_API_KEY", "k"), ("SONARR_API_KEY", "k")],
+        out,
+    );
+    for manager in ["radarr", "sonarr"] {
+        st.engines
+            .access
+            .set(
+                &t.pool,
+                journal,
+                "user:owner@example.com",
+                manager,
+                Access::Act,
+            )
+            .await
+            .unwrap();
+    }
+    let app = routes::router(st.clone());
+    let list = get_ok(&app, "/api/v1/titles/movie-763215/releases").await;
+    assert!(
+        list["releases"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|x| x["guid"] == GRAB_GUID)),
+        "the search found the release"
+    );
+    st
+}
+
+/// The refused download of 24 Nov in the queue as the downloads pass stores it: Radarr's, for
+/// Damsel. Radarr's queue lists it.
+async fn refused_in_queue(t: &TestDb, journal: &Journal, recorded: &Recorded) {
+    let torrent = singularr::engines::ClientDownload {
+        id: REFUSED_HASH.to_ascii_lowercase(),
+        download_id: REFUSED_HASH.to_string(),
+        protocol: singularr::engines::Protocol::Torrent,
+        name: "The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99".to_string(),
+        category: Some("radarr".to_string()),
+        status: singularr::engines::DownloadStatus::Seeding,
+        state: "uploading".to_string(),
+        progress: 1.0,
+        size_bytes: 7_911_404_354,
+        downloaded_bytes: None,
+        added_at: None,
+        completed_at: None,
+        save_path: Some("/downloads".to_string()),
+        speed: None,
+        upload_speed: None,
+        eta: None,
+        tracker: None,
+        seeds: None,
+        peers: None,
+        ratio: None,
+        seeding_seconds: 60,
+    };
+    let mut claims = Claims::default();
+    claims.queues.insert(
+        "radarr".to_string(),
+        vec![singularr::engines::QueueItem {
+            queue_id: 1374604330,
+            engine_title_id: Some(500),
+            title: torrent.name.clone(),
+            download_id: Some(REFUSED_HASH.to_string()),
+            status: Some("completed".to_string()),
+            tracked_state: Some("importPending".to_string()),
+            tracked_status: Some("warning".to_string()),
+            messages: Vec::new(),
+            indexer: Some("TorrentDownload (Prowlarr)".to_string()),
+        }],
+    );
+    reconcile(&t.pool, journal, "qbittorrent", vec![torrent], &claims)
+        .await
+        .unwrap();
+    let queue = format!(
+        r#"{{"page": 1, "pageSize": 500, "totalRecords": 1, "records": {}}}"#,
+        fixture("radarr_queue_import_refused.json")
+    );
+    recorded.answer(Method::Get, &format!("{RADARR}/api/v3/queue"), 200, &queue);
+}
+
+/// The bodies of the events of one kind, oldest first.
+async fn bodies_of(pool: &PgPool, kind: &str) -> Vec<serde_json::Value> {
+    sqlx::query_scalar("SELECT body FROM events WHERE kind = $1 ORDER BY id")
+        .bind(kind)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The workspace's attention item of one act.
+async fn act_item(app: &axum::Router, act: i64) -> serde_json::Value {
+    let ws = get_ok(app, "/api/v1/workspace").await;
+    ws["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == format!("act-{act}"))
+        .cloned()
+        .unwrap_or_else(|| panic!("act {act} is not in the bell: {ws}"))
+}
+
+/// A grab is an act: two posts with one key grab once. A grab from a second tab while the first
+/// is not confirmed is that act: the release is grabbed once. A read that finds the grab confirms
+/// it, among the grab records alone: past a hundred records of other kinds. `release_grabbed`
+/// follows. A grab of it then answers with that act and sends nothing: a second grab on purpose
+/// asks with `again`. A grab whose answer is lost is unconfirmed: a retry is that act. A double
+/// click is one act. A restart mid-send grabs nothing more.
+#[tokio::test]
+async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
+    let Some(t) = TestDb::new("acts_grab").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let acts_running = acts_runtime(&st);
+    let app = routes::router(st.clone());
+    let path = "/api/v1/titles/movie-763215/grab";
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let again = json!({"guid": GRAB_GUID, "indexerId": 17, "again": true}).to_string();
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let grabs = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/release")
+            .count()
+    };
+    // Two posts with one key: one grab, one act. The manager took it: it is sent.
+    let (status, _, first) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, _, same) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["act_id"], first["act_id"]);
+    assert_eq!(
+        (&first["act"], &first["detail"], &first["state"]),
+        (&json!("grab"), &json!(GRAB_NAME), &json!("sent"))
+    );
+    // A second tab, a key of its own: the first grab holds its release until it is confirmed.
+    let (status, _, tab) = call(&app, "POST", path, &keyed("g-2"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{tab}");
+    assert_eq!(tab["act_id"], first["act_id"]);
+    assert_eq!(grabs(), 1);
+    acts_running.stop().await;
+    // Nothing is journaled as grabbed before a read finds the grab.
+    assert!(bodies_of(&t.pool, "release_grabbed").await.is_empty());
+    // The grab records alone are read: past a hundred import records the grab is found.
+    let other: Vec<serde_json::Value> = (0..120)
+        .map(|i| {
+            json!({"id": 9000 + i, "movieId": 500, "eventType": "downloadFolderImported",
+                        "date": "2026-11-26T12:00:00Z", "sourceTitle": "Other.Release.mkv"})
+        })
+        .collect();
+    recorded.answer(
+        Method::Get,
+        &format!(
+            "{RADARR}/api/v3/history?page=1&pageSize=100&sortKey=date&sortDirection=descending"
+        ),
+        200,
+        &json!({"page": 1, "pageSize": 100, "totalRecords": 120, "records": other}).to_string(),
+    );
+    let grabbed_at = chrono::Utc::now().to_rfc3339();
+    recorded.answer(
+        Method::Get,
+        &format!(
+            "{RADARR}/api/v3/history?page=1&pageSize=100&sortKey=date&sortDirection=descending&eventType=1"
+        ),
+        200,
+        &json!({"page": 1, "pageSize": 100, "totalRecords": 1, "records": [
+            {"id": 77001, "movieId": 500, "eventType": "grabbed", "date": grabbed_at,
+             "sourceTitle": GRAB_NAME}
+        ]})
+        .to_string(),
+    );
+    let outbox = st.outbox();
+    let taken = first["act_id"].as_i64().unwrap();
+    assert_eq!(outbox.confirm(taken, 1, 1).await.unwrap(), "Confirmed");
+    let grabbed = bodies_of(&t.pool, "release_grabbed").await;
+    assert_eq!(grabbed.len(), 1);
+    assert_eq!(
+        (
+            &grabbed[0]["act"],
+            &grabbed[0]["release"],
+            &grabbed[0]["title"],
+            &grabbed[0]["confirmed"]["history"]
+        ),
+        (
+            &json!(taken),
+            &json!(GRAB_NAME),
+            &json!("Damsel"),
+            &json!(77001)
+        )
+    );
+    let page = get_ok(&app, "/api/v1/journal?kind=release.grabbed").await;
+    assert!(page.to_string().contains("Grabbed by Radarr"), "{page}");
+    // The first request again, under its key: that act as it stands.
+    let (status, _, replay) = call(&app, "POST", path, &keyed("g-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(
+        (&replay["act_id"], &replay["earlier"], &replay["state"]),
+        (&first["act_id"], &json!(false), &json!("confirmed"))
+    );
+    // Grabbed within the last day: the answer is that act, nothing is sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, earlier) = call(&app, "POST", path, &keyed("g-3"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{earlier}");
+    assert_eq!(
+        (&earlier["act_id"], &earlier["earlier"], &earlier["state"]),
+        (&first["act_id"], &json!(true), &json!("confirmed"))
+    );
+    assert!(earlier["confirmed_at"].is_string());
+    assert_eq!(grabs(), 1, "nothing sent");
+    // A second grab on purpose. Its answer is lost: unconfirmed. A retry is that act.
+    recorded.fail_once(
+        Method::Post,
+        &format!("{RADARR}/api/v3/release"),
+        "connection reset by peer",
+    );
+    let (status, _, lost) = call(&app, "POST", path, &keyed("g-4"), Some(&again)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    assert_eq!(lost["code"], "singularr.unconfirmed");
+    assert_ne!(lost["act"], first["act_id"]);
+    let (status, _, retry) = call(&app, "POST", path, &keyed("g-5"), Some(&again)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{retry}");
+    assert_eq!(retry["act"], lost["act"]);
+    assert_eq!(grabs(), 2, "the retry grabbed nothing");
+    acts_running.stop().await;
+    // Its read finds the release in the queue: confirmed.
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
+    );
+    let unknown = lost["act"].as_i64().unwrap();
+    assert_eq!(outbox.confirm(unknown, 1, 1).await.unwrap(), "Confirmed");
+    assert_eq!(bodies_of(&t.pool, "release_grabbed").await.len(), 2);
+    // A double click: two keys, one release, one act.
+    let damsel = title_with_tmdb(&t.pool, 763215).await;
+    let release = st
+        .engines
+        .searches
+        .found(&format!("title:{damsel}"), GRAB_GUID, 17)
+        .unwrap();
+    let ask = |key: &str| {
+        let mut act = acts::grab(
+            "radarr",
+            "Radarr",
+            acts::title_json(damsel, "movie", Some(763215), "Damsel", Some(2024)),
+            500,
+            &release,
+            "user:owner@example.com",
+            false,
+        );
+        act.key = format!("api:user:owner@example.com:{key}");
+        act
+    };
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let one = outbox.enqueue(&mut tx, ask("click-1")).await.unwrap();
+    let two = outbox.enqueue(&mut tx, ask("click-2")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(&two, singularr::core::outbox::Enqueued::Open(open) if open.id == one.act().id),
+        "{two:?}"
+    );
+    // A restart mid-send: the act is sending and its job's lease ran out. It is unconfirmed,
+    // never sent again.
+    let restarted = one.act().id;
+    sqlx::query("UPDATE acts SET state = 'sending', attempts = 1, sent_at = now() WHERE id = $1")
+        .bind(restarted)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET state = 'running', attempts = 1, locked_by = 'gone',
+                locked_until = now() - interval '1 second', started_at = now()
+         WHERE kind = 'act.send' AND (payload->>'act')::bigint = $1",
+    )
+    .bind(restarted)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let acts_running = acts_runtime(&st);
+    acts_rest(&t.pool).await;
+    acts_running.stop().await;
+    let after = singularr::core::outbox::act(&t.pool, restarted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (after.state.as_str(), after.error_class.as_deref()),
+        ("unknown", Some("unrecorded"))
+    );
+    assert_eq!(grabs(), 2, "nothing more was grabbed");
+    t.drop_db().await;
+}
+
+/// A grab that timed out is unconfirmed: the bell offers to mark it not sent. Its reads find the
+/// release neither in the queue nor in the history: at the last read it fails as not in queue.
+/// A failure after the route's wait is in the bell too.
+#[tokio::test]
+async fn a_grab_that_timed_out_fails_when_its_reads_never_find_it() {
+    let Some(t) = TestDb::new("acts_grab_timeout").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let acts_running = acts_runtime(&st);
+    let app = routes::router(st.clone());
+    recorded.fail_once(
+        Method::Post,
+        &format!("{RADARR}/api/v3/release"),
+        singularr::core::outbound::TIMED_OUT,
+    );
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, timed_out) = call(
+        &app,
+        "POST",
+        "/api/v1/titles/movie-763215/grab",
+        &session,
+        Some(&grab),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{timed_out}");
+    assert_eq!(
+        timed_out["detail"],
+        "Radarr gave no clear answer and may have taken it."
+    );
+    let act = timed_out["act"].as_i64().unwrap();
+    // The bell: the title, what the act does, its control.
+    let item = act_item(&app, act).await;
+    assert_eq!(
+        (
+            &item["kind"],
+            &item["title"],
+            &item["detail"],
+            &item["tone"],
+            &item["act"],
+            &item["page"]
+        ),
+        (
+            &json!("act"),
+            &json!("Damsel"),
+            &json!(format!("Unconfirmed: Grab of {GRAB_NAME}")),
+            &json!("warn"),
+            &json!(act),
+            &json!("movie-763215")
+        )
+    );
+    // Every read, at once: the queue and the history are empty.
+    deliver_acts(&st).await;
+    let failed = singularr::core::outbox::act(&t.pool, act)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            failed.state.as_str(),
+            failed.error_class.as_deref(),
+            failed.error.as_deref(),
+            failed.attempts
+        ),
+        ("failed", Some("absent"), Some("Not in queue"), 1)
+    );
+    assert!(bodies_of(&t.pool, "release_grabbed").await.is_empty());
+    // It failed long after the route answered: the bell says why.
+    sqlx::query("UPDATE acts SET created_at = created_at - interval '1 minute' WHERE id = $1")
+        .bind(act)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let item = act_item(&app, act).await;
+    assert_eq!(
+        (&item["detail"], &item["tone"]),
+        (
+            &json!(format!("Failed: Grab of {GRAB_NAME} \u{b7} Not in queue")),
+            &json!("bad")
+        )
+    );
+    t.drop_db().await;
+}
+
+/// A removal is confirmed when the manager's queue no longer lists the entry. One the queue still
+/// lists at the last read is sent again, three sends at most: then it fails, still in the queue.
+/// `download_queue_removed` follows a confirmation alone.
+#[tokio::test]
+async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
+    let Some(t) = TestDb::new("acts_remove").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let acts_running = acts_runtime(&st);
+    let app = routes::router(st.clone());
+    let path = format!(
+        "/api/v1/activity/queue/q-{}?blocklist=false",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let (status, _, removed) = call(&app, "DELETE", &path, &keyed("rm-1"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["act"], "remove");
+    let act = removed["act_id"].as_i64().unwrap();
+    let removals = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, _, _)| *m == Method::Delete)
+            .count()
+    };
+    // The queue keeps the entry: every read finds it, each last read sends it again.
+    deliver_acts(&st).await;
+    let failed = singularr::core::outbox::act(&t.pool, act)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            failed.state.as_str(),
+            failed.error_class.as_deref(),
+            failed.error.as_deref(),
+            failed.attempts
+        ),
+        ("failed", Some("absent"), Some("Still in queue"), 3)
+    );
+    assert_eq!(removals(), 3, "three sends at most");
+    assert_eq!(
+        bodies_of(&t.pool, "act_resent").await.len(),
+        2,
+        "sent again twice"
+    );
+    assert!(
+        bodies_of(&t.pool, "download_queue_removed")
+            .await
+            .is_empty()
+    );
+    sqlx::query("UPDATE acts SET created_at = created_at - interval '1 minute' WHERE id = $1")
+        .bind(act)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let item = act_item(&app, act).await;
+    assert_eq!(
+        (&item["title"], &item["detail"]),
+        (
+            &json!("Damsel"),
+            &json!(
+                "Failed: Removal of The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99 \u{b7} Still in queue"
+            )
+        )
+    );
+    // The same key is that act: it answers as it ended.
+    let (status, _, same) = call(&app, "DELETE", &path, &keyed("rm-1"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{same}");
+    assert_eq!(
+        (&same["title"], &same["detail"], &same["act"]),
+        (
+            &json!("Not done"),
+            &json!("Radarr: Still in queue."),
+            &json!(act)
+        )
+    );
+    // A removal under a key of its own, the queue letting go: its read confirms it.
+    let acts_running = acts_runtime(&st);
+    let (status, _, second) = call(&app, "DELETE", &path, &keyed("rm-2"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[]),
+    );
+    deliver_acts(&st).await;
+    let confirmed = singularr::core::outbox::act(&t.pool, second["act_id"].as_i64().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (confirmed.state.as_str(), confirmed.attempts),
+        ("confirmed", 1)
+    );
+    let gone = bodies_of(&t.pool, "download_queue_removed").await;
+    assert_eq!(gone.len(), 1);
+    assert_eq!(
+        (&gone[0]["hash"], &gone[0]["blocklist"], &gone[0]["title"]),
+        (&json!(REFUSED_HASH), &json!(false), &json!("Damsel"))
+    );
+    assert_eq!(removals(), 4);
+    t.drop_db().await;
+}
+
+/// A search is confirmed by its command. A second ask of its scope while it is sent is that act.
+/// A command the manager no longer knows is absent: the search is sent again at its last read. A
+/// command the manager failed is its no, in its words: the search fails at once and is never
+/// sent again. A search without a clear answer is looked for among the commands queued since its
+/// send: one of its name and scope confirms it. An act pending when its manager's access is taken
+/// back fails before anything leaves.
+#[tokio::test]
+async fn a_search_is_sent_again_only_when_its_command_is_gone() {
+    let Some(t) = TestDb::new("acts_search").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    use singularr::core::outbound::Access;
+    use singularr::core::outbox::Enqueued;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let outbox = st.outbox();
+    let radarr = |path: &str| format!("{RADARR}/api/v3{path}");
+    let ask = |movies: Vec<i64>, key: &str| {
+        let call = singularr::engines::ManagerAct::SearchMovies { movies };
+        let mut act = acts::search(
+            "radarr",
+            "Radarr",
+            &call,
+            acts::Searched::default(),
+            "user:owner@example.com",
+        );
+        act.key = format!("api:user:owner@example.com:{key}");
+        act
+    };
+    let enqueue = |new: singularr::core::outbox::NewAct| {
+        let (pool, journal, outbox) = (t.pool.clone(), journal.clone(), outbox.clone());
+        async move {
+            let mut tx = journal.begin(&pool).await.unwrap();
+            let enqueued = outbox.enqueue(&mut tx, new).await.unwrap();
+            tx.commit().await.unwrap();
+            enqueued
+        }
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let commands = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/command")
+            .count()
+    };
+    // Sent: its command is 501. A second ask of the scope while it is sent is that act.
+    let first = enqueue(ask(vec![500], "s-1")).await.into_act();
+    assert_eq!(outbox.send(first.id).await.unwrap(), "Sent");
+    let second = enqueue(ask(vec![500], "s-2")).await;
+    assert!(
+        matches!(&second, Enqueued::Open(open) if open.id == first.id),
+        "{second:?}"
+    );
+    // The manager no longer knows the command: each read finds it absent. The last sends it again.
+    recorded.answer(Method::Get, &radarr("/command/501"), 404, "");
+    let mut last = String::new();
+    for read in 1..=singularr::core::outbox::READS {
+        last = outbox.confirm(first.id, 1, read).await.unwrap();
+    }
+    assert_eq!(last, "Absent: sent again");
+    assert_eq!(outbox.send(first.id).await.unwrap(), "Sent");
+    assert_eq!(commands(), 2);
+    assert_eq!(bodies_of(&t.pool, "act_resent").await.len(), 1);
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/501"),
+        200,
+        &json!({"id": 501, "name": "MoviesSearch", "status": "completed",
+                "body": {"movieIds": [500]}})
+        .to_string(),
+    );
+    assert_eq!(outbox.confirm(first.id, 2, 1).await.unwrap(), "Confirmed");
+    assert_eq!(act_of(first.id).await.attempts, 2);
+    // A search the manager failed: its no, in its words. It is never sent again.
+    recorded.answer_once(
+        Method::Post,
+        &radarr("/command"),
+        201,
+        r#"{"id": 502, "status": "queued"}"#,
+        &[],
+    );
+    let refused = enqueue(ask(vec![501], "s-3")).await.into_act();
+    assert_eq!(outbox.send(refused.id).await.unwrap(), "Sent");
+    let words = "No indexers available with Interactive Search enabled";
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/502"),
+        200,
+        &json!({"id": 502, "name": "MoviesSearch", "status": "failed", "message": words,
+                "body": {"movieIds": [501]}})
+        .to_string(),
+    );
+    assert_eq!(
+        outbox.confirm(refused.id, 1, 1).await.unwrap(),
+        format!("Failed: {words}")
+    );
+    let failed = act_of(refused.id).await;
+    assert_eq!(
+        (
+            failed.state.as_str(),
+            failed.error_class.as_deref(),
+            failed.attempts
+        ),
+        ("failed", Some("refused"), 1)
+    );
+    for read in 2..=singularr::core::outbox::READS {
+        assert_eq!(
+            outbox.confirm(refused.id, 1, read).await.unwrap(),
+            "Already failed"
+        );
+    }
+    assert_eq!(commands(), 3, "never sent again");
+    // A search without a clear answer: looked for among the manager's commands. An older one of
+    // its scope and one of another name answer nothing. The one queued since its send confirms it.
+    recorded.fail_once(
+        Method::Post,
+        &radarr("/command"),
+        "connection reset by peer",
+    );
+    let unclear = enqueue(ask(vec![500, 501], "s-4")).await.into_act();
+    assert_eq!(outbox.send(unclear.id).await.unwrap(), "Unconfirmed");
+    let now = chrono::Utc::now().to_rfc3339();
+    let older = json!({"id": 480, "name": "MoviesSearch", "status": "completed",
+                       "queued": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+                       "body": {"movieIds": [500, 501]}});
+    let other = json!({"id": 481, "name": "RefreshMovie", "status": "started", "queued": now,
+                       "body": {"movieIds": [500, 501]}});
+    recorded.answer(
+        Method::Get,
+        &radarr("/command"),
+        200,
+        &json!([older, other]).to_string(),
+    );
+    assert_eq!(
+        outbox.confirm(unclear.id, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    let since = json!({"id": 503, "name": "MoviesSearch", "status": "started", "queued": now,
+                       "body": {"movieIds": [501, 500]}});
+    recorded.answer(
+        Method::Get,
+        &radarr("/command"),
+        200,
+        &json!([older, other, since]).to_string(),
+    );
+    assert_eq!(outbox.confirm(unclear.id, 1, 2).await.unwrap(), "Confirmed");
+    let found = act_of(unclear.id).await;
+    assert_eq!(
+        (
+            found.attempts,
+            &found.result.unwrap()["confirmed"]["command"]
+        ),
+        (1, &json!(503))
+    );
+    assert_eq!(commands(), 4, "the search was not sent again");
+    // An act pending when its manager's access is taken back: it fails, nothing leaves.
+    let waiting = enqueue(ask(vec![500], "s-5")).await.into_act();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "radarr",
+            Access::Read,
+        )
+        .await
+        .unwrap();
+    deliver_acts(&st).await;
+    let held = act_of(waiting.id).await;
+    assert_eq!(
+        (
+            held.state.as_str(),
+            held.error_class.as_deref(),
+            held.attempts
+        ),
+        ("failed", Some("access"), 0)
+    );
+    assert_eq!(commands(), 4, "nothing left");
+    t.drop_db().await;
+}
+
+/// An import is confirmed by a file of its own alone: one of its names, added since its send. A
+/// file the import did not bring and a command that completed confirm nothing. A second Import
+/// anyway while the first is open is that act: one ManualImport. A command the manager no longer
+/// knows leaves the answer to the file. A command that failed is the manager's no when no file
+/// is there. An import without a clear answer is journaled once its own file confirms it. At the
+/// last read a command that completed without the file fails the import. One still running
+/// leaves it unconfirmed: a second Import anyway is that act.
+#[tokio::test]
+async fn an_import_is_confirmed_by_its_own_file_alone() {
+    let Some(t) = TestDb::new("acts_import").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let radarr = |path: &str| format!("{RADARR}/api/v3{path}");
+    recorded.answer(
+        Method::Get,
+        &radarr("/manualimport"),
+        200,
+        &fixture("radarr_manualimport.json"),
+    );
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 900, "status": "queued"}"#,
+    );
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let path = format!(
+        "/api/v1/activity/queue/q-{}/import",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let imports = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, body)| {
+                *m == Method::Post
+                    && at == "/api/v3/command"
+                    && body.as_ref().is_some_and(|b| b["name"] == "ManualImport")
+            })
+            .count()
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let forced = || bodies_of(&t.pool, "download_import_forced");
+    // The movie's files as Radarr lists them, each added now: where it came from in the download.
+    let added = chrono::Utc::now().to_rfc3339();
+    let file = |id: i64, relative: &str, original: &str| {
+        json!({
+            "id": id, "movieId": 4806, "relativePath": relative,
+            "path": format!("/media/movies/The Devil Wears Prada (2006)/{relative}"),
+            "size": 7_911_378_658_i64, "dateAdded": added, "originalFilePath": original,
+            "quality": {
+                "quality": {"id": 7, "name": "Bluray-1080p"},
+                "revision": {"version": 1, "real": 0, "isRepack": false}
+            },
+            "languages": [{"id": 1, "name": "English"}],
+            "customFormats": [], "customFormatScore": 0
+        })
+    };
+    let download = "The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99";
+    let other = file(
+        30001,
+        "The Devil Wears Prada (2006) [Remux-1080p].mkv",
+        "The.Devil.Wears.Prada.2006.REMUX-FraMeSToR/the.devil.wears.prada.2006.remux.mkv",
+    );
+    let own = |id: i64| {
+        file(
+            id,
+            "The Devil Wears Prada (2006) [Bluray-1080p].mkv",
+            &format!("{download}/The Devil Wears Prada.mkv"),
+        )
+    };
+    let files = |listed: &[&serde_json::Value]| {
+        recorded.answer(
+            Method::Get,
+            &radarr("/moviefile?movieId=4806"),
+            200,
+            &json!(listed).to_string(),
+        );
+    };
+    // A second Import anyway from another tab while the first is open: that act.
+    let acts_running = acts_runtime(&st);
+    let (status, _, first) = call(&app, "POST", &path, &keyed("i-1"), None).await;
+    let (second_status, _, second) = call(&app, "POST", &path, &keyed("i-2"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert_eq!(
+        (&first["act"], &first["command"], &first["state"]),
+        (&json!("import"), &json!(900), &json!("sent"))
+    );
+    assert_eq!(second["act_id"], first["act_id"]);
+    assert_eq!(imports(), 1, "one ManualImport");
+    assert_eq!(forced().await.len(), 1);
+    // The command completed and a file the import did not bring is listed: nothing confirms it.
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/900"),
+        200,
+        r#"{"id": 900, "name": "ManualImport", "status": "completed"}"#,
+    );
+    files(&[&other]);
+    let import = first["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(import, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    // Its own file: confirmed. The import was journaled once, at its answer.
+    files(&[&other, &own(30002)]);
+    assert_eq!(outbox.confirm(import, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(
+        act_of(import).await.result.unwrap()["confirmed"]["file"],
+        "The Devil Wears Prada (2006) [Bluray-1080p].mkv"
+    );
+    assert_eq!(forced().await.len(), 1);
+    // An import whose command the manager no longer knows: its file decides.
+    let acts_running = acts_runtime(&st);
+    let (status, _, gone) = call(&app, "POST", &path, &keyed("i-3"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_ne!(gone["act_id"], first["act_id"]);
+    recorded.answer(Method::Get, &radarr("/command/900"), 404, "");
+    files(&[&other]);
+    let behind = gone["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(behind, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    files(&[&other, &own(30003)]);
+    assert_eq!(outbox.confirm(behind, 1, 2).await.unwrap(), "Confirmed");
+    // The command of the next import failed. No file is there: the manager's no, in its words.
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 901, "status": "queued"}"#,
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, refused) = call(&app, "POST", &path, &keyed("i-4"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    let words = "Import failed, path does not exist or is not accessible by Radarr";
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/901"),
+        200,
+        &json!({"id": 901, "name": "ManualImport", "status": "failed", "message": words})
+            .to_string(),
+    );
+    files(&[&other]);
+    let no = refused["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(no, 1, 1).await.unwrap(),
+        format!("Failed: {words}")
+    );
+    let failed = act_of(no).await;
+    assert_eq!(
+        (failed.error_class.as_deref(), failed.attempts),
+        (Some("refused"), 1)
+    );
+    // An import without a clear answer: nothing is journaled until its own file confirms it.
+    recorded.fail_once(
+        Method::Post,
+        &radarr("/command"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, lost) = call(&app, "POST", &path, &keyed("i-5"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    let unclear = lost["act"].as_i64().unwrap();
+    let journaled = forced().await.len();
+    assert_eq!(
+        outbox.confirm(unclear, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    assert_eq!(
+        forced().await.len(),
+        journaled,
+        "another file journals nothing"
+    );
+    files(&[&other, &own(30004)]);
+    assert_eq!(outbox.confirm(unclear, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(forced().await.len(), journaled + 1);
+    assert_eq!(imports(), 4);
+    // The command completed and its file never came: at the last read the import failed.
+    let last_read = |id: i64| {
+        let outbox = outbox.clone();
+        async move {
+            let mut last = String::new();
+            for read in 1..=singularr::core::outbox::READS {
+                last = outbox.confirm(id, 1, read).await.unwrap();
+            }
+            last
+        }
+    };
+    files(&[&other]);
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 902, "status": "queued"}"#,
+    );
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/902"),
+        200,
+        r#"{"id": 902, "name": "ManualImport", "status": "completed"}"#,
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, done) = call(&app, "POST", &path, &keyed("i-6"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        last_read(done["act_id"].as_i64().unwrap()).await,
+        "Failed: Not imported"
+    );
+    // The command still runs at the last read: unconfirmed, the download held.
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 903, "status": "queued"}"#,
+    );
+    recorded.answer(
+        Method::Get,
+        &radarr("/command/903"),
+        200,
+        r#"{"id": 903, "name": "ManualImport", "status": "started"}"#,
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, running) = call(&app, "POST", &path, &keyed("i-7"), None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{running}");
+    let running_id = running["act_id"].as_i64().unwrap();
+    assert_eq!(last_read(running_id).await, "Unconfirmed: not seen");
+    let unseen = act_of(running_id).await;
+    assert_eq!(
+        (unseen.state.as_str(), unseen.error_class.as_deref()),
+        ("unknown", Some("unseen"))
+    );
+    let (status, _, second) = call(&app, "POST", &path, &keyed("i-8"), None).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{second}");
+    assert_eq!(second["act"], json!(running_id));
+    assert_eq!(imports(), 6, "nothing more was sent");
+    // The downloads pass finds the download gone from its client and removes its row. The first
+    // import under its key is that act still: no 404, nothing sent.
+    reconcile(
+        &t.pool,
+        &journal,
+        "qbittorrent",
+        Vec::<singularr::engines::ClientDownload>::new(),
+        &Claims::default(),
+    )
+    .await
+    .unwrap();
+    let (status, _, replay) = call(&app, "POST", &path, &keyed("i-1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["act_id"], first["act_id"]);
+    assert_eq!(imports(), 6, "nothing more was sent");
+    t.drop_db().await;
+}
+
+/// A Sonarr season pack is one download with an entry in the queue for each episode. Its grab is
+/// confirmed by the first entry that lists it. Its import is confirmed by a file of one of its
+/// episodes added since the send: a new file of another episode confirms nothing. Its removal is
+/// one call, confirmed once the queue lists none of its entries.
+#[tokio::test]
+async fn a_season_pack_s_queue_entries_answer_for_one_download() {
+    let Some(t) = TestDb::new("acts_pack").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    const PACK: &str = "Avatar.The.Last.Airbender.2024.S01.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX";
+    const PACK_HASH: &str = "AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12";
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let outbox = st.outbox();
+    let app = routes::router(st.clone());
+    let sonarr = |path: &str| format!("{SONARR}/api/v3{path}");
+    let entry = |id: i64, episode: i64| {
+        json!({
+            "id": id, "seriesId": 7, "episodeId": episode, "seasonNumber": 1, "title": PACK,
+            "status": "completed", "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importPending", "statusMessages": [],
+            "downloadId": PACK_HASH, "protocol": "torrent", "indexer": "Indexer Two",
+            "downloadClient": "qBittorrent"
+        })
+    };
+    let queue = |records: &[serde_json::Value]| {
+        recorded.answer(
+            Method::Get,
+            &sonarr("/queue"),
+            200,
+            &json!({"page": 1, "pageSize": 500, "totalRecords": records.len(),
+                    "records": records})
+            .to_string(),
+        );
+    };
+    queue(&[entry(7001, 16846), entry(7002, 16847), entry(7003, 16848)]);
+    recorded.answer(Method::Post, &sonarr("/release"), 200, r#"{"guid": "g"}"#);
+    recorded.answer(Method::Delete, &sonarr("/queue/"), 200, "");
+    recorded.answer(
+        Method::Get,
+        &sonarr("/episode"),
+        200,
+        &json!([
+            {"id": 16846, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 1, "hasFile": true,
+             "monitored": true},
+            {"id": 16847, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 2, "hasFile": false,
+             "monitored": true},
+            {"id": 16848, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 3, "hasFile": false,
+             "monitored": true}
+        ])
+        .to_string(),
+    );
+    // The pack in the download client, its three entries claimed by Sonarr.
+    let torrent = singularr::engines::ClientDownload {
+        id: PACK_HASH.to_ascii_lowercase(),
+        download_id: PACK_HASH.to_string(),
+        protocol: singularr::engines::Protocol::Torrent,
+        name: PACK.to_string(),
+        category: Some("sonarr".to_string()),
+        status: singularr::engines::DownloadStatus::Seeding,
+        state: "uploading".to_string(),
+        progress: 1.0,
+        size_bytes: 14_042_331_136,
+        downloaded_bytes: None,
+        added_at: None,
+        completed_at: None,
+        save_path: Some("/downloads".to_string()),
+        speed: None,
+        upload_speed: None,
+        eta: None,
+        tracker: None,
+        seeds: None,
+        peers: None,
+        ratio: None,
+        seeding_seconds: 60,
+    };
+    let mut claims = Claims::default();
+    claims.queues.insert(
+        "sonarr".to_string(),
+        [7001, 7002, 7003]
+            .into_iter()
+            .map(|queue_id| singularr::engines::QueueItem {
+                queue_id,
+                engine_title_id: Some(7),
+                title: PACK.to_string(),
+                download_id: Some(PACK_HASH.to_string()),
+                status: Some("completed".to_string()),
+                tracked_state: Some("importPending".to_string()),
+                tracked_status: Some("warning".to_string()),
+                messages: Vec::new(),
+                indexer: Some("Indexer Two".to_string()),
+            })
+            .collect(),
+    );
+    reconcile(&t.pool, &journal, "qbittorrent", vec![torrent], &claims)
+        .await
+        .unwrap();
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // The grab of the pack: the first of its entries confirms it.
+    let avatar = title_with_tvdb(&t.pool, 385925).await;
+    let release = singularr::engines::FoundRelease {
+        guid: "https://indexer.example.org/guid/5e4a0c7d1b2f".to_string(),
+        indexer_id: 18,
+        indexer: Some("Indexer Two".to_string()),
+        name: PACK.to_string(),
+        protocol: Some("torrent".to_string()),
+        quality: Some("WEBDL-1080p".to_string()),
+        size: Some(14_042_331_136),
+        age_days: Some(1),
+        published: None,
+        seeders: Some(41),
+        leechers: Some(3),
+        languages: vec!["English".to_string()],
+        group: Some("FLUX".to_string()),
+        edition: None,
+        season: Some(1),
+        episodes: Vec::new(),
+        full_season: true,
+        formats: Vec::new(),
+        score: Some(0),
+        approved: true,
+        rejections: Vec::new(),
+        temporarily_rejected: false,
+    };
+    let mut new = acts::grab(
+        "sonarr",
+        "Sonarr",
+        acts::title_json(
+            avatar,
+            "show",
+            Some(82452),
+            "Avatar: The Last Airbender",
+            Some(2024),
+        ),
+        7,
+        &release,
+        "user:owner@example.com",
+        false,
+    );
+    new.key = "api:user:owner@example.com:pack".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let grab = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    assert_eq!(outbox.send(grab.id).await.unwrap(), "Sent");
+    assert_eq!(outbox.confirm(grab.id, 1, 1).await.unwrap(), "Confirmed");
+    assert_eq!(
+        act_of(grab.id).await.result.unwrap()["confirmed"],
+        json!({"queue": 7001, "download": PACK_HASH})
+    );
+    // Import anyway and remove: each asks for the pack by its first entry.
+    let file = |path: &str, episode: i64| {
+        json!({
+            "path": path, "size": 2_340_388_522_i64, "series": {"id": 7}, "seasonNumber": 1,
+            "episodes": [{"id": episode}],
+            "quality": {
+                "quality": {"id": 3, "name": "WEBDL-1080p", "source": "web", "resolution": 1080},
+                "revision": {"version": 1, "real": 0, "isRepack": false}
+            },
+            "languages": [{"id": 1, "name": "English"}], "releaseGroup": "FLUX",
+            "downloadId": PACK_HASH, "indexerFlags": 0, "releaseType": "seasonPack",
+            "rejections": [{"reason": "Not an upgrade for existing episode file(s)",
+                            "type": "permanent"}]
+        })
+    };
+    recorded.answer(
+        Method::Get,
+        &sonarr("/manualimport"),
+        200,
+        &json!([
+            file(
+                &format!("/downloads/{PACK}/Avatar.The.Last.Airbender.2024.S01E01.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX.mkv"),
+                16846
+            ),
+            file(
+                &format!("/downloads/{PACK}/Avatar.The.Last.Airbender.2024.S01E02.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX.mkv"),
+                16847
+            ),
+        ])
+        .to_string(),
+    );
+    recorded.answer_body(
+        Method::Post,
+        &sonarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 950, "status": "queued"}"#,
+    );
+    let row = format!("q-{}", PACK_HASH.to_ascii_lowercase());
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let acts_running = acts_runtime(&st);
+    let (imported_status, _, imported) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/activity/queue/{row}/import"),
+        &session,
+        None,
+    )
+    .await;
+    let (removed_status, _, removed) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/activity/queue/{row}?blocklist=false"),
+        &session,
+        None,
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(imported_status, StatusCode::OK, "{imported}");
+    assert_eq!(removed_status, StatusCode::OK, "{removed}");
+    let sent = acts_sent(&recorded);
+    let manual: Vec<&serde_json::Value> = sent
+        .iter()
+        .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/command")
+        .filter_map(|(_, _, body)| body.as_ref())
+        .filter(|b| b["name"] == "ManualImport")
+        .collect();
+    assert_eq!(manual.len(), 1, "{sent:?}");
+    assert_eq!(
+        (
+            &manual[0]["importMode"],
+            &manual[0]["files"][0]["episodeIds"],
+            &manual[0]["files"][1]["episodeIds"]
+        ),
+        (&json!("copy"), &json!([16846]), &json!([16847]))
+    );
+    let removals: Vec<&str> = sent
+        .iter()
+        .filter(|(m, _, _)| *m == Method::Delete)
+        .map(|(_, at, _)| at.as_str())
+        .collect();
+    assert_eq!(
+        removals,
+        ["/api/v3/queue/7001?removeFromClient=true&blocklist=false"]
+    );
+    // The import: a new file of episode 5 is not the pack's. Episode 2's is.
+    let added = chrono::Utc::now().to_rfc3339();
+    let episode_file = |id: i64, relative: &str, at: &str| {
+        json!({
+            "id": id, "seriesId": 7, "seasonNumber": 1, "relativePath": relative,
+            "path": format!("{AVATAR_FOLDER}/{relative}"), "size": 2_340_388_522_i64,
+            "dateAdded": at,
+            "quality": {
+                "quality": {"id": 3, "name": "WEBDL-1080p"},
+                "revision": {"version": 1, "real": 0, "isRepack": false}
+            },
+            "languages": [{"id": 1, "name": "English"}],
+            "customFormats": [], "customFormatScore": 0
+        })
+    };
+    let held = episode_file(
+        34462,
+        &format!("Season 01/{AVATAR_FILE}"),
+        "2024-03-01T00:00:00Z",
+    );
+    let fifth = episode_file(
+        34470,
+        "Season 01/Avatar - The Last Airbender (2024) - S01E05 - Spirited Away [WEBDL-1080p][Opus 5.1][HEVC]-Kitsune.mkv",
+        &added,
+    );
+    let second = episode_file(
+        34471,
+        "Season 01/Avatar - The Last Airbender (2024) - S01E02 - Warriors [WEBDL-1080p][Opus 5.1][HEVC]-Kitsune.mkv",
+        &added,
+    );
+    recorded.answer(
+        Method::Get,
+        &sonarr("/command/950"),
+        200,
+        r#"{"id": 950, "name": "ManualImport", "status": "started"}"#,
+    );
+    let files = |listed: &[&serde_json::Value]| {
+        recorded.answer(
+            Method::Get,
+            &sonarr("/episodefile?seriesId=7"),
+            200,
+            &json!(listed).to_string(),
+        );
+    };
+    files(&[&held, &fifth]);
+    let import = imported["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(import, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    files(&[&held, &fifth, &second]);
+    assert_eq!(outbox.confirm(import, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(
+        act_of(import).await.result.unwrap()["confirmed"]["file"],
+        second["relativePath"]
+    );
+    // The removal: two entries of the pack still listed, then none.
+    queue(&[entry(7002, 16847), entry(7003, 16848)]);
+    let removal = removed["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(removal, 1, 1).await.unwrap(),
+        "Not seen yet: read 1 of 6"
+    );
+    queue(&[]);
+    assert_eq!(outbox.confirm(removal, 1, 2).await.unwrap(), "Confirmed");
+    assert_eq!(bodies_of(&t.pool, "download_queue_removed").await.len(), 1);
+    t.drop_db().await;
+}
+
+/// A read that cannot tell decides nothing. A grab the manager took, whose reads all fail, is
+/// unconfirmed at its last read, its release held: the bell offers Mark not sent. A second grab
+/// of the release is that act with nothing sent. A removal and a search whose reads fail
+/// are unconfirmed too, never sent again.
+#[tokio::test]
+async fn an_act_its_reads_cannot_see_is_unconfirmed_and_never_sent_again() {
+    let Some(t) = TestDb::new("acts_unseen").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let path = "/api/v1/titles/movie-763215/grab";
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let removal = format!(
+        "/api/v1/activity/queue/q-{}?blocklist=false",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, grabbed) = call(&app, "POST", path, &keyed("u-1"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let (status, _, removed) = call(&app, "DELETE", &removal, &keyed("u-2"), None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    acts_running.stop().await;
+    let scope = singularr::engines::ManagerAct::SearchMovies { movies: vec![501] };
+    let mut new = acts::search(
+        "radarr",
+        "Radarr",
+        &scope,
+        acts::Searched::default(),
+        "user:owner@example.com",
+    );
+    new.key = "api:user:owner@example.com:u-3".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let searched = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    assert_eq!(outbox.send(searched.id).await.unwrap(), "Sent");
+    // Radarr answers no read: its queue, its history and its commands fail.
+    for part in ["/api/v3/queue", "/api/v3/history", "/api/v3/command"] {
+        recorded.fail(
+            Method::Get,
+            &format!("{RADARR}{part}"),
+            "connection refused",
+        );
+    }
+    deliver_acts(&st).await;
+    let grab_id = grabbed["act_id"].as_i64().unwrap();
+    for (id, what) in [
+        (grab_id, "grab"),
+        (removed["act_id"].as_i64().unwrap(), "removal"),
+        (searched.id, "search"),
+    ] {
+        let act = singularr::core::outbox::act(&t.pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                act.state.as_str(),
+                act.error_class.as_deref(),
+                act.attempts,
+                act.open_key.is_some()
+            ),
+            ("unknown", Some("unseen"), 1, true),
+            "{what}"
+        );
+    }
+    let sent = || {
+        let calls = acts_sent(&recorded);
+        let count = |method: Method, at: &str| {
+            calls
+                .iter()
+                .filter(|(m, path, _)| *m == method && path.starts_with(at))
+                .count()
+        };
+        (
+            count(Method::Post, "/api/v3/release"),
+            count(Method::Delete, "/api/v3/queue/"),
+            count(Method::Post, "/api/v3/command"),
+        )
+    };
+    assert_eq!(sent(), (1, 1, 1), "each sent once");
+    // The bell offers Mark not sent.
+    let item = act_item(&app, grab_id).await;
+    assert_eq!(
+        (&item["tone"], &item["detail"]),
+        (
+            &json!("warn"),
+            &json!(format!("Unconfirmed: Grab of {GRAB_NAME}"))
+        )
+    );
+    // A second grab of the release is that act: nothing is sent.
+    let (status, _, again) = call(&app, "POST", path, &keyed("u-4"), Some(&grab)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{again}");
+    assert_eq!(
+        (&again["code"], &again["act"]),
+        (&json!("singularr.unconfirmed"), &json!(grab_id))
+    );
+    assert_eq!(sent(), (1, 1, 1), "nothing more was sent");
+    t.drop_db().await;
+}
+
+/// A grab on purpose (`again`) is a request of its own. Without a key, in the 5 min bucket of a
+/// grab that went through, it is a new act and it is sent. A second one in the bucket is that
+/// act. One key sent with and without `again` names two requests: 422.
+#[tokio::test]
+async fn a_grab_on_purpose_is_a_request_of_its_own() {
+    let Some(t) = TestDb::new("acts_grab_again").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let path = "/api/v1/titles/movie-763215/grab";
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let again = json!({"guid": GRAB_GUID, "indexerId": 17, "again": true}).to_string();
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let grabs = || {
+        acts_sent(&recorded)
+            .iter()
+            .filter(|(m, at, _)| *m == Method::Post && at == "/api/v3/release")
+            .count()
+    };
+    // A grab without a key, confirmed by the queue.
+    let acts_running = acts_runtime(&st);
+    let (status, _, first) = call(&app, "POST", path, &session, Some(&grab)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
+    );
+    let first_id = first["act_id"].as_i64().unwrap();
+    assert_eq!(outbox.confirm(first_id, 1, 1).await.unwrap(), "Confirmed");
+    // On purpose, without a key, in the same bucket: an act of its own, sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, on_purpose) = call(&app, "POST", path, &session, Some(&again)).await;
+    assert_eq!(status, StatusCode::OK, "{on_purpose}");
+    assert_ne!(on_purpose["act_id"], first["act_id"]);
+    assert_eq!(
+        (&on_purpose["earlier"], &on_purpose["state"]),
+        (&json!(false), &json!("sent"))
+    );
+    assert_eq!(grabs(), 2);
+    // The same request again in the bucket is that act.
+    let (status, _, same) = call(&app, "POST", path, &session, Some(&again)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["act_id"], on_purpose["act_id"]);
+    assert_eq!(grabs(), 2, "nothing more was sent");
+    // One key with `again`, then without it: two requests.
+    let on_purpose_id = on_purpose["act_id"].as_i64().unwrap();
+    assert_eq!(
+        outbox.confirm(on_purpose_id, 1, 1).await.unwrap(),
+        "Confirmed"
+    );
+    let keyed: [(&str, &str); 2] = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "k-1"),
+    ];
+    let acts_running = acts_runtime(&st);
+    let (status, _, keyed_again) = call(&app, "POST", path, &keyed, Some(&again)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{keyed_again}");
+    assert_eq!(grabs(), 3);
+    let (status, _, mismatch) = call(&app, "POST", path, &keyed, Some(&grab)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mismatch}");
+    assert_eq!(mismatch["code"], "singularr.idempotency_mismatch");
+    assert_eq!(grabs(), 3);
+    t.drop_db().await;
+}
+
+/// The sweep settles an act no job of its own moves, once it stood unchanged a while. A grab the
+/// manager took whose read's job died is unconfirmed: the bell offers Mark not sent. A removal
+/// whose send's job is gone fails before anything went out: a new removal of the download is an
+/// act of its own. It is sent.
+#[tokio::test]
+async fn the_sweep_settles_an_act_no_job_moves() {
+    let Some(t) = TestDb::new("acts_sweep").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::acquire::acts;
+    use singularr::core::outbox::{SWEEP_AFTER, SWEEP_MAX};
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let outbox = st.outbox();
+    let keyed = |key: &'static str| {
+        [
+            ("x-auth-request-email", "owner@example.com"),
+            ("idempotency-key", key),
+        ]
+    };
+    let grab = json!({"guid": GRAB_GUID, "indexerId": 17}).to_string();
+    let acts_running = acts_runtime(&st);
+    let (status, _, grabbed) = call(
+        &app,
+        "POST",
+        "/api/v1/titles/movie-763215/grab",
+        &keyed("w-1"),
+        Some(&grab),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let grab_id = grabbed["act_id"].as_i64().unwrap();
+    // A removal of the refused download, left pending.
+    let mut new = acts::remove(
+        "radarr",
+        "Radarr",
+        None,
+        acts::DownloadRef {
+            hash: REFUSED_HASH,
+            name: "The.Devil.Wears.Prada.2006.Open.Matte.BRRip.1080p.x264.DD5.1.gerald99",
+        },
+        1374604330,
+        false,
+        "user:owner@example.com",
+    );
+    new.key = "api:user:owner@example.com:w-2".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let removal = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    // The grab's read and the removal's send died for good. Both stood unchanged a while.
+    let ids = [grab_id, removal.id];
+    sqlx::query(
+        "UPDATE jobs SET state = 'dead', finished_at = now()
+         WHERE state = 'queued' AND (payload->>'act')::bigint = ANY($1)",
+    )
+    .bind(&ids[..])
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE acts SET updated_at = now() - interval '11 minutes' WHERE id = ANY($1)")
+        .bind(&ids[..])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox.sweep(SWEEP_AFTER, SWEEP_MAX).await.unwrap(), 2);
+    let item = act_item(&app, grab_id).await;
+    assert_eq!(
+        (&item["tone"], &item["detail"]),
+        (
+            &json!("warn"),
+            &json!(format!("Unconfirmed: Grab of {GRAB_NAME}"))
+        )
+    );
+    let failed = singularr::core::outbox::act(&t.pool, removal.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            failed.state.as_str(),
+            failed.error_class.as_deref(),
+            failed.attempts
+        ),
+        ("failed", Some("stranded"), 0)
+    );
+    // Its download is free: a new removal is an act of its own. It is sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, again) = call(
+        &app,
+        "DELETE",
+        &format!(
+            "/api/v1/activity/queue/q-{}?blocklist=false",
+            REFUSED_HASH.to_ascii_lowercase()
+        ),
+        &keyed("w-3"),
+        None,
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_ne!(again["act_id"], json!(removal.id));
+    let removals = acts_sent(&recorded)
+        .iter()
+        .filter(|(m, _, _)| *m == Method::Delete)
+        .count();
+    assert_eq!(removals, 1);
+    t.drop_db().await;
+}
+
+/// A transport that holds the calls beyond GET to one address until it is let go: a manager that
+/// does not answer its acts. Every other call goes to the recorded answers.
+struct Silent {
+    inner: Arc<Recorded>,
+    part: String,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+#[async_trait::async_trait]
+impl singularr::core::outbound::Transport for Silent {
+    async fn send(
+        &self,
+        url: reqwest::Url,
+        req: &singularr::core::outbound::OutRequest,
+    ) -> Result<singularr::core::outbound::OutResponse, String> {
+        if req.method != Method::Get && url.as_str().contains(&self.part) {
+            let mut open = self.open.clone();
+            while !*open.borrow() {
+                if open.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        singularr::core::outbound::Transport::send(self.inner.as_ref(), url, req).await
+    }
+
+    fn sleeps(&self) -> bool {
+        false
+    }
+}
+
+/// A manager that does not answer holds one worker of the acts queue: the other manager's act
+/// goes out at once. Its own second act waits for its first.
+#[tokio::test]
+async fn a_silent_manager_holds_one_worker_and_the_other_s_acts_go_out() {
+    let Some(t) = TestDb::new("acts_fair").await else {
+        return;
+    };
+    use singularr::acquire::acts;
+    use singularr::engines::ManagerAct;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let silent = Arc::new(Silent {
+        inner: recorded.clone(),
+        part: RADARR.to_string(),
+        open: gate,
+    });
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound_over(silent)).await;
+    let outbox = st.outbox();
+    let ask = |manager: &str, call: ManagerAct, key: &str| {
+        let mut act = acts::search(
+            manager,
+            manager,
+            &call,
+            acts::Searched::default(),
+            "user:owner@example.com",
+        );
+        act.key = format!("api:user:owner@example.com:{key}");
+        act
+    };
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let mut ids = Vec::new();
+    for new in [
+        ask(
+            "radarr",
+            ManagerAct::SearchMovies { movies: vec![500] },
+            "r-1",
+        ),
+        ask(
+            "radarr",
+            ManagerAct::SearchMovies { movies: vec![501] },
+            "r-2",
+        ),
+        ask("sonarr", ManagerAct::SearchSeries { series: 7 }, "s-1"),
+    ] {
+        ids.push(outbox.enqueue(&mut tx, new).await.unwrap().into_act().id);
+    }
+    tx.commit().await.unwrap();
+    let state = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+        }
+    };
+    let acts_running = acts_runtime(&st);
+    let began = Instant::now();
+    let healthy =
+        singularr::core::outbox::rested(&t.pool, ids[2], Duration::ZERO, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(healthy.state, "sent");
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the healthy manager's act went out at once: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        (state(ids[0]).await, state(ids[1]).await),
+        ("sending".to_string(), "pending".to_string()),
+        "the silent manager holds one worker, its second act waits"
+    );
+    open.send(true).unwrap();
+    acts_rest(&t.pool).await;
+    acts_running.stop().await;
+    assert_eq!(
+        (state(ids[0]).await, state(ids[1]).await),
+        ("sent".to_string(), "sent".to_string())
+    );
+    t.drop_db().await;
+}
+
+/// An unclear change is being checked while its reads run: a second ask answers 409
+/// `Unconfirmed, checking`. After its last read the answer sends the owner to its item. The owner
+/// marks it done: it is confirmed by hand, journaled in the owner's name with what the worker took. Its key is free. Only an unknown act takes that word.
+#[tokio::test]
+async fn an_unclear_change_is_checked_then_marked_done_by_the_owner() {
+    let Some(t) = TestDb::new("worker_checking").await else {
+        return;
+    };
+    use serde_json::json;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let pause = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/pause";
+    let paused = json!({"paused": true}).to_string();
+    recorded.fail_once(
+        Method::Post,
+        &format!("{TDARR}/api/v2/update-node"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, unclear) = call(&app, "POST", pause, &session, Some(&paused)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{unclear}");
+    let id = unclear["act"].as_i64().unwrap();
+    // Its reads still to come: it is being checked.
+    let (status, _, checking) = call(&app, "POST", pause, &session, Some(&paused)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{checking}");
+    assert_eq!(
+        (&checking["title"], &checking["detail"], &checking["act"]),
+        (
+            &json!("Unconfirmed, checking"),
+            &json!("Pause of Tdarr-Node-5090 is being checked."),
+            &json!(id)
+        )
+    );
+    // Tdarr answers no read: after the last the act waits for the owner.
+    recorded.fail(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        "connection reset by peer",
+    );
+    deliver_acts(&st).await;
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    let unknown = singularr::core::outbox::act(&t.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((unknown.state.as_str(), unknown.attempts), ("unknown", 1));
+    let (status, _, waits) = call(&app, "POST", pause, &session, Some(&paused)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{waits}");
+    assert_eq!(
+        (&waits["title"], &waits["detail"]),
+        (
+            &json!("Unconfirmed"),
+            &json!(
+                "Pause of Tdarr-Node-5090 is unconfirmed: mark it done or not sent in Needs attention first."
+            )
+        )
+    );
+    // The owner saw it paused in Tdarr: Mark done.
+    let done_at = format!("/api/v1/acts/{id}/done");
+    let (status, _, done) = call(&app, "POST", &done_at, &session, None).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        (&done["state"], &done["errorClass"]),
+        (&json!("confirmed"), &json!("done_by_hand"))
+    );
+    let (status, _, twice) = call(&app, "POST", &done_at, &session, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{twice}");
+    assert_eq!(twice["title"], "Already sent");
+    let page = get_ok(&app, "/api/v1/journal?kind=act.confirmed").await;
+    assert!(
+        page.to_string()
+            .contains("Marked done on Tdarr: Pause of Tdarr-Node-5090"),
+        "{page}"
+    );
+    let changed = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    assert!(
+        changed.to_string().contains("Tdarr-Node-5090 paused"),
+        "{changed}"
+    );
+    // Its key is free: the next change is sent.
+    let acts_running = acts_runtime(&st);
+    let (status, _, resumed) = call(
+        &app,
+        "POST",
+        pause,
+        &session,
+        Some(&json!({"paused": false}).to_string()),
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_ne!(resumed["act_id"], json!(id));
+    t.drop_db().await;
+}
+
+/// A cancel names the job the page shows: a worker on another job by then is left alone and
+/// nothing is enqueued. Its send reads the workers again: a read that fails sends nothing. A job without its id is named by its footprint. A cancel without a clear answer whose worker is
+/// off the job stays unknown: its read cannot tell. A limit confirmed by its read records the
+/// steps from its start to the limit seen: the event, the journal line and its replay say so.
+#[tokio::test]
+async fn a_cancel_names_its_job_and_a_limit_its_start() {
+    let Some(t) = TestDb::new("worker_jobs").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::processing::worker_acts::Change;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+    let cancel = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/workers/yearly-yak/cancel";
+    let cancels = || tdarr_changes(&recorded, "/api/v2/cancel-worker-item");
+    let count = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let act_of = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // The page shows a job the worker is no longer on: nothing is enqueued, nothing sent.
+    let before = count().await;
+    let (status, _, moved) = call(
+        &app,
+        "POST",
+        cancel,
+        &session,
+        Some(&json!({"job": "AnOtherJob"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{moved}");
+    assert_eq!(moved["detail"], "The worker moved on to another job.");
+    assert_eq!((count().await, cancels()), (before, 0));
+    // The send's read of the workers fails: nothing goes out.
+    let outbox = st.outbox();
+    let mut new = Change::cancel(
+        "tdarr",
+        "TNUn37R",
+        Some("Tdarr-Node-5090"),
+        "yearly-yak",
+        Some("d99SYzi"),
+        None,
+    )
+    .act("tdarr", "Tdarr", "user:owner@example.com");
+    new.key = "api:user:owner@example.com:blind".to_string();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let blind = outbox.enqueue(&mut tx, new).await.unwrap().into_act();
+    tx.commit().await.unwrap();
+    recorded.fail(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        "connection reset by peer",
+    );
+    assert_eq!(
+        outbox.send(blind.id).await.unwrap(),
+        "Failed: No connection"
+    );
+    assert_eq!(cancels(), 0);
+    // A job without its id: its footprint names it, at the route and at the send.
+    let mut nodes: serde_json::Value =
+        serde_json::from_str(&fixture("tdarr_nodes_busy_live.json")).unwrap();
+    nodes["TNUn37R"]["workerLimits"]["transcodegpu"] = json!(4);
+    nodes["TNUn37R"]["workers"]["yearly-yak"]["job"]
+        .as_object_mut()
+        .unwrap()
+        .remove("jobId");
+    recorded.answer(
+        Method::Get,
+        &format!("{TDARR}/api/v2/get-nodes"),
+        200,
+        &nodes.to_string(),
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, footprint) = call(&app, "POST", cancel, &session, None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{footprint}");
+    let by_footprint = act_of(footprint["act_id"].as_i64().unwrap()).await;
+    assert_eq!(by_footprint.request["job"], "QEdffjm");
+    assert_eq!(cancels(), 1);
+    // No clear answer, then the worker is off the job: the read cannot tell, the act stays.
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    recorded.fail_once(
+        Method::Post,
+        &format!("{TDARR}/api/v2/cancel-worker-item"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, unclear) = call(&app, "POST", cancel, &session, None).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{unclear}");
+    let unclear = unclear["act"].as_i64().unwrap();
+    tdarr_as(
+        &recorded,
+        4,
+        false,
+        "AnOtherJob",
+        true,
+        "hush_tv_hevc_1080_v1",
+    );
+    deliver_acts(&st).await;
+    let off = act_of(unclear).await;
+    assert_eq!(
+        (off.state.as_str(), off.attempts, off.error.as_deref()),
+        ("unknown", 1, Some("No clear answer"))
+    );
+    assert_eq!(cancels(), 2, "never sent again");
+    // A limit 4 to 6 whose first step got no clear answer: the read sees 6. Its steps go from 4.
+    let keyed = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "lim-start"),
+    ];
+    let limits = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/limits";
+    let six = json!({"kind": "transcodeGpu", "to": 6}).to_string();
+    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    recorded.fail_once(
+        Method::Post,
+        &format!("{TDARR}/api/v2/alter-worker-limit"),
+        "connection reset by peer",
+    );
+    let acts_running = acts_runtime(&st);
+    let (status, _, lost) = call(&app, "POST", limits, &keyed, Some(&six)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{lost}");
+    let limit = lost["act"].as_i64().unwrap();
+    assert_eq!(
+        act_of(limit).await.result.unwrap(),
+        json!({"steps": 0, "start": 4})
+    );
+    tdarr_as(&recorded, 6, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    deliver_acts(&st).await;
+    let seen = act_of(limit).await;
+    assert_eq!(seen.state, "confirmed");
+    assert_eq!(
+        seen.result.unwrap()["confirmed"],
+        json!({"limit": 6, "steps": 2})
+    );
+    let changed = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    assert!(
+        changed
+            .to_string()
+            .contains("Worker limit on Tdarr-Node-5090: transcode GPU 4 to 6"),
+        "{changed}"
+    );
+    let (status, _, replay) = call(&app, "POST", limits, &keyed, Some(&six)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(
+        (&replay["act_id"], &replay["steps"]),
+        (&json!(limit), &json!(2))
     );
     t.drop_db().await;
 }

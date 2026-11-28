@@ -1,7 +1,7 @@
 //! Singularr, a self-hosted workspace for media management on Plex, Jellyfin or Emby. One binary, a
 //! modular monolith.
 //!
-//! The modules are layers, lowest first: `core`, `settings`, `policy`, `catalog`, `releases`,
+//! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,
 //! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `music`,
 //! `homemovies`, `search`, `notify`, `face`, `api`, `client`. A module imports only the modules before it in that
 //! list, `singularr-core`, `singularr-sdk` and `singularr-platform`. SQL lives only in a module's own `store.rs`. Every outbound HTTP
@@ -19,6 +19,10 @@ pub mod core;
 pub mod settings;
 
 pub mod policy;
+
+/// The guide catalog: what a guide publishes for Radarr and Sonarr, fetched whole and read.
+#[cfg(feature = "ssr")]
+pub mod guides;
 
 pub mod catalog;
 
