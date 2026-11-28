@@ -164,13 +164,42 @@
   const stepWord = s => (STEP_WORDS[s.state] || [fmt.cap(s.state), 'mute']);
   const stepNote = s => (s.state === 'skipped' ? (s.evidence?.notes || [])[0] || 'Skipped' : s.evidence?.reason || '');
   const code = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
+  /* The name and release group, with the scores the manager gave each name tried: the hand-back's when the
+     output's streams changed the planned name, else the plan's. */
+  const TRIED = { chosen: 'Chosen', below: 'Lower score', not_scored: 'Not scored', last_resort: 'Last resort', only: 'Only release group' };
+  function outputBlock(o, again) {
+    const n = again || o?.naming; if (!o || (!o.name && !n)) return '';
+    const name = again ? again.name : o.name; const group = again ? again.group : o.group;
+    return html`<h4>Output</h4>${MQ.kv([
+      ['Name', name ? html`<code>${name}</code>` : ''],
+      ['Release group', group ? html`${group}${n?.why ? html` <span class="muted">${n.why}</span>` : ''}` : ''],
+      ['Source score', n?.source?.score != null ? html`${n.source.score}${n.source.group ? html` <span class="muted">${n.source.group}</span>` : ''}` : ''],
+    ])}${n?.tried?.length ? html`<details class="mq-proc-steps"><summary>Scores</summary>${MQ.kv(n.tried.map(t => [t.group || 'None', html`${t.score ?? ''} <span class="muted">${TRIED[t.verdict] || t.verdict}</span>`]))}</details>` : ''}`;
+  }
+  /* The import of the output: the identity check's verdict, the file the import made, the quality profile after it. */
+  const IDENTITY = { match: 'Same file', match_content: 'Same content', imported: 'Imported', unreadable: 'Not readable', size_changed: 'Size changed', another_file: 'Another file', no_file: 'No file', unverified: 'Not verified' };
+  const stateMark = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
+  function handbackBlock(h) {
+    if (!h || (!h.identity && !h.import && !h.placed && !h.kept)) return '';
+    const id = h.identity; const imp = h.import; const file = imp?.file; const after = h.after;
+    return html`<h4>Import</h4>${MQ.kv([
+      ['Identity check', id ? html`${IDENTITY[id.verdict] || fmt.cap(id.verdict)}${id.detail ? html` <span class="muted">${id.detail}</span>` : ''}` : ''],
+      ['File', imp ? (file ? html`${stateMark('Imported', 'ok')} <code>${file.name || ''}</code>${file.size ? html` <span class="muted">${fmt.size(file.size)}</span>` : ''}` : stateMark('Sent', 'proc')) : ''],
+      ['Import mode', imp?.mode ? fmt.cap(imp.mode) : ''],
+      ['Quality profile', after ? html`${after.profile}${after.root ? html` <span class="muted">${after.root}</span>` : ''} ${after.done ? stateMark('Completed', 'ok') : stateMark('Sent', 'proc')}` : ''],
+      ['Placed', h.placed ? html`<code>${h.placed.path || ''}</code>` : ''],
+      ['Kept in', h.kept?.folder ? html`<code>${h.kept.folder}</code>` : ''],
+    ])}`;
+  }
   function controllerBlock(c) {
     const checks = c.plan?.checks || [];
     const steps = c.steps || [];
     return html`
       ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
+      ${outputBlock(c.plan?.output, c.handback?.naming)}
       ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
+      ${handbackBlock(c.handback)}
       ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>Retry</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
   function controllerActions(el, run, d, opts) {
@@ -179,7 +208,7 @@
       if (r.ok) { MQ.toast(word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
       else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
     };
-    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', 'Queued'));
+    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', ['import', 'after', 'confirm'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
     const cancel = $('[data-cancel]', el);
     if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', 'Canceled'); }));
   }

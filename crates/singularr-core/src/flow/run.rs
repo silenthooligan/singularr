@@ -136,12 +136,18 @@ pub struct PlannedCheck {
 /// Where the output goes, as the plan has it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedOutput {
-    /// The output's file name without its extension. Part P5 plans it (the manager's parse of
-    /// the planned name against the source's own score); until then `None`, and the toolkit
-    /// names the output by the source.
+    /// The output's file name without its extension: the flow's template made for the file,
+    /// with the group the manager's scores chose (`naming`). `None`: the toolkit names the
+    /// output by the source.
     pub name: Option<String>,
-    /// The release group. Part P5's, with the name; `None` until then.
+    /// The release group the name carries.
     pub group: Option<String>,
+    /// How the name and the group were chosen: the facts the name is made of, the names compared
+    /// with the manager's scores, the source's own score, and the quality and the languages the
+    /// manager read of the name chosen (what the import names). `None` until the caller asked the
+    /// manager ([`super::name`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming: Option<super::name::Naming>,
     /// `manager`, `in_place` or `folder`.
     pub to: To,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,6 +460,7 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
         output: PlannedOutput {
             name: None,
             group: None,
+            naming: None,
             to: o.to,
             folder: o.folder.clone(),
             remove_source: o.remove_source,

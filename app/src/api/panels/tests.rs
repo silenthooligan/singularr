@@ -221,9 +221,13 @@ fn the_types_and_groups_are_data() {
             "Search for releases",
             "Grab a release",
             "Import a refused download",
-            "Remove a download"
+            "Remove a download",
+            "Import a processed file",
+            "Change a movie's profile and folder"
         ]
     );
+    let sonarr = kinds.iter().find(|k| k.kind == "sonarr").unwrap();
+    assert_eq!(sonarr.writes.last().unwrap(), "Import a processed file");
     let plex = kinds.iter().find(|k| k.kind == "plex").unwrap();
     assert_eq!(plex.max, Some(1));
     let tmdb = provider_panel(

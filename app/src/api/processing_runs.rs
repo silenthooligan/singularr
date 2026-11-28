@@ -207,15 +207,18 @@ async fn planned(
         Some(p) => Some(flows::folder(p, false).await),
         None => None,
     };
-    let in_force = flows::in_force(
+    let all_flows = flows::in_force(
         &state.pool,
         flows::origin(&state.settings),
         folder.as_deref(),
     )
-    .await?
-    .into_iter()
-    .find(|f| f.flow.key == key.trim())
-    .ok_or_else(|| AppError::not_found(format!("There is no flow `{}`.", key.trim())))?;
+    .await?;
+    // The groups the flows write: a source of one of them has no group of its own to keep.
+    let own = crate::processing::handback::own_groups(all_flows.iter().map(|f| &f.flow));
+    let in_force = all_flows
+        .into_iter()
+        .find(|f| f.flow.key == key.trim())
+        .ok_or_else(|| AppError::not_found(format!("There is no flow `{}`.", key.trim())))?;
     let flow = in_force.flow.clone();
     let apply = store::last_apply(&state.pool, &flow.key)
         .await?
@@ -288,33 +291,133 @@ async fn planned(
         kind: Some(kind),
         ..Facts::default()
     };
-    let probed = match crate::core::media::probe(Path::new(&path)).await {
+    let probe = match crate::core::media::probe(Path::new(&path)).await {
         Ok(p) => {
             runs::probe_facts(&p, &mut facts);
-            true
+            Some(p)
         }
         Err(e) => {
             tracing::warn!(path = %path, error = %e, "a file to plan could not be probed");
-            false
+            None
         }
     };
-    let plan =
+    let probed = probe.is_some();
+    let mut plan =
         flow_run::plan(&flow, &facts, chosen).map_err(|e| AppError::bad_request(e.to_string()))?;
 
-    let manager_type = state
-        .config
-        .integration(&copy.engine)
-        .map(|i| i.kind.as_str().to_string());
+    let integration = state.config.integration(&copy.engine);
+    let manager_type = integration.map(|i| i.kind.as_str().to_string());
+    let manager_name = integration.map(|i| i.name.clone());
+    let manager_engine = state.engines.arr(&copy.engine).cloned();
+    // An episode file's episodes as Sonarr maps the source file to them (its own ids), not as the
+    // file's name lists them: the import names them (part P5). A file Sonarr maps to no episode
+    // is not handed to it.
+    let mut episode_map: Option<Result<Vec<crate::engines::ManagerEpisode>, String>> = None;
+    if manager_type.as_deref() == Some("sonarr")
+        && plan.output.to == singularr_core::flow::To::Manager
+        && let Some(engine) = &manager_engine
+    {
+        episode_map = Some(
+            match engine
+                .episodes(copy.engine_title_id, copy.season_number)
+                .await
+            {
+                Ok(all) => {
+                    let mut held: Vec<_> = all
+                        .into_iter()
+                        .filter(|e| e.file_id == Some(copy.engine_file_id))
+                        .collect();
+                    held.sort_by_key(|e| (e.season, e.number));
+                    Ok(held)
+                }
+                Err(e) => {
+                    tracing::warn!(path = %path, error = %e, "a file's episodes were not read from Sonarr");
+                    Err(e.to_string())
+                }
+            },
+        );
+    }
+    let mapped: &[crate::engines::ManagerEpisode] = match &episode_map {
+        Some(Ok(held)) => held,
+        _ => &[],
+    };
+    let season = mapped.first().map(|e| e.season).or(copy.season_number);
+    let episode_numbers: Vec<i32> = if mapped.is_empty() {
+        copy.episode_numbers.clone()
+    } else {
+        mapped.iter().map(|e| e.number).collect()
+    };
+    let episode_ids: Vec<i64> = mapped.iter().map(|e| e.id).collect();
+    let episodes_unread = matches!(episode_map, Some(Err(_)));
+    let no_episodes = matches!(&episode_map, Some(Ok(held)) if held.is_empty());
     let manager = match manager_type.as_deref() {
         Some("radarr") => Some(json!({"integration": copy.engine, "type": "radarr",
+                                     "name": manager_name,
                                      "movie": copy.engine_title_id, "file": copy.engine_file_id})),
         Some("sonarr") => Some(json!({"integration": copy.engine, "type": "sonarr",
+                                     "name": manager_name,
                                      "series": copy.engine_title_id, "episode": null,
-                                     "file": copy.engine_file_id, "season": copy.season_number,
-                                     "episodes": copy.episode_numbers})),
+                                     "file": copy.engine_file_id, "season": season,
+                                     "episodes": episode_numbers, "episode_ids": episode_ids})),
         _ => None,
     };
     let language_code = original.as_deref().and_then(flow_run::language_code);
+    // The output's name and group: the manager's parse of each name tried against the source's
+    // own score (part P5). A manager that does not answer leaves an output it imports unnamed.
+    let editions = facts.release.editions.clone();
+    let dynamic_range = media_info
+        .as_ref()
+        .and_then(|m| m.get("videoDynamicRangeType"))
+        .and_then(Value::as_str)
+        .filter(|d| !d.trim().is_empty())
+        .map(str::to_string);
+    let names: Vec<&str> = [copy.scene_name.as_deref(), copy.original_path.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let source = crate::processing::handback::SourceOf {
+        kind,
+        title_id: Some(copy.engine_title_id),
+        file_id: Some(copy.engine_file_id),
+        file: &name,
+        title: &copy.title,
+        year: copy.year,
+        season,
+        episodes: &episode_numbers,
+        quality: copy.arr_quality.as_deref(),
+        formats: &copy.arr_custom_formats,
+        group: copy.arr_group.as_deref(),
+        score: copy.arr_score.map(i64::from),
+        names,
+        editions: &editions,
+        dynamic_range: dynamic_range.as_deref(),
+        facts: &facts,
+        probe: probe.as_ref(),
+        language: language_code,
+        own: &own,
+    };
+    let naming_failed = match crate::processing::handback::name_output(
+        manager_engine.as_ref(),
+        &flow,
+        &plan,
+        &source,
+    )
+    .await
+    {
+        Ok(naming) => {
+            plan.output.name = naming
+                .as_ref()
+                .map(|n| n.name.clone())
+                .filter(|n| !n.is_empty());
+            plan.output.group = naming.as_ref().and_then(|n| n.group.clone());
+            plan.output.naming = naming;
+            false
+        }
+        Err(e) => {
+            tracing::warn!(path = %path, error = %e, "a file's output could not be named");
+            plan.output.to == singularr_core::flow::To::Manager
+        }
+    };
     let runtime = media_info
         .as_ref()
         .and_then(|m| m.get("runTime"))
@@ -411,6 +514,22 @@ async fn planned(
                 Some("File not readable".to_string()),
                 Some((StatusCode::CONFLICT, "singularr.conflict")),
             )
+        } else if naming_failed || episodes_unread {
+            (
+                Some(format!(
+                    "Couldn't reach {}",
+                    manager_name.as_deref().unwrap_or(&copy.engine)
+                )),
+                Some((StatusCode::CONFLICT, "singularr.conflict")),
+            )
+        } else if no_episodes {
+            (
+                Some(format!(
+                    "No episodes in {}",
+                    manager_name.as_deref().unwrap_or(&copy.engine)
+                )),
+                Some((StatusCode::CONFLICT, "singularr.conflict")),
+            )
         } else if !plan.fits {
             let value = plan
                 .applies
@@ -496,8 +615,8 @@ async fn planned(
         source_path: path,
         source_size: copy.size_bytes,
         title_id: copy.title_id,
-        season: copy.season_number,
-        episode: copy.episode_numbers.first().copied(),
+        season,
+        episode: episode_numbers.first().copied(),
         manager,
         language_code,
         refusal,
@@ -599,6 +718,11 @@ pub struct ControllerDetail {
     pub result: Option<Value>,
     #[schema(value_type = Option<Object>)]
     pub run_json: Option<Value>,
+    /// The hand-back: the identity check's verdict, the name made again from the output's
+    /// streams, the output as it was renamed, the import act and the file that confirmed it, the
+    /// profile change after it, a place confirmed, the run folder a refused run keeps.
+    #[schema(value_type = Option<Object>)]
+    pub handback: Option<Value>,
     /// What the run can be asked now.
     pub can_retry: bool,
     pub can_cancel: bool,
@@ -635,8 +759,9 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
             .as_ref()
             .and_then(|p| p.run_json.clone())
             .filter(|j| j.get("schema").is_some()),
+        handback: papers.as_ref().and_then(|p| p.handback.clone()),
         can_retry: run.state == crate::processing::model::FAILED,
-        // Until part P5 hands a run back, a run handing back can be canceled too.
+        // A run handing back can be canceled too: a hand-back that cannot go on.
         can_cancel: run.is_open(),
     }))
 }

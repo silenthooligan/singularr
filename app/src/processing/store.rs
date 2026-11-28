@@ -1440,8 +1440,9 @@ pub async fn controller_open(pool: &PgPool) -> Result<Vec<Run>, sqlx::Error> {
     .await
 }
 
-/// The controller's closed runs whose folder or Tdarr record is still there: a failed one once it
-/// closed before `failed_before` (its folder and record stay for Retry until then), every other one
+/// The controller's closed runs whose folder or Tdarr record is still there: a failed or refused
+/// one once it closed before `failed_before` (its folder and record stay for Retry, or a refused
+/// output a person may take, until then), every other one
 /// at once; none whose place a close found half done (it waits for a person), none looked at
 /// since `touched_before` (a close tried again at most that often), the oldest first.
 pub async fn controller_leftovers(
@@ -1453,7 +1454,7 @@ pub async fn controller_leftovers(
     sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
         "{SELECT} WHERE r.controller AND NOT (r.state = ANY($1))
            AND (r.folder_removed_at IS NULL OR r.record_removed_at IS NULL)
-           AND (r.state <> 'failed' OR r.finished_at < $2)
+           AND (r.state NOT IN ('failed', 'refused') OR r.finished_at < $2)
            AND r.failure IS DISTINCT FROM 'place'
            AND COALESCE(r.updated_at, r.created_at) < $3
          ORDER BY r.finished_at NULLS FIRST, r.id LIMIT $4"
@@ -1535,22 +1536,110 @@ pub async fn run_for_update(conn: &mut PgConnection, id: &str) -> Result<Option<
 }
 
 /// What a controller run carries beside its row: its plan, the settings chosen, run.json as
-/// written and result.json as last read.
+/// written, result.json as last read and its hand-back so far.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct RunPapers {
     pub plan: Option<serde_json::Value>,
     pub chosen: Option<serde_json::Value>,
     pub run_json: Option<serde_json::Value>,
     pub result: Option<serde_json::Value>,
+    pub handback: Option<serde_json::Value>,
 }
 
+const PAPERS: &str =
+    "SELECT plan, chosen, run_json, result, handback FROM processing_runs WHERE id = $1";
+
 pub async fn papers(pool: &PgPool, id: &str) -> Result<Option<RunPapers>, sqlx::Error> {
-    sqlx::query_as::<_, RunPapers>(
-        "SELECT plan, chosen, run_json, result FROM processing_runs WHERE id = $1",
+    sqlx::query_as::<_, RunPapers>(PAPERS)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The same papers inside a transaction.
+pub async fn papers_in(
+    conn: &mut PgConnection,
+    id: &str,
+) -> Result<Option<RunPapers>, sqlx::Error> {
+    sqlx::query_as::<_, RunPapers>(PAPERS)
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// A run's hand-back as it stands now.
+pub async fn set_handback(
+    conn: &mut PgConnection,
+    id: &str,
+    handback: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET handback = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(handback))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A run's note while it waits in its hand-back (why it waits), without a move.
+pub async fn note_run(
+    conn: &mut PgConnection,
+    id: &str,
+    detail: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_runs SET detail = $2 WHERE id = $1 AND detail IS DISTINCT FROM $2",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .bind(detail)
+    .execute(conn)
     .await
+    .map(|_| ())
+}
+
+/// A run refused at its hand-back: closed `refused`, with the class of the refusal and why.
+pub async fn refuse_run(
+    conn: &mut PgConnection,
+    id: &str,
+    failure: &str,
+    detail: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    let moved = move_run(conn, id, &OPEN_STATES, "refused", Some(detail)).await?;
+    if moved.is_some() {
+        sqlx::query("UPDATE processing_runs SET failure = $2 WHERE id = $1")
+            .bind(id)
+            .bind(failure)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(moved.map(|mut r| {
+        r.failure = Some(failure.to_string());
+        r
+    }))
+}
+
+/// A run whose hand-back failed, handing back again for a retry: open once more, its failure
+/// cleared; its folder, its steps and Tdarr's record kept, no new encode. A unique violation is
+/// another open run of its file, started since.
+pub async fn hand_back_again(
+    conn: &mut PgConnection,
+    id: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    let moved = move_run(conn, id, &["failed"], "handing_back", None).await?;
+    if moved.is_some() {
+        sqlx::query(
+            "UPDATE processing_runs SET failed_step = NULL, failure = NULL, cancel_asked_at = NULL
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(moved.map(|mut r| {
+        r.failure = None;
+        r.failed_step = None;
+        r
+    }))
 }
 
 /// A controller run moved from one of `from` to `to`, with why when it says. A closed state ends
@@ -1779,6 +1868,25 @@ pub async fn set_step(conn: &mut PgConnection, s: &StepRow) -> Result<bool, sqlx
     .execute(conn)
     .await
     .map(|r| r.rows_affected() == 1)
+}
+
+/// The Tdarr jobs a run's steps ran in, in their order, each once: the job reports a closing
+/// event names. Inside a transaction.
+pub async fn run_jobs(conn: &mut PgConnection, run: &str) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT tdarr_job FROM processing_run_steps
+         WHERE run = $1 AND tdarr_job IS NOT NULL ORDER BY index",
+    )
+    .bind(run)
+    .fetch_all(conn)
+    .await?;
+    let mut jobs: Vec<String> = Vec::new();
+    for j in rows {
+        if !jobs.contains(&j) {
+            jobs.push(j);
+        }
+    }
+    Ok(jobs)
 }
 
 /// A run's steps, in order.

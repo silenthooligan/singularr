@@ -15,9 +15,9 @@
 //! - **Follow.** Tdarr's record of the queue path, the worker on it (by its footprint), and the
 //!   evidence files in the run folder as they appear (`steps/<index>-<kind>.json`, then
 //!   `result.json`) move the run and its steps. Tdarr done or not required with `result.json`
-//!   ok: handing back (part P5 takes it from there), or not needed. Tdarr's error or a result
-//!   not ok: failed, with the step and its reason. A record gone with no worker past the stuck
-//!   setting: failed, class `lost`.
+//!   ok: handing back (`super::handback` takes it from there), or not needed. Tdarr's error or a
+//!   result not ok: failed, with the step and its reason. A record gone with no worker past the
+//!   stuck setting: failed, class `lost`.
 //! - **Close.** The run folder removed (owned roots only), the act `record-remove` for the queue
 //!   path, the closing event in the journal with sizes, times and Tdarr's job reports. A failed
 //!   run keeps its folder for a retry, for as long as the setting says, then the pass removes it.
@@ -475,12 +475,20 @@ impl RunsDeps {
         }
     }
 
-    fn outbox(&self) -> Outbox {
+    pub(crate) fn outbox(&self) -> Outbox {
         crate::lifecycle::jobs::outbox(&self.pool, &self.journal, &self.engines, self.sync)
     }
 
+    /// The controller file, when the flows folder holds one.
+    pub(crate) async fn controller(&self) -> Option<singularr_core::flow::compile::Controller> {
+        match &self.flows {
+            Some(path) => super::flows::folder(path, false).await.controller.clone(),
+            None => None,
+        }
+    }
+
     /// The queue roots the controller file names.
-    async fn roots(&self) -> Vec<Root> {
+    pub(crate) async fn roots(&self) -> Vec<Root> {
         match &self.flows {
             Some(path) => super::flows::folder(path, false)
                 .await
@@ -580,6 +588,8 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
             }
         }
     }
+    // The runs Tdarr finished: their output handed back (part P5).
+    done.moved += super::handback::pass(deps, processor.id()).await?;
     done.cleared = sweep(deps).await.map_err(db)?;
     Ok(done)
 }
@@ -1017,7 +1027,7 @@ pub async fn act_settled(
 }
 
 /// The Tdarr jobs a run's steps ran in, once each, in step order.
-async fn jobs_of(pool: &PgPool, run: &str) -> Result<Vec<String>, sqlx::Error> {
+pub(crate) async fn jobs_of(pool: &PgPool, run: &str) -> Result<Vec<String>, sqlx::Error> {
     let mut jobs: Vec<String> = Vec::new();
     for s in store::steps_of(pool, run).await? {
         if let Some(j) = s.tdarr_job.filter(|j| !jobs.contains(j)) {
@@ -1214,6 +1224,14 @@ pub async fn retry(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryE
     if run.state != FAILED {
         return Err(Refused::NotNow("Only a failed run can be retried".to_string()).into());
     }
+    // A hand-back that failed is handed back again: no new encode.
+    if run
+        .failure
+        .as_deref()
+        .is_some_and(|f| super::handback::RETRIED.contains(&f))
+    {
+        return super::handback::retry(deps, &run, actor).await;
+    }
     if !deps.engines.access.allows(&run.integration, RECORD_REMOVE) {
         return Err(Refused::ReadOnly(NEEDS_ENQUEUE.to_string()).into());
     }
@@ -1253,10 +1271,12 @@ pub enum RetryError {
     Engine(#[from] EngineError),
 }
 
-/// Cancel an open run, a run handing back included (until part P5 hands it back). An act of the
-/// run on its way (an enqueue, a retry's record removal) settles first: the cancel is asked, and
-/// the settlement closes the run. A worker on it: Tdarr's `cancel` act (refused while read-only),
-/// and the run closes once no worker is on it. Else canceled and closed now.
+/// Cancel an open run, a run handing back included (for a hand-back that cannot go on). An act of
+/// the run on its way (an enqueue, a retry's record removal, an import or a profile change)
+/// settles first: the cancel is asked, and the settlement closes the run canceled. A hand-back's
+/// act not sent yet is canceled now, so nothing more goes to the manager. A worker on it: Tdarr's
+/// `cancel` act (refused while read-only), and the run closes once no worker is on it. Else
+/// canceled and closed now.
 pub async fn cancel(
     deps: &RunsDeps,
     processor: &Arc<dyn Processor>,
@@ -1271,12 +1291,20 @@ pub async fn cancel(
         return Err(Refused::NotNow("Only an open run can be canceled".to_string()).into());
     }
     if let Some(act) = run.act_id
-        && outbox::act(&deps.pool, act)
+        && let Some(a) = outbox::act(&deps.pool, act)
             .await?
-            .is_some_and(|a| outbox::HOLDING.contains(&a.state.as_str()))
+            .filter(|a| outbox::HOLDING.contains(&a.state.as_str()))
     {
         let mut conn = deps.pool.acquire().await?;
         store::cancel_asked(&mut conn, id).await?;
+        drop(conn);
+        // A hand-back's act not sent yet goes no further: its cancel closes the run.
+        if a.state == outbox::PENDING
+            && a.kind == super::handback::KIND
+            && super::handback::ACTIONS.contains(&a.action.as_str())
+        {
+            deps.outbox().cancel(a.id, actor).await?;
+        }
         return Ok(store::one(&deps.pool, id).await?.unwrap_or(run));
     }
     let path = run.queue_path.clone().unwrap_or_default();
@@ -1528,7 +1556,7 @@ pub async fn follow(
             if let Some(m) = store::move_run(
                 tx.conn(),
                 &run.id,
-                &[WAITING, WORKING, STAGED, QUEUED],
+                &[WAITING, WORKING, STAGED, QUEUED, HANDING_BACK],
                 state,
                 why.as_deref(),
             )

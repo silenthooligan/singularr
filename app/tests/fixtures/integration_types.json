@@ -209,7 +209,9 @@
         "Search for releases",
         "Grab a release",
         "Import a refused download",
-        "Remove a download"
+        "Remove a download",
+        "Import a processed file",
+        "Change a movie's profile and folder"
       ]
     },
     {
@@ -256,7 +258,8 @@
         "Search for releases",
         "Grab a release",
         "Import a refused download",
-        "Remove a download"
+        "Remove a download",
+        "Import a processed file"
       ]
     },
     {

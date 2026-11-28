@@ -480,6 +480,13 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         "processing_finished" => "processing.finished",
         "processing_failed" => "processing.failed",
         "processing_stuck" => "processing.stuck",
+        // A run of the processing controller's that closed: its output in the library, or a run
+        // that failed or was refused (an identity check that kept the library file).
+        "processing_run_closed" => match text("state")? {
+            "imported" | "placed" => "processing.finished",
+            "failed" | "refused" => "processing.failed",
+            _ => return None,
+        },
         "engine_down" => "integration.down",
         // An integration that answers for the first time was never away.
         "engine_up" if flag("first_contact") != Some(true) => "integration.up",
@@ -675,8 +682,15 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
                 out.push(Fact::new("Size", units::size(bytes)));
             }
         }
-        "processing_sent" | "processing_finished" | "processing_failed" | "processing_stuck" => {
-            if let Some(flow) = text(body, "flow_label").or_else(|| text(body, "flow")) {
+        "processing_sent"
+        | "processing_finished"
+        | "processing_failed"
+        | "processing_stuck"
+        | "processing_run_closed" => {
+            if let Some(flow) = text(body, "flow_label")
+                .or_else(|| text(body, "flow_name"))
+                .or_else(|| text(body, "flow"))
+            {
                 out.push(Fact::new("Flow", flow));
             }
             if let Some(file) = text(body, "file") {

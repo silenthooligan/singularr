@@ -717,7 +717,9 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
             "Search for releases",
             "Grab a release",
             "Import a refused download",
-            "Remove a download"
+            "Remove a download",
+            "Import a processed file",
+            "Change a movie's profile and folder"
         ])
     );
     let (status, one) = call(&app, "GET", "/api/v1/integrations/radarr", &[OWNER], None).await;

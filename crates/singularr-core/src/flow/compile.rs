@@ -20,9 +20,10 @@
 //! of every scan. It runs no health check of Tdarr's either: the toolkit's verify checks the file,
 //! and Tdarr's own would decode every queue file again.
 
-use super::{Day, Flow, FlowError, LONGEST, MOST_ITEMS, RunStep, valid_root_id};
+use super::{Day, Flow, FlowError, LONGEST, LONGEST_TEXT, MOST_ITEMS, RunStep, valid_root_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 /// The start of every id Singularr writes in Tdarr. Nothing else there is changed.
 pub const ID_PREFIX: &str = "singularr-";
@@ -76,6 +77,10 @@ pub struct Controller {
     pub library_template: Option<String>,
     #[serde(default, rename = "root", skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<Root>,
+    /// The root folder of each quality profile, by the profile's name: where a flow's `after`
+    /// moves a movie whose profile it sets. A profile it does not name moves nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_roots: BTreeMap<String, String>,
 }
 
 impl Controller {
@@ -118,6 +123,18 @@ impl Controller {
                     r.id
                 )));
             }
+        }
+        if c.profile_roots.len() > MOST_ITEMS
+            || c.profile_roots.iter().any(|(name, root)| {
+                name.trim().is_empty()
+                    || name.chars().count() > LONGEST
+                    || !root.starts_with('/')
+                    || root.chars().count() > LONGEST_TEXT
+            })
+        {
+            return Err(FlowError::Invalid(format!(
+                "`profile_roots` names quality profiles, {MOST_ITEMS} at most, each with an absolute path."
+            )));
         }
         if c.launcher.as_ref().is_some_and(|l| !l.starts_with('/')) {
             return Err(FlowError::Invalid(

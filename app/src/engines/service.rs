@@ -846,6 +846,7 @@ mod tests {
         );
         for (origin, rule) in allow.hosts() {
             // A manager has its acts and the paths it never takes; nothing else has an act.
+            // A movie's record takes the declared change alone; its bulk editor none.
             if rule.label.starts_with("radarr") {
                 assert_eq!(
                     rule.acts
@@ -856,11 +857,14 @@ mod tests {
                         (Method::Post, "/api/v3/release"),
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"),
+                        (Method::Post, "/api/v3/command"),
                         (Method::Delete, "/api/v3/queue/{id}"),
+                        (Method::Put, "/api/v3/movie/{id}"),
                     ],
                     "{origin}"
                 );
-                assert!(rule.never.iter().any(|p| p == "/api/v3/movie/{id}"));
+                assert!(rule.never.iter().any(|p| p == "/api/v3/movie/editor"));
+                assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/{id}"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");

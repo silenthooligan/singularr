@@ -4305,14 +4305,17 @@ async fn each_action_of_a_manager_has_its_own_access() {
     );
     st.engines.access.load(&t.pool).await.unwrap();
     let sonarr = st.engines.access.of("sonarr");
-    assert_eq!(sonarr.acting, ["search", "grab", "import", "remove"]);
+    assert_eq!(
+        sonarr.acting,
+        ["search", "grab", "import", "remove", "import-file"]
+    );
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT action, access FROM integration_access WHERE integration = 'sonarr' ORDER BY action",
     )
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
     assert!(
         rows.iter()
             .all(|(action, access)| action != "*" && access == "act")
@@ -4362,7 +4365,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
         (Some("act".into()), Some("read".into()))
     );
 
-    // The word of the whole integration: one event for each of the three that change.
+    // The word of the whole integration: one event for each of the five that change.
     let before = core_store::latest_event_id(&t.pool).await.unwrap();
     let (status, _, _) = call(
         &app,
@@ -4373,7 +4376,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(kinds(&t.pool, before).await.len(), 3);
+    assert_eq!(kinds(&t.pool, before).await.len(), 5);
     assert!(out.check(Method::Delete, &remove, &Sent::None).is_ok());
     // An action the type does not have is refused.
     let (status, _, _) = call(
@@ -4420,7 +4423,7 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(recorded.len(), 8, "{recorded:?}");
+    assert_eq!(recorded.len(), 11, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -11295,12 +11298,18 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     };
     // Each action with its own access.
     let send = json!([{"id": "send", "label": "Send a file to a flow", "access": "read"}]);
-    let manager = json!([
+    let sonarr_actions = json!([
         {"id": "search", "label": "Search for releases", "access": "read"},
         {"id": "grab", "label": "Grab a release", "access": "read"},
         {"id": "import", "label": "Import a refused download", "access": "read"},
-        {"id": "remove", "label": "Remove a download", "access": "read"}
+        {"id": "remove", "label": "Remove a download", "access": "read"},
+        {"id": "import-file", "label": "Import a processed file", "access": "read"}
     ]);
+    // Radarr's are Sonarr's and the change of a movie.
+    let mut manager = sonarr_actions.clone();
+    manager.as_array_mut().unwrap().push(
+        json!({"id": "edit", "label": "Change a movie's profile and folder", "access": "read"}),
+    );
 
     // By default Singularr observes: every integration is read, and only the processing
     // services and the managers have actions that could be allowed.
@@ -11364,8 +11373,10 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 send.clone()
             } else if panel["id"] == "tdarr" {
                 worker["actions"].clone()
-            } else if panel["id"] == "radarr" || panel["id"] == "sonarr" {
+            } else if panel["id"] == "radarr" {
                 manager.clone()
+            } else if panel["id"] == "sonarr" {
+                sonarr_actions.clone()
             } else {
                 json!([])
             },

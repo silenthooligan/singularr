@@ -676,6 +676,17 @@ fn fields_out_of_their_range_are_refused_with_their_name() {
     let mut f = base.clone();
     f.output.name = Some(Name::One("{title} {resolution}".to_string()));
     cases.push((f, "`{resolution}` is not a token"));
+    // A template's own text: no folder in a name, no hidden file.
+    for text in [
+        "{title}/{year}",
+        "{title} \\ {year}",
+        ".{title}",
+        " .{title}",
+    ] {
+        let mut f = base.clone();
+        f.output.name = Some(Name::One(text.to_string()));
+        cases.push((f, "holds no `/`"));
+    }
     let mut f = base.clone();
     f.output.to = To::InPlace;
     cases.push((f, "`import_mode`"));
@@ -1151,6 +1162,11 @@ fn templates_name_known_tokens_alone() {
     assert!(template_tokens("{ti{tle}").is_err());
     assert!(template_tokens("{resolution}").is_err());
     assert_eq!(template_tokens("plain"), Ok(Vec::new()));
+    assert_eq!(
+        template_text("{title} ({year}) [{video} HUSH]-[{group}]"),
+        " () [ HUSH]-[]"
+    );
+    assert_eq!(template_text("a {b"), "a ");
 }
 
 #[test]
@@ -1357,9 +1373,16 @@ id = "plex"
 path = "/srv/media/queue"
 cache = "/srv/media/transcode"
 reserved = ["movies", "shows"]
+
+[profile_roots]
+"HD-1080p" = "/srv/media/movies"
 "#,
     )
     .unwrap();
+    assert_eq!(
+        c.profile_roots.get("HD-1080p").map(String::as_str),
+        Some("/srv/media/movies")
+    );
     assert_eq!(c.launcher.as_deref(), Some("/toolkit/run"));
     assert_eq!(c.root_ids(), vec!["plex".to_string()]);
     assert_eq!(c.roots[0].reserved, vec!["movies", "shows"]);
@@ -1375,6 +1398,8 @@ reserved = ["movies", "shows"]
         "library_template = \"../library.json\"\n",
         "library_template = \"/etc/library.json\"\n",
         "library_template = \"sub/library.json\"\n",
+        // A profile's root folder is an absolute path.
+        "[profile_roots]\n\"HD-1080p\" = \"movies\"\n",
     ] {
         assert!(Controller::from_toml(wrong).is_err(), "{wrong}");
     }

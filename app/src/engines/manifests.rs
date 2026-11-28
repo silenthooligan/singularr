@@ -176,7 +176,7 @@ pub const RADARR: Manifest = Manifest {
     web_url: false,
     default_address: "http://radarr:7878",
     max_instances: None,
-    actions: super::arr::ACTIONS,
+    actions: super::arr::RADARR_ACTIONS,
     passes: MANAGER_PASSES,
     counts: MANAGER_COUNTS,
     maturity: Maturity::Stable,
@@ -202,6 +202,7 @@ pub const SONARR: Manifest = Manifest {
     ],
     env_prefixes: &["SONARR"],
     default_address: "http://sonarr:8989",
+    actions: super::arr::SONARR_ACTIONS,
     ..RADARR
 };
 

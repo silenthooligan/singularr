@@ -59,8 +59,9 @@ pub const WORKERS: [(&str, usize); 6] = [
 
 /// The outbox of a process: the deliveries of the actions it sends acts of. Every process
 /// delivers the processing sends, the managers' acts (grab, search, import, remove), the
-/// worker's changes (limits, pause, cancel, requeue, scan, watch, flow) and the processing
-/// controller's writes to the worker (its flows and libraries, its runs' files). Without
+/// worker's changes (limits, pause, cancel, requeue, scan, watch, flow), the processing
+/// controller's writes to the worker (its flows and libraries, its runs' files) and its runs'
+/// hand-back to their managers (a processed file's import, a movie's profile change). Without
 /// the sync (`sync` false) each is held back: it fails before anything is sent. A rule's claim
 /// is settled then.
 pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
@@ -73,6 +74,7 @@ pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: 
     );
     let acts = crate::acquire::acts::with(acts, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, engines, sync);
+    let acts = crate::processing::handback::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
 }
 

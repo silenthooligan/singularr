@@ -1022,6 +1022,31 @@ impl Calls {
         self
     }
 
+    /// The act `action` with its choices in the query and its JSON body held to `rule`: both
+    /// must hold, as [`Calls::act_with`] and [`Calls::act_query`] say.
+    pub fn act_with_query(
+        mut self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        rule: BodyRule,
+        keys: &[(&str, QueryValue)],
+    ) -> Calls {
+        self.acts.push(ActCall {
+            action,
+            method,
+            path: path.to_string(),
+            body: Some(rule),
+            query: Some(
+                keys.iter()
+                    .map(|(key, value)| QueryRule::of(key, *value))
+                    .collect(),
+            ),
+            parts: None,
+        });
+        self
+    }
+
     /// The act `action` with a multipart body of these parts, each once and no other: a
     /// torrent or NZB file upload.
     pub fn act_parts(

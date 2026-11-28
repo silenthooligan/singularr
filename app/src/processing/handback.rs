@@ -1,0 +1,2078 @@
+//! The processing controller's hand-back (`docs/processing-controller.md`, section 8: Plan, Hand
+//! back, Close, Retry; section 13; part P5): what a run does with its output once Tdarr finished
+//! it.
+//!
+//! - **The name and the group** are the plan's ([`name_output`]): the flow's template made for the
+//!   file (`singularr_core::flow::name`), each entry of its group list tried in order as the
+//!   title's manager parses and scores the name, `source` being the source's own group. A name
+//!   scored at least as high as the source keeps its group, the last entry is the last resort.
+//!   The manager's parse of each name is read once. At the hand back the parts of the name that
+//!   describe the streams are taken from result.json's streams of the output; when that changes
+//!   the name, the group is chosen again with the manager's parse ([`naming_now`]).
+//! - **The identity check** ([`identity`]), before any import, again right before the import is
+//!   sent and while the manager keeps it queued: the title's file in its manager now is the run's
+//!   source. The file on disk decides, not the manager's record of it: at the source's path its
+//!   size and fingerprint, at another path the source's fingerprint. Files with the output's size
+//!   and fingerprint are the output, imported already. A file that cannot be read fails the
+//!   hand-back for a retry. Any other answer refuses the run (class `identity`): nothing is
+//!   imported, the run folder with the output stays as a failed run's does (the sweep keeps it 7
+//!   days), the closing event goes to the notification channels. Singularr writes nowhere outside
+//!   the queue roots.
+//! - **The import** (the act `import-file`, read until the owner allows it): the output renamed
+//!   in the run folder to its name, then the manager's manual import of that one path with the
+//!   title's ids (a series' episodes as Sonarr maps the source file to them, read at the plan),
+//!   the quality, languages and group, and the flow's import mode. Confirmed by a file of the
+//!   title with the output's size and fingerprint, read from disk: a manager renames the file and
+//!   keeps no original name. The command is read first and the title's files after it: failed or
+//!   cancelled is the manager's no, still queued or running waits (a busy manager), completed
+//!   without the output fails in the manager's words. Once the act's reads are over, each pass of
+//!   the runs reads the command and the title once more and settles the act.
+//! - **After** (`after = profile`, the act `edit` on Radarr, read until the owner allows it): the
+//!   movie's record read at the send, its quality profile set and, when the controller file names
+//!   the profile's root folder, its folder moved there (`moveFiles`). Nothing else of the record
+//!   differs. Confirmed by the movie's record.
+//! - **In place, to a folder**: the toolkit's `place` did it (result.json's `placed`): the placed
+//!   file on disk at its path with the output's size confirms it at once, without waiting for the
+//!   manager, whose own scan catches up.
+//! - **Close**: imported or placed, the closing event with the sizes, the times, the Tdarr jobs,
+//!   the name the output went under and the name the manager gave the file; the run folder and
+//!   Tdarr's record go with the close of part P4. A cancel asked meanwhile closes the run canceled
+//!   once its act settled; an act not sent yet is canceled, and nothing more goes out.
+//! - **Retry** of a failed hand-back hands the run back again without a new encode: the identity
+//!   check (with the output as recorded at its import when a move took it from the run folder)
+//!   and the import, or the profile change alone once the import was confirmed.
+
+use super::controller_acts::lies_in;
+use super::model::{CANCELLED as RUN_CANCELLED, HANDING_BACK, IMPORTED, PLACED, Run, file_name};
+use super::runs::{self, CHANGED, CLOSED, RunsDeps, run_event};
+use super::store;
+use crate::core::journal::JournalTx;
+use crate::core::media::Probe;
+use crate::core::outbound::OutboundError;
+use crate::core::outbox::{
+    self, ACCESS, Act, CANCELLED, CONFIRMED, ConfirmBy, Confirmation, Deliver, Delivered,
+    EnqueueError, Enqueued, FAILED, Held, Hold, NewAct, Outbox, Plan as ActPlan, REFUSED, Resend,
+    UNAVAILABLE,
+};
+use crate::core::units;
+use crate::engines::arr::{EDIT, IMPORT_FILE};
+use crate::engines::service::EngineSet;
+use crate::engines::{
+    EngineError, ImportMode, LibraryEngine, ManagerAct, ManagerActed, ManagerEpisode,
+};
+use crate::processing::sends::{NO_CLEAR_ANSWER, NO_SYNC, SYNC_IS_OFF};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use singularr_core::flow::name::{
+    self, Candidate, Decision, NameInputs, Naming, Parsed, SourceScore,
+};
+use singularr_core::flow::run::{Facts, Plan};
+use singularr_core::flow::{Flow, Group, Kind, To};
+use sqlx::PgPool;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The kind of integration these acts are for: the managers'.
+pub const KIND: &str = "manager";
+/// The actions this delivery sends.
+pub const ACTIONS: [&str; 2] = [IMPORT_FILE, EDIT];
+
+/// The classes of a hand-back that did not go through: the identity check refused it, the import
+/// or the profile change failed, a place was not seen.
+pub const IDENTITY: &str = "identity";
+pub const IMPORT: &str = "import";
+pub const AFTER: &str = "after";
+pub const CONFIRM: &str = "confirm";
+/// The classes a retry hands back again.
+pub const RETRIED: [&str; 3] = [IMPORT, AFTER, CONFIRM];
+
+/// The identity check's verdicts. It passes on the first three; `unreadable` fails the hand-back
+/// for a retry; the rest refuse the run.
+pub const MATCH: &str = "match";
+pub const MATCH_CONTENT: &str = "match_content";
+pub const ALREADY: &str = "imported";
+pub const UNREADABLE: &str = "unreadable";
+pub const SIZE_CHANGED: &str = "size_changed";
+pub const ANOTHER_FILE: &str = "another_file";
+pub const NO_FILE: &str = "no_file";
+pub const UNVERIFIED: &str = "unverified";
+
+/// An import: read after 10 s, then a minute on, twice as long each time: six reads in 31 min. A
+/// manager busy with another import keeps it open; then each pass reads it again. Never sent
+/// again: a file imported twice is two files.
+const IMPORT_PLAN: ActPlan = ActPlan {
+    confirm: ConfirmBy::Read {
+        first: Duration::from_secs(10),
+        every: Duration::from_secs(60),
+        window: Duration::from_secs(3600),
+    },
+    resend: Resend::Never,
+    hold: Hold::UntilSettled,
+};
+/// A movie's change: read after 5 s, then 10 s on, twice as long each time. Setting a profile
+/// twice changes nothing: sent again when a read does not find it.
+const EDIT_PLAN: ActPlan = ActPlan {
+    confirm: ConfirmBy::Read {
+        first: Duration::from_secs(5),
+        every: Duration::from_secs(10),
+        window: Duration::from_secs(600),
+    },
+    resend: Resend::WhenAbsent,
+    hold: Hold::UntilSettled,
+};
+
+// The plan's name and group ---------------------------------------------------------------------
+
+/// What the plan's name is made from, beside the plan: the source as the catalog and the probe
+/// know it, and the title's manager.
+pub struct SourceOf<'a> {
+    pub kind: Kind,
+    /// The manager's ids of the movie or the series, and of the source file.
+    pub title_id: Option<i64>,
+    pub file_id: Option<i64>,
+    /// The library file's name.
+    pub file: &'a str,
+    pub title: &'a str,
+    pub year: Option<i32>,
+    pub season: Option<i32>,
+    pub episodes: &'a [i32],
+    /// The catalog's record of the source: the manager's quality, formats, group and score as the
+    /// last sync read them. A read of the manager now takes their place.
+    pub quality: Option<&'a str>,
+    pub formats: &'a [String],
+    pub group: Option<&'a str>,
+    pub score: Option<i64>,
+    pub names: Vec<&'a str>,
+    pub editions: &'a [String],
+    /// The manager's words for the source's dynamic range.
+    pub dynamic_range: Option<&'a str>,
+    pub facts: &'a Facts,
+    pub probe: Option<&'a Probe>,
+    /// The title's original language, ISO 639-2: the audio track the output leads with.
+    pub language: Option<&'a str>,
+    /// The groups the installation's flows write: a source of one of them has no group of its own.
+    pub own: &'a [String],
+}
+
+/// The groups the flows write: every fixed group of their group lists.
+pub fn own_groups<'f>(flows: impl IntoIterator<Item = &'f Flow>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in flows {
+        for g in &f.output.group {
+            let word = match g {
+                Group::Fixed(g) | Group::When { group: g, .. } => g,
+                Group::Source => continue,
+            };
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(word)) {
+                out.push(word.clone());
+            }
+        }
+    }
+    out
+}
+
+fn names_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.get("name").and_then(Value::as_str).or(f.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a manager's parse says of a name, for the run's title.
+pub fn parsed_of(rec: &Value, kind: Kind, title_id: Option<i64>) -> Parsed {
+    let (owner, info) = match kind {
+        Kind::Movie => ("movie", "parsedMovieInfo"),
+        Kind::Episode => ("series", "parsedEpisodeInfo"),
+    };
+    let matched = title_id.is_some() && rec[owner]["id"].as_i64() == title_id;
+    Parsed {
+        matched,
+        score: rec["customFormatScore"].as_i64().filter(|_| matched),
+        formats: names_of(&rec["customFormats"]),
+        quality: rec[info].get("quality").filter(|q| q.is_object()).cloned(),
+        languages: rec.get("languages").filter(|l| l.is_array()).cloned(),
+    }
+}
+
+/// Languages a manager says it does not know.
+fn unknown_languages(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_array).is_none_or(|a| {
+        a.is_empty()
+            || a.iter().all(|l| {
+                l.get("id").and_then(Value::as_i64) == Some(0)
+                    || l.get("name").and_then(Value::as_str) == Some("Unknown")
+            })
+    })
+}
+
+/// The main video and the audio track the output leads with, as the probe found them: the codec,
+/// the bit depth; the codec and the channels.
+fn streams_of(
+    probe: Option<&Probe>,
+    language: Option<&str>,
+) -> (Option<String>, Option<u8>, Option<String>, Option<u32>) {
+    let Some(p) = probe else {
+        return (None, None, None, None);
+    };
+    let video = p.streams.iter().find(|s| {
+        s.codec_type.as_deref() == Some("video")
+            && s.disposition.get("attached_pic").copied().unwrap_or(0) == 0
+    });
+    let depth = video.and_then(|v| v.pix_fmt.as_deref()).map(|f| {
+        if f.contains("12le") || f.contains("12be") {
+            12
+        } else if f.contains("10le") || f.contains("10be") {
+            10
+        } else {
+            8
+        }
+    });
+    let audio: Vec<_> = p
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("audio"))
+        .collect();
+    let lead = language
+        .and_then(|l| {
+            audio
+                .iter()
+                .find(|s| s.tags.get("language").map(String::as_str) == Some(l))
+        })
+        .or_else(|| {
+            audio
+                .iter()
+                .find(|s| s.disposition.get("default").copied() == Some(1))
+        })
+        .or(audio.first())
+        .copied();
+    (
+        video.and_then(|v| v.codec_name.clone()),
+        depth,
+        lead.and_then(|a| a.codec_name.clone()),
+        lead.and_then(|a| a.channels),
+    )
+}
+
+/// The manager's choice over a naming's names: each parsed once, in order, until `decide` is
+/// done. `Err`: the manager's parse did not answer.
+async fn choose(
+    manager: Option<&Arc<dyn LibraryEngine>>,
+    candidates: &[Candidate],
+    source: &SourceScore,
+    facts: &name::NameFacts,
+    kind: Kind,
+    title_id: Option<i64>,
+) -> Result<Naming, String> {
+    // Without a manager nothing is scored and the first entry stands.
+    let mut parsed: BTreeMap<String, Parsed> = BTreeMap::new();
+    if manager.is_none() {
+        for c in candidates {
+            parsed.insert(c.name.clone(), Parsed::default());
+        }
+    }
+    loop {
+        match name::decide(candidates, source, &parsed, facts) {
+            Decision::Done(n) => return Ok(*n),
+            Decision::Parse(asked) => {
+                let Some(m) = manager else {
+                    parsed.insert(asked, Parsed::default());
+                    continue;
+                };
+                let rec = m
+                    .parse_record(&asked)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(Value::Null);
+                parsed.insert(asked, parsed_of(&rec, kind, title_id));
+            }
+        }
+    }
+}
+
+/// The plan's name and group for a run's output. `None` for an output the flow does not name and
+/// no manager takes: the toolkit names it by the source. An output to a manager needs the
+/// manager's parse of each name tried; without an answer there is no name (`Err`).
+pub async fn name_output(
+    manager: Option<&Arc<dyn LibraryEngine>>,
+    flow: &Flow,
+    plan: &Plan,
+    s: &SourceOf<'_>,
+) -> Result<Option<Naming>, String> {
+    let to_manager = plan.output.to == To::Manager;
+    let template = match flow
+        .output
+        .name
+        .as_ref()
+        .and_then(|n| n.for_kind(Some(s.kind)))
+    {
+        Some(t) => t.to_string(),
+        // An output a manager imports carries a name of its own: the source's, with nothing added.
+        None if to_manager => "{name}".to_string(),
+        None => return Ok(None),
+    };
+    let mut quality = s.quality.map(str::to_string);
+    let mut formats = s.formats.to_vec();
+    let mut source = SourceScore {
+        group: s.group.map(str::to_string),
+        score: s.score,
+        formats: formats.clone(),
+    };
+    let mut source_languages: Option<Value> = None;
+    let manager = manager.filter(|_| to_manager);
+    // The source as the manager holds it now; the catalog's record when it does not say.
+    if let (Some(m), Some(title)) = (manager, s.title_id) {
+        let records = match m.file_records(title).await {
+            Ok(r) => r.unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!(title, error = %e, "a source's file record was not read: the catalog's stands");
+                Vec::new()
+            }
+        };
+        let rec = records.iter().find(|r| {
+            r["id"].as_i64() == s.file_id
+                || r["path"]
+                    .as_str()
+                    .or(r["relativePath"].as_str())
+                    .is_some_and(|p| file_name(p) == s.file)
+        });
+        if let Some(r) = rec {
+            formats = names_of(&r["customFormats"]);
+            source = SourceScore {
+                group: r["releaseGroup"].as_str().map(str::to_string),
+                score: r["customFormatScore"].as_i64(),
+                formats: formats.clone(),
+            };
+            if let Some(q) = r["quality"]["quality"]["name"].as_str() {
+                quality = Some(q.to_string());
+            }
+            source_languages = r.get("languages").filter(|l| l.is_array()).cloned();
+        }
+    }
+    let (video_codec, bit_depth, audio_codec, audio_channels) = streams_of(s.probe, s.language);
+    let inputs = NameInputs {
+        file: s.file,
+        title: s.title,
+        year: s.year,
+        kind: Some(s.kind),
+        quality: quality.as_deref(),
+        formats: &formats,
+        names: &s.names,
+        editions: s.editions,
+        season: s.season,
+        episodes: s.episodes,
+        episode_title: None,
+        width: s.facts.width,
+        height: s.facts.height,
+        video_codec: video_codec.as_deref(),
+        bit_depth,
+        dynamic_range: s.dynamic_range,
+        audio_codec: audio_codec.as_deref(),
+        audio_channels,
+        bitrate_kbps: s.facts.bitrate_kbps,
+    };
+    let facts = name::facts(&inputs, plan);
+    let candidates: Vec<Candidate> = name::candidates(
+        &template,
+        &facts,
+        &flow.output.group,
+        &s.facts.file_facts(),
+        source.group.as_deref(),
+        s.own,
+    );
+    let mut naming = choose(manager, &candidates, &source, &facts, s.kind, s.title_id).await?;
+    naming.template = template;
+    // The languages the import names: the manager's of the name, else the source's as it holds
+    // them.
+    if unknown_languages(naming.languages.as_ref()) && source_languages.is_some() {
+        naming.languages = source_languages;
+    }
+    Ok(Some(naming))
+}
+
+/// The name and the group the import goes under, made again from the output's streams
+/// (result.json's `output.streams`) when they describe it otherwise than the plan predicted: the
+/// group chosen again over the manager's parse of each name. `None`: the plan's stands. `Err`: the
+/// manager's parse did not answer.
+pub async fn naming_now(
+    engine: &Arc<dyn LibraryEngine>,
+    planned: &Naming,
+    result: &Value,
+    kind: Kind,
+    title_id: i64,
+) -> Result<Option<Naming>, String> {
+    let Some(streams) = result["output"]["streams"].as_array() else {
+        return Ok(None);
+    };
+    let facts = name::from_streams(&planned.facts, streams);
+    let candidates = name::remake(planned, &facts);
+    // The plan's group with the output's streams: the same name, nothing to choose again.
+    let same = candidates
+        .iter()
+        .find(|c| c.group == planned.group)
+        .is_some_and(|c| c.name == planned.name);
+    if candidates.is_empty() || same {
+        return Ok(None);
+    }
+    let mut naming = choose(
+        Some(engine),
+        &candidates,
+        &planned.source,
+        &facts,
+        kind,
+        Some(title_id),
+    )
+    .await?;
+    naming.template = planned.template.clone();
+    if unknown_languages(naming.languages.as_ref()) {
+        naming.languages = planned.languages.clone();
+    }
+    if naming.quality.is_none() {
+        naming.quality = planned.quality.clone();
+    }
+    Ok(Some(naming).filter(|n| !n.name.is_empty()))
+}
+
+// The hand-back's record ---------------------------------------------------------------------
+
+/// What the identity check found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    /// One of the verdicts above: [`MATCH`], [`MATCH_CONTENT`] (the path changed, the fingerprint
+    /// is the source's), [`ALREADY`] (the output is the title's file already); [`UNREADABLE`];
+    /// refused: [`SIZE_CHANGED`], [`ANOTHER_FILE`], [`NO_FILE`], [`UNVERIFIED`].
+    pub verdict: String,
+    pub detail: String,
+    /// The title's file now, as the manager holds it: `{id, path, name, size}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Value>,
+    pub at: Option<DateTime<Utc>>,
+}
+
+impl Identity {
+    pub fn passes(&self) -> bool {
+        matches!(self.verdict.as_str(), MATCH | MATCH_CONTENT | ALREADY)
+    }
+
+    /// The title's file is not the run's source: the run is refused.
+    pub fn refuses(&self) -> bool {
+        !self.passes() && self.verdict != UNREADABLE
+    }
+}
+
+/// A run's hand-back so far: `processing_runs.handback`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Handback {
+    /// When the run began handing back.
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub identity: Option<Identity>,
+    /// The output as it was imported from: `{path, name, size, fingerprint, renamed_from}`.
+    #[serde(default)]
+    pub output: Option<Value>,
+    /// The name and the group made again from the output's streams, when they changed the plan's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming: Option<Naming>,
+    /// The import: `{act, mode, file}`; `file` once a read found it on the title
+    /// (`{id, path, name, size}`).
+    #[serde(default)]
+    pub import: Option<Value>,
+    /// The profile change after the import: `{act, profile, root, done}`.
+    #[serde(default)]
+    pub after: Option<Value>,
+    /// The place confirmed: `{path, name, size, by}`.
+    #[serde(default)]
+    pub placed: Option<Value>,
+    /// Where a refused run keeps its output: `{folder, output}`, its run folder, kept as a failed
+    /// run's is.
+    #[serde(default)]
+    pub kept: Option<Value>,
+}
+
+impl Handback {
+    fn of(v: Option<&Value>) -> Handback {
+        v.and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    fn imported(&self) -> Option<&Value> {
+        self.import
+            .as_ref()
+            .and_then(|i| i.get("file"))
+            .filter(|f| !f.is_null())
+    }
+}
+
+/// The manager's ids the plan's frame names: `{integration, type, movie, file}` or
+/// `{integration, type, series, episode, file, season, episodes, episode_ids}`.
+struct Ids {
+    manager: String,
+    name: String,
+    kind: Kind,
+    title: i64,
+    season: Option<i32>,
+    episodes: Vec<i32>,
+    /// The episodes as Sonarr maps the source file to them, by its ids (read at the plan). Empty
+    /// in a run planned before it: the episodes go by their numbers.
+    episode_ids: Vec<i64>,
+}
+
+impl Ids {
+    fn of(frame: &Value) -> Option<Ids> {
+        let m = frame.get("manager")?;
+        let manager = m["integration"].as_str()?.to_string();
+        let (kind, title) = match m["type"].as_str()? {
+            "radarr" => (Kind::Movie, m["movie"].as_i64()?),
+            "sonarr" => (Kind::Episode, m["series"].as_i64()?),
+            _ => return None,
+        };
+        let label = match kind {
+            Kind::Movie => "Radarr",
+            Kind::Episode => "Sonarr",
+        };
+        let ints = |key: &str| -> Vec<i64> {
+            m[key]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default()
+        };
+        Some(Ids {
+            name: m["name"].as_str().unwrap_or(label).to_string(),
+            manager,
+            kind,
+            title,
+            season: m["season"].as_i64().and_then(|s| i32::try_from(s).ok()),
+            episodes: ints("episodes")
+                .into_iter()
+                .filter_map(|e| i32::try_from(e).ok())
+                .collect(),
+            episode_ids: ints("episode_ids"),
+        })
+    }
+
+    /// One of the run's episodes.
+    fn holds(&self, e: &ManagerEpisode) -> bool {
+        if self.episode_ids.is_empty() {
+            self.season.is_none_or(|s| s == e.season) && self.episodes.contains(&e.number)
+        } else {
+            self.episode_ids.contains(&e.id)
+        }
+    }
+}
+
+/// A file record of the manager: `{id, path, name, size}`.
+fn file_view(r: &Value) -> Value {
+    json!({
+        "id": r["id"],
+        "path": r["path"].as_str().or(r["relativePath"].as_str()),
+        "name": r["relativePath"].as_str().or(r["path"].as_str()).map(file_name),
+        "size": r["size"],
+    })
+}
+
+/// The output as the identity check and the confirmation know it: its size and the sampled
+/// fingerprint the run records (`runs::fingerprint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPrint {
+    pub size: i64,
+    pub fingerprint: String,
+}
+
+impl OutputPrint {
+    /// As an import's request or the hand-back's `output` records it.
+    fn of(v: &Value) -> Option<OutputPrint> {
+        Some(OutputPrint {
+            size: v["size"].as_i64()?,
+            fingerprint: v["fingerprint"].as_str()?.to_string(),
+        })
+    }
+}
+
+/// A file on disk now: its size and its fingerprint at that size.
+fn read_file(path: &str) -> std::io::Result<(u64, String)> {
+    let len = std::fs::metadata(path)?.len();
+    Ok((len, runs::fingerprint(Path::new(path), len)?))
+}
+
+async fn on_disk(path: &str) -> std::io::Result<(u64, String)> {
+    let p = path.to_string();
+    tokio::task::spawn_blocking(move || read_file(&p))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// A record of the output's own: the output's size, and at its path a file with the output's
+/// fingerprint, read from disk now (a manager renames the file and keeps no original name).
+async fn is_output(r: &Value, out: &OutputPrint) -> std::io::Result<bool> {
+    if r["size"].as_i64() != Some(out.size) {
+        return Ok(false);
+    }
+    let Some(path) = r["path"].as_str() else {
+        return Ok(false);
+    };
+    let (len, fp) = on_disk(path).await?;
+    Ok(i64::try_from(len).ok() == Some(out.size) && fp == out.fingerprint)
+}
+
+/// The record of the output's own among a title's file records. `Err`: a record of the output's
+/// size whose file could not be read, and none found.
+async fn own_record<'r>(
+    records: &'r [Value],
+    out: &OutputPrint,
+) -> std::io::Result<Option<&'r Value>> {
+    let mut unread = None;
+    for r in records {
+        match is_output(r, out).await {
+            Ok(true) => return Ok(Some(r)),
+            Ok(false) => {}
+            Err(e) => unread = Some(e),
+        }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
+/// The title's files now: a movie's, or the records that hold the run's episodes.
+async fn current_files(engine: &Arc<dyn LibraryEngine>, ids: &Ids) -> Result<Vec<Value>, String> {
+    let records = engine
+        .file_records(ids.title)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if ids.kind == Kind::Movie {
+        return Ok(records);
+    }
+    let episodes = engine
+        .episodes(ids.title, ids.season)
+        .await
+        .map_err(|e| e.to_string())?;
+    let held: Vec<i64> = episodes
+        .iter()
+        .filter(|e| ids.holds(e))
+        .filter_map(|e| e.file_id)
+        .collect();
+    Ok(records
+        .into_iter()
+        .filter(|r| r["id"].as_i64().is_some_and(|id| held.contains(&id)))
+        .collect())
+}
+
+/// The identity check: the title's file now against the run's source (`run.json`'s `source`),
+/// by the file on disk: at the source's path its size and fingerprint, at another path the
+/// source's fingerprint. Files that are the output (its size and fingerprint) are the output,
+/// imported already. `Err`: the manager did not answer.
+pub async fn identity(
+    engine: &Arc<dyn LibraryEngine>,
+    ids_frame: &Value,
+    source: &Value,
+    output: Option<&OutputPrint>,
+) -> Result<Identity, String> {
+    let ids = Ids::of(ids_frame).ok_or("the run names no title of a manager")?;
+    let now = Some(Utc::now());
+    let files = current_files(engine, &ids).await?;
+    let verdict = |v: &str, detail: String, file: Option<&Value>| Identity {
+        verdict: v.to_string(),
+        detail,
+        file: file.map(file_view),
+        at: now,
+    };
+    if files.is_empty() {
+        return Ok(verdict(NO_FILE, format!("No file in {}", ids.name), None));
+    }
+    if let Some(out) = output {
+        let mut all = true;
+        for r in &files {
+            match is_output(r, out).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    all = false;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "a title's file was not read as the output");
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            return Ok(verdict(
+                ALREADY,
+                "Already imported".to_string(),
+                files.first(),
+            ));
+        }
+    }
+    let path = source["path"].as_str().unwrap_or_default();
+    let size = source["size"].as_i64();
+    let want = source["fingerprint"].as_str();
+    let mut found = None;
+    for r in &files {
+        let at = r["path"].as_str().unwrap_or_default();
+        let name = file_name(at);
+        // The file on disk, not the manager's record of it: a record may wait for a rescan.
+        let (len, fp) = match on_disk(at).await {
+            Ok(read) => read,
+            Err(e) => {
+                tracing::warn!(path = at, error = %e, "a title's file was not read for the identity check");
+                return Ok(verdict(
+                    UNREADABLE,
+                    format!("Couldn't read {name}"),
+                    Some(r),
+                ));
+            }
+        };
+        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        if at == path {
+            if Some(len) != size {
+                return Ok(verdict(
+                    SIZE_CHANGED,
+                    format!(
+                        "Size changed: {}, staged {}",
+                        units::size(len),
+                        units::size(size.unwrap_or(0))
+                    ),
+                    Some(r),
+                ));
+            }
+            if want.is_some_and(|w| w != fp) {
+                return Ok(verdict(
+                    ANOTHER_FILE,
+                    format!("Content changed: {name}"),
+                    Some(r),
+                ));
+            }
+            found = Some(verdict(MATCH, "Same path and content".to_string(), Some(r)));
+            continue;
+        }
+        // Another path: the same file moved, if its fingerprint is the source's.
+        found = Some(match want {
+            Some(w) if w == fp => verdict(MATCH_CONTENT, format!("Moved to {name}"), Some(r)),
+            Some(_) => {
+                return Ok(verdict(
+                    ANOTHER_FILE,
+                    format!("Another file: {name}"),
+                    Some(r),
+                ));
+            }
+            None => return Ok(verdict(UNVERIFIED, "No fingerprint".to_string(), Some(r))),
+        });
+    }
+    Ok(found.unwrap_or_else(|| verdict(UNVERIFIED, "No fingerprint".to_string(), None)))
+}
+
+// The pass ------------------------------------------------------------------------------------
+
+fn db(e: sqlx::Error) -> String {
+    e.to_string()
+}
+
+/// The frame a stored plan carries: the manager's ids, the original language, the steps hash.
+fn frame_of(plan: &Value) -> Value {
+    plan.get(runs::FRAME).cloned().unwrap_or(Value::Null)
+}
+
+/// Every run of this worker handing back, one step each: the identity check and the import, the
+/// profile change after it, a place's confirmation, the close. A run whose act is on its way waits
+/// for it; one whose act is unknown after its reads has it read once more. A cancel asked with no
+/// act on its way is the runs pass's (`runs::follow` closes it). Answers how many moved.
+pub async fn pass(deps: &RunsDeps, worker: &str) -> Result<usize, String> {
+    let mut moved = 0;
+    for run in store::controller_open(&deps.pool).await.map_err(db)? {
+        if run.integration != worker || run.state != HANDING_BACK {
+            continue;
+        }
+        let r = match (run.act_id, run.cancel_asked_at) {
+            (Some(act), _) => read_again(deps, &run, act).await,
+            (None, Some(_)) => continue,
+            (None, None) => hand_back(deps, &run).await,
+        };
+        match r {
+            Ok(true) => moved += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(run = %run.id, error = %e, "a run was not handed back"),
+        }
+    }
+    Ok(moved)
+}
+
+/// The papers of a run the hand-back reads.
+struct Papers {
+    plan: Plan,
+    frame: Value,
+    run_json: Value,
+    result: Value,
+    hb: Handback,
+}
+
+async fn papers(pool: &PgPool, id: &str) -> Result<Option<Papers>, String> {
+    let Some(p) = store::papers(pool, id).await.map_err(db)? else {
+        return Ok(None);
+    };
+    let Some(plan_value) = p.plan else {
+        return Ok(None);
+    };
+    let Ok(plan) = serde_json::from_value::<Plan>(plan_value.clone()) else {
+        return Ok(None);
+    };
+    Ok(Some(Papers {
+        frame: frame_of(&plan_value),
+        plan,
+        run_json: p.run_json.unwrap_or(Value::Null),
+        result: p.result.unwrap_or(Value::Null),
+        hb: Handback::of(p.handback.as_ref()),
+    }))
+}
+
+/// Save the hand-back, with a note on the run (why it waits) or none.
+async fn save(
+    deps: &RunsDeps,
+    run: &Run,
+    hb: &Handback,
+    note: Option<String>,
+) -> Result<(), String> {
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    store::set_handback(tx.conn(), &run.id, &hb.value())
+        .await
+        .map_err(db)?;
+    store::note_run(tx.conn(), &run.id, note.as_deref())
+        .await
+        .map_err(db)?;
+    tx.commit().await.map(|_| ()).map_err(db)
+}
+
+/// Fail a run's hand-back with its class and why, for Retry.
+async fn fail(
+    deps: &RunsDeps,
+    run: &Run,
+    hb: &Handback,
+    class: &str,
+    why: &str,
+) -> Result<bool, String> {
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    store::set_handback(tx.conn(), &run.id, &hb.value())
+        .await
+        .map_err(db)?;
+    if let Some(f) = store::fail_run(tx.conn(), &run.id, None, class, why)
+        .await
+        .map_err(db)?
+    {
+        let jobs = store::run_jobs(tx.conn(), &run.id).await.map_err(db)?;
+        let facts = closing(&f, hb, None, &jobs);
+        tx.append_one(run_event(CLOSED, &f, "sync", facts))
+            .await
+            .map_err(db)?;
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(true)
+}
+
+/// One step of a run handing back.
+async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
+    let Some(mut p) = papers(&deps.pool, &run.id).await? else {
+        return fail(deps, run, &Handback::default(), IMPORT, "No plan").await;
+    };
+    if p.hb.since.is_none() {
+        p.hb.since = Some(Utc::now());
+    }
+    match p.plan.output.to {
+        To::Manager => to_manager(deps, run, &mut p).await,
+        To::InPlace | To::Folder => placed(deps, run, &mut p).await,
+    }
+}
+
+/// The output as the hand-back renamed it, else as result.json names it, when it lies in the run's
+/// folder and is there.
+fn output_of(run: &Run, hb: &Handback, result: &Value) -> Option<(PathBuf, i64)> {
+    let renamed = hb.output.as_ref().and_then(|o| o["path"].as_str());
+    let named = result["output"]["path"].as_str();
+    renamed
+        .and_then(|p| output_at(run, p))
+        .or_else(|| named.and_then(|p| output_at(run, p)))
+}
+
+fn output_at(run: &Run, path: &str) -> Option<(PathBuf, i64)> {
+    let folder = run.run_folder.as_deref()?;
+    if !lies_in(path, folder) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type()
+        .is_file()
+        .then(|| (PathBuf::from(path), meta.len() as i64))
+}
+
+/// The output's file name: its name with the output's own extension, else the output's own.
+fn file_for(name: Option<&str>, output: &Path) -> String {
+    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{n}.{ext}"),
+        None => file_name(&output.to_string_lossy()).to_string(),
+    }
+}
+
+/// The output's fingerprint, read from the run folder.
+async fn print_of(output: &Path, size: i64) -> std::io::Result<OutputPrint> {
+    let (p, s) = (output.to_path_buf(), size.max(0) as u64);
+    let fingerprint = tokio::task::spawn_blocking(move || runs::fingerprint(&p, s))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(OutputPrint { size, fingerprint })
+}
+
+/// An output to its manager: the identity check, the name from the output's streams, the output
+/// renamed to it, the import act; once imported, the profile change; then the close.
+async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, String> {
+    let Some(ids) = Ids::of(&p.frame) else {
+        return fail(deps, run, &p.hb, IMPORT, "No manager named").await;
+    };
+    let Some(engine) = deps.engines.arr(&ids.manager).cloned() else {
+        return fail(deps, run, &p.hb, IMPORT, "Not configured").await;
+    };
+    if p.hb.imported().is_some() {
+        return after_import(deps, run, p, &ids).await;
+    }
+    // The output in the run folder; when a move took it, as recorded at its import.
+    let output = output_of(run, &p.hb, &p.result);
+    let print = match &output {
+        Some((path, size)) => match print_of(path, *size).await {
+            Ok(print) => Some(print),
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "a run's output was not read");
+                let why = format!("Couldn't read {}", file_name(&path.to_string_lossy()));
+                return fail(deps, run, &p.hb, IMPORT, &why).await;
+            }
+        },
+        None => p.hb.output.as_ref().and_then(OutputPrint::of),
+    };
+    let source = p.run_json.get("source").cloned().unwrap_or(Value::Null);
+    let checked = match identity(&engine, &p.frame, &source, print.as_ref()).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "a run's identity check could not read its manager");
+            save(
+                deps,
+                run,
+                &p.hb,
+                Some(format!("Couldn't reach {}", ids.name)),
+            )
+            .await?;
+            return Ok(false);
+        }
+    };
+    p.hb.identity = Some(checked.clone());
+    if checked.verdict == ALREADY {
+        p.hb.import = Some(json!({"act": null, "by": "identity", "file": checked.file}));
+        save(deps, run, &p.hb, None).await?;
+        return after_import(deps, run, p, &ids).await;
+    }
+    if checked.verdict == UNREADABLE {
+        return fail(deps, run, &p.hb, IMPORT, &checked.detail).await;
+    }
+    if !checked.passes() {
+        let kept = output.as_ref().map(|(o, _)| o.as_path());
+        return refuse(deps, run, p, kept, &checked.detail).await;
+    }
+    let (Some((output, size)), Some(print)) = (output, print) else {
+        return fail(deps, run, &p.hb, IMPORT, "No output in the run folder").await;
+    };
+    // The name from the output's streams, the group chosen again when that changed it.
+    let planned = p.plan.output.naming.clone();
+    if p.hb.naming.is_none()
+        && let Some(n) = planned.as_ref()
+    {
+        match naming_now(&engine, n, &p.result, ids.kind, ids.title).await {
+            Ok(again) => p.hb.naming = again,
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "a run's output name was not parsed");
+                save(
+                    deps,
+                    run,
+                    &p.hb,
+                    Some(format!("Couldn't reach {}", ids.name)),
+                )
+                .await?;
+                return Ok(false);
+            }
+        }
+    }
+    let naming = p.hb.naming.clone().or(planned);
+    let name = naming
+        .as_ref()
+        .map(|n| n.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| p.plan.output.name.clone());
+    let file = file_for(name.as_deref(), &output);
+    // The output takes its name in its own folder: a rename on one dataset.
+    let target = output.with_file_name(&file);
+    if target != output {
+        let (from, to) = (output.clone(), target.clone());
+        let renamed = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if std::fs::symlink_metadata(&to).is_ok() {
+                return Err(std::io::Error::other("a file of the name is there"));
+            }
+            std::fs::rename(&from, &to)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = renamed {
+            tracing::warn!(run = %run.id, error = %e, "a run's output was not renamed");
+            return fail(deps, run, &p.hb, IMPORT, "Output not renamed").await;
+        }
+    }
+    p.hb.output = Some(json!({
+        "path": target.to_string_lossy(), "name": file, "size": size,
+        "fingerprint": print.fingerprint,
+        "renamed_from": (target != output).then(|| file_name(&output.to_string_lossy()).to_string()),
+    }));
+    if !deps.engines.access.allows(&ids.manager, IMPORT_FILE) {
+        save(
+            deps,
+            run,
+            &p.hb,
+            Some(format!("Needs write access to {}", ids.name)),
+        )
+        .await?;
+        return Ok(false);
+    }
+    // A series' episodes, as Sonarr mapped the source file to them at the plan.
+    let mut entry = match ids.kind {
+        Kind::Movie => json!({"path": target.to_string_lossy(), "movieId": ids.title}),
+        Kind::Episode => {
+            let wanted = if ids.episode_ids.is_empty() {
+                // A run planned before the plan read the map: by the numbers, as Sonarr has them.
+                let episodes = engine
+                    .episodes(ids.title, ids.season)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let ids_now: Vec<i64> = episodes
+                    .iter()
+                    .filter(|e| ids.holds(e))
+                    .map(|e| e.id)
+                    .collect();
+                if ids_now.len() != ids.episodes.len() {
+                    Vec::new()
+                } else {
+                    ids_now
+                }
+            } else {
+                ids.episode_ids.clone()
+            };
+            if wanted.is_empty() {
+                let why = format!("No episodes in {}", ids.name);
+                return fail(deps, run, &p.hb, IMPORT, &why).await;
+            }
+            json!({"path": target.to_string_lossy(), "seriesId": ids.title, "episodeIds": wanted})
+        }
+    };
+    let mut quality = naming.as_ref().and_then(|n| n.quality.clone());
+    let mut languages = naming.as_ref().and_then(|n| n.languages.clone());
+    // A run planned before its output was named imports with the source's quality and
+    // languages, as the manager holds them.
+    if quality.is_none() {
+        let wanted = p.frame["manager"]["file"].as_i64();
+        if let Ok(Some(records)) = engine.file_records(ids.title).await
+            && let Some(r) = records.iter().find(|r| r["id"].as_i64() == wanted)
+        {
+            quality = r.get("quality").filter(|q| q.is_object()).cloned();
+            languages = languages.or_else(|| r.get("languages").cloned());
+        }
+    }
+    let Some(quality) = quality else {
+        return fail(deps, run, &p.hb, IMPORT, "No planned quality").await;
+    };
+    entry["quality"] =
+        json!({"quality": quality.get("quality"), "revision": quality.get("revision")});
+    entry["languages"] = languages.unwrap_or_else(|| json!([]));
+    let group = match naming.as_ref() {
+        Some(n) => n.group.clone(),
+        None => p.plan.output.group.clone(),
+    };
+    if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
+        entry["releaseGroup"] = json!(g);
+    }
+    let mode = match p.plan.output.import_mode {
+        Some(singularr_core::flow::ImportMode::Copy) => ImportMode::Copy,
+        _ => ImportMode::Move,
+    };
+    let roots = deps.roots().await;
+    let root = roots
+        .iter()
+        .find(|r| Some(r.id.as_str()) == run.root.as_deref())
+        .map(|r| r.path.clone());
+    let act = NewAct {
+        integration: ids.manager.clone(),
+        kind: KIND.to_string(),
+        action: IMPORT_FILE.to_string(),
+        key: format!("handback:{}:import:{}", run.id, uuid::Uuid::new_v4()),
+        ask: None,
+        open_key: Some(format!("import-file:{}:{}", ids.manager, ids.title)),
+        request: json!({
+            "run": run.id, "title": ids.title, "kind": ids.kind.label(), "file": entry,
+            "mode": mode.as_str(), "name": file, "size": size, "fingerprint": print.fingerprint,
+            "root": root, "folder": run.run_folder, "manager_name": ids.name,
+            "title_id": run.title_id, "flow": run.flow_key, "flow_name": run.flow_name,
+        }),
+        subject: run.title_id.map(|t| ("title".to_string(), t.to_string())),
+        actor: run
+            .requested_by
+            .clone()
+            .unwrap_or_else(|| "sync".to_string()),
+        caused_by: None,
+    };
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    match deps.outbox().enqueue(&mut tx, act).await {
+        // Another run's import into the title is on its way: the next pass asks again.
+        Ok(Enqueued::Open(_)) => {}
+        Ok(enqueued) => {
+            let a = enqueued.act().id;
+            p.hb.import = Some(json!({"act": a, "mode": mode.as_str()}));
+            store::set_run_act(tx.conn(), &run.id, Some(a))
+                .await
+                .map_err(db)?;
+        }
+        // Another import into the title is on its way: the next pass asks again.
+        Err(EnqueueError::Mismatch(_)) => {}
+        Err(EnqueueError::Db(e)) => return Err(db(e)),
+    }
+    store::set_handback(tx.conn(), &run.id, &p.hb.value())
+        .await
+        .map_err(db)?;
+    store::note_run(tx.conn(), &run.id, None)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
+}
+
+/// The profile to set after the import, when the flow says so and the manager is Radarr.
+fn after_profile(plan: &Plan, ids: &Ids) -> Option<String> {
+    (ids.kind == Kind::Movie)
+        .then(|| plan.output.after.first())
+        .flatten()
+        .map(|a| a.profile.clone())
+}
+
+/// The profile change's act, in the caller's transaction.
+fn edit_act(run: &Run, ids: &Ids, profile: &str, root: Option<&str>) -> NewAct {
+    NewAct {
+        integration: ids.manager.clone(),
+        kind: KIND.to_string(),
+        action: EDIT.to_string(),
+        key: format!("handback:{}:edit:{}", run.id, uuid::Uuid::new_v4()),
+        ask: None,
+        open_key: Some(format!("edit:{}:{}", ids.manager, ids.title)),
+        request: json!({
+            "run": run.id, "movie": ids.title, "profile": profile, "root": root,
+            "manager_name": ids.name, "title_id": run.title_id, "flow": run.flow_key,
+            "flow_name": run.flow_name,
+        }),
+        subject: run.title_id.map(|t| ("title".to_string(), t.to_string())),
+        actor: run
+            .requested_by
+            .clone()
+            .unwrap_or_else(|| "sync".to_string()),
+        caused_by: None,
+    }
+}
+
+/// After a confirmed import: the profile change when the flow asks for one, else the close.
+async fn after_import(
+    deps: &RunsDeps,
+    run: &Run,
+    p: &mut Papers,
+    ids: &Ids,
+) -> Result<bool, String> {
+    let pending = after_profile(&p.plan, ids).filter(|_| {
+        !p.hb
+            .after
+            .as_ref()
+            .is_some_and(|a| a["done"] == json!(true))
+    });
+    let Some(profile) = pending else {
+        let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+        store::set_handback(tx.conn(), &run.id, &p.hb.value())
+            .await
+            .map_err(db)?;
+        close_in(&mut tx, run, IMPORTED, &p.hb, Some(&p.plan))
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        return Ok(true);
+    };
+    // The profile's root folder, as the controller file names it.
+    let root = deps
+        .controller()
+        .await
+        .and_then(|c| c.profile_roots.get(&profile).cloned());
+    if !deps.engines.access.allows(&ids.manager, EDIT) {
+        save(
+            deps,
+            run,
+            &p.hb,
+            Some(format!("Needs write access to {}", ids.name)),
+        )
+        .await?;
+        return Ok(false);
+    }
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    match deps
+        .outbox()
+        .enqueue(&mut tx, edit_act(run, ids, &profile, root.as_deref()))
+        .await
+    {
+        // Another change of the movie is on its way: the next pass asks again.
+        Ok(Enqueued::Open(_)) => {}
+        Ok(enqueued) => {
+            let a = enqueued.act().id;
+            p.hb.after = Some(json!({"act": a, "profile": profile, "root": root, "done": false}));
+            store::set_run_act(tx.conn(), &run.id, Some(a))
+                .await
+                .map_err(db)?;
+        }
+        Err(EnqueueError::Mismatch(_)) => {}
+        Err(EnqueueError::Db(e)) => return Err(db(e)),
+    }
+    store::set_handback(tx.conn(), &run.id, &p.hb.value())
+        .await
+        .map_err(db)?;
+    store::note_run(tx.conn(), &run.id, None)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
+}
+
+/// The facts of a hand-back's closing event: the sizes, the times, the Tdarr jobs its steps ran
+/// in, the name the output went under, the name the manager gave the file, the group, the
+/// identity check's verdict, where a refused run keeps its output.
+fn closing(run: &Run, hb: &Handback, plan: Option<&Plan>, jobs: &[String]) -> Value {
+    let file = hb.imported().or(hb.placed.as_ref());
+    let naming = hb
+        .naming
+        .as_ref()
+        .or_else(|| plan.and_then(|p| p.output.naming.as_ref()));
+    let planned = naming
+        .map(|n| n.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| plan.and_then(|p| p.output.name.clone()));
+    let group = match naming {
+        Some(n) => n.group.clone(),
+        None => plan.and_then(|p| p.output.group.clone()),
+    };
+    json!({
+        "source_size": run.source_size,
+        "output_size": run.output_size,
+        "imported_size": file.and_then(|f| f["size"].as_i64()),
+        "planned_name": planned,
+        "imported_name": file.and_then(|f| f["name"].as_str().or(f["path"].as_str().map(file_name))),
+        "group": group,
+        "identity": hb.identity.as_ref().map(|i| i.verdict.clone()),
+        "kept": hb.kept,
+        "handed_at": run.handed_at,
+        "took": run.finished_at.map(|f| (f - run.created_at).num_seconds()),
+        "jobs": jobs,
+    })
+}
+
+/// Close a run that handed back, in the caller's transaction: imported or placed, its closing
+/// event, and the sweep told to remove its folder and Tdarr's record now.
+async fn close_in(
+    tx: &mut JournalTx,
+    run: &Run,
+    to: &str,
+    hb: &Handback,
+    plan: Option<&Plan>,
+) -> Result<(), sqlx::Error> {
+    if let Some(c) = store::move_run(tx.conn(), &run.id, &[HANDING_BACK], to, None).await? {
+        let jobs = store::run_jobs(tx.conn(), &run.id).await?;
+        tx.append_one(run_event(CLOSED, &c, "sync", closing(&c, hb, plan, &jobs)))
+            .await?;
+        store::sweep_soon(tx.conn(), &run.id).await?;
+    }
+    Ok(())
+}
+
+/// Refuse a run, in the caller's transaction: nothing imported, its folder kept with the output
+/// as a failed run's is (the sweep keeps it for the keep period), the closing event to the
+/// notification channels.
+async fn refused_in(
+    tx: &mut JournalTx,
+    run: &Run,
+    hb: &mut Handback,
+    plan: Option<&Plan>,
+    why: &str,
+) -> Result<(), sqlx::Error> {
+    if hb.kept.is_none() {
+        let output = hb.output.as_ref().and_then(|o| o["path"].as_str());
+        hb.kept = Some(json!({"folder": run.run_folder, "output": output}));
+    }
+    store::set_handback(tx.conn(), &run.id, &hb.value()).await?;
+    if let Some(r) = store::refuse_run(tx.conn(), &run.id, IDENTITY, why).await? {
+        let jobs = store::run_jobs(tx.conn(), &run.id).await?;
+        tx.append_one(run_event(CLOSED, &r, "sync", closing(&r, hb, plan, &jobs)))
+            .await?;
+    }
+    Ok(())
+}
+
+/// A run its identity check refused: nothing imported, the run refused with why, its folder with
+/// the output kept.
+async fn refuse(
+    deps: &RunsDeps,
+    run: &Run,
+    p: &mut Papers,
+    output: Option<&Path>,
+    why: &str,
+) -> Result<bool, String> {
+    p.hb.kept = Some(json!({
+        "folder": run.run_folder,
+        "output": output.map(|o| o.to_string_lossy().into_owned()),
+    }));
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    refused_in(&mut tx, run, &mut p.hb, Some(&p.plan), why)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
+}
+
+/// An output the node placed: in place or in a folder. The placed file on disk at its path with
+/// the output's size confirms it at once; the manager's own scan catches up. Else the hand-back
+/// fails for a retry (class `confirm`).
+async fn placed(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, String> {
+    let Some(placed) = p.result.get("placed").filter(|v| v.is_object()).cloned() else {
+        return fail(deps, run, &p.hb, CONFIRM, "Place not recorded").await;
+    };
+    let at = placed["path"].as_str().unwrap_or_default().to_string();
+    let size = p.result["output"]["size"].as_i64();
+    let path = PathBuf::from(&at);
+    let len = tokio::task::spawn_blocking(move || std::fs::metadata(&path).map(|m| m.len()))
+        .await
+        .map_err(|e| e.to_string())?;
+    match len {
+        Ok(l) if i64::try_from(l).ok() == size && size.is_some() => {}
+        Ok(_) => return fail(deps, run, &p.hb, CONFIRM, "Not placed").await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fail(deps, run, &p.hb, CONFIRM, "Not placed").await;
+        }
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "a placed output was not read");
+            let why = format!("Couldn't read {}", file_name(&at));
+            return fail(deps, run, &p.hb, CONFIRM, &why).await;
+        }
+    }
+    p.hb.placed = Some(json!({"path": at, "name": file_name(&at), "size": size, "by": "disk"}));
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    store::set_handback(tx.conn(), &run.id, &p.hb.value())
+        .await
+        .map_err(db)?;
+    close_in(&mut tx, run, PLACED, &p.hb, Some(&p.plan))
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
+}
+
+/// A run whose act's reads are over without an answer (a busy manager, or unseen): the act read
+/// once more, as each read reads it (an import's command, then the title's files). It settles when
+/// the output shows, the command failed, or it ran with nothing imported; its settlement moves the
+/// run.
+async fn read_again(deps: &RunsDeps, run: &Run, act_id: i64) -> Result<bool, String> {
+    let Some(act) = outbox::act(&deps.pool, act_id).await.map_err(db)? else {
+        return Ok(false);
+    };
+    if !ACTIONS.contains(&act.action.as_str())
+        || act.state != outbox::UNKNOWN
+        || act.request["run"].as_str() != Some(run.id.as_str())
+    {
+        return Ok(false);
+    }
+    deps.outbox()
+        .confirm(act.id, act.attempts, outbox::READS)
+        .await?;
+    let after = outbox::act(&deps.pool, act_id).await.map_err(db)?;
+    Ok(after.is_some_and(|a| a.state != outbox::UNKNOWN))
+}
+
+// Retry -----------------------------------------------------------------------------------------
+
+/// Hand a run whose hand-back failed back again, without a new encode: the identity check and the
+/// import again (`import`, `confirm`), or the profile change alone once the import was confirmed
+/// (`after`). Refused while the action it needs is read-only.
+pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs::RetryError> {
+    let papers = store::papers(&deps.pool, &run.id).await?;
+    let mut hb = Handback::of(papers.as_ref().and_then(|p| p.handback.as_ref()));
+    let frame = papers
+        .as_ref()
+        .and_then(|p| p.plan.as_ref())
+        .map(frame_of)
+        .unwrap_or(Value::Null);
+    let needs = match run.failure.as_deref() {
+        Some(AFTER) => Some(EDIT),
+        Some(IMPORT) => Some(IMPORT_FILE),
+        _ => None,
+    };
+    if let (Some(action), Some(ids)) = (needs, Ids::of(&frame))
+        && !deps.engines.access.allows(&ids.manager, action)
+    {
+        return Err(runs::Refused::ReadOnly(format!("Needs write access to {}", ids.name)).into());
+    }
+    match run.failure.as_deref() {
+        Some(AFTER) => hb.after = None,
+        _ => {
+            hb.import = None;
+            hb.identity = None;
+        }
+    }
+    hb.since = Some(Utc::now());
+    let mut tx = deps.journal.begin(&deps.pool).await?;
+    let again = match store::hand_back_again(tx.conn(), &run.id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return Err(
+                runs::Refused::NotNow("Only a failed run can be retried".to_string()).into(),
+            );
+        }
+        Err(e)
+            if e.as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|c| c == "23505") =>
+        {
+            return Err(runs::Refused::NotNow("The file has an open run".to_string()).into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    store::set_handback(tx.conn(), &run.id, &hb.value()).await?;
+    tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
+        .await?;
+    tx.commit().await?;
+    Ok(store::one(&deps.pool, &run.id).await?.unwrap_or(again))
+}
+
+// The acts' delivery --------------------------------------------------------------------------
+
+/// The hand-back's acts: the delivery of `import-file` and `edit`.
+pub struct HandbackActs {
+    pool: PgPool,
+    engines: Arc<EngineSet>,
+    /// The integrations' sync runs. Off, no act goes out.
+    sync: bool,
+}
+
+/// This outbox with the hand-back's acts.
+pub fn with(outbox: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
+    let delivery: Arc<dyn Deliver> = Arc::new(HandbackActs {
+        pool: pool.clone(),
+        engines: engines.clone(),
+        sync,
+    });
+    ACTIONS.iter().fold(outbox, |outbox, action| {
+        outbox.deliver(KIND, action, delivery.clone())
+    })
+}
+
+fn no(error: &str, class: &str) -> Delivered {
+    Delivered::No {
+        error: error.to_string(),
+        class: class.to_string(),
+        result: None,
+    }
+}
+
+/// The class of an act whose run or bounds no longer hold: nothing went out.
+pub const OUT_OF_BOUNDS: &str = "outside";
+
+impl HandbackActs {
+    /// The run an act names, held to its bounds: open, handing back, this act its own, no cancel
+    /// asked (a cancel asked sends nothing more).
+    async fn run_of(&self, act: &Act) -> Result<Run, Delivered> {
+        let id = act.request["run"].as_str().unwrap_or_default();
+        match store::one(&self.pool, id).await {
+            Ok(Some(r)) if r.controller && r.state == HANDING_BACK && r.act_id == Some(act.id) => {
+                if r.cancel_asked_at.is_some() {
+                    Err(no("Canceled", CANCELLED))
+                } else {
+                    Ok(r)
+                }
+            }
+            Ok(_) => Err(no("The run moved on", OUT_OF_BOUNDS)),
+            Err(e) => Err(no(&e.to_string(), "error")),
+        }
+    }
+
+    /// The identity check again, for an import on its way: the run's papers, the output as the
+    /// act names it. A verdict that no longer passes is recorded on the run's hand-back, for the
+    /// act's settlement.
+    async fn check_again(
+        &self,
+        engine: &Arc<dyn LibraryEngine>,
+        act: &Act,
+    ) -> Result<Identity, String> {
+        let run = act.request["run"].as_str().unwrap_or_default();
+        let Some(p) = store::papers(&self.pool, run).await.map_err(db)? else {
+            return Err("the run has no papers".to_string());
+        };
+        let frame = p.plan.as_ref().map(frame_of).unwrap_or(Value::Null);
+        let source = p
+            .run_json
+            .as_ref()
+            .and_then(|r| r.get("source"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let print = OutputPrint::of(&act.request);
+        let checked = identity(engine, &frame, &source, print.as_ref()).await?;
+        if !checked.passes() {
+            let mut hb = Handback::of(p.handback.as_ref());
+            hb.identity = Some(checked.clone());
+            let mut conn = self.pool.acquire().await.map_err(db)?;
+            store::set_handback(&mut conn, run, &hb.value())
+                .await
+                .map_err(db)?;
+        }
+        Ok(checked)
+    }
+
+    /// An import held to its bounds: one path in the run's folder under a queue root, the title
+    /// and the episodes of the run; the title's file still the run's source, checked right before
+    /// it goes. `None`: the output is the title's file already, nothing to send.
+    async fn import_call(
+        &self,
+        engine: &Arc<dyn LibraryEngine>,
+        act: &Act,
+    ) -> Result<Option<ManagerAct>, Delivered> {
+        let run = self.run_of(act).await?;
+        let r = &act.request;
+        let file = r["file"].clone();
+        let path = file["path"].as_str().unwrap_or_default();
+        let folder = run.run_folder.as_deref().unwrap_or_default();
+        let root = r["root"].as_str().unwrap_or_default();
+        if !lies_in(path, folder) || !lies_in(folder, root) {
+            return Err(no("Outside the run folder", OUT_OF_BOUNDS));
+        }
+        let plan = store::papers(&self.pool, &run.id)
+            .await
+            .map_err(|e| no(&e.to_string(), "error"))?
+            .and_then(|p| p.plan)
+            .unwrap_or(Value::Null);
+        let ids = Ids::of(&frame_of(&plan)).ok_or_else(|| no("No title", OUT_OF_BOUNDS))?;
+        let own = match ids.kind {
+            Kind::Movie => file["movieId"].as_i64() == Some(ids.title),
+            Kind::Episode => {
+                let mut sent: Vec<i64> = file["episodeIds"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                sent.sort_unstable();
+                let mut wanted = ids.episode_ids.clone();
+                wanted.sort_unstable();
+                file["seriesId"].as_i64() == Some(ids.title)
+                    && !sent.is_empty()
+                    && if wanted.is_empty() {
+                        sent.len() == ids.episodes.len()
+                    } else {
+                        sent == wanted
+                    }
+            }
+        };
+        if !own || act.integration != ids.manager {
+            return Err(no("Not the run's title", OUT_OF_BOUNDS));
+        }
+        let checked = self
+            .check_again(engine, act)
+            .await
+            .map_err(|e| no(&e, super::worker_acts::UNREACHABLE))?;
+        if checked.verdict == ALREADY {
+            return Ok(None);
+        }
+        if !checked.passes() {
+            return Err(no(&checked.detail, REFUSED));
+        }
+        let mode = match r["mode"].as_str() {
+            Some("copy") => ImportMode::Copy,
+            _ => ImportMode::Move,
+        };
+        Ok(Some(ManagerAct::ImportFile { file, mode }))
+    }
+
+    /// A movie's change held to its bounds: the movie's record read now, the profile set and, with
+    /// a root named, the folder moved under it; nothing else of the record differs.
+    async fn edit_call(
+        &self,
+        engine: &Arc<dyn LibraryEngine>,
+        act: &Act,
+    ) -> Result<Option<(ManagerAct, Value)>, Delivered> {
+        self.run_of(act).await?;
+        let r = &act.request;
+        let movie = r["movie"].as_i64().unwrap_or_default();
+        let profile = r["profile"].as_str().unwrap_or_default();
+        let unreachable = |e: EngineError| no(&e.to_string(), super::worker_acts::UNREACHABLE);
+        let profiles = engine
+            .profile_records()
+            .await
+            .map_err(unreachable)?
+            .unwrap_or_default();
+        let Some(pid) = profiles
+            .iter()
+            .find(|p| p["name"].as_str() == Some(profile))
+            .and_then(|p| p["id"].as_i64())
+        else {
+            return Err(no(&format!("No quality profile {profile}"), REFUSED));
+        };
+        let Some(record) = engine.movie_record(movie).await.map_err(unreachable)? else {
+            return Err(no("No such movie", REFUSED));
+        };
+        if record["id"].as_i64() != Some(movie) {
+            return Err(no("Not the run's movie", OUT_OF_BOUNDS));
+        }
+        let mut body = record.clone();
+        let mut changes = Map::new();
+        if record["qualityProfileId"].as_i64() != Some(pid) {
+            body["qualityProfileId"] = json!(pid);
+            changes.insert("qualityProfileId".to_string(), json!(pid));
+        }
+        let mut move_files = false;
+        if let Some(root) = r["root"].as_str().map(|s| s.trim_end_matches('/'))
+            && let Some(path) = record["path"].as_str()
+            && !lies_in(path, root)
+        {
+            let to = format!("{root}/{}", file_name(path.trim_end_matches('/')));
+            body["rootFolderPath"] = json!(root);
+            body["path"] = json!(to);
+            changes.insert("rootFolderPath".to_string(), json!(root));
+            changes.insert("path".to_string(), json!(to));
+            move_files = true;
+        }
+        // Nothing else of the record changes: the bound of section 13.
+        let allowed = [
+            "qualityProfileId",
+            "rootFolderPath",
+            "path",
+            "tags",
+            "monitored",
+        ];
+        let differs = record
+            .as_object()
+            .zip(body.as_object())
+            .is_none_or(|(a, b)| {
+                a.keys()
+                    .chain(b.keys())
+                    .any(|k| !allowed.contains(&k.as_str()) && a.get(k) != b.get(k))
+            });
+        if differs {
+            return Err(no(
+                "The change goes beyond the profile and folder",
+                OUT_OF_BOUNDS,
+            ));
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            ManagerAct::Edit {
+                movie,
+                record: body,
+                move_files,
+            },
+            json!({"changes": changes, "profile_id": pid, "move_files": move_files}),
+        )))
+    }
+
+    /// Did the import take place: the command first, then the title's files. Failed or
+    /// cancelled is the manager's no. Still queued, the title's file is held to the run's source
+    /// again (changed, the act fails and the run is refused); running, the manager is on it.
+    /// Otherwise a file of the title with the output's size and fingerprint confirms it; a
+    /// command that completed without it imported nothing, one the manager no longer knows is
+    /// absent. A file that cannot be read tells nothing yet.
+    async fn imported(
+        &self,
+        engine: &Arc<dyn LibraryEngine>,
+        act: &Act,
+    ) -> Result<Confirmation, String> {
+        let command = match act.result.as_ref().and_then(|r| r["command"].as_i64()) {
+            Some(id) => Some(engine.command(id).await.map_err(|e| e.to_string())?),
+            None => None,
+        };
+        if let Some(Some(c)) = &command {
+            if c.failed() || c.status == "cancelled" {
+                return Ok(Confirmation::Failed(
+                    c.message
+                        .clone()
+                        .unwrap_or_else(|| format!("Import {}", c.status)),
+                ));
+            }
+            if c.open() {
+                if c.status == "queued" {
+                    let checked = self.check_again(engine, act).await?;
+                    if checked.verdict == ALREADY {
+                        return Ok(Confirmation::Done(json!({"file": checked.file})));
+                    }
+                    if checked.refuses() {
+                        return Ok(Confirmation::Failed(checked.detail));
+                    }
+                }
+                return Ok(Confirmation::NotYet);
+            }
+        }
+        let Some(print) = OutputPrint::of(&act.request) else {
+            return Ok(Confirmation::NotYet);
+        };
+        let title = act.request["title"].as_i64().unwrap_or_default();
+        let records = engine
+            .file_records(title)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        match own_record(&records, &print).await {
+            Ok(Some(r)) => return Ok(Confirmation::Done(json!({"file": file_view(r)}))),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(act = act.id, error = %e, "an imported file was not read");
+                return Ok(Confirmation::NotYet);
+            }
+        }
+        Ok(match command {
+            Some(Some(c)) if c.completed() => Confirmation::Failed(
+                c.message
+                    .filter(|m| !m.trim().eq_ignore_ascii_case("completed"))
+                    .unwrap_or_else(|| "Nothing imported".to_string()),
+            ),
+            // Aborted, orphaned, or a command the manager no longer knows.
+            Some(_) => Confirmation::Absent,
+            None => Confirmation::NotYet,
+        })
+    }
+
+    /// The change took place: the movie's record holds the profile and the path asked.
+    async fn changed_movie(
+        &self,
+        engine: &Arc<dyn LibraryEngine>,
+        act: &Act,
+    ) -> Result<Confirmation, String> {
+        let movie = act.request["movie"].as_i64().unwrap_or_default();
+        let Some(record) = engine
+            .movie_record(movie)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(Confirmation::Absent);
+        };
+        let changes = act
+            .result
+            .as_ref()
+            .and_then(|r| r.get("changes"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let holds = changes
+            .as_object()
+            .is_none_or(|c| c.iter().all(|(k, v)| record.get(k) == Some(v)));
+        Ok(if holds {
+            Confirmation::Done(
+                json!({"profile": record["qualityProfileId"], "path": record["path"]}),
+            )
+        } else {
+            Confirmation::Absent
+        })
+    }
+}
+
+#[async_trait]
+impl Deliver for HandbackActs {
+    fn plan(&self, act: &Act) -> ActPlan {
+        if act.action == EDIT {
+            EDIT_PLAN
+        } else {
+            IMPORT_PLAN
+        }
+    }
+
+    fn held(&self, act: &Act) -> Option<Held> {
+        if !self.engines.access.allows(&act.integration, &act.action) {
+            return Some(Held::new("Read-only", ACCESS));
+        }
+        (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
+    }
+
+    async fn send(&self, act: &Act) -> Delivered {
+        let Some(engine) = self.engines.arr(&act.integration).cloned() else {
+            return no("Not configured", UNAVAILABLE);
+        };
+        let (call, extra) = if act.action == EDIT {
+            match self.edit_call(&engine, act).await {
+                Ok(Some((call, extra))) => (call, extra),
+                // Already on the profile and in the folder: the read finds it so.
+                Ok(None) => return Delivered::Answered(json!({"changes": {}, "sent": false})),
+                Err(stop) => return stop,
+            }
+        } else {
+            match self.import_call(&engine, act).await {
+                Ok(Some(call)) => (call, json!({})),
+                // The output is the title's file already: the read finds it so.
+                Ok(None) => return Delivered::Answered(json!({"sent": false})),
+                Err(stop) => return stop,
+            }
+        };
+        match engine.act(&call).await {
+            Ok(ManagerActed::Done { command }) => {
+                let mut answer = extra;
+                answer["command"] = json!(command);
+                Delivered::Answered(answer)
+            }
+            Ok(ManagerActed::NotOffered) => no("Not supported", super::worker_acts::NOT_OFFERED),
+            Ok(ManagerActed::Refused(words)) if words.trim().is_empty() => no("Refused", REFUSED),
+            Ok(ManagerActed::Refused(words)) => no(words.trim(), REFUSED),
+            Err(EngineError::Outbound(OutboundError::NotAllowed { .. })) => no("Read-only", ACCESS),
+            Err(e) if e.act_settled_no() => no(&e.to_string(), super::worker_acts::UNREACHABLE),
+            Err(_) => Delivered::Unknown {
+                error: NO_CLEAR_ANSWER.to_string(),
+                result: Some(extra),
+            },
+        }
+    }
+
+    async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
+        let Some(engine) = self.engines.arr(&act.integration).cloned() else {
+            return Err(format!("{} is not configured", act.integration));
+        };
+        if act.action == EDIT {
+            self.changed_movie(&engine, act).await
+        } else {
+            self.imported(&engine, act).await
+        }
+    }
+
+    fn words(&self, act: &Act) -> Map<String, Value> {
+        let r = &act.request;
+        let mut out = Map::new();
+        for key in [
+            "run",
+            "title_id",
+            "flow",
+            "flow_name",
+            "manager_name",
+            "profile",
+        ] {
+            if let Some(v) = r.get(key).filter(|v| !v.is_null()) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+        if let Some(n) = r["name"].as_str() {
+            out.insert("file".to_string(), json!(n));
+        }
+        out.insert("manager".to_string(), json!(act.integration));
+        out.insert("label".to_string(), json!(label(act)));
+        out
+    }
+
+    fn not_done(&self, act: &Act) -> String {
+        if act.action == EDIT {
+            "Not changed"
+        } else {
+            "Not imported"
+        }
+        .to_string()
+    }
+
+    async fn changed(&self, tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {
+        act_settled(tx, act).await
+    }
+}
+
+/// What an act does, as a label: `Import of <name>`, `Profile change to HD-1080p`.
+pub fn label(act: &Act) -> String {
+    let r = &act.request;
+    if act.action == EDIT {
+        format!(
+            "Profile change to {}",
+            r["profile"].as_str().unwrap_or("a profile")
+        )
+    } else {
+        format!("Import of {}", r["name"].as_str().unwrap_or("a file"))
+    }
+}
+
+/// A hand-back act settled, in the transaction that settles it: an import confirmed records the
+/// file and closes the run imported, or leaves the profile change to the next pass; a profile
+/// change confirmed closes it; an import failed because the title's file changed while it waited
+/// refuses the run; any other failure fails the run's hand-back for a retry. A cancel asked
+/// meanwhile closes the run canceled once its act settled, whatever the act's end: nothing more
+/// goes out.
+pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {
+    let Some(id) = act.request["run"].as_str() else {
+        return Ok(());
+    };
+    let Some(run) = store::run_for_update(tx.conn(), id).await? else {
+        return Ok(());
+    };
+    if !run.controller || run.act_id != Some(act.id) || run.state != HANDING_BACK {
+        return Ok(());
+    }
+    let confirmed = act.state == CONFIRMED;
+    if !(confirmed || matches!(act.state.as_str(), FAILED | CANCELLED)) {
+        return Ok(());
+    }
+    store::set_run_act(tx.conn(), id, None).await?;
+    let Some(p) = store::papers_in(tx.conn(), id).await? else {
+        return Ok(());
+    };
+    let mut hb = Handback::of(p.handback.as_ref());
+    let plan: Option<Plan> = p.plan.clone().and_then(|v| serde_json::from_value(v).ok());
+    if confirmed {
+        let found = act
+            .result
+            .as_ref()
+            .and_then(|r| r.get("confirmed"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if act.action == EDIT {
+            if let Some(a) = hb.after.as_mut() {
+                a["done"] = json!(true);
+                a["record"] = found;
+            }
+        } else if let Some(i) = hb.import.as_mut() {
+            i["file"] = found.get("file").cloned().unwrap_or(Value::Null);
+        } else {
+            hb.import = Some(json!({"act": act.id, "file": found.get("file")}));
+        }
+    }
+    store::set_handback(tx.conn(), id, &hb.value()).await?;
+    if run.cancel_asked_at.is_some() {
+        if let Some(c) =
+            store::move_run(tx.conn(), id, &[HANDING_BACK], RUN_CANCELLED, None).await?
+        {
+            let jobs = store::run_jobs(tx.conn(), id).await?;
+            tx.append_one(run_event(
+                CLOSED,
+                &c,
+                "sync",
+                closing(&c, &hb, plan.as_ref(), &jobs),
+            ))
+            .await?;
+            store::sweep_soon(tx.conn(), id).await?;
+        }
+        return Ok(());
+    }
+    if !confirmed {
+        // The title's file changed while the import waited: refused, nothing imported.
+        if act.action == IMPORT_FILE
+            && let Some(i) = hb.identity.clone().filter(Identity::refuses)
+        {
+            return refused_in(tx, &run, &mut hb, plan.as_ref(), &i.detail).await;
+        }
+        let class = if act.action == EDIT { AFTER } else { IMPORT };
+        let reason = outbox::reason(act.error_class.as_deref(), act.error.as_deref());
+        if let Some(f) = store::fail_run(tx.conn(), id, None, class, &reason).await? {
+            let jobs = store::run_jobs(tx.conn(), id).await?;
+            tx.append_one(run_event(
+                CLOSED,
+                &f,
+                "sync",
+                closing(&f, &hb, plan.as_ref(), &jobs),
+            ))
+            .await?;
+        }
+        return Ok(());
+    }
+    if act.action == EDIT {
+        return close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await;
+    }
+    // The import confirmed. The profile change after it is the next pass's: it reads the
+    // profile's root folder from the controller file.
+    let ids = Ids::of(&p.plan.as_ref().map(frame_of).unwrap_or(Value::Null));
+    let after = match (&plan, &ids) {
+        (Some(plan), Some(ids)) => after_profile(plan, ids).is_some(),
+        _ => false,
+    };
+    if after {
+        return Ok(());
+    }
+    close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_manager_s_records_and_parse_read_as_the_hand_back_needs_them() {
+        let rec = json!({"id": 9, "path": "/m/A (2001)/A (2001) [Bluray-1080p][Opus 5.1][HEVC]-SHH.mkv",
+            "relativePath": "A (2001) [Bluray-1080p][Opus 5.1][HEVC]-SHH.mkv", "size": 100});
+        assert_eq!(
+            file_view(&rec)["name"],
+            json!("A (2001) [Bluray-1080p][Opus 5.1][HEVC]-SHH.mkv")
+        );
+        assert_eq!(
+            OutputPrint::of(&json!({"size": 100, "fingerprint": "sha256:ab"})),
+            Some(OutputPrint {
+                size: 100,
+                fingerprint: "sha256:ab".to_string()
+            })
+        );
+        assert_eq!(OutputPrint::of(&json!({"size": 100})), None);
+        let refused = Identity {
+            verdict: SIZE_CHANGED.to_string(),
+            ..Identity::default()
+        };
+        let unread = Identity {
+            verdict: UNREADABLE.to_string(),
+            ..Identity::default()
+        };
+        assert!(refused.refuses() && !refused.passes());
+        assert!(!unread.refuses() && !unread.passes());
+        let frame = json!({"manager": {"integration": "sonarr", "type": "sonarr", "series": 7,
+            "season": 2, "episodes": [1], "episode_ids": [1797, 1798]}});
+        let ids = Ids::of(&frame).unwrap();
+        let ep = |id: i64, number: i32| ManagerEpisode {
+            id,
+            season: 2,
+            number,
+            has_file: true,
+            monitored: true,
+            file_id: Some(501),
+        };
+        // Sonarr's map of the source file, not the numbers its name lists.
+        assert!(ids.holds(&ep(1798, 2)) && !ids.holds(&ep(1799, 1)));
+        let old = Ids::of(
+            &json!({"manager": {"integration": "sonarr", "type": "sonarr",
+            "series": 7, "season": 2, "episodes": [1]}}),
+        )
+        .unwrap();
+        assert!(old.holds(&ep(1799, 1)) && !old.holds(&ep(1798, 2)));
+        assert_eq!(
+            file_for(Some("A (2001) [x]"), Path::new("/q/work/A.mkv")),
+            "A (2001) [x].mkv"
+        );
+        assert_eq!(file_for(None, Path::new("/q/work/A.mkv")), "A.mkv");
+        let parsed = parsed_of(
+            &json!({"movie": {"id": 4800}, "customFormatScore": 700,
+                    "customFormats": [{"id": 13, "name": "5.1 Surround"}],
+                    "languages": [{"id": 1, "name": "English"}],
+                    "parsedMovieInfo": {"quality": {"quality": {"id": 3}, "revision": {"version": 1}}}}),
+            Kind::Movie,
+            Some(4800),
+        );
+        assert_eq!((parsed.matched, parsed.score), (true, Some(700)));
+        assert_eq!(parsed.formats, ["5.1 Surround"]);
+        assert!(!unknown_languages(parsed.languages.as_ref()));
+        let other = parsed_of(
+            &json!({"movie": {"id": 1}, "customFormatScore": 700}),
+            Kind::Movie,
+            Some(4800),
+        );
+        assert_eq!((other.matched, other.score), (false, None));
+        assert!(unknown_languages(Some(
+            &json!([{"id": 0, "name": "Unknown"}])
+        )));
+    }
+}

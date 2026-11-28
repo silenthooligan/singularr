@@ -24,6 +24,7 @@ use std::fmt;
 pub mod compare;
 pub mod compile;
 mod condition;
+pub mod name;
 pub mod run;
 pub mod words;
 
@@ -1196,7 +1197,8 @@ impl To {
 }
 
 /// What follows a confirmed import: the movie's quality profile is set, and the movie is moved
-/// to the profile's root folder.
+/// to the profile's root folder (the controller file's `profile_roots`; the movie stays where it
+/// is when the file names none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct After {
@@ -2275,6 +2277,23 @@ pub fn template_tokens(template: &str) -> Result<Vec<&str>, String> {
     Ok(out)
 }
 
+/// A template's own text: what is left of it without its tokens.
+pub fn template_text(template: &str) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        match rest[open..].find('}') {
+            Some(close) => rest = &rest[open + close + 1..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn check_output(o: &Output) -> Result<(), FlowError> {
     if let Some(name) = &o.name {
         let templates = name.templates();
@@ -2288,6 +2307,12 @@ fn check_output(o: &Output) -> Result<(), FlowError> {
                 return Err(invalid("A name template is 1 to 120 characters."));
             }
             template_tokens(t).map_err(|why| invalid(format!("The name template: {why}.")))?;
+            // Its own text is in every name it makes: a name holds no folder and is not hidden.
+            if template_text(t).contains(['/', '\\']) || t.trim_start().starts_with('.') {
+                return Err(invalid(
+                    "A name template's text holds no `/` or `\\` and does not start with `.`.",
+                ));
+            }
         }
     }
     if o.group.len() > MOST_ITEMS || o.after.len() > MOST_ITEMS {

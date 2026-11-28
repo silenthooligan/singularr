@@ -950,6 +950,14 @@ pub fn summary(e: &Event, names: &Names) -> String {
                     let why = text(b, "detail").unwrap_or(file);
                     format!("Failed in {flow}: {why}")
                 }
+                (_, Some("refused")) => {
+                    let why = text(b, "detail").unwrap_or(file);
+                    format!("Refused in {flow}: {why}")
+                }
+                (_, Some("imported")) => match text(b, "imported_name") {
+                    Some(name) => format!("Imported from {flow}: {name}"),
+                    None => format!("Imported from {flow}: {file}"),
+                },
                 _ => format!("Finished {flow}: {file}"),
             }
         }

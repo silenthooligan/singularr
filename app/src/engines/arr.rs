@@ -8,12 +8,15 @@
 //! person's click: `/release?movieId=`, `?episodeId=` or `?seriesId=&seasonNumber=` (the
 //! interactive search, which asks every indexer), `/episode?seriesId=`, `/manualimport?downloadId=`.
 //!
-//! The acts ([`ACTIONS`], each in the one form [`calls`] declares, passed by `core::outbound`
-//! only while the integration's access is `act`): grab a release (`POST /release`), search
-//! (`POST /command` with a search command and its ids, nothing else), import a refused download
-//! as it is (`POST /command` with the manual import), remove a download from the queue
-//! (`DELETE /queue/{id}`). Never, whatever is asked: shutting down, restarting or restoring the
-//! manager, deleting or editing a movie, a series or a file, any setting or profile.
+//! The acts ([`RADARR_ACTIONS`], [`SONARR_ACTIONS`], each in the one form [`calls`] declares,
+//! passed by `core::outbound` only while the integration's access for it is `act`): grab a
+//! release (`POST /release`), search (`POST /command` with a search command and its ids, nothing
+//! else), import a refused download as it is (`POST /command` with the manual import), remove a
+//! download from the queue (`DELETE /queue/{id}`), import one processed file (`import-file`: the
+//! manual import of one path with the title's ids, the processing controller's hand-back), and on
+//! Radarr change a movie's profile, folder, tags or monitoring (`edit`: `PUT /movie/{id}` with
+//! `moveFiles`). Never, whatever is asked: shutting down, restarting or restoring the manager,
+//! deleting a movie, a series or a file, editing a series or a file, any setting or profile.
 //!
 //! The `/movie` and `/series` lists also give what a title is (overview, genres, runtime,
 //! certification, studio or network, rating, images, dates, and a show's seasons with their
@@ -219,6 +222,7 @@ impl ArrClient {
                     number: e.episode_number?,
                     has_file: e.has_file,
                     monitored: e.monitored,
+                    file_id: e.episode_file_id.filter(|id| *id > 0),
                 })
             })
             .collect())
@@ -266,6 +270,7 @@ impl ArrClient {
                 | ManagerAct::SearchSeason { .. }
                 | ManagerAct::SearchSeries { .. }
                 | ManagerAct::Import { .. }
+                | ManagerAct::ImportFile { .. }
         )
         .then(|| serde_json::from_slice::<Value>(&res.body).ok())
         .flatten()
@@ -291,6 +296,42 @@ impl ArrClient {
                 message: e.to_string(),
             })?;
         Ok(Some(manager_command(raw, id)))
+    }
+
+    /// The file records of a title as the manager writes them: a movie's (`/moviefile`), a
+    /// series' (`/episodefile`).
+    async fn file_records(&self, title: i64) -> Result<Vec<Value>, EngineError> {
+        let path = match self.arr_kind() {
+            ArrKind::Radarr => format!("/moviefile?movieId={title}"),
+            ArrKind::Sonarr => format!("/episodefile?seriesId={title}"),
+        };
+        self.get("file records", &path).await
+    }
+
+    /// The manager's parse of a name, as it writes it.
+    async fn parse_record(&self, name: &str) -> Result<Value, EngineError> {
+        self.get("parse", &format!("/parse?title={}", encode_component(name)))
+            .await
+    }
+
+    /// One movie's record as Radarr writes it. `None` for one it does not know: a 404.
+    async fn movie_record(&self, movie: i64) -> Result<Option<Value>, EngineError> {
+        let url = format!("{}/api/v3/movie/{movie}", self.base);
+        let res = self
+            .out
+            .send(OutRequest::get(&url).header("X-Api-Key", self.api_key.clone()))
+            .await?;
+        if res.status == 404 {
+            return Ok(None);
+        }
+        expect_ok(&url, &res)?;
+        serde_json::from_slice(&res.body)
+            .map(Some)
+            .map_err(|e| EngineError::Decode {
+                engine: self.engine.id.clone(),
+                what: "movie",
+                message: e.to_string(),
+            })
     }
 
     /// The commands the manager keeps now.
@@ -731,6 +772,8 @@ struct RawEpisode {
     last_search_time: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     episode_file: Option<RawFileQuality>,
+    #[serde(default, deserialize_with = "lenient")]
+    episode_file_id: Option<i64>,
 }
 
 /// A file record, read for its quality alone.
@@ -1135,6 +1178,8 @@ const RELEASE_PATH: &str = "/api/v3/release";
 const COMMAND_PATH: &str = "/api/v3/command";
 /// One item of the queue, by the manager's number of it.
 const QUEUE_ITEM_PATH: &str = "/api/v3/queue/{id}";
+/// One movie's record.
+const MOVIE_PATH: &str = "/api/v3/movie/{id}";
 /// The command that imports files as they are, whatever the manager's rules said of them.
 const MANUAL_IMPORT: &str = "ManualImport";
 /// The managers' import modes, in their words ([`ImportMode`]).
@@ -1167,9 +1212,9 @@ const NEVER: [&str; 12] = [
     "/api/v3/delayprofile/{id}",
     "/api/v3/delayprofile/reorder/{id}",
 ];
-/// Radarr's paths that delete or edit a movie or a movie's file.
-const NEVER_RADARR: [&str; 5] = [
-    "/api/v3/movie/{id}",
+/// Radarr's paths that delete or edit movies in bulk or a movie's file. A movie's own record
+/// (`/movie/{id}`) takes the declared `edit` alone: no other call but a GET passes there.
+const NEVER_RADARR: [&str; 4] = [
     "/api/v3/movie/editor",
     "/api/v3/moviefile/{id}",
     "/api/v3/moviefile/bulk",
@@ -1186,8 +1231,13 @@ const NEVER_SONARR: [&str; 6] = [
     "/api/v3/languageprofile/{id}",
 ];
 
-/// What Singularr can do to a manager beyond reading it, when the owner allows it.
-pub const ACTIONS: &[Action] = &[
+/// The action that imports one processed file into its title, and the one that changes a movie.
+pub const IMPORT_FILE: &str = "import-file";
+pub const EDIT: &str = "edit";
+
+/// What Singularr can do to Radarr beyond reading it, when the owner allows it. A new action
+/// starts read for an integration whose access was saved per action.
+pub const RADARR_ACTIONS: &[Action] = &[
     Action {
         id: "search",
         label: "Search for releases",
@@ -1204,7 +1254,44 @@ pub const ACTIONS: &[Action] = &[
         id: "remove",
         label: "Remove a download",
     },
+    Action {
+        id: IMPORT_FILE,
+        label: "Import a processed file",
+    },
+    Action {
+        id: EDIT,
+        label: "Change a movie's profile and folder",
+    },
 ];
+
+/// What Singularr can do to Sonarr beyond reading it: Radarr's actions but the movie's change.
+pub const SONARR_ACTIONS: &[Action] = &[
+    Action {
+        id: "search",
+        label: "Search for releases",
+    },
+    Action {
+        id: "grab",
+        label: "Grab a release",
+    },
+    Action {
+        id: "import",
+        label: "Import a refused download",
+    },
+    Action {
+        id: "remove",
+        label: "Remove a download",
+    },
+    Action {
+        id: IMPORT_FILE,
+        label: "Import a processed file",
+    },
+];
+
+/// The import modes of a processed file: moved or copied, never the manager's choice.
+const HANDBACK_MODES: [&str; 2] = ["move", "copy"];
+/// The most tags one movie's change sets.
+const TAGS_MAX: usize = 100;
 
 /// A search command by its name, with only these keys besides the name.
 fn search_command(name: &str, keys: &[&str]) -> BodyRule {
@@ -1254,7 +1341,37 @@ fn import_file_rule(kind: ArrKind) -> BodyRule {
         .whole("/indexerFlags")
 }
 
-/// The calls beyond GET the adapter makes, all of them acts ([`ACTIONS`]), each in its one
+/// The one file of a processed file's import: a path, the title's ids, the quality, the
+/// languages and the release group (none for an output without one), and no download (which a
+/// refused download's import always names).
+fn processed_file_rule(kind: ArrKind) -> BodyRule {
+    let rule = match kind {
+        ArrKind::Radarr => BodyRule::new()
+            .only(
+                "",
+                &["path", "movieId", "quality", "languages", "releaseGroup"],
+            )
+            .id("/movieId"),
+        ArrKind::Sonarr => BodyRule::new()
+            .only(
+                "",
+                &[
+                    "path",
+                    "seriesId",
+                    "episodeIds",
+                    "quality",
+                    "languages",
+                    "releaseGroup",
+                ],
+            )
+            .id("/seriesId")
+            .ids("/episodeIds", FILE_EPISODES_MAX),
+    };
+    rule.text("/path")
+        .only("/quality", &["quality", "revision"])
+}
+
+/// The calls beyond GET the adapter makes, all of them acts ([`RADARR_ACTIONS`]), each in its one
 /// form: a grab names a release by its guid and indexer and nothing else; a search is one of
 /// the manager's search commands with its ids and nothing else (Radarr `MoviesSearch`; Sonarr
 /// `EpisodeSearch`, `SeasonSearch`, `SeriesSearch`); an import is the manual import command
@@ -1283,6 +1400,12 @@ pub fn calls(kind: ArrKind) -> Calls {
         .one_of("/name", &[MANUAL_IMPORT])
         .one_of("/importMode", &MODES)
         .each("/files", IMPORT_MAX, import_file_rule(kind));
+    // A processed file: one file, moved or copied.
+    let import_file = BodyRule::new()
+        .only("", &["name", "files", "importMode"])
+        .one_of("/name", &[MANUAL_IMPORT])
+        .one_of("/importMode", &HANDBACK_MODES)
+        .each("/files", 1, processed_file_rule(kind));
     let calls = searches
         .into_iter()
         .fold(
@@ -1290,6 +1413,7 @@ pub fn calls(kind: ArrKind) -> Calls {
             |calls, rule| calls.act_with("search", Method::Post, COMMAND_PATH, rule),
         )
         .act_with("import", Method::Post, COMMAND_PATH, import)
+        .act_with(IMPORT_FILE, Method::Post, COMMAND_PATH, import_file)
         .act_query(
             "remove",
             Method::Delete,
@@ -1299,6 +1423,24 @@ pub fn calls(kind: ArrKind) -> Calls {
                 ("blocklist", QueryValue::OneOf(FLAGS)),
             ],
         );
+    // A movie's change: its whole record, with its id, profile, folder, tags and monitoring,
+    // and whether its files move. What may differ from the record read is held at the send.
+    let calls = match kind {
+        ArrKind::Radarr => calls.act_with_query(
+            EDIT,
+            Method::Put,
+            MOVIE_PATH,
+            BodyRule::new()
+                .id("/id")
+                .id("/qualityProfileId")
+                .text("/path")
+                .text("/rootFolderPath")
+                .flag("/monitored")
+                .scalars("/tags", TAGS_MAX),
+            &[("moveFiles", QueryValue::Flag)],
+        ),
+        ArrKind::Sonarr => calls,
+    };
     let titles: &[&str] = match kind {
         ArrKind::Radarr => &NEVER_RADARR,
         ArrKind::Sonarr => &NEVER_SONARR,
@@ -1346,8 +1488,8 @@ pub fn command_name(act: &ManagerAct) -> Option<&'static str> {
         ManagerAct::SearchEpisodes { .. } => Some("EpisodeSearch"),
         ManagerAct::SearchSeason { .. } => Some("SeasonSearch"),
         ManagerAct::SearchSeries { .. } => Some("SeriesSearch"),
-        ManagerAct::Import { .. } => Some(MANUAL_IMPORT),
-        ManagerAct::Grab { .. } | ManagerAct::Remove { .. } => None,
+        ManagerAct::Import { .. } | ManagerAct::ImportFile { .. } => Some(MANUAL_IMPORT),
+        ManagerAct::Grab { .. } | ManagerAct::Remove { .. } | ManagerAct::Edit { .. } => None,
     }
 }
 
@@ -1379,6 +1521,23 @@ fn act_call(kind: ArrKind, act: &ManagerAct) -> Option<(Method, String, Option<V
             "files": files.iter().map(|f| import_file_body(kind, f)).collect::<Vec<_>>(),
             "importMode": mode.as_str(),
         })),
+        (ManagerAct::ImportFile { file, mode }, _) => command(json!({
+            "name": MANUAL_IMPORT,
+            "files": [file],
+            "importMode": mode.as_str(),
+        })),
+        (
+            ManagerAct::Edit {
+                movie,
+                record,
+                move_files,
+            },
+            ArrKind::Radarr,
+        ) => Some((
+            Method::Put,
+            format!("/api/v3/movie/{movie}?moveFiles={move_files}"),
+            Some(record.clone()),
+        )),
         (
             ManagerAct::Remove {
                 queue_id,
@@ -1908,6 +2067,25 @@ impl LibraryEngine for Radarr {
     async fn act(&self, act: &ManagerAct) -> Result<ManagerActed, EngineError> {
         self.client.act(act).await
     }
+
+    async fn file_records(&self, title: i64) -> Result<Option<Vec<Value>>, EngineError> {
+        self.client.file_records(title).await.map(Some)
+    }
+
+    async fn parse_record(&self, name: &str) -> Result<Option<Value>, EngineError> {
+        self.client.parse_record(name).await.map(Some)
+    }
+
+    async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
+        self.client
+            .get("quality profiles", "/qualityprofile")
+            .await
+            .map(Some)
+    }
+
+    async fn movie_record(&self, movie: i64) -> Result<Option<Value>, EngineError> {
+        self.client.movie_record(movie).await
+    }
 }
 
 pub struct Sonarr(pub ArrClient);
@@ -2127,6 +2305,21 @@ impl LibraryEngine for Sonarr {
 
     async fn act(&self, act: &ManagerAct) -> Result<ManagerActed, EngineError> {
         self.0.act(act).await
+    }
+
+    async fn file_records(&self, title: i64) -> Result<Option<Vec<Value>>, EngineError> {
+        self.0.file_records(title).await.map(Some)
+    }
+
+    async fn parse_record(&self, name: &str) -> Result<Option<Value>, EngineError> {
+        self.0.parse_record(name).await.map(Some)
+    }
+
+    async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
+        self.0
+            .get("quality profiles", "/qualityprofile")
+            .await
+            .map(Some)
     }
 }
 
@@ -3148,7 +3341,7 @@ mod tests {
             let never = calls(kind).never;
             assert_eq!(
                 never.len(),
-                NEVER.len() + if kind == ArrKind::Radarr { 5 } else { 6 }
+                NEVER.len() + if kind == ArrKind::Radarr { 4 } else { 6 }
             );
             for declared in &never {
                 let path = declared.replace("{id}", "7").replace("{any}", "naming");
@@ -3194,6 +3387,113 @@ mod tests {
                     allow.check(Method::Get, &format!("{base}{path}")).is_ok(),
                     "{path}"
                 );
+            }
+        }
+    }
+
+    /// A processed file's import and a movie's change go in one form each and only with their
+    /// own access: one file with the title's ids, moved or copied; a movie's whole record with
+    /// `moveFiles`. Nothing but a GET and that change reaches a movie's record, and Sonarr takes
+    /// no movie's change.
+    #[test]
+    fn a_processed_file_and_a_movie_s_change_go_in_their_one_form() {
+        use crate::core::outbound::{Access, Class, OutboundError};
+        for kind in [ArrKind::Radarr, ArrKind::Sonarr] {
+            let (id, base) = base_of(kind);
+            let mut allow = Allowlist::default();
+            allow.allow_integration(id, base, calls(kind)).unwrap();
+            let switch = allow.switch(id).unwrap();
+            switch.set_actions([IMPORT_FILE, EDIT]);
+            let class = |method: Method, path: &str, body: &Value| {
+                allow
+                    .classify(method, &format!("{base}{path}"), &json_body(body))
+                    .map(|(_, _, c)| c)
+            };
+            let listed_not = |method: Method, path: &str, body: Value| {
+                let err = class(method, path, &body).unwrap_err();
+                assert!(
+                    matches!(err, OutboundError::NotListed { .. }),
+                    "{} {path} {body}: {err:?}",
+                    method.as_str()
+                );
+            };
+            let file = match kind {
+                ArrKind::Radarr => json!({"path": "/q/c/r1/work/A.mkv", "movieId": 1,
+                    "quality": {"quality": {"id": 3}, "revision": {"version": 1}},
+                    "languages": [{"id": 1, "name": "English"}], "releaseGroup": "SHH"}),
+                ArrKind::Sonarr => json!({"path": "/q/c/r1/work/A.mkv", "seriesId": 1,
+                    "episodeIds": [7, 8], "quality": {"quality": {"id": 3}}, "languages": [],
+                    "releaseGroup": "SHH"}),
+            };
+            let one = |file: &Value, mode: &str| json!({"name": "ManualImport", "files": [file], "importMode": mode});
+            for mode in ["copy", "move"] {
+                assert_eq!(
+                    class(Method::Post, COMMAND_PATH, &one(&file, mode)).unwrap(),
+                    Class::Act(IMPORT_FILE)
+                );
+            }
+            listed_not(Method::Post, COMMAND_PATH, one(&file, "auto"));
+            listed_not(
+                Method::Post,
+                COMMAND_PATH,
+                json!({"name": "ManualImport", "files": [file.clone(), file.clone()], "importMode": "copy"}),
+            );
+            let mut with_download = file.clone();
+            with_download["downloadId"] = json!("H");
+            listed_not(Method::Post, COMMAND_PATH, one(&with_download, "copy"));
+            for key in ["path", "quality"] {
+                let mut f = file.clone();
+                f.as_object_mut().unwrap().remove(key);
+                listed_not(Method::Post, COMMAND_PATH, one(&f, "copy"));
+            }
+            let record = json!({"id": 7, "title": "A", "qualityProfileId": 1, "path": "/m/A (2001)",
+                "rootFolderPath": "/m", "monitored": true, "tags": [3]});
+            let edit = "/api/v3/movie/7?moveFiles=true";
+            match kind {
+                ArrKind::Radarr => {
+                    assert_eq!(class(Method::Put, edit, &record).unwrap(), Class::Act(EDIT));
+                    assert_eq!(
+                        class(Method::Put, "/api/v3/movie/7?moveFiles=false", &record).unwrap(),
+                        Class::Act(EDIT)
+                    );
+                    for (path, body) in [
+                        ("/api/v3/movie/7", record.clone()),
+                        ("/api/v3/movie/7?moveFiles=yes", record.clone()),
+                        (
+                            "/api/v3/movie/7?moveFiles=true&deleteFiles=true",
+                            record.clone(),
+                        ),
+                        (edit, json!({"id": 7, "qualityProfileId": 1})),
+                        (edit, json!([record.clone()])),
+                    ] {
+                        listed_not(Method::Put, path, body);
+                    }
+                }
+                ArrKind::Sonarr => listed_not(Method::Put, edit, record.clone()),
+            }
+            // A movie's record takes a GET, and no removal.
+            assert_eq!(
+                allow
+                    .classify(Method::Get, &format!("{base}/api/v3/movie/7"), &Body::None)
+                    .map(|(_, _, c)| c)
+                    .unwrap(),
+                Class::Read
+            );
+            let err = allow
+                .check_call(
+                    Method::Delete,
+                    &format!("{base}/api/v3/movie/7?deleteFiles=true"),
+                    &Body::None,
+                )
+                .unwrap_err();
+            assert!(matches!(err, OutboundError::NotListed { .. }), "{err:?}");
+            // Each with its own access: read, its form is refused.
+            switch.set(Access::Read);
+            let err = class(Method::Post, COMMAND_PATH, &one(&file, "copy")).unwrap_err();
+            assert!(matches!(err, OutboundError::NotAllowed { .. }), "{err:?}");
+            if kind == ArrKind::Radarr {
+                let err = class(Method::Put, edit, &record).unwrap_err();
+                assert!(matches!(err, OutboundError::NotAllowed { .. }), "{err:?}");
             }
         }
     }
@@ -3479,7 +3779,7 @@ mod tests {
             &format!("{BASE_SONARR}/api/v3/episode"),
             200,
             r#"[{"id": 16846, "seriesId": 513, "seasonNumber": 2, "episodeNumber": 1, "hasFile": false, "monitored": true},
-                {"id": 16847, "seriesId": 513, "seasonNumber": 2, "episodeNumber": 2, "hasFile": true, "monitored": true},
+                {"id": 16847, "seriesId": 513, "seasonNumber": 2, "episodeNumber": 2, "hasFile": true, "monitored": true, "episodeFileId": 901},
                 {"seriesId": 513, "seasonNumber": 2, "episodeNumber": 3}]"#,
         );
         let (sonarr, _) = acting(ArrKind::Sonarr, recorded.clone());
@@ -3492,14 +3792,16 @@ mod tests {
                     season: 2,
                     number: 1,
                     has_file: false,
-                    monitored: true
+                    monitored: true,
+                    file_id: None,
                 },
                 ManagerEpisode {
                     id: 16847,
                     season: 2,
                     number: 2,
                     has_file: true,
-                    monitored: true
+                    monitored: true,
+                    file_id: Some(901),
                 },
             ]
         );

@@ -253,6 +253,8 @@ pub struct ManagerEpisode {
     pub number: i32,
     pub has_file: bool,
     pub monitored: bool,
+    /// The file that holds it, by the manager's id.
+    pub file_id: Option<i64>,
 }
 
 /// The manager's queue entry of one download, as it answers now.
@@ -346,6 +348,17 @@ pub enum ManagerAct {
     /// Take a download out of the queue and the download client, and with `blocklist` keep
     /// its release from being grabbed again.
     Remove { queue_id: i64, blocklist: bool },
+    /// Import one processed file into its title (the processing controller's hand-back): the
+    /// manual import of one path with the title's ids, its quality, languages and release group,
+    /// as the manager takes one file of a manual import (`file`), moved or copied.
+    ImportFile { file: Value, mode: ImportMode },
+    /// Change a movie: its record as the manager holds it with the changes laid over it, and
+    /// whether the manager moves its files to the record's path.
+    Edit {
+        movie: i64,
+        record: Value,
+        move_files: bool,
+    },
 }
 
 impl ManagerAct {
@@ -359,6 +372,8 @@ impl ManagerAct {
             | ManagerAct::SearchSeries { .. } => "search",
             ManagerAct::Import { .. } => "import",
             ManagerAct::Remove { .. } => "remove",
+            ManagerAct::ImportFile { .. } => "import-file",
+            ManagerAct::Edit { .. } => "edit",
         }
     }
 }
@@ -502,6 +517,27 @@ pub trait LibraryEngine: Send + Sync {
     /// that confirms an import.
     async fn title_files(&self, _engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
         Ok(Vec::new())
+    }
+    /// The file records of a title as the manager writes them, read now (`/moviefile?movieId=`,
+    /// `/episodefile?seriesId=`): each with its path, size, names, quality, languages, custom
+    /// formats and score. `None`: not offered.
+    async fn file_records(&self, _engine_title_id: i64) -> Result<Option<Vec<Value>>, EngineError> {
+        Ok(None)
+    }
+    /// The manager's parse of a name as it writes it (`/parse?title=`): the title it matched, its
+    /// custom formats and score under that title's profile, its quality and languages. `None`: not
+    /// offered.
+    async fn parse_record(&self, _name: &str) -> Result<Option<Value>, EngineError> {
+        Ok(None)
+    }
+    /// The quality profiles as the manager writes them (`/qualityprofile`). `None`: not offered.
+    async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
+        Ok(None)
+    }
+    /// One movie's record as the manager writes it (`/movie/{id}`). `None`: not offered, or no
+    /// such movie.
+    async fn movie_record(&self, _movie: i64) -> Result<Option<Value>, EngineError> {
+        Ok(None)
     }
 }
 

@@ -10,14 +10,16 @@
 //! a bridge's flows, an act of the outbox (`sends`), when the owner or a rule asks for it. The
 //! owner changes a worker, an act of the outbox too (`worker_acts`), and the processing
 //! controller writes its own flows and libraries into the worker the same way
-//! (`controller_acts`, `controller`). Each is done while the integration's access for it is
-//! `act`. The words for a service's flows and triggers are its adapter's. So is the tag that
+//! (`controller_acts`, `controller`), and hands a run's output back through the title's manager
+//! (`handback`). Each is done while the integration's access for it is `act`. The words for a
+//! service's flows and triggers are its adapter's. So is the tag that
 //! keeps a title away from it: this module knows the states of a run and nothing of any one
 //! service.
 
 pub mod controller;
 pub mod controller_acts;
 pub mod flows;
+pub mod handback;
 pub mod model;
 pub mod rules;
 pub mod runs;
