@@ -1,10 +1,13 @@
-/* Processing: the processing services on one page. Runs (as Activity shows them), Flows (each
-   worker flow as a card: what it does, its steps, the libraries that run it, what it did), Worker
+/* Processing: the processing services on one page. Runs (as Activity shows them), Flows (the
+   processing controller's flows as one table, each opening its page: what it applies to, its steps
+   as cards with their settings, its output, the flow in Tdarr, the parity with the worker flows it
+   replaces, its versions; below the table each worker flow as a card), Worker
    (nodes with their limits, what each worker is on, the queue, the server's resources and
    history), Libraries (each with its folder, its flow and folder watching) and Rules (Singularr's
    own processing rules, each with its log). A control that changes a service is drawn as one
    that cannot act until the service has write access; rules are Singularr's own and save for real.
-   Records: GET /api/v1/processing, /processing/workers/{id}, /processing/rules and their log. */
+   Records: GET /api/v1/processing, /processing/flows (and a flow's own, /tdarr, /parity and
+   /versions), /processing/workers/{id}, /processing/rules and their log. */
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
@@ -49,6 +52,37 @@
   };
   const conditionChips = (c, ws) => FIELDS.map(f => [f, get(c || {}, f)]).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length));
 
+  /* ------------------------------------------------- the controller's flows */
+  /* Tdarr's state of a flow, in the status words: not written there, written as it is, changed there since. */
+  const TDARR = { notApplied: ['Missing', 'mute'], applied: ['Available', 'ok'], changed: ['Degraded', 'warn'] };
+  const tdarrState = s => { const w = TDARR[s] || [fmt.cap(s || ''), 'mute']; return html`<span class="mq-state" data-tone="${w[1]}"><span class="mq-dot"></span>${w[0]}</span>`; };
+  /* The labels of a setting's key: `clean.quality` is Clean, quality. */
+  const FIELD = {
+    codec: 'Codec', quality: 'Quality', cap: 'Cap', bit_depth: 'Bit depth', preset: 'Preset', scale: 'Scale', hdr: 'HDR',
+    dolby_vision: 'Dolby Vision', same_codec: 'Same codec', threshold_kbps: 'Threshold', default: 'Default track',
+    languages: 'Languages', bitrates: 'Bitrates', compat: 'Compatibility track', pass_target: 'Target passthrough',
+    never_above_source: 'Source bitrate limit', commentary: 'Commentary', lossless: 'Lossless', asr: 'Language by speech',
+    keep_text: 'Text subtitles', drop_bitmap: 'Image subtitle removal', flag_forced: 'Forced flag', retry_without: 'Fallback without subtitles',
+    health: 'Health check', tracks_agree: 'Track tolerance', video_coverage: 'Video coverage', size: 'Size', when: 'Condition',
+    then: 'Outcome', reason: 'Reason', group: 'Release group', to: 'Destination', import_mode: 'Import mode', after: 'Follow-up',
+    vmaf_pooled: 'VMAF pooled', vmaf_sample: 'VMAF sample', cambi_rise: 'CAMBI rise', ladder: 'Ladder', name: 'Name',
+    dolby_vision_profile: 'Dolby Vision profile', grainy_when: 'Grainy condition',
+  };
+  const PART = { video: 'Video', clean: 'Clean', grainy: 'Grainy', probe: 'Probe', audio: 'Audio', subtitles: 'Subtitles', verify: 'Verify', output: 'Output', check: 'Check', quality_search: 'Quality search' };
+  const fieldWord = k => FIELD[k] || fmt.cap(String(k).replace(/_/g, ' '));
+  const settingWord = key => { const i = key.indexOf('.'); return i < 0 ? fieldWord(key) : `${PART[key.slice(0, i)] || fmt.cap(key.slice(0, i))}, ${fieldWord(key.slice(i + 1)).toLowerCase()}`; };
+  const settings = list => MQ.kv((list || []).map(x => [settingWord(x.key), x.value]));
+  /* The records: live from /processing/flows, else the sample set (one sample flow stands for every flow). */
+  const flowsRecord = () => (MQ.live ? MQ.api('/processing/flows') : MQ.maybe('processing-flows.json'));
+  const flowRecord = (key, part, sample) => (MQ.live ? MQ.api(`/processing/flows/${encodeURIComponent(key)}${part}`) : MQ.maybe(sample));
+  const json = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
+  /* A read that failed: its line, and Retry. */
+  const again = what => MQ.empty(`Couldn't load ${what}`, '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-again>${icon('refresh', 'mq-icon--sm')}Retry</button>`);
+  /* The folder's files that are not in force: each by name, the cause in its tooltip (the owner's alone). */
+  const problems = list => (list || []).length
+    ? MQ.callout('Files not in force', html`${list.map(p => html`<span class="pr-problem"${raw(p.detail ? ` data-tip="${MQ.esc(p.detail)}"` : '')}>${p.file}: ${p.what}</span>`)}`, 'warn')
+    : '';
+
   /* A control that changes a service: live while its own action has write access on the service (the page's
      actions), else drawn as one that cannot act. */
   const may = (page, action) => (page?.actions || []).some(a => a.id === action && a.access === 'act');
@@ -60,6 +94,8 @@
   const failed = (r, what) => MQ.toast(r.data?.detail || what, 'bad');
   /* The tab shown now: a follow ends with the tab that asked. */
   let shownTab = null;
+  /* The flows tab follows the flow in the address once, for the page's life. */
+  let flowsHashBound = false;
   /* A change of a worker: `send` asks for it. One that outlasts the route's wait or got no clear answer is followed
      until its reads end (about 100 s), then answered as the route would. The answer counts while `el` and the tab
      that asked are shown, through the route's own wait and through the follow: null else: nothing is said of it. */
@@ -102,7 +138,9 @@
       }
 
       /* --------------------------------------------------------- flows */
-      function flows() {
+      /* The controller's flows as one table, and below it each flow a worker or a bridge runs today. A flow opens
+         as a state of this tab (#tab=flows&flow=<key>). */
+      function serviceCards() {
         const cards = workers.flatMap(w => (w.flows || []).map(f => {
           const libs = (w.libraries || []).filter(l => l.flow?.id === f.id);
           const done = libs.reduce((n, l) => n + (l.transcodes || 0), 0);
@@ -116,9 +154,129 @@
         const bridgeCards = (summary.flows || []).filter(f => bridges.some(b => b.id === f.service)).map(f => html`<article class="pr-card"><header><b>${f.label || f.id}</b><small>${bridges.find(b => b.id === f.service)?.name || f.service}</small></header><div>
           ${f.about ? html`<p class="pr-meta">${f.about}</p>` : ''}
           ${MQ.kv([['Runs', fmt.num(f.runs || 0)], ['Imported', fmt.num(f.imported || 0)], ['Saved', f.savedPercent != null ? `${Math.round(f.savedPercent)}%` : ''], ['Typical duration', f.medianSeconds != null ? P().span(f.medianSeconds) : ''], ['Tag', f.tag || '']])}</div></article>`);
-        view.innerHTML = String(html`${cards.length ? html`<section class="pr-section"><h3>Worker flows</h3><div class="pr-cards">${cards}</div></section>` : ''}
-          ${bridgeCards.length ? html`<section class="pr-section"><h3>Flows</h3><div class="pr-cards">${bridgeCards}</div></section>` : ''}
-          ${cards.length || bridgeCards.length ? '' : MQ.empty('No flows')}`);
+        return html`${cards.length ? html`<section class="pr-section"><h3>Worker flows</h3><div class="pr-cards">${cards}</div></section>` : ''}
+          ${bridgeCards.length ? html`<section class="pr-section"><h3>Service flows</h3><div class="pr-cards">${bridgeCards}</div></section>` : ''}`;
+      }
+
+      async function flows() {
+        const key = MQ.hash.get('flow');
+        if (key) { await flowPage(key); return; }
+        view.innerHTML = String(MQ.empty('Loading', '', 'refresh'));
+        const list = await flowsRecord();
+        if (MQ.hash.get('flow') || shownTab !== 'flows') return;
+        if (MQ.live && !list) {
+          view.innerHTML = String(again('flows'));
+          view.onclick = e => { if (e.target.closest('[data-again]')) flows(); };
+          return;
+        }
+        const rows = list?.flows || [];
+        const src = list?.source || {};
+        const saved = src.kind === 'saved';
+        const live = MQ.live && !!list;
+        const off = why => raw(` aria-disabled="true" data-tip="${MQ.esc(why)}"`);
+        view.innerHTML = String(html`<div class="mq-toolbar"><span class="pr-meta">${src.kind === 'file' ? MQ.join(['Flows folder', src.folder], ' ') : src.kind === 'saved' ? 'Saved flows' : ''}</span><span class="mq-spacer"></span>
+            <button type="button" class="mq-btn" data-import${live ? '' : off('Not available')}>Import</button>
+            <button type="button" class="mq-btn mq-btn--primary" data-add${live && saved ? '' : off(live ? 'Read-only' : 'Not available')}>${icon('plus', 'mq-icon--sm')}Add flow</button></div>
+          ${problems(src.problems)}
+          <div id="pr-flows"></div>
+          ${serviceCards()}`);
+        MQ.table($('#pr-flows', view), { id: 'pr-flows', rows, toolbar: 'mini', pageSize: 0, rowId: f => f.key, empty: { title: 'No flows' }, api: 'GET /api/v1/processing/flows',
+          columns: [
+            { key: 'name', label: 'Flow', always: true, render: f => html`<span class="mq-cell-two"><b>${f.name}</b><small class="mono">${f.key}</small></span>` },
+            { key: 'applies', label: 'Applies to', cls: 'c-dim' },
+            { key: 'steps', label: 'Steps', value: f => (f.steps || []).join(', '), render: f => (f.steps || []).join(' · '), cls: 'hide-md' },
+            { key: 'runs', label: 'Runs (30 d)', type: 'num', value: f => f.runs?.runs || 0 },
+            { key: 'saved', label: 'Size change', type: 'size', value: f => f.runs?.savedBytes || 0, cls: 'hide-md' },
+            { key: 'failed', label: 'Failures', type: 'num', value: f => f.runs?.failed || 0, cls: 'hide-md' },
+            { key: 'tdarr', label: 'Tdarr', render: f => tdarrState(f.tdarr) },
+          ], onRow: f => MQ.hash.set({ flow: f.key }) });
+        view.onclick = async e => {
+          const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
+          if (b.hasAttribute('data-add')) importFile('Add flow');
+          else if (b.hasAttribute('data-import')) {
+            if (saved) { importFile('Import'); return; }
+            const ask = MQ.dialog({ title: 'Import the flows folder?', body: html`<p>${src.folder || ''}</p>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Import</button>` });
+            $('[data-yes]', ask.el).addEventListener('click', async () => {
+              const r = await MQ.send('POST', '/processing/flows/import', {});
+              ask.close();
+              if (r.ok) { MQ.toast(`${MQ.plural((r.data.saved || []).length, 'flow')} imported`, 'ok'); flows(); } else failed(r, "Couldn't import");
+            });
+          }
+        };
+      }
+
+      /* A flow file to save as its flow's next version: pasted, or read from a file on this machine. */
+      function importFile(title) {
+        const dlg = MQ.dialog({ title, wide: true, body: html`<div class="pr-editor"><label>Flow file<textarea class="mq-input mono pr-toml" rows="16" data-file spellcheck="false"></textarea></label><input type="file" accept=".toml,text/plain" data-pick aria-label="Open file"></div>`,
+          foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-save>Save</button>` });
+        $('[data-pick]', dlg.el).addEventListener('change', async e => { const f = e.target.files?.[0]; if (f) $('[data-file]', dlg.el).value = await f.text(); });
+        $('[data-save]', dlg.el).addEventListener('click', async () => {
+          const r = await MQ.send('POST', '/processing/flows/import', { file: $('[data-file]', dlg.el).value });
+          if (r.ok) { dlg.close(); MQ.toast('Saved', 'ok'); const k = r.data.saved?.[0]?.key; if (k) MQ.hash.set({ flow: k }); else flows(); } else failed(r, "Couldn't save flow");
+        });
+      }
+
+      /* One flow: what it applies to, its steps, its output, Tdarr, the parity, its versions. */
+      async function flowPage(key) {
+        view.innerHTML = String(MQ.empty('Loading', '', 'refresh'));
+        const [f, tdarr, parity, versions] = await Promise.all([
+          flowRecord(key, '', 'processing-flow.json'),
+          flowRecord(key, '/tdarr', 'processing-flow-tdarr.json'),
+          flowRecord(key, '/parity', 'processing-flow-parity.json'),
+          flowRecord(key, '/versions', 'processing-flow-versions.json'),
+        ]);
+        if (MQ.hash.get('flow') !== key || shownTab !== 'flows') return;
+        if (!f) {
+          view.innerHTML = String(MQ.live ? again('flow') : MQ.empty('Not available', '', 'alert'));
+          view.onclick = e => { if (e.target.closest('[data-again]')) flowPage(key); };
+          return;
+        }
+        const card = s => html`<article class="pr-card"><header><b>${s.number}. ${s.label}</b>${s.smart ? html`<span class="mq-badge" data-tone="proc">Toolkit</span>` : ''}</header><div>
+          ${settings(s.settings)}
+          ${(s.variants || []).map(v => html`<div class="pr-variant"><small>${v.when}</small>${settings(v.settings)}</div>`)}</div></article>`;
+        const libs = tdarr?.live?.libraries || [];
+        const tdarrCard = tdarr ? html`<article class="pr-card"><header><b>Tdarr</b>${tdarrState(tdarr.state)}</header><div>
+          ${MQ.kv([['Worker', tdarr.worker?.name || ''], ['Flow', html`<code class="mq-proc-id">${tdarr.live?.id || ''}</code>`], ['Libraries', libs.length ? html`${libs.map(l => html`<code class="mq-proc-id">${l.id}</code> `)}` : ''], ['Version applied', tdarr.appliedVersion != null ? String(tdarr.appliedVersion) : ''], ['Written', tdarr.writtenError || '']])}
+          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-apply aria-disabled="true" data-tip="${tdarr.apply?.reason || 'Not available'}">Apply</button>
+            <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-written${tdarr.written ? '' : raw(' aria-disabled="true" data-tip="Not available"')}>Show JSON</button></div></div></article>` : '';
+        const replaced = tdarr?.replaces || [];
+        const compared = c => html`<tr${raw(c.same ? ' class="pr-same"' : '')}><td>${settingWord(c.key)}</td><td>${c.flow ?? html`<span class="faint">Not set</span>`}</td><td title="${c.node || ''}">${c.live ?? html`<span class="faint">Not set</span>`}</td><td class="pr-meta">${c.same ? '' : c.why || html`<span class="mq-badge" data-tone="warn">Missing</span>`}</td></tr>`;
+        const block = p => html`<details class="pr-parity"${raw(p.unexplained ? ' open' : '')}><summary><b>${p.library?.name || p.folder}</b> <span class="pr-meta">${MQ.join([p.flow?.name, p.kind, p.height], ' · ')}</span> <span class="mq-badge" data-tone="${p.unexplained ? 'warn' : p.differences ? 'info' : 'ok'}">${p.differences ? MQ.plural(p.differences, 'difference') : 'No differences'}</span></summary>
+          <table class="pr-parity-table"><thead><tr><th>Setting</th><th>Flow</th><th>Worker flow</th><th>Why</th></tr></thead><tbody>${[...p.settings.filter(c => !c.same), ...p.settings.filter(c => c.same)].map(compared)}</tbody></table></details>`;
+        view.innerHTML = String(html`<header class="pr-flow-head"><a class="mq-link" href="#tab=flows">${icon('chevron-left', 'mq-icon--sm')}Flows</a>
+            <h2>${f.name} <small class="mono">${f.key}</small></h2>
+            <span class="pr-meta">${MQ.join([f.version != null ? `version ${f.version}` : '', f.file, f.source], ' · ')}</span></header>
+          <section class="pr-section"><h3>Applies to</h3><p>${f.applies}</p></section>
+          <section class="pr-section"><h3>Steps</h3><div class="pr-cards">${(f.cards || []).map(card)}</div></section>
+          <section class="pr-section"><h3>Output</h3>${settings(f.output)}</section>
+          <section class="pr-section"><h3>Tdarr</h3><div class="pr-cards">${tdarrCard}</div>
+            ${replaced.length ? html`<div id="pr-replaced"></div>` : ''}</section>
+          <section class="pr-section"><h3>Parity <span class="mq-count">${fmt.num(parity?.differences || 0)}</span></h3>
+            ${!parity ? (MQ.live ? again('parity') : MQ.empty('Not available')) : parity.compared === false ? MQ.empty('No worker flows') : !parity.read ? MQ.empty('Worker not read') : (parity.libraries || []).length ? (parity.libraries || []).map(block) : MQ.empty('No worker libraries')}</section>
+          <section class="pr-section"><h3>History</h3><div id="pr-versions"></div></section>`);
+        if (replaced.length) MQ.table($('#pr-replaced', view), { id: 'pr-replaced', rows: replaced, toolbar: false, pageSize: 0, rowId: r => r.folder,
+          columns: [
+            { key: 'library', label: 'Replaces', always: true, value: r => r.library?.name || '', render: r => html`<span class="mq-cell-two"><b>${r.library?.name || html`<span class="faint">Not found</span>`}</b><small class="mono">${r.folder}</small></span>` },
+            { key: 'flow', label: 'Worker flow', value: r => r.flow?.name || '', cls: 'c-dim' },
+          ] });
+        MQ.table($('#pr-versions', view), { id: 'pr-versions', rows: versions?.versions || [], toolbar: false, pageSize: 25, rowId: v => String(v.version), sort: { key: 'version', dir: 'desc' }, empty: { title: 'No versions' },
+          columns: [
+            { key: 'version', label: 'Version', type: 'num', always: true },
+            { key: 'at', label: 'Saved', type: 'rel', cls: 'c-dim' },
+            { key: 'author', label: 'By', cls: 'c-dim' },
+            { key: 'stepsHash', label: 'Steps', render: v => html`<code class="mq-proc-id">${v.stepsHash}</code>`, cls: 'hide-md' },
+          ], onRow: v => MQ.drawer({ title: `${f.name}, version ${v.version}`, label: f.name, wide: true, body: json(v.flow), onClose: MQ.table.unmark }) });
+        view.onclick = e => {
+          const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
+          if (b.hasAttribute('data-again')) { flowPage(key); return; }
+          if (b.hasAttribute('data-written') && tdarr?.written) MQ.drawer({ title: 'Written JSON', label: f.name, wide: true, body: html`${json(tdarr.written)}${tdarr.live?.flow ? html`<h3>In Tdarr</h3>${json(tdarr.live.flow)}` : ''}` });
+        };
+      }
+      /* A flow opens and closes in the address: the tab follows its key. */
+      if (!flowsHashBound) {
+        flowsHashBound = true;
+        let lastFlow = MQ.hash.get('flow');
+        addEventListener('mq:hash', () => { const k = MQ.hash.get('flow'); if (k !== lastFlow) { lastFlow = k; if (shownTab === 'flows') flows(); } });
       }
 
       /* -------------------------------------------------------- worker */

@@ -13,6 +13,7 @@
 //! adapter's. So is the tag that keeps a title away from it: this module knows the states of a
 //! run and nothing of any one service.
 
+pub mod flows;
 pub mod model;
 pub mod rules;
 pub mod sends;

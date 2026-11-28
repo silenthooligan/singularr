@@ -155,6 +155,8 @@ IP geolocation by [DB-IP](https://db-ip.com), licensed under
 |---|---|---|
 | `SINGULARR_POLICY` | `/app/rules/policy.toml` | the policy file. A missing file falls back to the built-in policy with a warning. An invalid file stops the start |
 | `SINGULARR_POLICY_SOURCE` | `file` when `SINGULARR_POLICY` is set, else `saved` | the source of the policy in force: the file (read only in Rules, with Import) or the saved quality profiles and lists |
+| `SINGULARR_FLOWS` | unset | the folder that pins the processing flows: one file per flow, beside the controller's `_controller.toml` and the library template it names |
+| `SINGULARR_FLOWS_SOURCE` | `file` when `SINGULARR_FLOWS` is set, else `saved` | the source of the processing flows in force: the folder (read only, with Import) or the saved flows |
 | `SINGULARR_EDITIONS` | `/app/rules/editions.toml` | the list of editions |
 | `SINGULARR_MOVIE_ROOTS`, `SINGULARR_MOVIE_SCAN_SECS` | unset, 21600 | movie folders mounted read only at Radarr's paths. Singularr scans them for files Radarr does not track |
 

@@ -91,3 +91,7 @@ ssr = [
     "singularr-sdk/openapi",
     "singularr-sdk/sqlx",
 ]
+# The parity of the processing controller's flows with the processing bridge's own worker
+# flows: a reader of those flows' tools and their defaults, which only this repository holds.
+# Its image turns it on. A build without it has no worker flows to compare.
+bridge-parity = ["ssr"]

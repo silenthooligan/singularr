@@ -1,0 +1,1326 @@
+use super::compile::{self, Controller, Form, Root, Target};
+use super::words::{self, Setting};
+use super::*;
+use crate::policy::EvalContext;
+use crate::release::{VideoCodec, parse};
+use serde_json::json;
+
+/// The contract's example: today's HEVC conversion as a flow file (section 5), with release
+/// groups of no installation's own.
+const EXAMPLE: &str = r#"
+[flow]
+key = "convert-hevc"
+name = "Convert to HEVC"
+applies = { file = { not = { video_codec = ["H265"] } } }
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+cap = { of_source = 0.90 }
+dolby_vision = "copy"
+by_kind.episode.by_height = { "1080p" = { cap = { of_source = 0.90, max_kbps = 6000 } }, "2160p" = { cap = { of_source = 0.90, max_kbps = 16000 } } }
+
+[[step]]
+kind = "audio"
+default = "original"
+codec = "opus"
+pass_target = true
+never_above_source = true
+
+[[step]]
+kind = "subtitles"
+drop_bitmap = true
+retry_without = true
+
+[[step]]
+kind = "verify"
+health = "quick"
+tracks_agree = { share = 0.02 }
+video_coverage = 0.90
+
+[output]
+name = "{title} ({year}) {edition} [{quality}][{audio}][{video}]-{group}"
+group = ["GRP", "source", "ALT"]
+to = "manager"
+import_mode = "copy"
+"#;
+
+/// Every field a flow file has, set once.
+const EVERYTHING: &str = r#"
+[flow]
+key = "every-field"
+name = "Every field"
+applies = { file = { resolution = ["2160p"], not = { group = ["TOP"] } }, libraries = ["movies"], managers = ["radarr"], height = { min = 720, max = 2160 }, dolby_vision_profile = [7, 8], video_kbps = { min = 1000 }, bitrate_kbps = { max = 90000 }, container = ["mkv"], audio_languages = ["eng"], default_audio_language = ["jpn"] }
+managers = ["radarr", "sonarr"]
+roots = ["plex"]
+schedule = [{ days = ["sat", "sun"], from = 22, to = 6 }, { from = 1, to = 5 }]
+why = { "verify.tracks_agree" = "Seconds here" }
+
+[[step]]
+kind = "check"
+when = { dolby_vision_profile = [5] }
+then = "stop"
+reason = "Profile 5"
+
+[[step]]
+kind = "quality_search"
+vmaf_pooled = 95.0
+vmaf_sample = 93.5
+cambi_rise = 0.5
+ladder = { from = 18, to = 30, start = 23 }
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 22 }
+cap = { of_source = 0.8, max_kbps = 20000 }
+bit_depth = 10
+preset = "p7"
+scale = "1080p"
+hdr = "keep"
+dolby_vision = "drop_rpu"
+by_height."2160p" = { quality = { qp = 20 } }
+by_kind.movie = { preset = "p6", by_height = { "1080p" = { cap = { max_kbps = 9000 } } } }
+
+[[step]]
+kind = "audio"
+default = "keep"
+languages = { original_and = ["eng", "fra"] }
+codec = "opus"
+bitrates = { "2.0" = 160, "5.1" = 512 }
+compat = { codec = "ac3", channels = "5.1", kbps = 448 }
+pass_target = false
+never_above_source = true
+commentary = "keep"
+lossless = "drop"
+asr = false
+
+[[step]]
+kind = "subtitles"
+keep_text = ["eng"]
+drop_bitmap = true
+flag_forced = true
+retry_without = false
+
+[[step]]
+kind = "verify"
+health = "thorough"
+tracks_agree = 1.5
+video_coverage = 0.95
+size = { min_share = 0.1, max_share = 1.2 }
+
+[output]
+name = { movie = "{title} ({year})-{group}", episode = "{title} S{season}E{episode}-{group}" }
+group = [{ group = "TOP", when = { file = { source = ["Remux"] }, bitrate_kbps = { min = 15000 } } }, "GRP", "source", "ALT"]
+to = "manager"
+after = [{ profile = "HD-1080p" }]
+import_mode = "copy"
+
+[[replaces]]
+folder = "/srv/queue/movies-1080p"
+kind = "movie"
+height = "1080p"
+why = { "video.quality" = "Decided on 27 Nov" }
+"#;
+
+/// A probe that picks one of two encodes, and a name that takes the grainy one with no probe.
+const PROBE: &str = r#"
+[flow]
+key = "master"
+name = "Master"
+
+[[step]]
+kind = "choose_by_probe"
+probe = { codec = "hevc", quality = { cq = 20 } }
+threshold_kbps = 10000
+grainy_when = { file = { name = "grain" } }
+
+[step.clean]
+codec = "hevc"
+quality = { qp = 20 }
+by_height."1080p" = { quality = { cq = 20 }, cap = { max_kbps = 14000 } }
+
+[step.grainy]
+codec = "hevc"
+quality = { qp = 20 }
+by_height."1080p" = { quality = { vbr_kbps = 10000, peak_kbps = 14000 } }
+
+[[step]]
+kind = "verify"
+health = "quick"
+
+[output]
+group = ["GRP"]
+to = "manager"
+"#;
+
+fn example() -> Flow {
+    Flow::from_toml(EXAMPLE).expect("the example reads")
+}
+
+/// The installation's queue roots: the first holds two folders already.
+fn roots() -> Vec<Root> {
+    vec![
+        Root {
+            id: "plex".to_string(),
+            path: "/srv/media/queue".to_string(),
+            cache: "/srv/media/transcode".to_string(),
+            reserved: vec!["movies".to_string(), "shows".to_string()],
+        },
+        Root {
+            id: "jellyfin".to_string(),
+            path: "/srv/lib/queue/".to_string(),
+            cache: "/srv/lib/transcode".to_string(),
+            reserved: Vec::new(),
+        },
+    ]
+}
+
+fn with_toolkit(roots: &[Root]) -> Installation<'_> {
+    Installation {
+        toolkit: true,
+        roots,
+        folder_libraries: &[],
+    }
+}
+
+fn refused(flow: &Flow, at: &Installation<'_>) -> Option<Refusal> {
+    match flow.check(at) {
+        Err(FlowError::Refused(r)) => Some(r),
+        _ => None,
+    }
+}
+
+fn invalid_text(flow: &Flow) -> String {
+    let r = roots();
+    match flow.check(&with_toolkit(&r)) {
+        Err(FlowError::Invalid(why)) => why,
+        other => panic!("not refused as invalid: {other:?}"),
+    }
+}
+
+#[test]
+fn the_contract_s_example_reads_and_every_flow_writes_back_as_it_was() {
+    let flow = example();
+    assert_eq!(flow.key, "convert-hevc");
+    assert_eq!(flow.steps.len(), 4);
+    assert_eq!(
+        flow.output.group,
+        vec![
+            Group::Fixed("GRP".to_string()),
+            Group::Source,
+            Group::Fixed("ALT".to_string())
+        ]
+    );
+    assert_eq!(
+        flow.verify().unwrap().tracks_agree,
+        Some(Tolerance::Share(0.02))
+    );
+    for text in [EXAMPLE, EVERYTHING, PROBE] {
+        let flow = Flow::from_toml(text).expect("reads");
+        let written = flow.to_toml().expect("writes");
+        assert_eq!(
+            Flow::from_toml(&written).expect("reads back"),
+            flow,
+            "{written}"
+        );
+        let json = serde_json::to_value(&flow).unwrap();
+        assert_eq!(Flow::from_json(json).unwrap(), flow);
+    }
+    let every = Flow::from_toml(EVERYTHING).unwrap();
+    assert_eq!(
+        every.steps.iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        vec![
+            StepKind::Check,
+            StepKind::QualitySearch,
+            StepKind::Video,
+            StepKind::Audio,
+            StepKind::Subtitles,
+            StepKind::Verify
+        ]
+    );
+    assert_eq!(every.replaces[0].why["video.quality"], "Decided on 27 Nov");
+    assert_eq!(every.why["verify.tracks_agree"], "Seconds here");
+    assert_eq!(
+        every.verify().unwrap().tracks_agree,
+        Some(Tolerance::Seconds(1.5))
+    );
+    let Step::Video(v) = &every.steps[2] else {
+        panic!("a video step");
+    };
+    assert_eq!(v.bit_depth, Some(BitDepth::Ten));
+    let probe = Flow::from_toml(PROBE).unwrap();
+    let Step::ChooseByProbe(p) = &probe.steps[0] else {
+        panic!("a probe step");
+    };
+    assert_eq!(
+        p.grainy_when.as_ref().and_then(|c| c.file.name.as_deref()),
+        Some("grain")
+    );
+    // The flow language is strict: a field it does not know is refused, a step of no known kind
+    // too.
+    for wrong in [
+        EXAMPLE.replace("cq = 23", "crf = 23"),
+        EXAMPLE.replace("kind = \"audio\"", "kind = \"sound\""),
+        EXAMPLE.replace("to = \"manager\"", "to = \"manager\"\nbitrate = 1"),
+        EXAMPLE.replace("health = \"quick\"", "health = \"fast\""),
+        EXAMPLE.replace("{ share = 0.02 }", "{ part = 0.02 }"),
+    ] {
+        assert!(
+            matches!(Flow::from_toml(&wrong), Err(FlowError::Read(_))),
+            "{wrong}"
+        );
+    }
+    // Bit depth reads as a word or a number.
+    for (text, want) in [
+        ("\"source\"", BitDepth::Source),
+        ("10", BitDepth::Ten),
+        ("\"10\"", BitDepth::Ten),
+    ] {
+        let flow = Flow::from_toml(&EXAMPLE.replace(
+            "quality = { cq = 23 }",
+            &format!("quality = {{ cq = 23 }}\nbit_depth = {text}"),
+        ))
+        .unwrap();
+        let Step::Video(v) = &flow.steps[0] else {
+            panic!("a video step");
+        };
+        assert_eq!(v.bit_depth, Some(want));
+    }
+    assert!(Flow::from_toml(&EXAMPLE.replace("cq = 23 }", "cq = 23 }\nbit_depth = 8")).is_err());
+    // Seconds read as a whole number too.
+    let whole = Flow::from_toml(&EXAMPLE.replace("{ share = 0.02 }", "2")).unwrap();
+    assert_eq!(
+        whole.verify().unwrap().tracks_agree,
+        Some(Tolerance::Seconds(2.0))
+    );
+}
+
+#[test]
+fn the_example_and_every_field_pass_the_checks_at_save() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    assert_eq!(example().check(&at), Ok(()));
+    assert_eq!(Flow::from_toml(EVERYTHING).unwrap().check(&at), Ok(()));
+    assert_eq!(Flow::from_toml(PROBE).unwrap().check(&at), Ok(()));
+}
+
+#[test]
+fn a_smart_step_is_refused_where_no_node_runs_the_toolkit() {
+    let r = roots();
+    let stock = Installation {
+        toolkit: false,
+        roots: &r,
+        folder_libraries: &[],
+    };
+    // The example's video caps by the source: a toolkit step.
+    assert_eq!(
+        refused(&example(), &stock),
+        Some(Refusal::SmartWithoutToolkit {
+            step: 1,
+            kind: StepKind::Video
+        })
+    );
+    // A flow of basic steps alone passes on a stock Tdarr: a check, video at one quality, audio
+    // in one codec, image subtitles dropped, the health check.
+    let basic = Flow {
+        steps: vec![
+            Step::Check(Box::new(Check {
+                when: Condition {
+                    dolby_vision_profile: vec![5],
+                    ..Condition::default()
+                },
+                then: Then::Stop,
+                reason: "Profile 5".to_string(),
+            })),
+            Step::Video(Video {
+                codec: Some(Codec::Hevc),
+                quality: Some(Quality {
+                    cq: Some(23),
+                    ..Quality::default()
+                }),
+                cap: Some(Cap {
+                    of_source: None,
+                    max_kbps: Some(8000),
+                }),
+                ..Video::default()
+            }),
+            Step::Audio(Audio {
+                codec: Some(AudioCodec::Opus),
+                ..Audio::default()
+            }),
+            Step::Subtitles(Subtitles {
+                drop_bitmap: Some(true),
+                ..Subtitles::default()
+            }),
+            Step::Verify(Verify {
+                health: Some(Health::Quick),
+                ..Verify::default()
+            }),
+        ],
+        ..example()
+    };
+    assert_eq!(basic.check(&stock), Ok(()));
+    // Each smart setting makes its step a toolkit step.
+    let smart = [
+        Step::ChooseByProbe(Box::new(ChooseByProbe {
+            probe: Video {
+                codec: Some(Codec::Hevc),
+                quality: Some(Quality {
+                    cq: Some(20),
+                    ..Quality::default()
+                }),
+                ..Video::default()
+            },
+            threshold_kbps: 10000,
+            clean: Video {
+                codec: Some(Codec::Hevc),
+                ..Video::default()
+            },
+            grainy: Video {
+                codec: Some(Codec::Hevc),
+                ..Video::default()
+            },
+            grainy_when: None,
+        })),
+        Step::Audio(Audio {
+            codec: Some(AudioCodec::Opus),
+            compat: Some(Compat {
+                codec: CompatCodec::Eac3,
+                channels: "5.1".to_string(),
+                kbps: 640,
+            }),
+            ..Audio::default()
+        }),
+        Step::Subtitles(Subtitles {
+            flag_forced: Some(true),
+            ..Subtitles::default()
+        }),
+        Step::Verify(Verify {
+            tracks_agree: Some(Tolerance::Seconds(0.5)),
+            ..Verify::default()
+        }),
+    ];
+    for step in smart {
+        let kind = step.kind();
+        let mut flow = basic.clone();
+        flow.steps
+            .retain(|s| s.kind() != kind && s.kind() != StepKind::Video);
+        flow.steps.push(step);
+        // Verify follows every step that makes a part of the output.
+        if let Some(at) = flow.steps.iter().position(|s| s.kind() == StepKind::Verify)
+            && at + 1 < flow.steps.len()
+        {
+            let v = flow.steps.remove(at);
+            flow.steps.push(v);
+        }
+        let n = flow.steps.iter().position(|s| s.kind() == kind).unwrap() + 1;
+        assert_eq!(
+            refused(&flow, &stock),
+            Some(Refusal::SmartWithoutToolkit { step: n, kind }),
+            "{kind:?}"
+        );
+        assert_eq!(flow.check(&with_toolkit(&r)), Ok(()), "{kind:?}");
+    }
+}
+
+#[test]
+fn copied_video_cannot_be_scaled() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let mut flow = example();
+    flow.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Copy),
+        scale: Some(Scale::P1080),
+        ..Video::default()
+    });
+    assert_eq!(
+        refused(&flow, &at),
+        Some(Refusal::CopyWithScale { step: 1 })
+    );
+    // Also when the scale or the copy comes from a height's settings.
+    flow.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Copy),
+        by_height: Some(Box::new(ByHeight {
+            p2160: Some(Video {
+                scale: Some(Scale::P1080),
+                ..Video::default()
+            }),
+            ..ByHeight::default()
+        })),
+        ..Video::default()
+    });
+    assert_eq!(
+        refused(&flow, &at),
+        Some(Refusal::CopyWithScale { step: 1 })
+    );
+    flow.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Copy),
+        ..Video::default()
+    });
+    assert_eq!(flow.check(&at), Ok(()));
+}
+
+#[test]
+fn a_quality_search_cannot_sit_beside_dolby_vision_copied() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let mut flow = example();
+    flow.steps.insert(
+        0,
+        Step::QualitySearch(QualitySearch {
+            vmaf_pooled: Some(95.0),
+            ..QualitySearch::default()
+        }),
+    );
+    // The example copies Dolby Vision.
+    assert_eq!(
+        refused(&flow, &at),
+        Some(Refusal::QualitySearchWithDolbyVisionCopy { step: 1 })
+    );
+    let Step::Video(v) = &mut flow.steps[1] else {
+        panic!("a video step");
+    };
+    v.dolby_vision = Some(DolbyVision::DropRpu);
+    assert_eq!(flow.check(&at), Ok(()));
+}
+
+#[test]
+fn a_flow_that_serves_a_folder_library_cannot_import_through_a_manager() {
+    let r = roots();
+    let folders = vec!["misc".to_string()];
+    let at = Installation {
+        toolkit: true,
+        roots: &r,
+        folder_libraries: &folders,
+    };
+    // It takes no manager's files.
+    let mut flow = example();
+    flow.managers = Some(Vec::new());
+    assert_eq!(refused(&flow, &at), Some(Refusal::ManagerForFolderLibrary));
+    // It names a folder library.
+    let mut flow = example();
+    flow.applies.libraries = vec!["misc".to_string()];
+    assert_eq!(refused(&flow, &at), Some(Refusal::ManagerForFolderLibrary));
+    // In place, it may.
+    flow.output.to = To::InPlace;
+    flow.output.group = Vec::new();
+    flow.output.import_mode = None;
+    assert_eq!(flow.check(&at), Ok(()));
+    // A library of a manager is no folder library.
+    let mut flow = example();
+    flow.applies.libraries = vec!["movies".to_string()];
+    assert_eq!(flow.check(&at), Ok(()));
+}
+
+#[test]
+fn a_key_names_no_folder_a_queue_root_it_serves_holds_already() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let mut flow = example();
+    flow.key = "movies".to_string();
+    let why = invalid_text(&flow);
+    assert!(why.contains("holds already"), "{why}");
+    // A flow that serves another root alone may take the name.
+    flow.roots = Some(vec!["jellyfin".to_string()]);
+    assert_eq!(flow.check(&at), Ok(()));
+}
+
+#[test]
+fn fields_out_of_their_range_are_refused_with_their_name() {
+    let base = example();
+    let mut cases: Vec<(Flow, &str)> = Vec::new();
+    let mut f = base.clone();
+    f.key = "Convert HEVC".to_string();
+    cases.push((f, "`key`"));
+    let mut f = base.clone();
+    f.name = " ".to_string();
+    cases.push((f, "`name`"));
+    let mut f = base.clone();
+    f.steps.clear();
+    cases.push((f, "1 to 32 steps"));
+    let mut f = base.clone();
+    f.roots = Some(vec!["nas".to_string()]);
+    cases.push((f, "not a queue root"));
+    let mut f = base.clone();
+    f.managers = Some((0..65).map(|i| format!("radarr{i}")).collect());
+    cases.push((f, "`managers`"));
+    let mut f = base.clone();
+    f.schedule = vec![Window {
+        days: Vec::new(),
+        from: 5,
+        to: 5,
+    }];
+    cases.push((f, "schedule window"));
+    let mut f = base.clone();
+    f.steps.insert(2, f.steps[1].clone());
+    cases.push((f, "one audio step at most"));
+    // Verify checks what is made before it.
+    let mut f = base.clone();
+    let verify = f.steps.remove(3);
+    f.steps.insert(1, verify);
+    cases.push((f, "verify follows every step"));
+    let mut f = base.clone();
+    f.steps[0] = Step::Video(Video::default());
+    cases.push((f, "`codec`"));
+    let mut f = base.clone();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Hevc),
+        quality: Some(Quality {
+            cq: Some(23),
+            qp: Some(20),
+            ..Quality::default()
+        }),
+        ..Video::default()
+    });
+    cases.push((f, "`quality`"));
+    let mut f = base.clone();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Hevc),
+        quality: Some(Quality {
+            vbr_kbps: Some(10000),
+            peak_kbps: Some(8000),
+            ..Quality::default()
+        }),
+        ..Video::default()
+    });
+    cases.push((f, "`peak_kbps`"));
+    let mut f = base.clone();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Hevc),
+        cap: Some(Cap {
+            of_source: Some(1.5),
+            max_kbps: None,
+        }),
+        ..Video::default()
+    });
+    cases.push((f, "`of_source`"));
+    // Copied video takes no quality, also where a height's settings copy it.
+    let mut f = base.clone();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Hevc),
+        quality: Some(Quality {
+            cq: Some(23),
+            ..Quality::default()
+        }),
+        by_height: Some(Box::new(ByHeight {
+            p2160: Some(Video {
+                codec: Some(Codec::Copy),
+                ..Video::default()
+            }),
+            ..ByHeight::default()
+        })),
+        ..Video::default()
+    });
+    cases.push((f, "copied takes no quality"));
+    let mut f = base.clone();
+    f.steps[1] = Step::Audio(Audio::default());
+    cases.push((f, "`codec` is opus or copy"));
+    let mut f = base.clone();
+    f.steps[1] = Step::Audio(Audio {
+        codec: Some(AudioCodec::Opus),
+        bitrates: [("surround".to_string(), 640)].into_iter().collect(),
+        ..Audio::default()
+    });
+    cases.push((f, "`bitrates`"));
+    let mut f = base.clone();
+    f.steps[3] = Step::Verify(Verify::default());
+    cases.push((f, "needs a check"));
+    let mut f = base.clone();
+    f.steps[3] = Step::Verify(Verify {
+        tracks_agree: Some(Tolerance::Share(1.5)),
+        ..Verify::default()
+    });
+    cases.push((f, "`tracks_agree.share`"));
+    let probe = |grainy_when: Option<Condition>, preset: Option<&str>| {
+        Step::ChooseByProbe(Box::new(ChooseByProbe {
+            probe: Video {
+                codec: Some(Codec::Hevc),
+                quality: Some(Quality {
+                    cq: Some(20),
+                    ..Quality::default()
+                }),
+                preset: preset.map(str::to_string),
+                ..Video::default()
+            },
+            threshold_kbps: 10000,
+            clean: Video {
+                codec: Some(Codec::Hevc),
+                ..Video::default()
+            },
+            grainy: Video {
+                codec: Some(Codec::Hevc),
+                ..Video::default()
+            },
+            grainy_when,
+        }))
+    };
+    let mut f = base.clone();
+    f.steps[0] = probe(None, Some("p7"));
+    cases.push((f, "`probe`"));
+    let mut f = base.clone();
+    f.steps[0] = probe(Some(Condition::default()), None);
+    cases.push((f, "`grainy_when`"));
+    // The policy's part of a condition: its pattern reads, its sizes are sizes.
+    let mut f = base.clone();
+    f.applies.file.name = Some("(unclosed".to_string());
+    cases.push((f, "does not read"));
+    let mut f = base.clone();
+    f.applies.file.min_size_gb = Some(f64::NAN);
+    cases.push((f, "0 GiB or more"));
+    let mut f = base.clone();
+    f.applies.file.min_size_gb = Some(2.0);
+    f.applies.file.max_size_gb = Some(1.0);
+    cases.push((f, "min_size_gb above"));
+    let mut f = base.clone();
+    f.output.name = Some(Name::One("{title} {resolution}".to_string()));
+    cases.push((f, "`{resolution}` is not a token"));
+    let mut f = base.clone();
+    f.output.to = To::InPlace;
+    cases.push((f, "`import_mode`"));
+    let mut f = base.clone();
+    f.output.to = To::Folder;
+    f.output.import_mode = None;
+    cases.push((f, "`to = folder` takes a `folder`"));
+    // A release group goes into a file's name: no space and no path separator.
+    for word in ["Two words", "a/b", "a\\b"] {
+        let mut f = base.clone();
+        f.output.group = vec![Group::Fixed(word.to_string())];
+        cases.push((f, "`group`"));
+    }
+    let mut f = base.clone();
+    f.replaces = vec![Replaced {
+        folder: "relative/path".to_string(),
+        kind: None,
+        height: None,
+        why: BTreeMap::new(),
+    }];
+    cases.push((f, "`replaces`"));
+    let mut f = base.clone();
+    f.replaces = (0..65)
+        .map(|i| Replaced {
+            folder: format!("/srv/queue/{i}"),
+            kind: None,
+            height: None,
+            why: BTreeMap::new(),
+        })
+        .collect();
+    cases.push((f, "`replaces`"));
+    for (flow, needle) in cases {
+        let why = invalid_text(&flow);
+        assert!(why.contains(needle), "`{why}` does not name {needle}");
+    }
+}
+
+/// The example with its condition `not` inside `not`, this deep.
+fn nested(depth: usize) -> String {
+    let mut inner = "{ group = [\"GRP\"] }".to_string();
+    for _ in 0..depth {
+        inner = format!("{{ not = {inner} }}");
+    }
+    EXAMPLE.replace(
+        "applies = { file = { not = { video_codec = [\"H265\"] } } }",
+        &format!("applies = {{ file = {inner} }}"),
+    )
+}
+
+#[test]
+fn a_condition_nested_too_deep_is_refused_before_it_is_read() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let deepest = Flow::from_toml(&nested(DEEPEST_CONDITION)).expect("16 levels read");
+    assert_eq!(deepest.check(&at), Ok(()));
+    match Flow::from_toml(&nested(DEEPEST_CONDITION + 1)) {
+        Err(FlowError::Invalid(why)) => assert!(why.contains("deeper than 16"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+    // The same in the JSON form.
+    let mut json = serde_json::to_value(example()).unwrap();
+    let mut condition = json!({"group": ["GRP"]});
+    for _ in 0..=DEEPEST_CONDITION {
+        condition = json!({ "not": condition });
+    }
+    json["applies"] = json!({ "file": condition });
+    assert!(matches!(
+        Flow::from_json(json),
+        Err(FlowError::Invalid(why)) if why.contains("deeper than 16")
+    ));
+    // Before any parser reads it, a text nested deeper than a flow is refused: dotted keys,
+    // brackets, `not` and `any` keys in all.
+    let dotted = EXAMPLE.replace(
+        "applies = { file = { not = { video_codec = [\"H265\"] } } }",
+        "applies = { file = { not.not.not.not.not.not.not.not.not.not = { group = [\"GRP\"] } } }",
+    );
+    let brackets = format!("{EXAMPLE}\nx = {}{}\n", "[".repeat(40), "]".repeat(40));
+    let keys = format!("{EXAMPLE}\n{}", "a = { not = 1, any = 2 }\n".repeat(40));
+    for text in [dotted, brackets, keys] {
+        match Flow::from_toml(&text) {
+            Err(FlowError::Read(why)) => assert!(why.contains("nests deeper"), "{why}"),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+    // Strings and comments are no nesting.
+    let quoted = EXAMPLE.replace(
+        "name = \"Convert to HEVC\"",
+        "name = \"Convert. . . . . . . . . . not any [[[[\" # not . . . . . . . . . . [[[[",
+    );
+    assert!(Flow::from_toml(&quoted).is_ok());
+}
+
+#[test]
+fn a_file_gets_the_settings_of_its_height_and_kind() {
+    let flow = example();
+    let cap_of = |h: Option<Height>, k: Option<Kind>| {
+        let steps = flow.resolve(h, k);
+        let Step::Video(v) = &steps[0] else {
+            panic!("a video step");
+        };
+        assert!(v.by_height.is_none() && v.by_kind.is_none());
+        v.cap.unwrap()
+    };
+    let only_share = Cap {
+        of_source: Some(0.9),
+        max_kbps: None,
+    };
+    assert_eq!(cap_of(None, None), only_share);
+    assert_eq!(cap_of(Some(Height::P1080), Some(Kind::Movie)), only_share);
+    assert_eq!(
+        cap_of(Some(Height::P1080), Some(Kind::Episode)),
+        Cap {
+            of_source: Some(0.9),
+            max_kbps: Some(6000)
+        }
+    );
+    assert_eq!(
+        cap_of(Some(Height::P2160), Some(Kind::Episode)),
+        Cap {
+            of_source: Some(0.9),
+            max_kbps: Some(16000)
+        }
+    );
+    // A kind's own settings come after the height's, and the kind's height after both.
+    let every = Flow::from_toml(EVERYTHING).unwrap();
+    let steps = every.resolve(Some(Height::P1080), Some(Kind::Movie));
+    let Step::Video(v) = &steps[2] else {
+        panic!("a video step");
+    };
+    assert_eq!(v.preset.as_deref(), Some("p6"));
+    assert_eq!(v.cap.unwrap().max_kbps, Some(9000));
+    assert_eq!(v.quality.unwrap().cq, Some(22));
+    let steps = every.resolve(Some(Height::P2160), Some(Kind::Movie));
+    let Step::Video(v) = &steps[2] else {
+        panic!("a video step");
+    };
+    assert_eq!(v.quality.unwrap().qp, Some(20));
+    assert_eq!(v.cap.unwrap().max_kbps, Some(20000));
+    assert_eq!(Height::of_frame(3840, 1600), Height::P2160);
+    assert_eq!(Height::of_frame(1920, 1080), Height::P1080);
+    assert_eq!(Height::of_frame(1440, 1800), Height::P2160);
+}
+
+#[test]
+fn the_steps_hash_names_the_order_and_kinds_of_the_steps_and_the_health_check() {
+    let flow = example();
+    assert_eq!(flow.steps_hash(), "5b21d7ad");
+    let mut other = flow.clone();
+    let Step::Video(v) = &mut other.steps[0] else {
+        panic!("a video step");
+    };
+    v.quality = Some(Quality {
+        cq: Some(26),
+        ..Quality::default()
+    });
+    other.name = "Another name".to_string();
+    assert_eq!(other.steps_hash(), flow.steps_hash());
+    other.steps.swap(0, 1);
+    assert_eq!(other.steps_hash(), "abe07bd5");
+    // The health check is a node of the graph: another one is another graph.
+    let mut thorough = flow.clone();
+    let Step::Verify(v) = &mut thorough.steps[3] else {
+        panic!("a verify step");
+    };
+    v.health = Some(Health::Thorough);
+    assert_eq!(thorough.steps_hash(), "73b71644");
+    let Step::Verify(v) = &mut thorough.steps[3] else {
+        panic!("a verify step");
+    };
+    v.health = None;
+    assert_eq!(thorough.steps_hash(), "20ac9c40");
+}
+
+#[test]
+fn a_run_joins_video_and_audio_after_the_last_step_that_makes_either() {
+    let kinds = |flow: &Flow| {
+        flow.run_steps()
+            .iter()
+            .map(|s| s.kind.id())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let flow = example();
+    assert_eq!(kinds(&flow), "video,audio,subtitles,join,verify,result");
+    let steps = flow.run_steps();
+    assert_eq!(steps[3].step, None);
+    assert_eq!(steps[4].step, Some(3));
+    assert_eq!(steps[5].index, 5);
+    // No verify: the join is last before the result.
+    let mut no_verify = flow.clone();
+    no_verify.steps.pop();
+    assert_eq!(kinds(&no_verify), "video,audio,subtitles,join,result");
+    // A check after the last step that makes a part: the join comes before it.
+    let mut checked = no_verify.clone();
+    checked.steps.push(Step::Check(Box::new(Check {
+        when: Condition {
+            dolby_vision_profile: vec![5],
+            ..Condition::default()
+        },
+        then: Then::Stop,
+        reason: "Profile 5".to_string(),
+    })));
+    assert_eq!(kinds(&checked), "video,audio,subtitles,join,check,result");
+    // Video made and no audio step: nothing to join.
+    let mut video_only = flow.clone();
+    video_only.steps.remove(1);
+    assert_eq!(kinds(&video_only), "video,subtitles,verify,result");
+}
+
+fn value(settings: &[Setting], key: &str) -> Option<String> {
+    settings
+        .iter()
+        .find(|s| s.key == key)
+        .map(|s| s.value.clone())
+}
+
+#[test]
+fn settings_read_in_words_one_per_key() {
+    let flow = example();
+    let s = words::settings(&flow, Some(Height::P1080), Some(Kind::Episode));
+    assert_eq!(value(&s, "video.codec").as_deref(), Some("hevc"));
+    assert_eq!(value(&s, "video.quality").as_deref(), Some("cq 23"));
+    assert_eq!(
+        value(&s, "video.cap").as_deref(),
+        Some("0.90 of source, 6000 kbps")
+    );
+    assert_eq!(value(&s, "video.dolby_vision").as_deref(), Some("copy"));
+    // The example takes no file already in HEVC: its video step never encodes one again.
+    assert_eq!(value(&s, "video.same_codec"), None);
+    assert_eq!(value(&s, "audio.pass_target").as_deref(), Some("yes"));
+    assert_eq!(
+        value(&s, "verify.tracks_agree").as_deref(),
+        Some("2% of the longest track")
+    );
+    assert_eq!(value(&s, "verify.video_coverage").as_deref(), Some("0.90"));
+    assert_eq!(
+        value(&s, "output.group").as_deref(),
+        Some("GRP, source, ALT")
+    );
+    assert_eq!(value(&s, "output.import_mode").as_deref(), Some("copy"));
+    let mut keys: Vec<&str> = s.iter().map(|s| s.key.as_str()).collect();
+    let all = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "a key twice");
+    // Two size checks, one for every file and one at 2160p, read as the one that holds.
+    let mut sized = flow.clone();
+    for (max, resolution) in [
+        (0.048828125, Vec::new()),
+        (0.09765625, vec![Resolution::R2160]),
+    ] {
+        sized.steps.insert(
+            0,
+            Step::Check(Box::new(Check {
+                when: Condition {
+                    file: crate::policy::Condition {
+                        max_size_gb: Some(max),
+                        resolution,
+                        ..crate::policy::Condition::default()
+                    },
+                    ..Condition::default()
+                },
+                then: Then::Skip,
+                reason: "Small".to_string(),
+            })),
+        );
+    }
+    let at = |h| value(&words::settings(&sized, Some(h), None), "check.size");
+    assert_eq!(at(Height::P1080).as_deref(), Some("skip, at most 50 MiB"));
+    assert_eq!(at(Height::P2160).as_deref(), Some("skip, at most 100 MiB"));
+    // Numbers keep every decimal a setting has, up to six.
+    assert_eq!(words::size(1.5), "1.5 GiB");
+    assert_eq!(words::size(0.05), "51.2 MiB");
+    assert_eq!(words::number(2.0), "2");
+    assert_eq!(words::number(0.5), "0.5");
+    assert_eq!(words::share(0.9), "0.90");
+    assert_eq!(words::share(0.904), "0.904");
+    assert_eq!(words::share(1.0), "1.00");
+    assert_eq!(words::tolerance(&Tolerance::Seconds(0.5)), "0.5 s");
+    // Two values compare as numbers: alike only when their numbers are.
+    assert!(words::same("0.90 of source", "0.9 of source"));
+    assert!(!words::same("0.904 of source", "0.90 of source"));
+    assert!(words::same("eac3 5.1 640 kbps", "eac3 5.1 640 kbps"));
+    assert!(!words::same("cq 23", "cq 24"));
+    assert!(!words::same("cq 23", "qp 23"));
+    // A condition in words, and the empty one.
+    assert_eq!(words::condition(&flow.applies), "not (video hevc)");
+    assert_eq!(words::condition(&Condition::default()), "every file");
+    let every = Flow::from_toml(EVERYTHING).unwrap();
+    let s = words::settings(&every, Some(Height::P1080), Some(Kind::Movie));
+    assert_eq!(
+        value(&s, "output.group").as_deref(),
+        Some("TOP (source Remux, bitrate at least 15000 kbps), GRP, source, ALT")
+    );
+    assert_eq!(
+        value(&s, "audio.languages").as_deref(),
+        Some("original and eng, fra")
+    );
+    assert_eq!(
+        value(&s, "check.dolby_vision_profile").as_deref(),
+        Some("stop, profile 5")
+    );
+    assert_eq!(value(&s, "verify.tracks_agree").as_deref(), Some("1.5 s"));
+    // That flow takes any codec, so a file already in HEVC is encoded again.
+    assert_eq!(value(&s, "video.same_codec").as_deref(), Some("encode"));
+    // A probe says which files take the grainy settings without it.
+    let probe = Flow::from_toml(PROBE).unwrap();
+    let s = words::settings(&probe, Some(Height::P1080), None);
+    assert_eq!(
+        value(&s, "probe.grainy_when").as_deref(),
+        Some("name has grain")
+    );
+    assert_eq!(
+        value(&s, "grainy.quality").as_deref(),
+        Some("vbr 10000 kbps, peak 14000 kbps")
+    );
+}
+
+/// Whether a condition holds for a file of this name, and nothing else known of it.
+fn holds(c: &Condition, name: &str) -> bool {
+    let release = parse(name);
+    let ctx = EvalContext::default();
+    let facts = FileFacts {
+        release: &release,
+        ctx: &ctx,
+        library: None,
+        manager: None,
+        height: None,
+        dolby_vision_profile: None,
+        video_kbps: None,
+        bitrate_kbps: None,
+        container: None,
+        audio_languages: &[],
+        default_audio_language: None,
+    };
+    c.matches(&facts).is_some()
+}
+
+#[test]
+fn a_name_check_reads_alike_with_tdarr_s_only_when_it_matches_alike() {
+    let named = |pattern: &str| Condition {
+        file: crate::policy::Condition {
+            name: Some(pattern.to_string()),
+            ..crate::policy::Condition::default()
+        },
+        ..Condition::default()
+    };
+    // A pattern matches in any case: a mark of three letters finds a title that holds them.
+    assert!(holds(&named("ENC"), "Encanto (2021).mkv"));
+    // The mark the output's name ends with, letter for letter, finds the marked file alone.
+    let mark = named(r"(?-i)-ENC(\.[^.]+)?$");
+    assert!(!holds(&mark, "Encanto (2021).mkv"));
+    assert!(holds(&mark, "Encanto (2021)-ENC.mkv"));
+    assert!(holds(&mark, "Encanto (2021)-ENC"));
+    assert!(!holds(&mark, "Encanto (2021)-enc.mkv"));
+    // Tdarr's check holds when the name holds a term letter for letter: its terms read as such
+    // a pattern, so they read alike with a flow's only when they match alike.
+    assert_eq!(words::literal_pattern("ENC, OLD"), "(?-i)ENC|OLD");
+    assert_ne!(
+        words::check_name(&words::literal_pattern("ENC"), Then::Skip),
+        words::check_name("ENC", Then::Skip)
+    );
+}
+
+#[test]
+fn a_condition_holds_on_the_facts_a_file_has() {
+    let release = parse("Movie (1999) [Bluray-2160p][DV HDR10][TrueHD Atmos 7.1][HEVC]-GRP.mkv");
+    let ctx = EvalContext::default();
+    let languages = vec!["eng".to_string(), "jpn".to_string()];
+    let facts = FileFacts {
+        release: &release,
+        ctx: &ctx,
+        library: Some("movies-4k"),
+        manager: Some("radarr"),
+        height: Some(1600),
+        dolby_vision_profile: Some(5),
+        video_kbps: Some(52000),
+        bitrate_kbps: Some(60000),
+        container: Some("mkv"),
+        audio_languages: &languages,
+        default_audio_language: Some("eng"),
+    };
+    let profile_5 = Condition {
+        dolby_vision_profile: vec![5],
+        ..Condition::default()
+    };
+    assert_eq!(
+        profile_5.matches(&facts).as_deref(),
+        Some("Dolby Vision profile 5")
+    );
+    let tall = Condition {
+        height: Some(Range {
+            min: Some(2000),
+            max: None,
+        }),
+        ..Condition::default()
+    };
+    assert_eq!(tall.matches(&facts), None);
+    let mixed = Condition {
+        file: crate::policy::Condition {
+            video_codec: vec![VideoCodec::H265],
+            ..crate::policy::Condition::default()
+        },
+        libraries: vec!["movies-4k".to_string()],
+        audio_languages: vec!["JPN".to_string()],
+        container: vec!["mkv".to_string()],
+        ..Condition::default()
+    };
+    let why = mixed.matches(&facts).expect("matches");
+    assert!(why.starts_with("library movies-4k"), "{why}");
+    assert!(why.contains("audio jpn") && why.contains("H265"), "{why}");
+    // A fact that is not known matches nothing that asks for it.
+    let unknown = FileFacts {
+        dolby_vision_profile: None,
+        ..facts
+    };
+    assert_eq!(profile_5.matches(&unknown), None);
+    assert_eq!(
+        Condition::default().matches(&facts).as_deref(),
+        Some("always")
+    );
+}
+
+#[test]
+fn a_schedule_window_holds_its_hours_and_may_run_past_midnight() {
+    let w = Window {
+        days: vec![Day::Sat],
+        from: 22,
+        to: 6,
+    };
+    assert!(w.holds(Day::Sat, 23) && w.holds(Day::Sat, 2));
+    assert!(!w.holds(Day::Sat, 12) && !w.holds(Day::Fri, 23));
+    let day = Window {
+        days: Vec::new(),
+        from: 9,
+        to: 17,
+    };
+    assert!(day.holds(Day::Mon, 9) && !day.holds(Day::Mon, 17));
+}
+
+#[test]
+fn templates_name_known_tokens_alone() {
+    assert_eq!(
+        template_tokens("{title} ({year})-{group}"),
+        Ok(vec!["title", "year", "group"])
+    );
+    assert!(template_tokens("{title").is_err());
+    assert!(template_tokens("title}").is_err());
+    assert!(template_tokens("{ti{tle}").is_err());
+    assert!(template_tokens("{resolution}").is_err());
+    assert_eq!(template_tokens("plain"), Ok(Vec::new()));
+}
+
+#[test]
+fn the_compiler_writes_one_flow_and_a_library_per_root() {
+    let flow = example();
+    let template = json!({
+        "_id": "abc", "name": "Old", "folder": "/old", "flowId": "old", "cache": "/old/cache",
+        "containerFilter": "mkv,mp4", "folderWatching": true, "scanOnStart": true,
+        "scheduledScanFindNew": true, "holdNewFiles": true, "foldersToIgnore": "sample,trailer",
+        "processLibrary": false, "output": "/elsewhere", "totalTranscodeCount": 9.0,
+        "sizeDiff": 1.5, "scanFound": "Files found:3", "createdAt": 1,
+        "decisionMaker": {"settingsFlows": false, "settingsPlugin": true},
+        "processHealthChecks": true, "priority": 4,
+    });
+    let roots = roots();
+    let target = Target {
+        form: Form::Toolkit,
+        launcher: "/toolkit/run",
+        template: &template,
+        roots: &roots,
+    };
+    let out = compile::compile(&flow, &target).expect("compiles");
+    let f = &out.flow;
+    assert_eq!(f["_id"], "singularr-convert-hevc");
+    assert_eq!(f["name"], "Convert to HEVC (Singularr)");
+    assert_eq!(
+        f["description"],
+        "Singularr flow convert-hevc, steps 5b21d7ad"
+    );
+    let nodes = f["flowPlugins"].as_array().unwrap();
+    let names: Vec<&str> = nodes.iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Input",
+            "Video",
+            "Audio",
+            "Subtitles",
+            "Join",
+            "Verify",
+            "Result",
+            "Health check",
+            "Set Original File"
+        ]
+    );
+    // One column, 150 px apart, each step a toolkit node with its index.
+    for (i, n) in nodes.iter().enumerate() {
+        assert_eq!(n["position"], json!({"x": 0, "y": 150 * i}));
+    }
+    let video = &nodes[1]["inputsDB"];
+    assert_eq!(nodes[1]["pluginName"], "runCli");
+    assert_eq!(video["customCliPath"], "/toolkit/run");
+    assert_eq!(video["useCustomCliPath"], "true");
+    assert_eq!(
+        video["cliArguments"],
+        "step 0 --file \"{{{args.originalLibraryFile._id}}}\""
+    );
+    let result = &nodes[6]["inputsDB"];
+    assert_eq!(
+        result["cliArguments"],
+        "step 5 --file \"{{{args.originalLibraryFile._id}}}\" --output \"${outputFilePath}\""
+    );
+    assert_eq!(result["outputFileBecomesWorkingFile"], "true");
+    assert_eq!(result["userOutputFilePath"], "${cacheDir}/${fileName}.mkv");
+    assert_eq!(nodes[7]["pluginName"], "runHealthCheck");
+    assert_eq!(nodes[7]["inputsDB"]["type"], "quick");
+    assert_eq!(nodes[8]["pluginName"], "replaceOriginalFile");
+    let edges = f["flowEdges"].as_array().unwrap();
+    assert_eq!(edges.len(), nodes.len() - 1);
+    for (e, pair) in edges.iter().zip(nodes.windows(2)) {
+        assert_eq!(e["source"], pair[0]["id"]);
+        assert_eq!(e["target"], pair[1]["id"]);
+        assert_eq!(e["sourceHandle"], "1");
+    }
+    // A library per root: the template's, with the compiler's fields.
+    assert_eq!(out.libraries.len(), 2);
+    let lib = &out.libraries[1].library;
+    assert_eq!(out.libraries[1].root, "jellyfin");
+    assert_eq!(lib["_id"], "singularr-convert-hevc-jellyfin");
+    assert_eq!(lib["name"], "Convert to HEVC (Singularr)");
+    assert_eq!(lib["folder"], "/srv/lib/queue/convert-hevc");
+    assert_eq!(lib["cache"], "/srv/lib/transcode");
+    assert_eq!(lib["output"], ".");
+    assert_eq!(lib["flowId"], "singularr-convert-hevc");
+    assert_eq!(lib["containerFilter"], "mkv,mp4");
+    // Files reach it as Singularr sends them: no watching, no scan, no hold, no work files.
+    assert_eq!(lib["folderWatching"], false);
+    assert_eq!(lib["scanOnStart"], false);
+    assert_eq!(lib["scheduledScanFindNew"], false);
+    assert_eq!(lib["holdNewFiles"], false);
+    assert_eq!(lib["foldersToIgnore"], "/work/");
+    assert_eq!(lib["processLibrary"], true);
+    assert_eq!(lib["processHealthChecks"], true);
+    assert_eq!(lib["priority"], 4);
+    assert_eq!(lib["decisionMaker"]["settingsFlows"], true);
+    assert_eq!(lib["decisionMaker"]["settingsPlugin"], false);
+    for gone in ["totalTranscodeCount", "sizeDiff", "scanFound", "createdAt"] {
+        assert!(lib.get(gone).is_none(), "{gone}");
+    }
+    let schedule = lib["schedule"].as_array().unwrap();
+    assert_eq!(schedule.len(), 168);
+    assert_eq!(schedule[0], json!({"_id": "Sun:00-01", "checked": true}));
+    assert_eq!(schedule[23]["_id"], "Sun:23-00");
+    assert_eq!(schedule[4 * 24]["_id"], "Thur:00-01");
+    // A flow that names its roots gets those alone; a schedule checks its hours alone.
+    let mut plex_only = flow.clone();
+    plex_only.roots = Some(vec!["plex".to_string()]);
+    plex_only.schedule = vec![Window {
+        days: vec![Day::Sun],
+        from: 1,
+        to: 3,
+    }];
+    let out = compile::compile(&plex_only, &target).unwrap();
+    assert_eq!(out.libraries.len(), 1);
+    let checked: Vec<&str> = out.libraries[0].library["schedule"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["checked"] == true)
+        .map(|s| s["_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(checked, vec!["Sun:01-02", "Sun:02-03"]);
+    plex_only.roots = Some(vec!["nas".to_string()]);
+    assert!(compile::compile(&plex_only, &target).is_err());
+    // Settings stay out of the documents: a save of another quality writes the same ones.
+    let mut other = flow.clone();
+    let Step::Video(v) = &mut other.steps[0] else {
+        panic!("a video step");
+    };
+    v.quality = Some(Quality {
+        cq: Some(30),
+        ..Quality::default()
+    });
+    let again = compile::compile(&other, &target).unwrap();
+    let first = compile::compile(&flow, &target).unwrap();
+    assert_eq!(again, first);
+    // The health check is in the graph: another one writes another flow and hash.
+    let mut thorough = flow.clone();
+    let Step::Verify(v) = &mut thorough.steps[3] else {
+        panic!("a verify step");
+    };
+    v.health = Some(Health::Thorough);
+    let other = compile::compile(&thorough, &target).unwrap();
+    assert_ne!(other.flow, first.flow);
+    assert_ne!(other.steps_hash, first.steps_hash);
+    // A template is a library without its own fields, counters and history.
+    let t = compile::template_of(&template).unwrap();
+    for gone in [
+        "_id",
+        "name",
+        "folder",
+        "flowId",
+        "cache",
+        "sizeDiff",
+        "createdAt",
+    ] {
+        assert!(t.get(gone).is_none(), "{gone}");
+    }
+    assert_eq!(t["containerFilter"], "mkv,mp4");
+}
+
+#[test]
+fn a_controller_file_names_its_launcher_template_and_roots() {
+    let c = Controller::from_toml(
+        r#"
+launcher = "/toolkit/run"
+library_template = "_tdarr-library.json"
+
+[[root]]
+id = "plex"
+path = "/srv/media/queue"
+cache = "/srv/media/transcode"
+reserved = ["movies", "shows"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(c.launcher.as_deref(), Some("/toolkit/run"));
+    assert_eq!(c.root_ids(), vec!["plex".to_string()]);
+    assert_eq!(c.roots[0].reserved, vec!["movies", "shows"]);
+    for wrong in [
+        "[[root]]\nid = \"Plex\"\npath = \"/a\"\ncache = \"/b\"\n",
+        // A hyphen in a root's id would let two flows and roots make one library id.
+        "[[root]]\nid = \"media-1\"\npath = \"/a\"\ncache = \"/b\"\n",
+        "[[root]]\nid = \"plex\"\npath = \"a\"\ncache = \"/b\"\n",
+        "[[root]]\nid = \"plex\"\npath = \"/a\"\ncache = \"/b\"\nreserved = [\"a/b\"]\n",
+        "launcher = \"toolkit\"\n",
+        "launch = \"/toolkit/run\"\n",
+        // The template is a file beside the controller file.
+        "library_template = \"../library.json\"\n",
+        "library_template = \"/etc/library.json\"\n",
+        "library_template = \"sub/library.json\"\n",
+    ] {
+        assert!(Controller::from_toml(wrong).is_err(), "{wrong}");
+    }
+    assert!(valid_root_id("plex") && valid_root_id("lib2"));
+    assert!(!valid_root_id("lib-2") && !valid_root_id(""));
+}

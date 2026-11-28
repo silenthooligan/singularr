@@ -515,6 +515,10 @@ pub struct Config {
     /// `SINGULARR_POLICY` is set: the installation pins its policy in a file, so the policy's
     /// source is the file until it is imported (`system.policySource`).
     pub policy_pinned: bool,
+    /// `SINGULARR_FLOWS`: the folder that pins the processing flows (`<key>.toml`) beside the
+    /// processing controller's files (`_controller.toml` and the library template it names).
+    /// `None`: no folder, and the flows' source is the saved model.
+    pub flows_path: Option<String>,
     /// `rules/editions.toml` in the image: the closed list of editions.
     pub editions_path: String,
     pub workspace: Workspace,
@@ -1408,6 +1412,7 @@ impl Config {
             policy_path: set(env, "SINGULARR_POLICY")
                 .unwrap_or_else(|| "/app/rules/policy.toml".to_string()),
             policy_pinned: set(env, "SINGULARR_POLICY").is_some(),
+            flows_path: set(env, "SINGULARR_FLOWS"),
             editions_path: set(env, "SINGULARR_EDITIONS")
                 .unwrap_or_else(|| "/app/rules/editions.toml".to_string()),
             workspace,
@@ -1511,6 +1516,11 @@ impl fmt::Display for Config {
         )?;
         writeln!(f, "  SINGULARR_POLICY               {}", self.policy_path)?;
         writeln!(f, "  SINGULARR_EDITIONS             {}", self.editions_path)?;
+        writeln!(
+            f,
+            "  SINGULARR_FLOWS                {}",
+            self.flows_path.as_deref().unwrap_or("unset")
+        )?;
         writeln!(
             f,
             "  SINGULARR_INSTANCE             {}",

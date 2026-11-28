@@ -29,6 +29,15 @@ pub fn field(key: &str) -> Option<&'static Field> {
     kit::field::<Config>(key)
 }
 
+/// `file` when `SINGULARR_FLOWS` names a flows folder, `saved` otherwise.
+fn flows_source(c: &Config) -> Value {
+    json!(if c.flows_path.is_some() {
+        "file"
+    } else {
+        "saved"
+    })
+}
+
 /// `file` when `SINGULARR_POLICY` names a policy file, `saved` otherwise.
 fn policy_source(c: &Config) -> Value {
     json!(if c.policy_pinned { "file" } else { "saved" })
@@ -74,6 +83,8 @@ const THEMES: &[Choice] = &[
 ];
 
 const POLICY_SOURCES: &[Choice] = &[choice("saved", "Saved"), choice("file", "Policy file")];
+
+const FLOW_SOURCES: &[Choice] = &[choice("saved", "Saved"), choice("file", "Flows folder")];
 
 const DENSITIES: &[Choice] = &[
     choice("comfortable", "Comfortable"),
@@ -941,6 +952,24 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .by_default(Fallback::Of(policy_source))
                     .env(&["SINGULARR_POLICY_SOURCE"])
+                    .saves(),
+                    Field::new(
+                        "system.flowsFolder",
+                        "Flows folder",
+                        Kind::Path,
+                        "Processing flows pinned in files, read-only, with Import",
+                    )
+                    .env(&["SINGULARR_FLOWS"])
+                    .read(|c| opt(&c.flows_path))
+                    .restart(),
+                    Field::new(
+                        "system.flowsSource",
+                        "Flows source",
+                        Kind::Select(FLOW_SOURCES),
+                        "Saved flows, or the flows folder read-only",
+                    )
+                    .by_default(Fallback::Of(flows_source))
+                    .env(&["SINGULARR_FLOWS_SOURCE"])
                     .saves(),
                     Field::new("system.webDir", "Web client folder", Kind::Path, "")
                         .by_default(Fallback::Text("/app/web"))

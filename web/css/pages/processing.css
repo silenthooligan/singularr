@@ -30,3 +30,19 @@
 .pr-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
 /* Cards of one row share its height, so the row reads as one band. */
 .pr-cards { align-items: stretch; }
+/* A controller flow's page: its head, the settings some files take apart, the parity by library. */
+.pr-flow-head { display: grid; gap: 4px; margin-bottom: 8px; }
+.pr-flow-head h2 { font-size: 20px; margin: 0; }
+.pr-flow-head h2 small { color: var(--text-3); font-weight: 400; font-size: 13px; }
+.pr-variant { border-top: 1px solid var(--line); padding-top: 8px; display: grid; gap: 4px; }
+.pr-variant > small { color: var(--text-2); font-size: 12px; }
+.pr-parity { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); margin-bottom: 8px; }
+.pr-parity > summary { padding: 10px 16px; cursor: pointer; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.pr-parity-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.pr-parity-table th, .pr-parity-table td { text-align: left; padding: 6px 16px; border-top: 1px solid var(--line); vertical-align: top; }
+.pr-parity-table th { background: var(--head); font-weight: 600; color: var(--text-2); }
+.pr-parity-table tr.pr-same td { color: var(--text-3); }
+.pr-toml { width: 100%; font-family: var(--mono); font-size: 12.5px; }
+
+/* A file of the flows folder not in force, one after another in the callout. */
+.pr-problem + .pr-problem::before { content: ' \00B7  '; }

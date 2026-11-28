@@ -286,6 +286,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("processing_worker_changed", "processing.worker"),
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
+    ("processing_flow_saved", "flow.saved"),
     ("policy_loaded", "policy.changed"),
     ("policy_model_saved", "policy.saved"),
     ("key_created", "key.created"),
@@ -494,6 +495,11 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             "rule",
             e.subject_id.clone(),
             text(b, "name").unwrap_or("A rule").to_string(),
+        ),
+        "flow" => make(
+            "flow",
+            e.subject_id.clone(),
+            text(b, "name").unwrap_or("A flow").to_string(),
         ),
         "config" => make(
             "integration",
@@ -737,6 +743,19 @@ pub fn summary(e: &Event, names: &Names) -> String {
         }
         "processing_rule_removed" => {
             format!("Rule {} removed", text(b, "name").unwrap_or("A rule"))
+        }
+        // A processing flow's new version: saved here, imported, or read from its pinned file.
+        "processing_flow_saved" => {
+            let name = text(b, "name").unwrap_or("A flow");
+            let how = match text(b, "source") {
+                Some("file") => "read from its file",
+                Some("import") => "imported",
+                _ => "saved",
+            };
+            match int(b, "version") {
+                Some(v) => format!("Flow {name} {how}, version {v}"),
+                None => format!("Flow {name} {how}"),
+            }
         }
         // A change the owner made to a worker service.
         "processing_worker_changed" => {

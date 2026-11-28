@@ -77,6 +77,16 @@ step "clippy (ssr, workspace, all targets)" \
   cargo clippy --locked --workspace --all-targets --no-default-features --features ssr -- -D warnings
 step "tests (ssr, workspace)" \
   cargo test --locked --workspace --no-default-features --features ssr
+# The app's features beyond the public tree's (SINGULARR_GATE_FEATURES, comma separated, which a
+# tree that has them sets): clippy and the app's tests again with them on. The two steps above
+# are the build without them, as the public tree makes it.
+if [ -n "${SINGULARR_GATE_FEATURES:-}" ]; then
+  step "clippy (ssr, $SINGULARR_GATE_FEATURES, all targets)" \
+    cargo clippy --locked -p singularr --all-targets --no-default-features \
+    --features "ssr,$SINGULARR_GATE_FEATURES" -- -D warnings
+  step "tests (ssr, $SINGULARR_GATE_FEATURES)" \
+    cargo test --locked -p singularr --no-default-features --features "ssr,$SINGULARR_GATE_FEATURES"
+fi
 # The SDK alone, with no feature: what a connector built on it compiles against.
 step "tests (singularr-sdk, no features)" \
   cargo test --locked -p singularr-sdk

@@ -708,17 +708,14 @@ mod tests {
             "title": null,
             "year_from": 1986,
             "year_to": 1987,
-            "people": ["Jordan", "jordan", " Opa "],
+            "people": ["Devon", "devon", " Opa "],
             "chapters": [{"label": " Easter 1987 ", "start_seconds": 90}]
         }))
         .unwrap();
         let (a, fields) = apply_patch(&current, &patch).unwrap();
         assert_eq!(a.title, None, "null goes back to the reading");
         assert_eq!(a.notes.as_deref(), Some("keep"), "absent keeps the value");
-        assert_eq!(
-            a.people,
-            Some(vec!["Jordan".to_string(), "Opa".to_string()])
-        );
+        assert_eq!(a.people, Some(vec!["Devon".to_string(), "Opa".to_string()]));
         assert_eq!(a.chapters.as_ref().unwrap()[0].label, "Easter 1987");
         assert_eq!(
             fields,

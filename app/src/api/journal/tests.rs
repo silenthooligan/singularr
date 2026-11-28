@@ -275,6 +275,13 @@ fn every_kind() -> Vec<Event> {
             json!({"rule": 3, "name": "HEVC for old files", "version": 2, "enabled": false, "when": "import", "service": "bridge", "flow": "convert"}),
         ),
         ev(
+            "processing_flow_saved",
+            "flow",
+            "convert-hevc",
+            "file:convert-hevc.toml",
+            json!({"key": "convert-hevc", "name": "Convert to HEVC", "version": 2, "source": "file", "steps_hash": "f0f5980c"}),
+        ),
+        ev(
             "processing_worker_changed",
             "engine",
             "worker",

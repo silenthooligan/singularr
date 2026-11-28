@@ -835,7 +835,7 @@ mod tests {
         );
         assert_eq!(source.size, Some(2_562_033_987));
         let output = imported.output.as_ref().unwrap();
-        assert!(output.path.contains("/hush/staging/"));
+        assert!(output.path.contains("/processing/staging/"));
         assert_eq!(output.size, Some(2_021_176_200));
         let result = imported.result.as_ref().unwrap();
         assert!(
@@ -857,7 +857,7 @@ mod tests {
                 .queue_path
                 .as_deref()
                 .unwrap()
-                .contains("/hush/queue/")
+                .contains("/processing/queue/")
         );
         assert_eq!(imported.raw["identity"], "match");
         // Its events, with what each says beyond its name.
@@ -1253,10 +1253,11 @@ mod tests {
                 flow: "hevc".to_string(),
                 mode: Some("hevc".to_string()),
                 would_stage: true,
-                queue: Some("/media/hush/queue/movies/hevc_1080p".to_string()),
-                queue_path: Some(
-                    DAMSEL.replace("/media/movies/", "/media/hush/queue/movies/hevc_1080p/")
-                ),
+                queue: Some("/media/processing/queue/movies/hevc_1080p".to_string()),
+                queue_path: Some(DAMSEL.replace(
+                    "/media/movies/",
+                    "/media/processing/queue/movies/hevc_1080p/"
+                )),
                 reason: None,
                 job: None,
             }
@@ -1375,9 +1376,10 @@ mod tests {
             Sent::Staged {
                 mode: Some("audio".to_string()),
                 job: Some("20261123T160500Z-0a1b2c3d".to_string()),
-                queue_path: Some(
-                    DAMSEL.replace("/media/movies/", "/media/hush/queue/movies/audio_1080p/")
-                ),
+                queue_path: Some(DAMSEL.replace(
+                    "/media/movies/",
+                    "/media/processing/queue/movies/audio_1080p/"
+                )),
             }
         );
         // What was sent: the file, the flow and who asks, with the key as a bearer.

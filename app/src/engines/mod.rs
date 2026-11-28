@@ -24,6 +24,10 @@ pub mod clients;
 pub mod deluge;
 #[cfg(feature = "ssr")]
 pub mod hush;
+// The processing bridge's worker flows, read for the parity of the controller's flows. Its
+// file is this repository's own: a build without `bridge-parity` has no worker flows to compare.
+#[cfg(feature = "bridge-parity")]
+pub mod hush_flows;
 #[cfg(feature = "ssr")]
 pub mod jellyfin;
 #[cfg(feature = "ssr")]

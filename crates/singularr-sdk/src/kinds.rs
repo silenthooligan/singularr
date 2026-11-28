@@ -1495,9 +1495,36 @@ pub struct WorkerFlow {
 pub struct WorkerSetup {
     pub libraries: Vec<WorkerLibrary>,
     pub flows: Vec<WorkerFlow>,
+    /// The same libraries and flows, each document whole as the service holds it: what a
+    /// controller of the service compares with what it writes.
+    pub documents: SetupDocuments,
+}
+
+/// A worker service's configuration documents, whole, as its record store gave them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupDocuments {
+    pub libraries: Vec<Value>,
+    pub flows: Vec<Value>,
+}
+
+/// The document of a list whose `_id` is this.
+fn by_id<'a>(documents: &'a [Value], id: &str) -> Option<&'a Value> {
+    documents
+        .iter()
+        .find(|d| d.get("_id").and_then(Value::as_str) == Some(id))
 }
 
 impl WorkerSetup {
+    /// A library's document, whole, by its id.
+    pub fn library_document(&self, id: &str) -> Option<&Value> {
+        by_id(&self.documents.libraries, id)
+    }
+
+    /// A flow's document, whole, by its id.
+    pub fn flow_document(&self, id: &str) -> Option<&Value> {
+        by_id(&self.documents.flows, id)
+    }
+
     /// The library whose folder holds this path: the one with the longest folder that
     /// the path lies below.
     pub fn library_of(&self, path: &str) -> Option<&WorkerLibrary> {

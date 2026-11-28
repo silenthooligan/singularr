@@ -9856,7 +9856,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         assert_eq!(job["id"], "20261115T001015Z-cb34e7ec");
         job["state"] = serde_json::json!("output_staged");
         job["updated"] = serde_json::json!("2026-11-23T16:10:00Z");
-        job["staged_output"] = serde_json::json!("/media/hush/staging/movies/k.mkv");
+        job["staged_output"] = serde_json::json!("/media/processing/staging/movies/k.mkv");
         job["events"]
             .as_array_mut()
             .unwrap()
@@ -9906,7 +9906,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(verifying.state, "verifying");
     assert_eq!(
         verifying.output_path.as_deref(),
-        Some("/media/hush/staging/movies/k.mkv")
+        Some("/media/processing/staging/movies/k.mkv")
     );
     assert_eq!(verifying.events.len(), 2);
     assert_eq!(verifying.first_seen_at, staged.first_seen_at);
@@ -10310,7 +10310,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         worker_libraries[4],
         json!({
             "id": "HushMovHEVC_1080", "name": "Movies - HUSH HEVC 1080p",
-            "folder": "/media/hush/queue/movies/hevc_1080p",
+            "folder": "/media/processing/queue/movies/hevc_1080p",
             "flow": {"id": "hush_movie_hevc_1080_v1", "name": "HUSH Movie HEVC 1080p (SHH)"},
             "priority": 15, "held": false, "watching": true, "transcodes": 108,
             "savedBytes": 224_777_461_416_i64
@@ -10495,7 +10495,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let source = "Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv";
     let made = "Avatar - The Last Airbender (2024) - - S01E01 [NF WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[Kitsune].mkv";
     let staging =
-        "/media/hush/staging/shows/hevc_1080p/Avatar - The Last Airbender (2024) -/Season 01";
+        "/media/processing/staging/shows/hevc_1080p/Avatar - The Last Airbender (2024) -/Season 01";
     assert_eq!(
         recent[0],
         json!({
@@ -13126,7 +13126,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             &json!(true),
             &json!(null),
             &json!(null),
-            &json!("/media/hush/queue/movies/hevc_1080p")
+            &json!("/media/processing/queue/movies/hevc_1080p")
         )
     );
     // The worker library whose folder holds that queue, and the flow it runs, with its steps.
@@ -13182,7 +13182,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (&av1["fits"], &av1["worker"], &av1["runs"], &av1["lastRun"]),
         (&json!(true), &json!(null), &json!(0), &json!(null))
     );
-    assert_eq!(av1["queue"], "/media/hush/queue/movies/av1_1080p");
+    assert_eq!(av1["queue"], "/media/processing/queue/movies/av1_1080p");
     let strip = option(&options, "strip");
     assert_eq!(
         (&strip["wouldSend"], &strip["queue"], &strip["worker"]),
@@ -13524,7 +13524,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let in_queue = |job: &str| {
         let taken = |flow: &str| {
             json!({"flow": flow, "mode": flow, "would_stage": false,
-                   "queue": format!("/media/hush/queue/movies/{flow}_1080p"),
+                   "queue": format!("/media/processing/queue/movies/{flow}_1080p"),
                    "queue_path": null, "reason": "already_staged", "job": job})
         };
         json!({"path": kingdom_path, "exists": true, "flows": [
@@ -14190,7 +14190,7 @@ async fn a_run_is_working_while_a_worker_runs_a_flow_on_a_copy_of_its_file() {
     let recorded = Recorded::new();
     record_processing(&recorded, "hush_health.json");
     // The bridge's job: staged days ago, waiting at its queue path.
-    let queue = "/media/hush/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
+    let queue = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
     let job = json!({
         "id": "20261120T100000Z-0f0e0d0c", "created": "2026-11-20T10:00:00Z",
         "updated": "2026-11-20T10:00:05Z", "mode": "uhd-audio", "trigger": "tag:hush-audio",
@@ -14521,7 +14521,8 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
             })
             .collect()
     };
-    let queue_file = "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
+    let queue_file =
+        "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
     let every: Vec<(String, Option<String>)> = vec![
         (
             at("/nodes/TNUn37R/limits"),
@@ -14821,7 +14822,8 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
         .await
         .unwrap();
     let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
-    let queue_file = "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
+    let queue_file =
+        "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E01.mkv";
     // Each change: its action, its route and body, the call it makes.
     let every: [(&str, String, Option<String>, &str); 7] = [
         (
@@ -14983,7 +14985,8 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
     // Enqueued while the worker may be changed, its access taken back before the send: each fails,
     // nothing is asked of the worker.
     let outbox = st.outbox();
-    let other_file = "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E02.mkv";
+    let other_file =
+        "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E02.mkv";
     let changes = [
         Change::limits(
             "tdarr",
@@ -15015,13 +15018,13 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
             "tdarr",
             "HushMovHEVC_1080",
             "Movies - HUSH HEVC 1080p",
-            "/media/hush/queue/movies/hevc_1080p",
+            "/media/processing/queue/movies/hevc_1080p",
         ),
         Change::watch(
             "tdarr",
             "HushShowHEVC_1080",
             "TV - HUSH HEVC 1080p",
-            "/media/hush/queue/shows/hevc_1080p",
+            "/media/processing/queue/shows/hevc_1080p",
             false,
         ),
         Change::flow(
@@ -15301,7 +15304,7 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
             ),
             Change::requeue(
                 "tdarr",
-                "/media/hush/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E03.mkv",
+                "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E03.mkv",
                 "HushShowHEVC_1080",
                 "TV - HUSH HEVC 1080p",
                 None,
@@ -15310,13 +15313,13 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
                 "tdarr",
                 "HushShowHEVC_1080",
                 "TV - HUSH HEVC 1080p",
-                "/media/hush/queue/shows/hevc_1080p",
+                "/media/processing/queue/shows/hevc_1080p",
             ),
             Change::watch(
                 "tdarr",
                 "HushShowHEVC_1080",
                 "TV - HUSH HEVC 1080p",
-                "/media/hush/queue/shows/hevc_1080p",
+                "/media/processing/queue/shows/hevc_1080p",
                 false,
             ),
             Change::flow(
@@ -15622,7 +15625,7 @@ async fn a_worker_change_past_the_wait_is_answered_by_its_key() {
         "tdarr",
         "HushShowHEVC_1080",
         "TV - HUSH HEVC 1080p",
-        "/media/hush/queue/shows/hevc_1080p",
+        "/media/processing/queue/shows/hevc_1080p",
     )
     .act("tdarr", "Tdarr", "user:owner@example.com");
     new.key = "api:user:owner@example.com:sync-off".to_string();

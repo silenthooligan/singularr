@@ -116,6 +116,14 @@ async fn settings_patch(
     {
         super::profiles::apply_source(&state).await?;
     }
+    // The flows' source puts the flows folder in force at once: its changed flows are recorded.
+    if saved
+        .saved
+        .iter()
+        .any(|k| k == crate::processing::flows::SOURCE)
+    {
+        super::processing_flows::apply_source(&state).await?;
+    }
     // The location database's download, turned on or off: its job runs now.
     if saved
         .saved

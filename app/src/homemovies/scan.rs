@@ -307,12 +307,12 @@ mod tests {
             v(&["Christmas 1986", "Preschool Christmas 1986"])
         );
         assert_eq!(
-            read("1986-1987 - riley jordan 86 - easter 87 - riley bday 87.mp4"),
+            read("1986-1987 - riley devon 86 - easter 87 - riley bday 87.mp4"),
             (
                 Some(1986),
                 Some(1987),
                 false,
-                v(&["Riley jordan 1986", "Easter 1987", "Riley birthday 1987"])
+                v(&["Riley devon 1986", "Easter 1987", "Riley birthday 1987"])
             )
         );
         assert_eq!(
@@ -331,15 +331,13 @@ mod tests {
         );
         // Bare hyphens split when the name has no spaced ones; a number outside the years stays.
         assert_eq!(
-            read(
-                "1993 jordan tisch tennis-shaving papa-riley 10 bday-jordan 9 bday-papa soccer.mp4"
-            )
-            .3,
+            read("1993 devon tisch tennis-shaving papa-riley 10 bday-devon 9 bday-papa soccer.mp4")
+                .3,
             v(&[
-                "Jordan tisch tennis",
+                "Devon tisch tennis",
                 "Shaving papa",
                 "Riley 10 birthday",
-                "Jordan 9 birthday",
+                "Devon 9 birthday",
                 "Papa soccer"
             ])
         );

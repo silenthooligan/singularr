@@ -1,5 +1,6 @@
-//! SQL over `processing_runs`, and over the processing rules: `processing_rules`, their
-//! versions, their log and the place their pass stands in the journal.
+//! SQL over `processing_runs`, over the processing rules (`processing_rules`, their versions,
+//! their log and the place their pass stands in the journal), and over the processing
+//! controller's flows (`processing_flows`, their versions, and what was applied to Tdarr).
 
 use super::model::{
     FlowStat, IMPORTED, MarkRow, Moment, OPEN_STATES, Run, RunFilter, STAGED, StateFilter,
@@ -941,6 +942,127 @@ pub async fn of_titles(pool: &PgPool, titles: &[i64], limit: i64) -> Result<Vec<
     )))
     .bind(titles.to_vec())
     .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+// The controller's flows --------------------------------------------------------------------
+
+/// A flow as stored: its row and its current version.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FlowRow {
+    pub key: String,
+    pub name: String,
+    pub current_version: i32,
+    /// `file`, `import` or `saved`: where the current version came from.
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// The current version: the flow in its JSON form, its steps' hash, who saved it and when.
+    pub body: serde_json::Value,
+    pub steps_hash: String,
+    pub author: String,
+    pub at: DateTime<Utc>,
+}
+
+const FLOW: &str = "SELECT f.key, f.name, f.current_version, f.source, f.created_at, f.updated_at,
+        v.body, v.steps_hash, v.author, v.at
+     FROM processing_flows f
+     JOIN processing_flow_versions v ON v.key = f.key AND v.version = f.current_version";
+
+/// Every flow with its current version, by key.
+pub async fn flows(pool: &PgPool) -> Result<Vec<FlowRow>, sqlx::Error> {
+    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!("{FLOW} ORDER BY f.key")))
+        .fetch_all(pool)
+        .await
+}
+
+/// One flow with its current version.
+pub async fn flow(pool: &PgPool, key: &str) -> Result<Option<FlowRow>, sqlx::Error> {
+    sqlx::query_as::<_, FlowRow>(sqlx::AssertSqlSafe(format!("{FLOW} WHERE f.key = $1")))
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+}
+
+/// One version of a flow as it was saved.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FlowVersion {
+    pub version: i32,
+    pub body: serde_json::Value,
+    pub steps_hash: String,
+    pub author: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Every version of a flow, the newest first.
+pub async fn flow_versions(pool: &PgPool, key: &str) -> Result<Vec<FlowVersion>, sqlx::Error> {
+    sqlx::query_as::<_, FlowVersion>(
+        "SELECT version, body, steps_hash, author, at FROM processing_flow_versions
+         WHERE key = $1 ORDER BY version DESC",
+    )
+    .bind(key)
+    .fetch_all(pool)
+    .await
+}
+
+/// A flow's next version (version 1 for a new key), with the source it came from and its
+/// author. The flow's row and the version are written together; a second save of one key at
+/// the same time waits for the first. Answers the version.
+pub async fn save_flow(
+    conn: &mut PgConnection,
+    key: &str,
+    name: &str,
+    body: &serde_json::Value,
+    steps_hash: &str,
+    source: &str,
+    author: &str,
+) -> Result<i32, sqlx::Error> {
+    let version: i32 = sqlx::query_scalar(
+        "INSERT INTO processing_flows (key, name, current_version, source)
+         VALUES ($1, $2, 1, $3)
+         ON CONFLICT (key) DO UPDATE
+         SET name = EXCLUDED.name, current_version = processing_flows.current_version + 1,
+             source = EXCLUDED.source, updated_at = now()
+         RETURNING current_version",
+    )
+    .bind(key)
+    .bind(name)
+    .bind(source)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO processing_flow_versions (key, version, body, steps_hash, author)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(key)
+    .bind(version)
+    .bind(Json(body))
+    .bind(steps_hash)
+    .bind(author)
+    .execute(conn)
+    .await?;
+    Ok(version)
+}
+
+/// What was last written to a Tdarr for a flow.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FlowApply {
+    pub key: String,
+    pub version: i32,
+    pub integration: String,
+    pub hash: String,
+    pub act_id: Option<i64>,
+    pub applied_at: DateTime<Utc>,
+    pub applied_by: String,
+}
+
+/// The last apply of each flow that was applied.
+pub async fn last_applies(pool: &PgPool) -> Result<Vec<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(
+        "SELECT DISTINCT ON (key) key, version, integration, hash, act_id, applied_at, applied_by
+         FROM processing_flow_applies ORDER BY key, applied_at DESC, id DESC",
+    )
     .fetch_all(pool)
     .await
 }

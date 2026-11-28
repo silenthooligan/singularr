@@ -17,6 +17,7 @@ use singularr::metadata::service::ProviderSet;
 use singularr::music::service::MusicLibrary;
 use singularr::plays::service::PlaysDeps;
 use singularr::policy;
+use singularr::processing::flows;
 use singularr::processing::service::ProcessingDeps;
 use singularr::releases::assess::Assessor;
 use singularr::requests::service::Requests;
@@ -220,6 +221,32 @@ async fn serve_owner() -> Result<(), String> {
         "policy in force"
     );
     let active = policy::PolicyCell::handle(active);
+
+    // The processing flows pinned in a folder (system.flowsFolder): each file that changed since
+    // the last start is recorded as its flow's next version, so a run names a version whatever
+    // the source. A file that does not read is named in the log and on the Flows page.
+    if let Some(path) = config.flows_path.as_deref()
+        && flows::origin(&settings) == flows::Origin::File
+    {
+        let folder = flows::folder(path, true).await;
+        for problem in &folder.problems {
+            tracing::warn!(
+                folder = %path,
+                file = %problem.file,
+                what = %problem.what,
+                detail = problem.detail.as_deref().unwrap_or_default(),
+                "a processing flow file is not in force"
+            );
+        }
+        match flows::record_pinned(&pool, &journal, &folder).await {
+            Ok(recorded) => {
+                tracing::info!(folder = %path, flows = folder.flows.len(), recorded, "processing flows pinned")
+            }
+            Err(e) => {
+                tracing::warn!(folder = %path, error = %e, "the pinned processing flows could not be recorded")
+            }
+        }
+    }
     let policy_event = policy::store::activate(&pool, &journal, &active.current())
         .await
         .map_err(|e| format!("the policy could not be recorded: {e}"))?;

@@ -271,13 +271,13 @@ mod tests {
 
     #[test]
     fn allowlist_is_exact_and_case_insensitive() {
-        let allow = Allowlist::parse("Jordan.Lee@example.org, riley.lee@example.org ,");
-        assert!(allow.allows("jordan.lee@EXAMPLE.org"));
+        let allow = Allowlist::parse("Devon.Lee@example.org, riley.lee@example.org ,");
+        assert!(allow.allows("devon.lee@EXAMPLE.org"));
         assert!(allow.allows(" riley.lee@example.org "));
-        assert!(!allow.allows("jordan.test@example.org"));
+        assert!(!allow.allows("devon.test@example.org"));
         assert!(!allow.allows("lee"));
         assert!(!allow.allows(""));
-        assert!(!Allowlist::parse("").allows("jordan.lee@example.org"));
+        assert!(!Allowlist::parse("").allows("devon.lee@example.org"));
     }
 
     #[tokio::test]
@@ -300,7 +300,7 @@ mod tests {
         let send = |app: Router, peer: &'static str, token: &'static str| async move {
             let mut req = Request::builder()
                 .uri("/")
-                .header("x-auth-request-email", "jordan@example.org")
+                .header("x-auth-request-email", "devon@example.org")
                 .header(EDGE_TOKEN_HEADER, token)
                 .body(Body::empty())
                 .unwrap();
@@ -332,7 +332,7 @@ mod tests {
             .route("/", get(echo))
             .layer(from_fn_with_state(edge, strip_untrusted_identity));
         for (peer, token, expect) in [
-            ("192.0.2.10:5000", "s3cret", "jordan@example.org token-gone"),
+            ("192.0.2.10:5000", "s3cret", "devon@example.org token-gone"),
             ("192.0.2.10:5000", "wrong", "none token-gone"),
             ("192.0.2.74:5000", "s3cret", "none token-gone"),
         ] {

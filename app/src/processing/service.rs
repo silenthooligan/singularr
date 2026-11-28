@@ -2311,7 +2311,7 @@ mod tests {
         let runs = stored(&ledger());
         let staged = &runs[6];
         let queue = staged.queue_path.clone().unwrap();
-        assert!(queue.contains("/hush/queue/movies/audio_1080p/"));
+        assert!(queue.contains("/processing/queue/movies/audio_1080p/"));
         let workers = [worker("/somewhere/else.mkv"), worker(&queue)];
         let reading = Reading {
             engines: &engines,
@@ -2547,8 +2547,8 @@ mod tests {
         }
     }
 
-    const AUDIO_QUEUE: &str = "/media/hush/queue/movies/audio_1080p";
-    const SHOWS_QUEUE: &str = "/media/hush/queue/shows/hevc_1080p";
+    const AUDIO_QUEUE: &str = "/media/processing/queue/movies/audio_1080p";
+    const SHOWS_QUEUE: &str = "/media/processing/queue/shows/hevc_1080p";
 
     /// A worker's configuration: a library for each of two queue folders, and their flows.
     fn setup() -> Arc<WorkerSetup> {
@@ -2575,6 +2575,7 @@ mod tests {
                 about: Some("The quality work.".to_string()),
                 steps: vec!["Input".to_string(), "Encode".to_string()],
             }],
+            documents: Default::default(),
         })
     }
 
@@ -2935,7 +2936,7 @@ mod tests {
     }
 
     /// Where the run waited that a worker was on when the worker's answers were saved.
-    const TRON_QUEUE: &str = "/media/hush/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
+    const TRON_QUEUE: &str = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
 
     #[tokio::test]
     async fn a_run_is_working_while_its_worker_runs_a_flow_on_a_copy_of_its_file() {
@@ -3076,7 +3077,7 @@ mod tests {
             .map(|n| {
                 staged_at(
                     &format!("old-{n}"),
-                    &format!("/media/hush/queue/movies/audio_4k/Old {n}/old {n}.mkv"),
+                    &format!("/media/processing/queue/movies/audio_4k/Old {n}/old {n}.mkv"),
                 )
             })
             .collect();

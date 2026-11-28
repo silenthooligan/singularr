@@ -25,6 +25,8 @@ pub mod panels;
 #[cfg(feature = "ssr")]
 pub mod processing;
 #[cfg(feature = "ssr")]
+pub mod processing_flows;
+#[cfg(feature = "ssr")]
 pub mod processing_rules;
 pub mod profiles;
 #[cfg(feature = "ssr")]

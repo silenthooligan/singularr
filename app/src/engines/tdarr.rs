@@ -28,9 +28,10 @@
 use super::access::Action;
 use super::{
     Acted, EngineError, FileAnswer, Processor, ProcessorFlow, ProcessorNode, ProcessorRun,
-    ProcessorStatus, ProcessorWorker, QueuedFile, ReportText, SavedBucket, VerdictBucket,
-    WorkerAct, WorkerCounts, WorkerFile, WorkerFlow, WorkerHistory, WorkerKind, WorkerLibrary,
-    WorkerQueue, WorkerReport, WorkerResources, WorkerSetup, WorkerTables, WorkerTotals,
+    ProcessorStatus, ProcessorWorker, QueuedFile, ReportText, SavedBucket, SetupDocuments,
+    VerdictBucket, WorkerAct, WorkerCounts, WorkerFile, WorkerFlow, WorkerHistory, WorkerKind,
+    WorkerLibrary, WorkerQueue, WorkerReport, WorkerResources, WorkerSetup, WorkerTables,
+    WorkerTotals,
 };
 use crate::core::config::ProcessorConfig;
 use crate::core::outbound::{
@@ -961,6 +962,10 @@ impl Processor for Tdarr {
         let setup = WorkerSetup {
             libraries: self::libraries(&libraries),
             flows: self::flows(&flows),
+            documents: SetupDocuments {
+                libraries: documents(&libraries).into_iter().cloned().collect(),
+                flows: documents(&flows).into_iter().cloned().collect(),
+            },
         };
         *self.setup.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(setup));
         Ok(())
@@ -1159,7 +1164,7 @@ mod tests {
     }
 
     /// The path of the file whose record was saved.
-    const KNOWN_FILE: &str = "/media/hush/queue/shows/hevc_1080p/Avatar - The Last Airbender (2024) {tvdb-385925}/Season 01/Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv";
+    const KNOWN_FILE: &str = "/media/processing/queue/shows/hevc_1080p/Avatar - The Last Airbender (2024) {tvdb-385925}/Season 01/Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv";
 
     /// The worker's records as they were saved, each answered to the question that asks for
     /// it: a collection in whole, or one file by its path. Any other file has no record,
@@ -1186,7 +1191,7 @@ mod tests {
     }
 
     /// Where the file waited that a worker was on when its answers were saved.
-    const WAITING_FILE: &str = "/media/hush/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
+    const WAITING_FILE: &str = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
 
     #[tokio::test]
     async fn its_version_nodes_and_workers_are_read_with_get_alone() {
@@ -1384,7 +1389,7 @@ mod tests {
             WorkerLibrary {
                 id: "jGVfjOD1m".to_string(),
                 name: "Movies - HUSH 4K Downscale".to_string(),
-                folder: "/media/hush/queue/movies/downscale".to_string(),
+                folder: "/media/processing/queue/movies/downscale".to_string(),
                 flow_id: Some("hush_pipeline_movie_1080_master_v1".to_string()),
                 priority: Some(1),
                 held: false,
@@ -1470,13 +1475,13 @@ mod tests {
         );
         assert_eq!(
             setup
-                .library_of("/media/hush/queue/movies/hevc_1080p/A (2001)/a.mkv")
+                .library_of("/media/processing/queue/movies/hevc_1080p/A (2001)/a.mkv")
                 .map(|l| l.name.as_str()),
             Some("Movies - HUSH HEVC 1080p")
         );
         for outside in [
-            "/media/hush/queue/movies/hevc_1080p",
-            "/media/hush/queue/movies/hevc_1080p_old/a.mkv",
+            "/media/processing/queue/movies/hevc_1080p",
+            "/media/processing/queue/movies/hevc_1080p_old/a.mkv",
             "/media/movies/A (2001)/a.mkv",
             "a.mkv",
         ] {
@@ -1490,6 +1495,7 @@ mod tests {
                 {"name": "No id", "folder": "/queue/x"}
             ])),
             flows: Vec::new(),
+            documents: SetupDocuments::default(),
         };
         assert_eq!(nested.libraries.len(), 2);
         assert_eq!(nested.library_of("/queue/movies/a.mkv").unwrap().id, "b");
@@ -1583,7 +1589,7 @@ mod tests {
             })
         );
         // A file the worker has no record of: an empty body, which is an answer.
-        let unknown = "/media/hush/queue/movies/audio_1080p/A (2001)/a.mkv";
+        let unknown = "/media/processing/queue/movies/audio_1080p/A (2001)/a.mkv";
         assert_eq!(t.file(unknown).await.unwrap(), FileAnswer::Absent);
         let sent = recorded.calls_sent();
         let Body::Json(text) = &sent[2].body else {
@@ -2000,11 +2006,11 @@ mod tests {
             },
             WorkerAct::Scan {
                 library: "HushShowHEVC_1080".into(),
-                folder: "/media/hush/queue/shows/hevc_1080p".into(),
+                folder: "/media/processing/queue/shows/hevc_1080p".into(),
             },
             WorkerAct::Watch {
                 library: "HushShowHEVC_1080".into(),
-                folder: "/media/hush/queue/shows/hevc_1080p".into(),
+                folder: "/media/processing/queue/shows/hevc_1080p".into(),
                 on: false,
             },
             WorkerAct::Flow {
@@ -2078,11 +2084,11 @@ mod tests {
                 ),
                 (
                     SCAN_PATH.to_string(),
-                    json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFindNew", "arrayOrPath": "/media/hush/queue/shows/hevc_1080p"}}})
+                    json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFindNew", "arrayOrPath": "/media/processing/queue/shows/hevc_1080p"}}})
                 ),
                 (
                     WATCH_PATH.to_string(),
-                    json!({"data": {"auto": false, "folder": "/media/hush/queue/shows/hevc_1080p", "dbID": "HushShowHEVC_1080", "status": false}})
+                    json!({"data": {"auto": false, "folder": "/media/processing/queue/shows/hevc_1080p", "dbID": "HushShowHEVC_1080", "status": false}})
                 ),
                 (
                     RECORDS_PATH.to_string(),
