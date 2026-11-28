@@ -64,7 +64,7 @@ use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 
 /// What a write needs, as its disabled button says.
-fn needs_access(name: &str) -> String {
+pub(super) fn needs_access(name: &str) -> String {
     format!("Needs write access to {name}")
 }
 

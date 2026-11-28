@@ -4,6 +4,9 @@
 //! - `POST /processing/plans`: what a run of one file of a title through one flow would do, from
 //!   the file's probe (the image's ffprobe over the read-only mount), the title and the settings
 //!   chosen. Nothing is written.
+//! - `GET /processing/options` with the controller's worker as `service` ([`options`]): every flow
+//!   in force with the plan's verdict for the file and whether a run of it would start now, for
+//!   the Send to processing dialog (part P6, Process through the controller).
 //! - `POST /processing/runs` with the controller's worker as `service` starts a run of a flow
 //!   applied to it: the owner's alone. The plan is made again there, and a file it does not run
 //!   (the flow does not apply, a check skips or stops it, the file is not readable) starts none.
@@ -14,7 +17,11 @@
 //! - A run's detail (`GET /processing/runs/{id}`) carries its plan, its steps with their evidence
 //!   and its result ([`detail`]).
 
-use super::processing::{SendRequest, not_allowed, problem, title_file};
+use super::processing::{
+    FlowOption, OptionAudio, OptionFile, OptionService, SendOptions, SendRequest, not_allowed,
+    problem, title_file,
+};
+use super::processing_flows::needs_access;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::catalog::store as catalog_store;
@@ -162,8 +169,8 @@ struct Planned {
     language_code: Option<&'static str>,
     /// The code of the problem a start answers with when the plan does not run.
     refusal: Option<(StatusCode, &'static str)>,
-    /// The open run a bridge holds the file with, by its run id and its service.
-    held: Option<(Option<String>, String)>,
+    /// The open run that holds the file, wherever it is ([`held_source`]).
+    held: Option<Holder>,
 }
 
 /// The worker the controller writes to: the one asked for, else the first Tdarr.
@@ -182,15 +189,25 @@ fn controller_worker(state: &AppState, asked: Option<&str>) -> AppResult<Arc<dyn
         .ok_or_else(|| AppError::not_found("No worker the processing controller writes to."))
 }
 
-/// The plan of one file through one flow, with what a start needs.
-async fn planned(
-    state: &AppState,
-    service: &str,
-    title: &str,
-    file: &str,
-    key: &str,
-    chosen: &Chosen,
-) -> AppResult<Planned> {
+/// What the plans of one file read once, whatever the flow: the title and the file, the catalog's
+/// copy of it, the file's facts for the conditions and its probe.
+struct FileRead {
+    title_ref: catalog_store::TitleRef,
+    held: catalog_store::TitleFile,
+    path: String,
+    copy: catalog_store::CopyRow,
+    name: String,
+    facts: Facts,
+    probe: Option<crate::core::media::Probe>,
+    kind: Kind,
+    /// The title's original language as the manager names it, and the manager's media info.
+    original: Option<String>,
+    media_info: Option<Value>,
+}
+
+/// One file of a title, read for its plans: the probe is the image's ffprobe over the read-only
+/// mount.
+async fn read_file(state: &AppState, title: &str, file: &str) -> AppResult<FileRead> {
     let (title_ref, held, path) = title_file(state, title.trim(), file.trim()).await?;
     let copy_id = held.copy_id.ok_or_else(|| {
         AppError::bad_request("The file is no manager's: folder libraries come later.")
@@ -202,52 +219,6 @@ async fn planned(
         .await?
         .into_iter()
         .next();
-    // The flow in force, and its last apply to this worker.
-    let folder = match state.config.flows_path.as_deref() {
-        Some(p) => Some(flows::folder(p, false).await),
-        None => None,
-    };
-    let all_flows = flows::in_force(
-        &state.pool,
-        flows::origin(&state.settings),
-        folder.as_deref(),
-    )
-    .await?;
-    // The groups the flows write: a source of one of them has no group of its own to keep.
-    let own = crate::processing::handback::own_groups(all_flows.iter().map(|f| &f.flow));
-    let in_force = all_flows
-        .into_iter()
-        .find(|f| f.flow.key == key.trim())
-        .ok_or_else(|| AppError::not_found(format!("There is no flow `{}`.", key.trim())))?;
-    let flow = in_force.flow.clone();
-    let apply = store::last_apply(&state.pool, &flow.key)
-        .await?
-        .filter(|a| a.integration == service);
-    let applied_hash = match &apply {
-        Some(a) => store::flow_versions(&state.pool, &flow.key)
-            .await?
-            .into_iter()
-            .find(|v| v.version == a.version)
-            .map(|v| v.steps_hash),
-        None => None,
-    };
-    let controller = folder.as_ref().and_then(|f| f.controller.clone());
-    let roots = controller
-        .as_ref()
-        .map(|c| c.roots.clone())
-        .unwrap_or_default();
-    let ids: Vec<String> = roots.iter().map(|r| r.id.clone()).collect();
-    let served: Vec<String> = flow.served_roots(&ids).into_iter().cloned().collect();
-    // A root on the file's own dataset: the hand-back is a rename.
-    let root = runs::root_for(&path, &roots, &served, |r| {
-        runs::same_dataset(Path::new(&path), Path::new(&r.path))
-    })
-    .cloned();
-    let applied_roots = apply
-        .as_ref()
-        .map(|a| Documents::of_apply(a).roots())
-        .unwrap_or_default();
-
     // The file as the plan reads it: its name, the manager's parse and probe, then ffprobe's.
     let name = file_name(&path).to_string();
     let release = serde_json::from_value(copy.held.clone())
@@ -301,9 +272,264 @@ async fn planned(
             None
         }
     };
-    let probed = probe.is_some();
+    Ok(FileRead {
+        title_ref,
+        held,
+        path,
+        copy,
+        name,
+        facts,
+        probe,
+        kind,
+        original,
+        media_info,
+    })
+}
+
+/// The flows in force and the installation's queue roots, read once for the plans of a file.
+struct Installed {
+    flows: Vec<flows::InForce>,
+    /// The groups the flows write: a source of one of them has no group of its own to keep.
+    own: Vec<String>,
+    roots: Vec<Root>,
+    root_ids: Vec<String>,
+}
+
+async fn installed(state: &AppState) -> AppResult<Installed> {
+    let folder = match state.config.flows_path.as_deref() {
+        Some(p) => Some(flows::folder(p, false).await),
+        None => None,
+    };
+    let all = flows::in_force(
+        &state.pool,
+        flows::origin(&state.settings),
+        folder.as_deref(),
+    )
+    .await?;
+    let own = crate::processing::handback::own_groups(all.iter().map(|f| &f.flow));
+    let roots = folder
+        .as_ref()
+        .and_then(|f| f.controller.as_ref())
+        .map(|c| c.roots.clone())
+        .unwrap_or_default();
+    let root_ids = roots.iter().map(|r| r.id.clone()).collect();
+    Ok(Installed {
+        flows: all,
+        own,
+        roots,
+        root_ids,
+    })
+}
+
+/// A flow's standing on a worker for one file: its last apply there, whether that apply holds the
+/// flow's steps, and the queue root the file would be staged under.
+struct Standing {
+    apply: Option<store::FlowApply>,
+    /// The last apply wrote the flow's steps as they are.
+    applied: bool,
+    /// A root the flow serves on the file's own dataset: the hand-back is a rename.
+    root: Option<Root>,
+    /// The last apply wrote that root's library.
+    root_applied: bool,
+}
+
+async fn standing(
+    state: &AppState,
+    service: &str,
+    flow: &Flow,
+    path: &str,
+    installed: &Installed,
+) -> AppResult<Standing> {
+    let apply = store::last_apply(&state.pool, &flow.key)
+        .await?
+        .filter(|a| a.integration == service);
+    let applied_hash = match &apply {
+        Some(a) => store::flow_versions(&state.pool, &flow.key)
+            .await?
+            .into_iter()
+            .find(|v| v.version == a.version)
+            .map(|v| v.steps_hash),
+        None => None,
+    };
+    let applied = apply.is_some() && applied_hash.as_deref() == Some(flow.steps_hash().as_str());
+    let served: Vec<String> = flow
+        .served_roots(&installed.root_ids)
+        .into_iter()
+        .cloned()
+        .collect();
+    let root = runs::root_for(path, &installed.roots, &served, |r| {
+        runs::same_dataset(Path::new(path), Path::new(&r.path))
+    })
+    .cloned();
+    let applied_roots = apply
+        .as_ref()
+        .map(|a| Documents::of_apply(a).roots())
+        .unwrap_or_default();
+    let root_applied = matches!(&root, Some(r) if applied_roots.contains(&r.id));
+    Ok(Standing {
+        apply,
+        applied,
+        root,
+        root_applied,
+    })
+}
+
+/// The tag that keeps the file's title from every processing service, when it carries one (P6's
+/// protection takes over from the tag).
+fn protected_of(state: &AppState, held: &catalog_store::TitleFile) -> Option<&'static str> {
+    state
+        .engines
+        .processors
+        .iter()
+        .find_map(|p| super::processing::protected_by(p.as_ref(), held))
+}
+
+/// The open run a file is held by: its run id, when one is known, and its service.
+type Holder = (Option<String>, String);
+
+/// The open run that holds a file wherever it is: one the table stores (Singularr's own or a
+/// service's), else a bridge's job its `GET /stage` names now. A file runs once at a time. A
+/// bridge that does not answer leaves what the table stores, and with the sync off no bridge is
+/// asked.
+async fn held_source(state: &AppState, path: &str) -> AppResult<Option<Holder>> {
+    if let Some(open) = store::open_of_any_source(&state.pool, path)
+        .await?
+        .into_iter()
+        .next()
+    {
+        return Ok(Some((Some(open.id), open.integration)));
+    }
+    if !state.config.sync.enabled {
+        return Ok(None);
+    }
+    for bridge in state
+        .engines
+        .processors
+        .iter()
+        .filter(|b| b.role() == "bridge")
+    {
+        match bridge.options(path).await {
+            Ok(Some(found)) => {
+                if let Some(job) = found
+                    .flows
+                    .iter()
+                    .filter(|f| f.reason.as_deref() == Some("already_staged"))
+                    .find_map(|f| f.job.clone())
+                {
+                    return Ok(Some((
+                        Some(crate::processing::model::run_id(bridge.id(), &job)),
+                        bridge.id().to_string(),
+                    )));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(service = %bridge.id(), error = %e, "a bridge was not asked about a file to plan");
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The words of a plan that does not run, the same in a plan, a start and the options.
+const OPEN_RUN: &str = "The file has an open run";
+const NOT_RECORDED: &str = "Not recorded";
+const NEEDS_APPLY: &str = "Needs Apply";
+const NO_ROOT: &str = "No queue root for this file";
+const NOT_READABLE: &str = "File not readable";
+
+/// A file's value as a plan says it, in the pages' words: a video codec by its name (`HEVC`, not
+/// `H265`).
+fn value_words(value: &str) -> String {
+    let word = |part: &str| match serde_json::from_value(json!(part)) {
+        Ok(codec) => super::pages::labels::codec(codec).to_string(),
+        Err(_) => part.to_string(),
+    };
+    value.split(", ").map(word).collect::<Vec<_>>().join(", ")
+}
+
+/// Why a flow does not take a file, in a few words, with the problem a start answers then.
+type Misfit = (String, StatusCode, &'static str);
+
+/// A misfit a start refuses with 422.
+fn unprocessable(words: String) -> Option<Misfit> {
+    Some((words, StatusCode::UNPROCESSABLE_ENTITY, "singularr.refused"))
+}
+
+/// Why a flow does not take a file, from its plan: the file's manager is not one of the flow's
+/// (`manager`, its name), the flow's `applies` does not hold, or a check skips or stops it.
+/// `None`: the flow takes the file.
+fn misfit(plan: &Plan, manager: Option<&str>) -> Option<Misfit> {
+    if let Some(manager) = manager {
+        return unprocessable(format!("Does not apply: {manager}"));
+    }
+    if !plan.fits {
+        let value = plan
+            .applies
+            .as_ref()
+            .and_then(|a| a.value.as_str())
+            .map(value_words)
+            .filter(|v| !v.is_empty());
+        return unprocessable(match value {
+            Some(v) => format!("Does not apply: {v}"),
+            None => "Does not apply".to_string(),
+        });
+    }
+    let reason = plan.reason.clone().unwrap_or_default();
+    match plan.outcome.as_str() {
+        flow_run::SKIP => Some((
+            format!("Not needed: {reason}"),
+            StatusCode::CONFLICT,
+            "singularr.not_needed",
+        )),
+        flow_run::STOP => unprocessable(format!("Refused: {reason}")),
+        _ => None,
+    }
+}
+
+/// What keeps a flow that takes a file from running it now, by its code in the options and its
+/// words: its version not recorded, the worker not holding its steps, no queue root for the file
+/// that the worker holds, the file not readable here.
+fn unready(
+    version: Option<i32>,
+    standing: &Standing,
+    probed: bool,
+) -> Option<(&'static str, &'static str)> {
+    if version.is_none() {
+        Some(("not_recorded", NOT_RECORDED))
+    } else if !standing.applied {
+        Some(("not_applied", NEEDS_APPLY))
+    } else if !standing.root_applied {
+        Some(("no_root", NO_ROOT))
+    } else if !probed {
+        Some(("not_readable", NOT_READABLE))
+    } else {
+        None
+    }
+}
+
+/// The plan of one file through one flow, with what a start needs.
+async fn planned(
+    state: &AppState,
+    service: &str,
+    title: &str,
+    file: &str,
+    key: &str,
+    chosen: &Chosen,
+) -> AppResult<Planned> {
+    let read = read_file(state, title, file).await?;
+    let installed = installed(state).await?;
+    let in_force = installed
+        .flows
+        .iter()
+        .find(|f| f.flow.key == key.trim())
+        .ok_or_else(|| AppError::not_found(format!("There is no flow `{}`.", key.trim())))?;
+    let flow = in_force.flow.clone();
+    let standing = standing(state, service, &flow, &read.path, &installed).await?;
+    let (path, copy, facts) = (&read.path, &read.copy, &read.facts);
+    let probed = read.probe.is_some();
     let mut plan =
-        flow_run::plan(&flow, &facts, chosen).map_err(|e| AppError::bad_request(e.to_string()))?;
+        flow_run::plan(&flow, facts, chosen).map_err(|e| AppError::bad_request(e.to_string()))?;
 
     let integration = state.config.integration(&copy.engine);
     let manager_type = integration.map(|i| i.kind.as_str().to_string());
@@ -361,11 +587,12 @@ async fn planned(
                                      "episodes": episode_numbers, "episode_ids": episode_ids})),
         _ => None,
     };
-    let language_code = original.as_deref().and_then(flow_run::language_code);
+    let language_code = read.original.as_deref().and_then(flow_run::language_code);
     // The output's name and group: the manager's parse of each name tried against the source's
     // own score (part P5). A manager that does not answer leaves an output it imports unnamed.
     let editions = facts.release.editions.clone();
-    let dynamic_range = media_info
+    let dynamic_range = read
+        .media_info
         .as_ref()
         .and_then(|m| m.get("videoDynamicRangeType"))
         .and_then(Value::as_str)
@@ -376,10 +603,10 @@ async fn planned(
         .flatten()
         .collect();
     let source = crate::processing::handback::SourceOf {
-        kind,
+        kind: read.kind,
         title_id: Some(copy.engine_title_id),
         file_id: Some(copy.engine_file_id),
-        file: &name,
+        file: &read.name,
         title: &copy.title,
         year: copy.year,
         season,
@@ -391,10 +618,10 @@ async fn planned(
         names,
         editions: &editions,
         dynamic_range: dynamic_range.as_deref(),
-        facts: &facts,
-        probe: probe.as_ref(),
+        facts,
+        probe: read.probe.as_ref(),
         language: language_code,
-        own: &own,
+        own: &installed.own,
     };
     let naming_failed = match crate::processing::handback::name_output(
         manager_engine.as_ref(),
@@ -418,7 +645,8 @@ async fn planned(
             plan.output.to == singularr_core::flow::To::Manager
         }
     };
-    let runtime = media_info
+    let runtime = read
+        .media_info
         .as_ref()
         .and_then(|m| m.get("runTime"))
         .and_then(Value::as_str)
@@ -429,51 +657,23 @@ async fn planned(
                 .map(|p| p.iter().fold(0, |s, v| s * 60 + v))
         });
 
-    // Why a run would not start, the first reason that holds.
-    let not_applied =
-        apply.is_none() || applied_hash.as_deref() != Some(flow.steps_hash().as_str());
-    // A title its owner protects from a processing service is never sent (P6's protection takes
-    // over from the tag).
-    let protected = state
-        .engines
-        .processors
-        .iter()
-        .find_map(|p| super::processing::protected_by(p.as_ref(), &held));
+    // Why a run would not start, the first reason that holds. A title its owner protects from a
+    // processing service is never sent (P6's protection takes over from the tag).
+    let protected = protected_of(state, &read.held);
+    // A source an open run holds, here or in a bridge: a file runs once at a time.
+    let held_by = held_source(state, path).await?;
+    let manager_word = manager_name.as_deref().unwrap_or(&copy.engine);
     // A flow for some managers alone; an empty list takes folder libraries only.
     let manager_refused = flow
         .managers
         .as_ref()
         .is_some_and(|m| !m.iter().any(|id| id == &copy.engine));
-    // A bridge's open job on the file, as its `GET /stage` says now: a file runs once at a time. A
-    // bridge that does not answer leaves its runs as the table stores them (`runs::start`).
-    let mut held_by: Option<(Option<String>, String)> = None;
-    for bridge in state
-        .engines
-        .processors
-        .iter()
-        .filter(|b| b.role() == "bridge")
-    {
-        match bridge.options(&path).await {
-            Ok(Some(found)) => {
-                if let Some(job) = found
-                    .flows
-                    .iter()
-                    .filter(|f| f.reason.as_deref() == Some("already_staged"))
-                    .find_map(|f| f.job.clone())
-                {
-                    held_by = Some((
-                        Some(crate::processing::model::run_id(bridge.id(), &job)),
-                        bridge.id().to_string(),
-                    ));
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(service = %bridge.id(), error = %e, "a bridge was not asked about a file to plan");
-            }
-        }
-    }
+    let manager_misfit = if manager_refused {
+        misfit(&plan, Some(manager_word))
+    } else {
+        None
+    };
+    let conflict = (StatusCode::CONFLICT, "singularr.conflict");
     let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) =
         if let Some(tag) = protected {
             (
@@ -482,87 +682,32 @@ async fn planned(
             )
         } else if held_by.is_some() {
             (
-                Some("The file has an open run".to_string()),
+                Some(OPEN_RUN.to_string()),
                 Some((StatusCode::CONFLICT, "singularr.already_staged")),
             )
-        } else if manager_refused {
-            (
-                Some(format!("Does not apply: manager {}", copy.engine)),
-                Some((StatusCode::UNPROCESSABLE_ENTITY, "singularr.refused")),
-            )
-        } else if in_force.version.is_none() {
-            (
-                Some("Not recorded".to_string()),
-                Some((StatusCode::CONFLICT, "singularr.conflict")),
-            )
-        } else if not_applied {
-            (
-                Some("Needs Apply".to_string()),
-                Some((StatusCode::CONFLICT, "singularr.conflict")),
-            )
-        } else if root.is_none()
-            || root
-                .as_ref()
-                .is_some_and(|r| !applied_roots.contains(&r.id))
-        {
-            (
-                Some("No queue root for this file".to_string()),
-                Some((StatusCode::CONFLICT, "singularr.conflict")),
-            )
-        } else if !probed {
-            (
-                Some("File not readable".to_string()),
-                Some((StatusCode::CONFLICT, "singularr.conflict")),
-            )
+        } else if let Some((words, status, code)) = manager_misfit {
+            (Some(words), Some((status, code)))
+        } else if let Some((_, words)) = unready(in_force.version, &standing, probed) {
+            (Some(words.to_string()), Some(conflict))
         } else if naming_failed || episodes_unread {
             (
-                Some(format!(
-                    "Couldn't reach {}",
-                    manager_name.as_deref().unwrap_or(&copy.engine)
-                )),
-                Some((StatusCode::CONFLICT, "singularr.conflict")),
+                Some(format!("Couldn't reach {manager_word}")),
+                Some(conflict),
             )
         } else if no_episodes {
             (
-                Some(format!(
-                    "No episodes in {}",
-                    manager_name.as_deref().unwrap_or(&copy.engine)
-                )),
-                Some((StatusCode::CONFLICT, "singularr.conflict")),
+                Some(format!("No episodes in {manager_word}")),
+                Some(conflict),
             )
-        } else if !plan.fits {
-            let value = plan
-                .applies
-                .as_ref()
-                .and_then(|a| a.value.as_str())
-                .unwrap_or_default();
-            (
-                Some(format!("Does not apply: {value}")),
-                Some((StatusCode::UNPROCESSABLE_ENTITY, "singularr.refused")),
-            )
-        } else if plan.outcome == flow_run::SKIP {
-            (
-                Some(format!(
-                    "Not needed: {}",
-                    plan.reason.clone().unwrap_or_default()
-                )),
-                Some((StatusCode::CONFLICT, "singularr.not_needed")),
-            )
-        } else if plan.outcome == flow_run::STOP {
-            (
-                Some(format!(
-                    "Refused: {}",
-                    plan.reason.clone().unwrap_or_default()
-                )),
-                Some((StatusCode::UNPROCESSABLE_ENTITY, "singularr.refused")),
-            )
+        } else if let Some((words, status, code)) = misfit(&plan, None) {
+            (Some(words), Some((status, code)))
         } else {
             (None, None)
         };
     let view = PlanView {
         service: service.to_string(),
         file: PlanFile {
-            name: name.clone(),
+            name: read.name.clone(),
             path: path.clone(),
             size: copy.size_bytes,
         },
@@ -571,20 +716,21 @@ async fn planned(
             name: flow.name.clone(),
             version: in_force.version,
             steps_hash: flow.steps_hash(),
-            applied: apply.as_ref().map(|a| a.version),
+            applied: standing.apply.as_ref().map(|a| a.version),
         },
         title: PlanTitle {
             id: title.trim().to_string(),
-            name: title_ref.title.clone(),
-            year: title_ref.year,
+            name: read.title_ref.title.clone(),
+            year: read.title_ref.year,
             manager: manager.clone(),
-            original_language: original.clone(),
+            original_language: read.original.clone(),
             language_code: language_code.map(str::to_string),
             runtime,
             protections: copy.protections.clone(),
         },
-        root: root.as_ref().map(|r| r.id.clone()),
-        library: root
+        root: standing.root.as_ref().map(|r| r.id.clone()),
+        library: standing
+            .root
             .as_ref()
             .map(|r| singularr_core::flow::compile::library_id(&flow.key, &r.id)),
         probed,
@@ -611,8 +757,8 @@ async fn planned(
         plan: Some(plan),
         flow: Some(flow),
         version: in_force.version,
-        root,
-        source_path: path,
+        root: standing.root,
+        source_path: path.clone(),
         source_size: copy.size_bytes,
         title_id: copy.title_id,
         season,
@@ -621,6 +767,134 @@ async fn planned(
         language_code,
         refusal,
         held: held_by,
+    })
+}
+
+/// `GET /api/v1/processing/options` with the controller's worker as `service`: every flow in force
+/// with the plan's verdict for the file (the flow's managers, its `applies`, a check that skips or
+/// stops it) and whether a run of it would start now (an open run of the source anywhere, the
+/// flow applied, a queue root, the file readable, Tdarr's `enqueue` with write access). One probe
+/// for every flow, and no manager is asked: the output's name is the plan's, once a flow is
+/// picked. Nothing is written.
+pub(super) async fn options(
+    state: &AppState,
+    title: &str,
+    file: &str,
+    worker: &Arc<dyn Processor>,
+) -> AppResult<SendOptions> {
+    let service = worker.id().to_string();
+    let name_of = |id: &str| {
+        state
+            .config
+            .integration(id)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let name = name_of(&service);
+    let read = read_file(state, title, file).await?;
+    let installed = installed(state).await?;
+    if installed.flows.is_empty() {
+        return Err(AppError::not_found(format!("{name} has no flows.")));
+    }
+    let copy = &read.copy;
+    let manager = name_of(&copy.engine);
+    let held = held_source(state, &read.path).await?;
+    let enqueue = state
+        .engines
+        .access
+        .allows(&service, crate::processing::controller_acts::ENQUEUE);
+    let stats = store::flow_stats(&state.pool, &[], &[], &[]).await?;
+    let probed = read.probe.is_some();
+    let mut options = Vec::new();
+    for f in &installed.flows {
+        let flow = &f.flow;
+        let plan = flow_run::plan(flow, &read.facts, &Chosen::new())
+            .map_err(|e| AppError::bad_request(e.to_string()))?;
+        let off_manager = flow
+            .managers
+            .as_ref()
+            .is_some_and(|m| !m.iter().any(|id| id == &copy.engine));
+        let unfit = misfit(&plan, off_manager.then_some(manager.as_str()));
+        let at = standing(state, &service, flow, &read.path, &installed).await?;
+        // Why a run of a flow that takes the file would not start now, by code and in words. A
+        // run that would stop at staged is none: Tdarr's `enqueue` is the act that starts it.
+        let blocked: Option<(&str, String)> = if held.is_some() {
+            Some(("already_staged", OPEN_RUN.to_string()))
+        } else if let Some((code, words)) = unready(f.version, &at, probed) {
+            Some((code, words.to_string()))
+        } else if !enqueue {
+            Some(("read_only", needs_access(&name)))
+        } else {
+            None
+        };
+        let worker_flow = singularr_core::flow::compile::flow_id(&flow.key);
+        let stat = stats
+            .iter()
+            .find(|s| s.integration == service && s.flow == worker_flow);
+        let audio = plan
+            .steps
+            .iter()
+            .find(|s| s.kind == singularr_core::flow::StepKind::Audio)
+            .map(|s| OptionAudio {
+                languages: s.settings.get("languages").cloned(),
+            });
+        options.push(FlowOption {
+            flow: flow.key.clone(),
+            label: flow.name.clone(),
+            about: None,
+            fits: unfit.is_none(),
+            would_send: Some(unfit.is_none() && blocked.is_none()),
+            unfit: unfit.map(|m| m.0),
+            mode: None,
+            reason: blocked.as_ref().map(|b| b.0.to_string()),
+            why: blocked.map(|b| b.1),
+            open_run: held.as_ref().and_then(|h| h.0.clone()),
+            queue: None,
+            worker: None,
+            runs: stat.map(|s| s.runs).unwrap_or(0),
+            saved_percent: stat.and_then(|s| s.saved_percent()),
+            median_seconds: stat
+                .and_then(|s| s.median_seconds)
+                .map(|m| m.round() as i64),
+            last_run: stat.and_then(|s| s.last_run),
+            version: f.version,
+            steps: flow
+                .steps
+                .iter()
+                .map(|s| s.kind().label().to_string())
+                .collect(),
+            audio,
+        });
+    }
+    // What would start first, the most used at the top; then what fits; then what does not.
+    let rank = |o: &FlowOption| (!o.fits, o.would_send == Some(false), o.runs == 0);
+    options.sort_by_key(|o| (rank(o), std::cmp::Reverse(o.runs)));
+    let why = if let Some(tag) = protected_of(state, &read.held) {
+        Some(super::processing::protected_words(tag))
+    } else if !state.config.sync.enabled {
+        Some(super::processing::SYNC_OFF.to_string())
+    } else {
+        None
+    };
+    let language = state.settings.locale().language();
+    Ok(SendOptions {
+        title: super::pages::labels::title_id(&read.title_ref.kind, read.title_ref.tmdb_id)
+            .unwrap_or_else(|| title.trim().to_string()),
+        file: OptionFile {
+            name: read.name.clone(),
+            path: read.path.clone(),
+            size: copy.size_bytes,
+        },
+        service: OptionService {
+            id: service,
+            name,
+            access: if enqueue { "act" } else { "read" }.to_string(),
+            offers: state.config.sync.enabled,
+        },
+        can_send: why.is_none(),
+        why,
+        options,
+        dual_audio: flow_run::language_code_of_tag(&language).map(|c| vec![c.to_string()]),
     })
 }
 

@@ -274,6 +274,7 @@ pub fn value_of(c: &Condition, f: &Facts) -> Value {
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| unknown("video codec")),
             "name" => f.name.clone(),
+            "kind" => f.kind.map_or(unknown("kind"), |k| k.label().to_string()),
             "group" => f
                 .release
                 .group
@@ -681,6 +682,69 @@ pub fn language_code(name: &str) -> Option<&'static str> {
     CODES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
 }
 
+/// The ISO 639-2 code of a language tag's language (`en-US` is `eng`), in the codes
+/// [`language_code`] gives: the language dual audio keeps beside the original is the
+/// installation's. `None` for a language it does not know.
+pub fn language_code_of_tag(tag: &str) -> Option<&'static str> {
+    const CODES: &[(&str, &str)] = &[
+        ("en", "eng"),
+        ("de", "deu"),
+        ("fr", "fra"),
+        ("es", "spa"),
+        ("it", "ita"),
+        ("ja", "jpn"),
+        ("ko", "kor"),
+        ("zh", "zho"),
+        ("ru", "rus"),
+        ("pt", "por"),
+        ("nl", "nld"),
+        ("sv", "swe"),
+        ("no", "nor"),
+        ("nb", "nor"),
+        ("nn", "nor"),
+        ("da", "dan"),
+        ("fi", "fin"),
+        ("pl", "pol"),
+        ("hi", "hin"),
+        ("ar", "ara"),
+        ("tr", "tur"),
+        ("he", "heb"),
+        ("cs", "ces"),
+        ("hu", "hun"),
+        ("el", "ell"),
+        ("th", "tha"),
+        ("vi", "vie"),
+        ("uk", "ukr"),
+        ("id", "ind"),
+        ("ms", "msa"),
+        ("ro", "ron"),
+        ("ta", "tam"),
+        ("te", "tel"),
+        ("is", "isl"),
+        ("fa", "fas"),
+        ("bn", "ben"),
+        ("bg", "bul"),
+        ("ca", "cat"),
+        ("hr", "hrv"),
+        ("sr", "srp"),
+        ("sk", "slk"),
+        ("sl", "slv"),
+        ("lt", "lit"),
+        ("lv", "lav"),
+        ("et", "est"),
+        ("tl", "tgl"),
+        ("ur", "urd"),
+        ("ml", "mal"),
+        ("kn", "kan"),
+        ("mr", "mar"),
+    ];
+    let primary = tag.trim().split(['-', '_']).next()?.to_ascii_lowercase();
+    CODES
+        .iter()
+        .find(|(t, c)| *t == primary || *c == primary)
+        .map(|(_, c)| *c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +924,31 @@ to = "in_place"
     }
 
     #[test]
+    fn a_flow_for_episodes_says_a_movie_is_not_one_of_its_files() {
+        let flow = Flow::from_toml(
+            r#"
+[flow]
+key = "episodes"
+name = "Episodes"
+applies = { file = { kind = ["Episode"] } }
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+
+[output]
+to = "manager"
+"#,
+        )
+        .unwrap();
+        let movie = facts("Film (2001) [Bluray-1080p].mkv", 12 << 30, None);
+        let p = plan(&flow, &movie, &Chosen::new()).unwrap();
+        assert!(!p.fits);
+        assert_eq!(p.applies.unwrap().value, json!("movie"));
+    }
+
+    #[test]
     fn run_ids_samples_and_languages_follow_the_ledger() {
         assert!(is_run_id("20261127T193000Z-1a2b3c4d"));
         assert_eq!(
@@ -883,5 +972,14 @@ to = "in_place"
         assert_eq!(sample_offsets(1000), vec![(0, 1000)]);
         assert_eq!(language_code(" English "), Some("eng"));
         assert_eq!(language_code("Klingon"), None);
+        // A language tag's language in the same codes: the region and the script do not count.
+        assert_eq!(language_code_of_tag("en-US"), Some("eng"));
+        assert_eq!(language_code_of_tag("pt-BR"), Some("por"));
+        assert_eq!(language_code_of_tag("de"), Some("deu"));
+        assert_eq!(language_code_of_tag("zh_Hant_TW"), Some("zho"));
+        assert_eq!(language_code_of_tag(" nb-NO "), Some("nor"));
+        assert_eq!(language_code_of_tag("deu"), Some("deu"));
+        assert_eq!(language_code_of_tag("tlh"), None);
+        assert_eq!(language_code_of_tag(""), None);
     }
 }
