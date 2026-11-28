@@ -81,6 +81,10 @@ step "tests (ssr, workspace)" \
 # tree that has them sets): clippy and the app's tests again with them on. The two steps above
 # are the build without them, as the public tree makes it.
 if [ -n "${SINGULARR_GATE_FEATURES:-}" ]; then
+  # A feature's own module that `cargo fmt` skips because the public tree lacks its file.
+  if [ -f app/src/engines/hush_flows.rs ]; then
+    step "fmt (bridge-parity module)" rustfmt --edition 2024 --check app/src/engines/hush_flows.rs
+  fi
   step "clippy (ssr, $SINGULARR_GATE_FEATURES, all targets)" \
     cargo clippy --locked -p singularr --all-targets --no-default-features \
     --features "ssr,$SINGULARR_GATE_FEATURES" -- -D warnings
