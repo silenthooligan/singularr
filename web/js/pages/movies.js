@@ -60,7 +60,7 @@
         { key: 'rt', label: 'Rotten Tomatoes', type: 'num', optional: true, tip: 'Critics score', render: r => (r.rt != null ? r.rt + '%' : '') },
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
         { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : none('No file')) },
-        { key: 'video', label: 'Video', optional: true, cls: 'c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
+        { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
         { key: 'audio', label: 'Audio', cls: 'hide-lg c-dim', value: r => MQ.media.audio(r.media?.[0]) || r.audio || '', render: r => MQ.media.cell(r.media, 'audio') || r.audio || '' },
         { key: 'editions', label: 'Editions', cls: 'hide-lg', value: r => (r.editions || []).join(', '), sortValue: r => (r.editions || []).length * 100 + (r.editions?.[0] === 'Theatrical' ? 0 : 1), render: editionsCell },
         { key: 'files', label: 'Files', type: 'num', cls: 'hide-lg', tip: 'Files across editions', render: r => (r.files ? fmt.num(r.files) : none('0')) },

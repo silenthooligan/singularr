@@ -61,8 +61,8 @@
         { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => (libs.find(l => l.id === r.library)?.name || r.library || '') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'plays', label: 'Plays', type: 'num', optional: true, render: r => (r.plays ? fmt.num(r.plays) : none('0')) },
-        { key: 'video', label: 'Video', optional: true, cls: 'c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
-        { key: 'audio', label: 'Audio', optional: true, cls: 'c-dim', value: r => MQ.media.audio(r.media?.[0]), render: r => MQ.media.cell(r.media, 'audio') },
+        { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
+        { key: 'audio', label: 'Audio', cls: 'hide-lg c-dim', value: r => MQ.media.audio(r.media?.[0]), render: r => MQ.media.cell(r.media, 'audio') },
       ];
       const decades = [...new Set(rows.map(r => decade(r.year)).filter(Boolean))].sort().reverse();
       /* A view earns its tab when the library has rows for it. */
