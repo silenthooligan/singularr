@@ -623,7 +623,7 @@
     const name = (MQ.workspace?.integrations || []).find(i => i.id === act.integration)?.name || act.integration;
     if (act.state === 'sent' || act.state === 'confirmed') return { ok: true, status: 200, data: { act_id: act.id, manager: act.integration, command: act.result?.command ?? null, state: act.state } };
     if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${name} gave no clear answer and may have taken it.` } };
-    if (act.state === 'cancelled') return { ok: false, status: 409, data: { act: act.id, detail: 'Cancelled' } };
+    if (act.state === 'cancelled') return { ok: false, status: 409, data: { act: act.id, detail: 'Canceled' } };
     const status = { access: 403, refused: 422, not_offered: 409, sync_off: 409, stranded: 409, by_hand: 409, moved_on: 409, absent: 409, gone: 404 }[act.errorClass] || 502;
     /* One sentence a class. A refusal is in the service's own words, one line; a connection's error stays on the act. */
     const said = MQ.said(act.error);

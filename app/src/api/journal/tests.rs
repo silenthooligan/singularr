@@ -310,6 +310,27 @@ fn every_kind() -> Vec<Event> {
             json!({"key": "convert-hevc", "name": "Convert to HEVC"}),
         ),
         ev(
+            "processing_run_started",
+            "title",
+            "1",
+            "user:owner@example.org",
+            json!({"run": "worker:20261128T120000Z-1a2b3c4d", "service": "worker", "flow": "convert-hevc", "flow_name": "Convert to HEVC", "class": "hand", "state": "queued", "file": "Arrival (2016).mkv"}),
+        ),
+        ev(
+            "processing_run_changed",
+            "title",
+            "1",
+            "sync",
+            json!({"run": "worker:20261128T120000Z-1a2b3c4d", "service": "worker", "flow": "convert-hevc", "class": "hand", "state": "waiting", "file": "Arrival (2016).mkv"}),
+        ),
+        ev(
+            "processing_run_closed",
+            "title",
+            "1",
+            "sync",
+            json!({"run": "worker:20261128T120000Z-1a2b3c4d", "service": "worker", "flow": "convert-hevc", "class": "hand", "state": "failed", "file": "Arrival (2016).mkv", "detail": "step 1 (video): the encode failed", "failure": "step", "step": 1}),
+        ),
+        ev(
             "processing_worker_changed",
             "engine",
             "worker",

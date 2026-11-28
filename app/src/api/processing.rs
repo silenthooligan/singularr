@@ -400,6 +400,9 @@ pub struct RunDetail {
     /// text of each is asked on its own. Null when no worker holds a record of the file, or
     /// the worker keeps no reports.
     pub reports: Option<RunReportsView>,
+    /// A run of the processing controller's: its plan, its steps with their evidence, its
+    /// result. Null for a service's run.
+    pub controller: Option<super::processing_runs::ControllerDetail>,
 }
 
 /// `GET /api/v1/processing`.
@@ -966,11 +969,13 @@ async fn one(state: &AppState, id: &str) -> AppResult<RunDetail> {
     } else {
         None
     };
+    let controller = super::processing_runs::detail(state, &run).await?;
     Ok(RunDetail {
         run: view.run,
         title: view.title,
         raw,
         reports,
+        controller,
     })
 }
 
@@ -1135,9 +1140,15 @@ pub struct SendRequest {
     /// The flow's id, as the options list it.
     pub flow: String,
     /// The integration id of the service to send through. Left out: the installation's
-    /// bridge.
+    /// bridge. The worker the processing controller writes to starts a run of the controller's:
+    /// `flow` is then a flow's key, applied to that worker.
     #[serde(default)]
     pub service: Option<String>,
+    /// For a run of the controller's: the settings chosen, by step kind (the audio step's alone:
+    /// `{"audio": {"languages": {"original_and": ["eng"]}}}` for dual audio).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub settings: Option<std::collections::BTreeMap<String, serde_json::Map<String, Value>>>,
 }
 
 /// A file that was sent.
@@ -1197,7 +1208,7 @@ fn not_offered_words(name: &str) -> String {
     format!("Sending not supported by {name}")
 }
 
-fn protected_words(tag: &str) -> String {
+pub(super) fn protected_words(tag: &str) -> String {
     format!("Protected by tag {tag}")
 }
 
@@ -1208,7 +1219,7 @@ fn unconfirmed_words(name: &str) -> String {
 
 /// The tag that keeps this file's title away from a service, when the title carries it in
 /// the manager whose file this is. The word is the service's adapter's.
-fn protected_by(processor: &dyn Processor, file: &TitleFile) -> Option<&'static str> {
+pub(super) fn protected_by(processor: &dyn Processor, file: &TitleFile) -> Option<&'static str> {
     let tag = processor.protecting_tag()?;
     file.tags
         .iter()
@@ -1246,7 +1257,7 @@ fn sender(state: &AppState, asked: Option<&str>) -> AppResult<(Arc<dyn Processor
 
 /// One file of a title, by the title's id and the file's name: the title, the file as the
 /// catalog holds it, and where it lies. The path never comes from the caller.
-async fn title_file(
+pub(super) async fn title_file(
     state: &AppState,
     title: &str,
     file: &str,
@@ -1596,6 +1607,18 @@ async fn send(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // The worker the processing controller writes to: a run of the controller's.
+    if let Some(worker) = asked
+        .and_then(|id| state.engines.processor(id))
+        .filter(|p| p.kind() == crate::processing::controller::WORKER)
+    {
+        return super::processing_runs::start(state, caller, body, worker.clone()).await;
+    }
+    if body.settings.is_some() {
+        return Err(AppError::bad_request(
+            "`settings` are for a run of the processing controller.",
+        ));
+    }
     let (processor, name) = sender(state, asked)?;
     // A key that names a send already is that send as it stands, however the files moved on.
     let actor = caller.actor();
@@ -1691,8 +1714,8 @@ async fn send_answer(
         outbox::CANCELLED => Ok(titled(
             StatusCode::CONFLICT,
             "singularr.conflict",
-            "Cancelled",
-            "The send was cancelled.",
+            "Canceled",
+            "The send was canceled.",
         )
         .with_act(act.id)
         .into_response()),

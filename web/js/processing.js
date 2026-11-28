@@ -17,8 +17,11 @@
     staged: ['Waiting', 'proc'], working: ['Working', 'proc'], verifying: ['Verifying', 'proc'],
     imported: ['Imported', 'ok'], failed: ['Failed', 'bad'], refused: ['Refused', 'bad'],
     pruned: ['Cleared', 'mute'], superseded: ['Superseded', 'mute'],
+    /* The processing controller's own: queued in Singularr, waiting in the worker, handing back, closed. */
+    queued: ['Queued', 'info'], waiting: ['Waiting', 'proc'], handing_back: ['Importing', 'proc'],
+    placed: ['Completed', 'ok'], not_needed: ['Completed', 'mute'], cancelled: ['Canceled', 'mute'],
   };
-  const OPEN = ['staged', 'working', 'verifying'];
+  const OPEN = ['staged', 'working', 'verifying', 'queued', 'waiting', 'handing_back'];
   const isOpen = r => OPEN.includes(r.state);
   const word = r => (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
   const tone = r => (r.stuck ? 'warn' : (STATES[r.state] || ['', 'mute'])[1]);
@@ -136,6 +139,7 @@
           ${(r.replaced || []).map(x => fileBlock('Replaced', x, x.stillThere ? 'On disk' : 'Removed'))}
         </div>
         ${r.events?.length ? html`<h4>Steps</h4><ol class="mq-timeline">${r.events.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${e.event === 'failed' || e.event === 'refused' ? 'bad' : e.event === 'promoted' ? 'ok' : 'mute'}"><b>${fmt.cap(String(e.event || '').replace(/_/g, ' '))}</b><p>${MQ.join([e.actor, e.note], ' · ')}</p></div></li>`)}</ol>` : ''}
+        <div id="proc-controller"></div>
         <h4>Record</h4>
         <p class="mq-proc-src">${MQ.join([svc?.name || fmt.cap(r.service || ''), html`<code class="mq-proc-id">${String(r.id).split(':').slice(1).join(':') || r.id}</code>`], ' · ')}</p>`,
       foot: html`${MQ.live ? html`<a class="mq-btn" href="/api/v1/processing/runs/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">${icon('api', 'mq-icon--sm')}Open API record</a>` : ''}<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">All runs${icon('right', 'mq-icon--sm')}</a>`,
@@ -147,8 +151,37 @@
       if (!full) return;
       const slot = $('#proc-inworker', d.el); if (slot && full.inWorker) slot.innerHTML = String(inWorkerBlock(full));
       const note = $('#proc-stuck', d.el); if (note && full.stuck && full.stuckWhy) note.innerHTML = String(stuckNote(full));
+      const ctl = $('#proc-controller', d.el); if (ctl && full.controller) { ctl.innerHTML = String(controllerBlock(full.controller)); controllerActions(ctl, full, d, opts); }
     });
     return d;
+  }
+
+  /* A run of the processing controller's: the plan's checks with the file's value and verdict, the steps with
+     their times and evidence as the toolkit wrote it, the result; Retry after a failure, Cancel before the
+     hand-back. */
+  /* A step's state in the status words: a skipped step is Completed, with the note that says why. */
+  const STEP_WORDS = { done: ['Completed', 'ok'], skipped: ['Completed', 'mute'], working: ['Working', 'proc'], waiting: ['Waiting', 'mute'], failed: ['Failed', 'bad'] };
+  const stepWord = s => (STEP_WORDS[s.state] || [fmt.cap(s.state), 'mute']);
+  const stepNote = s => (s.state === 'skipped' ? (s.evidence?.notes || [])[0] || 'Skipped' : s.evidence?.reason || '');
+  const code = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
+  function controllerBlock(c) {
+    const checks = c.plan?.checks || [];
+    const steps = c.steps || [];
+    return html`
+      ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
+      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
+      ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
+      ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>Retry</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
+  }
+  function controllerActions(el, run, d, opts) {
+    const again = async (path, word) => {
+      const r = await MQ.send('POST', `/processing/runs/${encodeURIComponent(run.id)}/${path}`);
+      if (r.ok) { MQ.toast(word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
+      else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
+    };
+    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', 'Queued'));
+    const cancel = $('[data-cancel]', el);
+    if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', 'Canceled'); }));
   }
 
   /* ------------------------------------------------------------- the worker */

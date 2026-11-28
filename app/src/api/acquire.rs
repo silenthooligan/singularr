@@ -408,8 +408,8 @@ fn not_taken(state: &AppState, act: &Act) -> Response {
         (outbox::CANCELLED, _) => titled(
             StatusCode::CONFLICT,
             "singularr.conflict",
-            "Cancelled",
-            "The act was cancelled.",
+            "Canceled",
+            "The act was canceled.",
         ),
         // The access was taken back while the act waited.
         (_, outbox::ACCESS) => titled(

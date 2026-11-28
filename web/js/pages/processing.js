@@ -103,7 +103,8 @@
   const btn = (label, attrs, ok, name, cls = '') => html`<button type="button" class="mq-btn mq-btn--sm ${cls}" ${raw(attrs)}${raw(ok ? '' : need(name))}>${label}</button>`;
   /* A field that cannot change: disabled, its tooltip on what holds it. */
   const held = (ok, name, field) => (ok ? field : html`<span data-tip="${tip(name)}">${field}</span>`);
-  const failed = (r, what) => MQ.toast(r.data?.detail || what, 'bad');
+  /* A failure in a few words; the server's detail sits in its tooltip (copy rule 5). */
+  const failed = (r, what) => MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${what}</span>` : what, 'bad');
   /* The tab shown now: a follow ends with the tab that asked. */
   let shownTab = null;
   /* The flows tab follows the flow in the address once, for the page's life. */
@@ -142,11 +143,35 @@
       /* ---------------------------------------------------------- runs */
       function runs() {
         const rows = [...(summary.open || []), ...(summary.recent || [])].map(P().normalize);
-        view.innerHTML = String(html`<div class="mq-proc-services">${(summary.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span></span>`)}</div><div id="runs"></div>`);
+        view.innerHTML = String(html`<div class="mq-proc-services">${(summary.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span></span>`)}</div><div id="pr-queue"></div><div id="runs"></div>`);
+        queue($('#pr-queue', view));
         for (const [kind, label] of [['movie', 'Movies'], ['show', 'Shows']]) {
           MQ.table($('#runs', view), { id: `pr-runs-${kind}`, toolbar: 'mini', rows: rows.filter(r => r.kind === kind), columns: P().columns(kind), sort: { key: 'at', dir: 'desc' }, pageSize: 25,
             title: html`<span class="mq-kind-icon">${icon(kind)}</span>${label}`, onRow: r => P().drawer(r, { onClose: MQ.table.unmark }), empty: { title: 'No runs' }, api: 'GET /api/v1/processing' });
         }
+      }
+
+      /* --------------------------------------------------------- queue */
+      /* The controller's queue: each class with its limit, its runs in the worker and the ones that wait, and its
+         pause. Read live; the demo has no queue. */
+      const CLASS_WORDS = { hand: 'By hand', rule: 'By rule', batch: 'By batch' };
+      async function queue(host) {
+        if (!MQ.live || !host) return;
+        const q = await MQ.api('/processing/queue');
+        /* Shown once a flow is applied, so Pause is there before runs are; a paused class shows too. */
+        if (!q || !(q.applied || q.settings?.paused || (q.classes || []).some(c => c.queued.length || c.inTdarr || c.paused))) { host.innerHTML = ''; return; }
+        const key = { hand: 'hand', rule: 'rule', batch: 'batch' };
+        host.innerHTML = String(html`<section class="pr-card"><header><b>Queue</b><small>${MQ.join([`${q.inAll} in the worker at most`, q.settings.paused ? 'Paused' : ''], ' · ')}</small>
+          <button type="button" class="mq-btn mq-btn--sm" data-pause-all="${q.settings.paused ? '0' : '1'}">${q.settings.paused ? 'Resume' : 'Pause'}</button></header>
+          ${MQ.kv(q.classes.map(c => [CLASS_WORDS[c.class] || c.class, html`${MQ.join([`${c.inTdarr} of ${c.limit} in the worker`, c.queued.length ? `${c.queued.length} queued` : '', c.paused ? 'Paused' : ''], ' · ')} <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-pause="${key[c.class]}" data-to="${c.paused ? '0' : '1'}">${c.paused ? 'Resume' : 'Pause'}</button>`]))}</section>`);
+        if (host.dataset.bound) return;
+        host.dataset.bound = '1';
+        host.addEventListener('click', async e => {
+          const b = e.target.closest('[data-pause],[data-pause-all]'); if (!b) return;
+          const paused = b.dataset.pauseAll ? { all: b.dataset.pauseAll === '1' } : { [b.dataset.pause]: b.dataset.to === '1' };
+          const r = await MQ.send('PATCH', '/processing/queue', { paused });
+          if (r.ok) { MQ.toast('Saved', 'ok'); queue(host); } else failed(r, "Couldn't change the queue");
+        });
       }
 
       /* --------------------------------------------------------- flows */

@@ -755,14 +755,101 @@ pub static SECTIONS: &[Section] = &[
                 id: "processing",
                 label: "Processing",
                 help: "",
-                fields: &[Field::new(
-                    "jobs.processing.stuckAfter",
-                    "Stuck threshold",
-                    Kind::Duration { min: 60 },
-                    "An open run with no worker is Stuck after this long",
-                )
-                .by_default(Fallback::Int(21_600))
-                .saves()],
+                fields: &[
+                    Field::new(
+                        "jobs.processing.stuckAfter",
+                        "Stuck threshold",
+                        Kind::Duration { min: 60 },
+                        "An open run with no worker is Stuck after this long",
+                    )
+                    .by_default(Fallback::Int(21_600))
+                    .saves(),
+                    // The processing controller's queue (docs/processing-controller.md,
+                    // section 8): runs in Tdarr per class and in all, and its pauses.
+                    Field::new(
+                        "jobs.processing.limitHand",
+                        "Runs in Tdarr, by hand",
+                        Kind::Number {
+                            min: 1,
+                            max: 32,
+                            unit: Some("runs"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(2))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.limitRule",
+                        "Runs in Tdarr, by rule",
+                        Kind::Number {
+                            min: 1,
+                            max: 32,
+                            unit: Some("runs"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(3))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.limitBatch",
+                        "Runs in Tdarr, by batch",
+                        Kind::Number {
+                            min: 1,
+                            max: 32,
+                            unit: Some("runs"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(2))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.limitAll",
+                        "Runs in Tdarr",
+                        Kind::Number {
+                            min: 0,
+                            max: 64,
+                            unit: Some("runs"),
+                        },
+                        "0: the node's workers plus one",
+                    )
+                    .by_default(Fallback::Int(0))
+                    .saves(),
+                    Field::new("jobs.processing.paused", "Queue paused", Kind::Bool, "")
+                        .by_default(Fallback::Bool(false))
+                        .saves(),
+                    Field::new(
+                        "jobs.processing.pausedHand",
+                        "Paused, by hand",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.pausedRule",
+                        "Paused, by rule",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.pausedBatch",
+                        "Paused, by batch",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.keepFailed",
+                        "Failed run folders kept",
+                        Kind::Duration { min: 3600 },
+                        "For Retry",
+                    )
+                    .by_default(Fallback::Int(604_800))
+                    .saves(),
+                ],
             },
             Group {
                 id: "plays",

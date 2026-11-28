@@ -24,6 +24,7 @@ use std::fmt;
 pub mod compare;
 pub mod compile;
 mod condition;
+pub mod run;
 pub mod words;
 
 #[cfg(test)]

@@ -351,7 +351,7 @@ impl Deliver for Sends {
                 let (outcome, detail) = claim_outcome(act);
                 store::claim_settled(tx.conn(), act.id, outcome, &detail).await?;
             }
-            CANCELLED => store::claim_settled(tx.conn(), act.id, "held", "Cancelled").await?,
+            CANCELLED => store::claim_settled(tx.conn(), act.id, "held", "Canceled").await?,
             UNKNOWN => {
                 let why = act.error.as_deref().unwrap_or(NO_CLEAR_ANSWER);
                 store::claim_unclear(tx.conn(), act.id, why).await?

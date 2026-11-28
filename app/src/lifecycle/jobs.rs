@@ -367,6 +367,27 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             source: source("jobs.processing.syncEvery"),
         });
     }
+    // The processing controller's runs every 15 s: with the sync, when a worker it writes to is
+    // configured. The queue's admission, the stages and the follow of the runs in Tdarr.
+    if sync.is_some_and(|e| {
+        e.processors
+            .iter()
+            .any(|p| p.kind() == crate::processing::controller::WORKER)
+    }) {
+        out.push(Schedule {
+            key: crate::processing::runs::JOB.to_string(),
+            kind: crate::processing::runs::KIND.to_string(),
+            integration: None,
+            queue: "default".to_string(),
+            every: crate::processing::runs::EVERY,
+            floor: crate::processing::runs::EVERY,
+            first: Duration::ZERO,
+            jitter: Duration::ZERO,
+            on_start: true,
+            lease: LEASE,
+            source: Source::Default,
+        });
+    }
     // The intents every 15 s, whether or not the sync runs. A `NOTIFY request_intents` asks for a
     // run at once (`intents::spawn_trigger`).
     out.push(Schedule {
@@ -634,7 +655,13 @@ pub async fn start_with(
                 processing::PROCESSING,
                 Arc::new(processing::ProcessingJob(p.clone())),
             )
-            .handle(processing::RULES, Arc::new(processing::RulesJob(p.clone())));
+            .handle(processing::RULES, Arc::new(processing::RulesJob(p.clone())))
+            .handle(
+                crate::processing::runs::KIND,
+                Arc::new(crate::processing::runs::RunsJob(
+                    crate::processing::runs::RunsDeps::of(p),
+                )),
+            );
     }
     if let Some(p) = &deps.plays {
         runtime = runtime

@@ -280,6 +280,9 @@ pub const KINDS: &[(&str, &str)] = &[
     ("processing_finished", "processing.finished"),
     ("processing_failed", "processing.failed"),
     ("processing_stuck", "processing.stuck"),
+    ("processing_run_started", "processing.queued"),
+    ("processing_run_changed", "processing.moved"),
+    ("processing_run_closed", "processing.closed"),
     ("notification_channel_added", "notification.added"),
     ("notification_channel_changed", "notification.changed"),
     ("notification_channel_removed", "notification.removed"),
@@ -892,7 +895,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
                     "Failed on {who}: {what} \u{b7} {}",
                     super::acts::reason(text(b, "error_class"), text(b, "error"))
                 ),
-                "act_cancelled" => format!("Cancelled: {what}"),
+                "act_cancelled" => format!("Canceled: {what}"),
                 _ => format!("Queued again for {who}: {what}"),
             }
         }
@@ -922,6 +925,32 @@ pub fn summary(e: &Event, names: &Names) -> String {
                     ),
                     None => format!("Stuck in {flow}: {file}"),
                 },
+            }
+        }
+        // A run of the processing controller's: queued, moved on, closed.
+        "processing_run_started" | "processing_run_changed" | "processing_run_closed" => {
+            let flow = text(b, "flow_name")
+                .or_else(|| text(b, "flow"))
+                .unwrap_or("a flow");
+            let file = text(b, "file").unwrap_or("file");
+            match (e.kind.as_str(), text(b, "state")) {
+                ("processing_run_started", _) => format!("Queued for {flow}: {file}"),
+                (_, Some("queued")) => format!("Queued again for {flow}: {file}"),
+                (_, Some("staged")) if b.get("retry").is_some() => {
+                    format!("Queued again for {flow}: {file}")
+                }
+                (_, Some("staged")) => format!("Waiting for {flow}: {file}"),
+                (_, Some("waiting")) => {
+                    format!("Handed to {} for {flow}: {file}", integration("service"))
+                }
+                (_, Some("handing_back")) => format!("Handing back from {flow}: {file}"),
+                (_, Some("not_needed")) => format!("Not needed in {flow}: {file}"),
+                (_, Some("cancelled")) => format!("Canceled in {flow}: {file}"),
+                (_, Some("failed")) => {
+                    let why = text(b, "detail").unwrap_or(file);
+                    format!("Failed in {flow}: {why}")
+                }
+                _ => format!("Finished {flow}: {file}"),
             }
         }
         // The owner's notification channels; the subject names the channel.

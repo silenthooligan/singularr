@@ -1018,6 +1018,20 @@ impl Deliver for ControllerActs {
                 }
             });
         }
+        // A run's file handed over or its record removed: the run hears of it in this transaction.
+        if matches!(act.action.as_str(), ENQUEUE | RECORD_REMOVE)
+            && act.request.get("run").and_then(Value::as_str).is_some()
+        {
+            return super::runs::act_settled(
+                tx,
+                &self.pool,
+                &self.journal,
+                &self.engines,
+                self.sync,
+                act,
+            )
+            .await;
+        }
         let (Some(apply), Some(confirmed)) = (apply_of(act), settled) else {
             return Ok(());
         };

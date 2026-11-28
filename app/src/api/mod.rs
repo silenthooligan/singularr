@@ -28,6 +28,7 @@ pub mod processing;
 pub mod processing_flows;
 #[cfg(feature = "ssr")]
 pub mod processing_rules;
+pub mod processing_runs;
 pub mod profiles;
 #[cfg(feature = "ssr")]
 pub mod routes;

@@ -10663,11 +10663,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert!(one["episode"].is_null());
     let ledger_json: serde_json::Value = serde_json::from_str(&ledger).unwrap();
     assert_eq!(one["raw"], ledger_json["jobs"][2]);
-    // No worker holds a record of this run's file, so there are no reports of it.
+    // No worker holds a record of this run's file, so there are no reports of it. A service's run
+    // has no controller part.
     assert_eq!(one["reports"], json!(null));
+    assert_eq!(one["controller"], json!(null));
     let mut without_raw = one.clone();
     without_raw.as_object_mut().unwrap().remove("raw");
     without_raw.as_object_mut().unwrap().remove("reports");
+    without_raw.as_object_mut().unwrap().remove("controller");
     assert_eq!(
         keys(&without_raw),
         keys(&recent[0]),
@@ -11092,6 +11095,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let mut worked_on = untitled(&one);
     worked_on.as_object_mut().unwrap().remove("raw");
     worked_on.as_object_mut().unwrap().remove("reports");
+    worked_on.as_object_mut().unwrap().remove("controller");
     assert_eq!(
         (
             &record["processing"]["open"],
@@ -12287,7 +12291,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
         .remove(0);
     assert_eq!(
         (freed.outcome.as_str(), freed.detail.as_deref()),
-        ("held", Some("Cancelled"))
+        ("held", Some("Canceled"))
     );
     assert!(
         processing_store::sent_paths(&t.pool, std::slice::from_ref(&damsel_path))
