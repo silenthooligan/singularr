@@ -1130,6 +1130,10 @@
   .mq-proc-plan .mq-kv code { font-size: var(--fs-xs); }
   .mq-proc-planwhy { margin-block-start: 10px; }
   .mq-proc-error:not(:empty) { margin-block-end: 12px; }
+  /* The flows of a group that cannot be picked, folded under one line at its end. */
+  .mq-proc-more > summary { padding: 11px 14px; border-block-start: 1px solid var(--line); color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; list-style-position: inside; }
+  .mq-proc-more:first-child > summary { border-block-start: 0; }
+  .mq-proc-more > summary:hover, .mq-proc-more[open] > summary { background: var(--head); color: var(--text); }
   @media (max-width: 560px) { .mq-proc-foot { flex-basis: 100%; } }
   .mq-proc-dual { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .mq-proc-dual span { color: var(--text-2); }

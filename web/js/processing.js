@@ -425,12 +425,19 @@
       return html`<label class="mq-proc-flow"${raw(no ? ' data-unfit="1"' : '')}><input type="radio" class="mq-radio" name="proc-flow" value="${f.key}"${raw(f.key === picked ? ' checked' : '')}${raw(no ? ' disabled' : '')}>
           <span><b>${f.label || f.id}</b>${line ? html`<small>${line}</small>` : ''}${unfit(f) ? html`<small class="mq-proc-unfit">${fmt.cap(unfit(f))}</small>` : html`<small class="mq-proc-stats">${stats(f)}</small>${held(f) ? html`<small class="mq-proc-unfit">${held(f)}${f.openRun ? html` <button type="button" class="mq-link" data-openrun="${f.openRun}">View run</button>` : ''}</small>` : ''}${landing(f)}`}${f.ctl ? html`<div class="mq-proc-plan" data-plan="${f.key}"></div>` : ''}</span></label>`;
     };
+    /* In each group the flows that cannot be picked fold under one line at its end, their reasons inside: the dialog
+       shows the flows that can run. The flow picked stays in view, a group of none that can run shows the line alone. */
+    const folds = f => !!(unfit(f) || held(f)) && f.key !== picked;
+    const group = (g, i) => {
+      const folded = g.flows.filter(folds);
+      return html`<section class="mq-proc-group" aria-labelledby="proc-g${i}"><h4 id="proc-g${i}">${g.name}</h4><div class="mq-proc-flows">${g.flows.filter(f => !folds(f)).map(row)}${folded.length ? html`<details class="mq-proc-more"><summary>${MQ.plural(folded.length, 'more flow')}</summary>${folded.map(row)}</details>` : ''}</div></section>`;
+    };
     const dlg = MQ.dialog({
       title: 'Send to processing', wide: true,
       body: html`<div class="mq-proc-error" id="proc-error"></div>
         <div class="mq-proc-this"><span>File</span><div><code>${file?.fileName || title?.title || ''}</code><small>${MQ.join([MQ.quality(file), MQ.media.video(media), MQ.media.audio(media), fmt.size(file?.size)], ' · ')}</small></div></div>
         ${mine.length ? html`<div class="mq-proc-prior">${icon('clock', 'mq-icon--sm')}<span>${sentence(mine[0])}</span></div>` : ''}
-        ${entries.length ? html`<div class="mq-proc-groups" role="radiogroup" aria-label="Flow">${groups.map((g, i) => html`<section class="mq-proc-group" aria-labelledby="proc-g${i}"><h4 id="proc-g${i}">${g.name}</h4><div class="mq-proc-flows">${g.flows.map(row)}</div></section>`)}</div>` : html`<h4>Flow</h4>${MQ.empty('No flows', '', 'refresh')}`}
+        ${entries.length ? html`<div class="mq-proc-groups" role="radiogroup" aria-label="Flow">${groups.map(group)}</div>` : html`<h4>Flow</h4>${MQ.empty('No flows', '', 'refresh')}`}
         <p class="mq-proc-how" id="proc-how">${how(pick())}</p>`,
       foot: html`<span class="mq-proc-foot">${footNote(pick())}</span><span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button><button type="button" class="mq-btn mq-btn--primary" data-send>${icon('refresh', 'mq-icon--sm')}Send</button>`,
     });
