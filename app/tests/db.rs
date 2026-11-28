@@ -2650,6 +2650,12 @@ async fn the_runtimes_jobs_leave_the_pass_rows_alone() {
         schedules.iter().all(|s| s.integration.is_none()),
         "{schedules:?}"
     );
+    // The guide catalog's job has its own tests (`guides_db.rs`). This start has no handler for
+    // it: its schedule is not written.
+    let schedules: Vec<_> = schedules
+        .into_iter()
+        .filter(|s| s.kind != singularr::guides::KIND)
+        .collect();
     let jobs = start_jobs(&st).await;
     for s in &schedules {
         let ended = runtime::run_and_wait(&t.pool, &s.key, serde_json::json!({}))
@@ -4505,6 +4511,8 @@ async fn start_jobs_with(st: &AppState, sync: Option<Arc<lifecycle_sync::SyncJob
             // The plays jobs have their own tests (`plays_db.rs`): their schedules are left out.
             plays: None,
             locations: None,
+            // The guide catalog's job has its own tests (`guides_db.rs`).
+            guides: None,
             processing: sync
                 .as_ref()
                 .map(|_| singularr::processing::service::ProcessingDeps {
@@ -4562,6 +4570,7 @@ fn state_over(pool: &PgPool, journal: Journal, extra: &[(&str, &str)], out: &Out
         home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
         settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         pages: Default::default(),
+        guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, out)),
         notify: singularr::notify::service::Notifier::new(
             pool.clone(),

@@ -828,7 +828,7 @@
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
       { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [sub('Overview'), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
       { group: 'Automate' },
-      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
+      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
       { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: MQ.SETTINGS.map(([id, label], n) => sub(label, n ? { tab: id } : {})) },

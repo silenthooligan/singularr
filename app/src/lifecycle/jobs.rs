@@ -20,6 +20,7 @@ use crate::core::journal::Journal;
 use crate::core::outbox::{self, Outbox};
 use crate::core::runtime::{self, Running, Runtime, Schedule, Source, Timing};
 use crate::engines::service::EngineSet;
+use crate::guides::{self, GuideDeps};
 use crate::homemovies::service::{self as homemovies, HomeMovies};
 use crate::lifecycle::claims;
 use crate::lifecycle::sync::{self, SyncJobs};
@@ -44,10 +45,11 @@ pub const LEASE: Duration = Duration::from_secs(120);
 pub const ACTS_SWEEP_JOB: &str = "singularr:acts-sweep";
 
 /// The workers of each queue but the sync's. The scan queue has one for each folder scan: a scan
-/// asked for from the API never waits behind another folder's scan. The default queue has three:
-/// the intents, the processing rules and the location database. The acts queue has two for the
-/// sends of the outbox, its reads' queue two more: a slow read delays no send. The others are the
-/// design's defaults (section 4.2).
+/// asked for from the API never waits behind another folder's scan. The default queue has three
+/// for the intents, the processing rules, the controller's runs, the outbox's sweep and the two
+/// jobs that run once a day: the location database and the guide catalog. The acts queue has two
+/// for the sends of the outbox, its reads' queue two more: a slow read delays no send. The others
+/// are the design's defaults (section 4.2).
 pub const WORKERS: [(&str, usize); 6] = [
     ("scan", 3),
     ("index", 1),
@@ -132,12 +134,13 @@ pub fn connections(sync: Option<&EngineSet>) -> u32 {
 }
 
 /// The schedules of no integration the Jobs page lists, each with the pass its loop was named
-/// by: the folder scans and the processing rules.
-const LISTED: [(&str, &str); 4] = [
+/// by: the folder scans, the processing rules and the guide catalog.
+const LISTED: [(&str, &str); 5] = [
     (sync::MOVIE_FOLDERS_JOB, "movie-folders"),
     (music::JOB, "music"),
     (homemovies::JOB, "home-movies"),
     (processing::RULES_JOB, "processing-rules"),
+    (guides::JOB, guides::PASS),
 ];
 
 /// The plays passes the Jobs page lists that read no integration, by the names their loops had:
@@ -520,6 +523,22 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             source: Source::Default,
         });
     }
+    // The guide catalog once a day, whether or not the sync runs: a folder is read either way.
+    // Its first run comes 90 s after the first start. A known schedule keeps its next run
+    // across starts: a restart asks GitHub nothing.
+    out.push(Schedule {
+        key: guides::JOB.to_string(),
+        kind: guides::KIND.to_string(),
+        integration: None,
+        queue: "default".to_string(),
+        every: guides::EVERY,
+        floor: guides::EVERY,
+        first: guides::FIRST_WAIT,
+        jitter: Duration::ZERO,
+        on_start: false,
+        lease: LEASE,
+        source: Source::Default,
+    });
     out
 }
 
@@ -548,6 +567,8 @@ pub struct JobsDeps {
     pub plays: Option<PlaysDeps>,
     /// The location database's job, once plays are read. It runs whether or not the sync does.
     pub locations: Option<LocationDeps>,
+    /// The guide catalog's job. It runs whether or not the sync does.
+    pub guides: Option<GuideDeps>,
     /// The request rules the intents are handled under. The intents run whether or not the sync
     /// does.
     pub intents: crate::requests::rules::Rules,
@@ -687,6 +708,9 @@ pub async fn start_with(
             Arc::new(locations::LocationsJob(l.clone())),
         );
     }
+    if let Some(g) = &deps.guides {
+        runtime = runtime.handle(guides::KIND, Arc::new(guides::GuidesJob(g.clone())));
+    }
     runtime = runtime.handle(
         intents::KIND,
         Arc::new(intents::IntentsJob {
@@ -777,8 +801,12 @@ mod tests {
                 ("singularr:notify-dispatch", "notify.dispatch", "notify", 60),
                 ("singularr:intents", "requests.intents", "default", 15),
                 ("singularr:acts-sweep", "act.sweep", "default", 300),
+                ("singularr:guides", "guides.sync", "default", 86_400),
             ]
         );
+        // The guide catalog keeps its next run across starts and is on the Jobs page.
+        assert!(!all[7].on_start && all[7].first == Duration::from_secs(90));
+        assert_eq!(listed("singularr:guides"), Some("guides"));
         assert!(all.iter().all(|s| s.integration.is_none()));
         assert_eq!(all[0].first, Duration::from_secs(180));
         assert_eq!(

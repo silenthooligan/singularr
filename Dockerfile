@@ -106,6 +106,8 @@ RUN apt-get update \
     && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
     && apt-get install -y --no-install-recommends postgresql-18 \
     && rm -rf /var/lib/apt/lists/*
+# The gate also builds the core for the browser's target.
+RUN rustup target add --toolchain "${RUSTUP_TOOLCHAIN}" wasm32-unknown-unknown
 # ffmpeg and ffprobe for core::media's tests. SINGULARR_TEST_MEDIA=required: a test without them
 # fails.
 COPY --from=ffmpeg-static /out/bin/ /usr/local/bin/

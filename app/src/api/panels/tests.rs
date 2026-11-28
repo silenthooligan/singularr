@@ -478,6 +478,14 @@ fn a_job_is_named_for_what_it_reads() {
     assert_eq!(v.label, "Tautulli play history");
     let v = schedule_view(&state("plays:locations", None, 86_400), "locations", "");
     assert_eq!(v.label, "Location database");
+    let v = schedule_view(&state("singularr:guides", None, 86_400), "guides", "");
+    assert_eq!(
+        (v.label.as_str(), v.description.as_str()),
+        (
+            "Guide catalog",
+            "TRaSH Guides, daily while the download is on"
+        )
+    );
     let v = schedule_view(
         &state("singularr:processing-rules", None, 60),
         "processing-rules",

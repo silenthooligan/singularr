@@ -451,6 +451,37 @@ pub async fn ended(pool: &PgPool, id: i64) -> Result<Option<Ended>, sqlx::Error>
     }
 }
 
+/// One run of a schedule, for whoever follows it: the job and how it stands. `now.state` is
+/// `queued` or `running` until the run ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub id: i64,
+    pub now: Ended,
+}
+
+/// What an ask for a run now found: the job that makes the run, new or already there.
+pub use store::Asked;
+
+/// Ask a schedule to run now and name the job: the new one, or the one that was queued or
+/// running already. A caller that follows the run reads it by that id ([`run_of`]).
+pub async fn ask(pool: &PgPool, key: &str) -> Result<Asked, sqlx::Error> {
+    store::ask(pool, key, json!({})).await
+}
+
+/// One run of a schedule by its job's id. `None`: the schedule has no such job.
+pub async fn run_of(pool: &PgPool, key: &str, id: i64) -> Result<Option<Run>, sqlx::Error> {
+    Ok(store::run_of(pool, key, Some(id))
+        .await?
+        .map(|(id, now)| Run { id, now }))
+}
+
+/// The run of a schedule that is queued or running, else its newest. `None`: it never ran.
+pub async fn latest_run(pool: &PgPool, key: &str) -> Result<Option<Run>, sqlx::Error> {
+    Ok(store::run_of(pool, key, None)
+        .await?
+        .map(|(id, now)| Run { id, now }))
+}
+
 /// A schedule as the Jobs page reads it: its row, the state of its open job, its runs since a
 /// moment.
 #[derive(Debug, Clone, PartialEq)]

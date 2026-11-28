@@ -1,0 +1,27 @@
+TRaSH Guides: the files Singularr reads, at one commit
+
+Repository  https://github.com/TRaSH-Guides/Guides
+Branch      master
+Commit      7316a2b6b9b81dd228512cfcd2a4de8698c7250a
+Date        2026-11-26T10:54:57Z
+Tree        433121f58360e94dd02eecda99c5288a622db2da
+License     MIT License, Copyright (c) 2021 TRaSH. LICENSE is the guide's file, unchanged.
+
+Files       904, 1,319,896 bytes, each byte for byte as the repository holds it:
+              metadata.json
+              LICENSE
+              629 under docs/json: the folders and files metadata.json names
+              273 under includes/cf-descriptions
+            The paths are the guide's own.
+
+Listing     listing.json is GitHub's answer for the tree of the commit, as received:
+              GET https://api.github.com/repos/TRaSH-Guides/Guides/git/trees/7316a2b6b9b81dd228512cfcd2a4de8698c7250a?recursive=1
+            It names every path of the repository with its git blob id and its size.
+            Each file came from:
+              https://raw.githubusercontent.com/TRaSH-Guides/Guides/7316a2b6b9b81dd228512cfcd2a4de8698c7250a/<path>
+
+Use         Test data. The tests of singularr-core read every file and compare its git blob id
+            with the listing. The tests of the server answer the catalog job's calls from this
+            folder. The image holds none of it: a running Singularr downloads the catalog.
+
+Added here  SOURCE.txt and listing.json. Every other file is the guide's.

@@ -300,6 +300,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
         .merge_from(super::acts::openapi())
+        .merge_from(super::guides::openapi())
 }
 
 /// The reference page. One self-contained document: it draws `/api/v1/openapi.json` with
@@ -349,6 +350,7 @@ pub fn router(state: AppState) -> Router {
         .merge(super::naming::router())
         .merge(super::acquire::router())
         .merge(super::acts::router())
+        .merge(super::guides::router())
         .fallback(|| async { AppError::not_found("Unknown route.") })
         .layer(axum::middleware::from_fn_with_state(
             PlatformState::from_ref(&state),

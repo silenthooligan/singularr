@@ -20,7 +20,7 @@ use singularr_platform::markers;
 use singularr_platform::model::{EventQuery, NewApiKey, Paging, Scope};
 use singularr_platform::outbound::{Access, Allowlist as Hosts};
 use singularr_platform::runtime::{
-    self, Cx, Done, Failed, Handler, Lease, Retry, RunNow, Runtime, Schedule, Source, Timing,
+    self, Asked, Cx, Done, Failed, Handler, Lease, Retry, RunNow, Runtime, Schedule, Source, Timing,
 };
 use singularr_platform::settings::model::SettingsPatch;
 use singularr_platform::settings::registry::{Fallback, Field, Group, Kind, Section};
@@ -867,6 +867,101 @@ async fn run_now_starts_within_a_second() {
         RunNow::Running
     );
     assert_eq!(running.run_now("nothing").await.unwrap(), RunNow::Unknown);
+    running.stop().await;
+    t.drop_db().await;
+}
+
+/// An ask names the job that makes the run: the new one, or the one that was queued already.
+/// Whoever follows the run reads it by that id until it ends, whatever the schedule's other
+/// runs do. A job of another schedule is no run of this one, whatever its id.
+#[tokio::test]
+async fn a_run_asked_for_is_named_and_read_by_its_id() {
+    let Some(t) = TestDb::new("jobs_run_of").await else {
+        return;
+    };
+    let music = every("folder:music", "scan.music", "scan", 3600, 60);
+    let index = every("singularr:index", "search.index", "index", 3600, 60);
+    Runtime::reconcile(&t.pool, &[music, index]).await.unwrap();
+    sqlx::query("UPDATE job_schedules SET next_run_at = now() + interval '1 hour'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime::latest_run(&t.pool, "folder:music").await.unwrap(),
+        None,
+        "it never ran"
+    );
+    assert_eq!(
+        runtime::ask(&t.pool, "nothing").await.unwrap(),
+        Asked::Unknown
+    );
+    let Asked::Queued { id: first, .. } = runtime::ask(&t.pool, "folder:music").await.unwrap()
+    else {
+        panic!("the ask queues a job");
+    };
+    assert_eq!(
+        runtime::ask(&t.pool, "folder:music").await.unwrap(),
+        Asked::Waiting(first)
+    );
+    let queued = runtime::run_of(&t.pool, "folder:music", first)
+        .await
+        .unwrap()
+        .expect("the run is the schedule's");
+    assert_eq!((queued.id, queued.now.state.as_str()), (first, "queued"));
+    assert_eq!(
+        runtime::latest_run(&t.pool, "folder:music").await.unwrap(),
+        Some(queued)
+    );
+    assert_eq!(
+        runtime::run_of(&t.pool, "singularr:index", first)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime::run_of(&t.pool, "folder:music", first + 1000)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // The first run fails. The second is asked for and held: the first is still read by its
+    // id as it ended. The open one is the latest.
+    let scans = Arc::new(counting(&[Act::Fail, Act::Hold]));
+    let running = Runtime::new(t.pool.clone(), quick())
+        .handle("scan.music", scans.clone())
+        .workers("scan", 1)
+        .start();
+    let ended = runtime::ended(&t.pool, first).await.unwrap().unwrap();
+    assert_eq!(ended.state, "failed");
+    let failed = runtime::run_of(&t.pool, "folder:music", first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (failed.now.state.as_str(), failed.now.error.as_deref()),
+        ("failed", Some("run 1 failed"))
+    );
+    let Asked::Queued { id: second, .. } = runtime::ask(&t.pool, "folder:music").await.unwrap()
+    else {
+        panic!("a schedule whose run ended takes a new ask");
+    };
+    assert!(second > first);
+    assert!(until(Duration::from_secs(2), || scans.runs() == 2).await);
+    assert_eq!(
+        runtime::ask(&t.pool, "folder:music").await.unwrap(),
+        Asked::Running(second)
+    );
+    let latest = runtime::latest_run(&t.pool, "folder:music")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.id, latest.now.state.as_str()), (second, "running"));
+    let again = runtime::run_of(&t.pool, "folder:music", first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, failed);
     running.stop().await;
     t.drop_db().await;
 }

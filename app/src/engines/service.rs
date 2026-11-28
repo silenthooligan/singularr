@@ -26,6 +26,7 @@ use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::observe;
 use crate::core::outbound::{Allowlist, Calls, Outbound, OutboundError};
 use crate::core::units;
+use crate::guides::source as guides;
 use crate::policy::{ActivePolicy, first_lane_of_arr};
 use crate::releases::service::{differences, reading_of};
 use serde_json::json;
@@ -235,12 +236,33 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     // environment turns the download off. Listed, the switch in Settings turns it off and on without a
     // restart. Nothing is sent while the download is off (`plays::locations`).
     if config.geoip.may_download() {
-        allow.allow_integration("db-ip", geoip::ORIGIN, geoip::calls())?;
+        allow.allow_integration(geoip::LABEL, geoip::ORIGIN, geoip::calls())?;
+    }
+    // The guide catalog: the commit of the configured branch and that commit's listing on
+    // GitHub's API, then files by that commit's id. A file's address by a branch's name is no
+    // listed call. The two addresses are listed unless a folder is named or the environment
+    // turns the download off. Listed, the switch in Settings turns it off and on without a
+    // restart. Nothing is sent while the download is off (`guides::pass`).
+    if config.guides.may_download() {
+        allow.allow_integration(
+            guides::LABEL,
+            &guides::api_address(&config.guides),
+            guides::api_calls(&config.guides.branch),
+        )?;
+        allow.allow_integration(
+            guides::LABEL,
+            &guides::raw_address(&config.guides),
+            guides::raw_calls(),
+        )?;
     }
     // Each integration is called by its type's profile.
     for i in &config.integrations {
         allow.set_profile(&i.id, i.kind.manifest().http);
     }
+    // The guide catalog's two hosts by their own. Its label and the location database's hold a
+    // colon: no integration's id can be either. No integration takes this profile or shares a
+    // pause with them.
+    allow.set_profile(guides::LABEL, guides::PROFILE);
     Ok(allow)
 }
 
@@ -871,8 +893,11 @@ mod tests {
             }
             // The location database's download is the one host held to a GET of its own: the
             // month's file.
-            if rule.label == "db-ip" {
+            // The guide catalog's two hosts are held to GETs of their own too.
+            if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
+            } else if rule.label == guides::LABEL {
+                assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
                 assert!(rule.gets.is_empty(), "{origin}");
             }
@@ -914,7 +939,7 @@ mod tests {
             allowlist(&Config::from(&e).unwrap())
                 .unwrap()
                 .hosts()
-                .any(|(h, r)| h.contains("download.db-ip.com") && r.label == "db-ip")
+                .any(|(h, r)| h.contains("download.db-ip.com") && r.label == geoip::LABEL)
         };
         // Listed by default: the download is on until the owner turns it off, in Settings
         // without a restart.
@@ -922,6 +947,107 @@ mod tests {
         assert!(listed(&[("SINGULARR_GEOIP_DOWNLOAD", "on")]));
         assert!(!listed(&[("SINGULARR_GEOIP_DOWNLOAD", "off")]));
         assert!(!listed(&[("SINGULARR_GEOIP_PATH", "/geo/city.mmdb")]));
+    }
+
+    /// The guide catalog's calls on the real list: the branch's commit and a commit's listing
+    /// on GitHub's API, files by a commit's id. Nothing else passes, a file by a branch's name
+    /// least of all.
+    #[test]
+    fn the_guide_catalog_is_asked_for_a_commit_and_its_files_alone() {
+        let listed = |extra: &[(&'static str, &'static str)]| {
+            let mut e = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
+            e.extend(extra.iter().copied());
+            allowlist(&Config::from(&e).unwrap()).unwrap()
+        };
+        const COMMIT: &str = "7316a2b6b9b81dd228512cfcd2a4de8698c7250a";
+        let allow = listed(&[]);
+        let api = "https://api.github.com/repos/TRaSH-Guides/Guides";
+        let raw = "https://raw.githubusercontent.com/TRaSH-Guides/Guides";
+        for passes in [
+            format!("{api}/commits/master"),
+            format!("{api}/git/trees/{COMMIT}?recursive=1"),
+            format!("{raw}/{COMMIT}/metadata.json"),
+            format!("{raw}/{COMMIT}/LICENSE"),
+            format!("{raw}/{COMMIT}/docs/json/radarr/conflicts.json"),
+            format!("{raw}/{COMMIT}/docs/json/sonarr/cf/amzn.json"),
+            format!("{raw}/{COMMIT}/includes/cf-descriptions/amzn.md"),
+        ] {
+            assert!(allow.check(Method::Get, &passes).is_ok(), "{passes}");
+            for method in [Method::Post, Method::Put, Method::Delete] {
+                assert!(allow.check(method, &passes).is_err(), "{passes}");
+            }
+        }
+        for refused in [
+            // A file by a branch's name, a tag or a short id.
+            format!("{raw}/master/metadata.json"),
+            format!("{raw}/master/docs/json/radarr/cf/amzn.json"),
+            format!("{raw}/refs/heads/master/metadata.json"),
+            format!("{raw}/7316a2b/metadata.json"),
+            // A path outside the declared ones.
+            format!("{raw}/{COMMIT}/README.md"),
+            format!("{raw}/{COMMIT}/docs/json/radarr/cf/deeper/amzn.json"),
+            format!("{raw}/{COMMIT}/docs/Radarr/index.md"),
+            format!("{raw}/{COMMIT}/includes/cf/amzn.md"),
+            // Another branch, another question, another repository.
+            format!("{api}/commits/main"),
+            format!("{api}/git/trees/{COMMIT}"),
+            format!("{api}/git/trees/{COMMIT}?recursive=1&page=2"),
+            format!("{api}/git/trees/master?recursive=1"),
+            format!("{api}/git/blobs/{COMMIT}"),
+            format!("{api}/contents/metadata.json"),
+            "https://api.github.com/repos/TRaSH-Guides/Other/commits/master".to_string(),
+            "https://api.github.com/user".to_string(),
+            format!("https://raw.githubusercontent.com/someone/else/{COMMIT}/metadata.json"),
+            "https://github.com/TRaSH-Guides/Guides".to_string(),
+        ] {
+            assert!(allow.check(Method::Get, &refused).is_err(), "{refused}");
+        }
+        // The two hosts are called by the catalog's own profile.
+        let profile = allow.profile_of(guides::LABEL);
+        assert_eq!(
+            (
+                profile.max_body,
+                profile.in_flight,
+                profile.rate.map(|r| r.calls)
+            ),
+            (8 << 20, 4, Some(10))
+        );
+        // A fork: its repository and its branch are the ones listed.
+        let fork = listed(&[
+            ("SINGULARR_GUIDES_REPOSITORY", "someone/fork"),
+            ("SINGULARR_GUIDES_BRANCH", "next"),
+        ]);
+        assert!(
+            fork.check(
+                Method::Get,
+                "https://api.github.com/repos/someone/fork/commits/next"
+            )
+            .is_ok()
+        );
+        assert!(
+            fork.check(Method::Get, &format!("{api}/commits/master"))
+                .is_err()
+        );
+        // Neither host is listed when the environment turns the download off, or names a
+        // folder, or names a repository no address can be built from.
+        for off in [
+            [("SINGULARR_GUIDES_DOWNLOAD", "off")],
+            [("SINGULARR_GUIDES_PATH", "/guides")],
+            [("SINGULARR_GUIDES_REPOSITORY", "not a repository")],
+        ] {
+            let allow = listed(&off);
+            assert!(
+                !allow
+                    .hosts()
+                    .any(|(h, r)| h.contains("github") || r.label == guides::LABEL),
+                "{off:?}"
+            );
+            assert!(
+                allow
+                    .check(Method::Get, &format!("{api}/commits/master"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

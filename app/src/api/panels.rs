@@ -917,6 +917,10 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
             "Location database".to_string(),
             "DB-IP City Lite, monthly while the download is on",
         ),
+        "guides" => (
+            "Guide catalog".to_string(),
+            "TRaSH Guides, daily while the download is on",
+        ),
         "tidy" => (
             "Play housekeeping".to_string(),
             "Title links, retention, kept addresses",

@@ -132,6 +132,12 @@ async fn settings_patch(
     {
         crate::plays::locations::wake(&state.pool).await;
     }
+    // The guide catalog's download, turned on or off: its job runs now.
+    if saved.saved.iter().any(|k| k == crate::guides::DOWNLOAD)
+        && let Err(e) = crate::guides::pass::wake(&state.pool).await
+    {
+        tracing::warn!(error = %e, "the guide catalog's job was not asked for");
+    }
     // The histories' interval: their schedules take it now. The setting is saved either way: a
     // schedule that does not take it takes it at the next start.
     if saved

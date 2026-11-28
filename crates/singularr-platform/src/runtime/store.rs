@@ -496,6 +496,44 @@ pub async fn job(pool: &PgPool, id: i64) -> Result<Option<Ended>, sqlx::Error> {
     }))
 }
 
+/// One job of a schedule and how it stands: the job `id` names, or the schedule's open job,
+/// else its newest. `None` when the schedule has no such job. A job of another schedule is
+/// none of this one's, whatever its id.
+pub async fn run_of(
+    pool: &PgPool,
+    key: &str,
+    id: Option<i64>,
+) -> Result<Option<(i64, Ended)>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (i64, String, Option<Value>, Option<String>, Option<String>)>(
+        "SELECT id, state, result, last_error, error_class FROM jobs
+             WHERE schedule_key = $1 AND ($2::bigint IS NULL OR id = $2)
+             ORDER BY (state IN ('queued', 'running')) DESC, id DESC
+             LIMIT 1",
+    )
+    .bind(key)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id, state, result, error, class)| {
+        let detail = result
+            .as_ref()
+            .and_then(|r| r.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let value = result.and_then(|mut r| r.get_mut("value").map(Value::take));
+        (
+            id,
+            Ended {
+                state,
+                detail,
+                value,
+                error,
+                class,
+            },
+        )
+    }))
+}
+
 type StateRow = (
     String,
     String,

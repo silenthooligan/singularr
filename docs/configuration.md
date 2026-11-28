@@ -138,6 +138,30 @@ An address is never written to the log.
 IP geolocation by [DB-IP](https://db-ip.com), licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+## Guides
+
+Singularr reads the whole TRaSH Guides catalog for Radarr and Sonarr: custom formats, format
+groups, quality profiles, size tables and naming templates. A job asks GitHub once a day which
+commit the guide's branch is at. Nothing more is asked while that commit is the one it has.
+Otherwise it lists the commit's files and fetches the ones it lacks. Each file must have the git
+blob id the listing gives it. The files are kept in the database and listed under Rules, Guides.
+Nothing is imported: the catalog is read.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SINGULARR_GUIDES_DOWNLOAD` | unset (on) | the catalog is read from GitHub once a day. `off` turns the download off. `on` fixes it on. Unset, the switch in Settings, Jobs, Guides decides, on by default |
+| `SINGULARR_GUIDES_REPOSITORY` | `TRaSH-Guides/Guides` | the owner and the repository on GitHub: a fork in the same layout. A value that is no `owner/repository` turns the catalog off |
+| `SINGULARR_GUIDES_BRANCH` | `master` | the branch whose commit is read. A value that is no branch name turns the catalog off |
+| `SINGULARR_GUIDES_PATH` | unset | a folder that holds `metadata.json` at its root in the guide's layout, such as a checkout of the repository. Set, nothing is downloaded: for an installation without internet. An absolute path of a folder that is there at the start: any other value turns the catalog off. Check the repository out without line ending conversion (`git -c core.autocrlf=false clone`): a converted checkout has other blob ids than GitHub's |
+
+The calls are GETs to `api.github.com` (the branch's commit and that commit's listing) and to
+`raw.githubusercontent.com` (the files, each asked by the commit's id). No token, no cookie and
+nothing about the installation is sent. The first pass fetches 904 files, 1.3 MB. A pass that
+finds no new commit is one call. A folder is read in place: a path that leads out of it is refused.
+
+The catalog is [TRaSH Guides](https://github.com/TRaSH-Guides/Guides), licensed under the MIT
+License, Copyright (c) 2021 TRaSH.
+
 ## Metadata and search
 
 | Setting | Default | Meaning |

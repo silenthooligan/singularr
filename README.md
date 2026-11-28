@@ -67,6 +67,10 @@ season or a single episode. Sign-in with Jellyfin and Emby accounts is on the ro
   remove a download and blocklist it.
 - **Quality profiles:** profiles built from grouped lists of release groups and traits. A lab tests
   release names. Naming previews follow the managers' conventions.
+- **Guides:** the whole [TRaSH Guides](https://github.com/TRaSH-Guides/Guides) catalog for Radarr
+  and Sonarr, read once a day unless the owner turns that off. Custom formats with their
+  specifications, scores and descriptions, quality profiles, size tables and naming templates,
+  each in a table to sort and filter. The catalog is read: nothing is imported.
 - **Requests:** requests from the portal and from Seerr in one list. Each viewer may have a limited
   number of seasons of a show at a time.
 - **Processing:** Tdarr's flows, workers and libraries, and rules that pick the files for a flow.

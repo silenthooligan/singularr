@@ -329,6 +329,24 @@ async fn serve_owner() -> Result<(), String> {
             settings: settings.clone(),
         }
     });
+    // The guide catalog: what the tables hold is read into memory, then its job keeps it current
+    // (below). A catalog that cannot be read starts empty: the next pass writes it anew.
+    let guides = singularr::guides::Guides::default();
+    match singularr::guides::load(&pool).await {
+        Ok(held) => {
+            tracing::info!(items = held.catalog.len(), "guide catalog loaded");
+            guides.put(held);
+        }
+        Err(e) => tracing::warn!(error = %e, "the guide catalog could not be read"),
+    }
+    let guide_deps = singularr::guides::GuideDeps {
+        pool: pool.clone(),
+        journal: journal.clone(),
+        out: outbound.clone(),
+        settings: settings.clone(),
+        guides: guides.clone(),
+        limits: singularr_core::guide::layout::Limits::DEFAULT,
+    };
     // Plays with the sync: the media servers' sessions and histories, Tautulli's plays. Jobs of the
     // runtime (below).
     let plays_deps = config.sync.enabled.then(|| {
@@ -408,6 +426,7 @@ async fn serve_owner() -> Result<(), String> {
             processing: processing_deps,
             plays: plays_deps,
             locations: location_deps,
+            guides: Some(guide_deps),
             intents: rules,
         },
     )
@@ -429,6 +448,7 @@ async fn serve_owner() -> Result<(), String> {
         settings,
         pages: Default::default(),
         search,
+        guides,
     });
 
     let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")

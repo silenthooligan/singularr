@@ -30,6 +30,9 @@ Rules for every string a person sees in Singularr: the web client and anything t
 | Use | Not |
 |---|---|
 | Quality profile | Profile, lane, its profile |
+| Custom format | CF, format (as a label) |
+| Format group | CF group, category |
+| Score set | Score profile, scoring |
 | Release group | Group, team |
 | Media server | Server, Plex (unless shown as data) |
 | Download client | Downloader, torrent client |

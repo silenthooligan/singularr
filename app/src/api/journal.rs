@@ -296,6 +296,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("processing_flow_removed", "flow.removed"),
     ("policy_loaded", "policy.changed"),
     ("policy_model_saved", "policy.saved"),
+    ("guides_updated", "guide.updated"),
     ("key_created", "key.created"),
     ("key_revoked", "key.revoked"),
     ("request_added", "request.created"),
@@ -384,6 +385,7 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
         _ => match stored {
             "policy" => system("policy", "Policy"),
             "config" => system("config", "Configuration"),
+            "guides" => system("guides", "Guide catalog"),
             other => system(other, &humanize(other)),
         },
     }
@@ -517,6 +519,11 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             "channel",
             e.subject_id.clone(),
             text(b, "name").unwrap_or("A channel").to_string(),
+        ),
+        "guide" => make(
+            "guide",
+            e.subject_id.clone(),
+            text(b, "label").unwrap_or("A guide").to_string(),
         ),
         // An act of no subject, named by its action.
         "act" => make(
@@ -1119,6 +1126,24 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 labeled("Annotated", what)
             } else {
                 labeled("Annotation changed", what)
+            }
+        }
+        "guides_updated" => {
+            let revision = text(b, "revision").unwrap_or("");
+            let short = revision.get(..7).unwrap_or(revision);
+            let n = |key: &str| int(b, key).unwrap_or(0);
+            if b.get("previous").is_none_or(Value::is_null) {
+                format!(
+                    "Fetched at {short}: {}",
+                    units::counted(n("items"), "item", "items")
+                )
+            } else {
+                format!(
+                    "Updated to {short}: {} added, {} changed, {} removed",
+                    n("added"),
+                    n("changed"),
+                    n("removed")
+                )
             }
         }
         "setting_changed" => {

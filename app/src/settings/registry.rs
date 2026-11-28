@@ -901,6 +901,47 @@ pub static SECTIONS: &[Section] = &[
                     .restart(),
                 ],
             },
+            Group {
+                id: "guides",
+                label: "Guides",
+                help: "",
+                fields: &[
+                    Field::new(
+                        "jobs.guides.download",
+                        "Guide catalog download",
+                        Kind::Bool,
+                        "TRaSH Guides, daily, from GitHub",
+                    )
+                    .by_default(Fallback::Bool(true))
+                    .env(&["SINGULARR_GUIDES_DOWNLOAD"])
+                    .read(|c| json!(c.guides.download.unwrap_or(true)))
+                    .saves(),
+                    Field::new(
+                        "jobs.guides.repository",
+                        "Guide repository",
+                        Kind::Text,
+                        "GitHub owner and repository",
+                    )
+                    .by_default(Fallback::Text("TRaSH-Guides/Guides"))
+                    .env(&["SINGULARR_GUIDES_REPOSITORY"])
+                    .read(|c| json!(c.guides.repository))
+                    .restart(),
+                    Field::new("jobs.guides.branch", "Guide branch", Kind::Text, "")
+                        .by_default(Fallback::Text("master"))
+                        .env(&["SINGULARR_GUIDES_BRANCH"])
+                        .read(|c| json!(c.guides.branch))
+                        .restart(),
+                    Field::new(
+                        "jobs.guides.folder",
+                        "Guide folder",
+                        Kind::Path,
+                        "Replaces the download",
+                    )
+                    .env(&["SINGULARR_GUIDES_PATH"])
+                    .read(|c| opt(&c.guides.folder))
+                    .restart(),
+                ],
+            },
         ],
     },
     Section {

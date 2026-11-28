@@ -43,6 +43,8 @@ pub struct Inner {
     pub search: Arc<crate::search::Search>,
     /// The notification channels: their changes, their tests and their deliveries.
     pub notify: crate::notify::service::Notifier,
+    /// The guide catalog in memory: the items of one revision, read.
+    pub guides: crate::guides::Guides,
 }
 
 #[derive(Clone)]

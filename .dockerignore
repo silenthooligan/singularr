@@ -15,7 +15,8 @@ node_modules/
 # Not part of the image: the sample data set of the web client (web/data, web/art and the
 # portal's copies), its data tools, and the reports. The client itself (web/) is in the image.
 # The tests read app/tests/fixtures and fixtures/arr_config.json (the core's policy test),
-# so those two stay: the image build and the check stage run the tests.
+# so those two stay: the image build and the check stage run the tests. They read
+# third_party/trash-guides too (the guide readers' tests). No stage copies it into the image.
 web/data/
 web/art/
 web/tools/

@@ -430,6 +430,13 @@ fn every_kind() -> Vec<Event> {
             json!({"from": "old/1986 - Easter.mp4", "to": "1986 - Easter and spring.mp4", "size_bytes": 100}),
         ),
         ev(
+            "guides_updated",
+            "guide",
+            "trash",
+            "guides",
+            json!({"source": "trash", "label": "TRaSH Guides", "revision": "7316a2b6b9b81dd228512cfcd2a4de8698c7250a", "previous": "0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e", "items": 902, "added": 1, "changed": 3, "removed": 1, "refused": 0}),
+        ),
+        ev(
             "tape_annotated",
             "tape",
             "4",
@@ -632,6 +639,20 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let guides = by("guides_updated");
+    assert_eq!(guides.kind, "guide.updated");
+    assert_eq!(
+        guides.summary,
+        "Updated to 7316a2b: 1 added, 3 changed, 1 removed"
+    );
+    assert_eq!(
+        (guides.subject.kind.as_str(), guides.subject.label.as_str()),
+        ("guide", "TRaSH Guides")
+    );
+    assert_eq!(
+        (guides.actor.kind.as_str(), guides.actor.name.as_str()),
+        ("system", "Guide catalog")
+    );
 }
 
 #[test]

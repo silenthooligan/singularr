@@ -105,6 +105,15 @@ no_app_in_platform() {
   fi
 }
 step "singularr-platform depends on no app" no_app_in_platform
+# The core is pure logic: no IO, no clock and no thread. It builds for the browser's target.
+step "singularr-core builds for wasm32-unknown-unknown" \
+  cargo build --locked -p singularr-core --target wasm32-unknown-unknown
+# The sample of the Guides tab is what the routes' functions give over the pinned copy of the
+# guide: the reduced copy the server's tests read and the demo's record. web/data is no part of
+# the check stage's tree. The demo's record is held there by its digest
+# (app/tests/fixtures/guides_sample.sha1). The check workflow holds the file to that digest.
+step "the guide sample is what the routes give" \
+  cargo run --locked -p singularr-core --example guide_sample -- --check
 if [ "$PG_STARTED" = 1 ]; then
   # Each database-backed test creates a database of its own (log_statement=ddl logs it). None
   # means they skipped themselves although a server was up: that is a failure, not a pass.

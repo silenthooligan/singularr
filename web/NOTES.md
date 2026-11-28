@@ -28,6 +28,7 @@ A page asks for a record by name, `MQ.data('activity.json')`, and never knows wh
 | `rules.json` | `GET /api/v1/rules` (More reads its editions, protections and request rules) |
 | `profiles.json`, `lists.json`, `lists-unlisted.json` | `GET /api/v1/profiles`, `/lists`, `/lists/unlisted`; the editors write with `PUT /api/v1/profiles/<id>`, `POST /api/v1/lists`, `PUT /api/v1/lists/<id>` and rank with `POST /api/v1/profiles/preview` |
 | `naming.json` | `GET /api/v1/naming` |
+| `guides.json` | `GET /api/v1/guides`, `/guides/items?app=&kind=`, `/guides/items/{app}/{kind}/{key}`: one file, each route's answer under a key of its own (Guides, below) |
 | `journal.json` | `GET /api/v1/journal` |
 | `settings.json` and its panels | `GET /api/v1/settings`, `PATCH /api/v1/settings`, `/integrations`, `/libraries`, `/people`, `/jobs`, `/system`, `/keys` |
 | search | `GET /api/v1/search?q=` (the demo searches `data/search.json`) |
@@ -56,15 +57,16 @@ web/
   js/profiles.js      MQ.profiles: quality profile cards and the editor of five answers with the live ranking (Rules)
   js/lists.js         MQ.lists: lists of release groups and services as cards of chips, and Unlisted (Rules)
   js/naming.js        MQ.naming: naming conventions with the token picker and the live preview (Rules)
+  js/guides.js        MQ.guides: the guide catalog, read: a table per kind of item for movies and for shows, an item in the drawer (Rules)
   js/pages/<page>.js  one file per page
   data/, art/         the demo's sample set (not in the image): records in the routes' shapes, and images with no public address
   portal/             the request portal's pages with their own copies of the shared files (tools/sync_portal.py); demo only until the request face serves them
-  tools/              build_data.py and its parts: they build the sample set from fixtures and the metadata providers
+  tools/              build_data.py and its parts: they build the sample set from fixtures and the metadata providers; check_guides.py checks the Guides tab in a browser
 ```
 
 Pages (addresses without `.html` when a server hands them out): Home (`index`), `discover`, `browse?key=<list>`, `search?q=`, `movies`, `shows`, `title?id=movie-<tmdb>|show-<tmdb>`, `person?id=person-<tmdb>`, `collection?id=collection-<tmdb>`, `music`, `album?id=`, `artist?id=`, `library?id=<library id>` (a plain video library), `requests`, `activity`, `processing` (where a processing service is configured), `calendar`, `rules`, `lab`, `journal`, `settings`, `setup`.
 
-The sidebar's sections open into sub-pages (`navTree` in `js/core.js`). A sub-page is a state of its page, kept after the `#`: Discover, Requests and Activity by kind (`#kind=movie`, `#kind=show`), Requests also `#tab=people`, Rules by `#tab=profiles|lists|naming|more` (a quality profile's editor by `#profile=<id>`; an older `#tab=traits` or `#open=profile:<id>` still lands) plus the Release Lab, Settings by `#tab=<section>`.
+The sidebar's sections open into sub-pages (`navTree` in `js/core.js`). A sub-page is a state of its page, kept after the `#`: Discover, Requests and Activity by kind (`#kind=movie`, `#kind=show`), Requests also `#tab=people`, Rules by `#tab=profiles|lists|naming|guides|more` (a quality profile's editor by `#profile=<id>`; the guide catalog by `#app=radarr|sonarr`, `#kind=custom_format|quality_profile|size_table|naming` and `#set=<score set>`; an older `#tab=traits` or `#open=profile:<id>` still lands) plus the Release Lab, Settings by `#tab=<section>`.
 
 Rules for page code:
 
@@ -209,3 +211,17 @@ draws each control as one that cannot act.
   and the row menu offer Import anyway, Remove and Remove and blocklist. A download any manager owns offers Remove.
 - **Activity, Wanted.** Each row's Search and the bulk Search ask the managers (`POST /api/v1/search`, at most 50 at
   a time). The header's Search missing stays a control that cannot act: it would search every wanted title at once.
+
+## Guides
+
+`js/guides.js` draws the Guides tab of Rules: the guide catalog, read. Movies hold Radarr's items, shows Sonarr's. One table at a time, by kind: custom formats, quality profiles, sizes, naming. A row of the first three opens the item in the drawer. The tables are in the guide's own order until a column head is pressed.
+
+- **Records.** `GET /api/v1/guides` (the source, the counts, the score sets), `/guides/items?app=&kind=` (a table's rows) and `/guides/items/{app}/{kind}/{key}` (an item). `POST /api/v1/guides/check` asks for a check and names its run: the page reads `/guides/check/{run}` until the run ends, then the source again. The table follows when the revision moved. The rows and an item name their revision: one of another revision than the head's draws the head and the table again. The demo reads `data/guides.json`: `guides`, `items.<app>.<kind>` and `item.<app>.<kind>.<key>`, each the answer of its route.
+- **The sample.** `cargo run -p singularr-core --example guide_sample` writes `data/guides.json`, its reduced copy `app/tests/fixtures/contract_guides.json` and its SHA-1 (`app/tests/fixtures/guides_sample.sha1`) from `third_party/trash-guides`, through the functions the routes answer with. `--check` compares the files with what it would write. The gate runs it. A server test holds the routes to the reduced copy. Run the example after a change to a view of `singularr_core::guide::view` or to the pinned copy. Run it after `tools/build_data.py` too: that tool writes `data/` anew.
+- **Guide text is data.** Names, descriptions, patterns, reasons, the names of schemes and of score sets come from files outside. Each is drawn as text through `MQ.html`: the server's reducer of descriptions is no sanitizer. An address is a link only where the server marks it `open` (github.com, trash-guides.info, regex101.com) and it starts `https://`. Any other address is shown as text.
+- **Status.** `Available`, or `Refused` for a file that does not read as its kind or was not read for its name. Its reason stands under the status in a few words (`problem`). What is behind them is their tooltip (`problemDetail`). The row shows the file's name and its whole path. The drawer names the reason and the path. `Details` opens the rest. The source shows `Failed` after a failed check: a press or Enter opens the reason.
+- **One way to write markup.** `String(html`...`)`, for every `innerHTML`. A value in `raw(...)` goes through `esc(...)`. The page lists the fields it reads of each answer (`READS`). A column or a facet names its value with a function: its key alone names no read. Server tests read the script for all three (`api::guides`): a new name read after a dot goes into `READS`, or into the test's `HOUSE` if it is no field of an answer.
+- **Late answers.** Each draw of a tab of Rules gets a view of its own (`pages/rules.js`): an answer that comes after the person went on is written to a view nobody sees. A table and an item carry a number: the answer asked for last is the one drawn.
+- **Facets.** A value may hold any character: `table.js` writes a value's own `|` and `%` as `%7C` and `%25` in the address. A label is looked up among the facet's own labels alone. Rows in no group carry a value no guide's name can be: a group named Ungrouped is a group of its own.
+- **State.** `#app`, `#kind` and `#set` beside the table's own keys (`cf.`, `qp.`, `sz.`, `nm.`). Another manager ends the choice of a format group and of a score set: its groups and its sets are others.
+- **The check.** `python web/tools/check_guides.py` drives a browser over the demo and over the routes answered from the sample (it needs Python's playwright package and a browser): sort, filter, facets, the score set, each drawer, the address after a reload, a phone's width, answers that come late, markup in every text of a guide, facet values with odd names, Check now in each of its cases, each failure with its Retry. A description of `<img src=x onerror=alert(1)>` must appear as text and run nothing. It serves the page without the product's Content-Security-Policy: it holds the escaping itself. Run it after a change to `js/guides.js`, `js/table.js`, `js/pages/rules.js`, to the page's styles or to the sample. No browser runs in the gate.

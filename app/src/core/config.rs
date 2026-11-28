@@ -496,6 +496,65 @@ impl GeoIpConfig {
     }
 }
 
+/// The guide catalog (`guides`): TRaSH Guides read from GitHub, or a folder of the operator's
+/// in the same layout. The download is on unless turned off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidesConfig {
+    /// `SINGULARR_GUIDES_PATH`: a folder that holds `metadata.json` at its root. Set, nothing
+    /// is downloaded. The folder a pass reads is [`GuidesConfig::reads_folder`].
+    pub folder: Option<String>,
+    /// `SINGULARR_GUIDES_DOWNLOAD`: `on` downloads the catalog, `off` does not. Unset, the
+    /// setting in Settings decides, on by default.
+    pub download: Option<bool>,
+    /// `SINGULARR_GUIDES_REPOSITORY`: the owner and the repository on GitHub.
+    pub repository: String,
+    /// `SINGULARR_GUIDES_BRANCH`: the branch whose commit is read.
+    pub branch: String,
+    /// A setting of the catalog's place does not hold: a repository that is no owner and
+    /// repository, a branch that is no branch name, a folder that is no absolute path of a
+    /// folder that is there. One warning names it. Nothing is downloaded and no folder is read:
+    /// the catalog is off until the setting is mended, for the pass, the routes and the
+    /// allowlist alike.
+    pub off: bool,
+}
+
+impl GuidesConfig {
+    pub const REPOSITORY: &'static str = "TRaSH-Guides/Guides";
+    pub const BRANCH: &'static str = "master";
+
+    /// The catalog may be downloaded: no folder is named, the environment does not turn the
+    /// download off and every setting of its place holds. Whether it is, the download setting
+    /// says (`guides::reads`), on unless the owner turns it off.
+    pub fn may_download(&self) -> bool {
+        !self.off && self.folder.is_none() && self.download != Some(false)
+    }
+
+    /// The folder a pass reads in place of the download. None where no folder is named. None
+    /// too where a setting of the catalog's place does not hold.
+    pub fn reads_folder(&self) -> Option<&str> {
+        if self.off {
+            None
+        } else {
+            self.folder.as_deref()
+        }
+    }
+
+    /// Why a folder named for the catalog cannot be one. None: it is an absolute path of a
+    /// folder that is there.
+    fn bad_folder(path: &str) -> Option<&'static str> {
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() {
+            return Some("is no absolute path");
+        }
+        match std::fs::metadata(path) {
+            Ok(found) if found.is_dir() => None,
+            Ok(_) => Some("is no folder"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("is not there"),
+            Err(_) => Some("cannot be read"),
+        }
+    }
+}
+
 /// The portal's database role, kept by the full process at each start (`requests::role`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PortalRoleConfig {
@@ -555,6 +614,7 @@ pub struct Config {
     pub plex_web_url: String,
     pub search: SearchConfig,
     pub geoip: GeoIpConfig,
+    pub guides: GuidesConfig,
     pub portal_role: PortalRoleConfig,
     pub sync: SyncConfig,
     /// Names of variables whose value was unusable, with the reason. Printed at startup.
@@ -1349,6 +1409,70 @@ impl Config {
             }),
             data_dir: set(env, "SINGULARR_DATA_DIR").unwrap_or_else(|| "/data".to_string()),
         };
+        let guides = {
+            let download = set(env, "SINGULARR_GUIDES_DOWNLOAD").map(|v| {
+                match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    other => {
+                        warnings.push(format!(
+                            "SINGULARR_GUIDES_DOWNLOAD={other:?} is neither on nor off; the guide catalog is not downloaded"
+                        ));
+                        false
+                    }
+                }
+            });
+            // The addresses asked are built from the repository and the branch: each part is
+            // letters, digits, `.`, `_` and `-`. Anything else turns the catalog off: nothing
+            // is asked at a place the operator did not name.
+            let mut off = false;
+            let part = singularr_core::guide::layout::is_segment;
+            let repository = match set(env, "SINGULARR_GUIDES_REPOSITORY") {
+                None => GuidesConfig::REPOSITORY.to_string(),
+                Some(r)
+                    if r.split_once('/')
+                        .is_some_and(|(owner, name)| part(owner) && part(name)) =>
+                {
+                    r
+                }
+                Some(r) => {
+                    warnings.push(format!(
+                        "SINGULARR_GUIDES_REPOSITORY={r:?} is not an owner and a repository (owner/repository); the guide catalog is not downloaded"
+                    ));
+                    off = true;
+                    GuidesConfig::REPOSITORY.to_string()
+                }
+            };
+            let branch = match set(env, "SINGULARR_GUIDES_BRANCH") {
+                None => GuidesConfig::BRANCH.to_string(),
+                Some(b) if part(&b) => b,
+                Some(b) => {
+                    warnings.push(format!(
+                        "SINGULARR_GUIDES_BRANCH={b:?} is not one branch name of letters, digits, `.`, `_` and `-`; the guide catalog is not downloaded"
+                    ));
+                    off = true;
+                    GuidesConfig::BRANCH.to_string()
+                }
+            };
+            // A folder is looked at once, here: a relative path, a path that is not there and
+            // a file are each one warning. The catalog is then off: no pass fails on it hourly.
+            let folder = set(env, "SINGULARR_GUIDES_PATH");
+            if let Some(path) = &folder
+                && let Some(why) = GuidesConfig::bad_folder(path)
+            {
+                warnings.push(format!(
+                    "SINGULARR_GUIDES_PATH={path:?} {why}; the guide catalog is not read"
+                ));
+                off = true;
+            }
+            GuidesConfig {
+                folder,
+                download,
+                repository,
+                branch,
+                off,
+            }
+        };
         let portal_role = PortalRoleConfig {
             role: match set(env, "SINGULARR_REQUESTS_DB_ROLE") {
                 Some(name) if !plain_role_name(&name) => {
@@ -1440,6 +1564,7 @@ impl Config {
                 .unwrap_or_else(|| "https://app.plex.tv/desktop".to_string()),
             search,
             geoip,
+            guides,
             portal_role,
             sync,
             warnings,
@@ -1659,6 +1784,26 @@ impl fmt::Display for Config {
             f,
             "  SINGULARR_DATA_DIR             {}",
             self.geoip.data_dir
+        )?;
+        writeln!(
+            f,
+            "  SINGULARR_GUIDES_DOWNLOAD      {}",
+            match self.guides.download {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unset (Settings, on by default)",
+            }
+        )?;
+        writeln!(
+            f,
+            "  SINGULARR_GUIDES_REPOSITORY    {}",
+            self.guides.repository
+        )?;
+        writeln!(f, "  SINGULARR_GUIDES_BRANCH        {}", self.guides.branch)?;
+        writeln!(
+            f,
+            "  SINGULARR_GUIDES_PATH          {}",
+            self.guides.folder.as_deref().unwrap_or("unset")
         )?;
         writeln!(
             f,
@@ -2720,6 +2865,148 @@ mod tests {
             );
         }
         assert!(plain_role_name(&"p".repeat(63)));
+    }
+
+    /// The two downloads of Singularr's own are listed under labels no integration can have
+    /// as its id: an integration named `guides` or `db-ip` shares no profile and no pause with
+    /// them.
+    #[test]
+    fn the_labels_of_the_two_downloads_are_no_integration_id() {
+        for label in [crate::guides::source::LABEL, crate::core::geoip::LABEL] {
+            assert!(!valid_id(label), "{label}");
+            assert!(label.starts_with("singularr:"), "{label}");
+        }
+        assert!(valid_id("guides") && valid_id("db-ip"));
+    }
+
+    #[test]
+    fn the_guide_catalog_is_downloaded_unless_a_folder_or_the_environment_says_otherwise() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut e = env();
+            e.extend(extra.iter().copied());
+            Config::from(&e).unwrap()
+        };
+        let c = with(&[]);
+        assert_eq!(
+            c.guides,
+            GuidesConfig {
+                folder: None,
+                download: None,
+                repository: "TRaSH-Guides/Guides".to_string(),
+                branch: "master".to_string(),
+                off: false,
+            }
+        );
+        assert!(c.guides.may_download());
+        assert_eq!(c.guides.reads_folder(), None);
+        assert!(
+            with(&[("SINGULARR_GUIDES_DOWNLOAD", "on")])
+                .guides
+                .may_download()
+        );
+        assert!(
+            !with(&[("SINGULARR_GUIDES_DOWNLOAD", "off")])
+                .guides
+                .may_download()
+        );
+        // A folder replaces the download. It is an absolute path of a folder that is there.
+        let here = env!("CARGO_MANIFEST_DIR");
+        let folder = with(&[("SINGULARR_GUIDES_PATH", here)]);
+        assert_eq!(
+            (
+                folder.guides.folder.as_deref(),
+                folder.guides.reads_folder()
+            ),
+            (Some(here), Some(here))
+        );
+        assert!(!folder.guides.may_download() && !folder.guides.off);
+        assert!(folder.warnings.iter().all(|w| !w.contains("GUIDES")));
+        // A relative path, a path that is not there, a file: one warning each, the catalog off.
+        for (bad, why) in [
+            ("guides", "is no absolute path"),
+            ("./guides", "is no absolute path"),
+            ("/singularr-no-such-folder/guides", "is not there"),
+            (
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+                "is no folder",
+            ),
+        ] {
+            let c = with(&[("SINGULARR_GUIDES_PATH", bad)]);
+            assert!(c.guides.off, "{bad}");
+            assert_eq!(
+                (c.guides.reads_folder(), c.guides.may_download()),
+                (None, false),
+                "{bad}"
+            );
+            // The setting is shown as the operator wrote it.
+            assert_eq!(c.guides.folder.as_deref(), Some(bad));
+            let named: Vec<&String> = c
+                .warnings
+                .iter()
+                .filter(|w| w.contains("SINGULARR_GUIDES_PATH"))
+                .collect();
+            assert_eq!(named.len(), 1, "{bad}: {:?}", c.warnings);
+            assert!(
+                named[0].ends_with(&format!("{why}; the guide catalog is not read")),
+                "{}",
+                named[0]
+            );
+        }
+        let fork = with(&[
+            ("SINGULARR_GUIDES_REPOSITORY", "someone/Guides-fork"),
+            ("SINGULARR_GUIDES_BRANCH", "v2.1"),
+        ]);
+        assert_eq!(
+            (fork.guides.repository.as_str(), fork.guides.branch.as_str()),
+            ("someone/Guides-fork", "v2.1")
+        );
+        assert!(fork.guides.may_download());
+        assert!(fork.warnings.iter().all(|w| !w.contains("GUIDES")));
+        // A repository or a branch no address can be built from turns the download off.
+        for (name, bad) in [
+            ("SINGULARR_GUIDES_REPOSITORY", "Guides"),
+            ("SINGULARR_GUIDES_REPOSITORY", "a/b/c"),
+            ("SINGULARR_GUIDES_REPOSITORY", "../x/y"),
+            ("SINGULARR_GUIDES_REPOSITORY", "owner/repo?x=1"),
+            (
+                "SINGULARR_GUIDES_REPOSITORY",
+                "https://github.com/owner/repo",
+            ),
+            ("SINGULARR_GUIDES_REPOSITORY", "owner/"),
+            ("SINGULARR_GUIDES_BRANCH", "feature/x"),
+            ("SINGULARR_GUIDES_BRANCH", ".."),
+            ("SINGULARR_GUIDES_BRANCH", "a b"),
+            ("SINGULARR_GUIDES_BRANCH", "{sha}"),
+        ] {
+            let c = with(&[(name, bad)]);
+            assert!(!c.guides.may_download(), "{name}={bad}");
+            // The catalog is off as a whole: the switch of the environment was not touched.
+            assert!(c.guides.off && c.guides.download.is_none(), "{name}={bad}");
+            assert_eq!(
+                c.warnings.iter().filter(|w| w.contains(name)).count(),
+                1,
+                "{name}={bad}"
+            );
+            assert_eq!(
+                (c.guides.repository.as_str(), c.guides.branch.as_str()),
+                ("TRaSH-Guides/Guides", "master"),
+                "{name}={bad}"
+            );
+            assert!(c.warnings.iter().any(|w| w.contains(name)), "{name}={bad}");
+        }
+        // A bad repository beside a folder that holds: off all the same, the folder is not read.
+        let c = with(&[
+            ("SINGULARR_GUIDES_REPOSITORY", "Guides"),
+            ("SINGULARR_GUIDES_PATH", here),
+        ]);
+        assert!(c.guides.off && c.guides.reads_folder().is_none());
+        let c = with(&[("SINGULARR_GUIDES_DOWNLOAD", "maybe")]);
+        assert!(!c.guides.may_download() && !c.guides.off);
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("SINGULARR_GUIDES_DOWNLOAD"))
+        );
     }
 
     #[test]
