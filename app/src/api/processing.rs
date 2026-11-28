@@ -165,7 +165,8 @@ pub struct QueuedFileView {
     /// The worker library it is in, named from the worker's own list.
     pub library: Option<RunLibrary>,
     pub size: Option<i64>,
-    /// The video codec and resolution, in the worker's own words.
+    /// The video codec in the names of every page (`HEVC`, `singularr_core::media`), and the
+    /// resolution in the worker's own words.
     pub codec: Option<String>,
     pub resolution: Option<String>,
     /// Moved to the front of the queue.
@@ -616,7 +617,7 @@ pub(super) fn queue_view(q: &WorkerQueue, setup: Option<&WorkerSetup>) -> Worker
                 path: f.path.clone(),
                 library: f.library.as_deref().map(library),
                 size: f.size,
-                codec: f.codec.clone(),
+                codec: f.codec.as_deref().and_then(labels::probe_codec),
                 resolution: f.resolution.clone(),
                 bumped: f.bumped,
                 hold_until: f.hold_until,

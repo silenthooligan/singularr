@@ -801,15 +801,14 @@ pub struct Videos {
     pub recordings: Vec<Recording>,
 }
 
-/// A video codec as people write it.
+/// A video codec as people write it: its name in `singularr_core::media`, the names of every
+/// page, and a word that names no codec known there in capitals.
 fn codec_name(codec: &str) -> String {
-    match codec.to_ascii_lowercase().as_str() {
-        "h264" | "avc" => "H.264".to_string(),
-        "hevc" | "h265" => "HEVC".to_string(),
-        "mpeg2video" | "mpeg2" => "MPEG-2".to_string(),
-        "mpeg4" => "MPEG-4".to_string(),
-        "vc1" => "VC-1".to_string(),
-        other => other.to_ascii_uppercase(),
+    use singularr_core::media::Video;
+    match Video::read(codec) {
+        Some(Video::Other(word)) => word.to_ascii_uppercase(),
+        Some(v) => v.name().to_string(),
+        None => String::new(),
     }
 }
 
@@ -1156,5 +1155,7 @@ mod tests {
         );
         assert_eq!(codec_name("h264"), "H.264");
         assert_eq!(codec_name("mpeg2video"), "MPEG-2");
+        assert_eq!(codec_name("mpeg4"), "MPEG-4 Part 2");
+        assert_eq!(codec_name("prores"), "PRORES");
     }
 }

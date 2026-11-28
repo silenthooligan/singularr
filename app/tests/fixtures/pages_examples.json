@@ -209,7 +209,8 @@
    "released",
    "collectionId",
    "plays",
-   "rt"
+   "rt",
+   "media"
   ],
   "rows": [
    [
@@ -248,7 +249,17 @@
     "1998-08-28",
     null,
     0,
-    72
+    72,
+    [
+     {
+      "video": "HEVC",
+      "bitDepth": 10,
+      "range": "SDR",
+      "audio": "Opus",
+      "channels": "5.1",
+      "files": 1
+     }
+    ]
    ],
    [
     "movie-10003",
@@ -289,9 +300,102 @@
     "1997-04-03",
     null,
     0,
-    31
+    31,
+    [
+     {
+      "video": "HEVC",
+      "bitDepth": 10,
+      "range": "DV HDR10+",
+      "audio": "EAC3",
+      "channels": "5.1",
+      "files": 1
+     }
+    ]
    ]
-  ]
+  ],
+  "words": {
+   "AC3": [
+    "ac-3",
+    "dd"
+   ],
+   "DTS-HD MA": [
+    "dts-ma"
+   ],
+   "DTS:X": [
+    "dtsx",
+    "dts-x"
+   ],
+   "DV": [
+    "dolby vision",
+    "dovi"
+   ],
+   "DV HDR10": [
+    "dolby vision",
+    "dovi",
+    "hdr"
+   ],
+   "DV HDR10+": [
+    "dolby vision",
+    "dovi",
+    "hdr",
+    "hdr10plus"
+   ],
+   "DV HLG": [
+    "dolby vision",
+    "dovi",
+    "hdr"
+   ],
+   "DV SDR": [
+    "dolby vision",
+    "dovi"
+   ],
+   "EAC3": [
+    "e-ac-3",
+    "ddp",
+    "dd+"
+   ],
+   "EAC3 Atmos": [
+    "e-ac-3",
+    "ddp",
+    "dd+"
+   ],
+   "H.264": [
+    "h264",
+    "x264",
+    "avc"
+   ],
+   "HDR10": [
+    "hdr"
+   ],
+   "HDR10+": [
+    "hdr",
+    "hdr10plus"
+   ],
+   "HEVC": [
+    "h265",
+    "x265"
+   ],
+   "HLG": [
+    "hdr"
+   ],
+   "MPEG-2": [
+    "mpeg2"
+   ],
+   "MPEG-4 Part 2": [
+    "mpeg4",
+    "xvid",
+    "divx"
+   ],
+   "PCM": [
+    "lpcm"
+   ],
+   "PQ": [
+    "hdr"
+   ],
+   "VC-1": [
+    "vc1"
+   ]
+  }
  },
  "library-shows": {
   "columns": [
@@ -314,7 +418,8 @@
    "added",
    "monitored",
    "state",
-   "plays"
+   "plays",
+   "media"
   ],
   "rows": [
    [
@@ -342,7 +447,8 @@
     "2025-12-14T08:18:52Z",
     true,
     "available",
-    0
+    0,
+    []
    ],
    [
     "show-103516",
@@ -369,9 +475,93 @@
     "2025-12-14T08:13:58Z",
     true,
     "available",
-    19
+    19,
+    []
    ]
-  ]
+  ],
+  "words": {
+   "AC3": [
+    "ac-3",
+    "dd"
+   ],
+   "DTS-HD MA": [
+    "dts-ma"
+   ],
+   "DTS:X": [
+    "dtsx",
+    "dts-x"
+   ],
+   "DV": [
+    "dolby vision",
+    "dovi"
+   ],
+   "DV HDR10": [
+    "dolby vision",
+    "dovi",
+    "hdr"
+   ],
+   "DV HDR10+": [
+    "dolby vision",
+    "dovi",
+    "hdr",
+    "hdr10plus"
+   ],
+   "DV HLG": [
+    "dolby vision",
+    "dovi",
+    "hdr"
+   ],
+   "DV SDR": [
+    "dolby vision",
+    "dovi"
+   ],
+   "EAC3": [
+    "e-ac-3",
+    "ddp",
+    "dd+"
+   ],
+   "EAC3 Atmos": [
+    "e-ac-3",
+    "ddp",
+    "dd+"
+   ],
+   "H.264": [
+    "h264",
+    "x264",
+    "avc"
+   ],
+   "HDR10": [
+    "hdr"
+   ],
+   "HDR10+": [
+    "hdr",
+    "hdr10plus"
+   ],
+   "HEVC": [
+    "h265",
+    "x265"
+   ],
+   "HLG": [
+    "hdr"
+   ],
+   "MPEG-2": [
+    "mpeg2"
+   ],
+   "MPEG-4 Part 2": [
+    "mpeg4",
+    "xvid",
+    "divx"
+   ],
+   "PCM": [
+    "lpcm"
+   ],
+   "PQ": [
+    "hdr"
+   ],
+   "VC-1": [
+    "vc1"
+   ]
+  }
  },
  "activity": {
   "queue": [

@@ -8162,6 +8162,13 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
         ),
         "{file}"
     );
+    // And what it is, one name per fact: the manager's x265 is HEVC.
+    assert_eq!(
+        file["media"],
+        serde_json::json!({"video": "HEVC", "bitDepth": 10, "range": "DV HDR10",
+                           "audio": "EAC3 Atmos", "channels": "5.1", "languages": ["eng"]}),
+        "{file}"
+    );
     assert!(file.get("cutoffMet").is_some() && file["trace"].is_array());
     assert!(
         file["resolution"].is_number() || file["resolution"].is_null(),
@@ -9174,6 +9181,16 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     assert_eq!(lane["codec"], "HEVC");
     assert_eq!(lane["hdr"], "DV HDR10");
     assert_eq!(lane["audio"], "EAC3 Atmos 5.1");
+    // What its file is, one name per fact: the manager's x265 is HEVC.
+    assert_eq!(
+        lane["media"],
+        serde_json::json!([{"video": "HEVC", "bitDepth": 10, "range": "DV HDR10",
+                            "audio": "EAC3 Atmos", "channels": "5.1", "files": 1}])
+    );
+    assert_eq!(
+        table["words"]["H.264"],
+        serde_json::json!(["h264", "x264", "avc"])
+    );
     assert_eq!(lane["library"], "Movies");
     assert_eq!(lane["files"], 1);
     assert_eq!(lane["poster"], "/poster1.jpg");
@@ -9212,6 +9229,12 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     );
     assert_eq!(show["state"], "partial");
     assert_eq!(show["library"], "Shows");
+    // Its two episode files are one set of names.
+    assert_eq!(
+        show["media"],
+        serde_json::json!([{"video": "HEVC", "bitDepth": 10, "range": "SDR", "audio": "EAC3",
+                            "channels": "5.1", "files": 2}])
+    );
 
     // Activity: three addresses, merged here into the record the sample holds.
     let activity = serde_json::json!({
@@ -10851,6 +10874,8 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         json!({"state": "processed", "run": "hush:20261123T145500Z-57ec91da"})
     );
     assert!(season["episodes"][1]["file"].is_null());
+    // What the episode's file is, as on a movie's file.
+    assert!(first["file"]["media"]["languages"].is_array(), "{first}");
     // A title nothing was run on: the block is there, and it is empty.
     let untouched = get_ok(&app, "/api/v1/metadata/titles/movie/603").await;
     assert!(untouched["library"].is_null());

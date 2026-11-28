@@ -1,5 +1,6 @@
 //! The library tables: every movie or every show as one row of `{columns, rows}`, in three
-//! queries (the titles with their lead copy, where their downloads are, the open requests).
+//! queries (the titles with their lead copy and what their files are, where their downloads
+//! are, the open requests), and the words a search finds the names of what a file is by.
 
 use super::cards;
 use super::labels::{self, HeldFacts, Motion};
@@ -13,8 +14,9 @@ use singularr_core::Policy;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
-/// The movie table's columns, in the order of `web/data/library-movies.json`.
-pub const MOVIE_COLUMNS: [&str; 31] = [
+/// The movie table's columns, in the order of `web/data/library-movies.json`. `media` is what
+/// the title's files are ([`labels::media_profiles`]): each set of names with its count of files.
+pub const MOVIE_COLUMNS: [&str; 32] = [
     "id",
     "title",
     "year",
@@ -46,10 +48,12 @@ pub const MOVIE_COLUMNS: [&str; 31] = [
     "collectionId",
     "plays",
     "rt",
+    "media",
 ];
 
-/// The show table's columns, in the order of `web/data/library-shows.json`.
-pub const SHOW_COLUMNS: [&str; 20] = [
+/// The show table's columns, in the order of `web/data/library-shows.json`. `media` is what the
+/// show's episode files are, as on the movie table.
+pub const SHOW_COLUMNS: [&str; 21] = [
     "id",
     "title",
     "year",
@@ -70,6 +74,7 @@ pub const SHOW_COLUMNS: [&str; 20] = [
     "monitored",
     "state",
     "plays",
+    "media",
 ];
 
 fn day(at: Option<DateTime<Utc>>) -> Option<NaiveDate> {
@@ -141,6 +146,7 @@ pub fn movie_row(r: &LibraryRow, motion: Motion, requested: bool, policy: &Polic
         json!(r.collection_tmdb_id.map(|n| format!("collection-{n}"))),
         json!(r.plays),
         json!(r.critics),
+        json!(labels::media_profiles(r.media.as_ref())),
     ]
 }
 
@@ -183,6 +189,7 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
         json!(r.monitored),
         json!(state),
         json!(r.plays),
+        json!(labels::media_profiles(r.media.as_ref())),
     ]
 }
 
@@ -212,5 +219,6 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
     Ok(LibraryTable {
         columns: columns.iter().map(|c| c.to_string()).collect(),
         rows,
+        words: labels::media_words(),
     })
 }

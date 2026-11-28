@@ -2123,6 +2123,10 @@ pub struct LibraryRow {
     pub score: Option<i32>,
     pub lane: Option<String>,
     pub copy_added: Option<DateTime<Utc>>,
+    /// The media info of every file the managers track, for the names of what each is: each
+    /// distinct `{info, files}` with how many files have it, the most first, then by the order
+    /// of the lead copy.
+    pub media: Option<serde_json::Value>,
 }
 
 /// Every title of one kind, in one query: the library tables.
@@ -2143,7 +2147,7 @@ pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, 
                 COALESCE((SELECT array_agg(x.label ORDER BY x.rank, x.key) FROM title_editions x
                           WHERE x.title_id = t.id), '{}') AS editions,
                 lead.held, lead.probe_codec, lead.probe_hdr, lead.probe_audio, lead.probe_channels,
-                lead.score, lead.lane, lead.copy_added
+                lead.score, lead.lane, lead.copy_added, med.media
          FROM titles t
          LEFT JOIN LATERAL (
              SELECT bool_or(te.monitored) AS monitored,
@@ -2191,6 +2195,26 @@ pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, 
              ORDER BY c.mq_score DESC NULLS LAST, c.date_added DESC NULLS LAST, c.id
              LIMIT 1
          ) lead ON true
+         LEFT JOIN LATERAL (
+             SELECT jsonb_agg(jsonb_build_object('info', p.info, 'files', p.files)
+                              ORDER BY p.files DESC, p.first) AS media
+             FROM (
+                 SELECT jsonb_build_object(
+                            'videoCodec', r.media_info -> 'videoCodec',
+                            'videoBitDepth', r.media_info -> 'videoBitDepth',
+                            'videoDynamicRange', r.media_info -> 'videoDynamicRange',
+                            'videoDynamicRangeType', r.media_info -> 'videoDynamicRangeType',
+                            'audioCodec', r.media_info -> 'audioCodec',
+                            'audioChannels', r.media_info -> 'audioChannels') AS info,
+                        count(*) AS files, min(r.rank) AS first
+                 FROM (SELECT c.media_info,
+                              row_number() OVER (ORDER BY c.mq_score DESC NULLS LAST,
+                                                 c.date_added DESC NULLS LAST, c.id) AS rank
+                       FROM copies c WHERE c.title_id = t.id) r
+                 WHERE r.media_info IS NOT NULL
+                 GROUP BY 1
+             ) p
+         ) med ON true
          WHERE t.kind = $1
          ORDER BY t.sort_title, t.id",
     )

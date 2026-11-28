@@ -1,6 +1,7 @@
 /* Movies: the movie library as posters or as a table. Saved views (missing, can be upgraded,
-   several editions, recently added), filter chips, sort, columns, selection; a row or a card
-   opens the title page. Genres, studios and collections in a row are links of their own.
+   several editions, recently added), the Filter panel (what the files are among the rest: a movie
+   matches when any of its files does), sort, columns, selection; a row or a card opens the title
+   page. Genres, studios and collections in a row are links of their own.
    ?library=<id> keeps to one movie library when the server has several. */
 (() => {
   'use strict';
@@ -25,6 +26,8 @@
       /* One library of several: ?library=<id>; a row names its library by id or by name. */
       const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
       const all = MQ.rows(data);
+      /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
+      const words = data?.words || {};
       const rows = lib && libs.length > 1 ? all.filter(r => r.library === lib.id || r.library === lib.name) : all;
       const libraries = [...new Set(rows.map(r => r.library).filter(Boolean))];
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
@@ -57,7 +60,8 @@
         { key: 'rt', label: 'Rotten Tomatoes', type: 'num', optional: true, tip: 'Critics score', render: r => (r.rt != null ? r.rt + '%' : '') },
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
         { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : none('No file')) },
-        { key: 'audio', label: 'Audio', cls: 'hide-lg c-dim', value: r => r.audio || '' },
+        { key: 'video', label: 'Video', optional: true, cls: 'c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
+        { key: 'audio', label: 'Audio', cls: 'hide-lg c-dim', value: r => MQ.media.audio(r.media?.[0]) || r.audio || '', render: r => MQ.media.cell(r.media, 'audio') || r.audio || '' },
         { key: 'editions', label: 'Editions', cls: 'hide-lg', value: r => (r.editions || []).join(', '), sortValue: r => (r.editions || []).length * 100 + (r.editions?.[0] === 'Theatrical' ? 0 : 1), render: editionsCell },
         { key: 'files', label: 'Files', type: 'num', cls: 'hide-lg', tip: 'Files across editions', render: r => (r.files ? fmt.num(r.files) : none('0')) },
         { key: 'size', label: 'Size', type: 'size', render: r => (r.size ? fmt.size(r.size) : '') },
@@ -70,7 +74,6 @@
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'group', label: 'Release group', optional: true, cls: 'c-dim' },
         { key: 'score', label: 'Score', type: 'num', optional: true, tip: 'Quality profile score' },
-        { key: 'codec', label: 'Codec', optional: true, cls: 'c-dim' },
         { key: 'released', label: 'Released', type: 'date', optional: true, cls: 'c-dim' },
         { key: 'plays', label: 'Plays', type: 'num', optional: true, render: r => (r.plays ? fmt.num(r.plays) : none('0')) },
       ];
@@ -88,7 +91,7 @@
       const facets = [
         { key: 'resolution', label: 'Resolution', value: resKey, order: ['4K', '1080p', '720p', 'SD'] },
         { key: 'source', label: 'Source', sort: 'count' },
-        { key: 'hdr', label: 'HDR', value: r => (hasFile(r) ? r.hdr || 'SDR' : ''), sort: 'count', labels: { 'DV HDR10': 'Dolby Vision with HDR10', 'DV HDR10+': 'Dolby Vision with HDR10+', DV: 'Dolby Vision', SDR: 'SDR' } },
+        ...MQ.media.facets(r => r.media),
         { key: 'genre', label: 'Genre', value: r => r.genres },
         { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades },
         { key: 'certification', label: 'Certification', sort: 'count' },
@@ -108,8 +111,8 @@
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' },
-        searchPlaceholder: 'Filter by title, studio, collection, release group',
-        search: r => `${r.title} ${r.year || ''} ${(r.genres || []).join(' ')} ${r.studio || ''} ${r.collection || ''} ${r.group || ''} ${(r.editions || []).join(' ')}`,
+        searchPlaceholder: 'Filter by title, studio, release group, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
+        search: r => `${r.title} ${r.year || ''} ${(r.genres || []).join(' ')} ${r.studio || ''} ${r.collection || ''} ${r.group || ''} ${(r.editions || []).join(' ')} ${MQ.media.text(r.media, words)}`,
         bulk: [
           { ...bulk('Search for upgrade'), icon: 'search' }, { ...bulk('Refresh metadata'), icon: 'refresh' },
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete movies'), icon: 'trash', tone: 'bad' },

@@ -27,9 +27,9 @@ use crate::lifecycle::store as downloads_store;
 use crate::metadata::MetadataProvider;
 use crate::metadata::record::{
     BrowseList, BrowseTile, Card, CollectionMap, CollectionRecord, DiscoverPage, DiscoverRow,
-    EpisodeFile, EpisodeRef, HistoryItem, LibraryEdition, LibraryFacts, LibraryFile, PersonRecord,
-    Plays, PlexLink, QueueItem, RequestWhat, Requester, RottenTomatoes, Score, SeasonRecord,
-    Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
+    EpisodeFile, EpisodeRef, FileMedia, HistoryItem, LibraryEdition, LibraryFacts, LibraryFile,
+    PersonRecord, Plays, PlexLink, QueueItem, RequestWhat, Requester, RottenTomatoes, Score,
+    SeasonRecord, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
 };
 use crate::metadata::records::{ListKey, RECORD_TTL, collection_path, collection_record, title_id};
 use crate::metadata::store as metadata_store;
@@ -402,6 +402,21 @@ fn library_file(
             .unwrap_or_default(),
         // Marked by the caller, which knows the title's runs.
         processing: None,
+        media: file_media(info),
+    }
+}
+
+/// What a tracked file is, one name per fact, from its manager's media info.
+fn file_media(info: Option<&Value>) -> FileMedia {
+    let facts = info.map(singularr_core::media::read).unwrap_or_default();
+    let names = facts.names();
+    FileMedia {
+        video: names.video,
+        bit_depth: names.bit_depth,
+        range: names.range,
+        audio: names.audio,
+        channels: names.channels,
+        languages: facts.languages,
     }
 }
 
@@ -523,6 +538,7 @@ fn library_facts(
                                 cutoff_met: false,
                                 trace: Vec::new(),
                                 processing: None,
+                                media: FileMedia::default(),
                             },
                         }
                     })
@@ -907,6 +923,7 @@ async fn season_record(
                     formats: file.formats,
                     cutoff_met: file.cutoff_met,
                     processing,
+                    media: file.media,
                 });
             }
         }
