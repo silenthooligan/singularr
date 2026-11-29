@@ -294,8 +294,15 @@ fn rating_marks(facts: &[RatingSource], compact: bool, selection: Option<&[&str]
         } else {
             String::new()
         };
+        let mark = if compact {
+            String::new()
+        } else {
+            format!(
+                r#"<svg class="rq-publisher-mark" aria-hidden="true" focusable="false"><use href="/brand/publisher-marks.svg#{id}"></use></svg>"#
+            )
+        };
         let content = format!(
-            r#"<span class="rq-source" data-source="{id}">{label}</span> <b>{value}</b>{count}"#
+            r#"{mark}<span class="rq-source" data-source="{id}">{label}</span> <b>{value}</b>{count}"#
         );
         let url = if compact { None } else { f.publisher_url() };
         let mark = match url {
@@ -1376,6 +1383,11 @@ mod tests {
             None,
         );
         assert!(title_html.contains("TMDB 8.1/10, 16 votes"));
+        for source in ["rtCritics", "rtAudience", "tmdb", "metacritic"] {
+            assert!(title_html.contains(&format!("/brand/publisher-marks.svg#{source}")));
+        }
+        assert!(!title_html.contains("/brand/publisher-marks.svg#imdb"));
+        assert!(!discover_html.contains("/brand/publisher-marks.svg"));
         assert!(title_html.contains("Metacritic</span> <b>75/100</b>"));
         assert!(title_html.contains("https://www.themoviedb.org/tv/42"));
         // The Chromium review can load the actual script-free pages produced by this test.
