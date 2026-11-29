@@ -107,6 +107,23 @@ url = "http://radarr-4k:7878"
 secret = "RADARR_4K_API_KEY" # the variable with the key (default <ID>_API_KEY)
 ```
 
+With the public Compose install, save the file as `singularr.toml` beside `docker-compose.yml`.
+Put the secret in the adjacent `.env` using the variable named by `secret`. For the example
+above, the variable is `RADARR_4K_API_KEY`. The optional `compose.instance.yml` mounts
+`./singularr.toml` read-only at `/etc/singularr/instance.toml` and sets
+`SINGULARR_INSTANCE=/etc/singularr/instance.toml` in the workspace container. The
+requests container receives neither the mount nor the credential.
+
+Apply the file and environment together whenever you change either one. Run the command from
+the Compose directory and include the same two files in subsequent Compose commands for the workspace.
+
+```sh
+docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr
+```
+
+Open **Settings / Integrations** and find the ID from the file. A missing credential appears
+on that connector's detail page.
+
 The file contains no secrets: `secret` names the environment variable. Unknown keys and types stop the
 start.
 

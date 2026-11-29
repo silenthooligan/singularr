@@ -63,7 +63,7 @@ edition or episode, the service handling it and its state.
 **Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
 movie, selected seasons, or one episode. Open **Choose an episode** on a season to see individual
 episodes and their availability. Your request history shows the exact episode you chose. The worker
-records the decision. Use Seerr for fulfillment today. [Native request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
+records the decision. The workspace links to the configured Requests portal, where returning viewers use their existing Plex session. Use Seerr for fulfillment today. [Native request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
 
 ## Features
 

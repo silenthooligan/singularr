@@ -393,7 +393,7 @@
           const providerKey = { tmdb: 'SINGULARR_TMDB_TOKEN', tvdb: 'SINGULARR_TVDB_KEY' }[t.type];
           let instructions, config;
           if (providerKey) {
-            instructions = 'Set this variable in the application environment and restart Singularr.';
+            instructions = html`Set this variable in the application environment. With Compose, update <code>.env</code> and recreate the workspace using the same Compose files as your installation.`;
             config = `${providerKey}=CHANGEME`;
           } else {
             const address = new URL(t.fields.find(f => f.key === 'address').placeholder);
@@ -403,7 +403,9 @@
             const variable = `${id.toUpperCase().replaceAll('-', '_')}_${suffix}`;
             const lines = ['[[integration]]', `id = "${id}"`, `type = "${t.type}"`, `url = "${address.href.replace(/\/$/, '')}"`, `secret = "${variable}"`];
             if (t.fields.some(f => f.key === 'username')) lines.push('# user = "username"');
-            instructions = html`Add this to <code>${d.file || 'singularr.toml'}</code> and check the service address. Set <code>${variable}</code> in the application environment. Point <code>SINGULARR_INSTANCE</code> at the file and restart Singularr.`;
+            instructions = d.file && d.file !== '/etc/singularr/instance.toml'
+              ? html`Add this to the mounted instance file <code>${d.file}</code>. Check the address and set <code>${variable}</code> in the application environment. With Compose, recreate the workspace using your active files.`
+              : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr</code>.`;
             config = lines.join('\n');
           }
           MQ.dialog({ title: `Add ${t.label}`, body: html`<p class="muted mb-3">${instructions}</p><pre class="mq-code">${config}</pre>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-copy>${icon('copy', 'mq-icon--sm')}Copy</button><button type="button" class="mq-btn mq-btn--primary" data-close>Close</button>` })
