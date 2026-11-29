@@ -18,6 +18,10 @@ REPLACEMENT = SOURCE.with_name("Other.Edition.S01E01.mkv")
 INDEXED = Path("/tmp/plex-scan-complete")
 RECEIPT = Path("/tmp/manager-commands")
 LOCK = Lock()
+# The same identified media may have a different season ordering in Sonarr and Plex.
+VIEWER_SEASON = int(os.environ.get("FIXTURE_VIEWER_SEASON", "1"))
+SEASON_NAMES = {0: "Winter anthology", 1: "Part One"}
+
 
 
 def episode(n):
@@ -109,12 +113,16 @@ class Services(BaseHTTPRequestHandler):
         elif self.server.server_port == 443 and self.headers.get("Authorization") == "Bearer " + os.environ["TMDB_FIXTURE"]:
             if path == "/3/tv/42":
                 result = {"id": 42, "name": "Fixture series", "first_air_date": "2021-01-01",
-                          "seasons": [{"season_number": 1, "name": "Season 1", "episode_count": 2}]}
-            elif path == "/3/tv/42/season/1/episode/1/external_ids":
-                result = {"id": 81, "tvdb_id": 801}
-            elif path == "/3/tv/42/season/1":
-                result = {"id": 50, "season_number": 1, "episodes": [
-                    {"id": 80 + n, "name": f"Episode {n}", "episode_number": n, "season_number": 1} for n in (1, 2)]}
+                          "seasons": [{"season_number": number, "name": name, "episode_count": 2}
+                                      for number, name in SEASON_NAMES.items()]}
+            elif path in {f"/3/tv/42/season/{n}/episode/1/external_ids" for n in SEASON_NAMES}:
+                season = int(path.split("/")[5])
+                result = {"id": 81, "tvdb_id": 801} if season == VIEWER_SEASON else {"id": 181, "tvdb_id": 1801}
+            elif path in {f"/3/tv/42/season/{n}" for n in SEASON_NAMES}:
+                season = int(path.rsplit("/", 1)[1])
+                base_id = 80 if season == VIEWER_SEASON else 180
+                result = {"id": 50 + season, "season_number": season, "name": SEASON_NAMES[season], "episodes": [
+                    {"id": base_id + n, "name": f"Episode {n}", "episode_number": n, "season_number": season} for n in (1, 2)]}
             else:
                 result = None
         else:

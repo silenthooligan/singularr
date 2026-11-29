@@ -89,7 +89,7 @@ pub struct TmdbTitle {
     pub genres: Vec<String>,
     /// Minutes, for a movie.
     pub runtime: Option<i32>,
-    /// The seasons of a show, specials (season 0) left out.
+    /// The show's seasons, including specials (season 0) when supplied by TMDB.
     pub seasons: Vec<TmdbSeason>,
 }
 
@@ -121,7 +121,6 @@ pub fn viewer_record(
         .seasons
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| s.number > 0)
         .map(|s| TmdbSeason {
             number: s.number,
             name: s.name,
@@ -310,7 +309,7 @@ impl Tmdb {
             seasons: d
                 .seasons
                 .into_iter()
-                .filter(|s| s.season_number > 0)
+                .filter(|s| s.season_number >= 0)
                 .map(|s| TmdbSeason {
                     number: s.season_number,
                     name: text(s.name),

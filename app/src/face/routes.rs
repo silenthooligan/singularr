@@ -561,13 +561,11 @@ async fn season_metadata(
     season: i32,
 ) -> Result<Option<crate::metadata::record::SeasonRecord>, crate::metadata::MetadataError> {
     use crate::metadata::records::{season_path, season_record};
-    if tmdb < 1 || season < 1 {
+    if tmdb < 1 || season < 0 {
         return Ok(None);
     }
     let raw = state.tmdb.get_json(&season_path(tmdb, season)).await?;
-    Ok(raw
-        .filter(|r| r["season_number"].as_i64() == Some(i64::from(season)))
-        .map(|r| season_record(tmdb, &r)))
+    Ok(raw.and_then(|r| season_record(tmdb, season, &r)))
 }
 
 // A posted episode number is meaningful only with the provider ID shown in the picker.
@@ -767,6 +765,20 @@ async fn request_title(
     let mut provider_ids = None;
     let mut reconfirm = false;
     if kind == TitleKind::Show {
+        if episode_number.is_none()
+            && pairs
+                .iter()
+                .any(|(key, value)| key == "seasons" && value.trim().parse::<i32>() == Ok(0))
+        {
+            return html_response(
+                StatusCode::BAD_REQUEST,
+                html::message(
+                    None,
+                    "Choose one special",
+                    "Open Specials and select an individual episode.",
+                ),
+            );
+        }
         let listed: Vec<i32> = t.seasons.iter().map(|s| s.number).collect();
         let taken: HashMap<i32, String> =
             match requests_store::face_seasons(&state.pool, tmdb_id).await {

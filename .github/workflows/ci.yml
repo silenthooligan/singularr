@@ -57,7 +57,9 @@ jobs:
       - name: Connect Plex in a fresh installation
         run: python3 tools/test_plex_runtime.py "$IMAGE"
       - name: Fulfill an individual episode request
-        run: python3 tools/test_episode_delivery.py "$IMAGE"
+        run: |
+          python3 tools/test_episode_delivery.py "$IMAGE"
+          python3 tools/test_episode_delivery.py "$IMAGE" --specials
 
   key-dialog:
     name: Owner setup and keys in Chromium

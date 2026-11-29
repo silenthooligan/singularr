@@ -511,21 +511,23 @@ pub fn title(
     let request = if is_show {
         let open: Vec<&SeasonRow<'_>> = seasons
             .iter()
-            .filter(|s| matches!(s.state, None | Some("partial")))
+            .filter(|s| s.number > 0 && matches!(s.state, None | Some("partial")))
             .collect();
         let rows: String = seasons
             .iter()
             .map(|s| {
                 let browse = if matches!(s.state, None | Some("partial")) { "Choose an episode" } else { "View episodes" };
-                let name = s
-                    .name
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Season {}", s.number));
+                let name = s.name.map(str::to_owned).unwrap_or_else(|| {
+                    if s.number == 0 { "Specials".into() } else { format!("Season {}", s.number) }
+                });
                 let episodes = if s.episodes > 0 {
                     format!(r#" <span class="rq-card-year">{} episodes</span>"#, s.episodes)
                 } else {
                     String::new()
                 };
+                if s.number == 0 {
+                    return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
+                }
                 let input = if matches!(s.state, None | Some("partial")) {
                     format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}">"#, s.number, s.number)
                 } else {
@@ -547,6 +549,8 @@ pub fn title(
         };
         if seasons.is_empty() {
             r#"<p class="rq-facts">No seasons listed</p>"#.to_string()
+        } else if open.is_empty() && seasons.iter().any(|s| s.number == 0) {
+            format!(r#"<div class="rq-seasons">{rows}</div>"#)
         } else if open.is_empty() {
             format!(
                 r#"<div class="rq-seasons">{rows}</div><p class="rq-facts">All seasons available or requested</p>"#
@@ -688,8 +692,19 @@ pub fn episode_picker(
         .as_deref()
         .map(|s| format!(r#"<p class="rq-facts">First aired {}</p>"#, esc(s)))
         .unwrap_or_default();
+    let heading = if number == 0 {
+        season
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Specials")
+            .to_owned()
+    } else {
+        format!("Season {number} episodes")
+    };
     let mut main = format!(
-        r#"<a href="{back}#seasons">Back to show</a><h1>Season {number} episodes</h1>{aired}{synopsis}<ul class="rq-list rq-episode-list">"#
+        r#"<a href="{back}#seasons">Back to show</a><h1>{}</h1>{aired}{synopsis}<ul class="rq-list rq-episode-list">"#,
+        esc(&heading)
     );
     for ep in &season.episodes {
         if ep.number < 1 {
@@ -779,7 +794,7 @@ pub fn episode_picker(
         main.push_str("<p>No episodes listed.</p>");
     }
     main.push_str(REQUEST_GUIDANCE);
-    page(shell, &format!("Season {number} episodes"), &main)
+    page(shell, &heading, &main)
 }
 
 /// The words of one of the person's requests.
@@ -1061,6 +1076,80 @@ mod tests {
     }
 
     #[test]
+    fn specials_are_browsable_only_as_individual_episodes() {
+        use crate::catalog::model::TitleKind;
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let raw = serde_json::json!({"id":42,"name":"Signal Coast","seasons":[
+            {"season_number":0,"name":"Winter <anthology>","episode_count":2},
+            {"season_number":1,"name":"Part One","episode_count":8},
+            {"season_number":-1,"name":"Invalid","episode_count":1}
+        ]});
+        let show = crate::metadata::tmdb::viewer_record(TitleKind::Show, 42, &raw, "US").unwrap();
+        let rows: Vec<_> = show
+            .seasons
+            .iter()
+            .map(|s| SeasonRow {
+                number: s.number,
+                name: s.name.as_deref(),
+                episodes: s.episodes,
+                state: None,
+            })
+            .collect();
+        let page = title(&shell, &show, &[], None, &rows, None, None);
+        assert!(
+            page.contains("Winter &lt;anthology&gt;")
+                && page.contains("Part One")
+                && !page.contains("Invalid")
+        );
+        assert!(
+            page.contains(r#"href="/show/42/season/0""#)
+                && !page.contains(r#"name="seasons" value="0""#)
+        );
+        assert!(page.contains(r#"name="seasons" value="1" id="season-1" checked"#));
+        let only = title(&shell, &show, &[], None, &rows[..1], None, None);
+        assert!(
+            only.contains("Choose a special")
+                && !only.contains("Request this season")
+                && !only.contains("All seasons available")
+        );
+        let special = crate::metadata::records::season_record(
+            42,
+            0,
+            &serde_json::json!({
+            "season_number":0, "name":"Winter <anthology>", "episodes":[
+                {"id":81,"episode_number":1,"name":"Part One"},{"id":83,"episode_number":3,"name":"Part Three"}]}),
+        ).unwrap();
+        let picker = episode_picker(
+            &shell,
+            42,
+            &special,
+            &[(1, "awaitingPlex".into())].into_iter().collect(),
+            Some("partial"),
+        );
+        assert!(
+            picker.contains("<h1>Winter &lt;anthology&gt;</h1>")
+                && picker.contains("S00E01 status: ")
+        );
+        assert!(
+            picker.contains("Request S00E03")
+                && picker.contains(r#"name="seasons" value="0""#)
+                && picker.contains(r#"name="episode_id" value="83""#)
+                && !picker.contains("Request S00E01")
+        );
+        if let Some(directory) = std::env::var_os("SINGULARR_REVIEW_HTML") {
+            let folder = std::path::PathBuf::from(directory);
+            std::fs::write(folder.join("specials-title.html"), page).unwrap();
+            std::fs::write(folder.join("specials-picker.html"), picker).unwrap();
+        }
+    }
+
+    #[test]
     fn a_partial_season_offers_only_the_missing_episodes() {
         let person = person(false);
         let shell = Shell {
@@ -1071,12 +1160,13 @@ mod tests {
         };
         let season = crate::metadata::records::season_record(
             42,
+            1,
             &serde_json::json!({
                 "season_number": 1, "episodes": [
                     {"id": 81, "episode_number": 1, "name": "First"}, {"id": 83, "episode_number": 3, "name": "<Third>"}
                 ]
             }),
-        );
+        ).unwrap();
         let held = [(1, "available".to_string())].into_iter().collect();
         let page = episode_picker(&shell, 42, &season, &held, Some("partial"));
         assert!(page.contains(r#"id="episode-3" tabindex="-1""#));
@@ -1348,9 +1438,10 @@ mod tests {
         );
         let season = crate::metadata::records::season_record(
             42,
+            1,
             &json!({"season_number":1,"overview":"A coastal signal changes.","episodes":[
             {"episode_number":1,"name":"North","runtime":47,"air_date":"2020-03-20","overview":"An old receiver crackles."}]}),
-        );
+        ).unwrap();
         let season_html = episode_picker(
             &shell,
             42,

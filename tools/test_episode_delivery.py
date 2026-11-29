@@ -21,7 +21,7 @@ from test_plex_runtime import PYTHON, eventually
 
 def page(path, viewer="VIEWER", form=None):
     headers = {"Cookie": "__Host-mq_session=" + os.environ[viewer], "Origin": "https://requests.example.org"}
-    data = None if form is None else urlencode(form).encode()
+    data = None if form is None else urlencode(form, doseq=True).encode()
     with urlopen(Request("http://portal:3000" + path, data=data, headers=headers), timeout=16) as res:
         return res.url.split(":3000", 1)[1], res.read().decode()
 
@@ -47,7 +47,10 @@ def file_hash(path):
 
 
 def exercise(phase):
-    from episode_services import SOURCE, NEIGHBOR, DEST, INDEXED, RECEIPT, REPLACEMENT
+    from episode_services import SOURCE, NEIGHBOR, DEST, INDEXED, RECEIPT, REPLACEMENT, VIEWER_SEASON
+    picker_path = f"/show/42/season/{VIEWER_SEASON}"
+    code = f"S{VIEWER_SEASON:02}E01"
+    neighbor_code = f"S{VIEWER_SEASON:02}E02"
     def ready(host):
         with urlopen("http://" + host + ":3000/readyz", timeout=4) as response:
             return response.status == 200
@@ -56,37 +59,48 @@ def exercise(phase):
         return
     eventually("restricted portal readiness", lambda: ready("portal"))
     if phase == "seed-legacy":
-        location, _ = page("/show/42/request", "OTHER_VIEWER", {"seasons": 1, "episode": 1, "episode_id": 81})
+        location, _ = page("/show/42/request", "OTHER_VIEWER", {"seasons": VIEWER_SEASON, "episode": 1, "episode_id": 81})
         assert location.startswith("/requests?asked")
         return
     if phase == "legacy":
-        assert "Confirm S01E01" in page("/requests", "OTHER_VIEWER")[1]
-        url, pick = page("/show/42/season/1", "OTHER_VIEWER")
-        assert "Confirm S01E01" in pick, "An old receipt could not be confirmed from the picker"
-        page("/show/42/request", "OTHER_VIEWER", {"seasons": 1, "episode": 1, "episode_id": 81})
-        assert "Confirm S01E01" not in page("/show/42/season/1", "OTHER_VIEWER")[1]
+        assert f"Confirm {code}" in page("/requests", "OTHER_VIEWER")[1]
+        url, pick = page(picker_path, "OTHER_VIEWER")
+        assert f"Confirm {code}" in pick, "An old receipt could not be confirmed from the picker"
+        page("/show/42/request", "OTHER_VIEWER", {"seasons": VIEWER_SEASON, "episode": 1, "episode_id": 81})
+        assert f"Confirm {code}" not in page(picker_path, "OTHER_VIEWER")[1]
         return
     if phase == "submit":
-        url, pick = page("/show/42/season/1")
-        assert url == "/show/42/season/1" and 'value="1"' in pick and "Episode 1" in pick, "Missing the viewer episode picker"
+        url, pick = page(picker_path)
+        assert url == picker_path and 'value="1"' in pick and "Episode 1" in pick, "Missing the viewer episode picker"
+        show = page("/show/42")[1]
+        assert "Winter anthology" in show and "Part One" in show
+        assert 'href="/show/42/season/0"' in show and 'name="seasons" value="0"' not in show
+        assert f'Request {code}' in pick
+        for whole_form in ({"seasons": 0}, {"seasons": [0, 1]}):
+            try:
+                page("/show/42/request", form=whole_form)
+            except HTTPError as exc:
+                assert exc.code == 400
+            else:
+                raise AssertionError("A whole Specials request was accepted")
         # Follow a form rendered before an episode-order change. It must ask for another selection.
         try:
-            page("/show/42/request", form={"seasons": 1, "episode": 1, "episode_id": "9999"})
+            page("/show/42/request", form={"seasons": VIEWER_SEASON, "episode": 1, "episode_id": "9999"})
         except HTTPError as exc:
             assert exc.code == 409
         else:
             raise AssertionError("An obsolete season picker could request a different episode")
         assert 'name="episode_id" value="81"' in pick
-        form = {"seasons": 1, "episode": 1, "episode_id": 81}
+        form = {"seasons": VIEWER_SEASON, "episode": 1, "episode_id": 81}
         url, receipt = page("/show/42/request", form=form)
         assert url.startswith("/requests?asked") and "Fixture series" in receipt, "Viewer request was not recorded"
         page("/show/42/request", form=form)
     rows = owner("/requests/intents?scope=episode")["items"]
-    assert len(rows) == 1 and rows[0]["episode_number"] == 1 and rows[0]["seasons"] == [1], "Wrong request scope"
+    assert len(rows) == 1 and rows[0]["episode_number"] == 1 and rows[0]["seasons"] == [VIEWER_SEASON], "Wrong request scope"
     request = f"/requests/intents/{rows[0]['id']}/episode"
     def view():
         result = owner(request)
-        assert (result["tmdbId"], result["season"], result["episode"]) == (42, 1, 1)
+        assert (result["tmdbId"], result["season"], result["episode"]) == (42, VIEWER_SEASON, 1)
         return result
     assert "Fixture series" not in page("/requests", "OTHER_VIEWER")[1], "A second viewer saw the first viewer's receipt"
     if phase == "submit":
@@ -112,8 +126,8 @@ def exercise(phase):
         assert queued["actId"] and owner(request + "/import", "POST", action)["actId"] == queued["actId"]
         eventually("Sonarr's exact imported file to be confirmed", lambda: view()["state"] == "awaitingPlex", 150)
         assert owner(request + "/verify", "POST")["state"] == "awaitingPlex"
-        picker = page("/show/42/season/1")[1]
-        assert "Waiting for Plex" in picker and "Request S01E02" in picker and "Request S01E01" not in picker
+        picker = page(picker_path)[1]
+        assert "Waiting for Plex" in picker and f"Request {neighbor_code}" in picker and f"Request {code}" not in picker
     else:
         assert view()["state"] == "awaitingPlex", "Receipt did not survive the workspace restart"
         assert not INDEXED.exists()
@@ -144,7 +158,7 @@ def certificates(folder):
     return ca, leaf, key
 
 
-def run(image, asset, folder):
+def run(image, asset, folder, viewer_season=1):
     label = "singularr-episode-" + secrets.token_hex(6)
     pg, app, portal, services, volume = (label + s for s in ("-db", "-app", "-portal", "-services", "-data"))
     credentials = {key: secrets.token_hex(32) for key in (
@@ -180,7 +194,7 @@ def run(image, asset, folder):
         fixture_env = {k: credentials[k] for k in ("VIEWER", "OTHER_VIEWER", "OWNER_EDGE", "SONARR_FIXTURE", "PLEX_FIXTURE", "TMDB_FIXTURE")}
         docker("create", "--network", label, "--network-alias", "episode-manager", "--network-alias", "episode-plex",
                "--network-alias", "api.themoviedb.org", "--name", services, *env(fixture_env),
-               "-e", "SOURCE_SHA256=" + digest, PYTHON, "python", "/episode_services.py")
+               "-e", "SOURCE_SHA256=" + digest, "-e", f"FIXTURE_VIEWER_SEASON={viewer_season}", PYTHON, "python", "/episode_services.py")
         for script in ("test_episode_delivery.py", "episode_services.py", "test_plex_runtime.py"):
             docker("cp", Path(__file__).with_name(script), services + ":/" + script)
         for file, target in ((asset, "source.mkv"), (leaf, "service.crt"), (key, "service.key")):
@@ -222,10 +236,10 @@ def run(image, asset, folder):
         # A pre-upgrade viewer receipt may coexist with a manager's season request.
         # Confirming the catalog identity must keep that receipt and create no import.
         phase("seed-legacy")
-        sql("""BEGIN;
+        sql(f"""BEGIN;
             UPDATE request_intents SET episode_tmdb_id=NULL, episode_tvdb_id=NULL WHERE plex_account_id=12;
             INSERT INTO requests(site,seerr_id,kind,tmdb_id,seasons,request_status,media_status,status,requested_by,requested_at)
-                VALUES('fixture-site',1,'show',42,ARRAY[1],'pending','pending','pending','Fixture viewer',now()); COMMIT;""")
+                VALUES('fixture-site',1,'show',42,ARRAY[{viewer_season}],'pending','pending','pending','Fixture viewer',now()); COMMIT;""")
         old = sql("SELECT id FROM request_intents WHERE plex_account_id=12")
         phase("legacy")
         assert sql("SELECT count(*) FROM request_intents") == "2"
@@ -246,6 +260,7 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("image")
         parser.add_argument("--asset", type=Path)
+        parser.add_argument("--specials", action="store_true", help="Run the complete delivery and legacy receipt flow for TMDB season zero")
         options = parser.parse_args()
         with tempfile.TemporaryDirectory(prefix="singularr-episode-") as tmp:
-            run(options.image, options.asset, Path(tmp))
+            run(options.image, options.asset, Path(tmp), 0 if options.specials else 1)

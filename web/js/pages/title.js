@@ -440,7 +440,7 @@
       const listed = !!(s.episodes?.length || s.inLibrary);
       const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || 0 }, (_, i) => (
         s.inLibrary ? { number: i + 1, state: have.has(i + 1) ? 'available' : t.library ? 'missing' : null } : { number: i + 1, placeholder: true }));
-      return { ...s, eps, listed, name: s.name || `Season ${s.number}` };
+      return { ...s, eps, listed, name: s.name || (s.number === 0 ? 'Specials' : `Season ${s.number}`) };
     }).sort((a, b) => (a.number || 99) - (b.number || 99));
     if (!seasons.length) { host.innerHTML = String(MQ.empty('No seasons', '', 'show')); return; }
     const picked = new Map();
@@ -457,9 +457,10 @@
     /* Whether the episode rows show file names: kept in this browser, since it is how one person likes to read the list. */
     let names = false;
     try { names = localStorage.getItem('mq:epnames') === '1'; } catch { /* no storage: the switch starts off */ }
-    const wanted = Number(MQ.hash.get('season'));
+    const wanted = MQ.hash.get('season');
     const latest = [...seasons].reverse().find(s => s.number > 0 && s.eps.some(e => e.state === 'available')) || seasons.filter(s => s.number > 0).slice(-1)[0] || seasons[0];
-    const open = new Set([wanted || latest.number]);
+    const initial = seasons.find(s => String(s.number) === wanted) || latest;
+    const open = new Set([initial.number]);
     const keyOf = (s, e) => `${s}:${e}`;
     const stateOfEp = e => e.state || (e.placeholder ? '' : t.library ? 'missing' : '');
     const askable = e => !['available', 'requested', 'approved', 'searching', 'downloading', 'importing', 'processing'].includes(stateOfEp(e));
@@ -512,11 +513,11 @@
           <input type="checkbox" class="mq-check" data-season aria-label="Select ${s.name}"${raw(sel && sel === s.eps.length ? ' checked' : '')}${raw(sel && sel < s.eps.length ? ' data-some="1"' : '')}>
           ${icon('right', 'mq-icon--sm mq-chev')}
           <span class="mq-season-thumb hide-md">${MQ.art(s.poster || t.poster, 'w92', '')}</span>
-          <h3><button type="button" data-season-open aria-expanded="${isOpen}">${s.name}</button> <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
+          <h3><button type="button" data-season-open aria-expanded="${String(isOpen)}">${s.name}</button> <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
           <span class="hide-md" style="inline-size:190px">${MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`)}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fmt.size(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
-          <span class="mq-season-actions">${t.library ? searchButton('season', s.name, true) : ''}${canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
+          <span class="mq-season-actions">${t.library ? searchButton('season', s.name, true) : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
         ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"></th><th style="inline-size:44px">#</th><th>Episode</th><th>Aired</th><th class="c-num hide-md">Runtime</th><th>Status</th><th class="hide-md">Quality</th><th class="hide-lg">Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;

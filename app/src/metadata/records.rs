@@ -297,7 +297,11 @@ impl Records<'_> {
                 &format!("season {number} of show {tmdb}"),
             )
             .await?;
-        Ok(season_record(tmdb, &raw))
+        season_record(tmdb, number, &raw).ok_or_else(|| {
+            AppError::Upstream(format!(
+                "TMDB did not confirm season {number} of show {tmdb}."
+            ))
+        })
     }
 
     pub async fn person(&self, tmdb: i64) -> AppResult<PersonRecord> {
@@ -1083,7 +1087,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         seasons: (kind == TitleKind::Show).then(|| {
             arr(raw, "seasons")
                 .iter()
-                .filter(|s| int(s, "season_number").is_some_and(|n| n > 0))
+                .filter(|s| int(s, "season_number").is_some_and(|n| n >= 0))
                 .filter_map(|s| {
                     let number = int(s, "season_number")?;
                     let total = int(s, "episode_count")
@@ -1108,7 +1112,10 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
 
 /// A season record from TMDB's season answer. Each episode is `unaired` or `missing` until
 /// the API layer marks what the library holds.
-pub fn season_record(tmdb: i64, raw: &Value) -> SeasonRecord {
+pub fn season_record(tmdb: i64, number: i32, raw: &Value) -> Option<SeasonRecord> {
+    if number < 0 || int(raw, "season_number") != Some(i64::from(number)) {
+        return None;
+    }
     let today = Utc::now().date_naive().to_string();
     let episodes: Vec<EpisodeRecord> = arr(raw, "episodes")
         .iter()
@@ -1132,11 +1139,9 @@ pub fn season_record(tmdb: i64, raw: &Value) -> SeasonRecord {
             })
         })
         .collect();
-    SeasonRecord {
+    Some(SeasonRecord {
         show: title_id(TitleKind::Show, tmdb),
-        number: int(raw, "season_number")
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(0),
+        number,
         name: text(raw, "name"),
         air_date: date(raw, "air_date"),
         poster: image(raw, "poster_path"),
@@ -1144,7 +1149,7 @@ pub fn season_record(tmdb: i64, raw: &Value) -> SeasonRecord {
         have: 0,
         total: i32::try_from(episodes.len()).unwrap_or(i32::MAX),
         episodes,
-    }
+    })
 }
 
 /// A person's credit cards, once per title: the most popular first, then the newest (the page
@@ -1368,10 +1373,12 @@ mod tests {
         assert_eq!(r.network.as_deref(), Some("AMC"));
         assert_eq!(r.creators.as_ref().unwrap()[0].id, "person-66633");
         let seasons = r.seasons.as_ref().unwrap();
-        assert_eq!(seasons.len(), 2, "specials are left out");
-        assert_eq!((seasons[0].number, seasons[0].total), (1, 7));
+        assert_eq!(seasons.len(), 3);
+        assert!(seasons.iter().any(|s| s.number == 0));
+        let regular: Vec<_> = seasons.iter().filter(|s| s.number > 0).collect();
+        assert_eq!((regular[0].number, regular[0].total), (1, 7));
         assert_eq!(
-            (seasons[0].aired, seasons[1].aired),
+            (regular[0].aired, regular[1].aired),
             (7, 13),
             "the last episode aired is in season 2"
         );
@@ -1411,14 +1418,27 @@ mod tests {
             Some("https://thetvdb.com/dereferrer/series/81189")
         );
         let json = serde_json::to_value(&r).unwrap();
-        assert_eq!(json["seasons"][0]["airDate"], "2008-01-20");
+        assert_eq!(json["seasons"][0]["number"], 0);
+        assert_eq!(json["seasons"][0]["airDate"], "2009-02-17");
+        assert_eq!(json["seasons"][1]["airDate"], "2008-01-20");
         assert!(json["seasons"][0]["inLibrary"].is_array());
         assert_eq!(json["crew"][0]["dept"], "Directing");
     }
 
     #[test]
+    fn a_season_must_confirm_its_number_before_episodes_are_exposed() {
+        let mut raw = serde_json::json!({"episodes":[{"episode_number":1,"id":81}]});
+        assert!(season_record(42, 0, &raw).is_none());
+        raw["season_number"] = 1.into();
+        assert!(season_record(42, 0, &raw).is_none());
+        raw["season_number"] = 0.into();
+        assert!(season_record(42, 1, &raw).is_none());
+        assert_eq!(season_record(42, 0, &raw).unwrap().episodes.len(), 1);
+    }
+
+    #[test]
     fn a_season_lists_its_episodes_with_stills() {
-        let s = season_record(1396, &fixture("tmdb_tv_1396_season_1.json"));
+        let s = season_record(1396, 1, &fixture("tmdb_tv_1396_season_1.json")).unwrap();
         assert_eq!((s.show.as_str(), s.number, s.total), ("show-1396", 1, 3));
         assert_eq!(s.episodes[0].title.as_deref(), Some("Pilot"));
         assert_eq!(s.episodes[0].still.as_deref(), Some("/still1.jpg"));
