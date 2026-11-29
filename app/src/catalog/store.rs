@@ -1966,12 +1966,15 @@ pub async fn write_server_libraries(
 /// Legacy installations used the connector id across their inventory and playback history.
 pub async fn legacy_plex_servers(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT engine FROM engine_state WHERE kind = 'plex'
-         UNION SELECT server FROM title_server WHERE server_kind = 'plex'
-         UNION SELECT server FROM plays WHERE server_kind = 'plex' AND server NOT LIKE 'retired:%'
-         UNION SELECT integration FROM libraries WHERE section_key IS NOT NULL AND integration IS NOT NULL
-             AND (machine_id IS NOT NULL OR integration = 'plex')
-             AND NOT EXISTS (SELECT 1 FROM engine_state e WHERE e.engine = libraries.integration AND e.kind IN ('emby','jellyfin'))"
+        "SELECT candidate FROM (
+            SELECT engine AS candidate FROM engine_state WHERE kind = 'plex'
+            UNION SELECT server FROM title_server WHERE server_kind = 'plex'
+            UNION SELECT server FROM plays WHERE server_kind = 'plex' AND (raw ? 'server' OR raw ? 'live')
+            UNION SELECT integration FROM libraries WHERE section_key IS NOT NULL
+                  AND (machine_id IS NOT NULL OR integration = 'plex')
+         ) AS legacy
+         WHERE candidate IS NOT NULL AND candidate NOT LIKE 'retired:%'
+           AND NOT EXISTS (SELECT 1 FROM engine_state e WHERE e.engine = candidate AND e.kind <> 'plex')"
     ).fetch_all(conn).await
 }
 

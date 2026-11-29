@@ -21812,7 +21812,12 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
     };
     let first = deployment("http://plex-one.example.test:32400", "test-token-one");
     let second = deployment("http://plex-two.example.test:32400", "test-token-two");
-    let lease = Lease::acquire(&first, 0).await.unwrap();
+    let mut lease = Lease::acquire(&first, 0).await.unwrap();
+    // This is the sole advisory-lock session in the database created just for this test.
+    let coordinator: i32 = sqlx::query_scalar(
+        "SELECT pid FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname=current_database())
+         AND locktype='advisory' AND mode='ShareLock' AND granted",
+    ).fetch_one(&t.pool).await.unwrap();
     let sibling = Lease::acquire(&first, 0).await.unwrap();
     let incompatible = deployment("http://plex-one.example.test:32400", "different-token");
     let mismatch = tokio::time::timeout(Duration::from_secs(3), Lease::acquire(&incompatible, 0))
@@ -21824,10 +21829,83 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
     );
     let workers = lease.authority.pool(&url, 2).await.unwrap();
     let authority = lease.authority;
+    let recorded = Recorded::new();
+    recorded.answer(
+        Method::Get,
+        "/status/sessions",
+        200,
+        &fixture("plex_sessions.json"),
+    );
+    let send = Outbound::with_transport(
+        singularr::engines::service::allowlist(&first).unwrap(),
+        recorded.clone(),
+    );
+    let send = authority.guard_outbound(send, "plex", &first).unwrap();
+    let state = state_over(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("PLEX_URL", "http://plex-one.example.test:32400"),
+            ("PLEX_TOKEN", "test-token-one"),
+        ],
+        &send,
+    );
+    let app = routes::router_with_plex_authority(state, Some(("plex".into(), authority)));
+    let session = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, body) = call(&app, "GET", "/api/v1/server/sessions", &session, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sessions"][0]["decision"], "transcode");
+    assert_eq!(recorded.methods_seen(), vec![Method::Get]);
     let mut tx = workers.begin().await.unwrap();
     sqlx::query("INSERT INTO plays (server, kind, title, started_at) VALUES ('plex','movie','First server',now())").execute(&mut *tx).await.unwrap();
     // Losing the coordinator session can happen independently of a worker that is finishing
     // a database transaction. A new process cannot take over its integration before it drains.
+    let terminated: bool = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+         WHERE datname=current_database() AND pid=$1 AND pid <> pg_backend_pid()",
+    )
+    .bind(coordinator)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert!(terminated);
+    // A human owner can pass authentication without a DB checkout. The live view still
+    // refuses the old adapter as soon as its own coordinator disappears, before a tick.
+    let (status, _, _) = call(&app, "GET", "/api/v1/server/sessions", &session, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _, _) = call(&app, "GET", "/api/v1/server/sessions", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        "/api/v1/integrations/plex/connection",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the owner can still repair the connection"
+    );
+    let stale = send
+        .send(singularr::core::outbound::OutRequest::get(
+            "http://plex-one.example.test:32400/status/sessions",
+        ))
+        .await;
+    assert!(matches!(
+        stale,
+        Err(singularr::core::outbound::OutboundError::AuthorityUnavailable)
+    ));
+    assert_eq!(
+        recorded.methods_seen(),
+        vec![Method::Get],
+        "a background attempt was also refused before reaching the transport"
+    );
+    assert!(
+        !lease.alive().await,
+        "the supervisor can detect the lost session"
+    );
     drop(lease);
     assert!(!authority.ready(&t.pool).await);
     let blocked = tokio::time::timeout(Duration::from_secs(3), Lease::acquire(&second, 0))
@@ -21849,6 +21927,14 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
     workers.close().await;
     let next = Lease::acquire(&second, 0).await.unwrap();
     assert!(next.authority.ready(&t.pool).await);
+    sqlx::query("UPDATE plex_connection SET revision = revision + 1 WHERE singleton")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        !next.authority.ready(&t.pool).await,
+        "a newer committed revision immediately retires dispatch on this replica"
+    );
     let stale_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM libraries WHERE id='stale-server-section'")
             .fetch_one(&t.pool)
@@ -21864,5 +21950,7 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
         "historical play survived the switch"
     );
     drop(next);
+    drop(app);
+    drop(send);
     t.drop_db().await;
 }

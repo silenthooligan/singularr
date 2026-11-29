@@ -2,9 +2,12 @@
 
 /// What a transport says of a call that got no answer in time.
 pub const TIMED_OUT: &str = "timed out";
+const AUTHORITY_UNAVAILABLE: &str = "The current connection could not be verified before sending.";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OutboundError {
+    #[error("{AUTHORITY_UNAVAILABLE}")]
+    AuthorityUnavailable,
     #[error("`{0}` is not a URL Singularr can call")]
     BadUrl(String),
     #[error(
@@ -74,7 +77,9 @@ pub fn short_reason(error: &str) -> Option<&'static str> {
         return Some(read.unwrap_or("Not sent"));
     }
     let paused = text.contains(" is paused for ") && text.contains(" s after repeated failures");
-    let words = if paused {
+    let words = if text == AUTHORITY_UNAVAILABLE {
+        "Connection unconfirmed"
+    } else if paused {
         "Paused after failures"
     } else if text.contains(" sent an answer larger than ") {
         "Answer too large"
@@ -178,6 +183,8 @@ pub enum ConnectorError {
 /// Why the way out refused a call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
+    #[error("the current connection could not be verified")]
+    AuthorityUnavailable,
     #[error("not a URL that can be called")]
     BadUrl,
     #[error("{host} is not listed")]
@@ -266,6 +273,9 @@ impl ConnectorError {
 impl From<&OutboundError> for ConnectorError {
     fn from(e: &OutboundError) -> ConnectorError {
         match e {
+            OutboundError::AuthorityUnavailable => {
+                ConnectorError::Refused(Refusal::AuthorityUnavailable)
+            }
             OutboundError::BadUrl(_) => ConnectorError::Refused(Refusal::BadUrl),
             OutboundError::HostNotAllowed { host } => {
                 ConnectorError::Refused(Refusal::HostNotListed { host: host.clone() })
@@ -333,6 +343,10 @@ mod tests {
             status,
         };
         let cases: Vec<(String, &str)> = vec![
+            (
+                OutboundError::AuthorityUnavailable.to_string(),
+                "Connection unconfirmed",
+            ),
             (transport(UNREACHABLE).to_string(), "No connection"),
             (transport(TIMED_OUT).to_string(), "No answer in time"),
             (

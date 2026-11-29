@@ -159,7 +159,7 @@ async fn serve_owner() -> Result<(), String> {
         prometheus_layer.clone(),
     )
     .await?;
-    let current = Arc::new(tokio::sync::RwLock::new(Some(initial.routes())));
+    let current = Arc::new(tokio::sync::RwLock::new(initial.routes()));
     updates
         .applied
         .send_replace(if trusted { revision } else { -1 });
@@ -172,9 +172,12 @@ async fn serve_owner() -> Result<(), String> {
         let database_ready = database_ready.clone();
         let control = control.clone();
         Box::pin(async move {
-            let authority = match &*live.read().await {
-                None => return Err("The workspace is applying a connection change.".into()),
-                Some((_, authority)) => *authority,
+            let authority = {
+                let live = live.read().await;
+                if live.replacing {
+                    return Err("The workspace is applying a connection change.".into());
+                }
+                live.authority
             };
             if let Some(authority) = authority
                 && !authority.ready(&control).await
@@ -198,16 +201,20 @@ async fn serve_owner() -> Result<(), String> {
             async move {
                 // A credential mutation waits for its replacement. It only reads the bootstrap
                 // config and writes the store, so let its generation drain while it waits.
-                let changes = req.uri().path() == "/api/v1/integrations/plex/connection"
-                    && matches!(
-                        *req.method(),
-                        axum::http::Method::PUT | axum::http::Method::DELETE
+                let path = req.uri().path();
+                let independent = !path.starts_with("/api/v1/")
+                    || matches!(
+                        path,
+                        "/api/v1/integrations/plex/connection"
+                            | "/api/v1/whoami"
+                            | "/api/v1/health"
                     );
                 let guard = front.read().await;
-                let Some((router, _)) = guard.as_ref().cloned() else {
+                if !independent && guard.replacing {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let guard = if changes {
+                }
+                let router = guard.router.clone();
+                let guard = if independent {
                     drop(guard);
                     None
                 } else {
@@ -256,18 +263,21 @@ async fn serve_owner() -> Result<(), String> {
             _ = check.tick() => {}
             _ = requests.changed() => {}
         }
-        let durable = singularr::engines::connection::revision(&pool).await;
         if let Some(installed) = &mut installed {
             let live = match &mut installed.lease {
                 Some(lease) => lease.alive().await,
                 None => true,
             };
-            if live && durable.is_err() {
-                continue;
-            }
+            let durable = if live {
+                match singularr::engines::connection::revision(&pool).await {
+                    Ok(revision) => Some(revision),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
             // Restore a repaired key without another save or a process restart.
-            if live
-                && durable.as_ref().ok() == Some(&loaded)
+            if durable == Some(loaded)
                 && (installed.lease.is_some()
                     || !matches!(
                         effective_connection(&pool, &updates.bootstrap).await,
@@ -280,7 +290,7 @@ async fn serve_owner() -> Result<(), String> {
 
         // Stop admitting work on the retired adapter, then drain its workers and active
         // HTTP handlers before replacing the read model or acknowledging the new revision.
-        current.write().await.take();
+        current.write().await.replacing = true;
         updates.applied.send_replace(-1);
         if let Some(old) = installed.take() {
             old.stop().await;
@@ -302,7 +312,7 @@ async fn serve_owner() -> Result<(), String> {
         .await;
         match result {
             Ok((next, generation)) => {
-                current.write().await.replace(generation.routes());
+                *current.write().await = generation.routes();
                 let effective = generation.lease.is_some();
                 installed = Some(generation);
                 loaded = next;
@@ -375,17 +385,19 @@ struct Generation {
     plex_id: Option<String>,
 }
 
+struct GenerationRoutes {
+    router: Router,
+    authority: Option<singularr::lifecycle::plex_runtime::Authority>,
+    replacing: bool,
+}
+
 impl Generation {
-    fn routes(
-        &self,
-    ) -> (
-        Router,
-        Option<singularr::lifecycle::plex_runtime::Authority>,
-    ) {
-        (
-            self.router.clone(),
-            self.lease.as_ref().map(|lease| lease.authority),
-        )
+    fn routes(&self) -> GenerationRoutes {
+        GenerationRoutes {
+            router: self.router.clone(),
+            authority: self.lease.as_ref().map(|lease| lease.authority),
+            replacing: false,
+        }
     }
 
     async fn stop(self) {
@@ -502,6 +514,13 @@ async fn owner_generation(
     }
     let outbound =
         singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
+    let outbound = match (&lease, &plex_id) {
+        (Some(lease), Some(id)) => lease
+            .authority
+            .guard_outbound(outbound, id, &config)
+            .map_err(|e| e.to_string())?,
+        _ => outbound,
+    };
     let engines = Arc::new(EngineSet::from_config(&config, &outbound));
     // What Singularr may do with each integration: what the configuration fixes is in force
     // already, what the owner saved in the interface is put in force here.
@@ -778,7 +797,10 @@ async fn owner_generation(
         );
     }
 
-    let router = routes::router(state)
+    let admission = plex_id
+        .clone()
+        .zip(lease.as_ref().map(|lease| lease.authority));
+    let router = routes::router_with_plex_authority(state, admission)
         .layer(metrics)
         .fallback_service(singularr::client::router(web_dir));
     Ok(Generation {

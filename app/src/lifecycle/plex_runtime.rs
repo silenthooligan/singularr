@@ -39,8 +39,8 @@ impl Lease {
         )
     }
 
-    async fn held(mut session: PgConnection) -> Result<Self, String> {
-        let authority = Authority::of(&mut session)
+    async fn held(mut session: PgConnection, revision: i64) -> Result<Self, String> {
+        let authority = Authority::of(&mut session, revision)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Self { session, authority })
@@ -78,7 +78,7 @@ impl Lease {
                 && state.endpoint_hash == endpoint
                 && state.credential_hash == credential
             {
-                return Self::held(session).await;
+                return Self::held(session, revision).await;
             }
             store::plex_unlock_shared(&mut session)
                 .await
@@ -163,7 +163,7 @@ impl Lease {
                 store::plex_unlock_exclusive(&mut session)
                     .await
                     .map_err(|e| e.to_string())?;
-                return Self::held(session).await;
+                return Self::held(session, revision).await;
             }
             if state.revision == revision {
                 // An active replica already owns this durable revision under another

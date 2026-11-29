@@ -236,8 +236,16 @@ pub struct Outbound {
     transport: Arc<dyn Transport>,
     /// An integration that needs a direct connection with its own address policy.
     direct_integration: Option<(String, Arc<dyn Transport>)>,
+    admission: Option<(String, Arc<dyn DispatchAdmission>)>,
     /// Each integration's guard, by the label it is called under.
     guards: Arc<Mutex<HashMap<String, Arc<Guard>>>>,
+}
+
+/// An integration may require a live source generation on every physical call. The
+/// returned guard keeps that authority until the transport finishes this attempt.
+#[async_trait]
+pub trait DispatchAdmission: Send + Sync {
+    async fn acquire(&self) -> Option<Box<dyn Send>>;
 }
 
 /// What one integration's profile keeps between calls: the calls at once, the next turn and the
@@ -459,6 +467,10 @@ fn reqwest_client(
 }
 
 impl Outbound {
+    pub fn with_admission(mut self, label: &str, admission: Arc<dyn DispatchAdmission>) -> Self {
+        self.admission = Some((label.to_owned(), admission));
+        self
+    }
     /// Bind a connector to one configured GET endpoint. Calls go through the same policy,
     /// retry, circuit breaker, logging and limits as any other outbound request.
     pub fn query_endpoint(&self, endpoint: String) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
@@ -538,6 +550,7 @@ impl Outbound {
             targets: Targets::default(),
             transport,
             direct_integration: None,
+            admission: None,
             guards: Arc::default(),
         }
     }
@@ -719,6 +732,15 @@ impl Outbound {
             checked.url.path().to_string()
         };
         let label = checked.label.clone();
+        let _authority = match &self.admission {
+            Some((id, admission)) if !checked.target && id == &label => Some(
+                admission
+                    .acquire()
+                    .await
+                    .ok_or(OutboundError::AuthorityUnavailable)?,
+            ),
+            _ => None,
+        };
         let transport = match &self.direct_integration {
             Some((id, direct)) if !checked.target && id == &label => direct,
             _ => &self.transport,
@@ -1201,6 +1223,75 @@ mod tests {
     }
 
     const RADARR: &str = "http://192.0.2.61:7979/api/v3";
+
+    #[tokio::test]
+    async fn each_physical_retry_requires_current_authority() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct Permit(Arc<AtomicBool>);
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        struct FirstAttempt {
+            held: Arc<AtomicBool>,
+            checks: AtomicUsize,
+        }
+        #[async_trait]
+        impl DispatchAdmission for FirstAttempt {
+            async fn acquire(&self) -> Option<Box<dyn Send>> {
+                assert!(!self.held.load(Ordering::SeqCst));
+                if self.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.held.store(true, Ordering::SeqCst);
+                    Some(Box::new(Permit(self.held.clone())))
+                } else {
+                    None
+                }
+            }
+        }
+        struct DuringAttempt {
+            held: Arc<AtomicBool>,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Transport for DuringAttempt {
+            async fn send(&self, _: Url, _: &OutRequest) -> Result<OutResponse, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                assert!(
+                    self.held.load(Ordering::SeqCst),
+                    "the permit spans the transport future"
+                );
+                Ok(OutResponse {
+                    status: 503,
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+        }
+        let held = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(FirstAttempt {
+            held: held.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let transport = Arc::new(DuringAttempt {
+            held,
+            calls: AtomicUsize::new(0),
+        });
+        let mut allow = allow();
+        allow.set_profile("radarr", quick(3));
+        let out = Outbound::with_transport(allow, transport.clone())
+            .with_admission("radarr", checks.clone());
+        let err = out
+            .send(OutRequest::get(format!("{RADARR}/movie")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, OutboundError::AuthorityUnavailable);
+        assert!(!err.taxonomy().retry_read());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(checks.checks.load(Ordering::SeqCst), 2);
+    }
 
     /// A read that got a 503 is sent again and its second answer comes back. An act that got
     /// one comes back as it is: it was sent once. So was an act that reached no one.

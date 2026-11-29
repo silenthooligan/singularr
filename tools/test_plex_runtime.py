@@ -168,11 +168,16 @@ def run(image):
         # Seed the rows a pre-0.3 deployment leaves when the owner removes its pinned
         # Plex connection during upgrade. Keep a separate disconnected manager as a sentinel.
         sql("""BEGIN;
-            INSERT INTO engine_state(engine,kind) VALUES ('old-cinema','plex'), ('offline-manager','sonarr');
+            INSERT INTO engine_state(engine,kind) VALUES ('old-cinema','plex'), ('offline-manager','sonarr'), ('watch-stats','tautulli');
+            INSERT INTO requests(site,seerr_id,kind,request_status,media_status,status,requested_by,requested_at)
+                VALUES ('offline-requests',3,'show','approved','pending','pending','Fixture viewer',now());
             INSERT INTO libraries(id,name,kind,integration,section_key) VALUES
                 ('old-cinema-8','Previous library','movie','old-cinema','8');
             INSERT INTO plays(server,server_kind,kind,title,started_at) VALUES
                 ('old-cinema','plex','movie','Historical play',now());
+            INSERT INTO plays(server,server_kind,kind,title,started_at,tautulli_id,raw) VALUES
+                ('watch-stats','plex','episode','Previous episode',now(),7,'{"tautulli":{}}'),
+                ('older-stats','plex','episode','Earlier episode',now(),8,'{"tautulli":{}}');
             UPDATE plex_runtime SET revision=-1, integration=NULL, endpoint_hash=NULL, credential_hash=NULL;
             COMMIT""")
         docker("start", app)
@@ -180,6 +185,9 @@ def run(image):
         assert sql("SELECT count(*) FROM libraries WHERE id='old-cinema-8'") == "0"
         assert sql("SELECT count(*) FROM plays WHERE server='retired:old-cinema:legacy' AND title='Historical play'") == "1"
         assert sql("SELECT count(*) FROM engine_state WHERE engine='offline-manager'") == "1"
+        assert sql("SELECT count(*) FROM requests WHERE site='offline-requests' AND seerr_id=3") == "1"
+        assert sql("SELECT count(*) FROM plays WHERE server IN ('watch-stats','older-stats') AND tautulli_id IS NOT NULL") == "2"
+        assert sql("SELECT count(*) FROM engine_state WHERE engine='watch-stats'") == "1"
         docker("restart", "--time", "20", app)
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "restore")
         logs = subprocess.check_output(["docker", "logs", app], stderr=subprocess.STDOUT)
