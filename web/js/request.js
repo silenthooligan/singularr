@@ -33,10 +33,10 @@
       let target = targets[0];
       const show = rec.kind === 'show';
       /* Seasons with their episodes; a record without an episode list gets numbers from the counts. */
-      const seasons = !show ? [] : (rec.seasons || []).filter(s => s.number > 0 || (rec.seasons || []).length === 1).map(s => {
+      const seasons = !show ? [] : (rec.seasons || []).filter(s => Number.isInteger(s.number) && s.number >= 0).map(s => {
         const held = new Set(s.inLibrary || []);
         const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || s.episodeCount || 0 }, (_, i) => ({ number: i + 1, state: held.has(i + 1) ? 'available' : 'missing' }));
-        return { known: Array.isArray(s.episodes) && s.episodes.length > 0, number: s.number, name: s.name || `Season ${s.number}`, year: fmt.year(s.airDate), episodes: eps };
+        return { known: Array.isArray(s.episodes) && s.episodes.length > 0, number: s.number, name: s.name || (s.number === 0 ? 'Specials' : `Season ${s.number}`), year: fmt.year(s.airDate), episodes: eps };
       }).filter(s => s.episodes.length);
       /* A show whose seasons are not known is asked for by a plain choice. */
       const blind = show && !seasons.length;
@@ -53,7 +53,7 @@
       const what = () => {
         if (!show) return { type: 'movie' };
         if (blind) return { type: 'seasons', seasons: [], scope: blindPick };
-        const items = seasons.filter(s => picked.get(s.number).size).map(s => { const p = picked.get(s.number); return { season: s.number, episodes: p.size === s.episodes.length ? [] : [...p].sort((a, b) => a - b) }; });
+        const items = seasons.filter(s => picked.get(s.number).size).map(s => { const p = picked.get(s.number); return { season: s.number, episodes: s.number > 0 && p.size === s.episodes.length ? [] : [...p].sort((a, b) => a - b) }; });
         return items.every(i => !i.episodes.length) ? { type: 'seasons', seasons: items.map(i => i.season) } : { type: 'episodes', items };
       };
       const count = () => seasons.reduce((n, s) => n + picked.get(s.number).size, 0);
@@ -69,7 +69,7 @@
           const season = seasons.find(s => picked.get(s.number).size);
           const [episode] = picked.get(season.number);
           if (!season.known) return { note: 'Open the season to verify this episode and its availability.' };
-          if (!Number.isSafeInteger(season.number) || season.number < 1 || !Number.isSafeInteger(episode) || episode < 1
+          if (!Number.isSafeInteger(season.number) || season.number < 0 || !Number.isSafeInteger(episode) || episode < 1
               || !season.episodes.some(e => e.number === episode && open(e))) {
             return { note: 'This episode is unavailable to request in HD. Choose a listed missing episode.' };
           }
@@ -110,7 +110,7 @@
           const full = can.length && p.size === can.length;
           return html`<div class="mq-season" data-s="${s.number}"${raw(expanded.has(s.number) ? ' data-open="1"' : '')}>
             <div class="mq-season-head mq-rq-head" data-toggle>
-              <input type="checkbox" class="mq-check" data-season aria-label="${s.name}"${raw(full ? ' checked' : '')}${raw(!can.length ? ' disabled' : '')}${raw(p.size && !full ? ' data-some="1"' : '')}>
+              ${s.number === 0 ? '' : html`<input type="checkbox" class="mq-check" data-season aria-label="${s.name}"${raw(full ? ' checked' : '')}${raw(!can.length ? ' disabled' : '')}${raw(p.size && !full ? ' data-some="1"' : '')}>`}
               ${icon('right', 'mq-icon--sm mq-chev')}<h3><button type="button" data-expand aria-expanded="${String(expanded.has(s.number))}">${s.name}${s.year ? html` <span class="muted" style="font-weight:400">${s.year}</span>` : ''}</button></h3>
               <span class="muted" style="font-size:12px">${p.size ? html`<b style="color:var(--accent)">${p.size} selected</b> · ` : ''}${have === s.episodes.length ? 'All in the library' : `${have} of ${s.episodes.length} in the library${target === '4K' ? ' in 4K' : ''}`}</span>
               ${MQ.stateDot(have === s.episodes.length ? 'available' : have ? 'partial' : 'missing', ' ')}</div>
@@ -183,9 +183,9 @@
         if (pick) {
           picked.forEach(s => s.clear()); seasonSelection.clear();
           const fill = (s, test = open) => s.episodes.filter(test).forEach(x => picked.get(s.number).add(x.number));
-          const k = pick.dataset.pick; const withOpen = seasons.filter(s => s.episodes.some(open));
+          const k = pick.dataset.pick; const withOpen = seasons.filter(s => s.number > 0 && s.episodes.some(open));
           if (k === 'all') withOpen.forEach(s => fill(s));
-          if (k === 'missing') seasons.forEach(s => { fill(s, lacks); if (s.episodes.some(lacks)) expanded.add(s.number); });
+          if (k === 'missing') withOpen.forEach(s => { fill(s, lacks); if (s.episodes.some(lacks)) expanded.add(s.number); });
           if (k === 'latest' && withOpen.length) fill(withOpen[withOpen.length - 1]);
           if (k === 'first' && withOpen.length) fill(withOpen[0]);
           if (k !== 'none') {

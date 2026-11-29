@@ -1083,7 +1083,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         seasons: (kind == TitleKind::Show).then(|| {
             arr(raw, "seasons")
                 .iter()
-                .filter(|s| int(s, "season_number").is_some_and(|n| n > 0))
+                .filter(|s| int(s, "season_number").is_some_and(|n| n >= 0))
                 .filter_map(|s| {
                     let number = int(s, "season_number")?;
                     let total = int(s, "episode_count")
@@ -1368,10 +1368,12 @@ mod tests {
         assert_eq!(r.network.as_deref(), Some("AMC"));
         assert_eq!(r.creators.as_ref().unwrap()[0].id, "person-66633");
         let seasons = r.seasons.as_ref().unwrap();
-        assert_eq!(seasons.len(), 2, "specials are left out");
-        assert_eq!((seasons[0].number, seasons[0].total), (1, 7));
+        assert_eq!(seasons.len(), 3);
+        assert!(seasons.iter().any(|s| s.number == 0));
+        let regular: Vec<_> = seasons.iter().filter(|s| s.number > 0).collect();
+        assert_eq!((regular[0].number, regular[0].total), (1, 7));
         assert_eq!(
-            (seasons[0].aired, seasons[1].aired),
+            (regular[0].aired, regular[1].aired),
             (7, 13),
             "the last episode aired is in season 2"
         );

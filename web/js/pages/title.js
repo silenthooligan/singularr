@@ -440,7 +440,7 @@
       const listed = !!(s.episodes?.length || s.inLibrary);
       const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || 0 }, (_, i) => (
         s.inLibrary ? { number: i + 1, state: have.has(i + 1) ? 'available' : t.library ? 'missing' : null } : { number: i + 1, placeholder: true }));
-      return { ...s, eps, listed, name: s.name || `Season ${s.number}` };
+      return { ...s, eps, listed, name: s.name || (s.number === 0 ? 'Specials' : `Season ${s.number}`) };
     }).sort((a, b) => (a.number || 99) - (b.number || 99));
     if (!seasons.length) { host.innerHTML = String(MQ.empty('No seasons', '', 'show')); return; }
     const picked = new Map();
@@ -516,7 +516,7 @@
           <span class="hide-md" style="inline-size:190px">${MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`)}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fmt.size(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
-          <span class="mq-season-actions">${t.library ? searchButton('season', s.name, true) : ''}${canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
+          <span class="mq-season-actions">${t.library ? searchButton('season', s.name, true) : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
         ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"></th><th style="inline-size:44px">#</th><th>Episode</th><th>Aired</th><th class="c-num hide-md">Runtime</th><th>Status</th><th class="hide-md">Quality</th><th class="hide-lg">Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;

@@ -13,6 +13,8 @@ from test_management_paths import QuietFiles
 
 def run_case(browser, base, width):
     page = browser.new_page(viewport={"width": width, "height": 840}, reduced_motion="reduce")
+    season = 0 if width == 390 else 1
+    episode_code = f"S{season:02}E08"
     errors, writes = [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
     state = {"state": "requested", "bad": False, "candidate": False, "verify": False, "fail": False, "can_approve": False, "identity_error": False}
@@ -26,7 +28,7 @@ def run_case(browser, base, width):
             number = int(q["page"][0])
             ident, title = (4, "Signal Coast") if number == 1 else (8, "Harbor Line")
             return route.fulfill(json={"page": number, "total": 2, "per_page": 100, "items": [{
-                "id": ident, "kind": "show", "tmdb_id": 42, "title": title, "seasons": [1], "episode_number": 8,
+                "id": ident, "kind": "show", "tmdb_id": 42, "title": title, "seasons": [season], "episode_number": 8,
                 "asked_at": "2026-01-03T10:00:00Z", "requested_by": "Taylor", "episodeState": state["state"]}]})
         if name.startswith("requests/intents/4/episode"):
             if request.method == "POST":
@@ -41,7 +43,7 @@ def run_case(browser, base, width):
                 if action == "import":
                     assert state["state"] == "approved" and request.post_data_json == {"downloadId": "db-selected", "selection": "a" * 64}
                     if state.pop("recorded_failure", False):
-                        return route.fulfill(json={"intentId":4,"tmdbId":42,"title":"Signal Coast","season":1,"episode":8,
+                        return route.fulfill(json={"intentId":4,"tmdbId":42,"title":"Signal Coast","season":season,"episode":8,
                             "state":"approved","actId":21,"actStatus":"failed","candidates":[],
                             "allowed":{"approve":False,"verify":True,"import":False},"issue":"The import failed. Review the action."})
                     state["state"] = "importing"
@@ -52,14 +54,19 @@ def run_case(browser, base, width):
                     assert request.post_data is None
                     if state["verify"]:
                         state["state"] = "available"
-            return route.fulfill(json={"intentId": 64 if state["identity_error"] else 4, "tmdbId": 42, "title": "Signal Coast", "season": 1,
+            return route.fulfill(json={"intentId": 64 if state["identity_error"] else 4, "tmdbId": 42, "title": "Signal Coast", "season": season,
                 "episode": 8, "state": state["state"], "actId": 23 if state["state"] in ("importing", "awaitingPlex", "available") else None,
                 "allowed": {"approve": state["state"] == "requested" and state["can_approve"], "import": state["state"] == "approved",
                             "verify": state["state"] != "requested"},
-                "candidates": [{"name": "Signal Coast S01E08 HD", "downloadId": "db-selected", "selection": "a" * 64}] if state["candidate"] else []})
+                "candidates": [{"name": f"Signal Coast {episode_code} HD", "downloadId": "db-selected", "selection": "a" * 64}] if state["candidate"] else []})
+        seasons = [{"number": n, "name": title, "total": 1, "episodes": [
+            {"number": 8, "title": "Winter signal" if n == 0 else "The crossing", "state": "missing"}]}
+            for n, title in [(0, "Winter anthology"), (1, "Part One")]]
         replies = {
+            "metadata/titles/show/42": {"kind": "show", "id":"show-42", "tmdb":42, "title":"Signal Coast", "seasons":seasons},
+
             "whoami": {"kind": "owner", "name": "Owner", "grants": []},
-            "workspace": {"name": "Workspace", "user": {}, "integrations": [], "libraries": [], "server": {}},
+            "workspace": {"name": "Workspace", "portal": {"url": "https://requests.example.org"}, "user": {}, "integrations": [], "libraries": [], "server": {}},
             "requests": {"requests": [{"id":"movie-request", "title":{"id":"movie-9","kind":"movie","title":"Signal Movie"},
                 "status":"requested","what":{"type":"movie"},"at":"2026-01-02T10:00:00Z"}],"people":[]},
             "activity/queue": {"queue": []}, "activity/history": {"history": []}, "activity/wanted": {"wanted": []},
@@ -67,6 +74,21 @@ def run_case(browser, base, width):
         }
         return route.fulfill(status=200 if name in replies else 404, json=replies.get(name, {}))
     page.route("**/api/v1/**", api)
+    page.goto(base + "/title?id=show-42")
+    page.locator("[data-request]").first.press("Enter")
+    chooser = page.get_by_role("dialog")
+    specials = chooser.locator(".mq-season[data-s='0']")
+    expect(specials.get_by_role("checkbox", name="Winter anthology", exact=True)).to_have_count(0)
+    specials.get_by_role("button", name="Winter anthology").click()
+    special = specials.locator("[data-ep='8']")
+    special.check()
+    review = chooser.get_by_role("link", name="Review in Requests")
+    expect(review).to_have_attribute("href", "https://requests.example.org/show/42/season/0#episode-8")
+    expect(chooser.locator("#rq-sum")).to_contain_text("S00E08")
+    chooser.locator("[data-pick='first']").click()
+    expect(special).not_to_be_checked()
+    expect(review).to_be_hidden()
+    page.keyboard.press("Escape")
     page.goto(base + "/requests#kind=show")
     title = page.get_by_role("link", name="Signal Coast", exact=True)
     expect(title).to_be_visible()
@@ -74,14 +96,14 @@ def run_case(browser, base, width):
     page.get_by_role("button", name="Load older episode requests").click()
     expect(page.get_by_role("link", name="Harbor Line")).to_be_visible()
     search = page.get_by_role("searchbox", name="Filter requests")
-    search.fill("S01E08 Taylor Coast")
+    search.fill(f"{episode_code} Taylor Coast")
     expect(title).to_be_visible()
     expect(page.get_by_role("link", name="Harbor Line")).to_have_count(0)
     title.press("Enter")
     drawer = page.get_by_role("dialog", name="Episode request")
     def act(name):
         return drawer.get_by_role("button", name=name, exact=True)
-    expect(drawer).to_contain_text("S01E08")
+    expect(drawer).to_contain_text(episode_code)
     expect(drawer.get_by_role("link", name="Open show")).to_have_attribute("href", "/title?id=show-42")
     expect(drawer).to_contain_text("Intake review required")
     expect(act("Approve episode")).to_have_count(0)
@@ -103,10 +125,10 @@ def run_case(browser, base, width):
     act("Refresh request").click()
     select = drawer.get_by_label("Matching download")
     expect(act("Import episode")).to_be_disabled()
-    select.select_option(label="Signal Coast S01E08 HD")
+    select.select_option(label=f"Signal Coast {episode_code} HD")
     act("Import episode").press("Enter")
     confirm = page.get_by_role("dialog", name="Import this episode?")
-    expect(confirm).to_contain_text("Signal Coast S01E08 HD")
+    expect(confirm).to_contain_text(f"Signal Coast {episode_code} HD")
     confirm.get_by_role("button", name="Cancel").press("Enter")
     assert "import" not in writes
     state["fail"] = True
@@ -115,13 +137,13 @@ def run_case(browser, base, width):
     expect(drawer.get_by_role("alert")).to_contain_text("changed")
     act("Reload request").click()
     state["recorded_failure"] = True
-    select.select_option(label="Signal Coast S01E08 HD")
+    select.select_option(label=f"Signal Coast {episode_code} HD")
     act("Import episode").click()
     page.get_by_role("button", name="Confirm import").click()
     expect(drawer.get_by_role("status")).to_have_text("The recorded import failed.")
     expect(drawer).to_contain_text("Review the action")
     act("Refresh request").click()
-    select.select_option(label="Signal Coast S01E08 HD")
+    select.select_option(label=f"Signal Coast {episode_code} HD")
     act("Import episode").click()
     page.get_by_role("button", name="Confirm import").click()
     expect(drawer).to_contain_text("Import in progress")
@@ -145,7 +167,7 @@ def run_case(browser, base, width):
     page.goto(base + "/activity#kind=show")
     panel = page.locator("[data-episode-activity]")
     expect(panel.get_by_role("link", name="Signal Coast")).to_be_visible()
-    expect(panel).to_contain_text("S01E08")
+    expect(panel).to_contain_text(episode_code)
     expect(panel).to_contain_text("Available in Plex")
     page.get_by_role("searchbox", name="Filter", exact=True).fill("other show")
     expect(panel.get_by_role("link", name="Signal Coast")).to_have_count(0)

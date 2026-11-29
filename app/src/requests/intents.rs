@@ -47,7 +47,14 @@ pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput
         created_at: intent.asked_at,
         seasons: &intent.seasons,
     };
-    let gate = season_gate(rules, &input, others);
+    let mut gate = season_gate(rules, &input, others);
+    // A legacy or directly submitted season-zero row must never become a whole-season request.
+    if intent.kind == "show" && intent.seasons.contains(&0) && intent.episode_number.is_none() {
+        gate.result = "decline".into();
+        gate.reason = "Specials are requested one episode at a time.".into();
+        gate.approved.clear();
+        gate.declined.clone_from(&gate.asked);
+    }
     let would_send = if gate.result == "decline" || intent.episode_number.is_some() {
         Value::Null
     } else {
@@ -332,12 +339,20 @@ mod tests {
 
     #[test]
     fn an_episode_never_generates_a_whole_season_payload() {
-        let mut single = intent("show", &[1], 1);
-        single.episode_number = Some(2);
-        let result = shadow_outcome(&single, &rules(), &[]);
-        assert_ne!(result["gate"]["result"], "decline");
-        assert_eq!(result["sent"], false);
-        assert!(result["would_send"].is_null());
+        for number in [0, 1] {
+            let mut single = intent("show", &[number], 7);
+            single.episode_number = Some(2);
+            let result = shadow_outcome(&single, &rules(), &[]);
+            assert_ne!(result["gate"]["result"], "decline");
+            assert_eq!(result["gate"]["approved"], json!([number]));
+            assert_eq!(result["sent"], false);
+            assert!(result["would_send"].is_null());
+        }
+        for scope in [vec![0], vec![0, 1]] {
+            let result = shadow_outcome(&intent("show", &scope, 1), &rules(), &[]);
+            assert_eq!(result["gate"]["result"], "decline");
+            assert!(result["would_send"].is_null());
+        }
     }
 
     #[test]
