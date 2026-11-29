@@ -59,9 +59,6 @@ and libraries, whose ids begin with `singularr-`.
 | Setting | Meaning |
 |---|---|
 | `PLEX_URL`, `PLEX_TOKEN` | the Plex server (id `plex`): libraries, ratings, plays, music, sessions and images. Read only |
-| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, plays, music, sessions, users and images. The key is an API key from the server's dashboard. Read only |
-| `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way as Jellyfin. Read only. Not tried against a real Emby server yet: its tests read answers made from Emby's API reference |
-| `JELLYFIN_WEB_URL`, `EMBY_WEB_URL` | where people open the server's web app, for the links to its items, when that is not the address Singularr reads it at. Default: the server's address |
 | `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
 | `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file, change a movie's profile and folder |
 | `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the same as Radarr without the change of a title |
@@ -103,29 +100,30 @@ portal_url = "https://requests.example.org"
 
 [[integration]]
 id = "radarr-4k"             # a-z, 0-9 and -, unique; also the id of its library
-type = "radarr"              # plex, jellyfin, emby, radarr, sonarr, qbittorrent, transmission,
+type = "radarr"              # plex, radarr, sonarr, qbittorrent, transmission,
                              # deluge, sabnzbd, nzbget, prowlarr, tdarr, hush, seerr, tautulli
 name = "Radarr 4K"
 url = "http://radarr-4k:7878"
 secret = "RADARR_4K_API_KEY" # the variable with the key (default <ID>_API_KEY)
-# web_url = "https://watch.example.org" # jellyfin and emby only: where its items open
 ```
 
 The file contains no secrets: `secret` names the environment variable. Unknown keys and types stop the
 start.
 
-Singularr reads one media server of each type: the first Plex, Jellyfin and Emby server the
-configuration lists. Each one has its own libraries, server pass and sessions. Its plays count in
-Statistics. An album or artist of the first media server has the id `album-<key>`. One of another
-server has `album-<server>_<key>`.
+The published image reads one Plex server. Its sections, items, sessions and plays appear
+under that integration's ID. Give each Radarr or Sonarr its own ID to keep separate libraries
+and quality profiles. An upgrade from another media-server setup stops on an unsupported
+connector type, instance ID or connector environment variable. Move those integrations to
+their separate deployment before starting the Plex configuration. Keep a database backup
+when changing integration IDs, as the workspace reconciles its catalog to the configured IDs.
 
 ## Statistics
 
 Statistics counts every play of every media server: each server's sessions, a Plex server's own
 history, and Tautulli's history when one is configured. Each play records the media server, the
 player (the app and its version, the platform and its version, the device), the client's address
-with its location, and how the stream was delivered. The statistics are the owner's alone. No API
-key reads them. Singularr Requests cannot reach them.
+with its location, and how the stream was delivered. Owners and keys with the statistics grant can
+read playback statistics. Only owners can see viewer addresses and locations.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -179,7 +177,7 @@ License, Copyright (c) 2021 TRaSH.
 | `SINGULARR_SEARCH_URL`, `SINGULARR_SEARCH_KEY` | unset | a Meilisearch for search, used when both are set. The compose file sets both to its `meilisearch` service and `MEILI_MASTER_KEY` unless `.env` sets them. Otherwise search is built in (PostgreSQL, typo tolerant with the `pg_trgm` extension). When Meilisearch does not answer, the built-in search does and `GET /api/v1/search/status` reports `provider: postgresql` with `state: warn`. Singularr waits for the compose file's Meilisearch to be healthy and starts without it when it never is |
 | `MEILI_MASTER_KEY` | required by the compose file | the master key of the compose file's Meilisearch, at least 16 characters (`openssl rand -hex 32`). The compose file passes it to Meilisearch and to Singularr. Its volume `search` holds the index. The next index pass rebuilds the index when the volume is lost |
 | `SINGULARR_SEARCH_PREFIX` | `singularr_` | Prefix for this installation’s indexes. Use 1 to 64 ASCII letters, digits, hyphens or underscores. An invalid explicit value disables external indexing and Singularr serves database search. |
-| `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link. Jellyfin and Emby titles open in the server's own web app (`JELLYFIN_WEB_URL`, `EMBY_WEB_URL`) |
+| `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link |
 
 The standard Compose installation owns its database and search volumes. With shared services,
 assign each installation a separate PostgreSQL database and role. Give each workspace a distinct

@@ -826,6 +826,8 @@ struct RawEpisodePage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawHistoryItem {
+    #[serde(default, deserialize_with = "lenient")]
+    download_id: Option<String>,
     id: i64,
     movie_id: Option<i64>,
     series_id: Option<i64>,
@@ -1058,6 +1060,8 @@ fn history_entry(raw: RawHistoryItem) -> Option<HistoryEntry> {
         _ => None,
     };
     Some(HistoryEntry {
+        download_id: text(raw.download_id),
+        release_guid: field("guid"),
         id: raw.id,
         engine_title_id: raw.movie_id.or(raw.series_id).filter(|id| *id > 0),
         episode: raw.episode.as_ref().and_then(episode_ref),
@@ -1596,6 +1600,8 @@ pub fn import_mode(entry: &QueueEntry) -> ImportMode {
 #[serde(rename_all = "camelCase")]
 struct RawRelease {
     #[serde(default, deserialize_with = "lenient")]
+    info_hash: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     guid: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     indexer_id: Option<i64>,
@@ -1617,6 +1623,8 @@ struct RawRelease {
     seeders: Option<i64>,
     #[serde(default, deserialize_with = "lenient")]
     leechers: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    grabs: Option<i64>,
     #[serde(default, deserialize_with = "lenient")]
     languages: Option<Vec<Named>>,
     #[serde(default, deserialize_with = "lenient")]
@@ -1680,6 +1688,7 @@ fn found_release(raw: RawRelease) -> Option<FoundRelease> {
         .or(raw.episode_numbers)
         .unwrap_or_default();
     Some(FoundRelease {
+        info_hash: text(raw.info_hash),
         guid,
         indexer_id,
         indexer: text(raw.indexer),
@@ -1691,6 +1700,7 @@ fn found_release(raw: RawRelease) -> Option<FoundRelease> {
         published: date(&raw.publish_date),
         seeders: raw.seeders,
         leechers: raw.leechers,
+        grabs: raw.grabs,
         languages: names(raw.languages.unwrap_or_default()),
         group: text(raw.release_group),
         edition: text(raw.edition),
@@ -3533,6 +3543,10 @@ mod tests {
         assert_eq!(first.formats.len(), 5);
         assert!(first.rejections[0].contains("open[ ._-]?matte"));
         assert_eq!((first.seeders, first.age_days), (Some(4), Some(144)));
+        assert_eq!(first.grabs, None);
+        assert!(found.iter().any(|r| r.info_hash.is_some()));
+        let usenet = found_releases(br#"[{"guid":"release","title":"A movie","indexerId":9,"protocol":"usenet","grabs":0}]"#).unwrap();
+        assert_eq!((usenet[0].grabs, usenet[0].seeders), (Some(0), None));
         assert_eq!(first.group.as_deref(), Some("FraMeSToR"));
         assert!(
             found

@@ -1051,14 +1051,35 @@ async fn two_radarr_integrations_share_one_title_with_a_copy_in_each_library() {
         RADARR4K,
         &out,
     )));
-    let engines = Arc::new(EngineSet::new(
+    let instance = format!(
+        r#"
+        [[integration]]
+        id = "radarr"
+        type = "radarr"
+        url = "{RADARR}"
+        access = "act"
+        [[integration]]
+        id = "radarr-4k"
+        type = "radarr"
+        url = "{RADARR4K}"
+        access = "act"
+    "#
+    );
+    let config = Config::with_instance(
+        &BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]),
+        Some(("test.toml", &instance)),
+    )
+    .unwrap();
+    let mut engine_set = EngineSet::new(
         vec![hd.clone(), uhd.clone()],
         None,
         slots(&[
             ("radarr", "radarr", Some("radarr")),
             ("radarr-4k", "radarr", Some("radarr-4k")),
         ]),
-    ));
+    );
+    engine_set.access = singularr::engines::access::access_book(&config, out.allowlist());
+    let engines = Arc::new(engine_set);
     let journal = Journal::new();
     // The second Radarr's profiles stand for the same lanes.
     let text = BUILTIN
@@ -1117,6 +1138,47 @@ async fn two_radarr_integrations_share_one_title_with_a_copy_in_each_library() {
     .unwrap();
     assert_eq!(in_second.total, 1);
     assert_eq!(in_second.items[0].engine, "radarr-4k");
+
+    // Both managers have this title. The file selects the manager, its baseline and its offers.
+    let caller = Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let ask = singularr::acquire::service::Asker {
+        pool: &t.pool,
+        engines: &deps.engines,
+        config: &config,
+        policy: &policy,
+        caller: &caller,
+        actor: "user:owner@example.com",
+    };
+    let title = both.items[0].id.to_string();
+    let hd_copy = detail.copies.iter().find(|c| c.engine == "radarr").unwrap();
+    let a = ask.target(&title, Some(hd_copy.id)).await.unwrap();
+    let b = ask
+        .target(&title, Some(in_second.items[0].id))
+        .await
+        .unwrap();
+    for host in [RADARR, RADARR4K] {
+        recorded.answer(
+            Method::Get,
+            &format!("{host}/api/v3/release"),
+            200,
+            &fixture("radarr_release.json"),
+        );
+    }
+    let first = ask.releases(&a, None, None).await.unwrap();
+    assert_eq!(first.held[0].copy_id, hd_copy.id);
+    assert!(matches!(
+        ask.grab(&b, GRAB_GUID, 17, false),
+        Err(singularr::acquire::service::AcquireError::NotFound(_))
+    ));
+    let second = ask.releases(&b, None, None).await.unwrap();
+    assert_eq!(second.held[0].copy_id, in_second.items[0].id);
+    assert_eq!(second.manager.id, "radarr-4k");
+    assert_eq!(
+        ask.grab(&b, GRAB_GUID, 17, false).unwrap().act.integration,
+        "radarr-4k"
+    );
     let added = core_store::list_events(
         &t.pool,
         &EventQuery {
@@ -8355,6 +8417,16 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     let editions = held["library"]["editions"].as_array().unwrap();
     assert!(!editions.is_empty());
     let file = &editions[0]["files"][0];
+    let (copy_id, manager): (i64, String) = sqlx::query_as(
+        "SELECT c.id, c.engine FROM copies c JOIN titles t ON t.id = c.title_id
+         WHERE t.tmdb_id = 333371 AND c.relative_path = $1",
+    )
+    .bind(file["fileName"].as_str().unwrap())
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(file["copyId"], copy_id);
+    assert_eq!(file["manager"], manager);
     assert!(
         file["fileName"].as_str().unwrap().ends_with(".mkv"),
         "{file}"
@@ -11131,6 +11203,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         first["file"]["processing"],
         json!({"state": "processed", "run": "hush:20261123T145500Z-57ec91da"})
     );
+    let (copy_id, manager): (i64, String) = sqlx::query_as(
+        "SELECT id, engine FROM copies WHERE engine = 'sonarr' AND engine_file_id = 34462",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(first["file"]["copyId"], copy_id);
+    assert_eq!(first["file"]["manager"], manager);
     assert!(season["episodes"][1]["file"].is_null());
     // What the episode's file is, as on a movie's file.
     assert!(first["file"]["media"]["languages"].is_array(), "{first}");
@@ -17070,6 +17150,30 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         (&list["manager"]["id"], &list["manager"]["access"]),
         (&json!("radarr"), &json!("read"))
     );
+    assert_eq!(list["manager"]["canGrab"], false);
+    let copy = list["held"][0]["copyId"].as_i64().unwrap();
+    let selected = get_ok(
+        &app,
+        &format!("/api/v1/titles/movie-763215/releases?copyId={copy}"),
+    )
+    .await;
+    assert_eq!(selected["held"], list["held"]);
+    assert!(
+        selected["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["singularr"]["against"] == copy)
+    );
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/show-82452/releases?season=1&copyId={copy}"),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(list["counts"]["total"], 205);
     assert_eq!(list["counts"]["managerAccepted"], 0);
     assert_eq!(list["profile"]["id"], "movies-hd");
@@ -17126,6 +17230,25 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     .await;
     assert_eq!(episode["releases"].as_array().unwrap().len(), 110);
     assert_eq!(episode["scope"], json!({"season": 1, "episode": 1}));
+    let copy = episode["held"][0]["copyId"].as_i64().unwrap();
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/show-82452/releases?season=1&copyId={copy}"),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/show-82452/releases?season=2&episode=1&copyId={copy}"),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
         recorded
             .urls_seen()
@@ -17174,6 +17297,15 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     }
     let after_access = core_store::latest_event_id(&t.pool).await.unwrap();
     assert!(after_access > after_reads);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/titles/show-82452/search",
+        &session,
+        Some(&json!({"season":1,"copyId":copy}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A release the last search did not list is not grabbed; one it listed is.
     let unknown = json!({"guid": "https://indexer.example.org/guid/unknown", "indexerId": 17});
@@ -17837,13 +17969,29 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
         200,
         &json!({"page": 1, "pageSize": 100, "totalRecords": 1, "records": [
             {"id": 77001, "movieId": 500, "eventType": "grabbed", "date": grabbed_at,
-             "sourceTitle": GRAB_NAME}
+             "sourceTitle": GRAB_NAME, "downloadId": "Release-46", "data": {"guid": GRAB_GUID, "indexer": "Torrenting (Prowlarr)"}}
         ]})
         .to_string(),
     );
     let outbox = st.outbox();
     let taken = first["act_id"].as_i64().unwrap();
     assert_eq!(outbox.confirm(taken, 1, 1).await.unwrap(), "Confirmed");
+    let state_url = format!("/api/v1/acts/{taken}");
+    let title = title_with_tmdb(&t.pool, 763215).await;
+    sqlx::query("INSERT INTO downloads(client, hash, name, state, status, owner, title_id) VALUES ('client-a', 'RELEASE-46', 'one', 'downloading', 'downloading', 'sonarr', $1)")
+        .bind(title).execute(&t.pool).await.unwrap();
+    assert!(get_ok(&app, &state_url).await.get("download").is_none());
+    sqlx::query("UPDATE downloads SET owner = 'radarr' WHERE hash = 'RELEASE-46'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_ok(&app, &state_url).await["download"],
+        json!({"client": "client-a", "status": "downloading"})
+    );
+    sqlx::query("INSERT INTO downloads(client, hash, name, state, status, owner, title_id) VALUES ('client-b', 'RELEASE-46', 'another', 'paused', NULL, 'radarr', $1)")
+        .bind(title).execute(&t.pool).await.unwrap();
+    assert!(get_ok(&app, &state_url).await.get("download").is_none());
     let grabbed = bodies_of(&t.pool, "release_grabbed").await;
     assert_eq!(grabbed.len(), 1);
     assert_eq!(
@@ -17909,7 +18057,7 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
     let release = st
         .engines
         .searches
-        .found(&format!("title:{damsel}"), GRAB_GUID, 17)
+        .found(&format!("{damsel}:radarr:500:0"), GRAB_GUID, 17)
         .unwrap();
     let ask = |key: &str| {
         let mut act = acts::grab(
@@ -18761,6 +18909,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
     // The grab of the pack: the first of its entries confirms it.
     let avatar = title_with_tvdb(&t.pool, 385925).await;
     let release = singularr::engines::FoundRelease {
+        info_hash: None,
         guid: "https://indexer.example.org/guid/5e4a0c7d1b2f".to_string(),
         indexer_id: 18,
         indexer: Some("Indexer Two".to_string()),
@@ -18772,6 +18921,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
         published: None,
         seeders: Some(41),
         leechers: Some(3),
+        grabs: None,
         languages: vec!["English".to_string()],
         group: Some("FLUX".to_string()),
         edition: None,

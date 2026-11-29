@@ -570,7 +570,7 @@ fn what_the_owner_asked_of_a_manager_reads_in_words() {
     let searched = by("search_sent");
     assert_eq!(searched.kind, "release.searched");
     assert!(
-        searched.summary.starts_with("Search sent to "),
+        searched.summary.starts_with("Search accepted by "),
         "{}",
         searched.summary
     );
@@ -772,7 +772,7 @@ fn lines_name_what_happened() {
     assert_eq!(sent.kind, "processing.sent");
     assert_eq!(
         sent.summary,
-        "Sent to The Bridge for Convert to HEVC: Breaking Bad - S01E03 - And the Bag's in the River.mkv"
+        "Accepted by The Bridge for Convert to HEVC: Breaking Bad - S01E03 - And the Bag's in the River.mkv"
     );
     assert_eq!(
         sent.subject,

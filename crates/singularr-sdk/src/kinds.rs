@@ -137,6 +137,8 @@ pub struct CalendarEntry {
 /// One record of a manager's history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
+    pub download_id: Option<String>,
+    pub release_guid: Option<String>,
     /// The manager's id of the record.
     pub id: i64,
     /// The manager's id of the movie or the series.
@@ -211,6 +213,8 @@ pub enum ReleaseScope {
 /// formats and score, and whether it would take it and why not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoundRelease {
+    /// Native torrent identity when the indexer supplies it.
+    pub info_hash: Option<String>,
     /// The indexer's id of the release: with `indexer_id`, what a grab names.
     pub guid: String,
     pub indexer_id: i64,
@@ -227,6 +231,7 @@ pub struct FoundRelease {
     pub published: Option<DateTime<Utc>>,
     pub seeders: Option<i64>,
     pub leechers: Option<i64>,
+    pub grabs: Option<i64>,
     pub languages: Vec<String>,
     pub group: Option<String>,
     pub edition: Option<String>,

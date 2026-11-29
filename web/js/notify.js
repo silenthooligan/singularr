@@ -12,7 +12,7 @@
 
   /* A channel's state and a delivery's result in the status vocabulary. */
   const STATE = { ok: ['ok', 'Healthy'], failing: ['failed', 'Failed'], off: ['declined', 'Disabled'], new: ['approved', 'Enabled'] };
-  const RESULT = { sent: ['ok', 'Sent'], failed: ['failed', 'Failed'], pending: ['queued', 'Queued'], sending: ['searching', 'Working'] };
+  const RESULT = { sent: ['ok', 'Accepted'], failed: ['failed', 'Failed'], pending: ['queued', 'Queued'], sending: ['searching', 'Working'] };
   const ORDER = { failing: 0, ok: 1, new: 2, off: 3 };
   const KIND_ALL = 'all';
 
@@ -198,11 +198,11 @@
       : await MQ.send('POST', '/notifications/test', { type: type.type, name: v.name, settings: v.settings, ...(channel ? { channel: channel.id } : {}) });
     busy(btn, false);
     if (r.status === 422) { f.errors(el, r.data?.errors); result(el, ''); return; }
-    if (!r.ok) { result(el, MQ.callout('Test not sent', problem(r), 'bad')); return; }
+    if (!r.ok) { result(el, MQ.callout('Test failed', problem(r), 'bad')); return; }
     f.errors(el, {});
     const t = r.data || {};
     const words = t.detail || (t.status ? `Status ${t.status}` : '');
-    result(el, t.ok ? MQ.callout('Test sent', words, 'ok') : MQ.callout('Not accepted', words, 'bad'));
+    result(el, t.ok ? MQ.callout('Test accepted', words, 'ok') : MQ.callout('Not accepted', words, 'bad'));
     if (channel && !dirty) refresh();
   }
 

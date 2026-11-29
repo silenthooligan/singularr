@@ -8,7 +8,7 @@ labeled help wanted are open to anyone. Open an issue or a
 
 ## Open work
 
-- **Adapters:** media servers and players (Jellyfin, Emby, Kodi), download clients (Transmission,
+- **Adapters:** the Plex media server, players, download clients (Transmission,
   Deluge, SABnzbd, NZBGet), indexers (Prowlarr, Jackett, Torznab and Newznab) and transcoders. The
   roadmap shows which layers exist.
 - **Native jobs:** search and grab through indexers and download clients, import and renaming,

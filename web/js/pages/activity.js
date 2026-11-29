@@ -23,18 +23,19 @@
      with `el`, what shows the act: a drawer, the page's view. */
   async function rested(r, el) {
     if (r.status !== 202) return r;
-    MQ.toast('Sending', 'info');
+    MQ.toast('Waiting for manager', 'info');
     const shown = el || document.querySelector('main.mq-page');
     const acts = Array.isArray(r.data?.acts) ? r.data.acts : [r.data];
     const ends = await Promise.all(acts.map(a => MQ.follow(a?.id, () => !!shown?.isConnected)));
     const answers = ends.filter(Boolean).map(MQ.actAnswer);
-    return answers.find(x => !x.ok) || answers[0] || r;
+    if (answers.length !== acts.length) return { ok: false, data: { detail: 'Still awaiting confirmation.' } };
+    return answers.find(x => !x.ok) || (answers.length === 1 ? answers[0] : { ok:true, data:{ acts:answers.map(a => a.data) } });
   }
   async function importAnyway(q, d) {
     if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;
     const r = await rested(await MQ.send('POST', `/activity/queue/${encodeURIComponent(q.id)}/import`), d?.el);
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't import", 'bad'); return; }
-    MQ.toast(`Import sent to ${q.manager || 'the manager'}`, 'ok');
+    MQ.toast(`${r.data?.state === 'confirmed' ? 'Imported by' : 'Import requested from'} ${q.manager || 'the manager'}`, 'ok');
     d?.close(); reread();
   }
   async function removeDownload(q, blocklist, d) {
@@ -44,7 +45,7 @@
     if (!asked) return;
     const r = await rested(await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}`), d?.el);
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't remove", 'bad'); return; }
-    MQ.toast(blocklist ? 'Removed and blocklisted' : 'Removed', 'ok');
+    MQ.toast(r.data?.state === 'confirmed' ? (blocklist ? 'Removed and blocklisted' : 'Removed') : 'Removal requested', 'ok');
     d?.close(); reread();
   }
   /* The actions of a download's drawer and menu: Import anyway for a download its manager refused, and Remove with or
@@ -171,7 +172,7 @@
     if (items.length > 50) { MQ.toast('At most 50 at a time', 'warn'); return; }
     const r = await rested(await MQ.send('POST', '/search', { items }));
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return; }
-    MQ.toast(`Search sent for ${MQ.plural(items.length, rows[0].kind === 'show' ? 'episode' : 'movie')}`, 'ok');
+    MQ.toast(`Search requested for ${MQ.plural(items.length, rows[0].kind === 'show' ? 'episode' : 'movie')}`, 'ok');
   }
 
   /* -------------------------------------------------------------------- page */

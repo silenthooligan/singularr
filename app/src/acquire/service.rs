@@ -68,6 +68,7 @@ use AcquireError::{BadRequest, Busy, NotFound, NotOffered, Upstream};
 #[derive(Debug, Clone)]
 pub struct Target {
     pub title_id: i64,
+    selected_copy: Option<CopyRow>,
     pub card: SearchTitle,
     pub tmdb_id: Option<i64>,
     /// The manager's integration id, and its own id of the title.
@@ -80,6 +81,31 @@ pub struct Target {
 }
 
 impl Target {
+    fn releases_key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.title_id,
+            self.manager,
+            self.engine_title_id,
+            self.selected_copy.as_ref().map_or(0, |c| c.id)
+        )
+    }
+
+    fn check_scope(&self, season: Option<i32>, episodes: &[i32]) -> Result<(), AcquireError> {
+        if let Some(c) = &self.selected_copy
+            && !self.is_movie()
+            && (episodes.is_empty()
+                || season.is_none()
+                || season != c.season_number
+                || !episodes.iter().all(|e| c.episode_numbers.contains(e)))
+        {
+            return Err(BadRequest(
+                "The selected file does not cover this scope.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn is_movie(&self) -> bool {
         self.card.kind == TitleKind::Movie.as_str()
     }
@@ -232,7 +258,7 @@ impl<'a> Asker<'a> {
 
     /// The title of an id (`movie-603`, `show-1396`, or a catalog number) and the first
     /// configured manager that holds it.
-    pub async fn target(&self, id: &str) -> Result<Target, AcquireError> {
+    pub async fn target(&self, id: &str, copy_id: Option<i64>) -> Result<Target, AcquireError> {
         let id = id.trim();
         let unknown = || NotFound(format!("There is no title `{id}` in the library."));
         let title_id = match id.parse::<i64>() {
@@ -258,12 +284,29 @@ impl<'a> Asker<'a> {
         let row = catalog_store::title(self.pool, title_id)
             .await?
             .ok_or_else(unknown)?;
+        let selected_copy = match copy_id {
+            Some(copy) => Some(
+                catalog_store::copy(self.pool, copy)
+                    .await?
+                    .filter(|c| c.title_id == title_id)
+                    .ok_or_else(|| NotFound("This title does not hold that file.".to_string()))?,
+            ),
+            None => None,
+        };
         let facts = catalog_store::title_engines(self.pool, title_id)
             .await?
             .into_iter()
-            .find(|e| self.engines.arr(&e.engine).is_some())
+            .find(|e| {
+                self.engines.arr(&e.engine).is_some()
+                    && selected_copy.as_ref().is_none_or(|c| {
+                        c.engine == e.engine
+                            && c.engine_title_id == e.engine_title_id
+                            && c.library_id == e.library
+                    })
+            })
             .ok_or_else(|| NotFound(format!("No manager holds {}.", row.title)))?;
         Ok(Target {
+            selected_copy,
             title_id,
             card: SearchTitle {
                 id: row.tmdb_id.map(|t| format!("{}-{t}", row.kind)),
@@ -283,6 +326,7 @@ impl<'a> Asker<'a> {
 
     fn manager_view(&self, id: &str) -> SearchManager {
         SearchManager {
+            can_grab: self.may_act(id, acts::GRAB).is_ok(),
             id: id.to_string(),
             name: self.name(id),
             access: self.engines.access.of(id).access.as_str().to_string(),
@@ -327,21 +371,35 @@ impl<'a> Asker<'a> {
         season: Option<i32>,
         episode: Option<i32>,
     ) -> Result<Vec<Held>, AcquireError> {
+        if let Some(c) = &t.selected_copy {
+            return Ok(vec![held_of(c.clone(), &t.tags)]);
+        }
         let q = CopyQuery {
             library: Some(t.library.clone()),
             season,
             page: None,
             per_page: None,
         };
-        let (rows, _) =
-            catalog_store::title_copies(self.pool, t.title_id, &q, Paging::new(Some(1), Some(200)))
-                .await?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| r.engine == t.manager)
-            .filter(|r| episode.is_none_or(|e| r.episode_numbers.contains(&e)))
-            .map(|r| held_of(r, &t.tags))
-            .collect())
+        let mut held = Vec::new();
+        let mut page = 1;
+        loop {
+            let paging = Paging::new(Some(page), Some(200));
+            let (rows, total) =
+                catalog_store::title_copies(self.pool, t.title_id, &q, paging).await?;
+            let end = paging.offset() + rows.len() as i64;
+            let empty = rows.is_empty();
+            held.extend(
+                rows.into_iter()
+                    .filter(|r| r.engine == t.manager && r.engine_title_id == t.engine_title_id)
+                    .filter(|r| episode.is_none_or(|e| r.episode_numbers.contains(&e)))
+                    .map(|r| held_of(r, &t.tags)),
+            );
+            if empty || end >= total {
+                break;
+            }
+            page += 1;
+        }
+        Ok(held)
     }
 
     /// The interactive search: every release the manager's indexers offer for the movie, a
@@ -355,6 +413,7 @@ impl<'a> Asker<'a> {
     ) -> Result<ReleaseList, AcquireError> {
         let engine = self.manager(&t.manager)?;
         let name = self.name(&t.manager);
+        t.check_scope(season, episode.as_slice())?;
         if t.is_movie() && (season.is_some() || episode.is_some()) {
             return Err(BadRequest("A movie has no seasons.".to_string()));
         }
@@ -392,7 +451,6 @@ impl<'a> Asker<'a> {
             }
         };
         let took = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        self.engines.searches.keep(&key(t.title_id), found.clone());
         let held = self.held(t, season, episode).await?;
         let policy = &self.policy.policy;
         let lane_id = t
@@ -415,6 +473,7 @@ impl<'a> Asker<'a> {
             episode,
         };
         let releases = judge.all(&found);
+        self.engines.searches.keep(&t.releases_key(), found);
         Ok(ReleaseList {
             title: t.card.clone(),
             manager: self.manager_view(&t.manager),
@@ -458,7 +517,7 @@ impl<'a> Asker<'a> {
         let release = self
             .engines
             .searches
-            .found(&key(t.title_id), guid, indexer_id)
+            .found(&t.releases_key(), guid, indexer_id)
             .ok_or_else(|| NotFound("Not in the last search of this title.".to_string()))?;
         let name = self.name(&t.manager);
         Ok(Ask {
@@ -496,6 +555,7 @@ impl<'a> Asker<'a> {
     ) -> Result<(Ask, SearchHold<'a>), AcquireError> {
         self.may_act(&t.manager, acts::SEARCH)?;
         let engine = self.manager(&t.manager)?;
+        t.check_scope(season, episodes)?;
         if episodes.len() > SEARCH_MAX {
             return Err(BadRequest(format!(
                 "At most {SEARCH_MAX} episodes are searched at once."
@@ -713,7 +773,7 @@ impl<'a> Asker<'a> {
         }
         let mut wanted: Vec<(Target, Option<(i32, i32)>)> = Vec::new();
         for item in items {
-            let t = self.target(&item.title).await?;
+            let t = self.target(&item.title, None).await?;
             let episode = match (t.is_movie(), item.season, item.episode) {
                 (true, None, None) => None,
                 (true, _, _) => return Err(BadRequest("A movie has no seasons.".to_string())),

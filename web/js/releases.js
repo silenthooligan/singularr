@@ -1,173 +1,181 @@
-/* MQ.releases: the interactive search. The file in the library on top, then every release a search found in one
-   dense, sortable table: release name, quality, size, age, peers, indexer, languages, the verdict with its reasons,
-   the score, and the manager's score and word beside them. Grab on each row. It reads
-   GET /api/v1/titles/{id}/releases and does not care who searched: the same view serves any search.
-   The search asks every indexer, so it is asked on a click alone, waits up to two and a half minutes, and is not
-   tried again by itself. */
+/* Interactive manager search and comparison against a file in the catalog. */
 (() => {
   'use strict';
-  const { html, raw, icon, fmt, $ } = MQ;
-  const SEARCH_WAIT = 150000;
+  const { html, icon, fmt, $ } = MQ;
+  const nameOf = id => (MQ.workspace?.integrations || []).find(i => i.id === id)?.name || id;
+  const number = n => n == null ? 'Unknown' : fmt.num(n);
+  const words = a => (a || []).join(', ');
+  const episodes = r => r.episodes?.length ? words(r.episodes.map(n => fmt.ep(r.season, n))) : r.fullSeason ? `Season ${r.season}` : '';
+  const chips = r => (r.singularr.chips || []).map(c => html`<span class="mq-badge" data-tone="${r.singularr.accepted ? 'ok' : 'mute'}">${c.label}</span>`);
+  const query = scope => {
+    const p = new URLSearchParams();
+    for (const key of ['season', 'episode', 'copyId']) if (scope[key] != null) p.set(key, scope[key]);
+    return p.size ? `?${p}` : '';
+  };
+  const peers = r => r.protocol === 'usenet' ? `${number(r.grabs)} grabs` : r.protocol === 'torrent' ? `${number(r.seeders)} seeds / ${number(r.leechers)} peers` : '';
+  const delta = (r, held) => held && !r.held && r.singularr.score != null && held.singularr.score != null ? r.singularr.score - held.singularr.score : null;
+  const signed = n => n == null ? '' : n > 0 ? `+${fmt.num(n)}` : fmt.num(n);
+  const stateMark = (text, tone) => html`<span class="mq-badge" role="status" data-tone="${tone}">${text}</span>`;
+  const copy = r => html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-copy-name="${r.name}" aria-label="Copy ${r.held ? 'file' : 'release'} name">${icon('copy','mq-icon--sm')}</button>`;
 
-  /* The name an integration goes by, from the workspace. */
-  const nameOf = id => (MQ.workspace?.integrations || []).find(i => i.id === id)?.name || id || '';
-  const tone = r => (r.singularr?.accepted ? 'ok' : 'bad');
-  const chips = r => (r.singularr?.chips || []).map((c, i) => html`<span class="mq-badge" data-tone="${i ? 'mute' : tone(r)}">${c.label}</span>`);
-  const num = n => (n == null ? html`<span class="faint">None</span>` : fmt.num(n));
-  const episodes = r => (r.episodes?.length ? r.episodes.map(n => fmt.ep(r.season, n)).join(', ') : r.fullSeason && r.season != null ? `Season ${r.season}` : '');
-  const query = scope => { const p = new URLSearchParams(); if (scope?.season != null) p.set('season', scope.season); if (scope?.episode != null) p.set('episode', scope.episode); const q = String(p); return q ? `?${q}` : ''; };
-
-  function columns(kind, list) {
-    const manager = list.manager?.name || 'Manager';
-    const canGrab = MQ.mayAct('manager', kind, 'grab');
+  function columns(list, baseline) {
+    const manager = list.manager.name;
+    const canGrab = list.manager.canGrab;
     return [
-      { key: 'name', label: 'Release', always: true, width: '30%', td: 'c-wrap', m: 'main', value: r => r.name,
-        render: r => html`<span class="mq-cell-two"><b class="mono" style="font-weight:500">${r.name}</b><small>${MQ.join([r.singularr?.group, r.singularr?.edition, episodes(r)], ' · ')}</small></span>` },
-      /* What decides comes first, so it fits the drawer without scrolling: Singularr's verdict and score, then the
-         manager's. Age, indexer and languages are in the column menu. */
-      { key: 'verdict', label: 'Verdict', m: 'side', value: r => (r.singularr?.chips?.[0]?.label || ''), sortValue: r => (r.singularr?.accepted ? 1 : 0),
-        render: r => html`<span class="mq-row" style="gap:4px;flex-wrap:wrap">${chips(r)}</span>` },
-      { key: 'score', label: 'Score', type: 'num', value: r => r.singularr?.score ?? null, render: r => num(r.singularr?.score) },
-      { key: 'managerScore', label: `${manager} score`, type: 'num', value: r => r.manager?.score ?? null, render: r => num(r.manager?.score) },
-      { key: 'manager', label: manager, value: r => (r.manager?.accepted ? 'Accepted' : 'Refused'),
-        render: r => html`<span class="mq-badge" data-tone="${r.manager?.accepted ? 'ok' : 'mute'}"${raw(r.manager?.rejections?.length ? ` data-tip="${MQ.esc(r.manager.rejections[0])}"` : '')}>${r.manager?.accepted ? 'Accepted' : 'Refused'}</span>` },
-      { key: 'quality', label: 'Quality', value: r => fmt.quality(r.quality) },
+      { key: 'name', label: 'Release', always: true, td: 'c-wrap', m: 'main', render: r => html`<div class="mq-release-name"><span>${r.held ? html`<strong class="mq-release-current">Current file</strong>` : ''}${r.held ? html`<code>${r.name}</code>` : html`<button type="button" class="mq-release-detail" data-release-detail="${r.id}"><code>${r.name}</code></button>`}<small>${[r.singularr.group, r.singularr.edition, episodes(r)].filter(Boolean).join(' · ')}</small><small class="mq-release-mobile">${[r.quality || r.singularr.quality, fmt.size(r.size), r.held ? words(r.manager.formats) : r.indexer, !r.held && signed(delta(r, baseline())) && `Difference ${signed(delta(r, baseline()))}`].filter(Boolean).join(' · ')}</small></span>${copy(r)}</div>` },
+      { key: 'quality', label: 'Quality', value: r => r.quality || r.singularr.quality || '', render: r => fmt.quality(r.quality || r.singularr.quality) },
       { key: 'size', label: 'Size', type: 'size' },
-      { key: 'peers', label: 'Peers', align: 'end', value: r => r.seeders ?? null, render: r => (r.seeders == null ? '' : `${fmt.num(r.seeders)} / ${fmt.num(r.leechers ?? 0)}`) },
-      { key: 'age', label: 'Age', align: 'end', optional: true, value: r => r.age ?? null, render: r => (r.age == null ? '' : `${fmt.num(r.age)} d`) },
-      { key: 'indexer', label: 'Indexer', optional: true, cls: 'c-dim' },
-      { key: 'languages', label: 'Languages', optional: true, cls: 'c-dim', value: r => (r.languages || []).join(', ') },
-      { key: 'grab', label: '', sort: false, always: true, td: 'c-actions',
-        render: r => (canGrab ? html`<button type="button" class="mq-btn mq-btn--sm" data-grab="${r.guid}" data-indexer="${r.indexerId}">${icon('download', 'mq-icon--sm')}Grab</button>` : MQ.act('Grab', { sm: true, icon: 'download', needs: 'manager', kind, action: 'grab' })) },
+      { key: 'score', label: 'Score', type: 'num', m: 'sub', value: r => r.singularr.score, render: r => number(r.singularr.score) },
+      { key: 'delta', label: 'Difference', type: 'num', value: r => delta(r, baseline()), render: r => signed(delta(r, baseline())) },
+      { key: 'indexer', label: 'Indexer', value: r => r.indexer || '' },
+      { key: 'age', label: 'Age', type: 'num', value: r => r.age ?? null, render: r => r.held ? '' : r.age == null ? 'Unknown' : `${fmt.num(r.age)} d` },
+      { key: 'availability', label: 'Seeds / grabs', type: 'num', value: r => (r.protocol === 'torrent' ? r.seeders : r.grabs) ?? null, render: peers },
+      { key: 'leechers', label: 'Peers', optional: true, type: 'num', value: r => r.leechers ?? null },
+      { key: 'formats', label: 'Custom formats', td: 'c-wrap', value: r => words(r.manager.formats), render: r => words(r.manager.formats) || 'None' },
+      { key: 'managerScore', label: `${manager} score`, type: 'num', value: r => r.manager.score ?? null, render: r => number(r.manager.score) },
+      { key: 'verdict', label: 'Verdict', value: r => r.singularr.chips?.[0]?.label || '', render: r => r.held ? '' : html`<div class="mq-release-chips">${chips(r)}</div>` },
+      { key: 'rejections', label: `${manager} decision`, td: 'c-wrap', value: r => r.held ? '' : words(r.manager.rejections) || (r.manager.accepted ? 'Accepted' : 'Refused') },
+      { key: 'languages', label: 'Languages', value: r => words(r.languages) },
+      { key: 'protocol', label: 'Protocol', value: r => r.protocol || '' },
+      { key: 'grab', label: '', sort: false, always: true, td: 'c-actions', m: 'side', live: true,
+        render: r => r.held ? '' : r.outcome ? stateMark(r.outcome.label, r.outcome.tone) : canGrab
+          ? html`<button type="button" class="mq-btn mq-btn--sm" data-grab="${r.id}">${icon('download', 'mq-icon--sm')}Grab</button>`
+          : html`<span class="muted">Read-only</span>` },
     ];
   }
 
-  /* The file in the library, scored both ways. */
-  const heldBlock = list => (list.held?.length ? html`<h4>In the library</h4><div class="mq-stack">${list.held.map(h => html`<div class="mq-release-held">
-      <code class="mq-code mq-code--wrap">${h.file}</code>
-      ${MQ.kv([
-        ['Quality', fmt.quality(h.singularr?.quality || h.manager?.quality)],
-        ['Size', fmt.size(h.size)],
-        ['Edition', h.edition],
-        ['Episodes', h.episodes?.length ? h.episodes.map(n => fmt.ep(h.season, n)).join(', ') : ''],
-        ['Score', h.singularr?.score != null ? fmt.num(h.singularr.score) : ''],
-        [`${list.manager?.name || 'Manager'} score`, h.manager?.score != null ? fmt.num(h.manager.score) : ''],
-        ['Custom formats', (h.manager?.formats || []).join(', ')],
-      ])}</div>`)}</div>` : html`<h4>In the library</h4><p class="muted">No file</p>`);
-
-  /* One release in full: the verdict's reasons and score lines, and the manager's word. */
-  function details(r, list) {
-    MQ.dialog({
-      title: 'Release', wide: true,
-      body: html`<code class="mq-code mq-code--wrap">${r.name}</code>
-        <div style="margin-top:12px">${MQ.kv([['Quality', fmt.quality(r.singularr?.quality || r.quality)], ['Size', fmt.size(r.size)], ['Indexer', r.indexer], ['Published', fmt.datetime(r.published)], ['Peers', r.seeders == null ? '' : `${r.seeders} seeds, ${r.leechers ?? 0} peers`], ['Languages', (r.languages || []).join(', ')], ['Episodes', episodes(r)]])}</div>
-        <h4>Verdict</h4><div class="mq-row" style="gap:4px;flex-wrap:wrap">${chips(r)}</div>
-        ${(r.singularr?.reasons || []).length ? html`<ul>${r.singularr.reasons.map(x => html`<li>${x}</li>`)}</ul>` : ''}
-        ${r.singularr?.trace?.length ? MQ.trace(r.singularr.trace, r.singularr.score) : ''}
-        <h4>${list.manager?.name || 'Manager'}</h4>
-        ${MQ.kv([['Score', r.manager?.score != null ? fmt.num(r.manager.score) : ''], ['Custom formats', (r.manager?.formats || []).join(', ')]])}
-        ${(r.manager?.rejections || []).length ? html`<ul>${r.manager.rejections.map(x => html`<li>${x}</li>`)}</ul>` : ''}`,
+  function details(r, list, held) {
+    const d = MQ.dialog({
+      title: 'Release details', wide: true,
+      body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
+        ${MQ.kv([['Indexer', r.indexer], ['Protocol', r.protocol], ['Age', r.age == null ? '' : `${r.age} d`], ['Published', fmt.datetime(r.published)], ['Size', fmt.size(r.size)], ['Availability', peers(r)], ['Quality', fmt.quality(r.quality)], ['Group', r.singularr.group], ['Languages', words(r.languages)], ['Episodes', episodes(r)], ['Compared with', held?.file], ['Score difference', signed(delta(r, held))]])}
+        <h4>Singularr</h4><div class="mq-release-chips">${chips(r)}</div>
+        ${r.singularr.reasons?.length ? html`<ul>${r.singularr.reasons.map(x => html`<li>${x}</li>`)}</ul>` : ''}
+        ${r.singularr.trace?.length ? MQ.trace(r.singularr.trace, r.singularr.score) : ''}
+        <h4>${list.manager.name}</h4>${MQ.kv([['Decision', r.manager.accepted ? 'Accepted' : 'Refused'], ['Score', number(r.manager.score)], ['Custom formats', words(r.manager.formats)]])}
+        ${r.manager.rejections?.length ? html`<ul>${r.manager.rejections.map(x => html`<li>${x}</li>`)}</ul>` : ''}`,
       foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
     });
+    $('[data-copy-name]', d.el)?.addEventListener('click', () => MQ.copy(r.name, 'Release name'));
   }
 
-  /* A grab's badge: Sent once the manager took it, Grabbed once its queue or history shows it, Unconfirmed when its
-     reads could not tell. */
-  const badge = (state, tone = 'info') => MQ.el(html`<span class="mq-badge" data-tone="${tone}">${state}</span>`);
-  async function grab(t, btn, list, again = false) {
-    btn.disabled = true;
-    const manager = list.manager?.name || 'the manager';
-    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, { guid: btn.dataset.grab, indexerId: Number(btn.dataset.indexer), again });
-    /* The manager has not answered within the wait: the row follows the act until it rests. */
+  const clientStates = { downloading:'Downloading', queued:'Queued', paused:'Paused', stalled:'Stalled', checking:'Checking', unpacking:'Unpacking', seeding:'Seeding', completed:'Completed', failed:'Failed' };
+  async function followGrab(id, alive, show) {
+    if (!id) return;
+    const until = Date.now() + 15 * 60000;
+    while (alive() && Date.now() < until) {
+      let act;
+      try { act = await MQ.fetchJson(`/acts/${encodeURIComponent(id)}`, { tries: 1 }); } catch { /* A later read can recover. */ }
+      if (!alive()) return;
+      if (act) {
+        const d = act.download;
+        if (act.state === 'confirmed' && d?.client && clientStates[d.status]) {
+          show(`${clientStates[d.status]} in ${nameOf(d.client)}`, d.status === 'failed' ? 'bad' : 'ok');
+          if (['completed','failed','seeding'].includes(d.status)) return;
+        } else if (act.state === 'confirmed') {
+          show('Grabbed', 'ok');
+          if (!act.result?.confirmed?.verified_download) return;
+        } else if (act.state === 'sent') show('Grabbed', 'ok');
+        else if (act.state === 'unknown') show('Unconfirmed', 'warn');
+        else if (['failed','cancelled'].includes(act.state)) {
+          show(act.state === 'cancelled' ? 'Canceled' : 'Failed', 'bad');
+          MQ.toast(MQ.actAnswer(act).data.detail, 'bad'); return;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 5000));
+    }
+  }
+
+  async function grab(t, scope, row, list, ctl, alive, again = false) {
+    const show = (label, tone) => { row.outcome = { label, tone }; ctl.patch(row); };
+    if (row.outcome && !again) return;
+    show('Waiting for manager', 'info');
+    const payload = { guid: row.guid, indexerId: row.indexerId, again };
+    if (scope.copyId != null) payload.copyId = scope.copyId;
+    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, payload);
     if (r.status === 202) {
-      btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
-      const act = await MQ.follow(r.data?.id, () => btn.isConnected);
-      if (!act) return;
+      const act = await MQ.follow(r.data?.id, () => alive());
+      if (!act || !alive()) return;
       r = MQ.actAnswer(act);
     }
-    const reset = () => { btn.disabled = false; btn.innerHTML = String(html`${icon('download', 'mq-icon--sm')}Grab`); };
-    if (!r.ok) { reset(); MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return; }
-    /* A grab of this release went through within the last day: a second one is asked for by name. */
-    if (r.data?.earlier) {
-      reset();
-      const when = fmt.rel(r.data.confirmed_at);
-      if (await MQ.ask('Grab this release again?', `Grabbed by ${manager} ${when === 'now' ? 'just now' : when}`, 'Grab again')) grab(t, btn, list, true);
-      return;
+    if (!r.ok) {
+      if (r.status === 504 || !r.status) {
+        show('Unconfirmed', 'warn');
+        followGrab(r.data?.act, alive, show);
+      } else { row.outcome = null; ctl.patch(row); }
+      MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return;
     }
-    const confirmed = r.data?.state === 'confirmed';
-    const shown = badge(confirmed ? 'Grabbed' : 'Sent');
-    btn.replaceWith(shown);
-    MQ.toast(`Grab sent to ${list.manager?.name || nameOf(r.data?.manager)}`, 'ok');
-    if (confirmed) return;
-    /* Sent: Grabbed once a read finds it, Failed when none does. The reads end with the badge. The toast says why in
-       the route's words: the act's own error may name a host, a status or a path. */
-    const act = await MQ.follow(r.data?.act_id, () => shown.isConnected, { settle: 300 });
-    if (act?.state === 'confirmed') shown.replaceWith(badge('Grabbed'));
-    else if (act?.state === 'unknown') shown.replaceWith(badge('Unconfirmed', 'warn'));
-    else if (act?.state === 'failed') { shown.replaceWith(badge('Failed', 'bad')); MQ.toast(MQ.actAnswer(act).data?.detail || "Couldn't grab", 'bad'); }
+    if (r.data?.earlier) {
+      show('Grabbed', 'ok');
+      if (await MQ.ask('Grab this release again?', `${list.manager.name} grabbed this release ${fmt.rel(r.data.confirmed_at)}.`, 'Grab again')) return grab(t, scope, row, list, ctl, alive, true);
+    } else if (['sent', 'confirmed'].includes(r.data?.state)) {
+      show('Grabbed', 'ok');
+      MQ.toast(`Grabbed ${row.name}`, 'ok');
+    } else { show('Waiting for manager', 'info'); }
+    followGrab(r.data?.act_id, alive, show);
   }
 
-  /** Open the interactive search of a title: t is the title record ({id, title, kind}); scope {season, episode} for
-      a show. */
   function open(t, scope = {}) {
-    const kind = t.kind === 'show' || String(t.id).startsWith('show-') ? 'show' : 'movie';
-    const what = kind === 'show' ? (scope.episode != null ? fmt.ep(scope.season, scope.episode) : `Season ${scope.season}`) : t.year || '';
-    const d = MQ.drawer({ title: html`Interactive search`, label: 'Interactive search', sub: MQ.join([t.title, what], raw(' · ')), wide: true, cls: 'mq-drawer--xl', body: html`<div class="mq-loading" role="status">Searching</div>`, onClose: MQ.table?.unmark });
+    const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : scope.season != null ? `Season ${scope.season}` : t.year;
+    const d = MQ.drawer({ title: 'Choose a release', label: 'Choose a release', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-drawer--xl mq-release-drawer', onClose: MQ.table?.unmark });
     const body = $('.mq-drawer-body', d.el);
-    let list = null;
+    const endpoint = `/titles/${encodeURIComponent(t.id)}/releases${query(scope)}`;
+    let rows = [], ctl, list, current;
+    const alive = () => d.el.isConnected;
     d.el.addEventListener('click', e => {
+      const copyButton = e.target.closest('[data-copy-name]');
+      if (copyButton) { e.stopPropagation(); MQ.copy(copyButton.dataset.copyName, copyButton.closest('[data-pinned]') ? 'File name' : 'Release name'); return; }
+      const detail = e.target.closest('[data-release-detail]');
+      if (detail) { e.stopPropagation(); details(rows[Number(detail.dataset.releaseDetail)], list, current); return; }
       const g = e.target.closest('button[data-grab]');
-      if (g && list) { e.preventDefault(); e.stopPropagation(); grab(t, g, list); return; }
-      if (e.target.closest('[data-retry]:not([data-signin])')) { e.preventDefault(); load(); }
+      if (g) { e.stopPropagation(); const row = rows[Number(g.dataset.grab)]; if (row) grab(t, scope, row, list, ctl, alive); return; }
+      if (e.target.closest('[data-retry]:not([data-signin])')) load();
     }, true);
+    body.addEventListener('change', e => {
+      if (!e.target.matches('[data-baseline]')) return;
+      current = list.held.find(h => String(h.copyId) === e.target.value);
+      ctl.update(rows);
+    });
     async function load() {
-      body.innerHTML = String(html`<div class="mq-loading" role="status">Searching</div>`);
-      try {
-        list = await MQ.fetchJson(`/titles/${encodeURIComponent(t.id)}/releases${query(scope)}`, { timeout: SEARCH_WAIT, tries: 1 });
-      } catch (e) {
-        console.error(e);
-        body.innerHTML = String(MQ.failed(e, 'releases'));
-        return;
-      }
-      const rows = (list.releases || []).map((r, i) => ({ ...r, id: `${r.indexerId}:${r.guid}:${i}` }));
-      const c = list.counts || {};
-      body.innerHTML = String(html`${heldBlock(list)}
-        <h4>Releases</h4><p class="muted">${MQ.join([MQ.plural(c.total || 0, 'release'), `${fmt.num(c.accepted || 0)} accepted`, `${fmt.num(c.managerAccepted || 0)} accepted by ${list.manager?.name || 'the manager'}`, list.profile?.label, list.searched ? fmt.datetime(list.searched) : '', list.took != null ? `${Math.max(1, Math.round(list.took / 1000))} s` : ''], ' · ')}</p>
-        <div data-releases></div>`);
-      MQ.table($('[data-releases]', body), {
-        id: 'rel', toolbar: 'mini', rows, columns: columns(kind, list), pageSize: 50,
-        sort: { key: 'score', dir: 'desc' }, title: 'Releases',
-        views: [{ id: 'all', label: 'All' }, { id: 'accepted', label: 'Accepted', filter: r => r.singularr?.accepted, tone: 'ok' }, { id: 'manager', label: `Accepted by ${list.manager?.name || 'the manager'}`, filter: r => r.manager?.accepted }],
-        search: r => `${r.name} ${r.indexer || ''} ${(r.languages || []).join(' ')} ${(r.singularr?.chips || []).map(x => x.label).join(' ')}`,
-        onRow: r => details(r, list), empty: { title: 'No releases' },
-        api: `GET /api/v1/titles/${t.id}/releases${query(scope)}`,
+      body.innerHTML = String(html`<div class="mq-loading" role="status">Searching indexers</div>`);
+      try { list = await MQ.fetchJson(endpoint, { timeout: 150000, tries: 1 }); }
+      catch (e) { body.innerHTML = String(MQ.failed(e, 'releases')); return; }
+      if (!alive()) return;
+      rows = list.releases.map((r, id) => ({ ...r, id }));
+      current = list.held[0];
+      body.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(rows.length, 'release')}</h3><span class="muted">${[list.manager.name, list.profile?.label, list.searched && fmt.datetime(list.searched)].filter(Boolean).join(' · ')}</span></div>
+        ${list.held.length > 1 ? html`<label class="mq-release-baseline">Compare with <select class="mq-select" data-baseline>${list.held.map(h => html`<option value="${h.copyId}">${h.file}</option>`)}</select></label>` : current ? '' : html`<p class="muted">No file in the library for this search.</p>`}
+        <div data-release-table></div>`);
+      ctl = MQ.table($('[data-release-table]', body), {
+        id: 'rel', rows, mobileSort:true, columns: columns(list, () => current), pageSize: 50, sort: { key: 'score', dir: 'desc' },
+        pinnedRow: () => current && ({ ...current, held:true, name:current.file, quality:current.manager.quality, singularr:{ ...current.singularr, edition:current.edition } }),
+        views: [{ id:'all', label:'All' }, { id:'accepted', label:'Accepted by Singularr', filter:r => r.singularr.accepted }, { id:'manager', label:`Accepted by ${list.manager.name}`, filter:r => r.manager.accepted }],
+        facets:[{ key:'indexer', label:'Indexer', value:r => r.indexer }, { key:'protocol', label:'Protocol', value:r => r.protocol }],
+        searchPlaceholder:'Filter releases', search:r => [r.name,r.indexer,r.quality,r.protocol,r.singularr.group,words(r.languages),words(r.manager.formats),words(r.manager.rejections)].filter(Boolean).join(' '),
+        onRow: r => details(r, list, current), empty: { title:'No releases' }, api: `GET /api/v1${endpoint}`,
       });
     }
     load();
     return d;
   }
 
-  /** The button that opens the interactive search. A search is a read: it needs a server and a title in the library. */
-  const button = (o = {}) => (MQ.live
-    ? html`<button type="button" class="mq-btn${o.sm ? ' mq-btn--sm' : ''}${o.ghost ? ' mq-btn--ghost' : ''}" data-releases${raw(o.season != null ? ` data-season="${o.season}"` : '')}${raw(o.episode != null ? ` data-episode="${o.episode}"` : '')}>${icon('table', o.sm ? 'mq-icon--sm' : '')}Interactive search</button>`
-    : html`<button type="button" class="mq-btn${o.sm ? ' mq-btn--sm' : ''}${o.ghost ? ' mq-btn--ghost' : ''}" aria-disabled="true" data-tip="Not available">${icon('table', o.sm ? 'mq-icon--sm' : '')}Interactive search</button>`);
-
-  /** Ask the title's manager to search: {} for a movie or a whole show, {season} or {season, episodes} for a show.
-      Says what came of it in a toast. Resolves true when the manager took it. */
+  function button(o = {}) {
+    return html`<button type="button" class="mq-btn${o.sm ? ' mq-btn--sm' : ''}${o.ghost ? ' mq-btn--ghost' : ''}" ${MQ.raw(MQ.live ? 'data-releases' : 'disabled')}${MQ.raw(o.season != null ? ` data-season="${Number(o.season)}"` : '')}${MQ.raw(o.episode != null ? ` data-episode="${Number(o.episode)}"` : '')}>${icon('table')}Choose a release</button>`;
+  }
   async function search(t, body = {}) {
     let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/search`, body);
-    /* The manager has not answered within the wait: the act is followed until it rests, while its page is shown. */
     if (r.status === 202) {
-      MQ.toast('Sending', 'info');
+      MQ.toast('Waiting for manager', 'info');
       const page = document.querySelector('main.mq-page') || document.body;
       const act = await MQ.follow(r.data?.id, () => page.isConnected);
       if (!act) return false;
       r = MQ.actAnswer(act);
     }
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return false; }
-    MQ.toast(`Search sent to ${nameOf(r.data?.manager)}`, 'ok');
+    const evidence = r.data?.state === 'confirmed' && r.data.act_id ? await MQ.api(`/acts/${encodeURIComponent(r.data.act_id)}`) : null;
+    const finished = evidence?.result?.confirmed?.status === 'completed';
+    MQ.toast(`${finished ? 'Searched by' : 'Search accepted by'} ${nameOf(r.data?.manager)}`, 'ok');
     return true;
   }
-
   MQ.releases = { open, button, search };
 })();

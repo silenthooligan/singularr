@@ -29,7 +29,7 @@ def check(browser):
             }
             return response;
         };""")
-    section = {"id": "keys", "label": "API keys", "panels": ["keys"]}
+    section = {"id": "api", "label": "API keys", "panels": ["keys"]}
     replies = {
         "whoami": {"owner": True}, "workspace": {"libraries": [], "name": "Test"},
         "settings": {"sections": [section]}, "keys/grants": {"areas": []},
@@ -61,7 +61,7 @@ def check(browser):
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(Path("web")))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            page.goto(f"http://127.0.0.1:{server.server_port}/settings.html#tab=keys")
+            page.goto(f"http://127.0.0.1:{server.server_port}/settings.html#tab=api")
             opener = page.locator("[data-newkey]")
             opener.click()
             dialog = page.get_by_role("dialog")

@@ -715,10 +715,10 @@ pub fn summary(e: &Event, names: &Names) -> String {
             let who = integration("manager");
             match int(b, "count") {
                 Some(n) => format!(
-                    "Search sent to {who}: {}",
+                    "Search accepted by {who}: {}",
                     units::counted(n, "title", "titles")
                 ),
-                None => format!("Search sent to {who}"),
+                None => format!("Search accepted by {who}"),
             }
         }
         "release_grabbed" => {
@@ -728,7 +728,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 text(b, "release").map(str::to_string),
             )
         }
-        "download_import_forced" => format!("Import anyway sent to {}", integration("manager")),
+        "download_import_forced" => format!("Import requested from {}", integration("manager")),
         "download_queue_removed" => {
             let who = integration("manager");
             if flag(b, "blocklist") {
@@ -900,7 +900,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
             let flow = text(b, "flow_label")
                 .or_else(|| text(b, "flow"))
                 .unwrap_or("a flow");
-            let line = format!("Sent to {} for {flow}", integration("service"));
+            let line = format!("Accepted by {} for {flow}", integration("service"));
             match text(b, "file") {
                 Some(file) => format!("{line}: {file}"),
                 None => line,

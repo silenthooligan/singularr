@@ -38,7 +38,7 @@ A profile has a one-line summary made from these answers. Its card shows the sum
 A **naming convention** has a template for each named thing: movie folder, movie file, series folder, season folder and episode file. A template is built from tokens picked from a list (title, year, edition, quality, dynamic range, audio, codec, release group, the ids), with literal text between them.
 
 - The preview is live and uses real files from the library. It shows the current name beside the template's name for a handful of titles. The titles can be changed.
-- Presets cover the common conventions: Plex, Jellyfin, Emby, Kodi and the detailed convention the managers' guides recommend.
+- Presets cover the common conventions: the connected managers, Plex, and a detailed convention for movies and episodes.
 - "Does not match" lists the files whose names differ from the convention.
 
 ## Explanations

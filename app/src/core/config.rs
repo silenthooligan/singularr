@@ -4,7 +4,7 @@
 //! still the placeholder `CHANGEME` counts as unset, so a fresh `.env` starts without calling
 //! an engine with a wrong key.
 //!
-//! The connections are **integrations**: typed (`plex`, `jellyfin`, `emby`, `radarr`, `sonarr`,
+//! The connections are **integrations**: typed (`plex`, `radarr`, `sonarr`,
 //! the download clients `qbittorrent`, `transmission`, `deluge`, `sabnzbd` and `nzbget`,
 //! `prowlarr`, `tdarr`, `hush`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
 //! an address and a secret. The code names no instance. A simple install lists them in the
@@ -38,8 +38,10 @@ use std::time::Duration;
 pub enum IntegrationType {
     Plex,
     /// A Jellyfin server, read through its HTTP API with an API key.
+    #[cfg(feature = "alternate-media-servers")]
     Jellyfin,
     /// An Emby server, read through its HTTP API with an API key.
+    #[cfg(feature = "alternate-media-servers")]
     Emby,
     Radarr,
     Sonarr,
@@ -58,9 +60,11 @@ pub enum IntegrationType {
 }
 
 impl IntegrationType {
-    pub const ALL: [IntegrationType; 15] = [
+    pub const ALL: &[IntegrationType] = &[
         IntegrationType::Plex,
+        #[cfg(feature = "alternate-media-servers")]
         IntegrationType::Jellyfin,
+        #[cfg(feature = "alternate-media-servers")]
         IntegrationType::Emby,
         IntegrationType::Radarr,
         IntegrationType::Sonarr,
@@ -81,7 +85,9 @@ impl IntegrationType {
     pub fn as_str(self) -> &'static str {
         match self {
             IntegrationType::Plex => "plex",
+            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Jellyfin => "jellyfin",
+            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Emby => "emby",
             IntegrationType::Radarr => "radarr",
             IntegrationType::Sonarr => "sonarr",
@@ -101,7 +107,8 @@ impl IntegrationType {
     pub fn parse(text: &str) -> Option<IntegrationType> {
         let t = text.trim().to_ascii_lowercase();
         IntegrationType::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|k| k.as_str() == t)
             .or_else(|| (t == "qbit").then_some(IntegrationType::Qbittorrent))
     }
@@ -223,7 +230,9 @@ impl ArrConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaServerKind {
     Plex,
+    #[cfg(feature = "alternate-media-servers")]
     Jellyfin,
+    #[cfg(feature = "alternate-media-servers")]
     Emby,
 }
 
@@ -231,7 +240,9 @@ impl MediaServerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             MediaServerKind::Plex => "plex",
+            #[cfg(feature = "alternate-media-servers")]
             MediaServerKind::Jellyfin => "jellyfin",
+            #[cfg(feature = "alternate-media-servers")]
             MediaServerKind::Emby => "emby",
         }
     }
@@ -240,7 +251,9 @@ impl MediaServerKind {
     pub fn of(kind: IntegrationType) -> Option<MediaServerKind> {
         match kind {
             IntegrationType::Plex => Some(MediaServerKind::Plex),
+            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Jellyfin => Some(MediaServerKind::Jellyfin),
+            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Emby => Some(MediaServerKind::Emby),
             _ => None,
         }
@@ -863,6 +876,16 @@ fn default_secret_var(id: &str, m: &Manifest) -> String {
     )
 }
 
+/// Historical connector identifiers reserved for installations using other media servers.
+#[cfg(not(feature = "alternate-media-servers"))]
+const EXCLUDED_CONNECTORS: &[&str] = &[
+    "jellyfin",
+    "emby",
+    "radarrjelly",
+    "sonarrjelly",
+    "jellyseerr",
+];
+
 /// Read the instance file's text into the workspace names and the integrations it lists.
 fn parse_instance(
     env: &dyn Env,
@@ -885,6 +908,12 @@ fn parse_instance(
         }
         if out.iter().any(|i| i.id == id) {
             return Err(bad(format!("integration id `{id}` is listed twice")));
+        }
+        #[cfg(not(feature = "alternate-media-servers"))]
+        if EXCLUDED_CONNECTORS.contains(&id.as_str()) {
+            return Err(bad(format!(
+                "integration `{id}` belongs to another media-server distribution; remove this integration from the Plex configuration"
+            )));
         }
         let kind = IntegrationType::parse(&entry.kind).ok_or_else(|| {
             bad(format!(
@@ -914,7 +943,8 @@ fn parse_instance(
         if let Some(u) = &web_url {
             if !m.web_url {
                 return Err(bad(format!(
-                    "integration `{id}`: `web_url` is read for jellyfin, emby and tdarr alone"
+                    "integration `{id}`: `web_url` is unsupported for {}",
+                    m.name
                 )));
             }
             if !(u.starts_with("http://") || u.starts_with("https://")) {
@@ -999,7 +1029,7 @@ fn env_integrations(
     manifests: Manifests,
 ) -> Vec<Integration> {
     let mut out = Vec::new();
-    for kind in IntegrationType::ALL {
+    for &kind in IntegrationType::ALL {
         let m = manifests.of(kind);
         let suffix = m.secret.env_suffix;
         let Some(prefix) = m.env_prefixes.iter().copied().find(|p| {
@@ -1122,6 +1152,21 @@ impl Config {
         let mut warnings = Vec::new();
         let bootstrap = Bootstrap::from(env, instance.map(|(path, _)| path), &mut warnings)?;
 
+        #[cfg(not(feature = "alternate-media-servers"))]
+        for prefix in EXCLUDED_CONNECTORS {
+            for suffix in ["URL", "API_KEY", "TOKEN", "WEB_URL", "ACCESS"] {
+                let variable = format!("{}_{suffix}", prefix.to_ascii_uppercase());
+                if set(env, &variable).is_some() {
+                    return Err(ConfigError::Invalid(
+                        "Plex distribution",
+                        format!(
+                            "{variable} configures an unsupported connector; remove it from the Plex configuration"
+                        ),
+                    ));
+                }
+            }
+        }
+
         let (file_workspace, mut integrations) = match instance {
             Some((path, text)) => parse_instance(env, path, text, manifests)?,
             None => (FileWorkspace::default(), Vec::new()),
@@ -1159,7 +1204,8 @@ impl Config {
         // One server of each media server type is read: the first of its type, in the
         // configuration's order.
         for kind in IntegrationType::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|k| k.serves_media())
         {
             if of(kind).count() > 1 {
@@ -1964,6 +2010,53 @@ mod tests {
         ])
     }
 
+    #[cfg(not(feature = "alternate-media-servers"))]
+    #[test]
+    fn plex_config_rejects_other_distributions_before_connecting() {
+        for name in [
+            "JELLYFIN_URL",
+            "EMBY_API_KEY",
+            "RADARRJELLY_URL",
+            "SONARRJELLY_API_KEY",
+            "JELLYSEERR_ACCESS",
+        ] {
+            let mut e = env();
+            e.insert(name, "private-test-value");
+            let error = Config::from(&e).err().unwrap().to_string();
+            assert!(
+                error.contains(name) && !error.contains("private-test-value"),
+                "{name}"
+            );
+            e.insert(name, PLACEHOLDER);
+            assert!(Config::from(&e).is_ok(), "{name}");
+        }
+        for (id, kind) in [
+            ("den", "jellyfin"),
+            ("den", "emby"),
+            ("radarrjelly", "radarr"),
+            ("sonarrjelly", "sonarr"),
+            ("jellyseerr", "seerr"),
+        ] {
+            let file = format!("[[integration]]\nid = '{id}'\ntype = '{kind}'");
+            let error = Config::with_instance(&env(), Some(("singularr.toml", &file)))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains(id)
+                    && (error.contains("Plex configuration")
+                        || error.contains("the types are plex")),
+                "{error}"
+            );
+        }
+        let file = "[[integration]]\nid = 'radarr-4k'\ntype = 'radarr'\nurl = 'http://movies:7878'";
+        let parsed = Config::with_instance(&env(), Some(("singularr.toml", file))).unwrap();
+        assert_eq!(
+            parsed.integration("radarr-4k").unwrap().kind,
+            IntegrationType::Radarr
+        );
+    }
+
     #[test]
     fn the_environment_form_lists_one_integration_per_type() {
         let c = Config::from(&env()).unwrap();
@@ -2156,6 +2249,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "alternate-media-servers")]
     fn media_servers_of_every_type_come_from_their_addresses_and_keys() {
         let mut e = env();
         e.insert("PLEX_URL", "http://10.0.0.30:32400");
@@ -2773,7 +2867,7 @@ mod tests {
     #[test]
     fn the_portal_refuses_every_variable_named_like_a_secret() {
         let mut names: Vec<String> = Vec::new();
-        for kind in IntegrationType::ALL {
+        for &kind in IntegrationType::ALL {
             for prefix in kind.env_prefixes() {
                 names.push(format!("{prefix}_{}", kind.secret_suffix()));
             }

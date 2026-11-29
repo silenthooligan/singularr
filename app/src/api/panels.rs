@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "camelCase")]
 pub struct IntegrationPanel {
     pub id: String,
-    /// `plex`, `jellyfin`, `emby`, `radarr`, `sonarr`, the download clients `qbittorrent`,
+    /// `plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,
     /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `tdarr`, `hush`, `seerr`,
     /// `tautulli`, and the metadata providers `tmdb`, `tvdb`.
     #[serde(rename = "type")]
@@ -261,7 +261,7 @@ fn type_field(
 
 /// Every type this version knows, with the metadata providers, as data.
 pub fn kinds() -> Vec<IntegrationKind> {
-    kinds_in(&crate::engines::manifests::ALL)
+    kinds_in(crate::engines::manifests::ALL)
 }
 
 /// These types, each as its manifest states it, then the metadata providers.

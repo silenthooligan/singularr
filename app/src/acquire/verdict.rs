@@ -128,6 +128,7 @@ impl Judge<'_> {
     fn held_score(&self, h: &Held) -> HeldScore {
         let v = evaluate(self.policy, self.lane, &h.parsed, &h.ctx);
         HeldScore {
+            group: h.parsed.group.clone(),
             score: v.score,
             quality: v.quality,
             trace: trace(&v.trace),
@@ -231,6 +232,7 @@ impl Judge<'_> {
             published: r.published,
             seeders: r.seeders,
             leechers: r.leechers,
+            grabs: r.grabs,
             languages: r.languages.clone(),
             season: r.season,
             episodes: r.episodes.clone(),
@@ -240,7 +242,7 @@ impl Judge<'_> {
                 action: action.to_string(),
                 score: decision.candidate.score,
                 quality: decision.candidate.quality.clone(),
-                group: parsed.group.clone(),
+                group: r.group.clone().or_else(|| parsed.group.clone()),
                 edition: parsed.editions.first().cloned(),
                 rank: decision.candidate.rank,
                 chips,
@@ -290,6 +292,7 @@ mod tests {
 
     fn found(name: &str) -> FoundRelease {
         FoundRelease {
+            info_hash: None,
             guid: format!("g-{name}"),
             indexer_id: 1,
             indexer: Some("Indexer".to_string()),
@@ -301,6 +304,7 @@ mod tests {
             published: None,
             seeders: Some(10),
             leechers: Some(0),
+            grabs: None,
             languages: vec!["English".to_string()],
             group: None,
             edition: None,

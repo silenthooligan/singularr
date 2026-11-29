@@ -7,7 +7,7 @@
 //! create databases on, and say so and pass otherwise. Each test makes a database of its own and
 //! drops it afterwards. The server is recorded answers (`tests/fixtures/jellyfin`), sent through
 //! the real outbound allowlist.
-#![cfg(feature = "ssr")]
+#![cfg(all(feature = "ssr", feature = "alternate-media-servers"))]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

@@ -67,6 +67,7 @@ const SERVER_READS_PLEX: &[&str] = &[
     "Now playing",
     "Artwork",
 ];
+#[cfg(feature = "alternate-media-servers")]
 const SERVER_READS: &[&str] = &[
     "Libraries and folders",
     "Movies and shows with ratings and plays",
@@ -123,6 +124,7 @@ pub const PLEX: Manifest = Manifest {
     http: SERVER_HTTP,
 };
 
+#[cfg(feature = "alternate-media-servers")]
 pub const JELLYFIN: Manifest = Manifest {
     type_id: "jellyfin",
     name: "Jellyfin",
@@ -145,6 +147,7 @@ pub const JELLYFIN: Manifest = Manifest {
     http: SERVER_HTTP,
 };
 
+#[cfg(feature = "alternate-media-servers")]
 pub const EMBY: Manifest = Manifest {
     type_id: "emby",
     name: "Emby",
@@ -431,9 +434,11 @@ pub const TAUTULLI: Manifest = Manifest {
 };
 
 /// Every type, in the order Settings lists them: the order of `IntegrationType::ALL`.
-pub static ALL: [&Manifest; 15] = [
+pub static ALL: &[&Manifest] = &[
     &PLEX,
+    #[cfg(feature = "alternate-media-servers")]
     &JELLYFIN,
+    #[cfg(feature = "alternate-media-servers")]
     &EMBY,
     &RADARR,
     &SONARR,
@@ -527,7 +532,9 @@ impl IntegrationType {
     pub fn manifest(self) -> &'static Manifest {
         match self {
             IntegrationType::Plex => &PLEX,
+            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Jellyfin => &JELLYFIN,
+            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Emby => &EMBY,
             IntegrationType::Radarr => &RADARR,
             IntegrationType::Sonarr => &SONARR,
@@ -603,7 +610,7 @@ pub(crate) mod tests {
             .map(|k| k.manifest().type_id)
             .collect();
         assert_eq!(ids, types, "ALL is in the order of IntegrationType::ALL");
-        for kind in IntegrationType::ALL {
+        for &kind in IntegrationType::ALL {
             assert_eq!(IntegrationType::parse(kind.manifest().type_id), Some(kind));
             assert_eq!(kind.manifest().type_id, kind.as_str(), "one id per type");
             assert_eq!(MANIFESTS.of(kind).type_id, kind.as_str());

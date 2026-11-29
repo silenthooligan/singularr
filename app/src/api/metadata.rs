@@ -348,6 +348,8 @@ fn library_file(
         .or_else(|| detail.engines.iter().find(|e| e.library == c.library));
     let (_, library) = libs.place(&c.library, engine.and_then(|e| e.path.as_deref()), server);
     LibraryFile {
+        copy_id: Some(c.id),
+        manager: Some(c.engine.clone()),
         library,
         profile: engine.and_then(|e| e.profile.clone()),
         resolution: copy_lines(c),
@@ -472,7 +474,7 @@ fn library_facts(
     policy: &Policy,
     libs: &Libraries,
     server: &[TitleServerRow],
-    servers: &[Arc<dyn MediaServer>],
+    engines: &crate::engines::service::EngineSet,
 ) -> LibraryFacts {
     let engine = detail.engines.first();
     let is_movie = detail.kind == TitleKind::Movie.as_str();
@@ -505,6 +507,8 @@ fn library_facts(
                             Some(c) => library_file(c, policy, detail, libs, first_server),
                             // A file on disk that no engine tracks: what the scan read.
                             None => LibraryFile {
+                                copy_id: None,
+                                manager: None,
                                 library: libs
                                     .place(
                                         &h.library,
@@ -548,6 +552,11 @@ fn library_facts(
     });
     let counts = (!is_movie).then(|| show_counts(detail));
     LibraryFacts {
+        manager: detail
+            .engines
+            .iter()
+            .find(|e| engines.arr(&e.engine).is_some())
+            .map(|e| e.engine.clone()),
         state: state.to_string(),
         monitored: detail.engines.iter().any(|e| e.monitored),
         library,
@@ -566,7 +575,7 @@ fn library_facts(
             count: server.iter().map(|s| s.plays).sum(),
             last: server.iter().filter_map(|s| s.last_played).max(),
         }),
-        plex: first_server.and_then(|s| libs.server_link(s, servers)),
+        plex: first_server.and_then(|s| libs.server_link(s, &engines.media_servers)),
     }
 }
 
@@ -793,7 +802,7 @@ async fn title_record(
             &state.policy.current().policy,
             &libs,
             &server,
-            &state.engines.media_servers,
+            &state.engines,
         );
         // Each file with what processing did or does to it.
         if let Some(editions) = library.editions.as_mut() {
@@ -888,27 +897,37 @@ async fn season_record(
     if let Some(id) = catalog_title(&state.pool, TitleKind::Show, tmdb, None).await? {
         let detail = catalog::title(&state.pool, &state.lane_slots(), id).await?;
         let libs = Libraries::load(&state.pool).await?;
-        let copies = catalog::title_copies(
-            &state.pool,
-            id,
-            &CopyQuery {
-                season: Some(n),
-                per_page: Some(200),
-                ..CopyQuery::default()
-            },
-        )
-        .await?
-        .items;
+        let mut query = CopyQuery {
+            season: Some(n),
+            per_page: Some(200),
+            ..CopyQuery::default()
+        };
+        let mut copies = Vec::new();
+        loop {
+            let page = catalog::title_copies(&state.pool, id, &query).await?;
+            let done = page.items.is_empty() || page.page >= page.pages();
+            let current = page.page;
+            copies.extend(page.items);
+            if done {
+                break;
+            }
+            query.page = Some(current + 1);
+        }
+        let mut by_episode = HashMap::new();
+        for copy in &copies {
+            for number in &copy.episode_numbers {
+                by_episode.entry(*number).or_insert(copy);
+            }
+        }
         let marks = FileMarks::of(&state, id).await?;
         for ep in s.episodes.iter_mut() {
-            if let Some(c) = copies
-                .iter()
-                .find(|c| c.season_number == Some(n) && c.episode_numbers.contains(&ep.number))
-            {
+            if let Some(c) = by_episode.get(&ep.number) {
                 let file = library_file(c, &state.policy.current().policy, &detail, &libs, None);
                 let processing = marks.of_file(&file.file_name);
                 ep.state = "available".to_string();
                 ep.file = Some(EpisodeFile {
+                    copy_id: file.copy_id,
+                    manager: file.manager,
                     quality: file.quality,
                     resolution: file.resolution,
                     source: file.source,
