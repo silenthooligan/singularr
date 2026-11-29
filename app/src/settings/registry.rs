@@ -63,6 +63,11 @@ fn region(text: &str) -> Result<String, String> {
     }
 }
 
+const MANAGEMENT_PATHS: &[Choice] = &[
+    choice("native", "Native"),
+    choice("connected", "Connected stack"),
+];
+
 const DATE_FORMATS: &[Choice] = &[
     choice("D MMM YYYY", "23 Nov 2026"),
     choice("MMM D, YYYY", "Nov 23, 2026"),
@@ -131,6 +136,21 @@ pub static SECTIONS: &[Section] = &[
         summary: "Names, language, dates and times",
         panels: &["server"],
         groups: &[
+            Group {
+                id: "management",
+                label: "Library management",
+                help: "Choose the setup guide for the services you run",
+                fields: &[Field::new(
+                    "general.managementPath",
+                    "Management path",
+                    Kind::Select(MANAGEMENT_PATHS),
+                    "Configured managers select the connected path",
+                )
+                .by_default(Fallback::Text("native"))
+                .env(&["SINGULARR_MANAGEMENT_PATH"])
+                .read(|c| json!(c.management_path))
+                .saves()],
+            },
             Group {
                 id: "names",
                 label: "Names",

@@ -45,6 +45,11 @@ pub trait Described: Clone + Send + Sync + 'static {
     /// The instance file, when the configuration was read with one.
     fn instance_path(&self) -> Option<&str>;
 
+    /// A setting constrained by the installed services, including after a configuration change.
+    fn integration_value(&self, _key: &str) -> Option<Value> {
+        None
+    }
+
     /// What saving a field's installation value needs: Singularr's `settings`, unless the
     /// configuration names another change for the field (the queue's, a source's) or keeps it
     /// for the owner alone.
@@ -388,6 +393,16 @@ impl<C: Described> Settings<C> {
                 set,
             };
         }
+        if let Some(value) = self.config.integration_value(f.key) {
+            return Resolved {
+                value,
+                source: "integration",
+                env: None,
+                file: None,
+                fixed: true,
+                set,
+            };
+        }
         if f.saves
             && let Some(value) = self.saved_value(INSTANCE, f.key)
         {
@@ -546,6 +561,7 @@ impl<C: Described> Settings<C> {
         match (r.source, &r.env, &r.file) {
             ("environment", Some(var), _) => format!("Set by {var} in the environment"),
             ("file", _, Some(path)) => format!("Set by the instance file {path}"),
+            ("integration", _, _) => "Set by the configured management services".to_string(),
             _ if !f.env.is_empty() => format!("Set with {} in the environment", f.env[0]),
             _ => "Read-only".to_string(),
         }

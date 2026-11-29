@@ -94,7 +94,7 @@
       function actionsFor(s) {
         const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
         return {
-          general: html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('setup')}">${icon('bolt', 'mq-icon--sm')}Run setup</a>`,
+          general: html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('setup')}">${icon('bolt', 'mq-icon--sm')}Management setup</a>`,
           integrations: html`<button type="button" class="mq-btn mq-btn--primary" data-add-integration>${icon('plus', 'mq-icon--sm')}Add integration</button>`,
           libraries: html`<button type="button" class="mq-btn" data-sync-plex${MQ.live ? '' : MQ.off()}>${icon('refresh', 'mq-icon--sm')}Sync libraries</button>`,
           portal: portal ? html`<a class="mq-btn" href="${portal}">${icon('external', 'mq-icon--sm')}Open portal</a>` : '',
@@ -855,6 +855,15 @@
 
       /* ------------------------------------------------------------ page events */
       function openFromHash() {
+        const type = MQ.hash.get('configure');
+        if (type && drawn === 'integrations') {
+          MQ.hash.set({ configure: null });
+          integrationsData().then(d => {
+            const connector = d.typeMap.get(type);
+            if (drawn === 'integrations' && connector && connector.available !== false) integrationForm(d, connector);
+          }).catch(() => MQ.toast('Could not load connection instructions', 'warn'));
+          return;
+        }
         const id = MQ.hash.get('open'); if (!id || MQ.drawer.current) return;
         const fn = openers.integration || openers.library || openers.person || openers.channel;
         if (fn) fn(id);

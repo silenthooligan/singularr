@@ -20,6 +20,12 @@ impl Described for Config {
         registry::SECTIONS
     }
 
+    fn integration_value(&self, key: &str) -> Option<serde_json::Value> {
+        (key == "general.managementPath"
+            && self.integrations.iter().any(|i| i.configured_manager()))
+        .then(|| serde_json::json!("connected"))
+    }
+
     fn instance_path(&self) -> Option<&str> {
         self.bootstrap.instance_path.as_deref()
     }

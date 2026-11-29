@@ -18,14 +18,15 @@
 <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributions-welcome-5B3D92" alt="Contributions welcome"></a>
 </p>
 
-Singularr is a self-hosted media library manager. It is built to replace the separate apps that manage
-a library today: Radarr, Sonarr, Seerr, Tautulli, Bazarr, Maintainerr and Cleanuparr. One application
-covers the library, the quality rules and the interface. Each release verdict lists the rules behind it.
+Singularr is a self-hosted media manager for Plex. Open **Setup → Management** to choose how you want to run your library. Both paths use the same package, workspace, API and optional viewer portal.
 
-Singularr connects to Plex for libraries, sessions, playback history and viewer sign-in.
-Radarr and Sonarr manage movies and shows. Connect qBittorrent, Transmission, Deluge, SABnzbd
-or NZBGet for downloads, Seerr for requests, and Tdarr for processing. The Workspace lists
-each installed connector and the actions it supports.
+| | Singularr Native | Connected stack |
+|---|---|---|
+| Start with | Plex and Singularr. Add metadata providers, a download client or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
+| What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
+| Where the work happens | Singularr owns scoring. Viewer access currently requires an account synced from Seerr. Independent viewer sign-in, acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
+
+Start with the [standard install](#install). [Configuration](docs/configuration.md#management-path) explains how to select a path, keep an existing stack or require a manager-free deployment.
 
 ## Status
 

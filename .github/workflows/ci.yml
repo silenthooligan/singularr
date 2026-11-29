@@ -68,6 +68,7 @@ jobs:
           python -m pip install playwright==1.63.0
           python -m playwright install --with-deps --only-shell chromium
           python tools/test_key_dialog.py
+          python tools/test_management_paths.py
 
   blocklists:
     name: content blocker lists
