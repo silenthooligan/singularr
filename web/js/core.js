@@ -535,10 +535,17 @@
 
   /* -------------------------------------------------------------------- overlays */
   const closers = [];
-  const closeTop = () => { const c = closers.pop(); if (c) c(); return !!c; };
+  const closeTop = () => { const c = closers.at(-1); if (c) c(true); return !!c; };
   doc.addEventListener('keydown', e => { if (e.key === 'Escape' && closeTop()) e.stopPropagation(); });
   const modalLayers = [];
   const modalMenus = new WeakMap();
+  const menuOpeners = new WeakMap();
+  function inMenuTree(menu, target) {
+    for (let current = target?.closest?.('.mq-menu'); current; current = menuOpeners.get(current)?.closest('.mq-menu')) {
+      if (current === menu) return true;
+    }
+    return false;
+  }
   const inertByModal = new Set();
   function refreshModal() {
     for (const el of inertByModal) el.inert = false;
@@ -619,16 +626,31 @@
     const r = anchor.getBoundingClientRect(); const w = el.offsetWidth; const h = el.offsetHeight;
     el.style.left = Math.max(8, Math.min(opts.align === 'end' ? r.right - w : r.left, innerWidth - w - 8)) + 'px';
     el.style.top = (r.bottom + 6 + h > innerHeight - 8 && r.top - h - 6 > 8 ? r.top - h - 6 : r.bottom + 6) + 'px';
-    const close = () => { const i = closers.indexOf(close); if (i >= 0) closers.splice(i, 1); el.remove(); doc.removeEventListener('pointerdown', away, true); removeEventListener('scroll', close, true); anchor._menu = null; anchor.setAttribute('aria-expanded', 'false'); };
-    const away = e => { if (!el.contains(e.target) && !anchor.contains(e.target)) close(); };
+    menuOpeners.set(el, anchor);
+    const children = () => Array.from(doc.body.querySelectorAll(':scope > .mq-menu')).filter(menu => menuOpeners.get(menu)?.closest('.mq-menu') === el);
+    const close = (restore = false) => {
+      if (!el.isConnected) return;
+      const hadFocus = inMenuTree(el, doc.activeElement);
+      for (const child of children()) child.closeMenu();
+      const i = closers.indexOf(close);
+      if (i >= 0) closers.splice(i, 1);
+      doc.removeEventListener('pointerdown', away, true);
+      removeEventListener('scroll', scrolled, true);
+      el.remove();
+      anchor._menu = null;
+      anchor.setAttribute('aria-expanded', 'false');
+      if ((restore || hadFocus) && anchor.isConnected && !anchor.closest('[inert]')) anchor.focus({ preventScroll: true });
+    };
+    const away = e => { if (!inMenuTree(el, e.target) && !anchor.contains(e.target)) close(); };
+    const scrolled = e => { if (!inMenuTree(el, e.target)) close(); };
     doc.addEventListener('pointerdown', away, true);
-    addEventListener('scroll', e => { if (!el.contains(e.target)) close(); }, { capture: true, once: true });
+    addEventListener('scroll', scrolled, true);
     el.addEventListener('click', e => {
       const b = e.target.closest('.mq-menu-item'); if (!b) return;
       if (b.getAttribute('aria-disabled') === 'true') { e.preventDefault(); return; }
       const it = Array.isArray(items) ? items[b.dataset.i] : null;
       if (it?.onClick) it.onClick(e);
-      if (!opts.keepOpen && !it?.keepOpen) close();
+      if (!opts.keepOpen && !it?.keepOpen && children().length === 0) close();
     });
     el.closeMenu = close;
     const layer = modalLayers.at(-1);
