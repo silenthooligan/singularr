@@ -578,80 +578,80 @@ impl ManagerActs {
         let same = |name: &str| name.trim().eq_ignore_ascii_case(release.trim());
         let queue = engine.queue().await.map_err(|e| e.to_string())?;
         let indexer = text(&act.request, &["release", "indexer"]);
-        let same_indexer = |name: Option<&str>| match (indexer, name) {
-            (Some(expected), Some(actual)) => actual.eq_ignore_ascii_case(expected),
-            _ => true,
-        };
         let native = text(&act.request, &["info_hash"]);
-        let compatible = |download: Option<&str>| match (native, download) {
-            (Some(expected), Some(actual)) => actual.eq_ignore_ascii_case(expected),
-            _ => true,
+        let compatible = |expected: Option<&str>, observed: Option<&str>| {
+            expected
+                .zip(observed)
+                .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
         };
         let matches = |q: &&crate::engines::QueueItem| {
             same(&q.title)
                 && title.is_some()
                 && q.engine_title_id == title
-                && same_indexer(q.indexer.as_deref())
-                && compatible(q.download_id.as_deref())
+                && compatible(indexer, q.indexer.as_deref())
+                && compatible(native, q.download_id.as_deref())
         };
-        if let Some(q) = queue.iter().filter(matches).find(|q| {
-            native.is_some_and(|id| {
-                q.download_id
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(id))
-            })
-        }) {
+        let same_id = |a: Option<&str>, b: Option<&str>| {
+            a.zip(b).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        let entries = || queue.iter().filter(matches);
+        if let Some(q) = entries().find(|q| same_id(native, q.download_id.as_deref())) {
             return Ok(Confirmation::Done(
-                json!({"queue": q.queue_id, "download": q.download_id, "verified_download": q.download_id}),
+                json!({"queue":q.queue_id, "download":q.download_id, "verified_download":q.download_id}),
             ));
         }
 
         let since = since_send(act);
         let guid = text(&act.request, &["guid"]);
         let records = engine.grab_records(GRAB_RECORDS).await;
-        if let Ok(records) = &records {
-            let candidates = || {
-                records.iter().filter(|h| {
-                    h.source_title.as_deref().is_some_and(same)
-                        && title.is_some()
-                        && h.engine_title_id == title
-                        && h.at >= since
-                        && same_indexer(h.indexer.as_deref())
-                        && compatible(h.download_id.as_deref())
-                        && h.release_guid.as_deref().is_none_or(|g| Some(g) == guid)
-                })
-            };
-            // Only a matching release identity may attach a client. Several history records can
-            // describe episodes in one grab. Distinct download ids make that association ambiguous.
-            let exact = |h: &&crate::engines::HistoryEntry| {
-                guid.is_some()
-                    && guid == h.release_guid.as_deref()
-                    && indexer.is_some()
-                    && h.indexer.as_deref().is_some_and(|v| same_indexer(Some(v)))
-            };
-            if let Some(h) = candidates().filter(exact).find(|h| h.download_id.is_some()) {
-                let one = candidates().filter(exact).all(|other| {
-                    matches!((&other.download_id, &h.download_id), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
-                });
-                return Ok(Confirmation::Done(
-                    json!({"history": h.id, "verified_download": if one {h.download_id.as_deref()} else {None}}),
-                ));
-            }
-            if let Some(h) = candidates().next() {
-                return Ok(Confirmation::Done(json!({"history": h.id})));
-            }
+        let list = records.as_deref().unwrap_or_default();
+        let history = || {
+            list.iter().filter(|h| {
+                h.source_title.as_deref().is_some_and(same)
+                    && title.is_some()
+                    && h.engine_title_id == title
+                    && h.at >= since
+                    && compatible(indexer, h.indexer.as_deref())
+                    && compatible(native, h.download_id.as_deref())
+                    && h.release_guid.as_deref().is_none_or(|g| Some(g) == guid)
+            })
+        };
+        let exact = || {
+            history().filter(|h| {
+                same_id(native, h.download_id.as_deref())
+                    || (guid.is_some()
+                        && h.release_guid.as_deref() == guid
+                        && same_id(indexer, h.indexer.as_deref()))
+            })
+        };
+        if let Some(h) = exact().next() {
+            // A native release identity proves the grab. A client identity also needs every
+            // matching record to name the same download.
+            let download = h
+                .download_id
+                .as_deref()
+                .filter(|id| exact().all(|other| same_id(Some(id), other.download_id.as_deref())));
+            return Ok(Confirmation::Done(
+                json!({"history":h.id,"verified_download":download}),
+            ));
         }
-        let mut candidates = queue.iter().filter(matches);
-        if let Some(q) = candidates.next() {
-            // Sonarr can list one season-pack download once per episode. With two different
-            // download identities, neither can be attributed to this ask.
-            if candidates.all(|other| {
-                matches!((&other.download_id, &q.download_id),
-                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
-            }) {
+
+        // A lone queue or history observation can confirm a grab. Multiple weak observations
+        // must refer to the same download across both sources (including Sonarr's season packs).
+        let mut ids = entries()
+            .map(|q| q.download_id.as_deref())
+            .chain(history().map(|h| h.download_id.as_deref()));
+        if let Some(first) = ids.next() {
+            if !ids.all(|other| same_id(first, other)) {
+                return Ok(Confirmation::Absent);
+            }
+            if let Some(q) = entries().next() {
                 return Ok(Confirmation::Done(
-                    json!({"queue": q.queue_id, "download": q.download_id}),
+                    json!({"queue":q.queue_id,"download":q.download_id}),
                 ));
+            }
+            if let Some(h) = history().next() {
+                return Ok(Confirmation::Done(json!({"history":h.id})));
             }
         }
         records.map_err(|e| e.to_string())?;

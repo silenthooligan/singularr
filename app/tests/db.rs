@@ -19307,10 +19307,58 @@ async fn a_grab_on_purpose_is_a_request_of_its_own() {
     assert_eq!(grabs(), 2, "nothing more was sent");
     // One key with `again`, then without it: two requests.
     let on_purpose_id = on_purpose["act_id"].as_i64().unwrap();
-    assert_eq!(
-        outbox.confirm(on_purpose_id, 1, 1).await.unwrap(),
-        "Confirmed"
-    );
+    let seen = chrono::Utc::now().to_rfc3339();
+    let history = |id, movie, hash: &str, guid: Option<&str>, indexer: &str| {
+        json!({"id":id, "movieId":movie, "sourceTitle":GRAB_NAME, "date":seen, "eventType":"grabbed",
+               "downloadId":hash, "data":{"indexer":indexer,"guid":guid}})
+    };
+    let source = "Torrenting (Prowlarr)";
+    let weak = |id, hash: &str| history(id, 500, hash, None, source);
+    let cases = [
+        (
+            "two history downloads",
+            vec![weak(1, "A"), weak(2, "B")],
+            vec![],
+            false,
+        ),
+        (
+            "queue and history disagree",
+            vec![weak(3, "B")],
+            vec![queue_record(77, 500, GRAB_NAME, "A")],
+            false,
+        ),
+        (
+            "known foreign identities",
+            vec![
+                history(4, 500, "A", Some("other-guid"), source),
+                history(5, 501, "A", Some(GRAB_GUID), source),
+                history(6, 500, "A", Some(GRAB_GUID), "Elsewhere"),
+            ],
+            vec![],
+            false,
+        ),
+        (
+            "one download across history",
+            vec![weak(7, "A"), weak(8, "a")],
+            vec![],
+            true,
+        ),
+    ];
+    for (i, (case, records, queue, expected)) in cases.into_iter().enumerate() {
+        recorded.answer(
+            Method::Get,
+            &format!("{RADARR}/api/v3/queue"),
+            200,
+            &queue_page(&queue),
+        );
+        recorded.answer(Method::Get, &format!("{RADARR}/api/v3/history?page=1&pageSize=100&sortKey=date&sortDirection=descending&eventType=1"), 200,
+            &json!({"page":1,"pageSize":100,"totalRecords":records.len(),"records":records}).to_string());
+        let outcome = outbox
+            .confirm(on_purpose_id, 1, (i + 1) as u32)
+            .await
+            .unwrap();
+        assert_eq!(outcome == "Confirmed", expected, "{case}: {outcome}");
+    }
     let keyed: [(&str, &str); 2] = [
         ("x-auth-request-email", "owner@example.com"),
         ("idempotency-key", "k-1"),
