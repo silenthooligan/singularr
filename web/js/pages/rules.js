@@ -9,7 +9,7 @@
   /* Tabs of an earlier version of this page are sections of More now. */
   const LEGACY = { traits: 'more', editions: 'more', protections: 'more', requests: 'more', retention: 'more', processing: 'more' };
   const ACTION = {
-    seeded: 'Started from the policy file', imported: 'Policy file imported', restored: 'Restored',
+    guide_import: 'TRaSH Guides added', seeded: 'Started from the policy file', imported: 'Policy file imported', restored: 'Restored',
     profile_saved: 'Quality profile saved', profile_deleted: 'Quality profile deleted', list_saved: 'List saved',
     list_deleted: 'List deleted', rule_saved: 'Advanced rule saved', rule_deleted: 'Advanced rule deleted', naming_saved: 'Naming saved',
   };
@@ -33,6 +33,8 @@
           const [p, l] = await Promise.all([MQ.api('/profiles'), MQ.api('/lists')]);
           if (p) { ctx.profiles = p; ctx.source = p.source || {}; ctx.editable = p.editable === true; }
           if (l) ctx.lists = l;
+          tabs.setCount('profiles', (ctx.profiles.profiles || []).length);
+          tabs.setCount('lists', (ctx.lists.lists || []).length);
           paintSource();
         },
       };
@@ -172,7 +174,7 @@
         profiles: () => MQ.profiles.draw(view, ctx),
         lists: () => MQ.lists.draw(view, ctx),
         naming: () => MQ.naming.draw(view, ctx),
-        guides: () => MQ.guides.draw(view),
+        guides: () => MQ.guides.draw(view, ctx),
         more: drawMore,
       };
       const show = tab => {

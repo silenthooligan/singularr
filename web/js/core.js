@@ -636,20 +636,15 @@
       const recorded = observed ? 'Recorded ' + observed : '';
       const via = !compact && providerNames[f.via] ? 'Via ' + providerNames[f.via] : '';
       const label = [`${source.label} ${value}`, votes, via, recorded].filter(Boolean).join(', ');
-      let content;
-      if (compact) {
-        content = html`<em data-src="${f.source}">${source.short || source.label}</em><b>${value}</b>`;
-      } else {
-        const mark = f.source === 'metacritic' ? html`<small class="mq-rating-name" aria-hidden="true">MC</small>`
-          : html`<svg class="mq-publisher-mark" data-publisher="${f.source}" aria-hidden="true" focusable="false"><use href="brand/publisher-marks.svg?v=seerr-18a90b4#${publisherMark(f)}"></use></svg>`;
-        const reading = [votes, via, recorded].filter(Boolean).join(' · ');
-        content = details ? html`${mark}<span class="mq-rating-publisher"><span>${source.label}</span>${reading ? html`<small>${reading}</small>` : ''}</span><b>${value}</b>`
-          : html`${mark}<b>${stripValue(f)}</b>`;
-      }
+      const mark = f.source === 'metacritic' ? html`<small class="mq-rating-name" aria-hidden="true">MC</small>`
+        : html`<svg class="mq-publisher-mark" data-src="${f.source}" data-publisher="${f.source}" aria-hidden="true" focusable="false"><use href="brand/publisher-marks.svg?v=seerr-18a90b4#${publisherMark(f)}"></use></svg>`;
+      const reading = [votes, via, recorded].filter(Boolean).join(' · ');
+      const content = details ? html`${mark}<span class="mq-rating-publisher"><span>${source.label}</span>${reading ? html`<small>${reading}</small>` : ''}</span><b>${value}</b>`
+        : html`${mark}<b>${stripValue(f)}</b>`;
       const url = !compact && publisherLink(f);
       return url ? html`<a class="mq-rating" href="${url}" aria-label="${label}" data-tip="${label}" target="_blank" rel="noopener noreferrer">${content}</a>`
         : mode === 'header' ? html`<span class="mq-rating" role="img" tabindex="0" aria-label="${label}" data-tip="${label}">${content}</span>`
-        : html`<span class="mq-rating" data-tip="${label}" title="${label}">${content}</span>`;
+        : html`<span class="mq-rating" aria-label="${label}" data-tip="${label}" title="${label}">${content}</span>`;
     });
     return html`<span class="mq-ratings mq-ratings--${mode}">${items}</span>`;
   }
@@ -1308,6 +1303,10 @@
       const inside = doc.referrer && new URL(doc.referrer, location.href).origin === location.origin;
       return start && !['home', 'index'].includes(start) && /^[a-z]+$/.test(start) && !inside ? start : null;
     };
+    // Request the workspace alongside identity on a fresh Movies visit. Only a verified
+    // live identity can use this response; the standard loader handles missing routes.
+    const earlyWorkspace = !kept && opts.id === 'movies' && MQ.face === 'workspace' && doc.body.dataset.source !== 'sample'
+      ? MQ.fetchJson('/workspace', { tries: 1 }).catch(() => null) : null;
     if (kept) {
       MQ.live = true;
       MQ.data('workspace.json').catch(() => null);
@@ -1348,6 +1347,10 @@
     }
     if (startPage()) { location.replace(MQ.to(startPage())); return; }
     let ws = {};
+    if (MQ.live && earlyWorkspace) {
+      const first = await earlyWorkspace;
+      if (Array.isArray(first?.libraries)) cache.set('workspace.json', Promise.resolve(first));
+    }
     try { ws = await MQ.data('workspace.json'); } catch (e) { console.warn(String(e)); if (MQ.live && kept) ws = kept; }
     if (MQ.live && Array.isArray(ws.libraries) && !MQ.sampled.has('workspace.json') && ws !== kept) store('mq:ws', JSON.stringify(ws));
     MQ.workspace = ws;

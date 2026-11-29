@@ -2298,6 +2298,27 @@ pub struct LibraryRow {
     pub media: Option<serde_json::Value>,
 }
 
+/// The small index used to draw a library before loading its file and policy data.
+#[derive(sqlx::FromRow)]
+pub struct PosterIndexRow {
+    pub tmdb_id: Option<i64>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub native: bool,
+}
+
+pub async fn poster_index(pool: &PgPool, kind: &str) -> Result<Vec<PosterIndexRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.tmdb_id, t.title, t.year, t.poster_url,
+            EXISTS(SELECT 1 FROM title_server s WHERE s.title_id = t.id AND s.native_holding) AS native
+         FROM titles t WHERE t.kind = $1 ORDER BY t.sort_title, t.id",
+    )
+    .bind(kind)
+    .fetch_all(pool)
+    .await
+}
+
 /// Every title of one kind, in one query: the library tables.
 pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, sqlx::Error> {
     sqlx::query_as::<_, LibraryRow>(

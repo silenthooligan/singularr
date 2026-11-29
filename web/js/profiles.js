@@ -30,7 +30,7 @@
       const ps = all.filter(p => (p.target?.kind || 'movie') === kind);
       return ps.length ? html`<section class="rl-block"><h2 class="rl-block-title">${KIND[kind]}</h2><div class="rl-cards">${ps.map(card)}</div></section>` : '';
     };
-    view.innerHTML = String(html`<div class="rl-toolbar"><span class="mq-spacer"></span>${ctx.editable
+    view.innerHTML = String(html`<div class="rl-toolbar"><span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
       ? html`<button type="button" class="mq-btn mq-btn--primary" data-new>${icon('plus', 'mq-icon--sm')}New profile</button>`
       : off('New profile', needs(ctx), { icon: 'plus', primary: true })}</div>
       ${all.length ? html`${block('movie')}${block('show')}` : MQ.empty('No quality profiles', '', 'rules')}`);
@@ -83,6 +83,7 @@
         <a class="mq-link rl-back" href="#">${icon('left', 'mq-icon--sm')}Quality profiles</a>
         <input class="mq-input rl-name" data-f="name" aria-label="Name" value="${draft.name}"${raw(editable ? '' : ' readonly')}>
         <span class="mq-spacer"></span>
+        ${editable ? html`<button type="button" class="mq-btn" data-guide-formats>Add guide formats</button>` : ''}
         <span class="rl-dirty" hidden>Unsaved changes</span>
         ${editable ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon" data-menu aria-label="More actions" data-tip="More actions">${icon('more')}</button>
           <button type="button" class="mq-btn" data-discard>Discard</button><button type="button" class="mq-btn mq-btn--primary" data-save>Save</button>`
@@ -148,19 +149,23 @@
     /* ---------------------------------------------------------- 1. target */
     function paintTarget() {
       const t = draft.target;
+      const fixedLadder = draft.scores?.ladder;
       const steps = t.sources || [];
       const acceptAt = steps.findIndex(s => s.includes(t.acceptFrom));
       const strip = html`<div class="rl-strip" role="list" aria-label="Sources, best first">${steps.map((step, i) => html`${i ? html`<button type="button" class="rl-join" data-join="${i}"${raw(ro)} data-tip="Rank together" aria-label="Rank ${srcLabel(steps[i - 1][0])} and ${srcLabel(step[0])} together">${icon('right', 'mq-icon--sm')}</button>` : ''}<span class="rl-step${i > acceptAt ? ' rl-step--below' : ''}" role="listitem">${step.map(s => html`<button type="button" class="rl-src" data-src="${s}"${raw(editable ? ' draggable="true"' : '')}${raw(ro)}>${srcLabel(s)}${s === t.stopAt ? html`<span class="rl-mark" data-tip="Stop at">${icon('flag', 'mq-icon--sm')}</span>` : ''}</button>`)}</span>`)}</div>`;
       const flat = steps.flat();
       const select = (f, value, none) => html`<select class="mq-select rl-sel" data-f="${f}"${raw(editable ? '' : ' disabled')}>${none ? html`<option value=""${raw(value ? '' : ' selected')}>${none}</option>` : ''}${flat.map(s => html`<option value="${s}"${raw(s === value ? ' selected' : '')}>${srcLabel(s)}</option>`)}</select>`;
       q('target').innerHTML = String(html`<div class="mq-panel-head"><h3>Target</h3></div><div class="mq-panel-body rl-qbody">
-        <div class="rl-row"><span class="rl-row-label">Kind</span><div class="rl-segs" data-seg="kind"></div><span class="rl-row-label rl-row-label--inline">Resolution</span><div class="rl-segs" data-seg="resolution"></div></div>
+        ${fixedLadder ? html`<div class="rl-row"><span class="rl-row-label">Quality ladder</span><ol aria-label="Qualities, best first">${fixedLadder.map(step => html`<li>${step.join(' / ')}</li>`)}</ol></div>
+        <div class="rl-row"><span class="rl-row-label">Stop at</span><span>${draft.scores.cutoffQuality || 'Top quality'}</span>
+        ${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-release-ladder>Customize quality ladder</button>` : ''}</div>` : html`<div class="rl-row"><span class="rl-row-label">Kind</span><div class="rl-segs" data-seg="kind"></div><span class="rl-row-label rl-row-label--inline">Resolution</span><div class="rl-segs" data-seg="resolution"></div></div>
         <div class="rl-row"><span class="rl-row-label">Sources</span>${strip}</div>
-        <div class="rl-row"><span class="rl-row-label">Accept from</span>${select('acceptFrom', t.acceptFrom)}<span class="rl-row-label rl-row-label--inline">Stop at</span>${select('stopAt', t.stopAt, 'Top of the strip')}</div>
+        <div class="rl-row"><span class="rl-row-label">Accept from</span>${select('acceptFrom', t.acceptFrom)}<span class="rl-row-label rl-row-label--inline">Stop at</span>${select('stopAt', t.stopAt, 'Top of the strip')}</div>`}
         <div class="rl-row"><span class="rl-row-label">Manager profiles</span><div class="rl-managers">${(draft.managerProfiles || []).map(m => html`<span class="mq-tag mono">${m}${editable ? html`<button type="button" class="rl-x" data-unmanage="${m}" aria-label="Remove ${m}">${icon('x', 'mq-icon--sm')}</button>` : ''}</span>`)}
           ${editable ? html`<input class="mq-input rl-add" data-manage placeholder="radarr:HD-1080p" aria-label="Add a manager profile" spellcheck="false">` : ''}</div></div>
       </div>`);
       const segs = { kind: [{ id: 'movie', label: 'Movies' }, { id: 'show', label: 'Shows' }], resolution: (opts.resolutions || ['720p', '1080p', '2160p']).map(r => ({ id: r, label: r })) };
+      if (fixedLadder) return;
       for (const [f, choices] of Object.entries(segs)) {
         const el = MQ.seg(choices, t[f], v => { t[f] = v; touch(); }, f === 'kind' ? 'Kind' : 'Resolution');
         if (!editable) $$('button', el).forEach(b => b.setAttribute('aria-disabled', 'true'));
@@ -250,7 +255,7 @@
       const a = s.minPerHour || 0; const b = s.maxPerHour;
       $('.rl-range-text', root).textContent = !a && b == null ? 'Any' : b == null ? `${a} GB and up` : `${a} to ${b} GB`;
       const t = draft.target;
-      $('.rl-until', root).textContent = t.stopAt ? `${srcLabel(t.stopAt)}${(draft.lists.ranked || []).some(x => x.stance === 'prefer') ? ', top list' : ''}` : 'Top of the strip';
+      $('.rl-until', root).textContent = draft.scores?.ladder ? (draft.scores.cutoffQuality || 'Top quality') : t.stopAt ? `${srcLabel(t.stopAt)}${(draft.lists.ranked || []).some(x => x.stance === 'prefer') ? ', top list' : ''}` : 'Top of the strip';
     }
 
     /* ---------------------------------------------------------- more, and the numbers */
@@ -259,7 +264,7 @@
       const rules = draft.more.rules || [];
       q('more').innerHTML = String(html`<summary class="mq-panel-head"><h3>More</h3><span class="muted">${MQ.plural((draft.more.release || []).concat(draft.more.editions || []).filter(p => p.stance !== 'allow').length, 'answer')}</span></summary>
         <div class="mq-panel-body rl-qbody">${row('release')}${row('editions')}
-        <div class="rl-row rl-row--top"><span class="rl-row-label">Advanced rules</span>${rules.length ? html`<ul class="rl-rules">${rules.map(p => { const r = ruleOf(p.key) || { name: p.key }; return html`<li><span class="rl-rule-name">${r.name}</span><div class="mq-seg rl-mini" role="group" aria-label="${r.name}">${STANCES.map(s => html`<button type="button" data-rule-stance="${p.key}:${s}" aria-pressed="${p.stance === s}"${raw(ro)}>${STANCE[s]}</button>`)}</div></li>`; })}</ul>` : html`<span class="muted">None</span>`}</div></div>`);
+        <div class="rl-row rl-row--top"><span class="rl-row-label">Advanced rules</span>${rules.length ? html`<ul class="rl-rules">${rules.map(p => { const r = ruleOf(p.key) || { name: p.key }; return html`<li><span class="rl-rule-name">${r.name}${p.points != null ? html`<small class="muted"> · ${fmt.num(p.points)} points</small>` : ''}</span><div class="mq-seg rl-mini" role="group" aria-label="${r.name}">${STANCES.map(s => html`<button type="button" data-rule-stance="${p.key}:${s}" aria-pressed="${p.stance === s}"${raw(ro)}>${STANCE[s]}</button>`)}</div></li>`; })}</ul>` : html`<span class="muted">None</span>`}</div></div>`);
       q('more').open = was;
     }
     function paintNumbers(compiled) {
@@ -316,6 +321,10 @@
 
     /* ---------------------------------------------------------- the person's actions */
     root.addEventListener('click', e => {
+      if (e.target.closest('[data-guide-formats]')) {
+        if (dirty) { MQ.toast('Save or discard your profile changes first.', 'info'); return; }
+        MQ.hash.set({tab:'guides', kind:'custom_format', app:draft.target.kind === 'show' ? 'sonarr' : 'radarr', destination:saved.id, profile:null}); return;
+      }
       const t = e.target;
       if (t.closest('.rl-back')) { e.preventDefault(); leave(); return; }
       if (!editable) return;
@@ -339,6 +348,10 @@
       }
       const un = t.closest('[data-unmanage]');
       if (un) { draft.managerProfiles = (draft.managerProfiles || []).filter(m => m !== un.dataset.unmanage); paintTarget(); touch(); return; }
+      if (t.closest('[data-release-ladder]')) {
+        delete draft.scores.ladder; delete draft.scores.cutoffQuality;
+        paintTarget(); paintNumbers(); touch(); return;
+      }
       if (t.closest('[data-unfix]')) {
         delete draft.scores?.minimum; delete draft.scores?.upgradeStep; delete draft.scores?.cutoff;
         Object.values(AT).flatMap(f => f(draft)).concat(draft.lists.ranked || [], draft.more.rules || []).forEach(p => delete p.points);
@@ -457,7 +470,56 @@
   }
 
   let open = null;
+  function reviewGuides({selected, a, k, revision, scoreSet, rules, onSaved}) {
+    const media = a === 'radarr' ? 'movie' : 'show';
+    const formats = k === 'custom_format';
+    const eligible = (rules.profiles.profiles || []).filter(p => p.target?.kind === media);
+    const requested = MQ.hash.get('destination');
+    const payload = { revision, app: a, kind: k, keys: selected.map(r => r.key), scoreSet };
+    const dialog = MQ.dialog({
+      title: formats ? 'Add guide formats' : 'Add guide quality profiles',
+      body: html`<div class="rl-form">${formats ? html`<label class="mq-field">Add to<select class="mq-select" data-destination>
+        <option value="">Reusable rules only</option>${eligible.map(p => html`<option value="${p.id}"${raw(p.id === requested ? ' selected' : '')}>${p.name}</option>`)}</select></label>` : ''}
+        <div data-report role="status" aria-live="polite"></div></div>`,
+      foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><span class="mq-spacer"></span>
+        <button type="button" class="mq-btn mq-btn--primary" data-apply disabled>Add to Singularr</button>`
+    });
+    const report = $('[data-report]', dialog.el), go = $('[data-apply]', dialog.el);
+    const dest = $('[data-destination]', dialog.el);
+    let version = null, serial = 0;
+    async function preview() {
+      const n = ++serial;
+      version = null; go.disabled = true; report.textContent = 'Checking selection…';
+      payload.profile = dest?.value || null;
+      const r = await MQ.send('POST', '/profiles/guide-import', payload);
+      if (n !== serial || !dialog.el.isConnected) return;
+      if (!r.ok) { report.textContent = r.data?.detail || 'Could not preview this selection.'; return; }
+      version = r.data.version;
+      report.innerHTML = String(html`<ul class="rl-guide-report">${r.data.items.map(item => html`<li><b>${item.name}</b><span>${!item.changed ? 'Already added' : formats ? (item.points == null ? 'Unscored' : `${item.points} points`) : MQ.plural(item.formats, 'format')}</span></li>`)}</ul>`);
+      go.disabled = !r.data.changed;
+      go.textContent = r.data.changed ? `Add ${MQ.plural(r.data.changed, formats ? 'format' : 'profile')}` : 'Already added';
+    }
+    dest?.addEventListener('change', preview);
+    go.addEventListener('click', async () => {
+      if (go.disabled || version === null) return;
+      go.disabled = true; if (dest) dest.disabled = true;
+      const r = await MQ.send('POST', '/profiles/guide-import', { ...payload, apply: true, policyVersion: version });
+      if (!r.ok) {
+        if (dest) dest.disabled = false;
+        report.textContent = r.data?.detail || 'Could not save the selection.';
+        const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'mq-btn'; retry.textContent = 'Review again';
+        retry.onclick = preview; report.append(' ', retry); return;
+      }
+      dialog.close(); await rules.reload();
+      MQ.toast(`Added ${MQ.plural(r.data.changed, formats ? 'guide format' : 'guide profile')}`, 'ok');
+      if (formats && payload.profile) MQ.hash.set({tab:'profiles', profile:payload.profile, destination:null});
+      else if (!formats) MQ.hash.set({tab:'profiles', profile:null, destination:null});
+      else onSaved();
+    });
+    preview();
+  }
   MQ.profiles = {
+    reviewGuides,
     /** Draws the cards, or the editor of the profile the address names (#profile=<id>). */
     async draw(view, ctx) {
       const id = MQ.hash.get('profile');

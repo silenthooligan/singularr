@@ -171,6 +171,18 @@ pub fn language(app: App, value: i64) -> Option<&'static str> {
     })
 }
 
+pub fn language_id(app: App, name: &str) -> Option<i64> {
+    let own = match app {
+        App::Radarr => RADARR_LANGUAGES,
+        App::Sonarr => SONARR_LANGUAGES,
+    };
+    LANGUAGES
+        .iter()
+        .chain(own)
+        .find(|(_, label)| label.eq_ignore_ascii_case(name))
+        .map(|(id, _)| *id)
+}
+
 /// Every table of an app by a word, for a test that walks them.
 #[cfg(test)]
 pub(crate) fn all(app: App) -> Vec<(&'static str, Vec<(i64, &'static str)>)> {

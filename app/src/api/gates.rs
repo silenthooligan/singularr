@@ -255,6 +255,12 @@ pub const GATES: &[Gate] = &[
         SETTINGS,
         Does::Change("access"),
     ),
+    gate_of(
+        "post",
+        "/profiles/guide-import",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
     gate_of("post", "/profiles", SETTINGS, Does::Change("profiles")),
     gate_of("put", "/profiles/{id}", SETTINGS, Does::Change("profiles")),
     gate_of(

@@ -41,6 +41,8 @@ pub enum PolicyError {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Condition {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<crate::guide::scoring::GuideMatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub any: Vec<Condition>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,6 +248,12 @@ impl Condition {
     /// Does the release match, and on what evidence. `None` means no match.
     pub fn matches(&self, r: &ParsedRelease, ctx: &EvalContext) -> Option<String> {
         let mut evidence: Vec<String> = Vec::new();
+        if let Some(guide) = &self.guide {
+            if !guide.matches(r, ctx) {
+                return None;
+            }
+            evidence.push("matches the imported TRaSH format".to_string());
+        }
         let media = ctx.media.as_ref();
         if !self.any.is_empty() {
             evidence.push(self.any.iter().find_map(|c| c.matches(r, ctx))?);
@@ -634,6 +642,14 @@ impl Policy {
 }
 
 fn check_patterns(trait_id: &str, c: &Condition) -> Result<(), PolicyError> {
+    if let Some(guide) = &c.guide {
+        guide
+            .validate()
+            .map_err(|message| PolicyError::BadPattern {
+                trait_id: trait_id.to_string(),
+                message,
+            })?;
+    }
     if let Some(p) = &c.name {
         RegexBuilder::new(p)
             .case_insensitive(true)

@@ -56,14 +56,20 @@ async fn library_answer(
     state: &AppState,
     headers: &HeaderMap,
     kind: TitleKind,
+    posters: bool,
 ) -> Result<Response, AppError> {
     let slot = match kind {
+        TitleKind::Movie if posters => &state.pages.movie_posters,
         TitleKind::Movie => &state.pages.movies,
         TitleKind::Show => &state.pages.shows,
     };
     let built = slot
         .get(|| async {
-            let table = library::table(&state.pool, kind, &state.policy.current().policy).await?;
+            let table = if posters {
+                library::poster_index(&state.pool, kind).await?
+            } else {
+                library::table(&state.pool, kind, &state.policy.current().policy).await?
+            };
             let body = serde_json::to_vec(&table)
                 .map_err(|e| AppError::Internal(format!("the table could not be written: {e}")))?;
             let digest = Sha256::digest(&body);
@@ -99,15 +105,23 @@ async fn library_answer(
         .into_response())
 }
 
+#[derive(serde::Deserialize)]
+struct MoviesQuery {
+    #[serde(default)]
+    posters: bool,
+}
+
 /// Every movie as one row of `{columns, rows}`: facts, state, profile, the lead file's
 /// quality, editions, files, size, score, plays. Cacheable: `ETag` and 30 seconds.
 #[utoipa::path(get, path = "/api/v1/library/movies", tag = "pages",
+    params(("posters" = Option<bool>, Query, description = "Return just title identity and cover art for initial browsing.")),
     responses((status = 200, body = LibraryTable), (status = 304, description = "The tag sent is current"), (status = 401, body = ProblemDoc)))]
 async fn library_movies(
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<MoviesQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    library_answer(&state, &headers, TitleKind::Movie).await
+    library_answer(&state, &headers, TitleKind::Movie, query.posters).await
 }
 
 /// Every show as one row of `{columns, rows}`: facts, status, seasons, episodes and what the
@@ -119,7 +133,7 @@ async fn library_shows(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    library_answer(&state, &headers, TitleKind::Show).await
+    library_answer(&state, &headers, TitleKind::Show, false).await
 }
 
 /// Activity's queue: every download the server tracks, with the managers' queue facts, the

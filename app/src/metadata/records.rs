@@ -678,7 +678,7 @@ fn videos(raw: &Value) -> Vec<Video> {
         .collect()
 }
 
-fn watch(raw: &Value, region: &str) -> Vec<WatchProvider> {
+fn watch(raw: &Value, region: &str) -> (Vec<WatchProvider>, Option<String>) {
     let Some(entry) = raw
         .get("watch/providers")
         .and_then(|w| w.get("results"))
@@ -689,7 +689,7 @@ fn watch(raw: &Value, region: &str) -> Vec<WatchProvider> {
                 .map(|(_, v)| v)
         })
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut out: Vec<WatchProvider> = Vec::new();
     for key in ["flatrate", "free", "ads"] {
@@ -704,7 +704,8 @@ fn watch(raw: &Value, region: &str) -> Vec<WatchProvider> {
             }
         }
     }
-    out
+    let link = text(entry, "link").filter(|s| s.starts_with("https://www.themoviedb.org/"));
+    (out, link)
 }
 
 /// A show's credits over all its seasons (`aggregate_credits`), when TMDB gave them; else the
@@ -977,6 +978,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
     let mut crew_list = crew(raw);
     let crew_total = crew_list.len();
     crew_list.truncate(CREW_MAX);
+    let (watch, watch_link) = watch(raw, region);
     TitleRecord {
         id: title_id(kind, tmdb),
         kind: kind.as_str().to_string(),
@@ -1013,6 +1015,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
             letterboxd: (kind == TitleKind::Movie)
                 .then(|| format!("https://letterboxd.com/tmdb/{tmdb}/")),
             homepage: text(raw, "homepage"),
+            watch: watch_link,
         },
         rich: true,
         state: None,
@@ -1053,7 +1056,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         collection,
         logo: logo(raw),
         videos: videos(raw),
-        watch: watch(raw, region),
+        watch,
         crew: crew_list,
         crew_total,
         cast: cast_list,

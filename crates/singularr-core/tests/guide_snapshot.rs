@@ -822,3 +822,135 @@ fn a_table_and_an_item_answer_with_the_revision_they_are_of() {
         );
     }
 }
+
+#[test]
+fn selected_guide_formats_and_profiles_become_executable_saved_policy() {
+    use singularr_core::{
+        guide::import::apply, policy::EvalContext, profile::Model, release::parse,
+    };
+    let guide = catalog();
+    let app = App::Radarr;
+    let keys: Vec<String> = ["AMZN", "ATVP"]
+        .into_iter()
+        .map(|name| {
+            guide
+                .of(Some(app), Kind::CustomFormat)
+                .find(|e| e.name == name)
+                .unwrap()
+                .key
+                .clone()
+        })
+        .collect();
+    let mut model = Model::default();
+    let target = singularr_core::profile::Profile::new("movies", "Movies", Default::default());
+    model.profiles.push(target);
+    apply(
+        &mut model,
+        &guide,
+        app,
+        Kind::CustomFormat,
+        &keys,
+        Some("movies"),
+        "default",
+    )
+    .unwrap();
+    assert_eq!(model.rules.len(), 2);
+    let saved = serde_json::to_vec(&model).unwrap();
+    let mut model: Model = serde_json::from_slice(&saved).unwrap();
+    let rule = model.rules.iter().find(|r| r.name == "AMZN").unwrap();
+    assert!(
+        rule.when
+            .matches(
+                &parse("A.Movie.2024.1080p.AMZN.WEB-DL-GROUP"),
+                &EvalContext::default()
+            )
+            .is_some()
+    );
+    assert!(
+        rule.when
+            .matches(
+                &parse("A.Movie.2024.1080p.NF.WEB-DL-GROUP"),
+                &EvalContext::default()
+            )
+            .is_none()
+    );
+    assert!(
+        apply(
+            &mut model,
+            &guide,
+            app,
+            Kind::CustomFormat,
+            &keys,
+            Some("movies"),
+            "default"
+        )
+        .unwrap()
+        .iter()
+        .all(|i| !i.changed)
+    );
+    let profiles = guide.profiles(app);
+    let selected = profiles
+        .iter()
+        .find(|e| e.name == "HD Bluray + WEB")
+        .unwrap();
+    let out = apply(
+        &mut model,
+        &guide,
+        app,
+        Kind::QualityProfile,
+        std::slice::from_ref(&selected.key),
+        None,
+        "default",
+    )
+    .unwrap();
+    assert!(out[0].changed && out[0].formats > 1);
+    let added = model.profiles.iter().find(|p| p.id == out[0].id).unwrap();
+    assert!(added.scores.ladder.as_ref().unwrap().len() > 1 && added.manager_profiles.is_empty());
+    assert!(selected.profile().unwrap().formats.iter().all(|(_, key)| {
+        added
+            .more
+            .rules
+            .iter()
+            .any(|p| p.key.ends_with(key) && p.points.is_some())
+    }));
+    let encoded = singularr_core::profile::export(&model, "guide test").unwrap();
+    assert!(encoded.contains("TRaSH Guides"));
+}
+
+#[test]
+fn catalog_imports_validate_every_definition_before_offering_a_save() {
+    use singularr_core::{
+        guide::{import::apply, scoring::GuideMatch},
+        profile::Model,
+    };
+    let guide = catalog();
+    for app in [App::Radarr, App::Sonarr] {
+        let mut formats = 0;
+        for entry in guide.of(Some(app), Kind::CustomFormat) {
+            let format = entry.format().unwrap();
+            match GuideMatch::from_format(app, format) {
+                Ok(_) => formats += 1,
+                Err(e) => assert!(e.contains("indexer flags"), "{}: {e}", format.name),
+            }
+        }
+        let mut profiles = 0;
+        for entry in guide.profiles(app) {
+            match apply(
+                &mut Model::default(),
+                &guide,
+                app,
+                Kind::QualityProfile,
+                std::slice::from_ref(&entry.key),
+                None,
+                "default",
+            ) {
+                Ok(_) => profiles += 1,
+                Err(e) => panic!("{}: {e}", entry.name),
+            }
+        }
+        println!(
+            "{}: {formats} executable formats and {profiles} quality profiles",
+            app.key()
+        );
+    }
+}

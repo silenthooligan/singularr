@@ -160,7 +160,7 @@
       lib && lib.monitored === false ? html`<span class="mq-badge mq-badge--line">Unmonitored</span>` : '',
     ];
     const play = lib?.plex?.url
-      ? html`<a class="mq-btn mq-btn--primary" href="${lib.plex.url}" target="_blank" rel="noopener noreferrer">${icon('play')}${plexOnly(t) ? 'Open in Plex' : 'Play'}</a>`
+      ? html`<a class="mq-btn mq-btn--primary" href="${lib.plex.url}" target="_blank" rel="noopener noreferrer">${icon('play')}Play on Plex</a>`
       : MQ.act('Play', { primary: true, icon: 'play', needs: 'server' });
     const actions = [
       have ? (plexOnly(t) && !lib?.plex?.url ? '' : play) : html`<button class="mq-btn mq-btn--primary" data-request>${icon('plus')}Request</button>`,
@@ -183,6 +183,7 @@
           MQ.join((t.genres || []).slice(0, 4), ', '),
           show ? fmt.cap(t.status) : '',
         ])}
+        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fmt.size(lib.size) : ''], ['Original language', fmt.lang(t.language)]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
         ${t.tagline ? html`<p class="mq-hero-tagline">${t.tagline}</p>` : ''}
         <div class="mq-hero-actions">${actions}</div>
       </div></div></div>`;
@@ -246,15 +247,19 @@
     return html`<section class="mq-panel mq-asset-record media-facts" aria-label="Asset metadata">
       ${scores ? html`<div class="mq-asset-ratings media-ratings">${scores}</div>` : ''}
       <dl>${facts.filter(([, v]) => String(v ?? '') !== '').map(([label, value]) => html`<div class="media-fact"><dt>${label}</dt><dd class="media-fact-value">${value}</dd></div>`)}</dl>
+      ${t.watch?.length ? html`<section class="mq-asset-watch" aria-label="Currently streaming on"><h3>Currently streaming on</h3>
+        <ul>${t.watch.map(w => html`<li>${w.logo ? html`<img src="${MQ.img(w.logo, 'w92')}" alt="" loading="lazy" width="40" height="40">` : ''}<span>${w.name}</span></li>`)}</ul>
+        <div class="mq-watch-credit"><small>Availability from JustWatch</small>${links.watch?.startsWith('https://www.themoviedb.org/') ? html`<a class="mq-link" href="${links.watch}" target="_blank" rel="noopener noreferrer">Watch options ${icon('external', 'mq-icon--sm')}</a>` : ''}</div>
+        </section>` : ''}
       ${external.length ? html`<nav class="mq-asset-links" aria-label="External title links">${external.map(([label, logo, url]) => html`<a href="${url}" aria-label="${label}" title="${label}" target="_blank" rel="noopener noreferrer"><img class="mq-service-${logo}" src="${artRoot}${logo}.svg" alt=""></a>`)}</nav>` : ''}
       </section>
-      ${t.watch?.length ? html`<div class="mq-asset-watch"><b>Streaming on</b><span class="mq-logos">${t.watch.slice(0, 8).map(w => w.logo ? html`<img src="${MQ.img(w.logo, 'w92')}" alt="${w.name}" title="${w.name}" loading="lazy">` : html`<span>${w.name}</span>`)}</span></div>` : ''}
+
       ${readings || homepage ? html`<details class="mq-title-rating-details"><summary>Rating sources</summary>${readings}${homepage ? html`<a class="mq-link" href="${homepage}" target="_blank" rel="noopener noreferrer">Official website</a>` : ''}</details>` : ''}`;
   }
   function overviewBand(t) {
     const people = keyPeople(t);
     const stars = (t.cast || []).slice(0, 6);
-    return band('overview', 'Asset details', html`<div class="mq-asset-layout"><aside>${detailsPanel(t)}</aside>
+    return band('overview', 'Asset details', html`<div class="mq-asset-layout"><aside>${t.collection?.id ? html`<a class="mq-collection mq-collection--title" href="${MQ.link(t.collection.id)}">${t.collection.backdrop || t.backdrop ? html`<img src="${MQ.img(t.collection.backdrop || t.backdrop, 'w500')}" alt="" loading="lazy">` : ''}<b>${t.collection.name}</b><span>View ${icon('right', 'mq-icon--sm')}</span></a>` : ''}${detailsPanel(t)}</aside>
       <div>
         <p class="mq-overview">${t.overview || 'No overview'}</p>
         ${people.length ? html`<dl class="mq-crewgrid">${people.map(([job, list]) => html`<div><dt>${job}</dt><dd>${MQ.join(list.slice(0, 3).map(p => html`<a href="${MQ.link(p.id)}">${p.name}</a>`), ', ')}</dd></div>`)}</dl>` : ''}
@@ -673,13 +678,11 @@
       <span class="mq-card-title">${v.name}</span><span class="mq-card-meta">${v.type}</span></a>`;
     return band('videos', 'Videos', track('videos', videos.map(card)), { count: videos.length, tools: videos.length > 4 ? trackNav('videos') : '' });
   }
-  function relatedBand(t, col) {
+  function relatedBand(t) {
     const rec = t.recommendations || []; const sim = t.similar || [];
-    if (!col && !rec.length && !sim.length) return '';
-    const have = col ? col.parts.filter(p => MQ.heldState(p.state)).length : 0;
+    if (!rec.length && !sim.length) return '';
     const block = (key, title, items) => (items.length ? html`<div class="mq-related"><div class="mq-related-head"><h3>${title}</h3>${trackNav(key)}</div>${track(key, items.map(c => MQ.card(c)))}</div>` : '');
     return band('related', 'Related', html`
-      ${col ? html`<a class="mq-collection" href="${MQ.link(col.id)}">${col.backdrop ? html`<img src="${MQ.img(col.backdrop, 'w780')}" alt="" loading="lazy">` : ''}<div><b>${col.name}</b><span class="muted">${have} of ${col.parts.length} in the library</span></div><span class="mq-btn">View collection</span></a>` : ''}
       ${block('rec', 'Recommended', rec)}${block('sim', 'Similar', sim)}`);
   }
 
@@ -785,9 +788,8 @@
         document.head.append(flags);
       }
       document.title = `${t.title} · ${MQ.workspace?.name || 'Singularr'}`;
-      const col = t.collection ? await MQ.collection(t.collection.id) : null;
       root.innerHTML = String(html`${hero(t)}<nav class="mq-secnav" id="secnav" aria-label="Sections"></nav>
-        ${show ? seasonsBand(t) : filesBand(t)}${overviewBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t, col)}${historyBand(t)}`);
+        ${show ? seasonsBand(t) : filesBand(t)}${overviewBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t)}${historyBand(t)}`);
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
       wireHistory(t, root);

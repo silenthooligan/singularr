@@ -70,6 +70,7 @@ fn canon(c: &Condition) -> Condition {
     let mut any: Vec<Condition> = c.any.iter().map(canon).collect();
     any.sort_by_key(|x| format!("{x:?}"));
     Condition {
+        guide: c.guide.clone(),
         any,
         not: c.not.as_ref().map(|n| Box::new(canon(n))),
         group: sorted(&c.group),

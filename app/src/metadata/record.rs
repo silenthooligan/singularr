@@ -98,6 +98,9 @@ pub struct Links {
     pub letterboxd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
+    /// Regional watch options returned by TMDB and JustWatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<String>,
 }
 
 /// Release dates (a movie: `theatrical`, `digital`, `physical`) or air dates (a show:
