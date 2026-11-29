@@ -146,7 +146,7 @@ pub fn signin(message: Option<&str>) -> String {
 <p>Sign in with your Plex account to request movies and shows from this library.</p>
 {note}
 <form method="post" action="/signin"><button class="rq-button" type="submit">Sign in with Plex</button></form>
-<p class="rq-facts">Plex opens to confirm it is you, then sends you back here. Singularr keeps your Plex name and id, never your Plex password or token.</p>"#
+<p class="rq-facts">Plex confirms your identity and sends you back here. Singularr uses your Plex account ID to check access and find your requests.</p>"#
         ),
     )
 }
