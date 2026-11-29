@@ -734,9 +734,7 @@ impl std::ops::Deref for StatsAccess<'_> {
 
 impl<'a> StatsAccess<'a> {
     fn for_query(state: &'a AppState, caller: &Caller, query: &StatsQuery) -> AppResult<Self> {
-        let owner = caller
-            .owner_only("Viewer network addresses and locations")
-            .is_ok();
+        let owner = viewer_network_owner(caller);
         if !owner
             && (query.address.is_some()
                 || query.sort.as_deref().and_then(|s| SortKey::of(s.trim()))
@@ -933,8 +931,16 @@ fn delivery(p: &Play) -> PlayDelivery {
     }
 }
 
-fn network(local: Option<bool>) -> Option<String> {
-    local.map(|l| if l { "home" } else { "outside" }.to_string())
+pub(super) fn viewer_network_owner(caller: &Caller) -> bool {
+    caller
+        .owner_only("Viewer network addresses and locations")
+        .is_ok()
+}
+
+pub(super) fn network(local: Option<bool>, visible: bool) -> Option<String> {
+    local
+        .filter(|_| visible)
+        .map(|l| if l { "home" } else { "outside" }.to_string())
 }
 
 fn play_view(state: &StatsAccess<'_>, cards: &Cards, p: &Play) -> PlayView {
@@ -978,11 +984,7 @@ fn play_view(state: &StatsAccess<'_>, cards: &Cards, p: &Play) -> PlayView {
         product: r.product.clone(),
         product_version: r.product_version.clone(),
         device_id: r.device_id.clone(),
-        network: if state.addresses {
-            network(r.local)
-        } else {
-            None
-        },
+        network: network(r.local, state.addresses),
         location: locate(state, r.address.as_deref()),
         address: shown(state, r.address.as_deref()),
         secure: r.secure,

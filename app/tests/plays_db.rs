@@ -381,6 +381,63 @@ fn session(state: &str, offset: i64) -> String {
 }
 
 #[tokio::test]
+async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network() {
+    let Some(t) = TestDb::new("plays_session_privacy").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        &session("playing", 60),
+    );
+    let journal = Journal::new();
+    let app = app(&t.pool, &journal, &recorded);
+    let key = auth::create_key(
+        &t.pool,
+        &journal,
+        &Caller::Owner {
+            email: OWNER.1.into(),
+        },
+        &NewApiKey {
+            name: "full operator".into(),
+            grants: Area::EACH.into_iter().map(Grant::whole).collect(),
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    let path = "/api/v1/server/sessions";
+    let (status, delegated) = get(
+        &app,
+        path,
+        &[("authorization", &format!("Bearer {}", key.secret))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner = owner_get(&app, path).await;
+    assert_eq!(owner["sessions"][0]["network"], "outside");
+    assert_eq!(
+        delegated["sessions"][0]["title"],
+        owner["sessions"][0]["title"]
+    );
+    assert_eq!(delegated["sessions"][0]["bandwidth"], 20000);
+    assert!(delegated["sessions"][0]["network"].is_null());
+    let (status, saved) = owner_send(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        json!({"values": {"jobs.plays.keepAddresses": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let hidden = owner_get(&app, path).await;
+    assert_eq!(hidden["sessions"][0]["bandwidth"], 20000);
+    assert!(hidden["sessions"][0]["network"].is_null());
+}
+
+#[tokio::test]
 async fn a_session_is_one_play_from_start_through_a_pause_to_its_end() {
     let Some(t) = TestDb::new("plays_live").await else {
         return;

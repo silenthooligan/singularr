@@ -8,8 +8,9 @@
 
 use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
-use super::stats::{PlayDelivery, session_delivery};
+use super::stats::{PlayDelivery, network, session_delivery, viewer_network_owner};
 use crate::catalog::store as catalog_store;
+use crate::core::auth::Caller;
 use crate::core::error::AppError;
 use crate::core::outbound::encode_component;
 use crate::core::schema::ProblemDoc;
@@ -527,7 +528,7 @@ async fn photo(
 /// answer while another does plays nothing as far as the answer knows.
 #[utoipa::path(get, path = "/api/v1/server/sessions", tag = "server",
     responses((status = 200, body = Sessions), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn sessions(State(state): State<AppState>) -> ApiResult<Sessions> {
+async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Sessions> {
     if state.engines.media_servers.is_empty() {
         return Ok(Json(Sessions {
             configured: false,
@@ -546,6 +547,8 @@ async fn sessions(State(state): State<AppState>) -> ApiResult<Sessions> {
     if let Some(e) = failed.filter(|_| asked.iter().all(Result::is_err)) {
         return Err(AppError::Upstream(e.to_string()));
     }
+    let show_network =
+        viewer_network_owner(&caller) && crate::plays::service::keep_addresses(&state.settings);
     let list: Vec<ServerSession> = asked
         .into_iter()
         .flat_map(Result::unwrap_or_default)
@@ -557,9 +560,7 @@ async fn sessions(State(state): State<AppState>) -> ApiResult<Sessions> {
             .map(|s| Session {
                 delivery: session_delivery(&s.delivery, &s.decision),
                 bandwidth: s.bandwidth,
-                network: s
-                    .local
-                    .map(|l| if l { "home" } else { "outside" }.to_string()),
+                network: network(s.local, show_network),
                 platform: s.platform,
                 product: s.product,
                 kind: s.kind,
