@@ -325,6 +325,28 @@ fn secrets_are_never_sent() {
 }
 
 #[test]
+fn native_folder_settings_show_the_mounted_paths_to_an_administrator() {
+    let s = settings(&[
+        ("SINGULARR_NATIVE_MOVIE_ROOT", "/library/movies"),
+        ("SINGULARR_NATIVE_SHOW_ROOT", "/library/shows"),
+        ("SINGULARR_NATIVE_DOWNLOAD_ROOT", "/downloads/complete"),
+    ]);
+    let admin = s.view(&owner());
+    let restricted = s.view(&reader());
+    for (key, path) in [
+        ("libraries.nativeMovieRoot", "/library/movies"),
+        ("libraries.nativeShowRoot", "/library/shows"),
+        ("libraries.nativeDownloadRoot", "/downloads/complete"),
+    ] {
+        let field = find(&admin, key);
+        assert_eq!(field.value, Some(json!(path)));
+        assert!(!field.editable);
+        let hidden = find(&restricted, key);
+        assert!(hidden.withheld && hidden.value == Some(Value::Null));
+    }
+}
+
+#[test]
 fn private_values_need_the_settings_scope() {
     let s = settings(&[]);
     let owners = find(&s.view(&owner()), "people.ownerEmails").clone();

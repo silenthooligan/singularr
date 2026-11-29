@@ -454,11 +454,36 @@ impl ManagerCommand {
     }
 }
 
+/// Storage facts reported by a connector in its own filesystem namespace.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReportedFolder {
+    pub path: Option<String>,
+    pub accessible: Option<bool>,
+    pub available_bytes: Option<u64>,
+}
+
+/// A manager's configured translation for paths supplied by one download host.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadPathMapping {
+    pub host: String,
+    pub remote_path: String,
+    pub local_path: String,
+}
+
 /// A manager (Radarr, Sonarr): titles, files, queue, grab history, its own parser for the
 /// shadow comparison; its interactive search, its manual import offer; and the acts its
 /// adapter declares ([`LibraryEngine::act`]), which pass only with write access.
 #[async_trait]
 pub trait LibraryEngine: Send + Sync {
+    /// Configured roots, with access and free space as seen by the manager.
+    async fn storage_roots(&self) -> Result<Vec<ReportedFolder>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// Configured remote-to-local translations. These do not attest that the files match.
+    async fn download_path_mappings(&self) -> Result<Vec<DownloadPathMapping>, EngineError> {
+        Ok(Vec::new())
+    }
     fn engine(&self) -> &EngineRef;
     async fn status(&self) -> Result<EngineInfo, EngineError>;
     /// Every title, with tags and profiles resolved to names and the lane mapped.
@@ -730,6 +755,10 @@ impl From<Vec<ClientDownload>> for ClientListing {
 /// sends ([`crate::http::Calls`]), every one a read, and no action.
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
+    /// Default completed-download folder and space, where the service exposes them.
+    async fn download_folder(&self) -> Result<ReportedFolder, EngineError> {
+        Ok(ReportedFolder::default())
+    }
     /// The integration id.
     fn id(&self) -> &str;
     /// The integration type: `qbittorrent`, `transmission`, `deluge`, `sabnzbd`, `nzbget`.

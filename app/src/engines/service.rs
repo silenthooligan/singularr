@@ -906,6 +906,8 @@ mod tests {
             // The guide catalog's two hosts are held to GETs of their own too.
             if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
+            } else if rule.label == "qbittorrent" {
+                assert_eq!(rule.gets.len(), 3, "{origin}");
             } else if rule.label == guides::LABEL {
                 assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
@@ -1625,7 +1627,7 @@ mod tests {
                 "{label} has nothing to switch"
             );
         }
-        // The qBittorrent rule is the one it always was: the sign-in, and every GET.
+        // The qBittorrent adapter signs in, reads torrents, and reads its default storage.
         let q = rule("http://10.0.0.62:8080");
         assert_eq!(
             q.reads
@@ -1634,9 +1636,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(Method::Post, "/api/v2/auth/login", false)]
         );
-        assert!(q.gets.is_empty() && !q.no_get);
+        assert!(!q.no_get);
+        assert_eq!(
+            q.gets.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
+            vec![
+                "/api/v2/torrents/info",
+                "/api/v2/app/defaultSavePath",
+                "/api/v2/sync/maindata"
+            ]
+        );
         assert!(rule("http://10.0.0.63:6789").no_get);
-        assert_eq!(rule("http://10.0.0.63:8080").gets.len(), 1);
+        assert_eq!(rule("http://10.0.0.63:8080").gets.len(), 2);
         let out = Outbound::new(allow, Duration::from_secs(5)).unwrap();
         let set = EngineSet::from_config(&config, &out);
         let ids: Vec<(&str, &str)> = set

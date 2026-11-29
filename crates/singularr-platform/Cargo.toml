@@ -44,6 +44,9 @@ rustls-native-certs = "0.8"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [features]
 # What only tests use: `Settings::remember` and `Running::abort`. The app's dev-dependencies and the
 # gate's step of the platform's own tests enable it.

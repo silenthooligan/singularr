@@ -473,6 +473,36 @@ pub struct MovieFoldersConfig {
     pub interval: Duration,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeStorageRoots {
+    pub movies: Option<String>,
+    pub shows: Option<String>,
+    pub downloads: Option<String>,
+}
+
+/// A local container directory, never a network URL or an authority with credentials.
+pub(super) fn storage_path(value: &str) -> bool {
+    value.starts_with('/')
+        && !value.starts_with("//")
+        && !value.contains("://")
+        && value.split('/').any(|part| !part.is_empty())
+        && !value.split('/').any(|part| matches!(part, "." | ".."))
+        && !value.chars().any(char::is_control)
+}
+
+fn native_root(env: &dyn Env, key: &'static str) -> Result<Option<String>, ConfigError> {
+    let Some(value) = set(env, key) else {
+        return Ok(None);
+    };
+    if !storage_path(&value) {
+        return Err(ConfigError::Invalid(
+            key,
+            "use an absolute folder path inside the workspace container".into(),
+        ));
+    }
+    Ok(Some(value.trim_end_matches('/').to_owned()))
+}
+
 /// How often each engine is asked. The engines are shared production services, so the
 /// defaults are slow on purpose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,6 +689,8 @@ pub struct Config {
     pub music: FolderConfig,
     pub home_movies: FolderConfig,
     pub movie_folders: MovieFoldersConfig,
+    /// Explicit import folders in the workspace's own mount namespace.
+    pub native_storage: NativeStorageRoots,
     pub tmdb_token: Option<String>,
     pub tvdb_key: Option<String>,
     /// The two-letter region for release dates, ratings and where to watch
@@ -1743,6 +1775,11 @@ impl Config {
             music,
             home_movies,
             movie_folders,
+            native_storage: NativeStorageRoots {
+                movies: native_root(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
+                shows: native_root(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
+                downloads: native_root(env, "SINGULARR_NATIVE_DOWNLOAD_ROOT")?,
+            },
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
             watch_region: watch_region(env),
@@ -2203,6 +2240,28 @@ mod tests {
             parsed.integration("radarr-4k").unwrap().kind,
             IntegrationType::Radarr
         );
+    }
+
+    #[test]
+    fn native_storage_assignments_are_explicit_container_paths() {
+        let mut env = BTreeMap::from([("DATABASE_URL", "postgres://singularr@db/singularr")]);
+        assert_eq!(Config::from(&env).unwrap().native_storage.movies, None);
+        env.insert("SINGULARR_NATIVE_MOVIE_ROOT", "/library/movies/");
+        assert_eq!(
+            Config::from(&env).unwrap().native_storage.movies.as_deref(),
+            Some("/library/movies")
+        );
+        for invalid in [
+            "/",
+            "downloads",
+            "/downloads/../secrets",
+            "/dir/./file",
+            "//account@server/media",
+            "/scheme://host/media",
+        ] {
+            env.insert("SINGULARR_NATIVE_DOWNLOAD_ROOT", invalid);
+            assert!(Config::from(&env).is_err());
+        }
     }
 
     #[test]

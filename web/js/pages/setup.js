@@ -217,7 +217,8 @@
         const all = integrations();
         const name = id => all.find(i => i.id === id)?.name || id;
         const g = groupOf('libraries', 'new');
-        body.innerHTML = String(html`<div data-libs></div>${g ? group(g, {}) : ''}`);
+        body.innerHTML = String(html`<div data-libs></div>${g ? group(g, {}) : ''}${MQ.storageCheck.available() ? html`<div data-storage></div>` : ''}`);
+        if (MQ.storageCheck.available()) MQ.storageCheck.mount($('[data-storage]', body));
         MQ.table($('[data-libs]', body), {
           id: 'su-libs', rows: libraryRows, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false,
           empty: { title: 'No libraries', text: '', icon: 'layers' },

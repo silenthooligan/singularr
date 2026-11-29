@@ -76,6 +76,19 @@ def exercise(phase):
         assert f"Confirm {code}" not in page(picker_path, "OTHER_VIEWER")[1]
         return
     if phase == "submit":
+        storage = owner("/storage/preflight?requiredBytes=1073741824")
+        assert storage["managementPath"] == "connected" and storage["requiredBytes"] == 1073741824
+        target = next(r for r in storage["rows"] if r["purpose"] == "library" and r["path"] == "/library")
+        assert "sonarr" in target["observer"].lower() and target["availableBytes"] == 536870912
+        assert target["status"] == "blocked" and target["nextAction"]
+        routes = [r for r in storage["rows"] if r["purpose"] == "downloads" and r["observer"] == target["observer"]]
+        if VIEWER_SEASON == 0:
+            mapped = next(r for r in routes if r["path"] == "/downloads")
+            assert mapped["mappingAssessment"] == "unresolvedClient" and mapped["status"] == "unknown"
+            assert mapped["nextAction"] and "fixture-downloader" not in json.dumps(mapped)
+        else:
+            assert any(r["path"] is None and r["status"] == "unknown" and r["nextAction"]
+                       and r["mappingAssessment"] is None for r in routes), routes
         url, pick = page(picker_path)
         assert url == picker_path and 'value="1"' in pick and "Episode 1" in pick, "Missing the viewer episode picker"
         show = page("/show/42")[1]

@@ -1,15 +1,7 @@
 //! The SABnzbd adapter (its API), read-only, behind [`DownloadClient`].
 //!
-//! Two calls, both a GET of `/api`: `mode=queue` (every job waiting or downloading) and
-//! `mode=history` with a limit (the newest jobs that finished downloading: being verified,
-//! unpacked or moved, completed or failed). The managers import from the history. A job is
-//! followed from the queue into it, over the window of
-//! [`HISTORY_DAYS`](super::clients::HISTORY_DAYS) days. A job still fetching its NZB is left
-//! out. It holds no download yet. Its name is the link it is fetched from.
-//!
-//! SABnzbd takes its commands as GETs of the same path. A key beside `mode` turns a read into a
-//! change (`mode=queue&name=delete`). Its host takes the two reads alone, each with no key but
-//! `output`, `apikey` and `limit` ([`calls`]).
+//! The adapter reads the queue, recent history and the configured completed folder from
+//! the shared API path. The outbound policy limits the query keys for each mode.
 //!
 //! The key travels in the query string, as SABnzbd wants it. It never reaches a log line or an
 //! error. `core::outbound` logs the path without the query. Every error this adapter returns
@@ -35,15 +27,24 @@ pub const HISTORY_LIMIT: u32 = 100;
 /// What Singularr can do to SABnzbd beyond reading it: nothing.
 pub const ACTIONS: &[Action] = &[];
 
-/// The calls SABnzbd is sent: GETs of its API with `mode` `queue` or `history`, and no key
-/// beside `mode` but the answer's format, the key and the limit. No other GET passes.
+/// Restrict GETs to the fields used by each read mode.
 pub fn calls() -> Calls {
-    Calls::default().get_only(
-        API_PATH,
-        "mode",
-        &["queue", "history"],
-        &["output", "apikey", "limit"],
-    )
+    Calls::default()
+        .get_only(
+            API_PATH,
+            "mode",
+            &["queue", "history"],
+            &["output", "apikey", "limit"],
+        )
+        .get_exact(
+            API_PATH,
+            &[
+                ("mode", "get_config"),
+                ("section", "misc"),
+                ("keyword", "complete_dir"),
+            ],
+            &["output", "apikey"],
+        )
 }
 
 pub struct Sabnzbd {
@@ -320,6 +321,20 @@ impl DownloadClient for Sabnzbd {
         Protocol::Usenet
     }
 
+    async fn download_folder(&self) -> Result<super::ReportedFolder, EngineError> {
+        // get_config selects a single option's stored value. fullstatus resolves (and may
+        // create) its directory as a side effect, so it cannot supply space for a preflight.
+        let reply = self
+            .get("get_config", "&section=misc&keyword=complete_dir")
+            .await?;
+        Ok(super::ReportedFolder {
+            path: reply["config"]["misc"]["complete_dir"]
+                .as_str()
+                .map(str::to_owned),
+            ..Default::default()
+        })
+    }
+
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
         Ok(self.listing().await?.downloads)
     }
@@ -382,6 +397,33 @@ mod tests {
             Sabnzbd::new(&config, Outbound::with_transport(allow(), recorded)).unwrap();
         client.now = captured;
         client
+    }
+
+    #[tokio::test]
+    async fn completed_directory_reads_only_the_stored_option_without_resolving_it() {
+        for path in ["/data/done", "Downloads/complete"] {
+            let records = Recorded::new();
+            let reply = serde_json::json!({"config":{"misc":{"complete_dir":path}}});
+            records.answer(Method::Get, "mode=get_config", 200, &reply.to_string());
+            let result = client(records.clone()).download_folder().await.unwrap();
+            assert_eq!(result.path.as_deref(), Some(path));
+            assert_eq!(result.available_bytes, None);
+            assert_eq!(records.seen.lock().unwrap().len(), 1);
+            for params in [
+                "mode=fullstatus",
+                "mode=get_config",
+                "mode=get_config&section=misc",
+                "mode=get_config&section=servers&keyword=complete_dir",
+                "mode=get_config&section=misc&keyword=complete_dir&keyword=api_key",
+                "mode=get_config&section=misc&keyword=api_key",
+            ] {
+                assert!(
+                    allow()
+                        .check(Method::Get, &format!("{BASE}/api?{params}"))
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -576,10 +618,9 @@ mod tests {
         );
     }
 
-    /// Only the queue and the history pass, each with the keys it is sent with; a delete, a
-    /// pause or any other command is refused, as is any other GET.
+    /// Queue and history accept only their read parameters.
     #[test]
-    fn the_api_passes_with_its_two_reads_alone() {
+    fn the_api_refuses_commands_disguised_as_reads() {
         let a = allow();
         let at = |q: &str| format!("{BASE}{API_PATH}?{q}&apikey={KEY}");
         assert!(a.check(Method::Get, &at("mode=queue&output=json")).is_ok());

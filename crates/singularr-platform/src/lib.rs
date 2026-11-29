@@ -52,4 +52,5 @@ pub mod outbox;
 pub mod runtime;
 pub mod settings;
 pub mod smtp;
+pub mod storage;
 pub mod store;

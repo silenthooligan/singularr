@@ -29,6 +29,8 @@ Singularr is a self-hosted media manager for Plex. On the development build, an 
 | What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
 | Where the work happens | Singularr owns scoring and viewer access. Owners grant access to individual Plex accounts. Native acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
 
+On the development build, open **Setup → Libraries** or **Activity → Storage** to check an import destination. Each observation names the service that supplied it. Enter the expected file size to see whether a folder has enough space.
+
 Start with the [standard install](#install). [Configuration](docs/configuration.md#management-path) explains how to select a path, keep an existing stack or require a manager-free deployment.
 
 ## Status

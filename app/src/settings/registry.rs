@@ -326,6 +326,36 @@ pub static SECTIONS: &[Section] = &[
                 help: "",
                 fields: &[
                     Field::new(
+                        "libraries.nativeMovieRoot",
+                        "Movie import folder",
+                        Kind::Path,
+                        "Mounted destination for native movie imports",
+                    )
+                    .env(&["SINGULARR_NATIVE_MOVIE_ROOT"])
+                    .read(|c| opt(&c.native_storage.movies))
+                    .private()
+                    .restart(),
+                    Field::new(
+                        "libraries.nativeShowRoot",
+                        "Show import folder",
+                        Kind::Path,
+                        "Mounted destination for native episode imports",
+                    )
+                    .env(&["SINGULARR_NATIVE_SHOW_ROOT"])
+                    .read(|c| opt(&c.native_storage.shows))
+                    .private()
+                    .restart(),
+                    Field::new(
+                        "libraries.nativeDownloadRoot",
+                        "Completed downloads folder",
+                        Kind::Path,
+                        "Mounted source of completed downloads for native imports",
+                    )
+                    .env(&["SINGULARR_NATIVE_DOWNLOAD_ROOT"])
+                    .read(|c| opt(&c.native_storage.downloads))
+                    .private()
+                    .restart(),
+                    Field::new(
                         "libraries.musicRoot",
                         "Music folder",
                         Kind::Path,
