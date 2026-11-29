@@ -591,15 +591,21 @@
       q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
 
       let tab = null;
-      tabs = MQ.tabs.mount($('#tabs', root), [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: people.length }], next => {
+      const sections = [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: people.length }];
+      if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
+      tabs = MQ.tabs.mount($('#tabs', root), sections, next => {
         MQ.drawer.current?.close();
         tab = next;
-        $('[data-intake-pages]', root).hidden = next === 'people' || kindNow() === 'movie';
-        $('#qbox', root).hidden = next === 'people';
-        $('#kind', root).hidden = next === 'people';
-        /* The sidebar marks one place: a kind belongs to the requests tab, people to their own. */
-        if (next === 'people' && MQ.hash.get('kind')) MQ.hash.set({ kind: null });
-        if (next === 'people') { drawRequests.pick = null; drawPeople(view); checkWho(); } else { drawRequests(view, $('#kind', root)); checkId(); }
+        $('[data-intake-pages]', root).hidden = next !== 'requests' || kindNow() === 'movie';
+        $('#qbox', root).hidden = next !== 'requests';
+        $('#kind', root).hidden = next !== 'requests';
+        if (next === 'requests') { drawRequests(view, $('#kind', root)); checkId(); return; }
+        view.onclick = null;
+        drawRequests.pick = null;
+        if (MQ.hash.get('kind')) MQ.hash.set({ kind: null });
+        if (next === 'viewers') { MQ.portalViewers(view); return; }
+        drawPeople(view);
+        checkWho();
       });
       addEventListener('mq:hash', () => {
         if (tab === 'requests') {

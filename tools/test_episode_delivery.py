@@ -57,6 +57,12 @@ def exercise(phase):
     eventually("workspace readiness", lambda: ready("workspace"))
     if phase == "owner-ready":
         return
+    if phase == "grant-viewers":
+        for account in (11, 12):
+            viewer = owner(f"/requests/viewers/{account}", "PUT",
+                           {"allowed": True, "displayName": f"Fixture viewer {account}"})
+            assert viewer["allowed"] and viewer["plexAccountId"] == str(account)
+        return
     eventually("restricted portal readiness", lambda: ready("portal"))
     if phase == "seed-legacy":
         location, _ = page("/show/42/request", "OTHER_VIEWER", {"seasons": VIEWER_SEASON, "episode": 1, "episode_id": 81})
@@ -135,7 +141,8 @@ def exercise(phase):
         result = owner(request + "/verify", "POST")
         assert result["state"] == "available" and owner(request + "/verify", "POST")["state"] == "available"
         url, receipt = page("/requests")
-        assert url == "/requests" and "Fixture series" in receipt and "Available" in receipt
+        assert url == "/requests", f"Viewer was redirected after the workspace restart: {url}"
+        assert "Fixture series" in receipt and "Available" in receipt
         assert "Fixture series" not in page("/requests", "OTHER_VIEWER")[1]
         assert RECEIPT.read_text().splitlines() == ["import"], "Duplicate manager command"
         assert file_hash(DEST) == file_hash(SOURCE) == os.environ["SOURCE_SHA256"]
@@ -143,22 +150,25 @@ def exercise(phase):
         assert list(DEST.parent.iterdir()) == [DEST], "A neighboring episode entered the library"
 
 
-def certificates(folder):
+def certificates(folder, hosts=("api.themoviedb.org",)):
     ca_key, ca, key, csr, leaf, extensions = (folder / fn for fn in (
         "ca.key", "ca.crt", "service.key", "service.csr", "service.crt", "extensions"))
     def openssl(*args):
         subprocess.run(["openssl", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", ca_key, "-out", ca,
-            "-subj", "/CN=Singularr episode test CA", "-addext", "basicConstraints=critical,CA:TRUE")
+            "-subj", "/CN=Singularr episode test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr,
             "-subj", "/CN=api.themoviedb.org")
-    extensions.write_text("basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:api.themoviedb.org\nextendedKeyUsage=serverAuth\n")
+    names = ",".join("DNS:" + host for host in hosts)
+    extensions.write_text(f"basicConstraints=critical,CA:FALSE\nsubjectAltName={names}\n"
+                          "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
     openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-days", "2",
             "-out", leaf, "-extfile", extensions)
     return ca, leaf, key
 
 
-def run(image, asset, folder, viewer_season=1):
+def run(image, asset, folder, viewer_season=1, native_viewers=False):
     label = "singularr-episode-" + secrets.token_hex(6)
     pg, app, portal, services, volume = (label + s for s in ("-db", "-app", "-portal", "-services", "-data"))
     credentials = {key: secrets.token_hex(32) for key in (
@@ -174,16 +184,17 @@ def run(image, asset, folder, viewer_season=1):
         return p.stdout.strip()
     def env(mapping):
         return [arg for name, value in mapping.items() for arg in ("-e", f"{name}={value}")]
-    ca, leaf, key = certificates(folder)
-    if asset is None:
+    hosts = ("api.themoviedb.org", "plex.tv") if native_viewers else ("api.themoviedb.org",)
+    ca, leaf, key = certificates(folder, hosts)
+    if asset is None and not native_viewers:
         asset = folder / "source.mkv"
         with asset.open("wb") as output:
             subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/ffmpeg",
                             image, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=8",
                             "-t", "1", "-c:v", "mpeg4", "-f", "matroska", "pipe:1"], check=True, stdout=output)
-    if not asset.is_file() or asset.stat().st_size <= 0:
+    if asset is not None and (not asset.is_file() or asset.stat().st_size <= 0):
         raise ValueError("The test needs a nonempty source file")
-    digest = file_hash(asset)
+    digest = file_hash(asset) if asset else ""
     docker("network", "create", "--internal", label)
     try:
         password = credentials["POSTGRES_PASSWORD"]
@@ -192,36 +203,44 @@ def run(image, asset, folder, viewer_season=1):
                "-e", "POSTGRES_USER=singularr", "-e", "POSTGRES_DB=singularr", "-e", "POSTGRES_PASSWORD=" + password,
                os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
         fixture_env = {k: credentials[k] for k in ("VIEWER", "OTHER_VIEWER", "OWNER_EDGE", "SONARR_FIXTURE", "PLEX_FIXTURE", "TMDB_FIXTURE")}
+        aliases = [arg for host in hosts for arg in ("--network-alias", host)]
+        service = ["/test_native_viewers.py", "--serve"] if native_viewers else ["/episode_services.py"]
         docker("create", "--network", label, "--network-alias", "episode-manager", "--network-alias", "episode-plex",
-               "--network-alias", "api.themoviedb.org", "--name", services, *env(fixture_env),
-               "-e", "SOURCE_SHA256=" + digest, "-e", f"FIXTURE_VIEWER_SEASON={viewer_season}", PYTHON, "python", "/episode_services.py")
-        for script in ("test_episode_delivery.py", "episode_services.py", "test_plex_runtime.py"):
+               *aliases, "--name", services, *env(fixture_env),
+               "-e", "SOURCE_SHA256=" + digest, "-e", f"FIXTURE_VIEWER_SEASON={viewer_season}", PYTHON, "python", *service)
+        for script in ("test_episode_delivery.py", "episode_services.py", "test_plex_runtime.py", "test_native_viewers.py"):
             docker("cp", Path(__file__).with_name(script), services + ":/" + script)
-        for file, target in ((asset, "source.mkv"), (leaf, "service.crt"), (key, "service.key")):
+        if asset:
+            docker("cp", asset, services + ":/tmp/source.mkv")
+        for file, target in ((leaf, "service.crt"), (key, "service.key")):
             docker("cp", file, services + ":/tmp/" + target)
         docker("start", services)
         peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", services)
         eventually("PostgreSQL", lambda: "accepting connections" in docker(
             "exec", pg, "pg_isready", "-h", "127.0.0.1", "-U", "singularr", check=False))
         docker("volume", "create", volume)
+        engines = {} if native_viewers else {
+            "SONARR_URL": "http://episode-manager:8989", "SONARR_API_KEY": credentials["SONARR_FIXTURE"],
+            "SONARR_ACCESS": "import", "PLEX_URL": "http://episode-plex:32400", "PLEX_TOKEN": credentials["PLEX_FIXTURE"]}
         docker("run", "-d", "--network", label, "--network-alias", "workspace", "--name", app, "--read-only", "--tmpfs", "/tmp",
                "-v", volume + ":/data", *env({
                    "DATABASE_URL": f"postgres://singularr:{password}@db/singularr", "SINGULARR_REQUESTS_DB_PASSWORD": portal_pass,
                    "SINGULARR_TRUSTED_PROXY_IPS": peer, "SINGULARR_EDGE_TOKEN": credentials["OWNER_EDGE"],
                    "SINGULARR_OWNER_EMAILS": "owner@example.com", "SINGULARR_SYNC_ENABLED": "true", "SINGULARR_SYNC_JITTER_SECS": "0",
-                   "SINGULARR_GEOIP_DOWNLOAD": "off", "SINGULARR_GUIDES_DOWNLOAD": "off", "SONARR_URL": "http://episode-manager:8989",
-                   "SONARR_API_KEY": credentials["SONARR_FIXTURE"], "SONARR_ACCESS": "import", "PLEX_URL": "http://episode-plex:32400",
-                   "PLEX_TOKEN": credentials["PLEX_FIXTURE"]}), image)
+                   "SINGULARR_GEOIP_DOWNLOAD": "off", "SINGULARR_GUIDES_DOWNLOAD": "off", **engines}), image)
         def phase(name):
             docker("exec", services, "python", "/test_episode_delivery.py", "--exercise", name)
         phase("owner-ready")
         def sql(statement):
             return docker("exec", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
-        for index, viewer in enumerate(("VIEWER", "OTHER_VIEWER"), 11):
+        # Sonarr imports need no Seerr connection. Grant these fixture viewers access
+        # through the same owner API used by a real installation before minting their cookies.
+        seeded = () if native_viewers else ("VIEWER", "OTHER_VIEWER")
+        if seeded:
+            phase("grant-viewers")
+        for index, viewer in enumerate(seeded, 11):
             token_hash = hashlib.sha256(credentials[viewer].encode()).hexdigest()
-            sql(f"""INSERT INTO seerr_users(site,seerr_user_id,display_name,plex_id)
-                        VALUES('plex',{index + 10},'Fixture viewer {index}',{index});
-                    INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
+            sql(f"""INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
                         VALUES('{token_hash}',{index},now()+interval '1 day');""")
         docker("create", "--network", label, "--network-alias", "portal", "--name", portal, *env({
             "SINGULARR_FACE": "requests", "SINGULARR_REQUESTS_DATABASE_URL": f"postgres://singularr_requests:{portal_pass}@db/singularr",
@@ -229,6 +248,17 @@ def run(image, asset, folder, viewer_season=1):
             "SINGULARR_TMDB_TOKEN": credentials["TMDB_FIXTURE"], "SSL_CERT_FILE": "/episode-test-ca.crt"}), image)
         docker("cp", ca, portal + ":/episode-test-ca.crt")
         docker("start", portal)
+        if native_viewers:
+            assert sql("SELECT count(*) FROM request_sessions") == "0"
+            assert sql("SELECT count(*) FROM seerr_users") == "0"
+            docker("exec", services, "python", "/test_native_viewers.py", "--exercise")
+            assert sql("SELECT count(*) FROM seerr_users") == "0"
+            assert sql("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename = 'singularr_requests')") == "t"
+            assert sql("SELECT has_table_privilege('singularr_requests','request_viewer_grants','UPDATE')") == "f"
+            assert sql("SELECT count(*) FROM request_intents") == "1"
+            assert sql("SELECT plex_account_id FROM request_intents WHERE seerr_user_id IS NULL AND episode_tmdb_id=81") == "101"
+            print("Native viewer admission passed verified Plex sign-in, episode ownership, revocation and re-admission on the restricted portal.")
+            return
         phase("submit")
         docker("restart", "--time", "20", app)
         phase("verify")

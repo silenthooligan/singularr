@@ -5,8 +5,8 @@
 
 use super::diff::{RequestFacts, StoredRequest};
 use super::model::{
-    FaceAccount, FaceDiscoverItem, FaceMyRequest, FaceRules, FaceSession, RequestCounts,
-    RequestIntent,
+    FaceAccount, FaceDiscoverItem, FaceMyRequest, FaceRules, FaceSession, PortalViewer,
+    RequestCounts, RequestIntent,
 };
 use crate::core::model::Paging;
 use chrono::{DateTime, Utc};
@@ -167,8 +167,8 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<Option<RequestRow>, sqlx::Err
 }
 
 /// Every show request for one of these TMDB ids, on either site: what the season gate counts.
-pub async fn show_requests(
-    pool: &PgPool,
+pub async fn show_requests<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     tmdb_ids: &[i64],
 ) -> Result<Vec<StoredRequest>, sqlx::Error> {
     if tmdb_ids.is_empty() {
@@ -178,7 +178,7 @@ pub async fn show_requests(
     qb.push(" WHERE r.kind = 'show' AND r.tmdb_id = ANY(")
         .push_bind(tmdb_ids.to_vec())
         .push(")");
-    qb.build_query_as::<StoredRequest>().fetch_all(pool).await
+    qb.build_query_as::<StoredRequest>().fetch_all(db).await
 }
 
 /// The other requests for one title, newest first.
@@ -666,6 +666,51 @@ pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>
     qb.build_query_as::<RequestIntent>().fetch_all(pool).await
 }
 
+/// Settle a viewer's outstanding receipts for this show through the selected one. Both
+/// scheduled intake and an immediate owner approval take the same lock as portal inserts.
+pub(super) async fn pending_show_through(
+    conn: &mut PgConnection,
+    intent: &RequestIntent,
+) -> Result<Vec<RequestIntent>, sqlx::Error> {
+    sqlx::query("SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id = $1")
+        .bind(intent.id)
+        .execute(&mut *conn)
+        .await?;
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE state = 'new' AND kind = 'show' AND NOT is_4k AND tmdb_id = ")
+        .push_bind(intent.tmdb_id)
+        .push(" AND plex_account_id = (SELECT plex_account_id FROM request_intents WHERE id = ")
+        .push_bind(intent.id)
+        .push(" AND state = 'new') AND (created_at, id) <= (")
+        .push_bind(intent.asked_at)
+        .push(", ")
+        .push_bind(intent.id)
+        .push(") ORDER BY created_at, id");
+    qb.build_query_as().fetch_all(conn).await
+}
+
+/// Only accepted seasons occupy a slot. A trimmed receipt contributes its approved subset.
+/// Account identity comes from the receipt, including when its connected mapping changed.
+pub(super) async fn held_portal_seasons(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT h.season FROM request_intents current
+         JOIN request_intents earlier USING (plex_account_id, tmdb_id)
+         CROSS JOIN LATERAL unnest(earlier.seasons) AS h(season)
+         WHERE current.id = $1 AND earlier.kind = 'show' AND NOT earlier.is_4k
+           AND (earlier.created_at, earlier.id) < (current.created_at, current.id)
+           AND earlier.state = 'shadow'
+           AND earlier.outcome -> 'gate' ->> 'result' IN ('approve', 'trim', 'exempt', 'not_gated')
+           AND (earlier.outcome -> 'gate' -> 'approved') @> to_jsonb(ARRAY[h.season])
+         ORDER BY h.season",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await
+}
+
 /// Record what was made of an intent. Only an intent still `new` is changed; returns whether
 /// it was.
 pub async fn finish_intent(
@@ -747,7 +792,51 @@ pub async fn face_session(pool: &PgPool, token: &str) -> Result<Option<FaceSessi
     Ok(row)
 }
 
-/// The Seerr account of a Plex account, when the Seerr integration knows it.
+/// The owner can see native decisions and inherited access in the same list.
+pub async fn portal_viewers(pool: &PgPool) -> Result<Vec<PortalViewer>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT plex_account_id, display_name, allowed, source FROM request_viewer_access
+         ORDER BY lower(display_name), plex_account_id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// An explicit block also suppresses inherited access. Each transition to blocked retires
+/// all previously issued cookies, even if the same identity is admitted again.
+pub async fn set_portal_viewer(
+    pool: &PgPool,
+    plex_account_id: i64,
+    display_name: &str,
+    allowed: bool,
+) -> Result<PortalViewer, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(plex_account_id)
+        .execute(&mut *tx)
+        .await?;
+    let viewer = sqlx::query_as(
+        "INSERT INTO request_viewer_grants AS g (plex_account_id, display_name, allowed, generation)
+         VALUES ($1, CASE WHEN $3 THEN $2 ELSE COALESCE(
+             (SELECT display_name FROM request_viewer_access WHERE plex_account_id = $1
+                AND length(btrim(display_name)) BETWEEN 1 AND 120 AND display_name !~ '[[:cntrl:]@]'), $2) END,
+             $3, CASE WHEN $3 THEN 0 ELSE 1 END)
+         ON CONFLICT (plex_account_id) DO UPDATE SET
+             display_name = CASE WHEN EXCLUDED.allowed THEN EXCLUDED.display_name ELSE g.display_name END,
+             generation = g.generation + (g.allowed AND NOT EXCLUDED.allowed)::integer,
+             allowed = EXCLUDED.allowed
+         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source",
+    )
+    .bind(plex_account_id)
+    .bind(display_name)
+    .bind(allowed)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(viewer)
+}
+
+/// Look up the single verified Plex identity for the portal's sign-in callback.
 pub async fn face_account(
     pool: &PgPool,
     plex_account_id: i64,
@@ -767,8 +856,7 @@ pub async fn face_account(
     Ok(row)
 }
 
-/// A new session. The Seerr account and the name come from `seerr_users` (a trigger); an
-/// account the Seerr integration does not know is refused there too.
+/// Start a viewer session. The database rechecks admission and supplies the name and mapping.
 pub async fn insert_session(
     pool: &PgPool,
     token_sha256: &str,

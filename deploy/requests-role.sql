@@ -19,7 +19,7 @@
 --          request rules, and the signed-in person's own requests.
 --   INSERT into request_intents (kind, TMDB id, seasons, title, year: who it is for comes
 --          from the session, by a trigger), request_sessions (a new sign-in, for a Plex
---          account Seerr knows: the Seerr account comes from seerr_users, by a trigger)
+--          account admitted by the owner or inherited from Seerr, checked by a trigger)
 --          and request_session_ends (sign-out).
 -- It reads no table: not copies, api_keys, events, requests (with requested_by), seerr_users,
 -- request_sessions, the music tables or the home movies tables.

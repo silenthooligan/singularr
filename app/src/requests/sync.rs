@@ -420,7 +420,7 @@ pub struct UsersReport {
     pub complete: bool,
 }
 
-/// Read a site's accounts into `seerr_users`: who may sign in to Singularr Requests, and which
+/// Read a site's accounts into `seerr_users`: who inherits viewer access from Seerr, and which
 /// Seerr account a request goes out as. Read-only toward Seerr (GET `/user`). Accounts the
 /// site no longer lists are removed only when every page was read and the listing is not far
 /// shorter than what is stored.

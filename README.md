@@ -27,7 +27,7 @@ Singularr is a self-hosted media manager for Plex. On the development build, an 
 |---|---|---|
 | Start with | Plex and Singularr. Add metadata providers, a download client or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
 | What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
-| Where the work happens | Singularr owns scoring. Viewer access currently requires an account synced from Seerr. Independent viewer sign-in, acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
+| Where the work happens | Singularr owns scoring and viewer access. Owners grant access to individual Plex accounts. Native acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
 
 Start with the [standard install](#install). [Configuration](docs/configuration.md#management-path) explains how to select a path, keep an existing stack or require a manager-free deployment.
 
@@ -65,8 +65,7 @@ edition or episode, the service handling it and its state.
 
 **Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
 movie, selected seasons, or one episode. Open **Choose an episode** on a season to see individual
-episodes and their availability. Your request history shows the exact episode you chose. The worker
-records the decision. The workspace links to the configured Requests portal, where returning viewers use their existing Plex session. Use Seerr for fulfillment today. [Native request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
+episodes and their availability. Your request history shows the exact episode you chose. On the development build, the owner manages portal access from **Requests → Viewer access**. Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Native request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
 
 ## Features
 

@@ -551,7 +551,7 @@
         const d = (await get('people.json')) || { people: [], roles: [] };
         const role = id => d.roles.find(r => r.id === id);
         const limit = l => (!l ? html`<span class="muted">No limit</span>` : html`<span class="st-limits">${['movies', 'seasons'].filter(k => l[k]).map(k => { const x = l[k]; const full = x.of != null && x.used >= x.of; return html`<span${raw(full ? ' class="tone-warn"' : '')}>${fmt.num(x.used)}${x.of == null ? '' : ` of ${fmt.num(x.of)}`} ${k}</span>`; })}<small>per ${dur((l.movies?.days || l.seasons?.days || 7) * 86400)}</small></span>`);
-        slot.innerHTML = String(html`<div data-people></div>`);
+        slot.innerHTML = String(html`${MQ.live && MQ.caller?.kind === 'owner' ? html`<p><a class="mq-link" href="${MQ.to('requests', null, { tab: 'viewers' })}">Manage viewer access to Requests</a></p>` : ''}<div data-people></div>`);
         MQ.table($('[data-people]', slot), {
           id: 'people', rows: d.people, pageSize: 0, noun: 'person', nouns: 'people', searchPlaceholder: 'Filter people', api: 'GET /api/v1/people', sort: { key: 'role', dir: 'asc' },
           views: [{ id: 'all', label: 'All' }, ...d.roles.filter(r => d.people.some(p => p.role === r.id)).map(r => ({ id: r.id, label: r.label, filter: p => p.role === r.id }))],
