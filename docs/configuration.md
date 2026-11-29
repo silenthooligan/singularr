@@ -174,8 +174,14 @@ License, Copyright (c) 2021 TRaSH.
 | `SINGULARR_WATCH_REGION` | `US` | the region of release dates, certifications and where to watch |
 | `SINGULARR_SEARCH_URL`, `SINGULARR_SEARCH_KEY` | unset | a Meilisearch for search, used when both are set. The compose file sets both to its `meilisearch` service and `MEILI_MASTER_KEY` unless `.env` sets them. Otherwise search is built in (PostgreSQL, typo tolerant with the `pg_trgm` extension). When Meilisearch does not answer, the built-in search does and `GET /api/v1/search/status` reports `provider: postgresql` with `state: warn`. Singularr waits for the compose file's Meilisearch to be healthy and starts without it when it never is |
 | `MEILI_MASTER_KEY` | required by the compose file | the master key of the compose file's Meilisearch, at least 16 characters (`openssl rand -hex 32`). The compose file passes it to Meilisearch and to Singularr. Its volume `search` holds the index. The next index pass rebuilds the index when the volume is lost |
-| `SINGULARR_SEARCH_PREFIX` | `singularr_` | the start of every Meilisearch index name |
+| `SINGULARR_SEARCH_PREFIX` | `singularr_` | Prefix for this installation’s indexes. Use 1 to 64 ASCII letters, digits, hyphens or underscores. An invalid explicit value disables external indexing and Singularr serves database search. |
 | `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link. Jellyfin and Emby titles open in the server's own web app (`JELLYFIN_WEB_URL`, `EMBY_WEB_URL`) |
+
+The standard Compose installation owns its database and search volumes. With shared services,
+assign each installation a separate PostgreSQL database and role. Give each workspace a distinct
+`SINGULARR_SEARCH_PREFIX` and set `SINGULARR_SEARCH_KEY` to a Meilisearch credential scoped to
+its index. For example, the prefix `cinema_` writes the index `cinema_library`. The workspace
+replaces stale documents inside that index during a rebuild.
 
 ## Policy and editions
 
