@@ -350,9 +350,11 @@ pub const PLAIN: &[(&str, &str)] = &[
     ("post", "/integrations/{id}/test"),
 ];
 
-/// The routes that are the owner's alone, whatever a key's grants: the keys. Who the owners are is
+/// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("get", "/setup"),
+    ("patch", "/setup"),
     ("get", "/keys"),
     ("post", "/keys"),
     ("get", "/keys/grants"),
@@ -494,7 +496,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
-        return caller.owner_only("API keys");
+        return caller.owner_only(if path == "/setup" {
+            "Installation setup"
+        } else {
+            "API keys"
+        });
     }
     if method == "get" || PLAIN.contains(&(method, path)) {
         return Ok(());
@@ -529,6 +535,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     if path == "/health" {
         return "**Grant:** none; no sign-in.".to_string();
+    }
+    if path == "/setup" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();
     }
     if OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. A key never makes, widens or revokes a key."

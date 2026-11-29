@@ -86,7 +86,7 @@ pub struct FieldView {
     pub scope: String,
     pub help: String,
     /// The value is not shown to this caller (it needs the `settings` grant).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withheld: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<OptionView>>,

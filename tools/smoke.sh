@@ -163,6 +163,13 @@ check "api health, no sign-in" 200 '"database":true' "$BASE/api/v1/health"
 check "api titles, no sign-in" 401 "singularr.unauthorized" "$BASE/api/v1/titles"
 check "identity header without the edge token" 401 "" -H "x-auth-request-email: owner@example.com" "$BASE/api/v1/whoami"
 check "api whoami, owner" 200 '"kind":"owner"' "${OWNER[@]}" "$BASE/api/v1/whoami"
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  check "new workspace opens at management choice" 200 '"step":"path"' "${OWNER[@]}" "$BASE/api/v1/setup"
+  check "owner saves first-run progress" 200 '"step":"server"' "${OWNER[@]}" -X PATCH -H "Content-Type: application/json" \
+    -d '{"from":"path","step":"server"}' "$BASE/api/v1/setup"
+  check "owner resumes the saved step" 200 '"step":"server"' "${OWNER[@]}" "$BASE/api/v1/setup"
+fi
+check "setup progress requires sign-in" 401 "" "$BASE/api/v1/setup"
 check "api overview" 200 '"sync_enabled":false' "${OWNER[@]}" "$BASE/api/v1/overview"
 check "api openapi" 200 '"openapi":"3.1' "${OWNER[@]}" "$BASE/api/v1/openapi.json"
 check "api openapi, title facts" 200 '"fanart_url"' "${OWNER[@]}" "$BASE/api/v1/openapi.json"
@@ -216,7 +223,7 @@ fi
 # The interface: the web client's static files at clean addresses, for anyone. They hold no
 # data: the API behind them asks for the sign-in.
 check "client home" 200 "js/core.js" "$BASE/"
-for page in discover movies shows music requests activity calendar rules lab journal settings title person collection; do
+for page in discover movies shows music requests activity calendar rules lab journal settings setup title person collection; do
   check "client page $page" 200 "js/pages/$page.js" "$BASE/$page"
 done
 check "client page file moves to its clean address" 308 "" "$BASE/movies.html?sort=year"
@@ -386,6 +393,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     face_check "sign-in page" 200 "Sign in with Plex" "$F/signin"
     face_check "stylesheet with the tokens" 200 "--mq-accent" "$F/assets/requests.css"
     face_check "no owner api, even as the owner" 404 "" "${OWNER[@]}" "$F/api/v1/whoami"
+    face_check "no owner wizard state" 404 "" "${OWNER[@]}" "$F/api/v1/setup"
     face_check "no owner pages" 404 "" "${OWNER[@]}" "$F/settings"
     face_check "no metrics" 404 "" "$F/metrics"
     face_check "no api reference" 404 "" "$F/api/docs"

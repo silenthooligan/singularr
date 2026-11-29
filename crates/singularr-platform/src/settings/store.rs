@@ -16,11 +16,37 @@ pub struct SavedRow {
 
 /// Every saved value.
 pub async fn all(pool: &PgPool) -> Result<Vec<SavedRow>, sqlx::Error> {
+    for_scopes(pool, None).await
+}
+
+/// Reload only the scope(s) that can affect one settings view. None reads the startup snapshot.
+pub(super) async fn for_scopes(
+    pool: &PgPool,
+    scopes: Option<&[String]>,
+) -> Result<Vec<SavedRow>, sqlx::Error> {
     sqlx::query_as::<_, SavedRow>(
-        "SELECT scope, key, value, saved_by, saved_at FROM settings ORDER BY scope, key",
+        "SELECT scope, key, value, saved_by, saved_at FROM settings
+         WHERE $1::text[] IS NULL OR scope=ANY($1) ORDER BY scope,key",
     )
+    .bind(scopes)
     .fetch_all(pool)
     .await
+}
+
+/// Serialize edits to one setting across processes, including the first edit to an absent row.
+/// The read after the lock uses a fresh READ COMMITTED snapshot.
+pub async fn locked_value(
+    conn: &mut PgConnection,
+    scope: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('singularr:settings:' || $1::text || ':' || $2::text,0))")
+        .bind(scope).bind(key).execute(&mut *conn).await?;
+    sqlx::query_scalar("SELECT value FROM settings WHERE scope=$1 AND key=$2")
+        .bind(scope)
+        .bind(key)
+        .fetch_optional(conn)
+        .await
 }
 
 /// Save a value, replacing the one saved before.

@@ -44,6 +44,7 @@ Singularr is built to manage a media library from one application. The public ed
 - Basic steps for a stock Tdarr, built from Tdarr's Community plugins, beside the smart steps that
   need the processing toolkit on the node ([#42](https://github.com/silenthooligan/singularr/issues/42)).
 - Show Rotten Tomatoes critics and audience, IMDb, TMDB, and other supplied ratings on movies and shows. Include provider attribution on title details, poster preferences, sortable and filterable library columns, Discover and the viewer portal. [Ratings](https://github.com/silenthooligan/singularr/issues/48)
+- Guide new owners through a resumable setup, from the management choice to a review of their actual connections. [First-run wizard](https://github.com/silenthooligan/singularr/issues/72)
 - Follow a requested movie, season or single episode through approval, acquisition and availability. [Request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
 - Review the owner and viewer journeys, automation and connector boundaries against runnable builds. [Product review and verification](https://github.com/silenthooligan/singularr/issues/62)
 - Connect demand-based triggers, signed webhooks and optional user scripts to the same actions exposed by the API. [Automation](https://github.com/silenthooligan/singularr/issues/53) and [webhook delivery ownership](https://github.com/silenthooligan/singularr/issues/55)
@@ -53,7 +54,8 @@ Singularr is built to manage a media library from one application. The public ed
 - **[MVP](https://github.com/silenthooligan/singularr/milestone/1):** Singularr runs a library without
   Radarr, Sonarr and Seerr. Native search, grab and import, requests fulfilled by Singularr, its own
   catalog, built-in sign-in and first-run setup, and Plex viewer sign-in. A
-  new install needs no sign-in proxy.
+  new install needs no sign-in proxy. The guided first visit ships separately from built-in authentication.
+- For safe operation on either path, verify media folder mappings and available space before an import, and rehearse recovering the workspace on a clean installation. [Storage checks](https://github.com/silenthooligan/singularr/issues/74) · [Backup and verified restore](https://github.com/silenthooligan/singularr/issues/73)
 - **[Product launch](https://github.com/silenthooligan/singularr/milestone/2):** every job on the roadmap
   is native: subtitles, retention, download cleanup, collections and gaps. A light theme and documentation at singularr.org. [Documentation](https://github.com/silenthooligan/singularr/issues/49)
 - **[Alternate media server editions](https://github.com/silenthooligan/singularr/milestone/6)** tracks separate distributions.

@@ -66,8 +66,8 @@ pub fn setting(state: &AppState, key: &str) -> serde_json::Value {
 async fn settings_view(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-) -> Json<SettingsView> {
-    Json(state.settings.view(&caller))
+) -> Result<Json<SettingsView>, AppError> {
+    Ok(Json(state.settings.fresh_view(&state.pool, &caller).await?))
 }
 
 /// Save settings: `{"values": {"general.name": "Home"}}`. `null` takes a saved value away.

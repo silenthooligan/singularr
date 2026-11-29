@@ -204,7 +204,7 @@
      status, auth, parse), `status` and `url`, for the page's words and its Details. */
   const TRANSIENT = [408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524];
   const fail = (kind, message, url, status) => Object.assign(new Error(message), { kind, url, status });
-  async function getJson(url, timeout = 30000, tries = 3) {
+  async function getJson(url, timeout = 30000, tries = 3, cacheMode = 'default') {
     const api = url.startsWith('/api/');
     let last = null; let instant = 0;
     for (let i = 0; i < tries; i += 1) {
@@ -212,7 +212,7 @@
       const t0 = performance.now();
       let r;
       try {
-        r = await fetch(url, { signal: AbortSignal.timeout(timeout), headers: { Accept: 'application/json' }, redirect: api ? 'manual' : 'follow' });
+        r = await fetch(url, { cache: cacheMode, signal: AbortSignal.timeout(timeout), headers: { Accept: 'application/json' }, redirect: api ? 'manual' : 'follow' });
       } catch (e) {
         if (e?.name === 'TimeoutError') { last = fail('timeout', `Timed out after ${Math.round(timeout / 1000)} s`, url); if (i) break; continue; }
         if (performance.now() - t0 < 40 && navigator.onLine !== false) instant += 1;
@@ -1208,7 +1208,7 @@
       if (i) await new Promise(ok => setTimeout(ok, i === 1 ? 800 : 2500));
       let r;
       try {
-        r = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000), redirect: 'manual' });
+        r = await fetch(url, { headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(8000), redirect: 'manual' });
       } catch (e) {
         unreached = fail(e?.name === 'TimeoutError' ? 'timeout' : 'network', e?.name === 'TimeoutError' ? 'Timed out after 8 s' : 'Network error', url);
         continue;
@@ -1218,13 +1218,28 @@
         unreached = fail('status', `Server error ${r.status}`, url, r.status);
         continue;
       }
-      if (r.ok && /json/.test(r.headers.get('content-type') || '')) return 'live';
+      if (r.ok && /json/.test(r.headers.get('content-type') || '')) {
+        MQ.caller = await r.json().catch(() => null);
+        return 'live';
+      }
       if (!returning && (r.ok || r.status === 404) && await hasSampleWorkspace()) return 'sample';
       unreached = fail('status', `Could not load the workspace (HTTP ${r.status})`, url, r.status);
       return 'down';
     }
     return 'down';
   }
+  MQ.setupSteps = ['path', 'server', 'integrations', 'libraries', 'people', 'review'];
+  MQ.setupProgress = async () => {
+    if (!MQ.live || MQ.caller?.kind !== 'owner') return null;
+    try {
+      const state = await getJson('/api/v1/setup', 8000, 2, 'no-store');
+      if (state?.step === 'complete' || MQ.setupSteps.includes(state?.step)) return state.step;
+      throw fail('parse', 'The server returned an unknown setup step', '/api/v1/setup');
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) return null;
+      throw e;
+    }
+  };
   /* The workspace record this browser saw last. It draws the frame of the next page at once; it never decides what
      a page shows, because the frame is drawn again from the server's answer before the page is. */
   const keptWorkspace = () => { try { const w = JSON.parse(stored('mq:ws') || 'null'); return w && Array.isArray(w.libraries) ? w : null; } catch { return null; } };
@@ -1243,7 +1258,6 @@
     };
     if (kept) {
       MQ.live = true;
-      if (startPage()) { location.replace(MQ.to(startPage())); return; }
       MQ.data('workspace.json').catch(() => null);
       doc.title = `${opts.title} · ${kept.name || 'Singularr'}`;
       doc.body.dataset.busy = '1';
@@ -1268,6 +1282,18 @@
     }
     MQ.live = source === 'live';
     doc.body.dataset.source = MQ.live ? 'live' : 'sample';
+    if (MQ.live && MQ.face === 'workspace' && opts.id === 'home' && !location.hash && !location.search && MQ.caller?.kind === 'owner') {
+      try {
+        const step = await MQ.setupProgress();
+        if (step && step !== 'complete') { location.replace(MQ.to('setup')); return; }
+      } catch (e) {
+        doc.body.innerHTML = String(html`<main class="mq-page"><div class="mq-wrap">${MQ.failed(e, 'setup progress')}<a class="mq-link" href="${MQ.to('index', { view: 'home' })}">Open Home</a></div></main>`);
+        $('[data-retry]:not([data-signin])')?.addEventListener('click', () => location.reload());
+        delete doc.body.dataset.busy;
+        doc.body.dataset.ready = '1';
+        return;
+      }
+    }
     if (startPage()) { location.replace(MQ.to(startPage())); return; }
     let ws = {};
     try { ws = await MQ.data('workspace.json'); } catch (e) { console.warn(String(e)); if (MQ.live && kept) ws = kept; }
@@ -1286,7 +1312,12 @@
     }
     /* While the page reads its records a thin bar runs under the top bar, so a slow record never looks like an empty page. */
     doc.body.dataset.busy = '1';
-    try { await opts.render(page, ws); } catch (e) {
+    try {
+      await opts.render(page, ws);
+      if (MQ.live && MQ.face === 'workspace' && opts.id === 'settings' && MQ.param('from') === 'setup' && MQ.setupSteps.includes(MQ.param('step'))) {
+        page.prepend(MQ.el(html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${MQ.to('setup', null, { step: MQ.param('step') })}">${icon('left', 'mq-icon--sm')}Return to setup</a>`));
+      }
+    } catch (e) {
       console.error(e);
       /* The page says what it could not do and offers the way on; the cause is behind Details. */
       page.innerHTML = String(html`<div class="mq-wrap">${MQ.failed(e, opts.title || 'this page')}</div>`);

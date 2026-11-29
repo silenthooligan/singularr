@@ -22,6 +22,7 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Server,
+    Playback,
     Managers,
     Downloads,
     Indexers,
@@ -32,8 +33,9 @@ pub enum Group {
 
 impl Group {
     /// Every group, in the order Settings lists them.
-    pub const ALL: [Group; 7] = [
+    pub const ALL: [Group; 8] = [
         Group::Server,
+        Group::Playback,
         Group::Managers,
         Group::Downloads,
         Group::Indexers,
@@ -46,6 +48,7 @@ impl Group {
     pub fn id(self) -> &'static str {
         match self {
             Group::Server => "server",
+            Group::Playback => "playback",
             Group::Managers => "managers",
             Group::Downloads => "downloads",
             Group::Indexers => "indexers",
@@ -59,6 +62,7 @@ impl Group {
     pub fn label(self) -> &'static str {
         match self {
             Group::Server => "Media server",
+            Group::Playback => "Playback history",
             Group::Managers => "Managers",
             Group::Downloads => "Download clients",
             Group::Indexers => "Indexers",
@@ -72,12 +76,17 @@ impl Group {
     pub fn description(self) -> &'static str {
         match self {
             Group::Server => "Libraries, sessions and music",
-            Group::Managers => "Movie and show managers",
-            Group::Downloads => "Release downloads",
-            Group::Indexers => "Release search",
-            Group::Processing => "Flows for imported files",
-            Group::Requests => "Requests made outside the portal",
-            Group::Metadata => "Titles, people, artwork, ratings and episode order",
+            Group::Playback => {
+                "Import earlier plays, devices and delivery details into Statistics."
+            }
+            Group::Managers => {
+                "Manage your movie and show libraries through their existing services."
+            }
+            Group::Downloads => "Follow transfers in your torrent or Usenet client.",
+            Group::Indexers => "Keep track of the services that supply your release searches.",
+            Group::Processing => "Track workers and processing flows for imported files.",
+            Group::Requests => "Bring requests from another service into the workspace.",
+            Group::Metadata => "Look up titles, artwork, ratings and episode order.",
         }
     }
 }

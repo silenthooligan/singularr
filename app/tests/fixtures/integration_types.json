@@ -6,32 +6,37 @@
       "label": "Media server"
     },
     {
-      "description": "Movie and show managers",
+      "description": "Import earlier plays, devices and delivery details into Statistics.",
+      "id": "playback",
+      "label": "Playback history"
+    },
+    {
+      "description": "Manage your movie and show libraries through their existing services.",
       "id": "managers",
       "label": "Managers"
     },
     {
-      "description": "Release downloads",
+      "description": "Follow transfers in your torrent or Usenet client.",
       "id": "downloads",
       "label": "Download clients"
     },
     {
-      "description": "Release search",
+      "description": "Keep track of the services that supply your release searches.",
       "id": "indexers",
       "label": "Indexers"
     },
     {
-      "description": "Flows for imported files",
+      "description": "Track workers and processing flows for imported files.",
       "id": "processing",
       "label": "Processing"
     },
     {
-      "description": "Requests made outside the portal",
+      "description": "Bring requests from another service into the workspace.",
       "id": "requests",
       "label": "Request sources"
     },
     {
-      "description": "Titles, people, artwork, ratings and episode order",
+      "description": "Look up titles, artwork, ratings and episode order.",
       "id": "metadata",
       "label": "Metadata providers"
     }
@@ -598,7 +603,7 @@
           "type": "duration"
         }
       ],
-      "group": "server",
+      "group": "playback",
       "label": "Tautulli",
       "max": 1,
       "reads": [
