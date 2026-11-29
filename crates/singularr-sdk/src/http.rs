@@ -1639,6 +1639,27 @@ impl Targets {
     }
 }
 
+/// Percent-encode one query or form component.
+pub fn encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// A configured GET endpoint supplied by the host application. A connector chooses query
+/// parameters. The host owns its origin, path, policies and transport and returns a 2xx reply.
+#[async_trait]
+pub trait QueryEndpoint: Send + Sync {
+    async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError>;
+}
+
 /// What actually puts bytes on the wire. Production uses reqwest; tests use recorded answers.
 #[async_trait]
 pub trait Transport: Send + Sync {

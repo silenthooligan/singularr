@@ -402,36 +402,7 @@ pub const SEERR: Manifest = Manifest {
     http: HttpProfile::DEFAULT,
 };
 
-/// Tautulli: the media server's plays, kept for years, with durations and delivery.
-pub const TAUTULLI: Manifest = Manifest {
-    type_id: "tautulli",
-    name: "Tautulli",
-    label: "Tautulli",
-    kinds: &[Kind::PlayHistory],
-    group: Group::Server,
-    role: "plays",
-    description: "Play history with durations, devices and delivery",
-    reads: &[
-        "Play history with durations, devices and delivery",
-        "Users",
-        "Version",
-    ],
-    env_prefixes: &["TAUTULLI"],
-    secret: API_KEY,
-    takes_user: false,
-    web_url: false,
-    default_address: "http://tautulli:8181",
-    max_instances: Some(1),
-    actions: &[],
-    passes: &[pass(
-        "syncEvery",
-        "Read it every",
-        "jobs.plays.historyEvery",
-    )],
-    counts: &[PLAYS],
-    maturity: Maturity::Stable,
-    http: HttpProfile::DEFAULT,
-};
+pub use singularr_connector_tautulli::MANIFEST as TAUTULLI;
 
 /// Every type, in the order Settings lists them: the order of `IntegrationType::ALL`.
 pub static ALL: &[&Manifest] = &[

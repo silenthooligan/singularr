@@ -206,18 +206,27 @@ pub fn basic_auth(user: &str, password: &str) -> String {
     )
 }
 
-/// Percent-encode one query or form component.
-pub fn encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
+pub use singularr_sdk::http::encode_component;
+
+struct BoundQuery {
+    endpoint: String,
+    outbound: Outbound,
+}
+
+#[async_trait]
+impl singularr_sdk::http::QueryEndpoint for BoundQuery {
+    async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        let mut url = self.endpoint.clone();
+        for (index, (key, value)) in params.iter().enumerate() {
+            url.push(if index == 0 { '?' } else { '&' });
+            url.push_str(&encode_component(key));
+            url.push('=');
+            url.push_str(&encode_component(value));
         }
+        let reply = self.outbound.send(OutRequest::get(&url)).await?;
+        expect_ok(&url, &reply)?;
+        Ok(reply)
     }
-    out
 }
 
 #[derive(Clone)]
@@ -448,6 +457,15 @@ fn reqwest_client(timeout: Duration, proxies: bool) -> Result<reqwest::Client, O
 }
 
 impl Outbound {
+    /// Bind a connector to one configured GET endpoint. Calls go through the same policy,
+    /// retry, circuit breaker, logging and limits as any other outbound request.
+    pub fn query_endpoint(&self, endpoint: String) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
+        Arc::new(BoundQuery {
+            endpoint,
+            outbound: self.clone(),
+        })
+    }
+
     /// The production client: one reqwest client, a connect timeout, a total timeout, no
     /// redirects, and a user agent that names the program.
     pub fn new(allow: Allowlist, timeout: Duration) -> Result<Self, OutboundError> {

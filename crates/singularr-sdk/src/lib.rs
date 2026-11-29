@@ -26,3 +26,8 @@ pub mod model;
 pub mod read;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+
+/// Types appearing in the public connector ports and their asynchronous implementations.
+pub use async_trait::async_trait;
+pub use chrono::{DateTime, NaiveDate, Utc};
+pub use serde_json::Value;

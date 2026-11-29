@@ -669,6 +669,49 @@ async fn a_session_is_one_play_from_start_through_a_pause_to_its_end() {
 }
 
 #[tokio::test]
+async fn incomplete_tautulli_rows_do_not_hide_later_pages_and_broken_pages_fail_the_pass() {
+    let Some(t) = TestDb::new("plays_history_pages").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_tautulli(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let history = deps.engines.play_history.clone().unwrap();
+    let page = |rows: Vec<Value>| {
+        json!({"response":{"result":"success","data":{"recordsFiltered":1001,"data": rows}}})
+            .to_string()
+    };
+    recorded.answer_once(
+        Method::Get,
+        "&start=0&",
+        200,
+        &page(vec![Value::Null; plays::TAUTULLI_PAGE as usize]),
+        &[],
+    );
+    recorded.answer_once(Method::Get, "&start=1000&", 200, &page(vec![json!({"row_id": 122, "started": 1700000000,"title":"Found on the next page","media_type":"movie"})]), &[]);
+    let pass = plays::tautulli_pass(&deps, &history, true).await.unwrap();
+    assert_eq!(pass.counts["read"], 1);
+    assert_eq!(pass.counts["new"], 1);
+    assert_eq!(count(&t.pool).await, 1);
+
+    recorded.answer_once(
+        Method::Get,
+        "&start=0&",
+        200,
+        r#"{"response":{"result":"success","data":{}}}"#,
+        &[],
+    );
+    let error = plays::tautulli_pass(&deps, &history, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("missing or invalid data in get_history"),
+        "{error}"
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn the_tautulli_key_is_never_in_an_error_or_the_journal() {
     let Some(t) = TestDb::new("plays_key").await else {
         return;
