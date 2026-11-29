@@ -7942,6 +7942,23 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     let (status, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Request S01E03"));
+    assert_eq!(
+        send(
+            "POST",
+            "/show/876123/request?episode=3",
+            Some(&session),
+            Some("seasons=1")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let broad: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM request_intents WHERE tmdb_id = 876123")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(broad, 0);
     for form in [
         "seasons=1&episode=2",
         "seasons=1&episode=0",

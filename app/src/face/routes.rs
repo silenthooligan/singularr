@@ -526,6 +526,19 @@ async fn request_title(
     }
     let pairs = form_pairs(body);
     let query = form_pairs(raw_query.unwrap_or(""));
+    if query
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), "episode" | "seasons"))
+    {
+        return html_response(
+            StatusCode::BAD_REQUEST,
+            html::message(
+                None,
+                "Invalid scope",
+                "Choose the season or episode in the request form.",
+            ),
+        );
+    }
     if pairs
         .iter()
         .chain(query.iter())
