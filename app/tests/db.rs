@@ -13862,7 +13862,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (
             &json!("processing.sent"),
             &json!("processing_sent"),
-            &json!(format!("Sent to HUSH for Rebuild audio: {DAMSEL_FILE}"))
+            &json!(format!("Accepted by HUSH for Rebuild audio: {DAMSEL_FILE}"))
         )
     );
     assert_eq!(
@@ -17750,6 +17750,10 @@ fn queue_record(id: i64, movie: i64, title: &str, download: &str) -> serde_json:
     r["id"] = serde_json::json!(id);
     r["movieId"] = serde_json::json!(movie);
     r["title"] = serde_json::json!(title);
+    // The source recording is a refused download from a different indexer.
+    if title == GRAB_NAME {
+        r["indexer"] = serde_json::json!("Torrenting (Prowlarr)");
+    }
     r["downloadId"] = serde_json::json!(download);
     r["trackedDownloadState"] = serde_json::json!("downloading");
     r["trackedDownloadStatus"] = serde_json::json!("ok");
@@ -19259,14 +19263,32 @@ async fn a_grab_on_purpose_is_a_request_of_its_own() {
     let (status, _, first) = call(&app, "POST", path, &session, Some(&grab)).await;
     acts_running.stop().await;
     assert_eq!(status, StatusCode::OK, "{first}");
+    let first_id = first["act_id"].as_i64().unwrap();
+    let listed = queue_record(77, 500, GRAB_NAME, "ABC123");
+    let mut elsewhere = listed.clone();
+    elsewhere["indexer"] = json!("Another indexer");
     recorded.answer(
         Method::Get,
         &format!("{RADARR}/api/v3/queue"),
         200,
-        &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
+        &queue_page(&[elsewhere, queue_record(79, 501, GRAB_NAME, "WRONGTITLE")]),
     );
-    let first_id = first["act_id"].as_i64().unwrap();
-    assert_eq!(outbox.confirm(first_id, 1, 1).await.unwrap(), "Confirmed");
+    assert_ne!(outbox.confirm(first_id, 1, 1).await.unwrap(), "Confirmed");
+    let similar = queue_record(78, 500, GRAB_NAME, "OTHERHASH");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[listed.clone(), similar]),
+    );
+    assert_ne!(outbox.confirm(first_id, 1, 2).await.unwrap(), "Confirmed");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[listed]),
+    );
+    assert_eq!(outbox.confirm(first_id, 1, 3).await.unwrap(), "Confirmed");
     // On purpose, without a key, in the same bucket: an act of its own, sent.
     let acts_running = acts_runtime(&st);
     let (status, _, on_purpose) = call(&app, "POST", path, &session, Some(&again)).await;

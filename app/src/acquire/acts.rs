@@ -582,13 +582,18 @@ impl ManagerActs {
             (Some(expected), Some(actual)) => actual.eq_ignore_ascii_case(expected),
             _ => true,
         };
+        let native = text(&act.request, &["info_hash"]);
+        let compatible = |download: Option<&str>| match (native, download) {
+            (Some(expected), Some(actual)) => actual.eq_ignore_ascii_case(expected),
+            _ => true,
+        };
         let matches = |q: &&crate::engines::QueueItem| {
             same(&q.title)
                 && title.is_some()
                 && q.engine_title_id == title
                 && same_indexer(q.indexer.as_deref())
+                && compatible(q.download_id.as_deref())
         };
-        let native = text(&act.request, &["info_hash"]);
         if let Some(q) = queue.iter().filter(matches).find(|q| {
             native.is_some_and(|id| {
                 q.download_id
@@ -612,6 +617,8 @@ impl ManagerActs {
                         && h.engine_title_id == title
                         && h.at >= since
                         && same_indexer(h.indexer.as_deref())
+                        && compatible(h.download_id.as_deref())
+                        && h.release_guid.as_deref().is_none_or(|g| Some(g) == guid)
                 })
             };
             // Only a matching release identity may attach a client. Several history records can
@@ -634,8 +641,18 @@ impl ManagerActs {
                 return Ok(Confirmation::Done(json!({"history": h.id})));
             }
         }
-        if let Some(q) = queue.iter().find(matches) {
-            return Ok(Confirmation::Done(json!({"queue": q.queue_id})));
+        let mut candidates = queue.iter().filter(matches);
+        if let Some(q) = candidates.next() {
+            // Sonarr can list one season-pack download once per episode. With two different
+            // download identities, neither can be attributed to this ask.
+            if candidates.all(|other| {
+                matches!((&other.download_id, &q.download_id),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+            }) {
+                return Ok(Confirmation::Done(
+                    json!({"queue": q.queue_id, "download": q.download_id}),
+                ));
+            }
         }
         records.map_err(|e| e.to_string())?;
         Ok(Confirmation::Absent)
