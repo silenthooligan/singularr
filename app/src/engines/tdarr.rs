@@ -55,6 +55,9 @@ pub const KIND: &str = "tdarr";
 /// What it is in the pipeline: it does the work.
 pub const ROLE: &str = "worker";
 const STATUS_PATH: &str = "/api/v2/status";
+const FLOW_PLUGINS_PATH: &str = "/api/v2/search-flow-plugins";
+const HEALTH_PLUGINS: [&str; 2] = ["inputFile", "runHealthCheck"];
+
 const NODES_PATH: &str = "/api/v2/get-nodes";
 /// Its record store. One path for every operation: the body's `data.mode` says which.
 const RECORDS_PATH: &str = "/api/v2/cruddb";
@@ -459,6 +462,14 @@ pub fn calls() -> Calls {
                 .text("/data/footprintId")
                 .text("/data/jobId")
                 .text("/data/jobFileId"),
+        )
+        .read_with(
+            Method::Post,
+            FLOW_PLUGINS_PATH,
+            BodyRule::new()
+                .only("/data", &["pluginType", "string"])
+                .one_of("/data/pluginType", &["Community"])
+                .one_of("/data/string", &HEALTH_PLUGINS),
         )
         .read_with(Method::Post, SAVED_PATH, whole())
         .read_with(Method::Post, VERDICTS_PATH, whole())
@@ -1054,8 +1065,95 @@ impl Tdarr {
     }
 }
 
+/// Numeric Tdarr release components, including its zero-padded patch numbers.
+fn release(s: &str) -> Option<[u32; 3]> {
+    let mut w = s.split('.');
+    let value = [
+        w.next()?.parse().ok()?,
+        w.next()?.parse().ok()?,
+        w.next()?.parse().ok()?,
+    ];
+    w.next().is_none().then_some(value)
+}
+
+/// Validate only the inputs the compiled graph uses, including the installed dropdown choices.
+fn check_plugin(answer: &Value, name: &str, mode: &str, server: &str) -> Result<(), String> {
+    let start = name == HEALTH_PLUGINS[0];
+    let missing =
+        || format!("Tdarr needs Community {name} 1.0.0 with the stock health check contract");
+    let plugin = answer
+        .get(0)
+        .and_then(Value::as_array)
+        .filter(|_| answer.get(1).and_then(Value::as_str) == Some("Community"))
+        .and_then(|items| {
+            items.iter().find(|p| {
+                p["pluginName"] == name && p["sourceRepo"] == "Community" && p["version"] == "1.0.0"
+            })
+        })
+        .ok_or_else(missing)?;
+    let required = plugin["requiresVersion"]
+        .as_str()
+        .and_then(release)
+        .ok_or_else(missing)?;
+    if release(server).is_none_or(|v| v < required) {
+        return Err(format!(
+            "{name} requires Tdarr {}. This worker reports {server}.",
+            plugin["requiresVersion"].as_str().unwrap_or_default()
+        ));
+    }
+    let outputs = plugin["outputs"].as_array().ok_or_else(missing)?;
+    if plugin["isStartPlugin"] != start || outputs.len() != 1 || outputs[0]["number"] != 1 {
+        return Err(missing());
+    }
+    let inputs = plugin["inputs"].as_array().ok_or_else(missing)?;
+    let accepts = |key: &str, value: &str| {
+        inputs.iter().any(|p| {
+            p["name"] == key
+                && p["type"] == "string"
+                && p["inputUI"]["options"]
+                    .as_array()
+                    .is_some_and(|options| options.iter().any(|v| v == value))
+        })
+    };
+    if start {
+        // An input node with access checks disabled must never pause a node or require writable media.
+        for flag in ["fileAccessChecks", "pauseNodeIfAccessChecksFail"] {
+            if !inputs.iter().any(|p| {
+                p["name"] == flag
+                    && p["type"] == "boolean"
+                    && (p["defaultValue"] == "false" || p["defaultValue"] == false)
+            }) {
+                return Err(missing());
+            }
+        }
+    } else if !matches!(mode, "quick" | "thorough")
+        || !accepts("type", mode)
+        || !accepts("gpuAcceleration", "none")
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Processor for Tdarr {
+    async fn check_health_plugins(&self, mode: &str) -> Result<(), EngineError> {
+        let status = self.get("status", STATUS_PATH).await?;
+        let version = text(&status, "version").unwrap_or_default();
+        for name in HEALTH_PLUGINS {
+            let answer = self
+                .ask_json(
+                    "flow plugins",
+                    FLOW_PLUGINS_PATH,
+                    json!({"data":{"string":name,"pluginType":"Community"}}),
+                )
+                .await?;
+            check_plugin(&answer, name, mode, &version)
+                .map_err(|e| self.unreadable("flow plugins", e))?;
+        }
+        Ok(())
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

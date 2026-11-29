@@ -838,6 +838,7 @@
   .mq-ep small.mq-ep-file { max-inline-size: none; white-space: normal; overflow-wrap: anywhere; font-size: var(--fs-xs); line-height: 1.45; }
 
   .mq-rq-seasons { display: grid; gap: 8px; }
+  #rq-handoff-note { flex: 0 0 100%; margin: 0; font-size: var(--fs-md); line-height: 1.45; }
   .mq-rq-head { grid-template-columns: auto auto minmax(0, 1fr) auto auto; }
   .mq-rq-head h3 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mq-rq-choice { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: center; padding: 12px 14px; cursor: pointer; }

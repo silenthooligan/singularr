@@ -136,7 +136,9 @@
     const g = { id: channel ? `nt-ch-${channel.id}` : 'nt-new', label: '', fields };
     let kind = channel?.kinds?.length === 1 ? channel.kinds[0] : KIND_ALL;
     const kinds = [{ id: KIND_ALL, label: 'Movies and shows' }, ...(data.kinds || []).map(k => ({ id: k.id, label: k.label }))];
+    const hasSigningKey = type.type === 'webhook' && channel?.secrets?.signingSecret === true;
     const markup = html`${MQ.cfg.group(g, { flush: true, bar: false })}
+      ${hasSigningKey ? html`<label class="st-checkrow"><input type="checkbox" class="mq-check" data-nt-remove-signing><span>Remove signing secret</span></label>` : ''}
       <section class="nt-section"><h4>Events</h4><div data-nt-kinds></div>${eventsBox(channel ? channel.events || [] : [])}<p class="st-err" data-nt-err="events"></p></section>
       <div data-nt-result></div>`;
     return {
@@ -145,7 +147,13 @@
         const ctl = MQ.cfg.wire(el, [g], { flush: true, bar: false });
         $('[data-nt-kinds]', el).replaceChildren(MQ.seg(kinds, kind, v => { kind = v; }, 'Kind'));
         syncGroups(el);
-        el.addEventListener('change', e => { if (e.target.closest('.nt-events')) syncGroups(el); });
+        el.addEventListener('change', e => {
+          if (e.target.closest('.nt-events')) syncGroups(el);
+          if (e.target.matches('[data-nt-remove-signing]')) {
+            const row = $('[data-key="signingSecret"]', el);
+            for (const control of row.querySelectorAll('input, button')) control.disabled = e.target.checked;
+          }
+        });
         el.addEventListener('click', e => {
           const b = e.target.closest('[data-nt-all]'); if (!b) return;
           const boxes = $$(`[data-nt-group="${CSS.escape(b.dataset.ntAll)}"] input[type="checkbox"]`, el);
@@ -166,6 +174,10 @@
         const settings = {};
         for (const f of type.fields || []) {
           const v = values[f.key];
+          if (f.key === 'signingSecret' && $('[data-nt-remove-signing]', el)?.checked) {
+            settings[f.key] = null;
+            continue;
+          }
           if (f.secret && !v) continue;
           settings[f.key] = v;
         }
@@ -230,7 +242,7 @@
     el.addEventListener('click', e => {
       const t = e.target.closest('[data-nt-test], [data-nt-save], [data-nt-toggle], [data-nt-delete]');
       if (!t || t.disabled || t.getAttribute('aria-disabled') === 'true') return;
-      if (t.matches('[data-nt-test]')) test(el, f, type, channel, t, !!ctl.dirty() || chosenChanged(el, channel));
+      if (t.matches('[data-nt-test]')) test(el, f, type, channel, t, !!ctl.dirty() || $('[data-nt-remove-signing]', el)?.checked || chosenChanged(el, channel));
       else if (t.matches('[data-nt-save]')) save(el, f, type, channel, t, close);
       else if (t.matches('[data-nt-toggle]')) toggle(channel, close);
       else if (t.matches('[data-nt-delete]')) remove(channel, close);
@@ -322,5 +334,5 @@
     });
   }
 
-  MQ.notify = { panel, add, open };
+  MQ.notify = { load, panel, add, open };
 })();

@@ -118,6 +118,29 @@ fn discord_gets_an_embed_that_pings_no_one() {
 }
 
 #[test]
+fn signatures_cover_the_wire_bytes_and_the_retry_identity() {
+    let secret = "fixture-signing-key-with-at-least-32-bytes";
+    let body = r#"{"event":"test","subject":"Café"}"#.as_bytes();
+    let expected = "v1=3318d5e892273f5f1495ce51edd1d5dec419b0e8e623ae68ae654cc721678554";
+    assert_eq!(
+        webhook_signature(secret, "87", 1_700_000_000, body),
+        expected
+    );
+    assert_ne!(
+        webhook_signature(secret, "88", 1_700_000_000, body),
+        expected
+    );
+    assert_ne!(
+        webhook_signature(secret, "87", 1_700_000_001, body),
+        expected
+    );
+    assert_ne!(
+        webhook_signature(secret, "87", 1_700_000_000, &[body, b" "].concat()),
+        expected
+    );
+}
+
+#[test]
 fn a_webhook_gets_the_journal_event_and_the_title_card() {
     let url = "https://example.com/hooks/singularr";
     let (to, headers, body) = post(
@@ -335,6 +358,15 @@ fn a_test_message_names_the_channel() {
 
 #[test]
 fn a_destination_s_answer_is_quoted_in_its_own_words_without_secrets() {
+    let long_reply = format!(
+        "{}fixture-signing-key-with-at-least-32-bytes",
+        "x".repeat(286)
+    );
+    let redacted = redacted_answer_words(
+        long_reply.as_bytes(),
+        &["fixture-signing-key-with-at-least-32-bytes".into()],
+    );
+    assert!(!redacted.contains("fixture"));
     assert_eq!(answer_words(b"no_service"), "no_service");
     assert_eq!(
         answer_words(br#"{"message": "Invalid Webhook Token", "code": 50027}"#),

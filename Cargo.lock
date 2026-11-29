@@ -2171,7 +2171,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "singularr"
-version = "0.2.1"
+version = "0.3.0-dev.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-connector-tautulli"
-version = "0.2.1"
+version = "0.3.0-dev.1"
 dependencies = [
  "singularr-sdk",
  "tokio",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-core"
-version = "0.2.1"
+version = "0.3.0-dev.1"
 dependencies = [
  "fancy-regex",
  "regex",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-platform"
-version = "0.2.1"
+version = "0.3.0-dev.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-sdk"
-version = "0.2.1"
+version = "0.3.0-dev.1"
 dependencies = [
  "async-trait",
  "chrono",

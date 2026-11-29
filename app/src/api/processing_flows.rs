@@ -1197,6 +1197,37 @@ async fn held_now(
     }
 }
 
+/// The stock graph uses the installed plugin contracts. Confirm them again when writing.
+async fn written_for(
+    state: &AppState,
+    flow: &Flow,
+    folder: Option<&Folder>,
+    worker: Option<&Arc<dyn Processor>>,
+) -> Result<singularr_core::flow::compile::Compiled, String> {
+    let written = flows::written(flow, folder)?;
+    check_stock_worker(state, flow, worker).await?;
+    Ok(written)
+}
+
+pub(super) async fn check_stock_worker(
+    state: &AppState,
+    flow: &Flow,
+    worker: Option<&Arc<dyn Processor>>,
+) -> Result<(), String> {
+    if flow.output.to == singularr_core::flow::To::CheckOnly {
+        if !state.config.sync.enabled {
+            return Err("Enable sync to check the installed Tdarr plugins".into());
+        }
+        let worker = worker.ok_or("Configure Tdarr to check the installed plugins")?;
+        let health = flow.stock_health().map_err(|e| e.to_string())?;
+        worker
+            .check_health_plugins(health.id())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The flow in Tdarr: its state there against what was last applied (Missing, Available,
 /// Degraded), how Tdarr differs from it (Show difference), what the compiler writes now and how
 /// Tdarr differs from that (what Apply writes), Apply and Restore with what each needs, the last
@@ -1227,7 +1258,13 @@ async fn flows_tdarr(
             .filter(|x| applied.as_ref().is_none_or(|a| x.id > a.id)),
         None => None,
     };
-    let compiled = flows::written(&f.flow, folder.as_deref());
+    let compiled = written_for(
+        &state,
+        &f.flow,
+        folder.as_deref(),
+        worker.as_ref().map(|(p, _)| p),
+    )
+    .await;
     let (written, written_error) = match &compiled {
         Ok(c) => (serde_json::to_value(c).ok(), None),
         Err(why) => (None, Some(why.clone())),
@@ -1272,9 +1309,15 @@ async fn flows_tdarr(
             // needs the removals as well as the writes.
             let restore_held =
                 missing_grant.or_else(|| cannot_write(&state, p.id(), &named.name, &REPLACE_NEEDS));
-            let waiting = pending
-                .as_ref()
-                .map(|_| "Waiting for the last apply".to_string());
+            let stock_in_use =
+                store::open_stock_run(&mut *state.pool.acquire().await?, &key, p.id()).await?;
+            let waiting = stock_in_use
+                .then(|| "A health check is using this flow".to_string())
+                .or_else(|| {
+                    pending
+                        .as_ref()
+                        .map(|_| "Waiting for the last apply".to_string())
+                });
             let apply = written_error
                 .clone()
                 .or_else(|| held_back.clone())
@@ -1417,6 +1460,12 @@ fn written_answer(key: &str, name: &str, outcome: Outcome) -> Response {
             }),
         )
             .into_response(),
+        Outcome::StockRunOpen => problem(
+            StatusCode::CONFLICT,
+            "singularr.busy",
+            "Flow in use",
+            "Wait for the open health check to finish before changing its Tdarr flow.",
+        ),
         Outcome::Busy { act } => titled(
             StatusCode::CONFLICT,
             "singularr.busy",
@@ -1508,7 +1557,7 @@ async fn flows_apply(
     for action in [FLOW_REMOVE, LIBRARY_REMOVE] {
         caller.may(Need::act(Area::Processing, processor.id(), action))?;
     }
-    let compiled = match flows::written(&f.flow, folder.as_deref()) {
+    let compiled = match written_for(&state, &f.flow, folder.as_deref(), Some(&processor)).await {
         Ok(c) => c,
         Err(why) => {
             return Ok(problem(

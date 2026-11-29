@@ -22,6 +22,35 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
+fn signing_credentials_are_optional_distinct_and_write_only() {
+    let secret = "fixture-signing-key-with-at-least-32-bytes";
+    let mut values =
+        map(json!({"url":"https://example.org/hook","secret":secret,"signingSecret":secret}));
+    assert!(
+        check_settings(ChannelType::Webhook, Some(&values), None)
+            .unwrap_err()
+            .contains_key("settings.signingSecret")
+    );
+    values.remove("secret");
+    values.insert("signingSecret".into(), json!("short"));
+    assert!(check_settings(ChannelType::Webhook, Some(&values), None).is_err());
+    values.insert("signingSecret".into(), json!(secret));
+    let saved = check_settings(ChannelType::Webhook, Some(&values), None).unwrap();
+    assert!(saved.settings.get("signingSecret").is_none());
+    assert_eq!(
+        saved.set(ChannelType::Webhook).get("signingSecret"),
+        Some(&true)
+    );
+    let cleared = map(json!({"signingSecret":null}));
+    assert!(
+        check_settings(ChannelType::Webhook, Some(&cleared), Some(&saved))
+            .unwrap()
+            .text("signingSecret")
+            .is_none()
+    );
+}
+
+#[test]
 fn every_type_describes_its_fields_and_its_secrets_are_write_only() {
     assert_eq!(ChannelType::ALL.len(), 8);
     for kind in ChannelType::ALL {
@@ -233,7 +262,11 @@ fn settings_are_checked_by_their_type() {
     assert_eq!(cleared.text("url"), Some("https://example.com/hook"));
     assert_eq!(
         cleared.set(ChannelType::Webhook),
-        BTreeMap::from([("secret".to_string(), false), ("url".to_string(), true)])
+        BTreeMap::from([
+            ("secret".to_string(), false),
+            ("signingSecret".to_string(), false),
+            ("url".to_string(), true)
+        ])
     );
     let err = check_settings(
         ChannelType::Webhook,

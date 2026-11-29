@@ -219,6 +219,18 @@ fn discord(n: &Notice) -> Value {
     json!({"embeds": [embed], "allowed_mentions": {"parse": []}})
 }
 
+/// Version 1 authenticates the stable delivery ID, this attempt's Unix timestamp, and the
+/// exact UTF-8 JSON bytes placed on the wire. The source event time remains in the body.
+pub fn webhook_signature(secret: &str, delivery: &str, timestamp: i64, body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts every key length");
+    mac.update(format!("v1.{delivery}.{timestamp}.").as_bytes());
+    mac.update(body);
+    format!("v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
 /// The webhook's document.
 pub fn webhook(n: &Notice) -> Value {
     json!({
@@ -499,6 +511,11 @@ pub fn compose(
 /// (Telegram's `description`, Gotify's `errorDescription`, Discord's `message`, ntfy's
 /// `error`, Pushover's `errors`), else its text.
 pub fn answer_words(body: &[u8]) -> String {
+    redacted_answer_words(body, &[])
+}
+
+/// Redact the complete response text before normalization or truncation can split a credential.
+pub fn redacted_answer_words(body: &[u8], secrets: &[String]) -> String {
     let text = String::from_utf8_lossy(body);
     let from_json = match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(o)) => ["description", "errorDescription", "message", "error"]
@@ -517,7 +534,7 @@ pub fn answer_words(body: &[u8]) -> String {
             }),
         _ => None,
     };
-    let words = from_json.unwrap_or_else(|| text.into_owned());
+    let words = scrub(&from_json.unwrap_or_else(|| text.into_owned()), secrets);
     cut(&words.split_whitespace().collect::<Vec<_>>().join(" "), 300)
 }
 

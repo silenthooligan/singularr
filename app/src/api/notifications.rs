@@ -196,7 +196,10 @@ pub struct ChannelRefused {
 
 /// The document a webhook receives (`POST`, `application/json`), with the headers
 /// `Singularr-Event` (the event), `Singularr-Delivery` (the delivery's id) and, when the channel
-/// has a secret, `Authorization: Bearer <secret>`.
+/// has a bearer token, `Authorization: Bearer <secret>`. A channel with a separate signing secret
+/// also sends `Singularr-Timestamp` (Unix seconds) and `Singularr-Signature` (`v1=<hex>`).
+/// HMAC-SHA256 covers the UTF-8 bytes of `v1.<delivery>.<timestamp>.` followed by the raw
+/// JSON body. Retries keep their delivery ID. An unsaved signed test uses `test-<uuid>`.
 #[derive(utoipa::ToSchema)]
 #[allow(dead_code)]
 pub struct WebhookDocument {

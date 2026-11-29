@@ -205,6 +205,33 @@ pub async fn read_held(
     Ok(Held { flow, libraries })
 }
 
+/// Confirm the selected root still runs the pinned read-only graph before a file reaches it.
+pub async fn check_stock_documents(
+    processor: &Arc<dyn Processor>,
+    key: &str,
+    root: &str,
+    hash: &str,
+    applied: &FlowApply,
+) -> Result<(), String> {
+    let needs_apply =
+        "The applied Tdarr health flow or library changed. Review its Tdarr tab and apply again.";
+    if applied.flow["description"] != singularr_core::flow::compile::description(key, hash) {
+        return Err(needs_apply.into());
+    }
+    let mut expected = Documents::of_apply(applied);
+    expected.libraries.retain(|(r, _)| r == root);
+    if expected.libraries.len() != 1 {
+        return Err(needs_apply.into());
+    }
+    let live = read_held(processor, key, &[root.to_string()])
+        .await
+        .map_err(|e| e.to_string())?;
+    if state_of(key, Some(&expected), Some(&live)) != InTdarr::Available {
+        return Err(needs_apply.into());
+    }
+    Ok(())
+}
+
 /// What Tdarr holds under a flow's ids, as its setup was last read.
 pub fn held_in(setup: &WorkerSetup, key: &str, roots: &[String]) -> Held {
     Held {
@@ -378,6 +405,8 @@ pub struct Ask<'a> {
 /// How a write of a flow's documents ended, or where it stands.
 #[derive(Debug, Clone)]
 pub enum Outcome {
+    /// A queued or running native job still depends on this graph and its libraries.
+    StockRunOpen,
     /// Every act confirmed: what Tdarr holds after, read again, against what was written. `None`:
     /// Tdarr could not be read back.
     Done {
@@ -411,6 +440,10 @@ pub async fn write(
     let libraries = ask.written.libraries_value();
     let hash = ask.written.hash();
     let mut tx = journal.begin(pool).await?;
+    store::lock_flow(tx.conn(), ask.key).await?;
+    if store::open_stock_run(tx.conn(), ask.key, ask.service).await? {
+        return Ok(Outcome::StockRunOpen);
+    }
     // Another change of one of its libraries on its way: nothing of this one is written. The
     // transaction is dropped unwritten.
     let keys = ask

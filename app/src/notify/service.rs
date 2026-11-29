@@ -529,10 +529,34 @@ impl Notifier {
         delivery: Option<i64>,
     ) -> Attempt {
         let started = Instant::now();
+        let mut redact = checked.secret_values();
         let mut attempt = match message::compose(kind, checked, notice, delivery) {
             Err(why) => Attempt::failed(&why),
-            Ok(Message::Post { url, headers, body }) => {
-                let mut req = OutRequest::post(url, Body::Json(body.to_string()));
+            Ok(Message::Post {
+                url,
+                mut headers,
+                body,
+            }) => {
+                let body = body.to_string();
+                if kind == ChannelType::Webhook
+                    && let Some(secret) = checked.text("signingSecret")
+                {
+                    let id = match delivery {
+                        Some(id) => id.to_string(),
+                        None => {
+                            let id = format!("test-{}", uuid::Uuid::new_v4().simple());
+                            headers.push(("Singularr-Delivery".into(), id.clone()));
+                            id
+                        }
+                    };
+                    let at = Utc::now().timestamp();
+                    let signature = message::webhook_signature(secret, &id, at, body.as_bytes());
+                    // A destination may echo its received headers in an error body.
+                    redact.push(signature.trim_start_matches("v1=").to_string());
+                    headers.push(("Singularr-Timestamp".into(), at.to_string()));
+                    headers.push(("Singularr-Signature".into(), signature));
+                }
+                let mut req = OutRequest::post(url, Body::Json(body));
                 for (name, value) in headers {
                     req = req.header(&name, value);
                 }
@@ -540,7 +564,7 @@ impl Notifier {
                     Ok(res) => Attempt {
                         ok: res.ok(),
                         status: Some(i32::from(res.status)),
-                        detail: message::answer_words(&res.body),
+                        detail: message::redacted_answer_words(&res.body, &redact),
                         ms: 0,
                     },
                     Err(e) => Attempt::failed(&e.to_string()),
@@ -560,7 +584,7 @@ impl Notifier {
                 },
             },
         };
-        attempt.detail = message::scrub(&attempt.detail, &checked.secret_values());
+        attempt.detail = message::scrub(&attempt.detail, &redact);
         attempt.ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         attempt
     }

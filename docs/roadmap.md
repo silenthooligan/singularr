@@ -4,7 +4,7 @@ Singularr is built to manage a media library from one application. The public ed
 
 ## Two ways to run a library
 
-**Singularr Native** starts with Plex and the built-in library tools. Native search, grab, import and request fulfillment are tracked separately from request intake. Native subtitle acquisition, retention, cleanup and music acquisition are additional milestones.
+**Singularr Native** starts with Plex and the built-in library tools. Native search, grab, import and request fulfillment are tracked separately from request intake. Native subtitle acquisition, retention and cleanup are later milestones. [Plex viewer access without Seerr](https://github.com/silenthooligan/singularr/issues/67) and [music acquisition without Lidarr](https://github.com/silenthooligan/singularr/issues/68) have their own acceptance criteria.
 
 **Connected stack** brings supported managers, clients and processing workers into the same workspace. Each service owns its files and exposes its supported actions. The same API powers both paths. [Setup and management paths](https://github.com/silenthooligan/singularr/issues/66)
 
@@ -43,7 +43,9 @@ Singularr is built to manage a media library from one application. The public ed
   ([#41](https://github.com/silenthooligan/singularr/issues/41)).
 - Basic steps for a stock Tdarr, built from Tdarr's Community plugins, beside the smart steps that
   need the processing toolkit on the node ([#42](https://github.com/silenthooligan/singularr/issues/42)).
-- Request an individual episode from the public portal and follow its fulfillment. Show ratings with their sources on title pages. [Native requests](https://github.com/silenthooligan/singularr/issues/47) and [ratings](https://github.com/silenthooligan/singularr/issues/48)
+- Show Rotten Tomatoes critics and audience, IMDb, TMDB, and other supplied ratings on movies and shows. Include provider attribution on title details, poster preferences, sortable and filterable library columns, Discover and the viewer portal. [Ratings](https://github.com/silenthooligan/singularr/issues/48)
+- Follow a requested movie, season or single episode through approval, acquisition and availability. [Request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
+- Review the owner and viewer journeys, automation and connector boundaries against runnable builds. [Product review and verification](https://github.com/silenthooligan/singularr/issues/62)
 - Connect demand-based triggers, signed webhooks and optional user scripts to the same actions exposed by the API. [Automation](https://github.com/silenthooligan/singularr/issues/53) and [webhook delivery ownership](https://github.com/silenthooligan/singularr/issues/55)
 
 ## Milestones

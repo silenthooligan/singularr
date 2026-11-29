@@ -119,6 +119,7 @@ struct FakeTdarr {
     forget: AtomicBool,
     /// While set, a flow written is refused (400, in Tdarr's words).
     refuse_flows: AtomicBool,
+    missing_health: AtomicBool,
     /// While set, a library written is refused (400, in Tdarr's words).
     refuse_libraries: AtomicBool,
     /// While set, an update merges as a store that sets each leaf would: a list item by item,
@@ -227,6 +228,17 @@ impl Transport for FakeTdarr {
             .push((path.clone(), body.clone()));
         let data = &body["data"];
         match path.as_str() {
+            "/api/v2/search-flow-plugins" => {
+                let plugins: Value =
+                    serde_json::from_str(include_str!("fixtures/stock_tdarr_plugins.json"))
+                        .unwrap();
+                let name = data["string"].as_str().unwrap_or_default();
+                if name == "runHealthCheck" && self.missing_health.load(Ordering::SeqCst) {
+                    ok(json!([[], "Community"]).to_string())
+                } else {
+                    ok(plugins[name].to_string())
+                }
+            }
             "/api/v2/cruddb" => {
                 let collection = data["collection"].as_str().unwrap_or_default().to_string();
                 let id = data["docID"].as_str().unwrap_or_default().to_string();
@@ -1269,6 +1281,119 @@ async fn each_act_does_its_one_thing_and_refuses_what_is_not_its() {
     assert_eq!(writes(), before);
 
     let _ = std::fs::remove_dir_all(&dir);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
+    let Some(t) = TestDb::new("controller_stock").await else {
+        return;
+    };
+    let dir = flows_folder("stock");
+    std::fs::remove_file(dir.join("convert-hevc.toml")).unwrap();
+    let controller = dir.join("_controller.toml");
+    let config = std::fs::read_to_string(&controller)
+        .unwrap()
+        .replace("launcher = \"/toolkit/run\"", "");
+    std::fs::write(controller, config).unwrap();
+    let path = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, path);
+    allow_every_action(&st).await;
+    let app = routes::router(st.clone());
+    let at = "/api/v1/processing/flows/check-health";
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let mut flow = json!({"key":"check-health","name":"Check health","steps":[{"kind":"verify","health":"quick"}],"output":{"to":"check_only"}});
+    let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert!(status.is_success(), "{saved}");
+    flow["steps"][0]["video_coverage"] = json!(0.8);
+    let (status, refused) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Health setting")
+    );
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(
+        card["written"]["flow"]["flowPlugins"][1]["inputsDB"]["type"], "quick",
+        "{card}"
+    );
+    fake.missing_health.store(true, Ordering::SeqCst);
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["enabled"], false);
+    assert!(
+        card["writtenError"]
+            .as_str()
+            .unwrap()
+            .contains("runHealthCheck")
+    );
+    let (status, refused) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(fake.writes().is_empty());
+    fake.missing_health.store(false, Ordering::SeqCst);
+    let running = acts_runtime(&st);
+    let (status, applied) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["state"], "available");
+    assert_eq!(
+        fake.doc(FLOWS, "singularr-check-health").unwrap()["flowPlugins"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let worker = st.engines.processor("tdarr").unwrap();
+    let last = store::last_apply(&t.pool, "check-health")
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = saved["stepsHash"].as_str().unwrap();
+    controller::check_stock_documents(worker, "check-health", "media", hash, &last)
+        .await
+        .unwrap();
+    let library = "singularr-check-health-media";
+    let mut drift = fake.doc(LIBRARIES, library).unwrap();
+    drift["folderToFolderConversionDeleteSource"] = json!(true);
+    fake.put(LIBRARIES, drift);
+    assert!(
+        controller::check_stock_documents(worker, "check-health", "media", hash, &last)
+            .await
+            .is_err()
+    );
+    let queue_path = "/srv/media/queue/check-health/run/native.mkv";
+    open_run(&t.pool, "tdarr:stock", queue_path).await;
+    sqlx::query(
+        "UPDATE processing_runs SET controller=true, flow_key='check-health', flow_version=1,
+        class='hand', root='media', plan=$1 WHERE id='tdarr:stock'",
+    )
+    .bind(json!({"output":{"to":"check_only"},"frame":{"steps_hash":hash}}))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let before = fake.writes();
+    let (status, blocked) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["enabled"], false);
+    let act = sent(
+        &st,
+        new::enqueue("tdarr", library, queue_path, Some("tdarr:stock"), ACTOR),
+    )
+    .await;
+    assert_eq!(act.state, "failed");
+    assert!(act.error.as_deref().unwrap().contains("changed"));
+    assert_eq!(fake.writes(), before, "no change or enqueue went out");
+    std::fs::remove_dir_all(dir).unwrap();
     t.drop_db().await;
 }
 

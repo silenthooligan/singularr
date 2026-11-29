@@ -709,6 +709,7 @@ pub fn named_like_a_secret(name: &str) -> bool {
 /// its session secret, the TMDB read token and its public address. Nothing else.
 #[derive(Clone)]
 pub struct RequestsFaceConfig {
+    pub watch_region: String,
     pub database_url: String,
     pub session_secret: String,
     pub tmdb_token: Option<String>,
@@ -717,6 +718,13 @@ pub struct RequestsFaceConfig {
     pub public_url: String,
     pub db_max_connections: u32,
     pub http_timeout: Duration,
+}
+
+fn watch_region(env: &dyn Env) -> String {
+    set(env, "SINGULARR_WATCH_REGION")
+        .map(|r| r.to_ascii_uppercase())
+        .filter(|r| r.len() == 2 && r.bytes().all(|c| c.is_ascii_uppercase()))
+        .unwrap_or_else(|| "US".to_string())
 }
 
 impl RequestsFaceConfig {
@@ -773,6 +781,7 @@ impl RequestsFaceConfig {
         Ok(RequestsFaceConfig {
             database_url,
             session_secret,
+            watch_region: watch_region(env),
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             public_url,
             db_max_connections: set(env, "SINGULARR_REQUESTS_DB_MAX_CONNECTIONS")
@@ -802,6 +811,11 @@ impl fmt::Display for RequestsFaceConfig {
             f,
             "  SINGULARR_TMDB_TOKEN              {}",
             secret(&self.tmdb_token)
+        )?;
+        writeln!(
+            f,
+            "  SINGULARR_WATCH_REGION            {}",
+            self.watch_region
         )?;
         write!(f, "  SINGULARR_REQUESTS_PUBLIC_URL     {}", self.public_url)
     }
@@ -1635,10 +1649,7 @@ impl Config {
             movie_folders,
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
-            watch_region: set(env, "SINGULARR_WATCH_REGION")
-                .map(|r| r.to_ascii_uppercase())
-                .filter(|r| r.len() == 2 && r.chars().all(|c| c.is_ascii_uppercase()))
-                .unwrap_or_else(|| "US".to_string()),
+            watch_region: watch_region(env),
             plex_web_url: set(env, "SINGULARR_PLEX_WEB_URL")
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
                 .map(|u| base_url(&u))
@@ -2849,6 +2860,15 @@ mod tests {
         assert_eq!(Face::from_env(&e).unwrap(), Face::Requests);
         let e = BTreeMap::from([("SINGULARR_FACE", "public")]);
         assert!(matches!(Face::from_env(&e), Err(ConfigError::Invalid(..))));
+    }
+
+    #[test]
+    fn the_face_uses_the_same_region_as_the_owner_for_certification() {
+        let mut env = face_env();
+        env.insert("SINGULARR_WATCH_REGION", "gb");
+        assert_eq!(RequestsFaceConfig::from(&env).unwrap().watch_region, "GB");
+        env.insert("SINGULARR_WATCH_REGION", "not-a-region");
+        assert_eq!(RequestsFaceConfig::from(&env).unwrap().watch_region, "US");
     }
 
     #[test]

@@ -297,7 +297,7 @@
       const sort = t.closest('[data-sort]'); if (sort) { const s = st(); const k = sort.dataset.sort; const c = cols.find(x => x.key === k); const first = ['num', 'size', 'date', 'rel', 'progress'].includes(c?.type) ? 'desc' : 'asc'; const dir = s.sort?.key === k ? (s.sort.dir === 'asc' ? 'desc' : 'asc') : first; set({ sort: `${k}:${dir}`, page: null }); return; }
       if (t.closest('[data-filters]')) { panelOpen = !panelOpen; draw(); if (panelOpen) $('[data-panel] :is([data-range], [data-opt])', el)?.focus(); return; }
       const mo = t.closest('[data-more]'); if (mo) { more.has(mo.dataset.more) ? more.delete(mo.dataset.more) : more.add(mo.dataset.more); draw(); return; }
-      if (t.closest('[data-panel]')) return;
+      if (t.closest('.mq-filterpanel')) return;
       const drop = t.closest('[data-drop]'); if (drop) { const s = st(); const left = (s.f[drop.dataset.drop] || []).filter(v => v !== drop.dataset.v); set({ ['f.' + drop.dataset.drop]: pack(left) || null, page: null }); return; }
       if (t.closest('[data-clear]')) { if (q) q.value = ''; set({ ...Object.fromEntries(facets.map(f => ['f.' + f.key, null])), q: null, view: null, page: null }); return; }
       const pg = t.closest('[data-page]'); if (pg && !pg.disabled) { set({ page: pg.dataset.page === '1' ? null : pg.dataset.page }); el.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
@@ -332,7 +332,7 @@
     q?.addEventListener('input', () => set({ q: q.value.trim() || null, page: null }));
     el.addEventListener('pointerenter', () => { active = ctl; });
     /* Escape in the Filter panel closes it, and the Filter button has the focus again. */
-    el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('[data-panel]')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
+    el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('.mq-filterpanel')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
     function open(tr) {
       const r = shown[tr.dataset.i]; if (!r) return;
       if (tr.dataset.href) { location.href = tr.dataset.href; return; }

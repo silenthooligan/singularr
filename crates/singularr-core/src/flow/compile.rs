@@ -161,11 +161,11 @@ impl Controller {
     }
 }
 
-/// How the steps are built. P1 knows one form: every step runs the toolkit. P10 adds the
-/// basic form, Tdarr's Community plugins with the settings as their inputs.
+/// The toolkit runs arbitrary supported flows. Stock health uses two verified Community plugins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Toolkit,
+    StockHealth,
 }
 
 /// What the compiler is given beside the flow.
@@ -305,6 +305,30 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             out
         }
     };
+    let stock = if target.form == Form::StockHealth {
+        if template
+            .get("decisionMaker")
+            .is_some_and(|d| !d.is_object())
+        {
+            return Err(FlowError::Invalid(
+                "The library template needs a valid decisionMaker object for stock Tdarr flows."
+                    .into(),
+            ));
+        }
+        if served.is_empty() {
+            return Err(FlowError::Invalid(
+                "Configure a queue root for this health check.".into(),
+            ));
+        }
+        Some(flow.stock_health()?)
+    } else {
+        if flow.output.to == super::To::CheckOnly {
+            return Err(FlowError::Invalid(
+                "Check only uses the stock Tdarr health check.".into(),
+            ));
+        }
+        None
+    };
     let steps_hash = flow.steps_hash();
     let steps = flow.run_steps();
     let names = node_names(&steps);
@@ -312,13 +336,24 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
         "input",
         "Input",
         "inputFile",
-        json!({"fileAccessChecks": "true", "pauseNodeIfAccessChecksFail": "true"}),
+        if stock.is_some() {
+            json!({"fileAccessChecks":"false","pauseNodeIfAccessChecksFail":"false"})
+        } else {
+            json!({"fileAccessChecks": "true", "pauseNodeIfAccessChecksFail": "true"})
+        },
         0,
     )];
     for (s, name) in steps.iter().zip(&names) {
         let row = nodes.len();
-        nodes.push(match target.form {
-            Form::Toolkit => toolkit_node(target.launcher, s, name, row),
+        nodes.push(match stock {
+            Some(health) => node(
+                &node_id(s),
+                name,
+                "runHealthCheck",
+                json!({"type":health.id(), "gpuAcceleration":"none"}),
+                row,
+            ),
+            None => toolkit_node(target.launcher, s, name, row),
         });
     }
     let edges: Vec<Value> = nodes
@@ -369,6 +404,13 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             // queue file again.
             map.insert("processHealthChecks".into(), json!(false));
             map.insert("processLibrary".into(), json!(true));
+            if stock.is_some() {
+                // Run the graph as a transcode job. The graph only reads the source.
+                map.insert("processTranscodes".into(), json!(true));
+                map.insert("folderToFolderConversion".into(), json!(false));
+                map.insert("folderToFolderConversionDeleteSource".into(), json!(false));
+                map.insert("copyIfConditionsMet".into(), json!(false));
+            }
             map.insert("flowId".into(), json!(id));
             map.insert("schedule".into(), schedule(flow));
             let decision = map.entry("decisionMaker").or_insert_with(|| json!({}));

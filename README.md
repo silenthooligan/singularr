@@ -107,7 +107,11 @@ records the decision. The workspace links to the configured Requests portal, whe
 - **Notifications:** a choice of channels per event: Slack, Discord, email, webhooks, ntfy, Telegram,
   Pushover and Gotify. Webhooks use at-least-once delivery. A retry carries the same
   `Singularr-Delivery` header. A receiver can commit that identifier with its local changes
-  in one transaction, or pass it as an idempotency key to the service it calls.
+  in one transaction, or pass it as an idempotency key to the service it calls. Configure an
+  optional signing secret in Settings → Notifications to authenticate deliveries with HMAC-SHA256.
+  The [Python receiver](examples/webhook_receiver.py) verifies signatures and records each
+  delivery once in SQLite. It accepts a five-minute clock difference. Use a separate receiver
+  database for each installation.
 - **Journal:** every change and decision and the person or job behind it.
 - **API:** every action in the interface is available under `/api/v1`. The OpenAPI description is at
   `/api/v1/openapi.json`.

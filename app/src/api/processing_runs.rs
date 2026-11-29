@@ -677,36 +677,62 @@ async fn planned(
         None
     };
     let conflict = (StatusCode::CONFLICT, "singularr.conflict");
-    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) =
-        if let Some(tag) = protected {
-            (
-                Some(super::processing::protected_words(tag)),
-                Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
-            )
-        } else if held_by.is_some() {
-            (
-                Some(OPEN_RUN.to_string()),
-                Some((StatusCode::CONFLICT, "singularr.already_staged")),
-            )
-        } else if let Some((words, status, code)) = manager_misfit {
-            (Some(words), Some((status, code)))
-        } else if let Some((_, words)) = unready(in_force.version, &standing, probed) {
-            (Some(words.to_string()), Some(conflict))
-        } else if naming_failed || episodes_unread {
-            (
-                Some(format!("Couldn't reach {manager_word}")),
-                Some(conflict),
-            )
-        } else if no_episodes {
-            (
-                Some(format!("No episodes in {manager_word}")),
-                Some(conflict),
-            )
-        } else if let Some((words, status, code)) = misfit(&plan, None) {
-            (Some(words), Some((status, code)))
-        } else {
-            (None, None)
-        };
+    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) = if let Some(tag) =
+        protected
+    {
+        (
+            Some(super::processing::protected_words(tag)),
+            Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
+        )
+    } else if held_by.is_some() {
+        (
+            Some(OPEN_RUN.to_string()),
+            Some((StatusCode::CONFLICT, "singularr.already_staged")),
+        )
+    } else if let Some((words, status, code)) = manager_misfit {
+        (Some(words), Some((status, code)))
+    } else if let Some((_, words)) = unready(in_force.version, &standing, probed) {
+        (Some(words.to_string()), Some(conflict))
+    } else if naming_failed || episodes_unread {
+        (
+            Some(format!("Couldn't reach {manager_word}")),
+            Some(conflict),
+        )
+    } else if no_episodes {
+        (
+            Some(format!("No episodes in {manager_word}")),
+            Some(conflict),
+        )
+    } else if let Some((words, status, code)) = misfit(&plan, None) {
+        (Some(words), Some((status, code)))
+    } else if let Err(reason) =
+        super::processing_flows::check_stock_worker(state, &flow, state.engines.processor(service))
+            .await
+    {
+        (Some(reason), Some(conflict))
+    } else {
+        (None, None)
+    };
+    let (why, refusal) = if why.is_none()
+        && flow.output.to == singularr_core::flow::To::CheckOnly
+        && let (Some(worker), Some(applied), Some(root)) = (
+            state.engines.processor(service),
+            &standing.apply,
+            &standing.root,
+        )
+        && let Err(reason) = crate::processing::controller::check_stock_documents(
+            worker,
+            &flow.key,
+            &root.id,
+            &flow.steps_hash(),
+            applied,
+        )
+        .await
+    {
+        (Some(reason), Some(conflict))
+    } else {
+        (why, refusal)
+    };
     let view = PlanView {
         service: service.to_string(),
         file: PlanFile {
@@ -1172,6 +1198,12 @@ pub(super) async fn start(
     )
     .await?;
     match started {
+        Started::GraphChanged => Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Not started",
+            "The applied health flow changed. Review its Tdarr tab.",
+        )),
         Started::Queued(run) => Ok((
             StatusCode::CREATED,
             Json(json!({"run": ControllerRunView::of(&run), "plan": p.view})),

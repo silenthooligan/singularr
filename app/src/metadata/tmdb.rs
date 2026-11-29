@@ -76,6 +76,7 @@ pub struct TmdbSeason {
 /// What a title page shows of a title.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TmdbTitle {
+    pub details: ViewerDetails,
     pub vote_average: Option<f64>,
     pub vote_count: Option<i64>,
     pub kind: TitleKind,
@@ -90,6 +91,74 @@ pub struct TmdbTitle {
     pub runtime: Option<i32>,
     /// The seasons of a show, specials (season 0) left out.
     pub seasons: Vec<TmdbSeason>,
+}
+
+/// Public metadata from the signed-in viewer's one TMDB read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ViewerDetails {
+    pub certification: Option<String>,
+    pub region: String,
+    pub tagline: Option<String>,
+    pub status: Option<String>,
+    pub networks: Vec<String>,
+    pub studios: Vec<String>,
+    pub cast: Vec<super::record::CastCredit>,
+    pub recommended: Vec<super::record::Card>,
+    pub similar: Vec<super::record::Card>,
+}
+
+pub fn viewer_record(
+    kind: TitleKind,
+    id: i64,
+    raw: &serde_json::Value,
+    region: &str,
+) -> Option<TmdbTitle> {
+    if id <= 0 || raw.get("id")?.as_i64()? != id {
+        return None;
+    }
+    let title = super::records::title_record(kind, raw, region);
+    let seasons = title
+        .seasons
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.number > 0)
+        .map(|s| TmdbSeason {
+            number: s.number,
+            name: s.name,
+            episodes: s.total,
+            air_date: s.air_date,
+        })
+        .collect();
+    Some(TmdbTitle {
+        details: ViewerDetails {
+            certification: title.certification,
+            region: region.to_string(),
+            tagline: title.tagline,
+            status: title.status,
+            networks: title
+                .networks
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.name)
+                .collect(),
+            studios: title.studios.into_iter().map(|s| s.name).collect(),
+            cast: title.cast,
+            recommended: title.recommendations,
+            similar: title.similar,
+        },
+        vote_average: raw.get("vote_average").and_then(serde_json::Value::as_f64),
+        vote_count: raw.get("vote_count").and_then(serde_json::Value::as_i64),
+        kind,
+        tmdb_id: id,
+        title: title.title,
+        year: title.year,
+        overview: title.overview,
+        poster_path: title.poster,
+        backdrop_path: title.backdrop,
+        genres: title.genres,
+        runtime: title.runtime,
+        seasons,
+    })
 }
 
 #[derive(Deserialize)]
@@ -193,6 +262,27 @@ impl Tmdb {
             .collect())
     }
 
+    /// Only public title metadata is requested. Submitting a request still uses the compact detail read.
+    pub async fn viewer_title(
+        &self,
+        kind: TitleKind,
+        id: i64,
+        region: &str,
+    ) -> Result<Option<TmdbTitle>, MetadataError> {
+        let path = match kind {
+            TitleKind::Movie => format!(
+                "/movie/{id}?append_to_response=credits,release_dates,recommendations,similar"
+            ),
+            TitleKind::Show => format!(
+                "/tv/{id}?append_to_response=aggregate_credits,content_ratings,recommendations,similar"
+            ),
+        };
+        Ok(self
+            .get_json(&path)
+            .await?
+            .and_then(|raw| viewer_record(kind, id, &raw, region)))
+    }
+
     /// One title's page facts. `Ok(None)` when TMDB has no such title.
     pub async fn details(
         &self,
@@ -205,6 +295,7 @@ impl Tmdb {
         };
         let raw: Option<RawDetail> = self.get(&path).await?;
         Ok(raw.map(|d| TmdbTitle {
+            details: ViewerDetails::default(),
             vote_average: d.vote_average,
             vote_count: d.vote_count,
             kind,

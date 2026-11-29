@@ -1170,6 +1170,92 @@ fn templates_name_known_tokens_alone() {
 }
 
 #[test]
+fn stock_health_checks_compile_only_the_verified_native_graph() {
+    let template = json!({"decisionMaker":{"settingsPlugin":true},"folderToFolderConversion":true,
+        "folderToFolderConversionDeleteSource":true,"copyIfConditionsMet":true});
+    let roots = roots();
+    let target = Target {
+        form: Form::StockHealth,
+        launcher: "",
+        roots: &roots[..1],
+        template: &template,
+    };
+    let make = |mode| {
+        Flow::from_json(json!({"key":"health","name":"Check health",
+        "steps":[{"kind":"verify","health":mode}],"output":{"to":"check_only"}}))
+        .unwrap()
+    };
+    let mut hashes = Vec::new();
+    for mode in ["quick", "thorough"] {
+        let flow = make(mode);
+        flow.check(&Installation {
+            toolkit: false,
+            roots: &roots,
+            folder_libraries: &[],
+        })
+        .unwrap();
+        let compiled = compile::compile(&flow, &target).unwrap();
+        let nodes = compiled.flow["flowPlugins"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["pluginName"], "inputFile");
+        assert_eq!(
+            nodes[0]["inputsDB"],
+            json!({"fileAccessChecks":"false","pauseNodeIfAccessChecksFail":"false"})
+        );
+        assert_eq!(nodes[1]["pluginName"], "runHealthCheck");
+        assert_eq!(
+            nodes[1]["inputsDB"],
+            json!({"type":mode,"gpuAcceleration":"none"})
+        );
+        assert!(
+            nodes
+                .iter()
+                .all(|n| n["sourceRepo"] == "Community" && n["version"] == "1.0.0")
+        );
+        assert_eq!(
+            compiled.flow["flowEdges"],
+            json!([{"id":"e1","source":"input","sourceHandle":"1","target":nodes[1]["id"]}])
+        );
+        let lib = &compiled.libraries[0].library;
+        for key in [
+            "processHealthChecks",
+            "folderToFolderConversion",
+            "folderToFolderConversionDeleteSource",
+            "copyIfConditionsMet",
+        ] {
+            assert_eq!(lib[key], false, "{key}");
+        }
+        assert_eq!(lib["processTranscodes"], true);
+        assert_eq!(lib["decisionMaker"]["settingsPlugin"], false);
+        assert_eq!(lib["decisionMaker"]["settingsFlows"], true);
+        assert_eq!(flow.run_steps().len(), 1);
+        hashes.push(compiled.steps_hash);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert!(
+        compile::compile(
+            &make("quick"),
+            &Target {
+                roots: &[],
+                ..target
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        compile::compile(
+            &make("quick"),
+            &Target {
+                template: &json!({"decisionMaker":false}),
+                ..target
+            }
+        )
+        .is_err()
+    );
+    assert!(compile::compile(&example(), &target).is_err());
+}
+
+#[test]
 fn the_compiler_writes_one_flow_and_a_library_per_root() {
     let flow = example();
     let template = json!({

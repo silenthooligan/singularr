@@ -878,6 +878,20 @@ pub async fn rule_files(
     pool: &PgPool,
     copies: Option<&[i64]>,
 ) -> Result<Vec<RuleFileRow>, sqlx::Error> {
+    use futures::TryStreamExt;
+    rule_file_rows(pool, copies, 0, i64::MAX, None)
+        .try_collect()
+        .await
+}
+
+/// Yield copies in catalog order from a single PostgreSQL snapshot.
+pub fn rule_file_rows<'p>(
+    pool: &'p PgPool,
+    copies: Option<&[i64]>,
+    after: i64,
+    through: i64,
+    limit: Option<i64>,
+) -> futures::stream::BoxStream<'p, Result<RuleFileRow, sqlx::Error>> {
     sqlx::query_as::<_, RuleFileRow>(
         "SELECT c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
                 te.path AS folder, c.relative_path, c.size_bytes, c.held, c.media_info,
@@ -886,12 +900,14 @@ pub async fn rule_files(
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
-         WHERE $1::bigint[] IS NULL OR c.id = ANY($1)
-         ORDER BY c.id",
+         WHERE ($1::bigint[] IS NULL OR c.id = ANY($1)) AND c.id > $2 AND c.id <= $3
+         ORDER BY c.id LIMIT $4",
     )
     .bind(copies.map(<[i64]>::to_vec))
-    .fetch_all(pool)
-    .await
+    .bind(after)
+    .bind(through)
+    .bind(limit)
+    .fetch(pool)
 }
 
 // Reads for the sync -----------------------------------------------------------------------------

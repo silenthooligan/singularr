@@ -20,7 +20,7 @@ use super::model::{IMPORTED, file_name};
 use super::sends::{self, RuleSend};
 use super::store;
 use crate::catalog::store::{self as catalog_store, RuleFileRow, TitleRef};
-use crate::core::journal::Journal;
+use crate::core::journal::{Journal, JournalTx};
 use crate::core::outbound::Access;
 use crate::core::outbox::{EnqueueError, Enqueued, Outbox};
 use crate::core::store as core_store;
@@ -333,13 +333,13 @@ pub fn decide(rule: &RuleRow, file: &RuleFile, facts: Facts<'_>) -> Decision {
 /// What the files of these titles that processing made are named: the results of their
 /// imported runs, by title.
 async fn processed_names(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     files: &[&RuleFile],
 ) -> Result<HashSet<(i64, String)>, sqlx::Error> {
     let mut ids: Vec<i64> = files.iter().map(|f| f.title.id).collect();
     ids.sort_unstable();
     ids.dedup();
-    Ok(store::results_of_titles(pool, &ids, IMPORTED)
+    Ok(store::results_of_titles(conn, &ids, IMPORTED)
         .await?
         .into_iter()
         .map(|(title, path)| (title, file_name(&path).to_string()))
@@ -351,8 +351,7 @@ async fn processed_names(
 /// this call and before it.
 #[allow(clippy::too_many_arguments)]
 async fn apply(
-    pool: &PgPool,
-    journal: &Journal,
+    tx: &mut JournalTx,
     engines: &EngineSet,
     sync: bool,
     outbox: &Outbox,
@@ -361,7 +360,7 @@ async fn apply(
     sent: &mut HashSet<String>,
 ) -> Result<Vec<NewLog>, String> {
     let files: Vec<&RuleFile> = matched.iter().map(|(_, f, ..)| *f).collect();
-    let processed = processed_names(pool, &files)
+    let processed = processed_names(tx.conn(), &files)
         .await
         .map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(matched.len());
@@ -409,7 +408,6 @@ async fn apply(
                 // own. A file another claim holds is not sent. Neither is one whose file and flow an
                 // open act of a send by hand holds.
                 let db = |e: sqlx::Error| e.to_string();
-                let mut tx = journal.begin(pool).await.map_err(db)?;
                 let Some(claim) = store::claim_send(tx.conn(), &entry).await.map_err(db)? else {
                     entry.outcome = "skipped";
                     entry.detail = Some("Sent before".to_string());
@@ -435,17 +433,19 @@ async fn apply(
                 }) {
                     act.actor = principal.to_string();
                 }
-                match outbox.enqueue(&mut tx, act).await {
+                match outbox.enqueue(tx, act).await {
                     Ok(Enqueued::New(act) | Enqueued::Same(act)) => {
                         store::name_act(tx.conn(), claim, act.id)
                             .await
                             .map_err(db)?;
-                        tx.commit().await.map_err(db)?;
                         entry.claimed = true;
                         entry.outcome = "sending";
                         sent.insert(path.clone());
                     }
                     Ok(Enqueued::Open(_)) => {
+                        store::release_unqueued_claim(tx.conn(), claim)
+                            .await
+                            .map_err(db)?;
                         entry.outcome = "skipped";
                         entry.detail = Some("Sending".to_string());
                     }
@@ -489,7 +489,11 @@ pub async fn import_pass(
     let db = |e: sqlx::Error| e.to_string();
     let Some(after) = store::rules_cursor(pool).await.map_err(db)? else {
         let latest = core_store::latest_event_id(pool).await.map_err(db)?;
-        store::set_rules_cursor(pool, latest).await.map_err(db)?;
+        let mut tx = journal.begin(pool).await.map_err(db)?;
+        store::advance_rules_cursor(tx.conn(), None, latest)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         return Ok(ImportPassed::default());
     };
     let events = core_store::events_after(pool, after, EVENTS_AT_ONCE)
@@ -503,93 +507,181 @@ pub async fn import_pass(
         .filter(|e| IMPORT_KINDS.contains(&e.kind.as_str()) && e.subject_type == "copy")
         .filter_map(|e| Some((e.id, e.subject_id.parse::<i64>().ok()?)))
         .collect();
-    let rules: Vec<RuleRow> = store::rules(pool)
+    let ids: Vec<i64> = imports.iter().map(|(_, copy)| *copy).collect();
+    let files: HashMap<i64, RuleFile> = catalog_store::rule_files(pool, Some(ids.as_slice()))
         .await
         .map_err(db)?
         .into_iter()
-        .filter(|r| r.run_on == ON_IMPORT)
+        .map(|row| (row.id, RuleFile::of(row)))
         .collect();
+    let mut tx = journal.begin(pool).await.map_err(db)?;
+    if !store::advance_rules_cursor(tx.conn(), Some(after), last)
+        .await
+        .map_err(db)?
+    {
+        return Ok(ImportPassed::default());
+    }
     let mut passed = ImportPassed {
         imports: imports.len(),
         ..ImportPassed::default()
     };
-    let mut entries = Vec::new();
-    if !imports.is_empty() && !rules.is_empty() {
-        let ids: Vec<i64> = imports.iter().map(|(_, copy)| *copy).collect();
-        let files: HashMap<i64, RuleFile> = catalog_store::rule_files(pool, Some(ids.as_slice()))
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|row| (row.id, RuleFile::of(row)))
-            .collect();
-        let mut matched = Vec::new();
-        for (event, copy) in &imports {
-            let Some(file) = files.get(copy) else {
-                continue;
-            };
-            for rule in &rules {
-                if let Some(evidence) = matches(&rule.conditions, file, policy) {
-                    matched.push((rule, file, evidence, Some(*event)));
-                }
+    if imports.is_empty() {
+        tx.commit().await.map_err(db)?;
+        return Ok(passed);
+    }
+    let rules = store::import_rules(tx.conn()).await.map_err(db)?;
+    let mut matched = Vec::new();
+    for (event, copy) in &imports {
+        let Some(file) = files.get(copy) else {
+            continue;
+        };
+        for rule in &rules {
+            if let Some(evidence) = matches(&rule.conditions, file, policy) {
+                matched.push((rule, file, evidence, Some(*event)));
             }
         }
-        let paths: Vec<String> = matched
-            .iter()
-            .filter_map(|(_, f, ..)| f.path.clone())
-            .collect();
-        let claims = store::claims_of(pool, &paths).await.map_err(db)?;
-        // A pass after one that was cut short reads its imports again. The claim of the same rule
-        // and import is that pass's entry: its row is written already.
-        let own: HashSet<(String, i64, Option<i64>)> = claims.iter().cloned().collect();
-        matched.retain(|(rule, file, _, event)| {
-            file.path
-                .as_ref()
-                .is_none_or(|p| !own.contains(&(p.clone(), rule.id, *event)))
-        });
-        let mut sent: HashSet<String> = claims.iter().map(|(path, ..)| path.clone()).collect();
-        entries = apply(
-            pool, journal, engines, sync, outbox, None, matched, &mut sent,
-        )
-        .await?;
     }
+    let paths: Vec<String> = matched
+        .iter()
+        .filter_map(|(_, f, ..)| f.path.clone())
+        .collect();
+    let claims = store::claims_of(tx.conn(), &paths).await.map_err(db)?;
+    // A pass after one that was cut short reads its imports again. The claim of the same rule
+    // and import is that pass's entry: its row is written already.
+    let own: HashSet<(String, i64, Option<i64>)> = claims.iter().cloned().collect();
+    matched.retain(|(rule, file, _, event)| {
+        file.path
+            .as_ref()
+            .is_none_or(|p| !own.contains(&(p.clone(), rule.id, *event)))
+    });
+    let mut sent: HashSet<String> = claims.iter().map(|(path, ..)| path.clone()).collect();
+    let entries = apply(&mut tx, engines, sync, outbox, None, matched, &mut sent).await?;
     passed.logged = entries.len();
     passed.sent = entries.iter().filter(|e| e.claimed).count();
-    let mut tx = pool.begin().await.map_err(db)?;
-    store::insert_log(&mut tx, &entries).await.map_err(db)?;
-    store::move_rules_cursor(&mut tx, last).await.map_err(db)?;
+    store::insert_log(tx.conn(), &entries).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(passed)
 }
 
-/// The files of the library a rule's conditions match now, with the evidence of each, in the
-/// catalog's order.
+/// Count all matching copies, retaining at most the requested sample in catalog order.
 pub async fn matching(
     pool: &PgPool,
     conditions: &RuleConditions,
     policy: &Policy,
-) -> Result<Vec<(RuleFile, String)>, sqlx::Error> {
-    Ok(catalog_store::rule_files(pool, None)
-        .await?
-        .into_iter()
-        .map(RuleFile::of)
-        .filter_map(|f| {
-            let why = matches(conditions, &f, policy)?;
-            Some((f, why))
-        })
-        .collect())
+    sample_limit: usize,
+) -> Result<(usize, Vec<(RuleFile, String)>), sqlx::Error> {
+    use futures::TryStreamExt;
+    let mut rows = catalog_store::rule_file_rows(pool, None, 0, i64::MAX, None);
+    let mut count = 0;
+    let mut sample = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        let file = RuleFile::of(row);
+        if let Some(why) = matches(conditions, &file, policy) {
+            count += 1;
+            if sample.len() < sample_limit {
+                sample.push((file, why));
+            }
+        }
+    }
+    Ok((count, sample))
 }
 
 /// What a run on request did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestRun {
-    /// Files the rule matches now.
+    /// Matching files counted at the start of this sweep.
     pub matched: usize,
     /// Of those, the ones taken in this run (at most [`REQUEST_MAX`]): each is an entry.
     pub logged: usize,
     /// Of those, the ones claimed with their send's act queued.
     pub sent: usize,
-    /// Matching files not sent before that this run did not take.
+    /// Estimated matches left in this sweep. Zero when no further eligible file was found.
     pub left: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManualProgress {
+    version: i32,
+    generation: u64,
+    after_copy: i64,
+    through: i64,
+    matched: usize,
+    remaining: usize,
+}
+
+struct ManualBatch {
+    files: Vec<(RuleFile, String)>,
+    through: i64,
+    matched: usize,
+    remaining: usize,
+}
+
+/// Count a new sweep once. Later batches resume at the saved copy, recheck current facts,
+/// and stop as soon as one more eligible file proves that another batch exists.
+async fn manual_batch(
+    pool: &PgPool,
+    rule: &RuleRow,
+    policy: &Policy,
+    resume: Option<&ManualProgress>,
+) -> Result<ManualBatch, sqlx::Error> {
+    use futures::TryStreamExt;
+    let through = match resume {
+        Some(progress) => progress.through,
+        None => {
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(max(id), 0) FROM copies")
+                .fetch_one(pool)
+                .await?
+        }
+    };
+    let mut batch = ManualBatch {
+        files: Vec::new(),
+        through,
+        matched: resume.map_or(0, |p| p.matched),
+        remaining: 0,
+    };
+    let mut after = resume.map_or(0, |p| p.after_copy);
+    while after < through {
+        let page: Vec<_> = catalog_store::rule_file_rows(pool, None, after, through, Some(256))
+            .try_collect()
+            .await?;
+        let Some(last) = page.last() else { break };
+        after = last.id;
+        let found: Vec<_> = page
+            .into_iter()
+            .map(RuleFile::of)
+            .filter_map(|file| matches(&rule.conditions, &file, policy).map(|why| (file, why)))
+            .collect();
+        if resume.is_none() {
+            batch.matched += found.len();
+        }
+        let paths: Vec<_> = found.iter().filter_map(|(f, _)| f.path.clone()).collect();
+        let claimed: HashSet<_> = store::sent_paths(pool, &paths).await?.into_iter().collect();
+        for (file, why) in found {
+            if file.path.as_ref().is_some_and(|p| claimed.contains(p)) {
+                continue;
+            }
+            if batch.files.len() < REQUEST_MAX {
+                batch.files.push((file, why));
+            } else if let Some(progress) = resume {
+                batch.remaining = progress.remaining.saturating_sub(batch.files.len()).max(1);
+                return Ok(batch);
+            } else {
+                batch.remaining += 1;
+            }
+        }
+    }
+    Ok(batch)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RequestRunError {
+    #[error("The rule or its batch changed. Reload its current state before running again.")]
+    Changed,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("{0}")]
+    Queue(String),
 }
 
 /// Run a rule now for the files it matches: the ones not sent before, at most [`REQUEST_MAX`],
@@ -605,43 +697,60 @@ pub async fn request_run(
     sync: bool,
     outbox: &Outbox,
     actor: &str,
-) -> Result<RequestRun, String> {
-    let db = |e: sqlx::Error| e.to_string();
-    let found = matching(pool, &rule.conditions, policy).await.map_err(db)?;
-    let paths: Vec<String> = found.iter().filter_map(|(f, _)| f.path.clone()).collect();
-    let mut sent: HashSet<String> = store::sent_paths(pool, &paths)
-        .await
-        .map_err(db)?
-        .into_iter()
-        .collect();
-    let fresh: Vec<&(RuleFile, String)> = found
+) -> Result<RequestRun, RequestRunError> {
+    let marker = format!("manual-rule-{}", rule.id);
+    let previous = crate::core::markers::get(pool, "processing", &marker).await?;
+    let progress: Option<ManualProgress> = previous
+        .as_ref()
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let resume = progress
+        .as_ref()
+        .filter(|p| p.version == rule.version && p.after_copy > 0);
+    let batch = manual_batch(pool, rule, policy, resume).await?;
+    let next = serde_json::json!(ManualProgress {
+        version: rule.version,
+        generation: progress.as_ref().map_or(1, |p| p.generation + 1),
+        after_copy: batch
+            .files
+            .last()
+            .filter(|_| batch.remaining > 0)
+            .map_or(0, |(f, _)| f.copy),
+        through: batch.through,
+        matched: batch.matched,
+        remaining: batch.remaining,
+    });
+
+    // The scan holds no write lock. Recheck the rule and claim the generation before queuing
+    // anything. Its acts, cursor, file log and receipt either all commit or all roll back.
+    let mut tx = journal.begin(pool).await?;
+    if !store::lock_enabled_version(tx.conn(), rule.id, rule.version).await?
+        || !store::advance_manual_batch(tx.conn(), &marker, previous.as_ref(), &next).await?
+    {
+        return Err(RequestRunError::Changed);
+    }
+    let taken = batch
+        .files
         .iter()
-        .filter(|(f, _)| f.path.as_ref().is_none_or(|p| !sent.contains(p)))
-        .collect();
-    let taken: Vec<(&RuleRow, &RuleFile, String, Option<i64>)> = fresh
-        .iter()
-        .take(REQUEST_MAX)
         .map(|(f, why)| (rule, f, why.clone(), None))
         .collect();
     let entries = apply(
-        pool,
-        journal,
+        &mut tx,
         engines,
         sync,
         outbox,
         Some(actor),
         taken,
-        &mut sent,
+        &mut HashSet::new(),
     )
-    .await?;
+    .await
+    .map_err(RequestRunError::Queue)?;
     let result = RequestRun {
-        matched: found.len(),
+        matched: batch.matched,
         logged: entries.len(),
         sent: entries.iter().filter(|e| e.claimed).count(),
-        left: fresh.len().saturating_sub(REQUEST_MAX),
+        left: batch.remaining,
     };
-    let mut tx = journal.begin(pool).await.map_err(db)?;
-    store::insert_log(tx.conn(), &entries).await.map_err(db)?;
+    store::insert_log(tx.conn(), &entries).await?;
     tx.append_one(crate::core::journal::event(
         "processing_rule_ran",
         "rule",
@@ -652,9 +761,8 @@ pub async fn request_run(
             "sent": result.sent, "left": result.left
         }),
     ))
-    .await
-    .map_err(db)?;
-    tx.commit().await.map_err(db)?;
+    .await?;
+    tx.commit().await?;
     Ok(result)
 }
 

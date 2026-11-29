@@ -1393,6 +1393,7 @@ mod tests {
                 (Method::Post, "/api/v2/client/status-tables", true),
                 (Method::Post, "/api/v2/list-footprintId-reports", true),
                 (Method::Post, "/api/v2/read-job-file", true),
+                (Method::Post, "/api/v2/search-flow-plugins", true),
                 (Method::Post, "/api/v2/stats/get-space-saved", true),
                 (Method::Post, "/api/v2/stats/get-worker-verdict-hist", true),
                 (Method::Post, "/api/v2/get-res-stats", true),
@@ -1405,6 +1406,21 @@ mod tests {
         let records = "http://10.0.0.60:8265/api/v2/cruddb";
         assert!(allow.check_call(Method::Post, records, &reading).is_ok());
         assert!(allow.check_call(Method::Post, records, &writing).is_err());
+        let catalog = "http://10.0.0.60:8265/api/v2/search-flow-plugins";
+        for (repo, plugin, expected) in [
+            ("Community", "inputFile", true),
+            ("Community", "runHealthCheck", true),
+            ("Local", "runHealthCheck", false),
+            ("Community", "runCli", false),
+        ] {
+            let body = Body::Json(
+                serde_json::json!({"data":{"pluginType":repo,"string":plugin}}).to_string(),
+            );
+            assert_eq!(
+                allow.check_call(Method::Post, catalog, &body).is_ok(),
+                expected
+            );
+        }
         // The bridge has one act and no read beyond GET.
         let bridge = allow
             .hosts()

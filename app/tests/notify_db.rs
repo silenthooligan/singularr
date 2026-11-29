@@ -31,6 +31,7 @@ use std::time::Duration;
 const HUSH: &str = "http://10.0.0.60:8787";
 const SLACK: &str = "https://hooks.slack.com/services/T000/B000/slack-secret-token";
 const HOOK: &str = "https://hooks.example.com/singularr/hook-path-secret";
+const SIGNING: &str = "fixture-signing-key-with-at-least-32-bytes";
 const LATE: &str = "https://late.example.com/singularr/late-path-secret";
 const DISCORD: &str = "https://discord.com/api/webhooks/1/discord-secret-token";
 const DISCORD_NEW: &str = "https://discord.com/api/webhooks/2/discord-new-token";
@@ -228,7 +229,7 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
     let hook = n
         .create(
             &input(json!({"type": "webhook", "name": "Dashboard",
-                          "settings": {"url": HOOK, "secret": "hook-secret-value"}, "events": all})),
+                          "settings": {"url": HOOK, "secret": "hook-secret-value", "signingSecret": SIGNING}, "events": all})),
             OWNER,
         )
         .await
@@ -345,6 +346,34 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
         "Authorization".to_string(),
         "Bearer hook-secret-value".to_string()
     )));
+    fn signed_id(call: &singularr::core::outbound::OutRequest) -> String {
+        let header = |key: &str| {
+            call.headers
+                .iter()
+                .find(|(k, _)| k == key)
+                .unwrap()
+                .1
+                .as_str()
+        };
+        let id = header("Singularr-Delivery");
+        let at = header("Singularr-Timestamp").parse().unwrap();
+        let Body::Json(body) = &call.body else {
+            panic!("webhook must send JSON");
+        };
+        assert_eq!(
+            header("Singularr-Signature"),
+            singularr::notify::message::webhook_signature(SIGNING, id, at, body.as_bytes())
+        );
+        assert!(!body.contains(SIGNING));
+        assert!(!call.headers.iter().any(|(_, v)| v.contains(SIGNING)));
+        id.to_string()
+    }
+    let first_ids: std::collections::BTreeSet<_> = posted
+        .iter()
+        .filter(|c| c.url == HOOK)
+        .map(signed_id)
+        .collect();
+    assert_eq!(first_ids.len(), 3);
     let mailed = mails.sent();
     assert_eq!(mailed.len(), 1);
     assert_eq!(mailed[0].1.subject, "Integration offline: radarr");
@@ -369,6 +398,14 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
     assert_eq!(n.send_due(now + Span::seconds(10)).await.unwrap(), 0);
     assert_eq!(n.send_due(now + Span::seconds(31)).await.unwrap(), 3);
     assert!(of(&n, hook.id).await.iter().all(|d| d.attempts == 2));
+    let calls = recorded.calls_sent();
+    let retry_ids: std::collections::BTreeSet<_> = calls
+        .iter()
+        .skip(posted.len())
+        .filter(|c| c.url == HOOK)
+        .map(signed_id)
+        .collect();
+    assert_eq!(first_ids, retry_ids);
     assert_eq!(n.send_due(now + Span::seconds(100)).await.unwrap(), 0);
     assert_eq!(n.send_due(now + Span::seconds(160)).await.unwrap(), 3);
     let failed = of(&n, hook.id).await;
@@ -556,6 +593,41 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
         panic!("Slack is sent JSON");
     };
     assert!(text.contains("Test message: Ops"), "{text}");
+
+    recorded.answer(Method::Post, HOOK, 503, &format!("server echoed {SIGNING}"));
+    let signed: TestInput = serde_json::from_value(
+        json!({"type":"webhook","settings":{"url":HOOK,"signingSecret":SIGNING}}),
+    )
+    .unwrap();
+    let mut previews = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let outcome = n.test_unsaved(&signed).await.unwrap();
+        assert!(!outcome.ok && !outcome.detail.contains(SIGNING));
+        let sent = recorded.calls_sent();
+        let req = sent.last().unwrap();
+        let head = |key: &str| {
+            req.headers
+                .iter()
+                .find(|(k, _)| k == key)
+                .unwrap()
+                .1
+                .as_str()
+        };
+        let id = head("Singularr-Delivery");
+        assert!(id.starts_with("test-") && previews.insert(id.to_string()));
+        let Body::Json(body) = &req.body else {
+            panic!("test webhook must send JSON");
+        };
+        assert_eq!(
+            head("Singularr-Signature"),
+            singularr::notify::message::webhook_signature(
+                SIGNING,
+                id,
+                head("Singularr-Timestamp").parse().unwrap(),
+                body.as_bytes()
+            )
+        );
+    }
 
     // A channel that is not saved: its address is listed for the one message only.
     recorded.answer(
@@ -871,7 +943,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
     }
 }
 
-const SECRETS: [&str; 4] = [
+const SECRETS: [&str; 5] = [
+    SIGNING,
     "slack-secret-token",
     "hook-path-secret",
     "hook-secret-value",
@@ -1010,11 +1083,15 @@ async fn the_routes_are_the_owner_s_and_never_show_a_secret() {
         "/api/v1/notifications/channels",
         &owner,
         Some(json!({"type": "webhook", "name": "Board",
-                    "settings": {"url": HOOK, "secret": "hook-secret-value"}})),
+                    "settings": {"url": HOOK, "secret": "hook-secret-value","signingSecret":SIGNING}})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(hook["secrets"], json!({"secret": true, "url": true}));
+    assert_eq!(
+        hook["secrets"],
+        json!({"secret": true, "url": true,"signingSecret":true})
+    );
+    holds_no_secret("saved webhook", &hook.to_string());
     let hook_id = hook["id"].as_i64().unwrap();
 
     // Changes: the owner's; a bad address is refused by key.

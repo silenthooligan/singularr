@@ -75,6 +75,8 @@ impl OutcomeCounts {
 #[serde(rename_all = "camelCase")]
 pub struct RuleView {
     pub id: i64,
+    /// Whether this caller can run the enabled rule with the integration's current send access.
+    pub can_run: bool,
     pub name: String,
     pub enabled: bool,
     /// `import` or `request`.
@@ -217,13 +219,13 @@ pub struct LogQuery {
 /// `POST /api/v1/processing/rules/{id}/run`: what a run on request did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct RunAnswer {
-    /// Files the rule matches now.
+    /// Matching files counted at the start of this sweep.
     pub matched: usize,
     /// The ones this run took: each is an entry of the log.
     pub logged: usize,
     /// Of those, the files claimed with their send queued: each an act of the outbox.
     pub sent: usize,
-    /// Matching files not sent before that this run did not take.
+    /// Estimated matches left in this sweep. Zero when no further eligible file was found.
     pub left: usize,
 }
 
@@ -242,7 +244,7 @@ fn names(state: &AppState, rule: &RuleRow) -> (String, String) {
     (service, flow)
 }
 
-fn view(state: &AppState, rule: &RuleRow, counts: &[store::LogCount]) -> RuleView {
+fn view(state: &AppState, caller: &Caller, rule: &RuleRow, counts: &[store::LogCount]) -> RuleView {
     let (service_name, flow_label) = names(state, rule);
     let mut c = OutcomeCounts::default();
     let mut last: Option<DateTime<Utc>> = None;
@@ -252,6 +254,11 @@ fn view(state: &AppState, rule: &RuleRow, counts: &[store::LogCount]) -> RuleVie
     }
     RuleView {
         id: rule.id,
+        can_run: rule.enabled
+            && state.engines.access.of(&rule.service).allows("send")
+            && caller
+                .may(Need::act(Area::Processing, &rule.service, "send"))
+                .is_ok(),
         name: rule.name.clone(),
         enabled: rule.enabled,
         when: rule.run_on.clone(),
@@ -355,11 +362,17 @@ async fn journaled(
 /// Every processing rule, oldest first, with what its log holds.
 #[utoipa::path(get, path = "/api/v1/processing/rules", tag = "processing",
     responses((status = 200, body = RuleList), (status = 401, body = ProblemDoc)))]
-async fn rules_list(State(state): State<AppState>) -> AppResult<Json<RuleList>> {
+async fn rules_list(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Json<RuleList>> {
     let counts = store::log_counts(&state.pool).await?;
     let rules = store::rules(&state.pool).await?;
     Ok(Json(RuleList {
-        rules: rules.iter().map(|r| view(&state, r, &counts)).collect(),
+        rules: rules
+            .iter()
+            .map(|r| view(&state, &caller, r, &counts))
+            .collect(),
     }))
 }
 
@@ -369,6 +382,7 @@ async fn rules_list(State(state): State<AppState>) -> AppResult<Json<RuleList>> 
     responses((status = 200, body = RuleDetail), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn rules_one(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Json<RuleDetail>> {
     let rule = store::rule(&state.pool, id)
@@ -377,7 +391,7 @@ async fn rules_one(
     let counts = store::log_counts(&state.pool).await?;
     let versions = store::rule_versions(&state.pool, id).await?;
     Ok(Json(RuleDetail {
-        rule: view(&state, &rule, &counts),
+        rule: view(&state, &caller, &rule, &counts),
         versions: versions
             .into_iter()
             .map(|v| VersionView {
@@ -415,7 +429,7 @@ async fn rules_add(
         json!({"created": true}),
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(view(&state, &rule, &[]))).into_response())
+    Ok((StatusCode::CREATED, Json(view(&state, &caller, &rule, &[]))).into_response())
 }
 
 /// Save a rule again: its next version.
@@ -448,7 +462,7 @@ async fn rules_save(
     )
     .await?;
     let counts = store::log_counts(&state.pool).await?;
-    Ok(Json(view(&state, &rule, &counts)))
+    Ok(Json(view(&state, &caller, &rule, &counts)))
 }
 
 /// Remove a rule: it is never evaluated again; its log and versions stay.
@@ -478,18 +492,14 @@ async fn rules_preview(
     ApiJson(body): ApiJson<PreviewRequest>,
 ) -> AppResult<Json<PreviewAnswer>> {
     let active = state.policy.current();
-    let found = rules::matching(&state.pool, &body.conditions, &active.policy).await?;
-    let ids: Vec<i64> = found
-        .iter()
-        .take(PREVIEW_SHOWN)
-        .map(|(f, _)| f.title.id)
-        .collect();
+    let (count, found) =
+        rules::matching(&state.pool, &body.conditions, &active.policy, PREVIEW_SHOWN).await?;
+    let ids: Vec<i64> = found.iter().map(|(f, _)| f.title.id).collect();
     let cards: HashMap<i64, RunTitle> = super::processing::run_titles(&state, &ids).await?;
     Ok(Json(PreviewAnswer {
-        count: found.len(),
+        count,
         files: found
             .into_iter()
-            .take(PREVIEW_SHOWN)
             .map(|(f, evidence)| MatchView {
                 title: cards.get(&f.title.id).cloned().unwrap_or_else(|| RunTitle {
                     id: None,
@@ -632,7 +642,7 @@ async fn rules_run(
         return Ok(not_allowed(read_only_words(access.label("send"), &name)));
     }
     let active = state.policy.current();
-    let ran = rules::request_run(
+    let ran = match rules::request_run(
         &state.pool,
         &state.journal,
         &state.engines,
@@ -643,7 +653,18 @@ async fn rules_run(
         &caller.actor(),
     )
     .await
-    .map_err(AppError::Internal)?;
+    {
+        Ok(ran) => ran,
+        Err(rules::RequestRunError::Changed) => {
+            return Ok(problem(
+                StatusCode::CONFLICT,
+                "singularr.conflict",
+                "Rule changed",
+                "The rule or its batch changed. Reload before running again.",
+            ));
+        }
+        Err(error) => return Err(AppError::Internal(error.to_string())),
+    };
     debug_assert!(ran.logged <= REQUEST_MAX);
     Ok(Json(RunAnswer {
         matched: ran.matched,
