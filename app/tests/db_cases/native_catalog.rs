@@ -1,0 +1,267 @@
+//! Exercise the real catalog writes and foreign keys without inventing manager ownership.
+use super::TestDb;
+use singularr::catalog::ingest::{EngineRef, TitleFacts};
+use singularr::catalog::model::TitleKind;
+use singularr::catalog::store::{self, ServerInventory, TitleServerWrite};
+use sqlx::PgPool;
+
+fn item(key: &str, kind: &str, library: &str, tmdb: Option<i64>) -> TitleServerWrite {
+    TitleServerWrite {
+        server_kind: "plex",
+        rating_sources: vec![],
+        rating_key: key.into(),
+        title: format!("The {kind} {key}"),
+        year: Some(2024),
+        kind: kind.into(),
+        library_id: library.into(),
+        tmdb,
+        tvdb: None,
+        imdb: None,
+        critic_rating: None,
+        critic_image: None,
+        audience_rating: None,
+        audience_image: None,
+        plays: 0,
+        last_played: None,
+        edition: None,
+        added_at: None,
+    }
+}
+
+async fn listing(
+    pool: &PgPool,
+    server: &str,
+    rows: &[TitleServerWrite],
+    native: bool,
+) -> ServerInventory {
+    let mut tx = pool.begin().await.unwrap();
+    store::lock_inventory(&mut tx).await.unwrap();
+    let report = store::write_title_server(&mut tx, server, rows, native)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    report
+}
+
+async fn manager(pool: &PgPool, tmdb: i64, tvdb: i64) -> i64 {
+    let f = TitleFacts {
+        engine_title_id: 47,
+        kind: TitleKind::Show,
+        title: "Manager metadata".into(),
+        sort_title: None,
+        year: Some(2018),
+        tmdb_id: Some(tmdb),
+        tvdb_id: Some(tvdb),
+        imdb_id: None,
+        original_language: None,
+        poster_url: None,
+        status: None,
+        path: None,
+        monitored: true,
+        profile: Some("Selected".into()),
+        lane: None,
+        tags: vec![],
+        added_at: None,
+        file_count: 5,
+        size_bytes: 4000,
+        seasons: vec![],
+        episode_count: Some(9),
+        total_episode_count: Some(12),
+        about: Default::default(),
+        files: None,
+    };
+    let e = EngineRef {
+        id: "sonarr".into(),
+        library: "managed".into(),
+        kind: TitleKind::Show,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    store::lock_inventory(&mut tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO libraries(id,name) VALUES ('managed','Managed') ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let (id, _) = store::upsert_title(&mut tx, &e.id, &f).await.unwrap();
+    store::upsert_link(&mut tx, &e, id, &f).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn native_catalog_inventory_deduplicates_editions_and_keeps_media_kinds_and_owners_separate()
+{
+    let Some(db) = TestDb::new("native_catalog_holdings").await else {
+        return;
+    };
+    let p = &db.pool;
+    let mut a = item("10", "movie", "plex-main", Some(111));
+    a.imdb = Some("tt1122".into());
+    let mut b = item("20", "movie", "plex-other", None);
+    b.imdb = a.imdb.clone();
+    b.edition = Some("Restored".into());
+    let show = item("30", "show", "plex-shows", Some(111));
+    let mut unknown = item("40", "show", "plex-shows", None);
+    unknown.tvdb = Some(99);
+    let mut invalid = item("50", "movie", "plex-main", Some(0));
+    invalid.imdb = Some("tt0".into());
+    let unsafe_row = item("60", "episode", "plex-shows", Some(123));
+    let snapshot = [
+        b.clone(),
+        unknown,
+        show.clone(),
+        invalid,
+        a.clone(),
+        unsafe_row,
+    ];
+    assert_eq!(listing(p, "plex", &snapshot, false).await.matched, 0);
+    let first = listing(p, "plex", &snapshot, true).await;
+    assert_eq!((first.matched, first.added.len()), (3, 2));
+    let mut reversed = snapshot.to_vec();
+    reversed.reverse();
+    let second = listing(p, "plex", &reversed, true).await;
+    assert!(second.added.is_empty() && second.updated.is_empty() && second.removed.is_empty());
+    let observed:Vec<(String,i64)>=sqlx::query_as("SELECT t.kind,count(*) FROM title_server ts JOIN titles t ON t.id=ts.title_id WHERE ts.native_holding GROUP BY t.kind ORDER BY t.kind").fetch_all(p).await.unwrap();
+    assert_eq!(observed, vec![("movie".into(), 2), ("show".into(), 1)]);
+    let real_rows: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM title_engines),(SELECT count(*) FROM copies)")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(real_rows, (0, 0));
+    let movie_id = first.added.iter().find(|t| t.kind == "movie").unwrap().id;
+    let other = listing(p, "other", std::slice::from_ref(&a), true).await;
+    assert_eq!((other.matched, other.added.len()), (1, 0));
+    // A partial identity still matches the remaining edition when the first section disappears.
+    assert!(
+        listing(p, "plex", &[b.clone(), show.clone()], true)
+            .await
+            .removed
+            .is_empty()
+    );
+    assert!(
+        listing(p, "plex", std::slice::from_ref(&show), true)
+            .await
+            .removed
+            .is_empty()
+    );
+    let gone = listing(p, "other", &[], true).await;
+    assert_eq!(
+        gone.removed.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![movie_id]
+    );
+    let gone = listing(p, "plex", &[show], false).await;
+    assert_eq!(gone.removed.len(), 1);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn native_catalog_rejects_conflicts_and_preserves_manager_metadata_and_links() {
+    let Some(db) = TestDb::new("native_catalog_identity").await else {
+        return;
+    };
+    let p = &db.pool;
+    let mut a = item("10", "movie", "a", Some(1));
+    a.imdb = Some("tt11".into());
+    let mut bridge = item("11", "movie", "b", None);
+    bridge.imdb = a.imdb.clone();
+    bridge.tvdb = Some(11);
+    let mut conflict = item("12", "movie", "c", Some(2));
+    conflict.tvdb = bridge.tvdb;
+    let show = item("20", "show", "plex-shows", Some(111));
+    let first = listing(p, "plex", &[a, bridge, conflict, show.clone()], true).await;
+    assert_eq!((first.matched, first.added.len()), (1, 1));
+    let id = first.added[0].id;
+    // Sonarr can adopt a previously TMDB-only show under its TVDB canonical key.
+    assert_eq!(manager(p, 111, 777).await, id);
+    let mut with_tvdb = show.clone();
+    with_tvdb.tvdb = Some(777);
+    assert_eq!(
+        listing(p, "plex", std::slice::from_ref(&with_tvdb), true)
+            .await
+            .matched,
+        1
+    );
+    let facts:(String,String,i32,i32,bool,String)=sqlx::query_as("SELECT t.ext_key,t.title,t.year,te.file_count,te.monitored,te.profile FROM titles t JOIN title_engines te ON te.title_id=t.id WHERE t.id=$1").bind(id).fetch_one(p).await.unwrap();
+    assert_eq!(
+        facts,
+        (
+            "show:tvdb:777".into(),
+            "Manager metadata".into(),
+            2018,
+            5,
+            true,
+            "Selected".into()
+        )
+    );
+    assert!(listing(p, "plex", &[], true).await.removed.is_empty());
+    assert_eq!(
+        listing(p, "plex", std::slice::from_ref(&with_tvdb), true)
+            .await
+            .matched,
+        1
+    );
+    // A contradictory manager replacement must immediately lose the earlier item's evidence.
+    assert_eq!(manager(p, 222, 777).await, id);
+    let evidence: i64 = sqlx::query_scalar("SELECT count(*) FROM title_server WHERE title_id=$1")
+        .bind(id)
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert_eq!(evidence, 0);
+    assert_eq!(listing(p, "plex", &[with_tvdb], true).await.matched, 0);
+    // A native-only record with a shared TMDB id and a contradicting canonical TVDB
+    // id is retired before the manager inserts, leaving one navigable show.
+    let mut native_only = item("49", "show", "plex-shows", Some(499));
+    native_only.tvdb = Some(700);
+    let first = listing(p, "plex", &[native_only], true).await;
+    assert_eq!(first.added.len(), 1);
+    let replacing = manager(p, 499, 701).await;
+    assert_ne!(first.added[0].id, replacing);
+    let canonicals: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM titles WHERE kind='show' AND tmdb_id=499")
+            .fetch_all(p)
+            .await
+            .unwrap();
+    assert_eq!(canonicals, vec![replacing]);
+    // Two existing candidates that match different providers do not win by row order.
+    sqlx::query("INSERT INTO titles(ext_key,kind,tmdb_id,imdb_id,title,sort_title) VALUES ('fixture:a','movie',500,NULL,'A','a'),('fixture:b','movie',NULL,'tt500','B','b')").execute(p).await.unwrap();
+    let mut ambiguous = item("31", "movie", "plex", Some(500));
+    ambiguous.imdb = Some("tt500".into());
+    assert_eq!(listing(p, "plex", &[ambiguous], true).await.matched, 0);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn native_catalog_pruning_retires_only_records_whose_last_owner_went() {
+    let Some(db) = TestDb::new("native_catalog_pruning").await else {
+        return;
+    };
+    let pool = &db.pool;
+    let held = item("33", "show", "plex-shows", Some(111));
+    let report = listing(pool, "plex", std::slice::from_ref(&held), true).await;
+    let id = report.added[0].id;
+    assert_eq!(manager(pool, 111, 777).await, id);
+    // A pre-existing row that had no relationship to either removed integration is untouched.
+    sqlx::query("INSERT INTO titles(ext_key,kind,title,sort_title) VALUES ('unrelated','show','Catalog record','catalog record')").execute(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let pruned = store::prune_engines(&mut tx, &["plex".into()])
+        .await
+        .unwrap();
+    assert_eq!((pruned.title_links, pruned.titles), (1, 0));
+    assert_eq!(store::links_left(&mut tx, id).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let pruned = store::prune_engines(&mut tx, &["other".into()])
+        .await
+        .unwrap();
+    assert_eq!(pruned.titles, 1);
+    tx.commit().await.unwrap();
+    let keys: Vec<String> = sqlx::query_scalar("SELECT ext_key FROM titles")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(keys, vec!["unrelated".to_owned()]);
+    db.drop_db().await;
+}

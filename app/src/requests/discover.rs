@@ -128,7 +128,7 @@ pub async fn library_status(pool: &PgPool, keys: &[(String, i64)]) -> Result<Mar
             .find(|(k, t, _)| k == kind && t == tmdb)
             .map(|(_, _, id)| *id);
         let status = match link {
-            Some(l) if l.copies > 0 => "in_library",
+            Some(l) if l.copies > 0 || l.native_holding => "in_library",
             Some(l) if downloading.contains(&l.id) => "downloading",
             Some(_) => "requested",
             None if request.is_some() => "requested",

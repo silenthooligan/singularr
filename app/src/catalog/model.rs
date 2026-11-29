@@ -91,6 +91,9 @@ pub struct TitleSummary {
     pub tmdb_id: Option<i64>,
     pub tvdb_id: Option<i64>,
     pub imdb_id: Option<String>,
+    /// This title was identified in a native Plex library. Per-file and episode counts are separate.
+    #[serde(default)]
+    pub native_holding: bool,
     /// Libraries that hold the title.
     pub libraries: Vec<String>,
     /// Lanes its copies are scored in.
@@ -413,10 +416,21 @@ pub struct CopyView {
     pub edition: CopyEdition,
 }
 
+/// A library and optional edition observed by a Native Plex inventory pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+pub struct NativeHolding {
+    pub library_id: String,
+    pub library: String,
+    pub edition: Option<String>,
+}
+
 /// One title with everything known about it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct TitleDetail {
+    #[serde(default)]
+    pub native_holdings: Vec<NativeHolding>,
     pub id: i64,
     /// `movie` or `show`.
     pub kind: String,

@@ -127,6 +127,19 @@ impl Cards {
         let requested = r
             .tmdb_id
             .is_some_and(|t| self.requested.contains(&(r.kind.clone(), t)));
+        let motion = self.motion(r.id);
+        let state = if r.native_holding && r.copies == 0 && !motion.any() {
+            "inPlex"
+        } else {
+            labels::card_state(
+                &r.kind,
+                r.copies,
+                r.have.unwrap_or(0),
+                r.episodes.unwrap_or(0),
+                motion,
+                requested,
+            )
+        };
         TitleCard {
             id: labels::title_id(&r.kind, r.tmdb_id),
             kind: r.kind.clone(),
@@ -139,17 +152,7 @@ impl Cards {
                 .and_then(|id| self.ratings.get(&(r.kind.clone(), id)))
                 .cloned()
                 .unwrap_or_default(),
-            state: Some(
-                labels::card_state(
-                    &r.kind,
-                    r.copies,
-                    r.have.unwrap_or(0),
-                    r.episodes.unwrap_or(0),
-                    self.motion(r.id),
-                    requested,
-                )
-                .to_string(),
-            ),
+            state: Some(state.to_string()),
         }
     }
 

@@ -67,6 +67,7 @@ p { margin: 0 0 var(--mq-3); }
   font-size: var(--mq-fs-xs); font-weight: 600; line-height: 1.5;
   background: var(--mq-raised); color: var(--mq-text);
 }
+.rq-state[data-state="inPlex"],
 .rq-state[data-state="available"] { background: var(--mq-ok); color: var(--mq-on-status); }
 .rq-state[data-state="processing"] { background: var(--mq-warn); color: var(--mq-on-status); }
 

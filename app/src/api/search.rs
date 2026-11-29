@@ -17,6 +17,7 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
+use std::collections::HashSet;
 use utoipa::OpenApi;
 
 type ApiResult<T> = Result<Json<T>, AppError>;
@@ -118,6 +119,27 @@ fn card(d: &SearchDoc) -> Card {
     }
 }
 
+/// A TMDB result can reach the search endpoint before the local search index updates.
+fn reconcile_titles(
+    library: &mut Vec<Card>,
+    titles: Vec<Card>,
+    catalog: &HashSet<(String, i64)>,
+) -> Vec<Card> {
+    // Meilisearch can still contain a retired server's documents until its next rebuild.
+    library.retain(|c| c.key().is_some_and(|key| catalog.contains(&key)));
+    let mut outside_titles = Vec::new();
+    for t in titles {
+        if library.iter().any(|l| l.id == t.id) {
+            continue;
+        }
+        match t.state.as_deref() {
+            Some("available" | "partial" | "inPlex") => library.push(t),
+            _ => outside_titles.push(t),
+        }
+    }
+    outside_titles
+}
+
 /// What the library has first (from the search port, each title with its state), then titles
 /// outside it, people and collections (TMDB's multi search), then albums and artists. Without
 /// TMDB the outside lists are empty; without Meilisearch, or when it does not answer, the
@@ -198,18 +220,8 @@ async fn search(
     };
     titles.retain(|t| want.titles.iter().any(|k| *k == t.kind));
     let mut lists = [&mut library, &mut titles];
-    mark(&state.pool, &mut lists).await?;
-    // A TMDB title the library has belongs to the library's list.
-    let mut outside_titles = Vec::new();
-    for t in titles {
-        if library.iter().any(|l| l.id == t.id) {
-            continue;
-        }
-        match t.state.as_deref() {
-            Some("available") | Some("partial") => library.push(t),
-            _ => outside_titles.push(t),
-        }
-    }
+    let catalog = mark(&state.pool, &mut lists).await?;
+    let outside_titles = reconcile_titles(&mut library, titles, &catalog);
     if want.collections {
         for c in outside_collections {
             if !collections.iter().any(|x| x.id == c.id) {
@@ -256,6 +268,33 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_native_result_joins_the_library_even_before_the_index_refreshes() {
+        let result = |kind: &str, state: Option<&str>| -> Card {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("{kind}-42"), "kind": kind, "title": "Crossing", "state": state
+            }))
+            .unwrap()
+        };
+        let movie = result("movie", Some("inPlex"));
+        let show = result("show", None);
+        let catalog = HashSet::from([("movie".to_string(), 42)]);
+        let mut library = vec![result("show", Some("requested"))];
+        assert_eq!(
+            reconcile_titles(&mut library, vec![movie.clone(), show.clone()], &catalog),
+            vec![show]
+        );
+        assert_eq!(
+            reconcile_titles(&mut library, vec![movie.clone()], &catalog),
+            Vec::<Card>::new()
+        );
+        assert_eq!(library, vec![movie]);
+        let missing = result("movie", Some("missing"));
+        let mut tracked = vec![missing.clone()];
+        reconcile_titles(&mut tracked, Vec::new(), &catalog);
+        assert_eq!(tracked, vec![missing]);
+    }
 
     #[test]
     fn a_kind_narrows_what_is_asked() {

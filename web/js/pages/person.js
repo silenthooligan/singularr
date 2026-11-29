@@ -5,8 +5,7 @@
   'use strict';
   const { html, raw, icon, fmt, $ } = MQ;
   const id = MQ.param('id') || '';
-  const IN_LIBRARY = ['available', 'partial'];
-  const inLibrary = c => IN_LIBRARY.includes(c.state);
+  const inLibrary = c => MQ.heldState(c.state);
   const askable = c => !c.state || c.state === 'declined';
   const KINDS = { movie: 'Movies', show: 'Shows' };
   const sortTitle = t => String(t || '').replace(/^[^\p{L}\p{N}]+/u, '').replace(/^(the|a|an)\s+/i, '').toLowerCase();

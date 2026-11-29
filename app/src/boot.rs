@@ -627,6 +627,7 @@ async fn owner_generation(
         Some(sync::spawn(
             SyncDeps {
                 config: config.sync.clone(),
+                settings: settings.clone(),
                 pool: pool.clone(),
                 journal: journal.clone(),
                 engines: engines.clone(),

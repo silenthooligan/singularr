@@ -25,7 +25,7 @@ pub struct Card {
     pub rating: Option<f64>,
     #[serde(default, rename = "ratingSources")]
     pub rating_sources: Vec<RatingSource>,
-    /// One word of the status vocabulary: `available`, `partial`, `requested`, `approved`,
+    /// One word of the status vocabulary: `available`, `partial`, `inPlex`, `requested`, `approved`,
     /// `downloading`, `missing`, `unaired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
@@ -421,11 +421,15 @@ pub struct PlexLink {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryFacts {
+    /// Plex inventory observations by library and edition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_holdings: Vec<crate::catalog::model::NativeHolding>,
     /// The configured manager used when searching the whole title.
     pub manager: Option<String>,
-    /// `available`, `partial`, `downloading`, `requested` or `missing`.
+    /// A native Plex observation without tracked file details is `inPlex`.
     pub state: String,
-    pub monitored: bool,
+    /// Null when no manager supplies monitoring.
+    pub monitored: Option<bool>,
     /// The name of the library the title is in: the media server's section, else the
     /// manager's.
     pub library: String,
@@ -469,8 +473,8 @@ pub struct SeasonSummary {
     pub name: Option<String>,
     pub air_date: Option<String>,
     pub poster: Option<String>,
-    /// Episodes with a file.
-    pub have: i32,
+    /// Episodes with a tracked file, or null for an unverified Plex season.
+    pub have: Option<i32>,
     /// Episodes TMDB lists.
     pub total: i32,
     /// Episodes aired by today.
@@ -683,7 +687,8 @@ pub struct SeasonRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster: Option<String>,
     pub overview: Option<String>,
-    pub have: i32,
+    /// Null when Plex only reported the series.
+    pub have: Option<i32>,
     pub total: i32,
     pub episodes: Vec<EpisodeRecord>,
 }

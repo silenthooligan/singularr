@@ -1,6 +1,7 @@
 """Verify owner-managed Plex with the packaged workspace and disposable local services.
 
-Run python3 tools/test_plex_runtime.py <image> on a Docker host. No host ports or
+Run python3 tools/test_plex_runtime.py <image> on a Docker host. Add --catalog to
+exercise Native catalog discovery on a new database. No host ports or
 media mounts are used. The fixture and workspace communicate on an internal network.
 """
 import json
@@ -29,6 +30,12 @@ class Plex(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/":
             data = {"machineIdentifier": "fixture-mvp", "friendlyName": "Fixture Plex", "version": "1.42.0"}
+        elif path.startswith("/library/sections") and os.environ.get("FIXTURE_CATALOG") == "1":
+            from plex_catalog_fixture import section_response
+            data = section_response(path, token == os.environ["FIXTURE_LIMITED"])
+            if data is None:
+                self.send_error(404)
+                return
         elif path == "/library/sections":
             data = {"size": 2, "Directory": [
                 {"key": "1", "title": "MVP Movie Library", "type": "movie"},
@@ -147,7 +154,7 @@ def exercise(phase):
         eventually("Plex to detach from the running workspace", detached)
 
 
-def run(image):
+def run(image, catalog=False):
     label = "singularr-plex-" + secrets.token_hex(6)
     pg, app, fixture, volume = (label + suffix for suffix in ("-db", "-app", "-fixture", "-data"))
     password, token, limited, edge = (secrets.token_hex(24) for _ in range(4))
@@ -165,8 +172,11 @@ def run(image):
                "--tmpfs", "/var/lib/postgresql", "-e", "POSTGRES_USER=singularr", "-e", "POSTGRES_DB=singularr",
                "-e", "POSTGRES_PASSWORD=" + password, os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
         docker("create", "--network", label, "--network-alias", "plex-fixture", "--name", fixture,
-               "-e", "FIXTURE_TOKEN=" + token, "-e", "FIXTURE_LIMITED=" + limited, "-e", "FIXTURE_EDGE=" + edge, PYTHON, "python", "/fixture.py", "--serve")
+               "-e", "FIXTURE_TOKEN=" + token, "-e", "FIXTURE_LIMITED=" + limited, "-e", "FIXTURE_EDGE=" + edge,
+               "-e", "FIXTURE_CATALOG=" + ("1" if catalog else "0"), PYTHON, "python", "/fixture.py", "--serve")
         docker("cp", str(Path(__file__).resolve()), fixture + ":/fixture.py")
+        if catalog:
+            docker("cp", str(Path(__file__).with_name("plex_catalog_fixture.py")), fixture + ":/plex_catalog_fixture.py")
         docker("start", fixture)
         peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", fixture)
         eventually("PostgreSQL", lambda: "accepting connections" in docker(
@@ -185,6 +195,12 @@ def run(image):
             return docker("exec", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
 
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "ready")
+        if catalog:
+            docker("exec", fixture, "python", "/plex_catalog_fixture.py", "install")
+            docker("restart", "--time", "20", app)
+            docker("exec", fixture, "python", "/plex_catalog_fixture.py", "restart")
+            print("Packaged Native catalog passed fresh setup, typed identity, library and detail views, restart, incomplete sync and withdrawal.")
+            return
         assert not docker("exec", app, "ls", "-A", "/storage-fixture-movies").strip(), "Storage checks wrote to the import folder"
         docker("stop", "--time", "20", app)
         # Seed the rows a pre-0.3 deployment leaves when the owner removes its pinned
@@ -227,4 +243,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--exercise":
         exercise(sys.argv[2])
     else:
-        run(sys.argv[1])
+        run(sys.argv[1], catalog="--catalog" in sys.argv[2:])

@@ -58,6 +58,7 @@ pub fn state_label(state: &str) -> &'static str {
     match state {
         "available" => "Available",
         "partial" => "Partially available",
+        "inPlex" => "In Plex",
         "recorded" => "Recorded",
         "processing" => "Processing",
         "requested" => "Requested",
@@ -1109,6 +1110,49 @@ mod tests {
         );
         assert!(show.contains(">Request selected seasons<"), "{show}");
         assert!(!show.contains("checked"), "{show}");
+    }
+
+    #[test]
+    fn native_movies_are_held_and_native_series_keep_episode_requests_open() {
+        use crate::catalog::model::TitleKind;
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let movie = title(
+            &shell,
+            &a_title(TitleKind::Movie),
+            &[],
+            Some("inPlex"),
+            &[],
+            None,
+            None,
+        );
+        assert!(movie.contains("disabled>In Plex</button>"));
+        assert!(!movie.contains(">Request this movie<"));
+        let season = SeasonRow {
+            number: 1,
+            name: None,
+            episodes: 1,
+            state: None,
+        };
+        let show = title(
+            &shell,
+            &a_title(TitleKind::Show),
+            &[],
+            Some("inPlex"),
+            &[season],
+            None,
+            None,
+        );
+        assert!(show.contains(">In Plex<"));
+        assert!(
+            show.contains(r#"href="/show/42/season/1" aria-label="Choose an episode in season 1""#)
+        );
+        assert!(show.contains(">Request this season<"));
     }
 
     #[test]

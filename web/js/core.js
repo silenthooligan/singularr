@@ -348,8 +348,8 @@
     const order = { movie: 0, show: 1, music: 2 };
     const libraries = all.filter(l => l.section_key != null).map(l => {
       const m = managers[l.managed_by] || {};
-      /* A video section no manager looks after is a plain video library. A section whose counts this stand-in cannot know has none, so no page prints a zero for it. */
-      const kind = l.kind === 'movie' && !l.managed_by ? 'homevideo' : l.kind;
+      /* Plex identifies a section's kind independently of its manager. */
+      const kind = l.kind;
       return { id: l.id, kind, name: l.name, plexKey: l.section_key, manager: l.managed_by, locations: l.locations, titles: m.titles ?? (l.titles || null), have: m.copies ?? (l.copies || null), size: m.size_bytes ?? (l.size_bytes || null) };
     }).sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || a.name.localeCompare(b.name));
     return {
@@ -398,6 +398,11 @@
     if (MQ.live) { const a = await api(`/music/albums/${encodeURIComponent(id)}`); if (a && Array.isArray(a.tracks)) return a; noteSampled('albums'); }
     return (await fromSample(`albums/${bucket(id, 16)}.json`).catch(() => null))?.[id] || null;
   };
+  // A title can belong to several Plex sections. Older rows name one library by ID or name.
+  MQ.heldState = state => ['available', 'partial', 'inPlex'].includes(state);
+  MQ.libraryKeys = row => row.nativeLibraries?.length ? row.nativeLibraries : row.library ? [row.library] : [];
+  MQ.inSection = (row, section) => row.nativeLibraries?.length
+    ? row.nativeLibraries.includes(section.id) : row.library === section.id || row.library === section.name;
   /** Rows stored as {columns, rows} become objects. */
   MQ.rows = t => t.rows.map(r => Object.fromEntries(t.columns.map((c, i) => [c, r[i]])));
   /** A brand mark from brand/: 'horizon', the symbol, or 'requests', the Singularr Requests lockup. Both files come,
@@ -423,6 +428,7 @@
 
   /* ---------------------------------------------------------------------- states */
   const STATES = {
+    inPlex: ['In Plex', 'ok'], unverified: ['Unverified', 'mute', 1],
     available: ['Available', 'ok'], partial: ['Partial', 'ok', 1], requested: ['Requested', 'warn'], pending: ['Pending', 'warn'],
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
@@ -437,7 +443,7 @@
   MQ.stateDot = (key, label) => { const s = MQ.state(key); return html`<span class="mq-state" data-tone="${s.tone}"${raw(s.outline ? ' data-outline="1"' : '')}><span class="mq-dot"></span>${label || s.label}</span>`; };
   /** A small solid badge: the status form on artwork and in headers. */
   MQ.badge = (key, label) => { const s = MQ.state(key); return html`<span class="mq-badge" data-tone="${s.tone}"${raw(s.outline ? ' data-outline="1"' : '')}>${label || s.label}</span>`; };
-  const MARKS = { available: 'check', partial: 'minus', requested: 'clock', pending: 'clock', approved: 'clock', searching: 'search', downloading: 'download', importing: 'download', processing: 'refresh', attention: 'alert', failed: 'alert' };
+  const MARKS = { inPlex: 'library', available: 'check', partial: 'minus', requested: 'clock', pending: 'clock', approved: 'clock', searching: 'search', downloading: 'download', importing: 'download', processing: 'refresh', attention: 'alert', failed: 'alert' };
 
   /* ---------------------------------------------------------------------- pieces */
   /** An image with a plain fallback tile. cls adds classes to both. */

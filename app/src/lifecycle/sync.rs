@@ -64,6 +64,7 @@ pub const DISCOVER_AT: &str = "discover.at";
 #[derive(Clone)]
 pub struct SyncDeps {
     pub config: SyncConfig,
+    pub settings: Arc<crate::settings::Settings>,
     pub pool: PgPool,
     pub journal: Journal,
     pub engines: Arc<EngineSet>,

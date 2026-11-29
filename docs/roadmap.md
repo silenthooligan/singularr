@@ -4,7 +4,7 @@ Singularr is built to manage a media library from one application. The public ed
 
 ## Two ways to run a library
 
-**Singularr Native** starts with Plex and the built-in library tools. Native search, grab, import and request fulfillment are tracked separately from request intake. Owners can grant Requests access to individual Plex accounts on the development build. Native subtitle acquisition, retention and cleanup are later milestones. [Music acquisition without Lidarr](https://github.com/silenthooligan/singularr/issues/68) has its own acceptance criteria.
+**Singularr Native** starts with Plex and the built-in library tools. On development builds, the first Plex sync populates Movies and Shows from identifiable titles and retains the sections that hold them. Native search, grab, import and request fulfillment are tracked separately from request intake. Owners can grant Requests access to individual Plex accounts on the development build. Native subtitle acquisition, retention and cleanup are later milestones. [Music acquisition without Lidarr](https://github.com/silenthooligan/singularr/issues/68) has its own acceptance criteria.
 
 **Connected stack** brings supported managers, clients and processing workers into the same workspace. Each service owns its files and exposes its supported actions. The same API powers both paths. [Setup and management paths](https://github.com/silenthooligan/singularr/issues/66)
 

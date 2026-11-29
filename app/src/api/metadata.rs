@@ -40,7 +40,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
 use singularr_core::Policy;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use utoipa::OpenApi;
 
@@ -74,21 +74,28 @@ fn parse_id(text: &str, prefix: &str) -> AppResult<i64> {
         })
 }
 
+#[derive(Default)]
+struct CardStates {
+    states: HashMap<(String, i64), &'static str>,
+    catalog: HashSet<(String, i64)>,
+}
+
 /// What the library holds of titles, by (kind, TMDB id), in the status vocabulary:
 /// `available` (a copy is held), `downloading`, `requested` (an open request), `missing` (a
 /// manager lists the title and holds no copy). Absent: nothing.
-pub async fn card_states(
-    pool: &sqlx::PgPool,
-    keys: &[(String, i64)],
-) -> AppResult<HashMap<(String, i64), &'static str>> {
+async fn card_states(pool: &sqlx::PgPool, keys: &[(String, i64)]) -> AppResult<CardStates> {
     let mut tmdb_ids: Vec<i64> = keys.iter().map(|(_, id)| *id).collect();
     tmdb_ids.sort_unstable();
     tmdb_ids.dedup();
-    let mut out = HashMap::new();
+    let mut out = CardStates::default();
     if tmdb_ids.is_empty() {
         return Ok(out);
     }
     let links = catalog_store::title_links(pool, &tmdb_ids, &[]).await?;
+    out.catalog = links
+        .iter()
+        .filter_map(|l| Some((l.kind.clone(), l.tmdb_id?)))
+        .collect();
     let ids: Vec<i64> = links.iter().map(|l| l.id).collect();
     let downloading = downloads_store::downloading_titles(pool, &ids).await?;
     let open = requests_store::open_requests(pool, &tmdb_ids).await?;
@@ -99,20 +106,24 @@ pub async fn card_states(
         let requested = open.iter().any(|(k, t, _)| k == kind && t == tmdb);
         let state = match link {
             Some(l) if l.copies > 0 => Some("available"),
+            Some(l) if l.native_holding => Some("inPlex"),
             Some(l) if downloading.contains(&l.id) => Some("downloading"),
             _ if requested => Some("requested"),
             Some(_) => Some("missing"),
             None => None,
         };
         if let Some(s) = state {
-            out.insert((kind.clone(), *tmdb), s);
+            out.states.insert((kind.clone(), *tmdb), s);
         }
     }
     Ok(out)
 }
 
-/// Mark every card of these lists with its library state.
-pub async fn mark(pool: &sqlx::PgPool, lists: &mut [&mut Vec<Card>]) -> AppResult<()> {
+/// Mark the cards, returning the typed IDs that still have a current catalog record.
+pub async fn mark(
+    pool: &sqlx::PgPool,
+    lists: &mut [&mut Vec<Card>],
+) -> AppResult<HashSet<(String, i64)>> {
     let keys: Vec<(String, i64)> = lists
         .iter()
         .flat_map(|l| l.iter().filter_map(Card::key))
@@ -126,11 +137,11 @@ pub async fn mark(pool: &sqlx::PgPool, lists: &mut [&mut Vec<Card>]) -> AppResul
             }
             card.state = card
                 .key()
-                .and_then(|k| states.get(&k))
+                .and_then(|k| states.states.get(&k))
                 .map(|s| s.to_string());
         }
     }
-    Ok(())
+    Ok(states.catalog)
 }
 
 fn merge_sources(native: &mut Vec<RatingSource>, stored: &[RatingSource]) {
@@ -598,15 +609,16 @@ fn library_facts(
             })
             .collect()
     });
-    let counts = (!is_movie).then(|| show_counts(detail));
+    let counts = (!is_movie && engine.is_some()).then(|| show_counts(detail));
     LibraryFacts {
+        native_holdings: detail.native_holdings.clone(),
         manager: detail
             .engines
             .iter()
             .find(|e| engines.arr(&e.engine).is_some())
             .map(|e| e.engine.clone()),
         state: state.to_string(),
-        monitored: detail.engines.iter().any(|e| e.monitored),
+        monitored: engine.map(|_| detail.engines.iter().any(|e| e.monitored)),
         library,
         library_id,
         profile: engine.and_then(|e| e.profile.clone()),
@@ -614,7 +626,9 @@ fn library_facts(
         added: detail.engines.iter().filter_map(|e| e.added_at).min(),
         editions,
         protections: is_movie.then(|| detail.protections.clone()),
-        size: (!is_movie).then(|| detail.engines.iter().map(|e| e.size_bytes).sum()),
+        size: counts
+            .as_ref()
+            .map(|_| detail.engines.iter().map(|e| e.size_bytes).sum()),
         have: counts.as_ref().map(|c| c.have),
         known: counts.as_ref().map(|c| c.known),
         total: counts.as_ref().map(|c| c.total),
@@ -863,7 +877,7 @@ async fn title_record(
                             name: None,
                             air_date: None,
                             poster: None,
-                            have: s.episode_file_count,
+                            have: Some(s.episode_file_count),
                             total: s.total_episode_count,
                             aired: s.episode_count,
                             in_library: Vec::new(),
@@ -880,6 +894,7 @@ async fn title_record(
     let key = (kind.as_str().to_string(), tmdb);
     let card_state = card_states(pool, std::slice::from_ref(&key))
         .await?
+        .states
         .get(&key)
         .copied();
     r.requests = requests_store::title_requests(pool, kind.as_str(), tmdb)
@@ -946,12 +961,15 @@ async fn title_record(
                     .filter(|(season, _)| *season == s.number)
                     .map(|(_, e)| *e)
                     .collect();
-                s.have = i32::try_from(s.in_library.len()).unwrap_or(i32::MAX);
+                let mut have = i32::try_from(s.in_library.len()).unwrap_or(i32::MAX);
                 if let Some(c) = detail.seasons.iter().find(|h| h.season_number == s.number) {
-                    s.have = s.have.max(c.episode_file_count);
+                    have = have.max(c.episode_file_count);
                     s.total = s.total.max(c.total_episode_count);
                 }
-                s.aired = s.aired.max(s.have).min(s.total.max(s.have));
+                s.have =
+                    (detail.native_holdings.is_empty() || !detail.engines.is_empty() || have > 0)
+                        .then_some(have);
+                s.aired = s.aired.max(have).min(s.total.max(have));
             }
         }
         let events = state
@@ -1062,10 +1080,17 @@ async fn season_record(
                     processing,
                     media: file.media,
                 });
+            } else if !detail.native_holdings.is_empty()
+                && detail.engines.is_empty()
+                && ep.state == "missing"
+            {
+                ep.state = "unverified".into();
             }
         }
-        s.have = i32::try_from(s.episodes.iter().filter(|e| e.file.is_some()).count())
+        let have = i32::try_from(s.episodes.iter().filter(|e| e.file.is_some()).count())
             .unwrap_or(i32::MAX);
+        s.have = (detail.native_holdings.is_empty() || !detail.engines.is_empty() || have > 0)
+            .then_some(have);
     }
     Ok(Json(s))
 }
@@ -1268,7 +1293,7 @@ async fn discover(State(state): State<AppState>) -> ApiResult<DiscoverPage> {
         if let Some(stored) = readings.get(key) {
             merge_sources(&mut b.rating_sources, stored);
         }
-        b.state = states.get(key).map(|s| s.to_string());
+        b.state = states.states.get(key).map(|s| s.to_string());
     }
     Ok(Json(page))
 }

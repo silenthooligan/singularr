@@ -500,6 +500,7 @@ pub async fn apply_titles(
     let actor = ingest::actor(engine);
     let mut events: Vec<NewEvent> = Vec::new();
     let mut tx = journal.begin(pool).await?;
+    store::lock_inventory(tx.conn()).await?;
     store::ensure_library(tx.conn(), &engine.library, engine.kind.as_str()).await?;
     let mut roots_changed = false;
 

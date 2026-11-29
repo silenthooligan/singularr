@@ -21,6 +21,12 @@ The owner API exposes `GET`, `PUT` and `DELETE` on `/api/v1/integrations/plex/co
 
 A connection defined in the environment or instance file stays under the deployment's control, including a partially configured entry. To let Setup manage a previously pinned connection, clear its Plex connection variables or remove its instance-file entry and recreate the owner service. Older sample environments prefilled `PLEX_URL`; on a new installation using that sample, clear it before the first start if you want to use the editor.
 
+### Browse a Native Plex library
+
+After connecting Plex in Native mode, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a Plex section. A title held in two sections appears once and lists both locations.
+
+A Plex holding records what the server reported. A series may be present while individual episodes still need verification. Viewers can open the episode picker and request a specific episode. Connected installations continue to use their configured managers for monitoring and file information.
+
 ### Back up a saved connection
 
 PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. Configure all owner replicas with the same Plex deployment settings. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.

@@ -5,7 +5,6 @@
 (() => {
   'use strict';
   const { html, icon, fmt, $ } = MQ;
-  const IN_LIBRARY = ['available', 'partial'];
   const KINDS = [
     { id: 'movie', label: 'Movies', one: 'movie' },
     { id: 'show', label: 'Shows', one: 'show' },
@@ -44,7 +43,7 @@
     const titles = [...(res.library || []), ...(res.titles || [])].filter(t => t && t.id && !seen.has(t.id) && seen.add(t.id));
     const byKind = k => {
       const all = titles.filter(t => t.kind === k);
-      return [...order(all.filter(t => IN_LIBRARY.includes(t.state))), ...order(all.filter(t => !IN_LIBRARY.includes(t.state)))];
+      return [...order(all.filter(t => MQ.heldState(t.state))), ...order(all.filter(t => !MQ.heldState(t.state)))];
     };
     return {
       movie: byKind('movie'), show: byKind('show'),
@@ -73,7 +72,7 @@
   function section(k, list, all) {
     if (!list.length) return '';
     const meta = KINDS.find(x => x.id === k);
-    const inLib = k === 'movie' || k === 'show' ? list.filter(t => IN_LIBRARY.includes(t.state)).length : null;
+    const inLib = k === 'movie' || k === 'show' ? list.filter(t => MQ.heldState(t.state)).length : null;
     const shown = all ? list.slice(0, FIRST[k]) : list;
     return html`<section class="mq-section sr-section" data-kind="${k}"><div class="mq-section-head"><h2>${meta.label}<span class="mq-count">${fmt.num(list.length)}</span></h2>
         ${inLib != null ? html`<span class="muted sr-inlib">${inLib ? `${fmt.num(inLib)} in the library` : 'None in the library'}</span>` : ''}

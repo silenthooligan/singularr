@@ -313,6 +313,7 @@ pub async fn title(pool: &PgPool, slots: &[LaneSlot], id: i64) -> AppResult<Titl
         .collect();
     let editions = title_editions(pool, id).await?;
     Ok(TitleDetail {
+        native_holdings: row.native_holdings,
         id: row.id,
         kind: row.kind,
         title: row.title,

@@ -32,10 +32,11 @@
       const targets = opts.targets || (MQ.face === 'portal' ? ['HD'] : ['HD', '4K']);
       let target = targets[0];
       const show = rec.kind === 'show';
+      const unverified = !!rec.library?.nativeHoldings?.length && rec.library.monitored == null;
       /* Seasons with their episodes; a record without an episode list gets numbers from the counts. */
       const seasons = !show ? [] : (rec.seasons || []).filter(s => Number.isInteger(s.number) && s.number >= 0).map(s => {
         const held = new Set(s.inLibrary || []);
-        const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || s.episodeCount || 0 }, (_, i) => ({ number: i + 1, state: held.has(i + 1) ? 'available' : 'missing' }));
+        const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || s.episodeCount || 0 }, (_, i) => ({ number: i + 1, state: held.has(i + 1) ? 'available' : unverified ? 'unverified' : 'missing' }));
         return { known: Array.isArray(s.episodes) && s.episodes.length > 0, number: s.number, name: s.name || (s.number === 0 ? 'Specials' : `Season ${s.number}`), year: fmt.year(s.airDate), episodes: eps };
       }).filter(s => s.episodes.length);
       /* A show whose seasons are not known is asked for by a plain choice. */
@@ -43,8 +44,8 @@
       let blindPick = 'all';
       /* In HD an episode can be picked when the library lacks it and nobody asked yet; in 4K only a 4K file counts as held. */
       const has = e => (target === '4K' ? e.file?.resolution >= 2160 : e.state === 'available');
-      const open = e => (target === '4K' ? !has(e) : !e.state || e.state === 'missing' || e.state === 'unaired');
-      const lacks = e => open(e) && e.state !== 'unaired' && aired(e);
+      const open = e => (target === '4K' ? !has(e) : !e.state || ['missing', 'unaired', 'unverified'].includes(e.state));
+      const lacks = e => open(e) && !['unaired', 'unverified'].includes(e.state) && aired(e);
       const picked = new Map(seasons.map(s => [s.number, new Set()]));
       const expanded = new Set();
       const seasonSelection = new Set(opts.wholeSeasons || []);
@@ -71,7 +72,7 @@
           if (!season.known) return { note: 'Open the season to verify this episode and its availability.' };
           if (!Number.isSafeInteger(season.number) || season.number < 0 || !Number.isSafeInteger(episode) || episode < 1
               || !season.episodes.some(e => e.number === episode && open(e))) {
-            return { note: 'This episode is unavailable to request in HD. Choose a listed missing episode.' };
+            return { note: 'This episode is unavailable to request in HD. Choose another listed episode.' };
           }
           path = `show/${rec.tmdb}/season/${season.number}`;
           subject = `${rec.title} ${fmt.ep(season.number, episode)}`;
@@ -104,7 +105,7 @@
         : blind ? html`<div class="mq-rq-seasons">${[['all', 'All seasons', 'Includes new episodes'], ['first', 'First season', ''], ['latest', 'Latest season', 'Includes new episodes']].map(([k, t, d]) => html`<label class="mq-season mq-rq-choice"><input type="radio" name="rq-blind" value="${k}"${raw(blindPick === k ? ' checked' : '')}><span><b>${t}</b>${d ? html`<small>${d}</small>` : ''}</span></label>`)}</div>`
         : html`
         <div class="mq-row mb-3" style="gap:6px"><span class="mq-label" style="margin-inline-end:4px">Select</span>
-          <button class="mq-chip" data-pick="missing">All missing</button><button class="mq-chip" data-pick="latest">Latest season</button><button class="mq-chip" data-pick="first">First season</button><button class="mq-chip" data-pick="all">All seasons</button><button class="mq-chip" data-pick="none">Clear</button></div>
+          ${unverified ? '' : html`<button class="mq-chip" data-pick="missing">All missing</button>`}<button class="mq-chip" data-pick="latest">Latest season</button><button class="mq-chip" data-pick="first">First season</button><button class="mq-chip" data-pick="all">All seasons</button><button class="mq-chip" data-pick="none">Clear</button></div>
         <div class="mq-rq-seasons">${seasons.map(s => {
           const p = picked.get(s.number); const can = s.episodes.filter(open); const have = s.episodes.filter(has).length;
           const full = can.length && p.size === can.length;
@@ -112,8 +113,8 @@
             <div class="mq-season-head mq-rq-head" data-toggle>
               ${s.number === 0 ? '' : html`<input type="checkbox" class="mq-check" data-season aria-label="${s.name}"${raw(full ? ' checked' : '')}${raw(!can.length ? ' disabled' : '')}${raw(p.size && !full ? ' data-some="1"' : '')}>`}
               ${icon('right', 'mq-icon--sm mq-chev')}<h3><button type="button" data-expand aria-expanded="${String(expanded.has(s.number))}">${s.name}${s.year ? html` <span class="muted" style="font-weight:400">${s.year}</span>` : ''}</button></h3>
-              <span class="muted" style="font-size:12px">${p.size ? html`<b style="color:var(--accent)">${p.size} selected</b> · ` : ''}${have === s.episodes.length ? 'All in the library' : `${have} of ${s.episodes.length} in the library${target === '4K' ? ' in 4K' : ''}`}</span>
-              ${MQ.stateDot(have === s.episodes.length ? 'available' : have ? 'partial' : 'missing', ' ')}</div>
+              <span class="muted" style="font-size:12px">${p.size ? html`<b style="color:var(--accent)">${p.size} selected</b> · ` : ''}${unverified ? 'Episode availability unverified' : have === s.episodes.length ? 'All in the library' : `${have} of ${s.episodes.length} in the library${target === '4K' ? ' in 4K' : ''}`}</span>
+              ${unverified ? '' : MQ.stateDot(have === s.episodes.length ? 'available' : have ? 'partial' : 'missing', ' ')}</div>
             ${expanded.has(s.number) && MQ.live && !s.known ? html`<p class="muted">${s.failed ? html`Episode list unavailable. <button type="button" class="mq-link" data-retry>Retry</button>` : 'Loading episodes…'}</p>` : expanded.has(s.number) ? html`<div class="mq-rq-eps">${s.episodes.map(e => html`<label class="mq-rq-ep"${raw(!open(e) ? ' data-have="1"' : '')}><input type="checkbox" class="mq-check" data-ep="${e.number}"${raw(p.has(e.number) ? ' checked' : '')}${raw(!open(e) ? ' disabled' : '')}>
               <span class="mq-coord muted">E${String(e.number).padStart(2, '0')}</span><span class="mq-rq-ep-title">${e.title || `Episode ${e.number}`}</span><span class="muted">${fmt.date(e.airDate, true)}</span>${has(e) ? html`<span class="muted">In the library</span>` : e.state && e.state !== 'missing' && target !== '4K' ? MQ.stateDot(e.state) : html`<span></span>`}</label>`)}</div>` : ''}</div>`;
         })}</div>`}`;

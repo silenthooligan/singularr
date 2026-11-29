@@ -88,6 +88,7 @@ pub fn sections(
                     lib.episodes = Some(t.episodes);
                     lib.size = Some(t.size_bytes);
                 }
+                ("movie" | "show", None) if l.titles > 0 => lib.titles = Some(l.titles),
                 // The server's music is stored for the server as a whole: its counts are a
                 // section's only when there is one music section.
                 ("music", _) if music_sections == 1 => {

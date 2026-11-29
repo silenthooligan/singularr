@@ -211,7 +211,8 @@
    "plays",
    "rt",
    "media",
-   "ratingSources"
+   "ratingSources",
+   "nativeLibraries"
   ],
   "rows": [
    [
@@ -261,6 +262,7 @@
       "files": 1
      }
     ],
+    [],
     []
    ],
    [
@@ -313,6 +315,7 @@
       "files": 1
      }
     ],
+    [],
     []
    ]
   ],
@@ -423,7 +426,8 @@
    "state",
    "plays",
    "media",
-   "ratingSources"
+   "ratingSources",
+   "nativeLibraries"
   ],
   "rows": [
    [
@@ -453,6 +457,7 @@
     "available",
     0,
     [],
+    [],
     []
    ],
    [
@@ -481,6 +486,7 @@
     true,
     "available",
     19,
+    [],
     [],
     []
    ]

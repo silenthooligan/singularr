@@ -1100,7 +1100,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
                         aired: aired_in(raw, number, total, air_date.as_deref()),
                         air_date,
                         poster: image(s, "poster_path"),
-                        have: 0,
+                        have: Some(0),
                         total,
                         in_library: Vec::new(),
                     })
@@ -1146,7 +1146,7 @@ pub fn season_record(tmdb: i64, number: i32, raw: &Value) -> Option<SeasonRecord
         air_date: date(raw, "air_date"),
         poster: image(raw, "poster_path"),
         overview: text(raw, "overview"),
-        have: 0,
+        have: Some(0),
         total: i32::try_from(episodes.len()).unwrap_or(i32::MAX),
         episodes,
     })

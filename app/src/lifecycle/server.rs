@@ -131,7 +131,12 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
         match lib.kind.as_str() {
             "movie" | "show" => {
                 for item in server.items(s).await.map_err(|e| e.to_string())? {
+                    if item.kind != lib.kind {
+                        continue;
+                    }
                     titles.push(TitleServerWrite {
+                        title: item.title,
+                        year: item.year,
                         server_kind: server.kind(),
                         rating_sources: item.rating_sources,
                         rating_key: item.rating_key,
@@ -172,15 +177,49 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
     }
     let write = async {
         let mut tx = deps.journal.begin(&deps.pool).await?;
+        catalog_store::lock_inventory(tx.conn()).await?;
         let gone =
             catalog_store::write_server_libraries(tx.conn(), server.id(), &libraries).await?;
         catalog_store::write_server_machine(tx.conn(), server.id(), identity.machine_id.as_deref())
             .await?;
-        let matched = catalog_store::write_title_server(tx.conn(), server.id(), &titles).await?;
+        let native = server.kind() == "plex"
+            && deps.settings.text("general.managementPath").as_deref() == Some("native");
+        let inventory =
+            catalog_store::write_title_server(tx.conn(), server.id(), &titles, native).await?;
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)
             .await?;
+        let actor = format!("sync:{}", server.id());
+        for (kind, changes) in [
+            ("title_added", &inventory.added),
+            ("title_updated", &inventory.updated),
+            ("title_removed", &inventory.removed),
+        ] {
+            for chunk in changes.chunks(300) {
+                let events = chunk
+                    .iter()
+                    .map(|change| {
+                        crate::core::journal::event(
+                            kind,
+                            "title",
+                            change.id,
+                            &actor,
+                            json!({
+                                "title_id": change.id,
+                                "kind": change.kind,
+                                "title": change.title,
+                                "tmdb_id": change.tmdb_id,
+                                "engine": server.id(),
+                                "new_to_catalog": kind == "title_added",
+                                "gone_from_catalog": kind == "title_removed",
+                            }),
+                        )
+                    })
+                    .collect();
+                tx.append(events).await?;
+            }
+        }
         tx.commit().await?;
-        Ok::<(u64, u64), sqlx::Error>((gone, matched))
+        Ok::<(u64, u64), sqlx::Error>((gone, inventory.matched))
     };
     let (gone, matched) = write.await.map_err(|e| e.to_string())?;
     Ok(PassOk {
