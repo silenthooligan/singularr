@@ -7151,6 +7151,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
         kind: "show",
         tmdb_id: 1396,
         seasons: &[3, 4, 5],
+        episode_number: None,
         title: Some("Breaking Bad"),
         year: Some(2008),
     };
@@ -7236,6 +7237,72 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
             .await
             .is_err()
     );
+
+    // Two episodes can share a season without sharing their request or availability.
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title)
+         VALUES ('show:episode-fixture','show',876123,'Episode fixture','episode fixture') RETURNING id")
+        .fetch_one(&t.pool).await.unwrap();
+    sqlx::query("INSERT INTO seasons (title_id,season_number,total_episode_count) VALUES ($1,1,3)")
+        .bind(tid)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,
+        season_number,episode_numbers,relative_path,release_name,name_source)
+        VALUES ($1,'plex','sonarr',8123,8123,1,'{1}','episode.mkv','fixture','scene')",
+    )
+    .bind(tid)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rs::face_seasons(&face, 876123).await.unwrap(),
+        vec![(1, "partial".into())]
+    );
+    assert_eq!(
+        rs::face_availability(&face, &[876123]).await.unwrap()[0].2,
+        "partial"
+    );
+    let ep = rs::IntentWrite {
+        tmdb_id: 876123,
+        seasons: &[1],
+        episode_number: Some(2),
+        ..w
+    };
+    rs::insert_intent(&face, &token, &ep).await.unwrap();
+    rs::insert_intent(&face, &token, &ep).await.unwrap();
+    let mine = rs::face_my_requests(&face, &token).await.unwrap();
+    assert_eq!(
+        mine.iter().filter(|r| r.episode_number == Some(2)).count(),
+        1
+    );
+    let marks = rs::face_episode_states(&face, &token, 876123, 1)
+        .await
+        .unwrap();
+    assert!(marks.contains(&(1, "available".into())) && marks.contains(&(2, "recorded".into())));
+    let other = rs::face_episode_states(&face, &stranger, 876123, 1)
+        .await
+        .unwrap();
+    assert_eq!(other, vec![(1, "available".into())]);
+    for bad in [
+        rs::IntentWrite {
+            episode_number: Some(0),
+            ..ep
+        },
+        rs::IntentWrite {
+            seasons: &[1, 2],
+            ..ep
+        },
+        rs::IntentWrite {
+            kind: "movie",
+            seasons: &[],
+            ..ep
+        },
+    ] {
+        assert!(rs::insert_intent(&face, &token, &bad).await.is_err());
+    }
 
     // Sign-out ends the session.
     rs::end_session(&face, &hash).await.unwrap();

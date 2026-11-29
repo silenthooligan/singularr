@@ -41,10 +41,10 @@ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA public TO singularr_requests;
 
-GRANT SELECT ON face_session, face_account, face_availability, face_seasons, face_discover,
+GRANT SELECT ON face_session, face_account, face_availability, face_seasons, face_episodes, face_discover,
     face_rules, face_my_requests TO singularr_requests;
 
-GRANT INSERT (kind, tmdb_id, seasons, title, year) ON request_intents TO singularr_requests;
+GRANT INSERT (kind, tmdb_id, seasons, title, year, episode_number) ON request_intents TO singularr_requests;
 GRANT USAGE ON SEQUENCE request_intents_id_seq TO singularr_requests;
 GRANT INSERT (token_sha256, plex_account_id, expires_at) ON request_sessions TO singularr_requests;
 GRANT USAGE ON SEQUENCE request_sessions_id_seq TO singularr_requests;
