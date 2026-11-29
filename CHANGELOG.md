@@ -3,6 +3,15 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## 0.2.1 (beta)
+
+- Search from the movie, show, season, episode or file you are viewing. Choose an automatic manager search or compare releases for that selection.
+- Compare results with the selected file. Sort and filter by release facts, inspect the manager's reasons, and follow an accepted grab into the download queue when the client can be identified.
+- Record a request for one episode using Plex sign-in. The portal shows partial seasons and identifies each episode in the viewer's history. Episode requests stay scoped to that episode throughout the API and worker.
+- The default distribution exposes Plex and its management integrations. Compose creates PostgreSQL and Meilisearch on the application network and keeps their data in the installation's own volumes.
+- The workspace searches its PostgreSQL catalog if the search index becomes unavailable and reports the fallback in search status.
+- Keyboard users can navigate dialogs and nested menus and return to the originating control. After creating an API key, use **Copy key**, then **Done**. An uncertain response directs you to check the key list before retrying.
+
 ## 0.2.0 (beta)
 
 - Processing controller for Tdarr, its first half (#39): flows edited in Singularr (what they apply to, their steps, their output) and written to Tdarr as one flow and one library per queue root, their ids beginning with `singularr-`. Nothing else in Tdarr changes. Apply shows the difference first. A flow changed in Tdarr's screens is Degraded, with Show difference and Restore.

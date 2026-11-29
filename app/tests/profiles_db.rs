@@ -775,7 +775,19 @@ async fn naming_is_saved_with_a_version_and_previewed_on_the_library_s_files() {
     let (status, naming, _) = call(&app, "GET", "/api/v1/naming", &owner, None).await;
     assert_eq!(status, StatusCode::OK, "{naming}");
     assert_eq!(naming["conventions"].as_array().unwrap().len(), 5);
-    assert!(naming["presets"].as_array().unwrap().len() >= 5);
+    let presets: Vec<_> = naming["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|preset| preset["id"].as_str())
+        .collect();
+    assert!(presets.contains(&"detailed") && presets.contains(&"plex"));
+    #[cfg(not(feature = "alternate-media-servers"))]
+    assert!(
+        presets
+            .iter()
+            .all(|id| !matches!(*id, "jellyfin" | "emby" | "kodi"))
+    );
     let detailed = naming["conventions"][1]["template"]
         .as_str()
         .unwrap()

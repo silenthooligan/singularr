@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn only_a_type_whose_adapter_declares_actions_can_act() {
-        for kind in IntegrationType::ALL {
+        for &kind in IntegrationType::ALL {
             let actions = actions_of(kind);
             assert_eq!(
                 !actions.is_empty(),

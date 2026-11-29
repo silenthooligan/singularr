@@ -5,6 +5,7 @@ use super::access::{AccessBook, AccessState};
 use super::arr::{self, ArrClient, Radarr, Sonarr};
 use super::clients;
 use super::hush::{self, Hush};
+#[cfg(feature = "alternate-media-servers")]
 use super::jellyfin::{self, Dialect, Jellyfin};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
 use super::plex::{self, Plex};
@@ -154,10 +155,12 @@ impl Drop for SearchHold<'_> {
 fn media_server_calls(m: &MediaServerConfig, url: &str) -> (String, Calls) {
     match m.kind {
         MediaServerKind::Plex => (url.to_string(), plex::calls()),
+        #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Jellyfin => (
             jellyfin::api_root(url, Dialect::Jellyfin),
             jellyfin::calls(Dialect::Jellyfin),
         ),
+        #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Emby => (
             jellyfin::api_root(url, Dialect::Emby),
             jellyfin::calls(Dialect::Emby),
@@ -174,8 +177,10 @@ fn media_server(
     match m.kind {
         MediaServerKind::Plex => Plex::new(m, out.clone())
             .map(|p| Arc::new(p.with_web(&config.plex_web_url)) as Arc<dyn MediaServer>),
+        #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Jellyfin => Jellyfin::new(m, Dialect::Jellyfin, out.clone())
             .map(|j| Arc::new(j) as Arc<dyn MediaServer>),
+        #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Emby => Jellyfin::new(m, Dialect::Emby, out.clone())
             .map(|e| Arc::new(e) as Arc<dyn MediaServer>),
     }
@@ -1219,6 +1224,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "alternate-media-servers")]
     fn jellyfin_and_emby_are_media_servers_read_with_their_declared_gets() {
         let e = BTreeMap::from([
             ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
@@ -1692,9 +1698,13 @@ mod tests {
             ("NZBGET_URL", "http://10.0.1.7:6789"),
             ("PLEX_URL", "http://10.0.1.8:32400"),
             ("PLEX_TOKEN", "a-token"),
+            #[cfg(feature = "alternate-media-servers")]
             ("JELLYFIN_URL", "http://10.0.1.9:8096"),
+            #[cfg(feature = "alternate-media-servers")]
             ("JELLYFIN_API_KEY", "a-key"),
+            #[cfg(feature = "alternate-media-servers")]
             ("EMBY_URL", "http://10.0.1.10:8096"),
+            #[cfg(feature = "alternate-media-servers")]
             ("EMBY_API_KEY", "a-key"),
             ("TAUTULLI_URL", "http://10.0.1.11:8181"),
             ("TAUTULLI_API_KEY", "a-key"),
@@ -1730,7 +1740,7 @@ mod tests {
             }
             checked += 1;
         }
-        // The three metadata providers and fourteen integrations at least.
-        assert!(checked >= 17, "{checked} hosts");
+        // Three metadata providers plus every connector configured in the fixture.
+        assert!(checked >= 3 + config.integrations.len(), "{checked} hosts");
     }
 }

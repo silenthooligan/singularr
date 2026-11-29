@@ -170,6 +170,11 @@ check "api titles, movies only" 200 '"total":0' "${OWNER[@]}" "$BASE/api/v1/titl
 # Radarr and Sonarr are listed without keys: two integrations, a library each, none asked.
 check "api libraries" 200 '"total":2' "${OWNER[@]}" "$BASE/api/v1/libraries"
 check "api integrations" 200 '"type":"radarr"' "${OWNER[@]}" "$BASE/api/v1/integrations"
+check "Plex connector discovery" 200 '"type":"plex"' "${OWNER[@]}" "$BASE/api/v1/integrations"
+catalog="$(req -fsS "${OWNER[@]}" "$BASE/api/v1/integrations")"
+if grep -Eq '"type":"(jellyfin|emby|radarrjelly|sonarrjelly)"' <<<"$catalog"; then
+  echo "FAIL  this image advertises an unsupported connector"; fail=1
+fi
 check "api integrations, no sign-in" 401 "" "$BASE/api/v1/integrations"
 # No Plex integration: nothing is playing and the server's music is empty, both answered.
 check "api server sessions, no Plex" 200 '"configured":false' "${OWNER[@]}" "$BASE/api/v1/server/sessions"
@@ -330,6 +335,16 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     -e SINGULARR_REQUESTS_DATABASE_URL="postgres://$FACE_ROLE:$FACE_PASS@$ID-pg:5432/singularr"
     -e SINGULARR_REQUESTS_SESSION_SECRET="$FACE_SECRET"
     -e SINGULARR_REQUESTS_PUBLIC_URL=https://requests.example.org -e RUST_LOG=info)
+  # An upgraded image must reject excluded credentials before opening the database.
+  if timeout 30 docker run --rm --network none \
+      -e DATABASE_URL=postgres://singularr@127.0.0.1:1/singularr -e SONARRJELLY_API_KEY=unused \
+      "$SMOKE_IMAGE" >"$ROOT/target/smoke-edition-refused.log" 2>&1; then
+    echo "FAIL  this image accepted the excluded manager"; fail=1
+  elif grep -qF "SONARRJELLY_API_KEY configures an unsupported connector" "$ROOT/target/smoke-edition-refused.log"; then
+    echo "ok    the Plex image rejects an excluded manager before connecting"
+  else
+    echo "FAIL  the Plex image stopped without identifying the excluded manager"; fail=1
+  fi
   # With an engine key in its environment it must refuse to start.
   if timeout 60 docker run --rm --network "$ID" "${face_env[@]}" -e PLEXSEERR_API_KEY=a-key \
       "$SMOKE_IMAGE" >"$ROOT/target/smoke-face-refused.log" 2>&1; then

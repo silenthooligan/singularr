@@ -1,6 +1,6 @@
 [package]
 name = "singularr"
-description = "Singularr: a media manager for a media server (Plex, Jellyfin, Emby). The server: the API, the sync loops, the rules, and the web client's files."
+description = "Singularr: a media manager for Plex. The server: the API, the sync loops, the rules, and the web client's files."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -62,7 +62,7 @@ flate2 = "1"
 brotli = "9"
 
 [features]
-# Everything that touches the database or the network is behind `ssr`, the only feature.
+# Everything that touches the database or the network is behind `ssr`, the server feature.
 default = ["ssr"]
 ssr = [
     "dep:singularr-platform",
@@ -95,3 +95,6 @@ ssr = [
 # flows: a reader of those flows' tools and their defaults, which only this repository holds.
 # Its image turns it on. A build without it has no worker flows to compare.
 bridge-parity = ["ssr"]
+
+# An alternative build can register additional adapters behind the same media-server port.
+alternate-media-servers = ["ssr"]

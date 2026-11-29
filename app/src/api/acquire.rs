@@ -41,6 +41,9 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ReleasesQuery {
+    /// The catalog file to compare, on its own manager.
+    #[serde(rename = "copyId")]
+    pub copy_id: Option<i64>,
     /// A show's season. Needed for a show.
     pub season: Option<i32>,
     /// One episode of that season.
@@ -51,6 +54,8 @@ pub struct ReleasesQuery {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GrabRequest {
+    /// The same catalog file named by the interactive search.
+    pub copy_id: Option<i64>,
     pub guid: String,
     pub indexer_id: i64,
     /// Grab it although a grab of it went through within the last day.
@@ -60,8 +65,10 @@ pub struct GrabRequest {
 
 /// `POST .../search`: the movie; a show, one of its seasons, or episodes of a season.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchRequest {
+    /// Route this search to the manager that holds the selected file.
+    pub copy_id: Option<i64>,
     #[serde(default)]
     pub season: Option<i32>,
     /// Episode numbers of `season`.
@@ -511,7 +518,7 @@ async fn title_releases(
     let ask = asker(&state, &policy, &caller, &actor);
     answer(
         async {
-            let t = ask.target(&id).await?;
+            let t = ask.target(&id, q.copy_id).await?;
             ask.releases(&t, q.season, q.episode).await
         }
         .await,
@@ -549,7 +556,7 @@ async fn title_grab(
     let policy = state.policy.current();
     let actor = caller.actor();
     let ask = asker(&state, &policy, &caller, &actor);
-    let t = match ask.target(&id).await {
+    let t = match ask.target(&id, body.copy_id).await {
         Ok(t) => t,
         Err(e) => return refused(e),
     };
@@ -607,7 +614,7 @@ async fn title_search(
     let policy = state.policy.current();
     let actor = caller.actor();
     let ask = asker(&state, &policy, &caller, &actor);
-    let t = match ask.target(&id).await {
+    let t = match ask.target(&id, body.copy_id).await {
         Ok(t) => t,
         Err(e) => return refused(e),
     };

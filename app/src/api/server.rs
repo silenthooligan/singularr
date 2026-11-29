@@ -1,4 +1,4 @@
-//! The `/api/v1` routes of the media servers (Plex, Jellyfin, Emby): what is playing on each;
+//! The `/api/v1` routes of the configured media servers: what is playing on each;
 //! the music read model from the servers in the shape of the web client's `music.json`, an
 //! album with its tracks (`albums/*.json`) and an artist with their albums; a plain video
 //! library's recordings (`homevideo.json`), with the owner's notes on the tapes; and album

@@ -180,13 +180,13 @@
   const IDENTITY = { match: 'Same file', match_content: 'Same content', imported: 'Imported', unreadable: 'Not readable', size_changed: 'Size changed', another_file: 'Another file', no_file: 'No file', unverified: 'Not verified' };
   const stateMark = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
   /* The profile change's end: done, failed, canceled, else on its way. */
-  const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark('Sent', 'proc'));
+  const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark(a.state === 'unknown' ? 'Unconfirmed' : 'Awaiting confirmation', a.state === 'unknown' ? 'warn' : 'proc'));
   function handbackBlock(h) {
     if (!h || (!h.identity && !h.import && !h.placed && !h.kept)) return '';
     const id = h.identity; const imp = h.import; const file = imp?.file; const after = h.after;
     return html`<h4>Import</h4>${MQ.kv([
       ['Identity check', id ? html`${IDENTITY[id.verdict] || fmt.cap(id.verdict)}${id.detail ? html` <span class="muted">${id.detail}</span>` : ''}` : ''],
-      ['File', imp ? (file ? html`${stateMark('Imported', 'ok')} <code>${file.name || ''}</code>${file.size ? html` <span class="muted">${fmt.size(file.size)}</span>` : ''}` : stateMark('Sent', 'proc')) : ''],
+      ['File', imp ? (file ? html`${stateMark('Imported', 'ok')} <code>${file.name || ''}</code>${file.size ? html` <span class="muted">${fmt.size(file.size)}</span>` : ''}` : stateMark('Awaiting import', 'proc')) : ''],
       ['Import mode', imp?.mode ? fmt.cap(imp.mode) : ''],
       ['Quality profile', after ? html`${after.profile}${after.root ? html` <span class="muted">${after.root}</span>` : ''} ${afterMark(after)}` : ''],
       ['Placed', h.placed ? html`<code>${h.placed.path || ''}</code>` : ''],
@@ -536,7 +536,7 @@
       if (r.ok) {
         cached = null;
         dlg.close();
-        MQ.toast(`Sent to ${f.label || f.id}`, 'ok');
+        MQ.toast(`Accepted by ${f.label || f.id}`, 'ok');
         /* The page shows the file's new state when it is read again: after the run's drawer, or at once. */
         if (r.data?.run) drawer(r.data.run, { onClose: () => location.reload() }); else setTimeout(() => location.reload(), 1200);
         return;

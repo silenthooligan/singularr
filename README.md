@@ -22,11 +22,10 @@ Singularr is a self-hosted media library manager. It is built to replace the sep
 a library today: Radarr, Sonarr, Seerr, Tautulli, Bazarr, Maintainerr and Cleanuparr. One application
 covers the library, the quality rules and the interface. Each release verdict lists the rules behind it.
 
-Singularr connects to services by kind: media servers, download clients, indexers and transcoders.
-Each kind has one layer. Each service has an adapter on its layer. Version 0.2 has adapters for
-Plex, Jellyfin and Emby (media servers), qBittorrent, Transmission, Deluge, SABnzbd and NZBGet
-(download clients) and Tdarr (transcoder). The public edition targets Plex. Separate editions for
-other media servers have their own milestone.
+Singularr connects to Plex for libraries, sessions, playback history and viewer sign-in.
+Radarr and Sonarr manage movies and shows. Connect qBittorrent, Transmission, Deluge, SABnzbd
+or NZBGet for downloads, Seerr for requests, and Tdarr for processing. The Workspace lists
+each installed connector and the actions it supports.
 
 ## Status
 
@@ -62,9 +61,9 @@ views. Each title lists its files, editions and copies. The activity queue shows
 edition or episode, the service handling it and its state.
 
 **Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
-movie or selected seasons. The worker evaluates the request rules and records its decision. For
-fulfillment today, submit the request through Seerr. Single episodes and fulfillment from the
-portal are tracked in [Requests made in Singularr](https://github.com/silenthooligan/singularr/issues/47).
+movie, selected seasons, or one episode. Open **Choose an episode** on a season to see individual
+episodes and their availability. Your request history shows the exact episode you chose. The worker
+records the decision. The workspace links to the configured Requests portal, where returning viewers use their existing Plex session. Use Seerr for fulfillment today. [Native request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
 
 ## Features
 
@@ -112,7 +111,7 @@ portal are tracked in [Requests made in Singularr](https://github.com/silenthool
 
 ## Install
 
-Requirements: Docker with Compose, a media server (Plex, Jellyfin or Emby), a download client
+Requirements: Docker with Compose, Plex Media Server, a download client
 (qBittorrent, Transmission, Deluge, SABnzbd or NZBGet), Radarr or Sonarr (until native search and import), and a reverse proxy that signs people in
 (oauth2-proxy, Authelia, Authentik or similar). Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
@@ -137,10 +136,10 @@ release's tag. Either command below checks an image before it runs: the first ne
 later, the second the GitHub CLI.
 
 ```bash
-cosign verify ghcr.io/silenthooligan/singularr:0.2.0 \
-  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.2.0 \
+cosign verify ghcr.io/silenthooligan/singularr:0.2.1 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.2.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.2.0 \
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.2.1 \
   --repo silenthooligan/singularr \
   --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml
 ```

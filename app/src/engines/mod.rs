@@ -1,7 +1,7 @@
 //! Engines behind ports. An engine is another program Singularr talks to: the Radarr and Sonarr
 //! integrations (legacy, read in stage 1), the download clients (qBittorrent, Transmission,
-//! Deluge, SABnzbd, NZBGet), Seerr, the media servers (Plex, Jellyfin, Emby, each behind
-//! [`MediaServer`]), the processing services (a worker such as
+//! Deluge, SABnzbd, NZBGet), Seerr, the configured media server behind
+//! [`MediaServer`], the processing services (a worker such as
 //! Tdarr, a bridge such as HUSH) and a play history (Tautulli). An adapter is created per
 //! configured integration; nothing here names an instance.
 //!
@@ -32,6 +32,7 @@ pub mod hush;
 #[rustfmt::skip]
 pub mod hush_flows;
 #[cfg(feature = "ssr")]
+#[cfg(feature = "alternate-media-servers")]
 pub mod jellyfin;
 #[cfg(feature = "ssr")]
 pub mod manifests;

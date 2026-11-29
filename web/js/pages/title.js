@@ -43,6 +43,110 @@
   const fitMark = below => html`<span class="mq-state" data-tone="${below ? 'info' : 'ok'}"${raw(below ? ' data-tip="Below the cutoff"' : '')}><span class="mq-dot"></span>${below ? 'Can be upgraded' : 'Cutoff met'}</span>`;
   const playedTile = plays => (plays ? stat('Played', plays.count ? MQ.plural(plays.count, 'time') : 'Never', plays.last ? `Last on ${fmt.date(plays.last, true)}` : '', { word: !plays.count }) : '');
 
+  const searchButton = (level, name, small = false) => html`<button type="button" class="mq-btn${small ? ' mq-btn--sm' : ''}" data-title-search="${level}" aria-label="Search ${name}" aria-haspopup="menu" aria-expanded="false">${icon('search', 'mq-icon--sm')}Search</button>`;
+
+  /* A scope stays attached to its button through the menu and the manager request. */
+  const seasonScope = s => ({ season: s.number, label: s.name || `Season ${s.number}` });
+  const episodeScope = (s, e) => ({ season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), file: e.file, held: !!e.file || e.state === 'available' });
+  const fileScope = f => ({ file: f, label: f.fileName || f.edition, held: true });
+  const managerFor = (t, scope) => {
+    const id = scope.file ? scope.file.manager : t.library?.manager;
+    return (MQ.workspace?.integrations || []).find(i => i.id === id && i.type === (show ? 'sonarr' : 'radarr'));
+  };
+  const searchParams = (scope, manual) => {
+    const params = {};
+    if (scope.file) params.copyId = scope.file.copyId;
+    if (scope.season != null) params.season = scope.season;
+    if (scope.episode != null) {
+      if (manual) params.episode = scope.episode;
+      else params.episodes = [scope.episode];
+    }
+    return params;
+  };
+
+  async function automaticSearch(t, scopes) {
+    // Sonarr accepts several episode numbers in one command for the same season and copy.
+    const batches = new Map();
+    for (const scope of scopes) {
+      const params = searchParams(scope, false);
+      const key = `${params.season ?? ''}/${params.copyId ?? ''}`;
+      if (batches.has(key) && params.episodes) batches.get(key).episodes.push(...params.episodes);
+      else batches.set(key, params);
+    }
+    // The manager search API accepts up to 50 episodes per command.
+    for (const params of batches.values()) {
+      if (!params.episodes) {
+        if (!await MQ.releases.search(t, params)) return;
+        continue;
+      }
+      for (let i = 0; i < params.episodes.length; i += 50) {
+        const episodes = params.episodes.slice(i, i + 50);
+        if (!await MQ.releases.search(t, { ...params, episodes })) return;
+      }
+    }
+  }
+
+  function choiceMenu(anchor, heading, options) {
+    const items = [{ heading }, ...options.map(o => ({
+      label: html`<span class="mq-search-option"><b>${o.name}</b>${o.detail ? html`<small>${o.detail}</small>` : ''}</span>`,
+      icon: o.icon, disabled: !!o.disabled, onClick: () => { menu.close(); anchor.focus({ preventScroll: true }); o.run(); },
+    }))];
+    const menu = MQ.menu(anchor, items, { wide: true, keepOpen: true });
+    if (!menu) return;
+    const entries = $$('.mq-menu-item', menu.el);
+    menu.el.setAttribute('aria-label', heading);
+    entries.forEach(el => { el.setAttribute('role', 'menuitem'); el.tabIndex = -1; });
+    // Keep tall season lists within reach, even when the trigger is near the bottom.
+    const rect = menu.el.getBoundingClientRect();
+    menu.el.style.top = Math.max(8, Math.min(rect.top, innerHeight - rect.height - 8)) + 'px';
+    (entries.find(el => !el.hasAttribute('aria-disabled')) || entries[0])?.focus({ preventScroll: true });
+    menu.el.addEventListener('keydown', e => {
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); }
+        menu.close(); anchor.focus({ preventScroll: true }); return;
+      }
+      const position = entries.indexOf(document.activeElement);
+      const next = { ArrowDown: (position + 1) % entries.length, ArrowUp: (position + entries.length - 1) % entries.length, Home: 0, End: entries.length - 1 }[e.key];
+      if (next != null) { e.preventDefault(); entries[next].focus(); }
+    });
+  }
+
+  function searchMenu(anchor, t, scopes) {
+    const first = scopes[0];
+    if (!first) return;
+    const series = show && first.season == null;
+    const manager = managerFor(t, first);
+    const capable = scope => MQ.live && managerFor(t, scope)
+      && !(scope.episode != null && scope.held && !scope.file)
+      && (!scope.file || Number.isSafeInteger(scope.file.copyId));
+    const canSearch = scope => capable(scope) && managerFor(t, scope).actions?.some(a => a.id === 'search' && a.access === 'act');
+    const ready = scopes.every(canSearch);
+    const subject = scopes.length === 1 ? first.label : MQ.plural(scopes.length, 'selected episode');
+    const sameManager = manager && scopes.every(s => managerFor(t, s)?.id === manager.id);
+    const who = sameManager ? manager.name : 'Each episode’s manager';
+    const automatic = !scopes.every(capable) ? 'Requires a connected manager for this selection.'
+      : !ready ? 'Automatic search requires permission to search on the manager.'
+      : first.held && scopes.length === 1 ? `${who} checks for an upgrade. Better than the current file only.`
+      : `${who} searches and grabs the best release its profile allows.`;
+    const choices = series ? (t.seasons || []).map(seasonScope) : scopes;
+    const choose = choices.length > 1 || series;
+    const manual = choices.some(capable);
+    choiceMenu(anchor, `Search · ${subject}`, [
+      { name: 'Search automatically', detail: automatic, icon: 'search', disabled: !ready, run: () => automaticSearch(t, scopes) },
+      { name: 'Choose a release', detail: !choices.length ? 'No seasons are listed for this series.'
+        : !manual ? 'Requires a connected manager for this selection.'
+        : series ? 'Pick a season, then compare the releases Sonarr finds.'
+        : choose ? 'Pick one of the selected episodes to compare releases.'
+        : 'Compare releases before choosing one to grab.', icon: 'table', disabled: !manual, run: () => {
+          const open = scope => MQ.releases.open(t, searchParams(scope, true));
+          if (!choose) { open(first); return; }
+          choiceMenu(anchor, series ? 'Choose a season' : 'Choose an episode', choices.map(s => ({
+            name: s.label, disabled: !capable(s), detail: capable(s) ? '' : 'No connected manager', run: () => open(s),
+          })));
+        } },
+    ]);
+  }
+
   /* ------------------------------------------------------------------ header */
   function hero(t) {
     const lib = t.library; const st = stateOf(t); const files = filesOf(t);
@@ -65,8 +169,7 @@
       have ? play : html`<button class="mq-btn mq-btn--primary" data-request>${icon('plus')}Request</button>`,
       have && show ? html`<button class="mq-btn" data-request>${icon('plus')}Request more</button>` : '',
       have && !show && !uhd ? html`<button class="mq-btn" data-request="4K">${icon('plus')}Request in 4K</button>` : '',
-      have ? MQ.actBtn('Search', { icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-search' }) : '',
-      have && !show && MQ.releases ? MQ.releases.button() : '',
+      lib ? searchButton('title', t.title) : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
@@ -236,11 +339,11 @@
     const card = f => (f.missing
       ? html`<article class="mq-file mq-file--missing" data-file="${f.id}">
           <header class="mq-file-head"><div class="mq-file-id"><b>${f.edition}</b>${MQ.stateDot('missing')}</div>
-            <div class="mq-file-actions">${MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-search' })}${MQ.act('Unmonitor', { sm: true, ghost: true, icon: 'x', needs: 'manager', kind })}</div></header></article>`
+            <div class="mq-file-actions">${MQ.act('Unmonitor', { sm: true, ghost: true, icon: 'x', needs: 'manager', kind })}</div></header></article>`
       : html`<article class="mq-file" data-file="${f.id}" tabindex="0" aria-label="${f.edition}, ${f.fileName || ''}">
           <header class="mq-file-head">
             <div class="mq-file-id"><b>${f.edition}</b>${f.isDefault && rows.length > 1 ? html`<span class="mq-badge mq-badge--line" data-tip="Edition played first">Default</span>` : ''}${MQ.quality(f)}${fitMark(f.cutoffMet === false)}</div>
-            <div class="mq-file-actions">${MQ.actBtn('Search for upgrade', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-search' })}${canProcess ? html`<button type="button" class="mq-btn mq-btn--sm" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Process</button>` : ''}
+            <div class="mq-file-actions">${searchButton('file', f.fileName || f.edition, true)}${canProcess ? html`<button type="button" class="mq-btn mq-btn--sm" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Process</button>` : ''}
               <button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-filemenu="${f.id}" aria-label="More actions">${icon('more')}</button></div></header>
           <div class="mq-file-name" aria-label="File name">${icon('file', 'mq-icon--sm')}<code>${f.fileName || 'Unknown'}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}</div>
           ${fileFacts(f)}
@@ -269,12 +372,12 @@
               ['Formats', f.formats?.length ? html`<span class="mq-tags">${f.formats.map(x => html`<span class="mq-tag">${x}</span>`)}</span>` : '']])}
             ${f.trace?.length ? html`<h4>Score</h4>${MQ.trace(f.trace, f.score)}` : ''}
             ${mine.length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${mine.map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`,
-        foot: html`${MQ.actBtn('Search for upgrade', { primary: true, icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-search' })}${MQ.releases ? MQ.releases.button() : ''}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}${MQ.act('Make default', { icon: 'star', needs: 'manager', kind })}<span class="mq-spacer"></span>${MQ.act('Delete file', { icon: 'trash', danger: true, needs: 'manager', kind })}`,
+        foot: html`${searchButton('file', f.fileName || f.edition)}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}${MQ.act('Make default', { icon: 'star', needs: 'manager', kind })}<span class="mq-spacer"></span>${MQ.act('Delete file', { icon: 'trash', danger: true, needs: 'manager', kind })}`,
       });
       d.el.addEventListener('click', e => {
         const run = e.target.closest('[data-run]'); if (run) { openRun(run.dataset.run); return; }
-        if (e.target.closest('[data-search]')) { MQ.releases.search(t); return; }
-        if (e.target.closest('[data-releases]')) { MQ.releases.open(t); return; }
+        const search = e.target.closest('[data-title-search="file"]');
+        if (search) { searchMenu(search, t, [fileScope(f)]); return; }
         if (e.target.closest('[data-process]')) MQ.proc.send(t, f);
       });
     };
@@ -282,6 +385,8 @@
     host.addEventListener('click', e => {
       const el = e.target.closest('.mq-file'); if (!el) return;
       const f = byId(el.dataset.file);
+      const search = e.target.closest('[data-title-search="file"]');
+      if (search) { searchMenu(search, t, [fileScope(f)]); return; }
       const run = e.target.closest('[data-run]'); if (run) { $$('.mq-file[data-open]', host).forEach(x => x.removeAttribute('data-open')); el.dataset.open = '1'; openRun(run.dataset.run, el); return; }
       if (e.target.closest('[data-process]')) { MQ.proc.send(t, f); return; }
       const menu = e.target.closest('[data-filemenu]');
@@ -385,7 +490,7 @@
       return html`<tr data-row="1" data-e="${e.number}"${raw(on ? ' aria-selected="true"' : '')}>
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="num c-dim">${e.number}</td>
-        <td class="m-main"><span class="mq-ep">${e.still ? html`<img class="mq-ep-still" src="${MQ.img(e.still, 'w185')}" alt="" loading="lazy">` : ''}<span><b>${e.title || `Episode ${e.number}`}</b>${names && e.file?.fileName ? html`<small class="mono mq-ep-file">${e.file.fileName}</small>` : e.overview ? html`<small>${e.overview}</small>` : ''}</span></span></td>
+        <td class="m-main"><span class="mq-ep">${e.still ? html`<img class="mq-ep-still" src="${MQ.img(e.still, 'w185')}" alt="" loading="lazy">` : ''}<span><b><button type="button" data-episode-open>${e.title || `Episode ${e.number}`}</button></b>${names && e.file?.fileName ? html`<small class="mono mq-ep-file">${e.file.fileName}</small>` : e.overview ? html`<small>${e.overview}</small>` : ''}</span></span></td>
         <td class="c-dim">${fmt.date(e.airDate, true)}</td>
         <td class="c-num c-dim hide-md">${e.runtime ? e.runtime + ' min' : ''}</td>
         <td class="m-side">${st ? MQ.stateDot(st) : ''}</td>
@@ -393,7 +498,7 @@
         <td class="hide-lg c-dim">${e.file ? video(e.file) : ''}</td>
         <td class="hide-lg c-dim">${e.file ? audio(e.file) : ''}</td>
         <td class="c-num hide-md">${e.file ? fmt.size(e.file.size) : ''}</td>
-        <td class="c-actions">${st === 'available' || !t.library ? '' : st === 'unaired' ? MQ.act('Request', { sm: true, ghost: true, icon: 'plus', needs: 'requests', kind }) : MQ.actBtn('Search', { sm: true, ghost: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-epsearch="${e.number}"` })}</td></tr>`;
+        <td class="c-actions m-sub">${t.library && !e.placeholder ? searchButton('episode', fmt.ep(s.number, e.number), true) : ''}</td></tr>`;
     };
     const seasonBlock = (s, only) => {
       const have = haveOf(s); const total = totalOf(s);
@@ -406,11 +511,11 @@
           <input type="checkbox" class="mq-check" data-season aria-label="Select ${s.name}"${raw(sel && sel === s.eps.length ? ' checked' : '')}${raw(sel && sel < s.eps.length ? ' data-some="1"' : '')}>
           ${icon('right', 'mq-icon--sm mq-chev')}
           <span class="mq-season-thumb hide-md">${MQ.art(s.poster || t.poster, 'w92', '')}</span>
-          <h3>${s.name} <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
+          <h3><button type="button" data-season-open aria-expanded="${isOpen}">${s.name}</button> <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
           <span class="hide-md" style="inline-size:190px">${MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`)}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fmt.size(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
-          ${canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : html`<span class="hide-md"></span>`}
+          <span class="mq-season-actions">${t.library ? searchButton('season', s.name, true) : ''}${canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
         ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"></th><th style="inline-size:44px">#</th><th>Episode</th><th>Aired</th><th class="c-num hide-md">Runtime</th><th>Status</th><th class="hide-md">Quality</th><th class="hide-lg">Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;
@@ -435,7 +540,7 @@
         ${filtering ? html`<div class="mq-active-filters">${F.chips(efacets, ch)}</div>` : ''}
         ${hits ? (hits.length ? hits.map(([s, eps]) => seasonBlock(s, eps)) : html`<div class="mq-season">${MQ.empty('No results', '', 'filter', html`<button type="button" class="mq-btn mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>`)}</div>`) : seasons.map(s => seasonBlock(s))}
         <div class="mq-bulk"${raw(picked.size ? '' : ' hidden')}><span><b>${picked.size}</b> selected</span><span class="muted">${picked.size ? MQ.what(asWhat()) : ''}</span>
-          <button class="mq-btn mq-btn--sm mq-btn--primary" data-reqsel>${icon('plus', 'mq-icon--sm')}Request</button>${t.library ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-searchsel' }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })}${t.library && MQ.releases && oneSeason() != null ? MQ.releases.button({ sm: true, season: oneSeason(), episode: oneEpisode() }) : ''}${MQ.act('Unmonitor', { sm: true, icon: 'eyeoff', needs: 'manager', kind })}
+          <button class="mq-btn mq-btn--sm mq-btn--primary" data-reqsel>${icon('plus', 'mq-icon--sm')}Request</button>${t.library ? searchButton('picked', 'selected episodes', true) : ''}${MQ.act('Unmonitor', { sm: true, icon: 'eyeoff', needs: 'manager', kind })}
           <button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>Clear</button></div>`);
       $$('[data-some]', host).forEach(c => (c.indeterminate = true));
       const box = $('[data-panel]', host);
@@ -450,9 +555,6 @@
       if (eps?.length) { s.eps = eps; s.episodes = eps; s.listed = true; paint(); }
     };
     const presetOf = keys => { const preset = {}; for (const k of keys) { const [s, n] = k.split(':').map(Number); (preset[s] ||= []).push(n); } return preset; };
-    /* The season every picked episode is in, when there is one; the episode, when one alone is picked. */
-    function oneSeason() { const all = new Set([...picked.keys()].map(k => Number(k.split(':')[0]))); return all.size === 1 ? [...all][0] : null; }
-    function oneEpisode() { return picked.size === 1 ? Number([...picked.keys()][0].split(':')[1]) : null; }
     /* The Filter lists every episode: each season the record gives by counts alone is asked for first. */
     const fillAll = () => Promise.all(seasons.map(fill));
     host.onchange = e => {
@@ -482,14 +584,18 @@
       if (el.closest('[data-clear]')) { picked.clear(); paint(); return; }
       if (el.closest('[data-names]')) { names = !names; try { localStorage.setItem('mq:epnames', names ? '1' : '0'); } catch { /* no storage */ } paint(); return; }
       if (el.closest('[data-reqsel]')) { MQ.request.open(t, { preset: presetOf(picked.keys()) }); return; }
-      /* Search what is picked: a whole season as the season, else its episodes, one season at a time. */
-      if (el.closest('[data-searchsel]')) { for (const it of asWhat().items) await MQ.releases.search(t, it.episodes.length ? { season: it.season, episodes: it.episodes } : { season: it.season }); return; }
-      const rel = el.closest('[data-releases]');
-      if (rel) { MQ.releases.open(t, { season: Number(rel.dataset.season), episode: rel.dataset.episode ? Number(rel.dataset.episode) : undefined }); return; }
+      const search = el.closest('[data-title-search]');
+      if (search?.dataset.titleSearch === 'picked') {
+        const scopes = seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
+        searchMenu(search, t, scopes); return;
+      }
       const box = el.closest('.mq-season'); if (!box) return;
       const s = seasons.find(x => x.number === Number(box.dataset.s));
-      const one = el.closest('[data-epsearch]');
-      if (one) { MQ.releases.search(t, { season: s.number, episodes: [Number(one.dataset.epsearch)] }); return; }
+      if (search) {
+        const row = search.closest('tr[data-e]');
+        const scope = row ? episodeScope(s, s.eps.find(ep => ep.number === Number(row.dataset.e))) : seasonScope(s);
+        searchMenu(search, t, [scope]); return;
+      }
       if (el.closest('[data-reqseason]')) { await fill(s); MQ.request.open(t, { preset: { [s.number]: s.eps.filter(askable).map(x => x.number) } }); return; }
       if (el.matches('[data-season]')) {
         const all = s.eps.every(x => picked.has(keyOf(s.number, x.number)));
@@ -497,8 +603,12 @@
         paint(); return;
       }
       if (el.matches('[data-ep]')) { const n = Number(el.closest('tr').dataset.e); el.checked ? picked.set(keyOf(s.number, n), 1) : picked.delete(keyOf(s.number, n)); paint(); return; }
-      if (el.closest('[data-toggle]')) { open.has(s.number) ? open.delete(s.number) : open.add(s.number); paint(); fill(s); return; }
-      const tr = el.closest('tr[data-e]'); if (!tr || el.closest('button, a, input')) return;
+      if (el.closest('[data-toggle]')) {
+        open.has(s.number) ? open.delete(s.number) : open.add(s.number);
+        paint(); if (el.closest('[data-season-open]')) host.querySelector(`[data-s="${s.number}"] [data-season-open]`)?.focus({ preventScroll: true });
+        fill(s); return;
+      }
+      const tr = el.closest('tr[data-e]'); if (!tr || (el.closest('button, a, input') && !el.closest('[data-episode-open]'))) return;
       episodeDrawer(t, s, s.eps.find(x => x.number === Number(tr.dataset.e)), stateOfEp);
     };
     paint();
@@ -519,15 +629,15 @@
             ${t.processing && MQ.proc && episodeRuns(t, s.number, ep.number).length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${episodeRuns(t, s.number, ep.number).map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`
           : html`<div class="mt-5">${MQ.callout(st === 'unaired' ? 'Not aired' : 'Not in the library', '', st === 'unaired' ? 'info' : 'warn')}</div>`}`,
       foot: f
-        ? html`${MQ.actBtn('Search for upgrade', { icon: 'search', primary: true, needs: 'manager', kind, action: 'search', data: 'data-epsearch' })}${MQ.releases ? MQ.releases.button({ season: s.number, episode: ep.number }) : ''}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}<span class="mq-spacer"></span>${MQ.act('Delete file', { icon: 'trash', danger: true, needs: 'manager', kind })}`
-        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library ? html`${MQ.actBtn('Search', { icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-epsearch' })}${MQ.releases ? MQ.releases.button({ season: s.number, episode: ep.number }) : ''}` : ''}`,
+        ? html`${searchButton('episode', fmt.ep(s.number, ep.number))}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}<span class="mq-spacer"></span>${MQ.act('Delete file', { icon: 'trash', danger: true, needs: 'manager', kind })}`
+        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library ? searchButton('episode', fmt.ep(s.number, ep.number)) : ''}`,
     });
     d.el.querySelector('[data-one]')?.addEventListener('click', () => MQ.request.open(t, { preset: { [s.number]: [ep.number] } }));
     d.el.addEventListener('click', e => {
       const run = e.target.closest('[data-run]');
       if (run) { const r = (t.processing?.runs || []).find(x => x.id === run.dataset.run); if (r) MQ.proc.drawer(r); return; }
-      if (e.target.closest('[data-epsearch]')) { MQ.releases.search(t, { season: s.number, episodes: [ep.number] }); return; }
-      if (e.target.closest('[data-releases]')) { MQ.releases.open(t, { season: s.number, episode: ep.number }); return; }
+      const search = e.target.closest('[data-title-search="episode"]');
+      if (search) { searchMenu(search, t, [episodeScope(s, ep)]); return; }
       if (e.target.closest('[data-process]')) MQ.proc.send(t, f);
     });
   }
@@ -707,9 +817,11 @@
         const rq = e.target.closest('[data-request]');
         if (rq) { MQ.request.open(t, rq.dataset.request === '4K' ? { targets: ['4K'] } : {}); return; }
         if (e.target.closest('[data-credits]')) { fullCredits(t); return; }
-        /* Ask the title's manager to search; open what a search finds (a show's seasons ask their own). */
-        if (e.target.closest('[data-search]')) { MQ.releases.search(t); return; }
-        if (!show && e.target.closest('[data-releases]')) { MQ.releases.open(t); return; }
+        const search = e.target.closest('[data-title-search="title"]');
+        if (search) {
+          const held = !show && filesOf(t).some(f => f.manager === t.library.manager && Number.isSafeInteger(f.copyId));
+          searchMenu(search, t, [{ label: t.title, held }]); return;
+        }
         const all = e.target.closest('[data-castall]');
         if (all) { const grid = $('#castgrid', root); delete grid.dataset.short; [...grid.children].forEach(el => { el.hidden = false; }); all.closest('.mq-row').remove(); return; }
         if (e.target.closest('[data-tocast]')) { go('cast', true); return; }

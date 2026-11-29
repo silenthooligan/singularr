@@ -37,7 +37,7 @@ const GAP_MAX: i64 = 120;
 pub struct PlayRecord {
     /// The media server's integration id.
     pub server: String,
-    /// Its kind: `plex`, `jellyfin`, `emby`.
+    /// The connector type recorded when this play was observed.
     pub server_kind: Option<String>,
     pub rating_key: Option<String>,
     pub show_key: Option<String>,

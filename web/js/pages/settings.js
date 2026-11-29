@@ -373,7 +373,7 @@
         const d = await integrationsData();
         const types = (d.types || []).filter(t => !groupId || t.group === groupId);
         const pinnedNote = d.editable === false
-          ? MQ.callout('Defined in the instance file', html`Pick a type for the lines to add to <code>${d.file || 'the instance file'}</code>`, 'info') : '';
+          ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
           body: html`${pinnedNote}<div class="st-catalog">${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
@@ -390,9 +390,26 @@
         const taken = new Set(d.integrations.map(i => i.id));
         let id = t.type; for (let n = 2; taken.has(id); n++) id = `${t.type}-${n}`;
         if (d.editable === false) {
-          const lines = [`[[integrations]]`, `id = "${id}"`, `type = "${t.type}"`, `name = "${t.label}"`, ...(t.fields || []).filter(f => f.part !== 'schedule').map(f => (f.type === 'secret' ? `${f.key}_env = "${t.type.toUpperCase()}_${f.key.replace(/[A-Z]/g, c => '_' + c).toUpperCase()}"` : `${f.key} = "${f.placeholder || ''}"`))];
-          MQ.dialog({ title: `Add ${t.label}`, body: html`<p class="muted mb-3">Add to <code>${d.file || 'the instance file'}</code>, set the secret variable, then restart</p><pre class="mq-code">${lines.join('\n')}</pre>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-copy>${icon('copy', 'mq-icon--sm')}Copy</button><button type="button" class="mq-btn mq-btn--primary" data-close>Close</button>` })
-            .el.querySelector('[data-copy]').addEventListener('click', () => MQ.copy(lines.join('\n'), 'Configuration'));
+          const providerKey = { tmdb: 'SINGULARR_TMDB_TOKEN', tvdb: 'SINGULARR_TVDB_KEY' }[t.type];
+          let instructions, config;
+          if (providerKey) {
+            instructions = html`Set this variable in the application environment. With Compose, update <code>.env</code> and recreate the workspace using the same Compose files as your installation.`;
+            config = `${providerKey}=CHANGEME`;
+          } else {
+            const address = new URL(t.fields.find(f => f.key === 'address').placeholder);
+            if (id !== t.type && address.hostname === t.type) address.hostname = id;
+            const secret = t.fields.find(f => f.type === 'secret');
+            const suffix = { apiKey: 'API_KEY', token: 'TOKEN', password: 'PASS' }[secret.key] || 'CREDENTIAL';
+            const variable = `${id.toUpperCase().replaceAll('-', '_')}_${suffix}`;
+            const lines = ['[[integration]]', `id = "${id}"`, `type = "${t.type}"`, `url = "${address.href.replace(/\/$/, '')}"`, `secret = "${variable}"`];
+            if (t.fields.some(f => f.key === 'username')) lines.push('# user = "username"');
+            instructions = d.file && d.file !== '/etc/singularr/instance.toml'
+              ? html`Add this to the mounted instance file <code>${d.file}</code>. Check the address and set <code>${variable}</code> in the application environment. With Compose, recreate the workspace using your active files.`
+              : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr</code>.`;
+            config = lines.join('\n');
+          }
+          MQ.dialog({ title: `Add ${t.label}`, body: html`<p class="muted mb-3">${instructions}</p><pre class="mq-code">${config}</pre>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-copy>${icon('copy', 'mq-icon--sm')}Copy</button><button type="button" class="mq-btn mq-btn--primary" data-close>Close</button>` })
+            .el.querySelector('[data-copy]').addEventListener('click', () => MQ.copy(config, 'Configuration'));
           return;
         }
         const base = [
@@ -418,9 +435,10 @@
           if (bad) return;
           const values = { [`integrations.${v.id}.type`]: t.type, [`integrations.${v.id}.name`]: v.name };
           for (const f of t.fields || []) if (v[f.key] !== '' && v[f.key] != null) values[`integrations.${v.id}.${f.key}`] = v[f.key];
-          e.currentTarget.disabled = true;
+          const button = e.currentTarget;
+          button.disabled = true;
           const res = await save(values);
-          e.currentTarget.disabled = false;
+          button.disabled = false;
           if (!res.ok) { $('[data-result]', dlg.el).innerHTML = String(MQ.callout("Couldn't add integration", res.message || '', 'bad')); for (const [k, why] of Object.entries(res.errors || {})) { const r = $(`.st-row[data-key="${CSS.escape(k.split('.').pop())}"]`, dlg.el); if (r) $('.st-err', r).textContent = why; } return; }
           dlg.close();
           MQ.toast(res.demo ? html`<b>${v.name}</b> saved in this browser` : html`<b>${v.name}</b> added`, 'ok');

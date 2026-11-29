@@ -125,6 +125,9 @@ pub struct ActSubject {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ActView {
+    /// Current status of the unique client download identified by a confirmed grab.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<GrabDownload>,
     pub id: i64,
     /// The integration it is sent to.
     pub integration: String,
@@ -157,6 +160,12 @@ pub struct ActView {
     pub settled_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct GrabDownload {
+    pub client: String,
+    pub status: String,
+}
+
 /// The acts of one ask as they stand: a search from the wanted list makes one per manager.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct ActList {
@@ -166,6 +175,7 @@ pub struct ActList {
 impl ActView {
     pub fn of(a: &Act) -> ActView {
         ActView {
+            download: None,
             id: a.id,
             integration: a.integration.clone(),
             kind: a.kind.clone(),
@@ -311,7 +321,28 @@ async fn acts_one(
         &act.kind,
         &act.action,
     )))?;
-    Ok(Json(ActView::of(&act)))
+    let mut view = ActView::of(&act);
+    if act.kind == "manager"
+        && act.action == "grab"
+        && act.state == "confirmed"
+        && let Some(hash) = act
+            .result
+            .as_ref()
+            .and_then(|r| r.pointer("/confirmed/verified_download"))
+            .and_then(|v| v.as_str())
+        && let Some(title) = act.request.pointer("/title/id").and_then(|v| v.as_i64())
+    {
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT client, status FROM downloads WHERE hash = upper($1) AND owner = $2 AND title_id = $3 AND absent_since IS NULL LIMIT 2"
+        ).bind(hash).bind(&act.integration).bind(title).fetch_all(&state.pool).await?;
+        if let [(client, Some(status))] = rows.as_slice() {
+            view.download = Some(GrabDownload {
+                client: client.clone(),
+                status: status.clone(),
+            });
+        }
+    }
+    Ok(Json(view))
 }
 
 /// Cancel a pending act before a worker takes it. Nothing is sent.

@@ -39,7 +39,10 @@ pub struct SearchTitle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchManager {
+    /// Whether this caller may grab on this specific integration.
+    pub can_grab: bool,
     /// The integration id.
     pub id: String,
     pub name: String,
@@ -111,6 +114,7 @@ pub struct HeldView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct HeldScore {
+    pub group: Option<String>,
     pub score: i32,
     pub quality: Option<String>,
     pub trace: Vec<TraceLine>,
@@ -145,6 +149,7 @@ pub struct ReleaseView {
     pub published: Option<DateTime<Utc>>,
     pub seeders: Option<i64>,
     pub leechers: Option<i64>,
+    pub grabs: Option<i64>,
     pub languages: Vec<String>,
     pub season: Option<i32>,
     pub episodes: Vec<i32>,

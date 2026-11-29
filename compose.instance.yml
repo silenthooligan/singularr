@@ -1,0 +1,12 @@
+# Optional add-on for installations that define connectors in singularr.toml.
+services:
+  singularr:
+    environment:
+      SINGULARR_INSTANCE: /etc/singularr/instance.toml
+    volumes:
+      - type: bind
+        source: ./singularr.toml
+        target: /etc/singularr/instance.toml
+        read_only: true
+        bind:
+          create_host_path: false

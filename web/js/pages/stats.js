@@ -17,7 +17,6 @@
   const STREAMS = [['directPlay', 'direct play', 'Direct play', 's1'], ['directStream', 'direct stream', 'Direct stream', 's2'], ['transcode', 'transcode', 'Transcode', 's3'], ['other', null, 'Unknown', 's4']];
   const STREAM_WORD = { 'direct play': ['Direct play', 's1'], 'direct stream': ['Direct stream', 's2'], transcode: ['Transcode', 's3'] };
   const SOURCE_WORD = { live: 'Session', server: 'Media server', tautulli: 'Tautulli' };
-  const SERVER_WORD = { plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby' };
   const KIND_WORD = { movie: 'Movie', show: 'Show', music: 'Music', homevideo: 'Home video' };
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const PAGE = 100;
@@ -36,7 +35,11 @@
   const formatLine = f => (f ? MQ.join([f.resolution, upper(f.videoCodec), MQ.join([upper(f.audioCodec), channels(f.audioChannels)], ' '), upper(f.container), kbps(f.bitrate)], ' · ') : '');
   const app = (name, version) => MQ.join([name, version], ' ');
   const yes = v => (v == null ? '' : v ? 'Yes' : 'No');
-  const serverLine = s => (s ? MQ.join([s.name, s.kind && SERVER_WORD[s.kind] !== s.name ? SERVER_WORD[s.kind] : ''], ' · ') : '');
+  const serverLine = s => {
+    if (!s) return '';
+    const kind = s.kind ? fmt.cap(s.kind) : '';
+    return MQ.join([s.name, kind !== s.name ? kind : ''], ' · ');
+  };
   /** Where a play came from: the location, else local or remote. */
   const where = p => p.location?.label || place(p.network);
   /** The order of the location column, the server's: by the place, then the address; a play without a place after those

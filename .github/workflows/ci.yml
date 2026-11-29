@@ -55,6 +55,20 @@ jobs:
       - name: Smoke check against a throwaway PostgreSQL
         run: SMOKE_IMAGE="$IMAGE" bash tools/smoke.sh
 
+  key-dialog:
+    name: API key dialog in Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check key creation, recovery and keyboard completion
+        run: |
+          python3 -m venv "$RUNNER_TEMP/key-dialog"
+          source "$RUNNER_TEMP/key-dialog/bin/activate"
+          python -m pip install playwright==1.63.0
+          python -m playwright install --with-deps --only-shell chromium
+          python tools/test_key_dialog.py
+
   blocklists:
     name: content blocker lists
     runs-on: ubuntu-latest

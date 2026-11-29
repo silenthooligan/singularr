@@ -133,8 +133,8 @@
         <div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" placeholder="${cfg.searchPlaceholder || 'Filter'}" aria-label="Search" data-q></div>
         <span data-facets class="mq-row" style="gap:6px"></span>
         <div class="mq-toolbar-end"><span class="mq-toolbar-count" data-count></span>${cfg.extra ? raw(String(cfg.extra)) : ''}
-          ${cfg.grid ? html`<label class="mq-inline" data-sortbox><span class="sr">Sort by</span><select class="mq-select" data-sortsel aria-label="Sort by"></select><button class="mq-btn mq-btn--ghost mq-btn--icon" data-sortdir aria-label="Reverse order" data-tip="Reverse order">${icon('sort')}</button></label>
-          <span class="mq-seg" role="group" aria-label="View"><button type="button" data-mode="grid" data-tip="Posters">${icon('grid')}</button><button type="button" data-mode="table" data-tip="Table">${icon('table')}</button></span>` : ''}
+          ${cfg.grid || cfg.mobileSort ? html`<label class="mq-inline" data-sortbox><span class="sr">Sort by</span><select class="mq-select" data-sortsel aria-label="Sort by"></select><button class="mq-btn mq-btn--ghost mq-btn--icon" data-sortdir aria-label="Reverse order" data-tip="Reverse order">${icon('sort')}</button></label>` : ''}
+          ${cfg.grid ? html`<span class="mq-seg" role="group" aria-label="View"><button type="button" data-mode="grid" data-tip="Posters">${icon('grid')}</button><button type="button" data-mode="table" data-tip="Table">${icon('table')}</button></span>` : ''}
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-columns aria-label="Columns" data-tip="Columns">${icon('columns')}</button>
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-density aria-label="Row height" data-tip="Row height">${icon('density')}</button>
           ${cfg.api ? html`<button class="mq-btn mq-btn--ghost mq-btn--icon" data-api aria-label="API request" data-tip="API request">${icon('api')}</button>` : ''}
@@ -221,6 +221,11 @@
       })}</tr>`);
 
       /* body */
+      const cells = r => visible.map((c, ci) => {
+            const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
+            const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}</td>`;
+          });
       const tb = $('tbody', table);
       if (!shown.length) {
         tb.innerHTML = String(html`<tr><td class="m-main m-wide" colspan="${visible.length + (cfg.selectable ? 1 : 0)}" style="white-space:normal">${MQ.empty(rows.length ? 'No results' : cfg.empty?.title || 'No items', rows.length ? '' : cfg.empty?.text || '', rows.length ? 'filter' : cfg.empty?.icon || 'check', rows.length && narrowed ? clearBtn : '')}</td></tr>`);
@@ -228,13 +233,17 @@
         tb.innerHTML = shown.map((r, i) => {
           const rid = rowId(r);
           const href = cfg.rowHref?.(r);
-          return String(html`<tr data-i="${i}" data-id="${rid}"${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${visible.map((c, ci) => {
-            const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
-            const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
-            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}</td>`;
-          })}</tr>`);
+          return String(html`<tr data-i="${i}" data-id="${rid}"${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
         }).join('');
       }
+
+      if (cfg.pinnedRow) {
+        const pinned = cfg.pinnedRow();
+        if (pinned) tb.insertAdjacentHTML('afterbegin', String(html`<tr data-pinned>${cells(pinned)}</tr>`));
+      }
+
+      const box = $('[data-sortbox]', el);
+      if (box) { box.hidden = !!cfg.grid && mode !== 'grid'; $('[data-sortsel]', el).innerHTML = String(MQ.join(cols.filter(c => c.label && c.sort !== false).map(c => html`<option value="${c.key}"${raw(s.sort?.key === c.key ? ' selected' : '')}>${c.label}</option>`))); $('[data-sortdir] svg', el).style.transform = s.sort?.dir === 'desc' ? 'rotate(180deg)' : ''; }
 
       /* posters instead of the table */
       if (cfg.grid) {
@@ -242,8 +251,6 @@
         table.hidden = g; gridEl.hidden = !g; $('.mq-tablewrap', el).classList.toggle('mq-tablewrap--bare', g);
         if (g) gridEl.innerHTML = shown.length ? shown.map(r => String(cfg.grid(r))).join('') : String(html`<div style="grid-column:1/-1">${MQ.empty(rows.length ? 'No results' : cfg.empty?.title || 'No items', rows.length ? '' : cfg.empty?.text || '', 'filter', rows.length && narrowed ? clearBtn : '')}</div>`);
         $$('[data-mode]', el).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
-        const box = $('[data-sortbox]', el);
-        if (box) { box.hidden = !g; $('[data-sortsel]', el).innerHTML = String(MQ.join(cols.filter(c => c.label && c.sort !== false).map(c => html`<option value="${c.key}"${raw(s.sort?.key === c.key ? ' selected' : '')}>${c.label}</option>`))); $('[data-sortdir] svg', el).style.transform = s.sort?.dir === 'desc' ? 'rotate(180deg)' : ''; }
         $$('button[data-columns], button[data-density]', el).forEach(b => (b.hidden = g));
       }
       /* a table wider than its box scrolls sideways (and gives up its sticky head) */
@@ -319,7 +326,7 @@
       const m = MQ.menu(btn, html`<div class="mq-menu-label">API request</div><div style="padding:6px 8px 8px;display:grid;gap:8px"><code class="mq-code mq-code--wrap">${req}</code>${note ? html`<p class="mq-menu-note">${note}</p>` : ''}<div class="mq-row"><button class="mq-btn mq-btn--sm" data-copy>${icon('copy', 'mq-icon--sm')}Copy as curl</button><a class="mq-btn mq-btn--ghost mq-btn--sm" href="${MQ.to('settings', null, { tab: 'api' })}">API reference</a></div></div>`, { align: 'end', wide: true, keepOpen: true });
       m?.el.querySelector('[data-copy]')?.addEventListener('click', () => MQ.copy(curl, 'curl command'));
     }
-    const move = d => { if (!shown.length) return; cursor = Math.max(0, Math.min(shown.length - 1, cursor + d)); $$('tbody tr', table).forEach((tr, i) => (i === cursor ? (tr.style.outline = '1px solid var(--accent)', tr.style.outlineOffset = '-1px', tr.scrollIntoView({ block: 'nearest' })) : (tr.style.outline = ''))); };
+    const move = d => { if (!shown.length) return; cursor = Math.max(0, Math.min(shown.length - 1, cursor + d)); $$('tbody tr[data-i]', table).forEach((tr, i) => (i === cursor ? (tr.style.outline = '1px solid var(--accent)', tr.style.outlineOffset = '-1px', tr.scrollIntoView({ block: 'nearest' })) : (tr.style.outline = ''))); };
     const ctl = {
       el, state: st, visible: () => shown, selected: () => rows.filter(r => selected.has(rowId(r))), mode: () => mode, setMode(m) { if (cfg.grid && modeIn(m)) { mode = m; keep('mode', m); set({ mode: m }); } },
       update(next) { rows = next; selected.clear(); draw(); },
@@ -331,7 +338,7 @@
       key(e) {
         if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }
         else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-        else if (e.key === 'Enter' && cursor >= 0) { const tr = $$('tbody tr', table)[cursor]; if (tr) open(tr); }
+        else if (e.key === 'Enter' && cursor >= 0) { const tr = $$('tbody tr[data-i]', table)[cursor]; if (tr) open(tr); }
         else if (e.key === 'x' && cfg.selectable && cursor >= 0) { const r = shown[cursor]; selected.has(rowId(r)) ? selected.delete(rowId(r)) : selected.add(rowId(r)); draw(); move(0); }
       },
     };

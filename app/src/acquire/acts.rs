@@ -225,6 +225,7 @@ pub fn grab(
             release.indexer_id,
         )),
         request: json!({
+            "info_hash": release.info_hash,
             "guid": release.guid,
             "indexer_id": release.indexer_id,
             "engine_title_id": engine_title_id,
@@ -576,29 +577,85 @@ impl ManagerActs {
         let title = act.request.get("engine_title_id").and_then(Value::as_i64);
         let same = |name: &str| name.trim().eq_ignore_ascii_case(release.trim());
         let queue = engine.queue().await.map_err(|e| e.to_string())?;
-        if let Some(q) = queue
-            .iter()
-            .find(|q| same(&q.title) && (title.is_none() || q.engine_title_id == title))
-        {
+        let indexer = text(&act.request, &["release", "indexer"]);
+        let native = text(&act.request, &["info_hash"]);
+        let compatible = |expected: Option<&str>, observed: Option<&str>| {
+            expected
+                .zip(observed)
+                .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        let matches = |q: &&crate::engines::QueueItem| {
+            same(&q.title)
+                && title.is_some()
+                && q.engine_title_id == title
+                && compatible(indexer, q.indexer.as_deref())
+                && compatible(native, q.download_id.as_deref())
+        };
+        let same_id = |a: Option<&str>, b: Option<&str>| {
+            a.zip(b).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        let entries = || queue.iter().filter(matches);
+        if let Some(q) = entries().find(|q| same_id(native, q.download_id.as_deref())) {
             return Ok(Confirmation::Done(
-                json!({"queue": q.queue_id, "download": q.download_id}),
+                json!({"queue":q.queue_id, "download":q.download_id, "verified_download":q.download_id}),
             ));
         }
+
         let since = since_send(act);
-        let records = engine
-            .grab_records(GRAB_RECORDS)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(
-            match records.iter().find(|h| {
+        let guid = text(&act.request, &["guid"]);
+        let records = engine.grab_records(GRAB_RECORDS).await;
+        let list = records.as_deref().unwrap_or_default();
+        let history = || {
+            list.iter().filter(|h| {
                 h.source_title.as_deref().is_some_and(same)
-                    && (title.is_none() || h.engine_title_id == title)
+                    && title.is_some()
+                    && h.engine_title_id == title
                     && h.at >= since
-            }) {
-                Some(h) => Confirmation::Done(json!({"history": h.id})),
-                None => Confirmation::Absent,
-            },
-        )
+                    && compatible(indexer, h.indexer.as_deref())
+                    && compatible(native, h.download_id.as_deref())
+                    && h.release_guid.as_deref().is_none_or(|g| Some(g) == guid)
+            })
+        };
+        let exact = || {
+            history().filter(|h| {
+                same_id(native, h.download_id.as_deref())
+                    || (guid.is_some()
+                        && h.release_guid.as_deref() == guid
+                        && same_id(indexer, h.indexer.as_deref()))
+            })
+        };
+        if let Some(h) = exact().next() {
+            // A native release identity proves the grab. A client identity also needs every
+            // matching record to name the same download.
+            let download = h
+                .download_id
+                .as_deref()
+                .filter(|id| exact().all(|other| same_id(Some(id), other.download_id.as_deref())));
+            return Ok(Confirmation::Done(
+                json!({"history":h.id,"verified_download":download}),
+            ));
+        }
+
+        // A lone queue or history observation can confirm a grab. Multiple weak observations
+        // must refer to the same download across both sources (including Sonarr's season packs).
+        let mut ids = entries()
+            .map(|q| q.download_id.as_deref())
+            .chain(history().map(|h| h.download_id.as_deref()));
+        if let Some(first) = ids.next() {
+            if !ids.all(|other| same_id(first, other)) {
+                return Ok(Confirmation::Absent);
+            }
+            if let Some(q) = entries().next() {
+                return Ok(Confirmation::Done(
+                    json!({"queue":q.queue_id,"download":q.download_id}),
+                ));
+            }
+            if let Some(h) = history().next() {
+                return Ok(Confirmation::Done(json!({"history":h.id})));
+            }
+        }
+        records.map_err(|e| e.to_string())?;
+        Ok(Confirmation::Absent)
     }
 
     /// A search took place: the manager lists its command as queued, started or completed. A
@@ -1118,6 +1175,7 @@ mod tests {
     #[test]
     fn each_act_s_request_gives_back_its_call() {
         let release = FoundRelease {
+            info_hash: None,
             guid: "https://indexer.example.org/guid/9af2921d9d47".to_string(),
             indexer_id: 17,
             indexer: Some("Indexer".to_string()),
@@ -1129,6 +1187,7 @@ mod tests {
             published: None,
             seeders: None,
             leechers: None,
+            grabs: None,
             languages: Vec::new(),
             group: None,
             edition: None,

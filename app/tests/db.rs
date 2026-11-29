@@ -1051,14 +1051,35 @@ async fn two_radarr_integrations_share_one_title_with_a_copy_in_each_library() {
         RADARR4K,
         &out,
     )));
-    let engines = Arc::new(EngineSet::new(
+    let instance = format!(
+        r#"
+        [[integration]]
+        id = "radarr"
+        type = "radarr"
+        url = "{RADARR}"
+        access = "act"
+        [[integration]]
+        id = "radarr-4k"
+        type = "radarr"
+        url = "{RADARR4K}"
+        access = "act"
+    "#
+    );
+    let config = Config::with_instance(
+        &BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]),
+        Some(("test.toml", &instance)),
+    )
+    .unwrap();
+    let mut engine_set = EngineSet::new(
         vec![hd.clone(), uhd.clone()],
         None,
         slots(&[
             ("radarr", "radarr", Some("radarr")),
             ("radarr-4k", "radarr", Some("radarr-4k")),
         ]),
-    ));
+    );
+    engine_set.access = singularr::engines::access::access_book(&config, out.allowlist());
+    let engines = Arc::new(engine_set);
     let journal = Journal::new();
     // The second Radarr's profiles stand for the same lanes.
     let text = BUILTIN
@@ -1117,6 +1138,47 @@ async fn two_radarr_integrations_share_one_title_with_a_copy_in_each_library() {
     .unwrap();
     assert_eq!(in_second.total, 1);
     assert_eq!(in_second.items[0].engine, "radarr-4k");
+
+    // Both managers have this title. The file selects the manager, its baseline and its offers.
+    let caller = Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let ask = singularr::acquire::service::Asker {
+        pool: &t.pool,
+        engines: &deps.engines,
+        config: &config,
+        policy: &policy,
+        caller: &caller,
+        actor: "user:owner@example.com",
+    };
+    let title = both.items[0].id.to_string();
+    let hd_copy = detail.copies.iter().find(|c| c.engine == "radarr").unwrap();
+    let a = ask.target(&title, Some(hd_copy.id)).await.unwrap();
+    let b = ask
+        .target(&title, Some(in_second.items[0].id))
+        .await
+        .unwrap();
+    for host in [RADARR, RADARR4K] {
+        recorded.answer(
+            Method::Get,
+            &format!("{host}/api/v3/release"),
+            200,
+            &fixture("radarr_release.json"),
+        );
+    }
+    let first = ask.releases(&a, None, None).await.unwrap();
+    assert_eq!(first.held[0].copy_id, hd_copy.id);
+    assert!(matches!(
+        ask.grab(&b, GRAB_GUID, 17, false),
+        Err(singularr::acquire::service::AcquireError::NotFound(_))
+    ));
+    let second = ask.releases(&b, None, None).await.unwrap();
+    assert_eq!(second.held[0].copy_id, in_second.items[0].id);
+    assert_eq!(second.manager.id, "radarr-4k");
+    assert_eq!(
+        ask.grab(&b, GRAB_GUID, 17, false).unwrap().act.integration,
+        "radarr-4k"
+    );
     let added = core_store::list_events(
         &t.pool,
         &EventQuery {
@@ -8359,6 +8421,16 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     let editions = held["library"]["editions"].as_array().unwrap();
     assert!(!editions.is_empty());
     let file = &editions[0]["files"][0];
+    let (copy_id, manager): (i64, String) = sqlx::query_as(
+        "SELECT c.id, c.engine FROM copies c JOIN titles t ON t.id = c.title_id
+         WHERE t.tmdb_id = 333371 AND c.relative_path = $1",
+    )
+    .bind(file["fileName"].as_str().unwrap())
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(file["copyId"], copy_id);
+    assert_eq!(file["manager"], manager);
     assert!(
         file["fileName"].as_str().unwrap().ends_with(".mkv"),
         "{file}"
@@ -11135,6 +11207,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         first["file"]["processing"],
         json!({"state": "processed", "run": "hush:20261123T145500Z-57ec91da"})
     );
+    let (copy_id, manager): (i64, String) = sqlx::query_as(
+        "SELECT id, engine FROM copies WHERE engine = 'sonarr' AND engine_file_id = 34462",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(first["file"]["copyId"], copy_id);
+    assert_eq!(first["file"]["manager"], manager);
     assert!(season["episodes"][1]["file"].is_null());
     // What the episode's file is, as on a movie's file.
     assert!(first["file"]["media"]["languages"].is_array(), "{first}");
@@ -13782,7 +13862,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (
             &json!("processing.sent"),
             &json!("processing_sent"),
-            &json!(format!("Sent to HUSH for Rebuild audio: {DAMSEL_FILE}"))
+            &json!(format!("Accepted by HUSH for Rebuild audio: {DAMSEL_FILE}"))
         )
     );
     assert_eq!(
@@ -17074,6 +17154,30 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         (&list["manager"]["id"], &list["manager"]["access"]),
         (&json!("radarr"), &json!("read"))
     );
+    assert_eq!(list["manager"]["canGrab"], false);
+    let copy = list["held"][0]["copyId"].as_i64().unwrap();
+    let selected = get_ok(
+        &app,
+        &format!("/api/v1/titles/movie-763215/releases?copyId={copy}"),
+    )
+    .await;
+    assert_eq!(selected["held"], list["held"]);
+    assert!(
+        selected["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["singularr"]["against"] == copy)
+    );
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/show-82452/releases?season=1&copyId={copy}"),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(list["counts"]["total"], 205);
     assert_eq!(list["counts"]["managerAccepted"], 0);
     assert_eq!(list["profile"]["id"], "movies-hd");
@@ -17130,6 +17234,25 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     .await;
     assert_eq!(episode["releases"].as_array().unwrap().len(), 110);
     assert_eq!(episode["scope"], json!({"season": 1, "episode": 1}));
+    let copy = episode["held"][0]["copyId"].as_i64().unwrap();
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/show-82452/releases?season=1&copyId={copy}"),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/show-82452/releases?season=2&episode=1&copyId={copy}"),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
         recorded
             .urls_seen()
@@ -17178,6 +17301,15 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     }
     let after_access = core_store::latest_event_id(&t.pool).await.unwrap();
     assert!(after_access > after_reads);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/titles/show-82452/search",
+        &session,
+        Some(&json!({"season":1,"copyId":copy}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A release the last search did not list is not grabbed; one it listed is.
     let unknown = json!({"guid": "https://indexer.example.org/guid/unknown", "indexerId": 17});
@@ -17618,6 +17750,10 @@ fn queue_record(id: i64, movie: i64, title: &str, download: &str) -> serde_json:
     r["id"] = serde_json::json!(id);
     r["movieId"] = serde_json::json!(movie);
     r["title"] = serde_json::json!(title);
+    // The source recording is a refused download from a different indexer.
+    if title == GRAB_NAME {
+        r["indexer"] = serde_json::json!("Torrenting (Prowlarr)");
+    }
     r["downloadId"] = serde_json::json!(download);
     r["trackedDownloadState"] = serde_json::json!("downloading");
     r["trackedDownloadStatus"] = serde_json::json!("ok");
@@ -17841,13 +17977,29 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
         200,
         &json!({"page": 1, "pageSize": 100, "totalRecords": 1, "records": [
             {"id": 77001, "movieId": 500, "eventType": "grabbed", "date": grabbed_at,
-             "sourceTitle": GRAB_NAME}
+             "sourceTitle": GRAB_NAME, "downloadId": "Release-46", "data": {"guid": GRAB_GUID, "indexer": "Torrenting (Prowlarr)"}}
         ]})
         .to_string(),
     );
     let outbox = st.outbox();
     let taken = first["act_id"].as_i64().unwrap();
     assert_eq!(outbox.confirm(taken, 1, 1).await.unwrap(), "Confirmed");
+    let state_url = format!("/api/v1/acts/{taken}");
+    let title = title_with_tmdb(&t.pool, 763215).await;
+    sqlx::query("INSERT INTO downloads(client, hash, name, state, status, owner, title_id) VALUES ('client-a', 'RELEASE-46', 'one', 'downloading', 'downloading', 'sonarr', $1)")
+        .bind(title).execute(&t.pool).await.unwrap();
+    assert!(get_ok(&app, &state_url).await.get("download").is_none());
+    sqlx::query("UPDATE downloads SET owner = 'radarr' WHERE hash = 'RELEASE-46'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_ok(&app, &state_url).await["download"],
+        json!({"client": "client-a", "status": "downloading"})
+    );
+    sqlx::query("INSERT INTO downloads(client, hash, name, state, status, owner, title_id) VALUES ('client-b', 'RELEASE-46', 'another', 'paused', NULL, 'radarr', $1)")
+        .bind(title).execute(&t.pool).await.unwrap();
+    assert!(get_ok(&app, &state_url).await.get("download").is_none());
     let grabbed = bodies_of(&t.pool, "release_grabbed").await;
     assert_eq!(grabbed.len(), 1);
     assert_eq!(
@@ -17913,7 +18065,7 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
     let release = st
         .engines
         .searches
-        .found(&format!("title:{damsel}"), GRAB_GUID, 17)
+        .found(&format!("{damsel}:radarr:500:0"), GRAB_GUID, 17)
         .unwrap();
     let ask = |key: &str| {
         let mut act = acts::grab(
@@ -18765,6 +18917,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
     // The grab of the pack: the first of its entries confirms it.
     let avatar = title_with_tvdb(&t.pool, 385925).await;
     let release = singularr::engines::FoundRelease {
+        info_hash: None,
         guid: "https://indexer.example.org/guid/5e4a0c7d1b2f".to_string(),
         indexer_id: 18,
         indexer: Some("Indexer Two".to_string()),
@@ -18776,6 +18929,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
         published: None,
         seeders: Some(41),
         leechers: Some(3),
+        grabs: None,
         languages: vec!["English".to_string()],
         group: Some("FLUX".to_string()),
         edition: None,
@@ -19109,14 +19263,32 @@ async fn a_grab_on_purpose_is_a_request_of_its_own() {
     let (status, _, first) = call(&app, "POST", path, &session, Some(&grab)).await;
     acts_running.stop().await;
     assert_eq!(status, StatusCode::OK, "{first}");
+    let first_id = first["act_id"].as_i64().unwrap();
+    let listed = queue_record(77, 500, GRAB_NAME, "ABC123");
+    let mut elsewhere = listed.clone();
+    elsewhere["indexer"] = json!("Another indexer");
     recorded.answer(
         Method::Get,
         &format!("{RADARR}/api/v3/queue"),
         200,
-        &queue_page(&[queue_record(77, 500, GRAB_NAME, "ABC123")]),
+        &queue_page(&[elsewhere, queue_record(79, 501, GRAB_NAME, "WRONGTITLE")]),
     );
-    let first_id = first["act_id"].as_i64().unwrap();
-    assert_eq!(outbox.confirm(first_id, 1, 1).await.unwrap(), "Confirmed");
+    assert_ne!(outbox.confirm(first_id, 1, 1).await.unwrap(), "Confirmed");
+    let similar = queue_record(78, 500, GRAB_NAME, "OTHERHASH");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[listed.clone(), similar]),
+    );
+    assert_ne!(outbox.confirm(first_id, 1, 2).await.unwrap(), "Confirmed");
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/queue"),
+        200,
+        &queue_page(&[listed]),
+    );
+    assert_eq!(outbox.confirm(first_id, 1, 3).await.unwrap(), "Confirmed");
     // On purpose, without a key, in the same bucket: an act of its own, sent.
     let acts_running = acts_runtime(&st);
     let (status, _, on_purpose) = call(&app, "POST", path, &session, Some(&again)).await;
@@ -19135,10 +19307,58 @@ async fn a_grab_on_purpose_is_a_request_of_its_own() {
     assert_eq!(grabs(), 2, "nothing more was sent");
     // One key with `again`, then without it: two requests.
     let on_purpose_id = on_purpose["act_id"].as_i64().unwrap();
-    assert_eq!(
-        outbox.confirm(on_purpose_id, 1, 1).await.unwrap(),
-        "Confirmed"
-    );
+    let seen = chrono::Utc::now().to_rfc3339();
+    let history = |id, movie, hash: &str, guid: Option<&str>, indexer: &str| {
+        json!({"id":id, "movieId":movie, "sourceTitle":GRAB_NAME, "date":seen, "eventType":"grabbed",
+               "downloadId":hash, "data":{"indexer":indexer,"guid":guid}})
+    };
+    let source = "Torrenting (Prowlarr)";
+    let weak = |id, hash: &str| history(id, 500, hash, None, source);
+    let cases = [
+        (
+            "two history downloads",
+            vec![weak(1, "A"), weak(2, "B")],
+            vec![],
+            false,
+        ),
+        (
+            "queue and history disagree",
+            vec![weak(3, "B")],
+            vec![queue_record(77, 500, GRAB_NAME, "A")],
+            false,
+        ),
+        (
+            "known foreign identities",
+            vec![
+                history(4, 500, "A", Some("other-guid"), source),
+                history(5, 501, "A", Some(GRAB_GUID), source),
+                history(6, 500, "A", Some(GRAB_GUID), "Elsewhere"),
+            ],
+            vec![],
+            false,
+        ),
+        (
+            "one download across history",
+            vec![weak(7, "A"), weak(8, "a")],
+            vec![],
+            true,
+        ),
+    ];
+    for (i, (case, records, queue, expected)) in cases.into_iter().enumerate() {
+        recorded.answer(
+            Method::Get,
+            &format!("{RADARR}/api/v3/queue"),
+            200,
+            &queue_page(&queue),
+        );
+        recorded.answer(Method::Get, &format!("{RADARR}/api/v3/history?page=1&pageSize=100&sortKey=date&sortDirection=descending&eventType=1"), 200,
+            &json!({"page":1,"pageSize":100,"totalRecords":records.len(),"records":records}).to_string());
+        let outcome = outbox
+            .confirm(on_purpose_id, 1, (i + 1) as u32)
+            .await
+            .unwrap();
+        assert_eq!(outcome == "Confirmed", expected, "{case}: {outcome}");
+    }
     let keyed: [(&str, &str); 2] = [
         ("x-auth-request-email", "owner@example.com"),
         ("idempotency-key", "k-1"),

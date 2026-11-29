@@ -253,9 +253,9 @@
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
-  MQ.send = async (method, path, body) => {
+  MQ.send = async (method, path, body, signal) => {
     try {
-      const r = await fetch('/api/v1' + path, { method, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const r = await fetch('/api/v1' + path, { method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -288,6 +288,7 @@
     [/^libraries\.json$/, '/libraries', j => Array.isArray(j.libraries)],
     [/^people\.json$/, '/people', j => Array.isArray(j.people) && Array.isArray(j.roles)],
     [/^keys\.json$/, '/keys', j => Array.isArray(j.items)],
+    [/^key-grants\.json$/, '/keys/grants', j => Array.isArray(j.areas)],
     [/^jobs\.json$/, '/jobs', j => Array.isArray(j.jobs)],
     [/^system\.json$/, '/system', j => Array.isArray(j.services)],
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
@@ -575,14 +576,75 @@
 
   /* -------------------------------------------------------------------- overlays */
   const closers = [];
-  const closeTop = () => { const c = closers.pop(); if (c) c(); return !!c; };
+  const closeTop = () => { const c = closers.at(-1); if (c) c(true); return !!c; };
   doc.addEventListener('keydown', e => { if (e.key === 'Escape' && closeTop()) e.stopPropagation(); });
-  function overlay(node, { scrim = true, onClose } = {}) {
+  const modalLayers = [];
+  const modalMenus = new WeakMap();
+  const menuOpeners = new WeakMap();
+  function inMenuTree(menu, target) {
+    for (let current = target?.closest?.('.mq-menu'); current; current = menuOpeners.get(current)?.closest('.mq-menu')) {
+      if (current === menu) return true;
+    }
+    return false;
+  }
+  const inertByModal = new Set();
+  function refreshModal() {
+    for (const el of inertByModal) el.inert = false;
+    inertByModal.clear();
+    const layer = modalLayers.at(-1);
+    if (!layer) return;
+    for (const el of doc.body.children) {
+      if (el === layer.node || el === layer.scrim || modalMenus.get(el) === layer.node || el.inert) continue;
+      el.inert = true;
+      inertByModal.add(el);
+    }
+  }
+  doc.addEventListener('keydown', e => {
+    const layer = modalLayers.at(-1);
+    if (!layer || e.key !== 'Tab') return;
+    const roots = [layer.node, ...Array.from(doc.body.children).filter(el => modalMenus.get(el) === layer.node)];
+    const selector = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]';
+    const stops = roots.flatMap(root => Array.from(root.querySelectorAll(selector)))
+      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') && el.getClientRects().length);
+    const index = stops.indexOf(doc.activeElement);
+    if (index < 0 || (e.shiftKey ? index === 0 : index === stops.length - 1)) {
+      e.preventDefault();
+      (stops[e.shiftKey ? stops.length - 1 : 0] || layer.node).focus();
+    }
+  });
+  function overlay(node, { scrim = true, onClose, canClose } = {}) {
     const s = scrim ? MQ.el('<div class="mq-scrim"></div>') : null;
     if (s) doc.body.append(s);
     doc.body.append(node);
-    const prev = doc.activeElement;
-    const close = () => { const i = closers.indexOf(close); if (i >= 0) closers.splice(i, 1); node.remove(); s?.remove(); onClose?.(); prev?.focus?.(); };
+    // Choosing a menu command removes that menu. Its surviving opener is the return
+    // target when the selected command (or a whole parent submenu) has disappeared.
+    const triggers = [];
+    for (let target = doc.activeElement; target; target = menuOpeners.get(target.closest('.mq-menu'))) {
+      triggers.push(target);
+    }
+    const layer = { node, scrim: s };
+    modalLayers.push(layer);
+    node.tabIndex = -1;
+    refreshModal();
+    const close = () => {
+      if (canClose && !canClose()) return;
+      const index = modalLayers.indexOf(layer);
+      if (index < 0) return;
+      const wasTop = index === modalLayers.length - 1;
+      modalLayers.splice(index, 1);
+      const i = closers.indexOf(close);
+      if (i >= 0) closers.splice(i, 1);
+      for (const el of Array.from(doc.body.children)) {
+        if (modalMenus.get(el) === node) el.closeMenu();
+      }
+      node.remove(); s?.remove();
+      refreshModal();
+      onClose?.();
+      if (wasTop) {
+        const opener = triggers.find(el => el.isConnected && !el.closest('[inert]') && !el.matches(':disabled') && el.getClientRects().length);
+        (opener || modalLayers.at(-1)?.node)?.focus({ preventScroll: true });
+      }
+    };
     s?.addEventListener('click', close);
     node.addEventListener('click', e => { if (e.target.closest('[data-close]')) close(); });
     closers.push(close);
@@ -602,7 +664,7 @@
     const el = MQ.el(html`<div class="mq-dialog${opts.wide ? ' mq-dialog--wide' : ''}" role="dialog" aria-modal="true" aria-label="${opts.title}">
       <header class="mq-dialog-head"><h2>${opts.title}</h2><button class="mq-btn mq-btn--ghost mq-btn--icon" data-close aria-label="Close">${icon('x')}</button></header>
       <div class="mq-dialog-body">${opts.body || ''}</div>${opts.foot ? html`<footer class="mq-dialog-foot">${opts.foot}</footer>` : ''}</div>`);
-    return { el, close: overlay(el, { onClose: opts.onClose }) };
+    return { el, close: overlay(el, { onClose: opts.onClose, canClose: opts.canClose }) };
   };
   /** A menu under a button. items: [{label, icon, hint, href, tone, disabled, onClick}] | '-' | {heading}; or markup. Returns {el, close}. */
   MQ.menu = (anchor, items, opts = {}) => {
@@ -614,17 +676,36 @@
     const r = anchor.getBoundingClientRect(); const w = el.offsetWidth; const h = el.offsetHeight;
     el.style.left = Math.max(8, Math.min(opts.align === 'end' ? r.right - w : r.left, innerWidth - w - 8)) + 'px';
     el.style.top = (r.bottom + 6 + h > innerHeight - 8 && r.top - h - 6 > 8 ? r.top - h - 6 : r.bottom + 6) + 'px';
-    const close = () => { const i = closers.indexOf(close); if (i >= 0) closers.splice(i, 1); el.remove(); doc.removeEventListener('pointerdown', away, true); removeEventListener('scroll', close, true); anchor._menu = null; anchor.setAttribute('aria-expanded', 'false'); };
-    const away = e => { if (!el.contains(e.target) && !anchor.contains(e.target)) close(); };
+    menuOpeners.set(el, anchor);
+    const children = () => Array.from(doc.body.querySelectorAll(':scope > .mq-menu')).filter(menu => menuOpeners.get(menu)?.closest('.mq-menu') === el);
+    const close = (restore = false) => {
+      if (!el.isConnected) return;
+      const hadFocus = inMenuTree(el, doc.activeElement);
+      for (const child of children()) child.closeMenu();
+      const i = closers.indexOf(close);
+      if (i >= 0) closers.splice(i, 1);
+      doc.removeEventListener('pointerdown', away, true);
+      removeEventListener('scroll', scrolled, true);
+      el.remove();
+      anchor._menu = null;
+      anchor.setAttribute('aria-expanded', 'false');
+      if ((restore || hadFocus) && anchor.isConnected && !anchor.closest('[inert]')) anchor.focus({ preventScroll: true });
+    };
+    const away = e => { if (!inMenuTree(el, e.target) && !anchor.contains(e.target)) close(); };
+    const scrolled = e => { if (!inMenuTree(el, e.target)) close(); };
     doc.addEventListener('pointerdown', away, true);
-    addEventListener('scroll', e => { if (!el.contains(e.target)) close(); }, { capture: true, once: true });
+    addEventListener('scroll', scrolled, true);
     el.addEventListener('click', e => {
       const b = e.target.closest('.mq-menu-item'); if (!b) return;
       if (b.getAttribute('aria-disabled') === 'true') { e.preventDefault(); return; }
       const it = Array.isArray(items) ? items[b.dataset.i] : null;
       if (it?.onClick) it.onClick(e);
-      if (!opts.keepOpen && !it?.keepOpen) close();
+      if (!opts.keepOpen && !it?.keepOpen && children().length === 0) close();
     });
+    el.closeMenu = close;
+    const layer = modalLayers.at(-1);
+    if (layer && (layer.node.contains(anchor) || modalMenus.get(anchor.closest('.mq-menu')) === layer.node)) modalMenus.set(el, layer.node);
+    refreshModal();
     closers.push(close); anchor._menu = close; anchor.setAttribute('aria-expanded', 'true');
     return { el, close };
   };
@@ -657,6 +738,9 @@
     }
     return null;
   };
+  /** A manager accepted the action and returned its durable outbox id. */
+  MQ.managerReceipt = data => Number.isSafeInteger(data?.act_id) && data.act_id > 0
+    && typeof data.manager === 'string' && data.manager.length > 0 && ['sent', 'confirmed'].includes(data.state);
   /** What a manager's route answers for an act at rest, in its shape ({ok, status, data}): the answer a page shows
       when it followed the act past the route's wait. */
   MQ.actAnswer = act => {
@@ -1031,10 +1115,15 @@
     const t = localStorage.getItem('mq:theme'); if (t && t !== 'horizon') doc.documentElement.dataset.theme = t;
     if (localStorage.getItem('mq:density') === 'compact') doc.documentElement.dataset.density = 'compact';
   } catch { /* private mode */ }
-  /* Is a server behind this page? Its identity route says so: an answer in JSON is the product, anything else is the demo. */
-  /* A browser that has worked with a server here (it kept the workspace) is never sent to the demo by a check that
-     went unanswered: that is a server out of reach for now, or a session that expired, and the page says so. */
+  /* Static previews can declare sample mode. Older previews serve the sample workspace
+     alongside their HTML. A failed API request in a product install stays a service error. */
   let unreached = null;
+  async function hasSampleWorkspace() {
+    try {
+      const sample = await fromSample('workspace.json');
+      return !!sample && Array.isArray(sample.libraries);
+    } catch { return false; }
+  }
   async function findServer(returning) {
     if (doc.body.dataset.source === 'sample') return 'sample';
     const url = '/api/v1/whoami';
@@ -1045,15 +1134,17 @@
         r = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000), redirect: 'manual' });
       } catch (e) {
         unreached = fail(e?.name === 'TimeoutError' ? 'timeout' : 'network', e?.name === 'TimeoutError' ? 'Timed out after 8 s' : 'Network error', url);
-        if (!returning) return 'sample';
         continue;
       }
-      if (r.type === 'opaqueredirect' || !/json/.test(r.headers.get('content-type') || '')) {
-        if (!returning) return 'sample';
-        unreached = fail('auth', 'Session expired', url, r.status); return 'down';
+      if (r.type === 'opaqueredirect' || [401, 403].includes(r.status)) return 'closed';
+      if (TRANSIENT.includes(r.status)) {
+        unreached = fail('status', `Server error ${r.status}`, url, r.status);
+        continue;
       }
-      if (TRANSIENT.includes(r.status) && returning) { unreached = fail('status', `Server error ${r.status}`, url, r.status); continue; }
-      return r.ok ? 'live' : r.status === 401 || r.status === 403 ? 'closed' : 'sample';
+      if (r.ok && /json/.test(r.headers.get('content-type') || '')) return 'live';
+      if (!returning && (r.ok || r.status === 404) && await hasSampleWorkspace()) return 'sample';
+      unreached = fail('status', `Could not load the workspace (HTTP ${r.status})`, url, r.status);
+      return 'down';
     }
     return 'down';
   }

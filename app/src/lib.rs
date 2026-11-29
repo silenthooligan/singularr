@@ -1,4 +1,4 @@
-//! Singularr, a self-hosted workspace for media management on Plex, Jellyfin or Emby. One binary, a
+//! Singularr, a self-hosted workspace for media management on Plex. One binary, a
 //! modular monolith.
 //!
 //! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,

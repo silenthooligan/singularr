@@ -248,6 +248,9 @@ pub struct FileMedia {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryFile {
+    /// The catalog copy id and manager to use when searching from this file.
+    pub copy_id: Option<i64>,
+    pub manager: Option<String>,
     /// The name of the library the file is in: the Plex section, else the manager's.
     pub library: String,
     /// The manager's profile for the file's title.
@@ -415,6 +418,8 @@ pub struct PlexLink {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryFacts {
+    /// The configured manager used when searching the whole title.
+    pub manager: Option<String>,
     /// `available`, `partial`, `downloading`, `requested` or `missing`.
     pub state: String,
     pub monitored: bool,
@@ -613,6 +618,9 @@ pub struct PlayPerson {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeFile {
+    /// The catalog copy id and manager to use when searching from this file.
+    pub copy_id: Option<i64>,
+    pub manager: Option<String>,
     pub quality: Option<String>,
     /// Lines: 720, 1080, 2160.
     pub resolution: Option<i32>,

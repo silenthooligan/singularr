@@ -29,7 +29,7 @@ pub use singularr_platform::access::ActionView;
 #[serde(rename_all = "camelCase")]
 pub struct IntegrationView {
     pub id: String,
-    /// `plex`, `jellyfin`, `emby`, `radarr`, `sonarr`, a download client's (`qbittorrent`,
+    /// `plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,
     /// `transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `tdarr`, `hush`, `seerr` or
     /// `tautulli`.
     #[serde(rename = "type")]
