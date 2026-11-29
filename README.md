@@ -105,8 +105,8 @@ records the decision. The workspace links to the configured Requests portal, whe
 - **Calendar:** episodes and movies by air and release date.
 - **Notifications:** a choice of channels per event: Slack, Discord, email, webhooks, ntfy, Telegram,
   Pushover and Gotify. Webhooks use at-least-once delivery. A retry carries the same
-  `Singularr-Delivery` header. A script can store that identifier before applying an event
-  and acknowledge a repeated delivery without applying it twice.
+  `Singularr-Delivery` header. A receiver can commit that identifier with its local changes
+  in one transaction, or pass it as an idempotency key to the service it calls.
 - **Journal:** every change and decision and the person or job behind it.
 - **API:** every action in the interface is available under `/api/v1`. The OpenAPI description is at
   `/api/v1/openapi.json`.

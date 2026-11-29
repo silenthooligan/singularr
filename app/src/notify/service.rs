@@ -9,7 +9,7 @@
 //!   at least once a minute. It reads the journal past the channels' cursors. It has the events
 //!   that are notification events described ([`Describe`]). It writes one delivery for each
 //!   channel that wants each event and moves the cursors, in one transaction. The cursors are
-//!   stored: nothing is sent twice across a restart. A channel's cursor starts at the event of its
+//!   stored, so a restart does not create a second delivery for the same event. A channel's cursor starts at the event of its
 //!   own creation: nothing from before it is sent. A disabled channel's cursor moves without a
 //!   delivery. A channel enabled again starts at that change.
 //! - **Sending.** A delivery is claimed (its attempt counted) before anything is sent. Three
@@ -852,7 +852,7 @@ impl Notifier {
 }
 
 /// The dispatcher's job: one round. Its deliveries are keyed by channel and event. Each attempt
-/// claims its delivery first: a round after one that lost its lease sends nothing twice.
+/// claims its delivery first. A retry keeps the delivery ID for receiver deduplication.
 pub struct DispatchJob {
     pub notifier: Notifier,
     pub describe: Arc<dyn Describe>,
