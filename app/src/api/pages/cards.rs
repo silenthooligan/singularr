@@ -46,6 +46,7 @@ pub struct Cards {
     rows: HashMap<i64, CardRow>,
     by_engine: HashMap<(String, i64), i64>,
     motions: HashMap<i64, Motion>,
+    ratings: HashMap<(String, i64), Vec<crate::metadata::record::RatingSource>>,
     requested: HashSet<(String, i64)>,
 }
 
@@ -53,6 +54,11 @@ impl Cards {
     async fn from_rows(pool: &PgPool, rows: Vec<CardRow>) -> AppResult<Cards> {
         let tmdb: Vec<i64> = rows.iter().filter_map(|r| r.tmdb_id).collect();
         let requested = requested(pool, &tmdb).await?;
+        let keys: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.tmdb_id.map(|id| (r.kind.clone(), id)))
+            .collect();
+        let ratings = crate::requests::store::face_ratings(pool, &keys).await?;
         let motions = motions(pool).await?;
         let mut by_engine = HashMap::new();
         for r in &rows {
@@ -64,6 +70,7 @@ impl Cards {
             rows: rows.into_iter().map(|r| (r.id, r)).collect(),
             by_engine,
             motions,
+            ratings,
             requested,
         })
     }
@@ -127,6 +134,11 @@ impl Cards {
             year: r.year,
             poster: labels::poster(r.poster_url.as_deref()),
             rating: r.rating,
+            rating_sources: r
+                .tmdb_id
+                .and_then(|id| self.ratings.get(&(r.kind.clone(), id)))
+                .cloned()
+                .unwrap_or_default(),
             state: Some(
                 labels::card_state(
                     &r.kind,
@@ -162,6 +174,7 @@ impl Cards {
                 year: None,
                 poster: None,
                 rating: None,
+                rating_sources: Vec::new(),
                 state: None,
             },
         }

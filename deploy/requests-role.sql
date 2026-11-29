@@ -41,7 +41,7 @@ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA public TO singularr_requests;
 
-GRANT SELECT ON face_session, face_account, face_availability, face_seasons, face_episodes, face_discover,
+GRANT SELECT ON face_session, face_account, face_availability, face_seasons, face_episodes, face_discover, face_rating_sources,
     face_rules, face_my_requests TO singularr_requests;
 
 GRANT INSERT (kind, tmdb_id, seasons, title, year, episode_number) ON request_intents TO singularr_requests;

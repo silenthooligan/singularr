@@ -210,7 +210,8 @@
    "collectionId",
    "plays",
    "rt",
-   "media"
+   "media",
+   "ratingSources"
   ],
   "rows": [
    [
@@ -259,7 +260,8 @@
       "channels": "5.1",
       "files": 1
      }
-    ]
+    ],
+    []
    ],
    [
     "movie-10003",
@@ -310,7 +312,8 @@
       "channels": "5.1",
       "files": 1
      }
-    ]
+    ],
+    []
    ]
   ],
   "words": {
@@ -419,7 +422,8 @@
    "monitored",
    "state",
    "plays",
-   "media"
+   "media",
+   "ratingSources"
   ],
   "rows": [
    [
@@ -448,6 +452,7 @@
     true,
     "available",
     0,
+    [],
     []
    ],
    [
@@ -476,6 +481,7 @@
     true,
     "available",
     19,
+    [],
     []
    ]
   ],
@@ -609,7 +615,8 @@
      "rating": 7.4,
      "state": "downloading",
      "title": "Clayface",
-     "year": 2026
+     "year": 2026,
+     "ratingSources": []
     },
     "trace": [
      {
@@ -683,7 +690,8 @@
      "rating": 7.2,
      "state": "attention",
      "title": "Karen Sisco",
-     "year": 2003
+     "year": 2003,
+     "ratingSources": []
     },
     "trace": [
      {
@@ -745,7 +753,8 @@
      "rating": 6.4,
      "state": "approved",
      "title": "Major Dad",
-     "year": 1989
+     "year": 1989,
+     "ratingSources": []
     },
     "trace": [
      {
@@ -820,7 +829,8 @@
      "rating": 7,
      "state": "available",
      "title": "Cool Runnings",
-     "year": 1993
+     "year": 1993,
+     "ratingSources": []
     },
     "trace": [
      {
@@ -871,7 +881,8 @@
      "rating": 9,
      "state": "partial",
      "title": "Max Verstappen: Whatever It Takes",
-     "year": 2020
+     "year": 2020,
+     "ratingSources": []
     }
    },
    {
@@ -897,7 +908,8 @@
      "rating": 8.6,
      "state": "available",
      "title": "Band of Brothers",
-     "year": 2001
+     "year": 2001,
+     "ratingSources": []
     }
    },
    {
@@ -923,7 +935,8 @@
      "rating": 8.1,
      "state": "available",
      "title": "The Expanse",
-     "year": 2015
+     "year": 2015,
+     "ratingSources": []
     }
    }
   ],
@@ -943,7 +956,8 @@
      "rating": 6.4,
      "state": "available",
      "title": "Sin City: A Dame to Kill For",
-     "year": 2014
+     "year": 2014,
+     "ratingSources": []
     },
     "want": "UHD-4K, cutoff score 3,000",
     "why": "upgrade"
@@ -967,7 +981,8 @@
      "rating": 6.4,
      "state": "approved",
      "title": "Major Dad",
-     "year": 1989
+     "year": 1989,
+     "ratingSources": []
     },
     "want": "HD-1080p, cutoff score 3,000",
     "why": "missing"
@@ -1018,7 +1033,8 @@
      "rating": 10,
      "state": "importing",
      "title": "The Godfather, Coda: The Death of Michael Corleone",
-     "year": 2020
+     "year": 2020,
+     "ratingSources": []
     },
     "what": {
      "type": "movie"
@@ -1056,7 +1072,8 @@
      "rating": 7.4,
      "state": "requested",
      "title": "Family Guy",
-     "year": 1999
+     "year": 1999,
+     "ratingSources": []
     },
     "what": {
      "seasons": [
@@ -1110,7 +1127,8 @@
      "rating": 6.4,
      "state": "approved",
      "title": "Major Dad",
-     "year": 1989
+     "year": 1989,
+     "ratingSources": []
     },
     "what": {
      "items": [
@@ -1185,7 +1203,8 @@
      "rating": 7.6,
      "state": "unreleased",
      "title": "The Hunger Games: Sunrise on the Reaping",
-     "year": 2026
+     "year": 2026,
+     "ratingSources": []
     }
    },
    {
@@ -1205,7 +1224,8 @@
      "rating": 8,
      "state": "available",
      "title": "Marshals",
-     "year": 2026
+     "year": 2026,
+     "ratingSources": []
     }
    }
   ]
@@ -1221,7 +1241,8 @@
      "rating": 7,
      "state": "available",
      "title": "Damsel",
-     "year": 2024
+     "year": 2024,
+     "ratingSources": []
     }
    ],
    "episodes": [
@@ -1239,7 +1260,8 @@
       "rating": 8.1,
       "state": "available",
       "title": "The Expanse",
-      "year": 2015
+      "year": 2015,
+      "ratingSources": []
      }
     }
    ]
@@ -1286,7 +1308,8 @@
      "rating": 7.3,
      "state": "available",
      "title": "Dracula",
-     "year": 2025
+     "year": 2025,
+     "ratingSources": []
     },
     "user": {
      "id": "u-morgan-chen",
@@ -1310,7 +1333,8 @@
      "rating": 8.4,
      "state": "available",
      "title": "Friends",
-     "year": 1994
+     "year": 1994,
+     "ratingSources": []
     },
     "user": {
      "id": "u-alex-rivera",
@@ -1382,7 +1406,8 @@
      "rating": 7.2,
      "state": "available",
      "title": "Homestead: The Series",
-     "year": 2024
+     "year": 2024,
+     "ratingSources": []
     }
    },
    {
@@ -1397,7 +1422,8 @@
      "rating": 7,
      "state": "unreleased",
      "title": "The Social Reckoning",
-     "year": 2026
+     "year": 2026,
+     "ratingSources": []
     }
    }
   ]

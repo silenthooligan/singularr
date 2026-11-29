@@ -18,8 +18,8 @@ use super::MetadataError;
 use super::record::{
     Billboard, BrowseList, BrowseTile, Card, CastCredit, CollectionCard, CollectionRecord,
     CollectionRef, Company, Credits, CrewCredit, Dates, DiscoverPage, DiscoverRow, EpisodeRecord,
-    Links, PersonCard, PersonLinks, PersonRecord, PersonRef, Ratings, Score, SearchAnswer,
-    SeasonRecord, SeasonSummary, TitleCredits, TitleRecord, Video, WatchProvider,
+    Links, PersonCard, PersonLinks, PersonRecord, PersonRef, RatingSource, Ratings, Score,
+    SearchAnswer, SeasonRecord, SeasonSummary, TitleCredits, TitleRecord, Video, WatchProvider,
 };
 use super::store;
 use super::tmdb::Tmdb;
@@ -445,6 +445,7 @@ impl Records<'_> {
             .filter_map(Result::ok)
             .map(|r| Billboard {
                 rating: r.ratings.tmdb.as_ref().map(|s| s.score),
+                rating_sources: r.rating_sources,
                 id: r.id,
                 kind: r.kind,
                 title: r.title,
@@ -554,16 +555,20 @@ pub fn card(v: &Value, default: Option<TitleKind>) -> Option<Card> {
     let id = int(v, "id").filter(|n| *n > 0)?;
     let title = text(v, "title").or_else(|| text(v, "name"))?;
     let released = date(v, "release_date").or_else(|| date(v, "first_air_date"));
+    let rating = RatingSource::tmdb(
+        kind.as_str(),
+        id,
+        v.get("vote_average").and_then(Value::as_f64),
+        int(v, "vote_count"),
+    );
     Some(Card {
         id: title_id(kind, id),
         kind: kind.as_str().to_string(),
         title,
         year: year(released.as_deref()),
         poster: image(v, "poster_path"),
-        rating: v
-            .get("vote_average")
-            .and_then(Value::as_f64)
-            .filter(|r| *r > 0.0),
+        rating: rating.as_ref().map(|r| r.score),
+        rating_sources: rating.into_iter().collect(),
         state: None,
         role: None,
         job: None,
@@ -924,7 +929,12 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         }
     };
     let released = dates.theatrical.clone().or_else(|| dates.first.clone());
-    let votes = int(raw, "vote_count").unwrap_or(0);
+    let rating = RatingSource::tmdb(
+        kind.as_str(),
+        tmdb,
+        raw.get("vote_average").and_then(Value::as_f64),
+        int(raw, "vote_count"),
+    );
     let keywords_list = raw
         .get("keywords")
         .map(|k| {
@@ -977,15 +987,13 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         poster: image(raw, "poster_path"),
         backdrop: image(raw, "backdrop_path"),
         ratings: Ratings {
-            tmdb: (votes > 0).then(|| Score {
-                score: raw
-                    .get("vote_average")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                votes: Some(votes),
+            tmdb: rating.as_ref().map(|r| Score {
+                score: r.score,
+                votes: r.votes,
             }),
             ..Ratings::default()
         },
+        rating_sources: rating.into_iter().collect(),
         links: Links {
             tmdb: format!("https://www.themoviedb.org/{kind_word}/{tmdb}"),
             imdb: imdb

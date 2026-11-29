@@ -5799,6 +5799,13 @@ async fn discover_marks_what_the_library_holds() {
 
     let cache = DiscoverCache::default();
     let sites = vec![site.clone()];
+    singularr::metadata::store::put(
+        &t.pool,
+        "/movie/333371?append_to_response=credits",
+        Some(&serde_json::json!({"id":333371,"vote_average":8.83,"vote_count":410})),
+    )
+    .await
+    .unwrap();
     let answer = discover(&t.pool, &sites, &cache, &DiscoverQuery::default())
         .await
         .unwrap();
@@ -5817,6 +5824,15 @@ async fn discover_marks_what_the_library_holds() {
     };
     assert_eq!(trending.items.len(), 4, "the person is left out");
     assert_eq!(status("10 Cloverfield Lane"), "in_library");
+    let reading = trending.items[0]
+        .rating_sources
+        .iter()
+        .find(|r| r.source == "tmdb")
+        .unwrap();
+    assert_eq!(
+        (reading.via.as_str(), reading.score, reading.votes),
+        ("tmdb", 8.83, Some(410))
+    );
     assert_eq!(status("A Movie Not Yet Held"), "downloading");
     assert_eq!(status("Black Mirror"), "requested");
     assert_eq!(status("Nobody Asked For This"), "none");
@@ -7491,6 +7507,31 @@ async fn the_full_process_keeps_the_portal_role() {
         .unwrap()
         .unwrap();
     assert_eq!(rules.max_seasons, 2);
+    let irregular = serde_json::json!([
+        {"source":"imdb","score":8.3,"scale":10,"via":"seerr","url":"https://service.invalid/status?fixture=private","extra":"fixture-only","votes":"not a count"},
+        {"source":"trakt","score":7.2,"scale":10,"via":"private-instance-name"},
+        {"source":"rtAudience","score":{"internal":"fixture"},"scale":100,"via":"seerr"}
+    ]);
+    sqlx::query("INSERT INTO request_rating_sets(connector,kind,tmdb_id,readings,retry_at) VALUES('fixture-site','movie',42,$1,now())")
+        .bind(irregular).execute(&t.pool).await.unwrap();
+    let visible: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT reading FROM face_rating_sources WHERE kind='movie' AND tmdb_id=42",
+    )
+    .fetch_all(&face)
+    .await
+    .unwrap();
+    assert_eq!(
+        visible,
+        vec![serde_json::json!({"source":"imdb","score":8.3,"scale":10,"via":"seerr"})]
+    );
+    singularr::requests::store::face_ratings(&face, &[("movie".into(), 42)])
+        .await
+        .unwrap();
+    let private = sqlx::query("SELECT connector FROM request_rating_sets LIMIT 1")
+        .execute(&face)
+        .await
+        .unwrap_err();
+    assert!(denied(&private), "{private}");
     let e = sqlx::query("SELECT 1 FROM requests LIMIT 1")
         .execute(&face)
         .await
@@ -8704,6 +8745,88 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
 }
 
 #[tokio::test]
+async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
+    use singularr::catalog::model::TitleKind;
+    use singularr::requests::{ratings, store::face_ratings};
+    let Some(t) = TestDb::new("ratings").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let site = seerr_site(&outbound(recorded.clone()));
+    recorded.answer(
+        Method::Get,
+        "/movie/42/ratingscombined",
+        200,
+        r#"{"rt":{"criticsScore":48,"audienceScore":0}}"#,
+    );
+    recorded.answer(Method::Get, "/tv/42/ratings", 200, r#"{"criticsScore":81}"#);
+    let (a, b) = tokio::join!(
+        ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42),
+        ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(recorded.urls_seen().len(), 1);
+    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Show, 42)
+        .await
+        .unwrap();
+    for (path, body) in [
+        (
+            "/movie/42?append_to_response=credits",
+            serde_json::json!({"id":42,"vote_average":0,"vote_count":10}),
+        ),
+        (
+            "/tv/42?append_to_response=credits",
+            serde_json::json!({"id":42,"vote_average":0,"vote_count":0}),
+        ),
+        (
+            "/movie/41?append_to_response=credits",
+            serde_json::json!({"id":42,"vote_average":9,"vote_count":2}),
+        ),
+    ] {
+        singularr::metadata::store::put(&t.pool, path, Some(&body))
+            .await
+            .unwrap();
+    }
+    let movie = ("movie".to_string(), 42);
+    let show = ("show".to_string(), 42);
+    let keys = [movie.clone(), show.clone(), movie.clone()];
+    let show_id:i64 = sqlx::query_scalar("INSERT INTO titles(ext_key,kind,tmdb_id,title,imdb_id) VALUES('show:test-42','show',42,'Test show','tt1234567') RETURNING id").fetch_one(&t.pool).await.unwrap();
+    sqlx::query("INSERT INTO title_server(server,rating_key,title_id,audience_image,audience_rating,server_kind) VALUES('server','42',$1,'imdb://image.rating',8.3,'plex')").bind(show_id).execute(&t.pool).await.unwrap();
+    let before = face_ratings(&t.pool, &keys).await.unwrap();
+    assert_eq!(before[&movie].len(), 3);
+    assert!(before[&movie].iter().any(|r| r.source == "tmdb"
+        && r.score == 0.0
+        && r.votes == Some(10)
+        && r.observed_at.is_some()));
+    assert!(
+        before[&movie]
+            .iter()
+            .any(|r| r.source == "rtAudience" && r.score == 0.0)
+    );
+    assert_eq!(before[&show].len(), 2);
+    assert!(
+        before[&show]
+            .iter()
+            .any(|r| r.source == "rtCritics" && r.score == 81.0)
+    );
+    assert!(before[&show].iter().any(|r| r.source == "imdb"
+        && r.via == "plex"
+        && r.score == 8.3
+        && r.url.as_deref() == Some("https://www.imdb.com/title/tt1234567")));
+    sqlx::query("UPDATE request_rating_sets SET retry_at=now() WHERE kind='movie'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    recorded.answer(Method::Get, "/movie/42/ratingscombined", 503, "{}");
+    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
+        .await
+        .unwrap();
+    assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn the_plex_server_gives_libraries_ratings_plays_music_and_sessions() {
     let Some(t) = TestDb::new("plex").await else {
         return;
@@ -9467,6 +9590,12 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     assert_eq!(rows.len(), 3);
     let lane = rows.iter().find(|r| r["id"] == "movie-333371").unwrap();
     assert_eq!(lane["state"], "attention", "its download is stuck");
+    let readings = lane["ratingSources"].as_array().unwrap();
+    assert!(readings.iter().any(|r| r["source"] == "metacritic"
+        && r["score"] == 76.0
+        && r["scale"] == 100
+        && r["via"] == "radarr"
+        && r["observedAt"].is_string()));
     assert_eq!(lane["resolution"], 1080);
     assert_eq!(lane["source"], "BluRay");
     assert_eq!(lane["codec"], "HEVC");
@@ -9519,6 +9648,14 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
         (Some(2), Some(10))
     );
     assert_eq!(show["state"], "partial");
+    assert!(
+        show["ratingSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["source"] != "tmdb"),
+        "Sonarr does not name the source of its series rating"
+    );
     assert_eq!(show["library"], "Shows");
     // Its two episode files are one set of names.
     assert_eq!(

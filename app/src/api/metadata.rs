@@ -28,8 +28,8 @@ use crate::metadata::MetadataProvider;
 use crate::metadata::record::{
     BrowseList, BrowseTile, Card, CollectionMap, CollectionRecord, DiscoverPage, DiscoverRow,
     EpisodeFile, EpisodeRef, FileMedia, HistoryItem, LibraryEdition, LibraryFacts, LibraryFile,
-    PersonRecord, Plays, PlexLink, QueueItem, RequestWhat, Requester, RottenTomatoes, Score,
-    SeasonRecord, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
+    PersonRecord, Plays, PlexLink, QueueItem, RatingSource, RequestWhat, Requester, RottenTomatoes,
+    Score, SeasonRecord, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
 };
 use crate::metadata::records::{ListKey, RECORD_TTL, collection_path, collection_record, title_id};
 use crate::metadata::store as metadata_store;
@@ -118,8 +118,12 @@ pub async fn mark(pool: &sqlx::PgPool, lists: &mut [&mut Vec<Card>]) -> AppResul
         .flat_map(|l| l.iter().filter_map(Card::key))
         .collect();
     let states = card_states(pool, &keys).await?;
+    let readings = requests_store::face_ratings(pool, &keys).await?;
     for list in lists.iter_mut() {
         for card in list.iter_mut() {
+            if let Some(stored) = card.key().and_then(|k| readings.get(&k)) {
+                merge_sources(&mut card.rating_sources, stored);
+            }
             card.state = card
                 .key()
                 .and_then(|k| states.get(&k))
@@ -127,6 +131,50 @@ pub async fn mark(pool: &sqlx::PgPool, lists: &mut [&mut Vec<Card>]) -> AppResul
         }
     }
     Ok(())
+}
+
+fn merge_sources(native: &mut Vec<RatingSource>, stored: &[RatingSource]) {
+    let mut direct = native
+        .iter()
+        .find(|r| r.source == "tmdb" && r.via == "tmdb")
+        .cloned();
+    if let Some(d) = direct.as_mut() {
+        d.observed_at = stored
+            .iter()
+            .find(|r| r.via == "tmdb" && r.score == d.score && r.votes == d.votes)
+            .and_then(|r| r.observed_at);
+    }
+    *native = stored.to_vec();
+    RatingSource::prefer_tmdb(native, direct);
+}
+
+fn project_ratings(r: &mut TitleRecord) {
+    for reading in &r.rating_sources {
+        let score = || Score {
+            score: reading.score,
+            votes: reading.votes,
+        };
+        match reading.source.as_str() {
+            "imdb" => r.ratings.imdb = Some(score()),
+            "tmdb" => r.ratings.tmdb = Some(score()),
+            "metacritic" => r.ratings.metacritic = Some(reading.score.round() as i32),
+            "rtCritics" => {
+                let rt = r.ratings.rt.get_or_insert_with(Default::default);
+                if rt.critics != Some(reading.score.round() as i32) {
+                    rt.critics_image = None;
+                }
+                rt.critics = Some(reading.score.round() as i32);
+            }
+            "rtAudience" => {
+                let rt = r.ratings.rt.get_or_insert_with(Default::default);
+                if rt.audience != Some(reading.score.round() as i32) {
+                    rt.audience_image = None;
+                }
+                rt.audience = Some(reading.score.round() as i32);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The catalog title of a TMDB title, by its TMDB id (and for a show its TVDB id).
@@ -582,15 +630,19 @@ fn library_facts(
 /// Rotten Tomatoes as a media server reports it: a rating 0 to 10 whose image key is Rotten
 /// Tomatoes', as a percentage.
 pub fn rotten_tomatoes(row: &catalog_store::TitleServerRow) -> Option<RottenTomatoes> {
-    let rt = |rating: Option<f64>, image: &Option<String>| {
-        image
-            .as_deref()
-            .filter(|i| i.starts_with("rottentomatoes://"))
-            .and(rating)
+    let rt = |rating: Option<f64>, image: &Option<String>, role: &str, expected: &str| {
+        (crate::engines::plex::rating_source(image.as_deref()?, role) == Some(expected))
+            .then_some(rating?)
+            .filter(|s| (0.0..=10.0).contains(s))
             .map(|r| (r * 10.0).round() as i32)
     };
-    let critics = rt(row.critic_rating, &row.critic_image);
-    let audience = rt(row.audience_rating, &row.audience_image);
+    let critics = rt(row.critic_rating, &row.critic_image, "critic", "rtCritics");
+    let audience = rt(
+        row.audience_rating,
+        &row.audience_image,
+        "audience",
+        "rtAudience",
+    );
     (critics.is_some() || audience.is_some()).then(|| RottenTomatoes {
         critics,
         audience,
@@ -777,7 +829,52 @@ async fn title_record(
 ) -> ApiResult<TitleRecord> {
     let kind = parse_kind(&kind)?;
     let pool = &state.pool;
-    let mut r = state.metadata.records(pool).title(kind, tmdb).await?;
+    let records = state.metadata.records(pool);
+    let mut r = match records.title(kind, tmdb).await {
+        Ok(record) => record,
+        Err(e @ (AppError::NotFound(_) | AppError::Upstream(_))) => {
+            let Some(id) = catalog_title(pool, kind, tmdb, None).await? else {
+                return Err(e);
+            };
+            let Some(row) = catalog_store::title(pool, id).await? else {
+                return Err(e);
+            };
+            let identity = serde_json::json!({"id":tmdb,"title":row.title,"imdb_id":row.imdb_id,"external_ids":{"tvdb_id":row.tvdb_id}});
+            let mut record =
+                crate::metadata::records::title_record(kind, &identity, &records.region);
+            record.rich = false;
+            record.year = row.year;
+            record.certification = row.about.certification;
+            record.genres = row.about.genres;
+            record.overview = row.about.overview;
+            record.network = row.about.network;
+            record.studio = row.about.studio;
+            record.runtime = row.about.runtime_minutes;
+            record.poster = tmdb_poster(row.poster_url.as_deref());
+            record.backdrop = tmdb_poster(row.about.fanart_url.as_deref());
+            record.status = row.status;
+            if kind == TitleKind::Show {
+                record.seasons = Some(
+                    catalog_store::title_seasons(pool, id)
+                        .await?
+                        .into_iter()
+                        .map(|s| crate::metadata::record::SeasonSummary {
+                            number: s.season_number,
+                            name: None,
+                            air_date: None,
+                            poster: None,
+                            have: s.episode_file_count,
+                            total: s.total_episode_count,
+                            aired: s.episode_count,
+                            in_library: Vec::new(),
+                        })
+                        .collect(),
+                );
+            }
+            record
+        }
+        Err(e) => return Err(e),
+    };
     let mut lists = [&mut r.recommendations, &mut r.similar];
     mark(pool, &mut lists).await?;
     let key = (kind.as_str().to_string(), tmdb);
@@ -790,6 +887,20 @@ async fn title_record(
         .iter()
         .map(|q| title_request(q, kind))
         .collect();
+    futures::future::try_join_all(
+        state
+            .engines
+            .request_sites
+            .iter()
+            .map(|site| crate::requests::ratings::refresh(pool, site.as_ref(), kind, tmdb)),
+    )
+    .await?;
+    if let Some(readings) = requests_store::face_ratings(pool, std::slice::from_ref(&key))
+        .await?
+        .get(&key)
+    {
+        merge_sources(&mut r.rating_sources, readings);
+    }
     let catalog_id = catalog_title(pool, kind, tmdb, r.tvdb).await?;
     if let Some(id) = catalog_id {
         let detail = catalog::title(pool, &state.lane_slots(), id).await?;
@@ -812,9 +923,15 @@ async fn title_record(
             }
         }
         r.library = Some(library);
-        if let Some(first) = server.first() {
-            r.ratings.rt = rotten_tomatoes(first);
-        }
+        r.ratings.rt =
+            server
+                .iter()
+                .filter(|s| {
+                    state.engines.media_servers.iter().any(|configured| {
+                        configured.id() == s.server && configured.kind() == "plex"
+                    })
+                })
+                .find_map(rotten_tomatoes);
         if let Some(imdb) = detail.about.imdb_rating {
             r.ratings.imdb = Some(Score {
                 score: imdb,
@@ -863,6 +980,7 @@ async fn title_record(
         Some(l) => Some(l.state.clone()),
         None => card_state.map(str::to_string),
     };
+    project_ratings(&mut r);
     Ok(Json(r))
 }
 
@@ -1025,6 +1143,7 @@ async fn collections(State(state): State<AppState>) -> ApiResult<CollectionMap> 
                             poster: tmdb_poster(p.poster_url.as_deref())
                                 .or_else(|| p.poster_url.clone()),
                             rating: p.rating,
+                            rating_sources: Vec::new(),
                             state: None,
                             role: None,
                             job: None,
@@ -1076,6 +1195,7 @@ async fn recent_requests(pool: &sqlx::PgPool, limit: i64) -> AppResult<Vec<Card>
                 year: r.year,
                 poster: r.poster_path.filter(|p| p.starts_with('/')),
                 rating: None,
+                rating_sources: Vec::new(),
                 state: None,
                 role: None,
                 job: None,
@@ -1143,7 +1263,11 @@ async fn discover(State(state): State<AppState>) -> ApiResult<DiscoverPage> {
         })
         .collect();
     let states = card_states(pool, &keys).await?;
+    let readings = requests_store::face_ratings(pool, &keys).await?;
     for (b, key) in page.billboard.iter_mut().zip(&keys) {
+        if let Some(stored) = readings.get(key) {
+            merge_sources(&mut b.rating_sources, stored);
+        }
         b.state = states.get(key).map(|s| s.to_string());
     }
     Ok(Json(page))
@@ -1532,6 +1656,15 @@ mod tests {
         // A rating from another source is not Rotten Tomatoes'.
         let other = rotten_tomatoes(&row(Some(8.0), Some("imdb://image.rating"))).unwrap();
         assert_eq!((other.critics, other.audience), (None, Some(71)));
+        let mut swapped = row(Some(5.0), Some("rottentomatoes://image.rating.upright"));
+        swapped.audience_image = Some("rottentomatoes://image.rating.ripe".into());
+        assert!(rotten_tomatoes(&swapped).is_none());
+        assert_eq!(
+            rotten_tomatoes(&row(Some(11.0), Some("rottentomatoes://image.rating.ripe")))
+                .unwrap()
+                .critics,
+            None
+        );
     }
 
     #[test]

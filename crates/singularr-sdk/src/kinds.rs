@@ -788,6 +788,7 @@ pub struct DiscoverEntry {
     pub overview: Option<String>,
     /// TMDB's vote average, 0 to 10.
     pub rating: Option<f64>,
+    pub rating_votes: Option<i64>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
 }
@@ -830,6 +831,7 @@ pub struct ServerSection {
 /// One movie or show of a section, with its provider ids and what the server knows of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerItem {
+    pub rating_sources: Vec<crate::model::RatingSource>,
     pub rating_key: String,
     pub kind: String,
     pub title: String,
@@ -1245,6 +1247,17 @@ pub trait RequestSite: Send + Sync {
     /// `None` when the site does not know the title.
     async fn media(&self, kind: TitleKind, tmdb_id: i64) -> Result<Option<SiteMedia>, EngineError>;
     async fn discover(&self, list: DiscoverList, page: u32) -> Result<DiscoverPage, EngineError>;
+    /// Native source-labelled ratings when the site supports an enrichment read.
+    fn supports_ratings(&self) -> bool {
+        false
+    }
+    async fn ratings(
+        &self,
+        _kind: TitleKind,
+        _tmdb_id: i64,
+    ) -> Result<Vec<crate::model::RatingSource>, EngineError> {
+        Ok(Vec::new())
+    }
 }
 
 /// How many workers of each kind: a node's limits, or the lengths of its queues.

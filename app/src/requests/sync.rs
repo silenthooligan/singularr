@@ -492,6 +492,7 @@ pub async fn discover_pass(pool: &PgPool, site: &Arc<dyn RequestSite>) -> usize 
                 year: e.year,
                 overview: e.overview,
                 rating: e.rating,
+                rating_votes: e.rating_votes,
                 poster_path: e.poster_path,
                 backdrop_path: e.backdrop_path,
             })
@@ -508,6 +509,9 @@ pub async fn discover_pass(pool: &PgPool, site: &Arc<dyn RequestSite>) -> usize 
                 tracing::warn!(list = list.as_str(), error = %e, "a discover list was not stored")
             }
         }
+    }
+    if let Err(error) = super::ratings::warm_discover(pool, site.as_ref()).await {
+        tracing::warn!(%error, "could not refresh discover ratings");
     }
     stored
 }

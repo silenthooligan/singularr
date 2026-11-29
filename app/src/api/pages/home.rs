@@ -86,6 +86,7 @@ async fn playing(state: &AppState, sessions: &[ServerSession]) -> AppResult<Vec<
                 year: None,
                 poster: None,
                 rating: None,
+                rating_sources: Vec::new(),
                 state: None,
             });
             Playing {
