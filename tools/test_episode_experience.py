@@ -162,12 +162,13 @@ def run_case(browser, base, width):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     # Opening a terminal receipt must keep its list badge after the detail refresh.
     state["state"] = "declined"
-    page.goto(base + "/activity#kind=show")
-    expect(panel).to_contain_text("Outside request rules")
-    panel.get_by_role("link", name="Signal Coast").click()
-    expect(page.get_by_role("dialog", name="Episode request")).to_contain_text("Outside request rules")
+    page.goto(base + "/requests#kind=show")
+    row = page.get_by_role("row").filter(has=title)
+    expect(row).to_contain_text("Outside request rules")
+    title.click()
+    expect(drawer).to_contain_text("Outside request rules")
     page.keyboard.press("Escape")
-    expect(panel).to_contain_text("Outside request rules")
+    expect(row).to_contain_text("Outside request rules")
     assert not errors, errors
     page.close()
 

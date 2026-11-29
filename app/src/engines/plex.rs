@@ -923,7 +923,7 @@ mod tests {
     async fn only_accessible_parts_of_the_exact_episode_prove_availability() {
         use serde_json::json;
         let target = json!({"type":"episode","ratingKey":"91","grandparentRatingKey":"90","parentIndex":1,"index":1});
-        let other = json!({"type":"episode","ratingKey":"92","grandparentRatingKey":"90","parentIndex":1,"index":2});
+        let other = json!({"type":"episode","ratingKey":"92","grandparentRatingKey":"90","parentIndex":1,"index":2,"Guid":[{"id":"tmdb://81002"},{"id":"tvdb://91002"}]});
         let other_show = json!({"type":"episode","ratingKey":"93","grandparentRatingKey":"99","parentIndex":1,"index":1});
         let part =
             json!({"exists":true,"accessible":1,"size":999,"key":"/library/parts/101/1/file.mkv"});
@@ -1140,6 +1140,75 @@ mod tests {
                     .urls_seen()
                     .iter()
                     .all(|u| !u.contains("/metadata/91?") && !u.contains("/metadata/92?"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_unidentified_leaves_in_a_bounded_number_of_native_detail_reads() {
+        use serde_json::json;
+        let wanted = EpisodeIdentity {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            tmdb_episode_id: None,
+            tvdb_episode_id: Some(91001),
+        };
+        for (count, matching, expected, reads) in [
+            (4, 2, Some(true), 2),
+            (4, 0, Some(false), 4),
+            (12, 12, None, 8),
+            (12, 1, Some(true), 1),
+        ] {
+            let recorded = Recorded::new();
+            let mut leaves = Vec::new();
+            // The requested ordinal has the last key; it must be checked before other unknown ordinals.
+            for index in 1..=count {
+                let key = if index == 1 { 999 } else { 100 + index };
+                let leaf = json!({"type":"episode","ratingKey":key.to_string(),"grandparentRatingKey":"90","parentIndex":if index==1 {1} else {3},"index":index});
+                leaves.push(leaf.clone());
+                let mut detail = leaf;
+                detail["Guid"] = json!([{"id":format!("tvdb://{}",if index==matching {91001} else {92000+index})}]);
+                detail["Media"] = json!([{"Part":[{"exists":true,"accessible":true,"size":99,"key":"/library/parts/81/file.mkv"}]}]);
+                recorded.answer(
+                    Method::Get,
+                    &format!("/library/metadata/{key}?checkFileAvailability=1&includeGuids=1"),
+                    200,
+                    &json!({"MediaContainer":{"Metadata":[detail]}}).to_string(),
+                );
+            }
+            for (path, body) in [
+                (
+                    "/library/sections",
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":[{"id":"tmdb://42"}]}]}),
+                ),
+                (
+                    "/library/metadata/90/allLeaves?includeGuids=1",
+                    json!({"Metadata":leaves}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    200,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            let held = plex(recorded.clone()).holds_episode(wanted).await;
+            assert_eq!(held.ok(), expected, "match at {matching} of {count}");
+            let urls = recorded.urls_seen();
+            let details: Vec<_> = urls
+                .iter()
+                .filter(|u| u.contains("checkFileAvailability=1"))
+                .collect();
+            assert_eq!(details.len(), reads);
+            assert!(
+                details[0].contains("/999?"),
+                "requested native ordinal checked first"
             );
         }
     }

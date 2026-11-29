@@ -1,5 +1,8 @@
 use super::*;
 
+/// A PMS that omits GUIDs on allLeaves requires a separate HTTP read for each candidate.
+const MAX_UNIDENTIFIED_DETAILS_PER_SHOW: usize = 8;
+
 fn rows<'a>(plex: &Plex, body: &'a Value, field: &str) -> Result<&'a [Value], EngineError> {
     let container = &body["MediaContainer"];
     if let Some(rows) = container[field].as_array() {
@@ -144,17 +147,30 @@ impl Plex {
                         let order = native_order(row);
                         match episode_guids(row, identity) {
                             Some(true) => Some((true, order)),
-                            None if order == requested_order => Some((false, order)),
-                            _ => None,
+                            None => Some((false, order)),
+                            Some(false) => None,
                         }
                     })
                     .await?;
                 // Prefer leaves with affirmative episode IDs. Older PMS responses may
                 // supply GUIDs only on the individual episode, which we always re-read.
                 let mut episodes: Vec<_> = episodes.into_iter().collect();
-                episodes.sort_by_key(|(_, (identified, _))| !identified);
+                episodes.sort_by_key(|(_, (identified, order))| {
+                    (!identified, *order != requested_order)
+                });
+                let mut fallback_reads = 0;
                 for (key, (identified, order)) in episodes {
-                    let order = order.ok_or_else(|| self.incomplete())?;
+                    let Some(order) = order else {
+                        incomplete = true;
+                        continue;
+                    };
+                    if !identified {
+                        if fallback_reads == MAX_UNIDENTIFIED_DETAILS_PER_SHOW {
+                            incomplete = true;
+                            break;
+                        }
+                        fallback_reads += 1;
+                    }
                     let body = self
                         .get(
                             "episode media",
