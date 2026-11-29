@@ -1040,10 +1040,15 @@
     const t = localStorage.getItem('mq:theme'); if (t && t !== 'horizon') doc.documentElement.dataset.theme = t;
     if (localStorage.getItem('mq:density') === 'compact') doc.documentElement.dataset.density = 'compact';
   } catch { /* private mode */ }
-  /* Is a server behind this page? Its identity route says so: an answer in JSON is the product, anything else is the demo. */
-  /* A browser that has worked with a server here (it kept the workspace) is never sent to the demo by a check that
-     went unanswered: that is a server out of reach for now, or a session that expired, and the page says so. */
+  /* Static previews can declare sample mode. Older previews serve the sample workspace
+     alongside their HTML. A failed API request in a product install stays a service error. */
   let unreached = null;
+  async function hasSampleWorkspace() {
+    try {
+      const sample = await fromSample('workspace.json');
+      return !!sample && Array.isArray(sample.libraries);
+    } catch { return false; }
+  }
   async function findServer(returning) {
     if (doc.body.dataset.source === 'sample') return 'sample';
     const url = '/api/v1/whoami';
@@ -1054,15 +1059,17 @@
         r = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000), redirect: 'manual' });
       } catch (e) {
         unreached = fail(e?.name === 'TimeoutError' ? 'timeout' : 'network', e?.name === 'TimeoutError' ? 'Timed out after 8 s' : 'Network error', url);
-        if (!returning) return 'sample';
         continue;
       }
-      if (r.type === 'opaqueredirect' || !/json/.test(r.headers.get('content-type') || '')) {
-        if (!returning) return 'sample';
-        unreached = fail('auth', 'Session expired', url, r.status); return 'down';
+      if (r.type === 'opaqueredirect' || [401, 403].includes(r.status)) return 'closed';
+      if (TRANSIENT.includes(r.status)) {
+        unreached = fail('status', `Server error ${r.status}`, url, r.status);
+        continue;
       }
-      if (TRANSIENT.includes(r.status) && returning) { unreached = fail('status', `Server error ${r.status}`, url, r.status); continue; }
-      return r.ok ? 'live' : r.status === 401 || r.status === 403 ? 'closed' : 'sample';
+      if (r.ok && /json/.test(r.headers.get('content-type') || '')) return 'live';
+      if (!returning && (r.ok || r.status === 404) && await hasSampleWorkspace()) return 'sample';
+      unreached = fail('status', `Could not load the workspace (HTTP ${r.status})`, url, r.status);
+      return 'down';
     }
     return 'down';
   }

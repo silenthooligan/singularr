@@ -60,8 +60,10 @@ cleanup and built-in sign-in. Bug reports from other setups are welcome too.
 views. Each title lists its files, editions and copies. The activity queue shows each item's title,
 edition or episode, the service handling it and its state.
 
-**Singularr Requests** is the portal for viewers. Viewers sign in with their Plex account and request a movie, a
-season or a single episode. Sign-in with Jellyfin and Emby accounts is on the roadmap.
+**Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
+movie or selected seasons. The worker evaluates the request rules and records its decision. For
+fulfillment today, submit the request through Seerr. Single episodes and fulfillment from the
+portal are tracked in [Requests made in Singularr](https://github.com/silenthooligan/singularr/issues/47).
 
 ## Features
 
