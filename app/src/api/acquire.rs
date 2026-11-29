@@ -102,7 +102,7 @@ pub struct SearchManyRequest {
 }
 
 /// The answer of an ask that did not go through.
-fn refused(e: AcquireError) -> Response {
+pub(super) fn refused(e: AcquireError) -> Response {
     match e {
         AcquireError::NotFound(m) => AppError::not_found(m).into_response(),
         AcquireError::BadRequest(m) => AppError::bad_request(m).into_response(),

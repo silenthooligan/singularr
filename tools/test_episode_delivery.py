@@ -1,0 +1,206 @@
+"""Exercise a personal single-episode request against the packaged application.
+
+Run with an image tag and optionally --asset PATH to import a copy of an existing file.
+All HTTP services and storage are disposable and isolated from the host network.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from test_plex_runtime import PYTHON, eventually
+
+
+def page(path, viewer="VIEWER", form=None):
+    headers = {"Cookie": "__Host-mq_session=" + os.environ[viewer], "Origin": "https://requests.example.org"}
+    data = None if form is None else urlencode(form).encode()
+    with urlopen(Request("http://portal:3000" + path, data=data, headers=headers), timeout=16) as res:
+        return res.url.split(":3000", 1)[1], res.read().decode()
+
+
+def owner(path, method="GET", body=None):
+    req = Request("http://workspace:3000/api/v1" + path, method=method,
+                  headers={"Content-Type": "application/json", "X-Edge-Token": os.environ["OWNER_EDGE"],
+                           "X-Auth-Request-Email": "owner@example.com"},
+                  data=json.dumps(body).encode() if body is not None else None)
+    try:
+        with urlopen(req, timeout=30) as res:
+            return json.load(res)
+    except HTTPError as exc:
+        raise RuntimeError(f"{method} {path} returned {exc.code}: {exc.read(450).decode(errors='replace')}") from None
+
+
+def file_hash(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def exercise(phase):
+    from episode_services import SOURCE, NEIGHBOR, DEST, INDEXED, RECEIPT
+    def ready(host):
+        with urlopen("http://" + host + ":3000/readyz", timeout=4) as response:
+            return response.status == 200
+    eventually("workspace readiness", lambda: ready("workspace"))
+    if phase == "owner-ready":
+        return
+    eventually("restricted portal readiness", lambda: ready("portal"))
+    if phase == "submit":
+        url, pick = page("/show/42/season/1")
+        assert url == "/show/42/season/1" and 'value="1"' in pick and "Episode 1" in pick, "Missing the viewer episode picker"
+        form = {"seasons": 1, "episode": 1}
+        url, receipt = page("/show/42/request", form=form)
+        assert url.startswith("/requests?asked") and "Fixture series" in receipt, "Viewer request was not recorded"
+        page("/show/42/request", form=form)
+    rows = owner("/requests/intents?scope=episode")["items"]
+    assert len(rows) == 1 and rows[0]["episode_number"] == 1 and rows[0]["seasons"] == [1], "Wrong request scope"
+    request = f"/requests/intents/{rows[0]['id']}/episode"
+    def view():
+        result = owner(request)
+        assert (result["tmdbId"], result["season"], result["episode"]) == (42, 1, 1)
+        return result
+    assert "Fixture series" not in page("/requests", "OTHER_VIEWER")[1], "A second viewer saw the first viewer's receipt"
+    if phase == "submit":
+        assert view()["state"] == "requested"
+        approved = owner(request + "/approve", "POST")
+        assert approved["state"] == "approved" and owner(request + "/approve", "POST")["state"] == "approved"
+        pending = owner(request + "/verify", "POST")
+        assert pending["state"] == "approved" and pending["issue"], "Unindexed media appeared available"
+        assert approved["allowed"]["import"] and len(approved["candidates"]) == 1, f"Matching downloads: {approved}"
+        choice = approved["candidates"][0]
+        assert choice["downloadId"] == "queue-one" and choice["name"]
+        action = {"downloadId": choice["downloadId"]}
+        queued = owner(request + "/import", "POST", action)
+        assert queued["actId"] and owner(request + "/import", "POST", action)["actId"] == queued["actId"]
+        eventually("Sonarr's exact imported file to be confirmed", lambda: view()["state"] == "awaitingPlex", 150)
+        assert owner(request + "/verify", "POST")["state"] == "awaitingPlex"
+    else:
+        assert view()["state"] == "awaitingPlex", "Receipt did not survive the workspace restart"
+        assert not INDEXED.exists()
+        INDEXED.touch()
+        result = owner(request + "/verify", "POST")
+        assert result["state"] == "available" and owner(request + "/verify", "POST")["state"] == "available"
+        url, receipt = page("/requests")
+        assert url == "/requests" and "Fixture series" in receipt and "Available" in receipt
+        assert "Fixture series" not in page("/requests", "OTHER_VIEWER")[1]
+        assert RECEIPT.read_text().splitlines() == ["import"], "Duplicate manager command"
+        assert file_hash(DEST) == file_hash(SOURCE) == os.environ["SOURCE_SHA256"]
+        assert NEIGHBOR.read_bytes() == b"neighbor must remain in the download directory"
+        assert list(DEST.parent.iterdir()) == [DEST], "A neighboring episode entered the library"
+
+
+def certificates(folder):
+    ca_key, ca, key, csr, leaf, extensions = (folder / fn for fn in (
+        "ca.key", "ca.crt", "service.key", "service.csr", "service.crt", "extensions"))
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", ca_key, "-out", ca,
+            "-subj", "/CN=Singularr episode test CA", "-addext", "basicConstraints=critical,CA:TRUE")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr,
+            "-subj", "/CN=api.themoviedb.org")
+    extensions.write_text("basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:api.themoviedb.org\nextendedKeyUsage=serverAuth\n")
+    openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-days", "2",
+            "-out", leaf, "-extfile", extensions)
+    return ca, leaf, key
+
+
+def run(image, asset, folder):
+    label = "singularr-episode-" + secrets.token_hex(6)
+    pg, app, portal, services, volume = (label + s for s in ("-db", "-app", "-portal", "-services", "-data"))
+    credentials = {key: secrets.token_hex(32) for key in (
+        "POSTGRES_PASSWORD", "PORTAL_PASSWORD", "SESSION_SECRET", "VIEWER", "OTHER_VIEWER", "OWNER_EDGE",
+        "SONARR_FIXTURE", "PLEX_FIXTURE", "TMDB_FIXTURE")}
+    def docker(*args, check=True):
+        p = subprocess.run(["docker", *map(str, args)], capture_output=True, text=True)
+        if check and p.returncode:
+            message = (p.stdout + p.stderr)[-3600:]
+            for value in credentials.values():
+                message = message.replace(value, "[redacted]")
+            raise RuntimeError(f"Docker {args[0]} failed: {message.strip()}")
+        return p.stdout.strip()
+    def env(mapping):
+        return [arg for name, value in mapping.items() for arg in ("-e", f"{name}={value}")]
+    ca, leaf, key = certificates(folder)
+    if asset is None:
+        asset = folder / "source.mkv"
+        with asset.open("wb") as output:
+            subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/ffmpeg",
+                            image, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=8",
+                            "-t", "1", "-c:v", "mpeg4", "-f", "matroska", "pipe:1"], check=True, stdout=output)
+    if not asset.is_file() or asset.stat().st_size <= 0:
+        raise ValueError("The test needs a nonempty source file")
+    digest = file_hash(asset)
+    docker("network", "create", "--internal", label)
+    try:
+        password = credentials["POSTGRES_PASSWORD"]
+        portal_pass = credentials["PORTAL_PASSWORD"]
+        docker("run", "-d", "--network", label, "--network-alias", "db", "--name", pg, "--tmpfs", "/var/lib/postgresql",
+               "-e", "POSTGRES_USER=singularr", "-e", "POSTGRES_DB=singularr", "-e", "POSTGRES_PASSWORD=" + password,
+               os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
+        fixture_env = {k: credentials[k] for k in ("VIEWER", "OTHER_VIEWER", "OWNER_EDGE", "SONARR_FIXTURE", "PLEX_FIXTURE", "TMDB_FIXTURE")}
+        docker("create", "--network", label, "--network-alias", "episode-manager", "--network-alias", "episode-plex",
+               "--network-alias", "api.themoviedb.org", "--name", services, *env(fixture_env),
+               "-e", "SOURCE_SHA256=" + digest, PYTHON, "python", "/episode_services.py")
+        for script in ("test_episode_delivery.py", "episode_services.py", "test_plex_runtime.py"):
+            docker("cp", Path(__file__).with_name(script), services + ":/" + script)
+        for file, target in ((asset, "source.mkv"), (leaf, "service.crt"), (key, "service.key")):
+            docker("cp", file, services + ":/tmp/" + target)
+        docker("start", services)
+        peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", services)
+        eventually("PostgreSQL", lambda: "accepting connections" in docker(
+            "exec", pg, "pg_isready", "-h", "127.0.0.1", "-U", "singularr", check=False))
+        docker("volume", "create", volume)
+        docker("run", "-d", "--network", label, "--network-alias", "workspace", "--name", app, "--read-only", "--tmpfs", "/tmp",
+               "-v", volume + ":/data", *env({
+                   "DATABASE_URL": f"postgres://singularr:{password}@db/singularr", "SINGULARR_REQUESTS_DB_PASSWORD": portal_pass,
+                   "SINGULARR_TRUSTED_PROXY_IPS": peer, "SINGULARR_EDGE_TOKEN": credentials["OWNER_EDGE"],
+                   "SINGULARR_OWNER_EMAILS": "owner@example.com", "SINGULARR_SYNC_ENABLED": "true", "SINGULARR_SYNC_JITTER_SECS": "0",
+                   "SINGULARR_GEOIP_DOWNLOAD": "off", "SINGULARR_GUIDES_DOWNLOAD": "off", "SONARR_URL": "http://episode-manager:8989",
+                   "SONARR_API_KEY": credentials["SONARR_FIXTURE"], "SONARR_ACCESS": "import", "PLEX_URL": "http://episode-plex:32400",
+                   "PLEX_TOKEN": credentials["PLEX_FIXTURE"]}), image)
+        def phase(name):
+            docker("exec", services, "python", "/test_episode_delivery.py", "--exercise", name)
+        phase("owner-ready")
+        def sql(statement):
+            return docker("exec", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
+        for index, viewer in enumerate(("VIEWER", "OTHER_VIEWER"), 11):
+            token_hash = hashlib.sha256(credentials[viewer].encode()).hexdigest()
+            sql(f"""INSERT INTO seerr_users(site,seerr_user_id,display_name,plex_id)
+                        VALUES('plex',{index + 10},'Fixture viewer {index}',{index});
+                    INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
+                        VALUES('{token_hash}',{index},now()+interval '1 day');""")
+        docker("create", "--network", label, "--network-alias", "portal", "--name", portal, *env({
+            "SINGULARR_FACE": "requests", "SINGULARR_REQUESTS_DATABASE_URL": f"postgres://singularr_requests:{portal_pass}@db/singularr",
+            "SINGULARR_REQUESTS_SESSION_SECRET": credentials["SESSION_SECRET"], "SINGULARR_REQUESTS_PUBLIC_URL": "https://requests.example.org",
+            "SINGULARR_TMDB_TOKEN": credentials["TMDB_FIXTURE"], "SSL_CERT_FILE": "/episode-test-ca.crt"}), image)
+        docker("cp", ca, portal + ":/episode-test-ca.crt")
+        docker("start", portal)
+        phase("submit")
+        docker("restart", "--time", "20", app)
+        phase("verify")
+        assert sql("SELECT count(*) FROM request_intents") == "1"
+        print(f"Single episode passed viewer intake, approval, one import, restart, Plex confirmation and viewer isolation. "
+              f"{asset.stat().st_size:,} input bytes matched the imported file; adjacent episode preserved.")
+    finally:
+        docker("rm", "-fv", app, portal, services, pg, check=False)
+        docker("volume", "rm", volume, check=False)
+        docker("network", "rm", label, check=False)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--exercise"]:
+        exercise(sys.argv[2])
+    else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("image")
+        parser.add_argument("--asset", type=Path)
+        options = parser.parse_args()
+        with tempfile.TemporaryDirectory(prefix="singularr-episode-") as tmp:
+            run(options.image, options.asset, Path(tmp))

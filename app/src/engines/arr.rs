@@ -219,6 +219,7 @@ impl ArrClient {
             .filter_map(|e| {
                 Some(ManagerEpisode {
                     id: e.id?,
+                    series_id: e.series_id,
                     season: e.season_number?,
                     number: e.episode_number?,
                     has_file: e.has_file,
@@ -722,6 +723,7 @@ struct RawStatusMessage {
 #[serde(rename_all = "camelCase")]
 struct RawQueueItem {
     id: i64,
+    episode_id: Option<i64>,
     movie_id: Option<i64>,
     series_id: Option<i64>,
     title: Option<String>,
@@ -1774,6 +1776,14 @@ struct RawId {
     id: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportEpisode {
+    id: i64,
+    series_id: Option<i64>,
+    season_number: Option<i32>,
+}
+
 /// One file a manual import offers, as the manager writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1789,7 +1799,7 @@ struct RawImport {
     #[serde(default, deserialize_with = "lenient")]
     season_number: Option<i32>,
     #[serde(default, deserialize_with = "lenient")]
-    episodes: Option<Vec<RawId>>,
+    episodes: Option<Vec<ImportEpisode>>,
     #[serde(default)]
     quality: Option<Value>,
     #[serde(default)]
@@ -1807,17 +1817,25 @@ struct RawImport {
 }
 
 fn import_file(raw: RawImport) -> Option<ImportFile> {
+    let series = raw.series.as_ref().map(|s| s.id);
+    let episodes = raw.episodes.unwrap_or_default();
+    // A malformed multi-episode mapping must never be narrowed to one good id.
+    let episode_ids = if raw.movie.is_none()
+        && episodes.iter().all(|e| {
+            e.id > 0
+                && e.series_id.is_none_or(|id| Some(id) == series)
+                && e.season_number
+                    .is_none_or(|s| raw.season_number.is_none_or(|season| s == season))
+        }) {
+        episodes.into_iter().map(|e| e.id).collect()
+    } else {
+        Vec::new()
+    };
     Some(ImportFile {
         path: text(raw.path)?,
         size: raw.size.filter(|n| *n > 0),
         title_id: raw.movie.or(raw.series).map(|t| t.id).filter(|id| *id > 0),
-        episode_ids: raw
-            .episodes
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.id)
-            .filter(|id| *id > 0)
-            .collect(),
+        episode_ids,
         season: raw.season_number,
         quality: raw.quality.filter(Value::is_object),
         languages: raw
@@ -1839,6 +1857,8 @@ fn queue_entry(raw: RawQueueItem) -> Option<QueueEntry> {
     Some(QueueEntry {
         queue_id: raw.id,
         engine_title_id: raw.movie_id.or(raw.series_id).filter(|id| *id > 0),
+        episode_id: raw.episode_id,
+        status: text(raw.status),
         download_id: written.to_ascii_uppercase(),
         download_id_as_written: written,
         title: raw.title.unwrap_or_default(),
@@ -2252,6 +2272,25 @@ impl LibraryEngine for Sonarr {
 
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
         self.0.queue("includeUnknownSeriesItems").await
+    }
+
+    async fn series_for_tmdb(&self, tmdb_id: i64) -> Result<Vec<i64>, EngineError> {
+        let rows: Vec<RawSeries> = self.0.get("series", "/series").await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.tmdb_id == Some(tmdb_id))
+            .map(|row| row.id)
+            .collect())
+    }
+
+    async fn episode_queue(&self) -> Result<Vec<QueueEntry>, EngineError> {
+        Ok(self
+            .0
+            .queue_raw("includeUnknownSeriesItems")
+            .await?
+            .into_iter()
+            .filter_map(queue_entry)
+            .collect())
     }
 
     async fn title_files(&self, engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
@@ -3886,6 +3925,7 @@ mod tests {
             vec![
                 ManagerEpisode {
                     id: 16846,
+                    series_id: Some(513),
                     season: 2,
                     number: 1,
                     has_file: false,
@@ -3894,6 +3934,7 @@ mod tests {
                 },
                 ManagerEpisode {
                     id: 16847,
+                    series_id: Some(513),
                     season: 2,
                     number: 2,
                     has_file: true,

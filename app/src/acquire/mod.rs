@@ -13,6 +13,7 @@
 //! - `acts`: their delivery through the outbox: the send, the read that confirms it, the events.
 
 pub mod acts;
+pub mod episode;
 pub mod model;
 pub mod refusal;
 pub mod service;

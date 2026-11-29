@@ -5,6 +5,8 @@ change settings or behavior.
 
 ## Unreleased
 
+- The owner can approve an individual viewer episode request, import a matching completed Sonarr download, and check when Plex can play it. Requests and Activity identify the episode, and the viewer can follow it in My Requests.
+
 - A fresh owner workspace opens guided setup automatically and remembers the current step across devices. Upgrades keep their usual landing page.
 - Owners can save, test, update or disconnect Plex from setup and Settings. The workspace uses the saved connection immediately and retains it across restarts. Deployment-managed connections show their source and remain read-only in the editor.
 - Home and Settings open management setup. Choose Singularr Native for the built-in library tools or Connected stack to configure existing services. Each path explains who performs acquisition, what works on a fresh installation, and which capabilities are planned.

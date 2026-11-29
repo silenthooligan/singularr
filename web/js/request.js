@@ -81,7 +81,7 @@
         }
         const base = portalPage(MQ.workspace?.portal?.url, path);
         if (!base) return { note: 'Set a valid Requests portal address in Settings → Portal to continue.' };
-        return { url: base + anchor, note: `Review ${subject} in HD in a new tab. Confirm there to record your request. Automatic fulfillment is planned. If prompted to sign in with Plex, return here and open the link again.` };
+        return { url: base + anchor, note: `Review ${subject} in HD in a new tab. Confirm there to record your request. ${show ? 'The owner can review the episode and track its availability in Plex.' : 'Automatic fulfillment is planned.'} If prompted to sign in with Plex, return here and open the link again.` };
       }
       /* The send button names the action and its scope. */
       const sendLabel = () => {

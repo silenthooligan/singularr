@@ -649,7 +649,7 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state
      FROM request_intents";
 
 /// Intents not picked up yet, oldest first.
@@ -685,17 +685,22 @@ pub async fn finish_intent(
 pub async fn list_intents(
     pool: &PgPool,
     state: Option<&str>,
+    episode_only: bool,
     paging: Paging,
 ) -> Result<(Vec<RequestIntent>, i64), sqlx::Error> {
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1)",
+        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND (NOT $2 OR episode_number IS NOT NULL)",
     )
-    .bind(state)
+    .bind(state).bind(episode_only)
     .fetch_one(pool)
     .await?;
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
-    qb.push(" WHERE (")
-        .push_bind(state.map(str::to_string))
+    if episode_only {
+        qb.push(" WHERE episode_number IS NOT NULL AND (");
+    } else {
+        qb.push(" WHERE (");
+    }
+    qb.push_bind(state.map(str::to_string))
         .push("::text IS NULL OR state = ")
         .push_bind(state.map(str::to_string))
         .push(") ORDER BY id DESC LIMIT ")
@@ -825,8 +830,8 @@ pub async fn face_episode_states(
     let rows = sqlx::query_as(
         "SELECT episode_number, CASE WHEN bool_or(held) THEN 'available' ELSE 'recorded' END
          FROM (SELECT episode_number, true AS held FROM face_episodes WHERE tmdb_id = $1 AND season_number = $2
-               UNION ALL SELECT episode_number, false FROM face_my_requests WHERE tmdb_id = $1 AND seasons = ARRAY[$2]
-                  AND source = 'intent' AND episode_number IS NOT NULL AND status IN ('new','shadow')
+               UNION ALL SELECT episode_number, status='available' FROM face_my_requests WHERE tmdb_id = $1 AND seasons = ARRAY[$2]
+                  AND source = 'intent' AND episode_number IS NOT NULL AND status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
                   AND gate IS DISTINCT FROM 'decline') e GROUP BY episode_number",
     ).bind(tmdb_id).bind(season).fetch_all(&mut *tx).await?;
     tx.commit().await?;

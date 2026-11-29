@@ -30,6 +30,8 @@ pub const KIND: &str = "plex";
 /// (`SINGULARR_PLEX_WEB_URL`).
 pub const WEB_APP: &str = "https://app.plex.tv/desktop";
 
+mod episode;
+
 /// The calls the adapter sends, the only GETs Plex is sent: the paths above, each with any
 /// query.
 pub fn calls() -> Calls {
@@ -42,6 +44,7 @@ pub fn calls() -> Calls {
         "/accounts",
         "/devices",
         "/library/metadata/{id}",
+        "/library/metadata/{id}/allLeaves",
         "/photo/:/transcode",
     ]
     .into_iter()
@@ -726,6 +729,14 @@ impl Plex {
 
 #[async_trait]
 impl MediaServer for Plex {
+    async fn holds_episode(
+        &self,
+        tmdb_id: i64,
+        season: i32,
+        episode: i32,
+    ) -> Result<bool, EngineError> {
+        self.available_episode(tmdb_id, season, episode).await
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -911,6 +922,96 @@ mod tests {
     fn fixture(name: &str) -> String {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    #[tokio::test]
+    async fn only_accessible_parts_of_the_exact_episode_prove_availability() {
+        use serde_json::json;
+        let target = json!({"type":"episode","ratingKey":"91","grandparentRatingKey":"90","parentIndex":1,"index":1});
+        let other = json!({"type":"episode","ratingKey":"92","grandparentRatingKey":"90","parentIndex":1,"index":2});
+        let other_show = json!({"type":"episode","ratingKey":"93","grandparentRatingKey":"99","parentIndex":1,"index":1});
+        let part =
+            json!({"exists":true,"accessible":1,"size":999,"key":"/library/parts/101/1/file.mkv"});
+        for (guid, leaves, parts, status, expected) in [
+            (
+                "tmdb://42",
+                json!([other, target, other_show]),
+                json!([part]),
+                200,
+                Some(true),
+            ),
+            (
+                "tmdb://42",
+                json!([other, other_show]),
+                json!([part]),
+                200,
+                Some(false),
+            ),
+            (
+                "tmdb://43",
+                json!([target]),
+                json!([part]),
+                200,
+                Some(false),
+            ),
+            (
+                "tmdb://42",
+                json!([target]),
+                json!([part,{"exists":true,"accessible":false}]),
+                200,
+                Some(false),
+            ),
+            ("tmdb://42", json!([target]), json!([]), 200, Some(false)),
+            (
+                "tmdb://42",
+                json!([target]),
+                json!([{"size":99,"key":"/library/parts/101/1/file.mkv"}]),
+                200,
+                None,
+            ),
+            ("tmdb://42", json!([target]), json!([part]), 401, None),
+        ] {
+            let recorded = Recorded::new();
+            let mut checked = target.clone();
+            checked["Media"] = json!([{"Part":parts}]);
+            for (path, code, body) in [
+                (
+                    "/library/sections",
+                    200,
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    200,
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":[{"id":guid}]}]}),
+                ),
+                (
+                    "/library/metadata/90/allLeaves",
+                    200,
+                    json!({"Metadata":leaves}),
+                ),
+                (
+                    "/library/metadata/91?checkFileAvailability=1",
+                    status,
+                    json!({"Metadata":[checked]}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    code,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            let held = plex(recorded.clone()).holds_episode(42, 1, 1).await;
+            assert_eq!(held.ok(), expected);
+            assert!(
+                recorded
+                    .urls_seen()
+                    .iter()
+                    .all(|url| !url.contains("/metadata/92") && !url.contains("/metadata/93"))
+            );
+        }
     }
 
     /// The adapter over recorded answers, held to the calls it declares.

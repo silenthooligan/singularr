@@ -422,6 +422,58 @@ pub fn import(
     }
 }
 
+/// Immutable native and catalog identity for an import attached to a viewer's exact intent.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct EpisodeTarget {
+    pub intent: i64,
+    pub tmdb: i64,
+    pub season: i32,
+    pub episode: i32,
+    pub series: i64,
+    pub native_episode: i64,
+}
+
+pub fn episode_import(
+    c: &super::episode::EpisodeCandidate,
+    target: &EpisodeTarget,
+    actor: &str,
+) -> NewAct {
+    let canonical = c.download_id.to_ascii_lowercase();
+    let mut act = import(
+        &c.manager,
+        &c.manager_name,
+        None,
+        DownloadRef {
+            hash: &c.download_id,
+            name: &c.display_name,
+        },
+        std::slice::from_ref(&c.file),
+        c.mode,
+        actor,
+    );
+    let identity = json!({"intent":target.intent,"download":canonical});
+    act.key = format!(
+        "episode:{}:{}",
+        target.intent,
+        crate::core::outbox::request_hash(&c.manager, IMPORT, &identity)
+    );
+    act.open_key = Some(format!("import:{}:{canonical}", c.manager));
+    act.subject = Some(("request_intent".into(), target.intent.to_string()));
+    act.ask = Some(json!({"target":target,"download":canonical,"file":c.file.path}));
+    act.request["episode_target"] = json!(target);
+    act
+}
+
+fn episode_target(act: &Act) -> Result<Option<EpisodeTarget>, String> {
+    act.request
+        .get("episode_target")
+        .map(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|_| "Invalid stored episode selection".to_string())
+        })
+        .transpose()
+}
+
 /// A removal of a download from its manager's queue and its download client. Its key comes from
 /// the caller.
 pub fn remove(
@@ -715,6 +767,20 @@ impl ManagerActs {
     /// The file of an import's own among the title's files, added since the send: its source
     /// was one of the import's files. A file that holds one of its episodes is its own too.
     async fn own_file(&self, act: &Act) -> Result<Option<String>, String> {
+        if let Some(scope) = episode_target(act)? {
+            let engine = self.manager(act)?;
+            return super::episode::imported(
+                engine.as_ref(),
+                scope.tmdb,
+                scope.season,
+                scope.episode,
+                scope.series,
+                scope.native_episode,
+                act.sent_at.unwrap_or(act.created_at),
+            )
+            .await
+            .map_err(|_| "Sonarr could not verify the imported episode".to_owned());
+        }
         let Some(title) = act.request.get("engine_title_id").and_then(Value::as_i64) else {
             return Ok(None);
         };
@@ -883,6 +949,40 @@ impl Deliver for ManagerActs {
         let Some(engine) = self.engines.arr(&act.integration) else {
             return no("Not configured", UNAVAILABLE);
         };
+        match episode_target(act) {
+            Err(_) => return no("Invalid stored episode selection", BROKEN),
+            Ok(None) => {}
+            Ok(Some(target)) => {
+                let hash = text(&act.request, &["download", "hash"]).unwrap_or_default();
+                let candidate = match super::episode::candidate(
+                    &self.engines,
+                    &act.integration,
+                    hash,
+                    target.tmdb,
+                    target.season,
+                    target.episode,
+                )
+                .await
+                {
+                    Ok(Some(candidate)) => candidate,
+                    Ok(None) => {
+                        return no("The download no longer matches this episode", NOT_OFFERED);
+                    }
+                    Err(_) => return no("Sonarr could not recheck the selected file", UNAVAILABLE),
+                };
+                if candidate.series_id != target.series
+                    || candidate.episode_id != target.native_episode
+                    || !candidate.download_id.eq_ignore_ascii_case(hash)
+                    || act.request["files"] != json!([file_json(&candidate.file)])
+                    || act.request["mode"] != json!(candidate.mode.as_str())
+                {
+                    return no("The selected file or its episode changed", NOT_OFFERED);
+                }
+                if !self.engines.access.allows(&act.integration, IMPORT) {
+                    return no("Read-only", ACCESS);
+                }
+            }
+        }
         let Some(call) = call_of(act) else {
             return no("The act names no call", BROKEN);
         };

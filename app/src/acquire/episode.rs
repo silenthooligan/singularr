@@ -1,0 +1,241 @@
+//! Prepare one queued Sonarr file, and verify one imported episode using native identities.
+
+use super::service::AcquireError;
+use crate::catalog::model::TitleKind;
+use crate::engines::service::EngineSet;
+use crate::engines::{
+    EngineError, ImportFile, ImportMode, LibraryEngine, ManagerEpisode, QueueEntry, arr,
+};
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpisodeCandidate {
+    pub manager: String,
+    pub manager_name: String,
+    pub download_id: String,
+    pub display_name: String,
+    pub series_id: i64,
+    pub episode_id: i64,
+    pub file: ImportFile,
+    pub mode: ImportMode,
+}
+
+fn unique_episode(
+    rows: &[ManagerEpisode],
+    series: i64,
+    season: i32,
+    episode: i32,
+) -> Option<&ManagerEpisode> {
+    let mut matching = rows
+        .iter()
+        .filter(|row| row.season == season && row.number == episode);
+    let row = matching.next()?;
+    (matching.next().is_none()
+        && row.series_id == Some(series)
+        && row.id > 0
+        && rows.iter().filter(|other| other.id == row.id).count() == 1)
+        .then_some(row)
+}
+
+fn exact_file(
+    offer: Vec<ImportFile>,
+    entry: &QueueEntry,
+    series: i64,
+    row: &ManagerEpisode,
+) -> Option<ImportFile> {
+    // A download-scoped offer must not identify another download or series. A separate
+    // neighboring file is fine; conflicting mappings of the very same path are not.
+    if offer.iter().any(|f| {
+        f.download_id
+            .as_deref()
+            .is_some_and(|id| id != entry.download_id_as_written)
+            || f.title_id.is_some_and(|id| id != series)
+    }) {
+        return None;
+    }
+    let mut mentions = offer.iter().filter(|f| f.episode_ids.contains(&row.id));
+    let file = mentions.next()?;
+    let name = file.path.rsplit(['/', '\\']).next()?;
+    if mentions.next().is_some()
+        || offer.iter().filter(|f| f.path == file.path).count() != 1
+        || file.title_id != Some(series)
+        || file.season != Some(row.season)
+        || file.episode_ids.as_slice() != [row.id]
+        || file.download_id.as_deref() != Some(entry.download_id_as_written.as_str())
+        || file.size.unwrap_or(0) <= 0
+        || !crate::catalog::scan::is_movie_file(name)
+        || !file.rejections.is_empty()
+        || file.quality.as_ref()?.get("quality")?.get("id")?.as_i64()? <= 0
+        || file
+            .release_type
+            .as_deref()
+            .is_some_and(|ty| ty != "singleEpisode")
+    {
+        return None;
+    }
+    Some(file.clone())
+}
+
+async fn on_manager(
+    engine: &dyn LibraryEngine,
+    tmdb: i64,
+    season: i32,
+    episode: i32,
+    wanted_download: Option<&str>,
+) -> Result<Vec<EpisodeCandidate>, EngineError> {
+    let mut found = Vec::new();
+    if tmdb <= 0 || season < 0 || episode <= 0 || engine.engine().kind != TitleKind::Show {
+        return Ok(found);
+    }
+    let ids = engine.series_for_tmdb(tmdb).await?;
+    let [series] = ids.as_slice() else {
+        return Ok(found);
+    };
+    let rows = engine.episodes(*series, Some(season)).await?;
+    let Some(row) = unique_episode(&rows, *series, season, episode) else {
+        return Ok(found);
+    };
+    if *series <= 0 || row.has_file || row.file_id.is_some() {
+        return Ok(found);
+    }
+    let entries = match wanted_download {
+        Some(id) => engine.queue_entries(id).await?,
+        None => engine.episode_queue().await?,
+    };
+    let mut by_download: BTreeMap<String, Vec<QueueEntry>> = BTreeMap::new();
+    for entry in entries {
+        by_download
+            .entry(entry.download_id.clone())
+            .or_default()
+            .push(entry);
+    }
+    for group in by_download.values() {
+        let [entry] = group.as_slice() else {
+            continue;
+        };
+        if entry.engine_title_id != Some(*series)
+            || entry.episode_id != Some(row.id)
+            || entry.status.as_deref() != Some("completed")
+            || entry.queue_id <= 0
+            || entry.download_id_as_written.is_empty()
+            || wanted_download.is_some_and(|id| id != entry.download_id_as_written)
+        {
+            continue;
+        }
+        let offer = engine.import_offer(&entry.download_id_as_written).await?;
+        if let Some(file) = exact_file(offer, entry, *series, row) {
+            found.push(EpisodeCandidate {
+                manager: engine.engine().id.clone(),
+                manager_name: engine.engine().id.clone(),
+                display_name: entry.title.clone(),
+                download_id: entry.download_id_as_written.clone(),
+                series_id: *series,
+                episode_id: row.id,
+                file,
+                mode: arr::import_mode(entry),
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn upstream(error: EngineError) -> AcquireError {
+    tracing::warn!(%error, "Sonarr could not verify an episode import");
+    AcquireError::Upstream("Sonarr could not verify the episode import.".into())
+}
+
+pub async fn candidates(
+    engines: &EngineSet,
+    tmdb_id: i64,
+    season: i32,
+    episode: i32,
+) -> Result<Vec<EpisodeCandidate>, AcquireError> {
+    let mut found = Vec::new();
+    for engine in &engines.arrs {
+        found.extend(
+            on_manager(engine.as_ref(), tmdb_id, season, episode, None)
+                .await
+                .map_err(upstream)?,
+        );
+    }
+    Ok(found)
+}
+
+pub async fn candidate(
+    engines: &EngineSet,
+    manager: &str,
+    download_id: &str,
+    tmdb_id: i64,
+    season: i32,
+    episode: i32,
+) -> Result<Option<EpisodeCandidate>, AcquireError> {
+    let Some(engine) = engines.arr(manager) else {
+        return Ok(None);
+    };
+    let mut found = on_manager(engine.as_ref(), tmdb_id, season, episode, Some(download_id))
+        .await
+        .map_err(upstream)?;
+    Ok(found.pop())
+}
+
+/// The newly added native file held by this exact episode. A name or a completed command
+/// cannot establish this result. A file shared with a neighbor does not qualify.
+pub async fn imported(
+    engine: &dyn LibraryEngine,
+    tmdb: i64,
+    season: i32,
+    episode: i32,
+    series: i64,
+    episode_id: i64,
+    since: DateTime<Utc>,
+) -> Result<Option<String>, EngineError> {
+    if tmdb <= 0
+        || series <= 0
+        || episode_id <= 0
+        || season < 0
+        || episode <= 0
+        || engine.engine().kind != TitleKind::Show
+        || engine.series_for_tmdb(tmdb).await? != [series]
+    {
+        return Ok(None);
+    }
+    let rows = engine.episodes(series, None).await?;
+    let Some(row) = unique_episode(&rows, series, season, episode) else {
+        return Ok(None);
+    };
+    let Some(file_id) = row
+        .file_id
+        .filter(|id| *id > 0 && row.id == episode_id && row.has_file)
+    else {
+        return Ok(None);
+    };
+    if rows.iter().filter(|r| r.file_id == Some(file_id)).count() != 1 {
+        return Ok(None);
+    }
+    let Some(records) = engine.file_records(series).await? else {
+        return Ok(None);
+    };
+    let mut files = records.iter().filter(|f| f["id"].as_i64() == Some(file_id));
+    let Some(file) = files.next() else {
+        return Ok(None);
+    };
+    let added = file["dateAdded"]
+        .as_str()
+        .and_then(|date| date.parse::<DateTime<Utc>>().ok());
+    if files.next().is_some()
+        || file["seriesId"].as_i64() != Some(series)
+        || file["seasonNumber"].as_i64() != Some(i64::from(season))
+        || added.is_none_or(|at| at < since)
+        || file["size"].as_i64().unwrap_or(0) <= 0
+    {
+        return Ok(None);
+    }
+    Ok(file["relativePath"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string))
+}

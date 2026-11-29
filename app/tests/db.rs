@@ -7896,6 +7896,8 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     for table in [
         "setup_state",
         "plex_connection",
+        "episode_fulfillments",
+        "episode_fulfillment_facts",
         "copies",
         "titles",
         "api_keys",

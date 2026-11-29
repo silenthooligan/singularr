@@ -259,6 +259,19 @@ pub async fn list(
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
+    list_scoped(pool, state, None, page, per_page).await
+}
+
+pub async fn list_scoped(
+    pool: &PgPool,
+    state: Option<&str>,
+    scope: Option<&str>,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> AppResult<Page<RequestIntent>> {
+    if scope.is_some_and(|word| word != "episode") {
+        return Err(AppError::bad_request("Use episode for the intent scope."));
+    }
     let state = state.map(str::trim).filter(|s| !s.is_empty());
     if let Some(s) = state
         && !STATES.contains(&s)
@@ -268,7 +281,7 @@ pub async fn list(
         )));
     }
     let paging = Paging::new(page, per_page);
-    let (items, total) = store::list_intents(pool, state, paging).await?;
+    let (items, total) = store::list_intents(pool, state, scope.is_some(), paging).await?;
     Ok(Page::new(items, paging, total))
 }
 
@@ -288,6 +301,7 @@ mod tests {
     fn intent(kind: &str, seasons: &[i32], user: i64) -> RequestIntent {
         RequestIntent {
             id: 7,
+            episode_state: None,
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
             seerr_user_id: user,

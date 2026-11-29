@@ -254,6 +254,7 @@ pub struct FoundRelease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerEpisode {
     pub id: i64,
+    pub series_id: Option<i64>,
     pub season: i32,
     pub number: i32,
     pub has_file: bool,
@@ -267,6 +268,8 @@ pub struct ManagerEpisode {
 pub struct QueueEntry {
     pub queue_id: i64,
     pub engine_title_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    pub status: Option<String>,
     /// Upper case.
     pub download_id: String,
     /// The download id as the manager wrote it. The manager's own lookups (the manual
@@ -491,6 +494,14 @@ pub trait LibraryEngine: Send + Sync {
     /// The queue entries of one download (a pack can be one per episode), read now. The
     /// id matches in any case.
     async fn queue_entries(&self, _download_id: &str) -> Result<Vec<QueueEntry>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// Live series ids matching this show's external TMDB identity.
+    async fn series_for_tmdb(&self, _tmdb_id: i64) -> Result<Vec<i64>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// Queue rows with episode and as-written download identities for exact import preparation.
+    async fn episode_queue(&self) -> Result<Vec<QueueEntry>, EngineError> {
         Ok(Vec::new())
     }
     /// What a manual import offers for one download: its files, each with the manager's
@@ -1104,6 +1115,19 @@ pub struct ItemLink {
 /// servers keep (a history of plays, the devices behind it) has a default of none.
 #[async_trait]
 pub trait MediaServer: Send + Sync {
+    /// True only when the exact episode of the specified show has accessible media.
+    async fn holds_episode(
+        &self,
+        _tmdb_id: i64,
+        _season: i32,
+        _episode: i32,
+    ) -> Result<bool, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.id().to_owned(),
+            what: "episode availability",
+            message: "This server does not offer an exact episode check.".into(),
+        })
+    }
     /// The integration id.
     fn id(&self) -> &str;
     /// The integration type: `plex`, `jellyfin`, `emby`.

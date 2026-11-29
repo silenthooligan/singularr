@@ -811,7 +811,13 @@ async fn request_title(
         )
         .await;
     }
-    see_other("/requests?asked=1", &[])
+    let destination = match (seasons.as_slice(), episode_number) {
+        ([season], Some(episode)) => {
+            format!("/requests?asked=1&show={tmdb_id}&season={season}&episode={episode}")
+        }
+        _ => "/requests?asked=1".to_owned(),
+    };
+    see_other(&destination, &[])
 }
 
 async fn movie_request(
@@ -879,13 +885,32 @@ async fn my_requests(
         Ok(items) => items,
         Err(e) => return failed(e, "the person's requests could not be read"),
     };
-    // Just asked: say what, in the person's words, and that nothing is sent yet.
-    let asked = q
-        .contains_key("asked")
-        .then(|| match html::requested(&items) {
-            Some(words) => format!("{words}. Test run: nothing is sent."),
-            None => "Recorded. Test run: nothing is sent.".to_string(),
-        });
+    let asked = q.contains_key("asked").then(|| {
+        let episode = || {
+            Some((
+                q.get("show")?.parse::<i64>().ok()?,
+                q.get("season")?.parse::<i32>().ok()?,
+                q.get("episode")?.parse::<i32>().ok()?,
+            ))
+        };
+        if let Some((show, season, ep)) = episode() {
+            return items
+                .iter()
+                .find(|r| {
+                    r.source == "intent"
+                        && r.kind == "show"
+                        && r.tmdb_id == Some(show)
+                        && r.seasons == [season]
+                        && r.episode_number == Some(ep)
+                })
+                .and_then(|r| html::requested(std::slice::from_ref(r)))
+                .map(|text| format!("{text}. Track its progress here."))
+                .unwrap_or_else(|| "Your episode requests appear below.".to_string());
+        }
+        html::requested(&items)
+            .map(|words| format!("{words}."))
+            .unwrap_or_else(|| "Request recorded.".to_string())
+    });
     let message = asked.as_deref();
     html_response(
         StatusCode::OK,

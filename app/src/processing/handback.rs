@@ -2104,6 +2104,7 @@ mod tests {
         let ids = Ids::of(&frame).unwrap();
         let ep = |id: i64, number: i32| ManagerEpisode {
             id,
+            series_id: None,
             season: 2,
             number,
             has_file: true,

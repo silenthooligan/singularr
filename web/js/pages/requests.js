@@ -11,9 +11,9 @@
 
   /* ------------------------------------------------------------ vocabulary */
   const WAIT = ['requested', 'pending'];
-  const MOVING = ['approved', 'missing', 'searching', 'downloading', 'importing', 'processing', 'attention', 'failed'];
+  const MOVING = ['approved', 'missing', 'searching', 'downloading', 'importing', 'awaitingPlex', 'processing', 'attention', 'failed'];
   const DONE = ['available', 'partial'];
-  const ORDER = ['requested', 'pending', 'attention', 'failed', 'missing', 'approved', 'searching', 'downloading', 'importing', 'processing', 'partial', 'available', 'declined'];
+  const ORDER = ['requested', 'pending', 'attention', 'failed', 'missing', 'approved', 'searching', 'downloading', 'importing', 'awaitingPlex', 'processing', 'partial', 'available', 'declined'];
   const VIEWS = [
     { id: 'all', label: 'All', test: () => true },
     { id: 'waiting', label: 'Pending', tone: 'warn', word: 'pending', test: r => WAIT.includes(r.status) },
@@ -79,6 +79,7 @@
   let queueById = new Map();
   let queueKnown = false;
   let rows = [];
+  let inbox = null;
   /* Title records of requested shows (episodes and their states), and the file of requested movies. */
   const records = new Map();
   const files = new Map();
@@ -148,7 +149,7 @@
   function loadShowRecords(list) {
     for (const r of list) {
       const id = r.title?.id;
-      if (!id || records.has(id) || r.episodes) continue;
+      if (!id || records.has(id) || r.episodes || r.intentId) continue;
       records.set(id, null);
       const done = rec => {
         records.set(id, rec || false);
@@ -191,13 +192,14 @@
       if (!localCache.has(x.id)) localCache.set(x.id, { rules: [], ...x, local: true });
       return localCache.get(x.id);
     });
-    return [...local, ...(data.requests || [])].filter(r => r && r.title && r.title.id);
+    return [...local, ...(inbox?.rows.values() || []), ...(data.requests || [])].filter(r => r && r.title && r.title.id);
   }
 
   /* ----------------------------------------------------------- cell pieces */
   /** A person's name opens their drawer on the People tab; a rule leads to the request rules. */
   function who(by) {
     if (!by?.name) return '';
+    if (!by.id) return html`<span class="rq-user">${by.name}</span>`;
     if (isRule(by)) return html`<a class="rq-user" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('wand', 'mq-icon--sm')}<span>${by.name}</span></a>`;
     return html`<a class="rq-user" href="#tab=people&who=${encodeURIComponent(by.id || '')}">${MQ.user(by)}</a>`;
   }
@@ -226,6 +228,7 @@
     return html`<span class="mq-cell-two rq-what"><b>${a.text}</b>${count ? html`<small>${count}</small>` : ''}</span>`;
   }
   function progressCell(r) {
+    if (r.intentId) return r.status === 'available' ? html`<span>Verified in Plex</span>` : html`<span class="faint">Unverified</span>`;
     if (r.status === 'declined') return '';
     const p = episodeProgress(r);
     if (!p) return records.get(r.title.id) === null ? html`<span class="mq-skeleton rq-wait-bar"></span>` : '';
@@ -242,18 +245,20 @@
       : MQ.act('Decline', { icon: 'x', needs: 'requests' });
     return html`<span class="rq-acts">${approve}${decline}</span>`;
   }
-  const rowEnd = r => (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
+  const rowEnd = r => r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
 
   /* --------------------------------------------------------------- columns */
   function columns(kind) {
     const titleSub = r => (r.note && ['attention', 'failed', 'requested'].includes(r.status) ? { note: r.note, noteTone: r.status === 'requested' ? 'warn' : '' } : {});
     const cols = [
-      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, width: kind === 'show' ? '25%' : '28%', value: r => r.title.title, render: r => MQ.titleCell(r.title, r.local ? 'Made in this browser' : '', titleSub(r)) },
-      kind === 'show' && { key: 'what', label: 'Request', m: 'sub', live: true, value: r => askedWords(r.what).text, sortValue: r => episodeProgress(r)?.asked ?? 0, render: askedCell },
+      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, width: kind === 'show' ? '25%' : '28%', value: r => r.title.title, render: r => r.intentId
+        ? html`<span class="mq-cell-two"><a href="${MQ.to('requests', null, {kind:'show', id:r.id})}" data-episode-open="${r.id}">${r.title.title}</a><small>Viewer request · ${r.code}</small></span>`
+        : MQ.titleCell(r.title, r.local ? 'Made in this browser' : '', titleSub(r)) },
+      kind === 'show' && { key: 'what', label: 'Request', m: 'sub', live: true, value: r => askedWords(r.what).text, sortValue: r => episodeProgress(r)?.asked ?? 0, render: r => r.intentId ? html`<span class="mq-cell-two"><b>${r.code}</b><small>Single episode</small></span>` : askedCell(r) },
       { key: 'by', label: 'Requested by', cls: 'hide-md', value: r => r.by?.name || '', render: r => who(r.by) },
       { key: 'at', label: 'Date', type: 'rel', cls: 'c-dim' },
-      { key: 'target', label: 'Target', align: 'center', width: '64px', value: r => r.target || 'HD', render: target },
-      { key: 'status', label: 'Status', live: true, value: r => MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => where(r, kind === 'movie') },
+      { key: 'target', label: 'Target', align: 'center', width: '64px', value: r => r.intentId ? '' : r.target || 'HD', render: r => r.intentId ? html`<span class="faint">—</span>` : target(r) },
+      { key: 'status', label: 'Status', live: true, value: r => r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
       kind === 'movie' && { key: 'file', label: 'Release or file', live: true, cls: 'hide-lg', sort: false, render: fileCell },
       kind === 'show' && { key: 'progress', label: 'In the library', type: 'progress', width: '160px', live: true, m: 'sub', value: r => { const p = episodeProgress(r); return p && p.asked ? p.have / p.asked : null; }, render: progressCell, tip: 'Episodes available of requested' },
       { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: rowEnd },
@@ -289,6 +294,7 @@
   }
   function personBlock(r) {
     const by = r.by || {};
+    if (!by.id) return html`<span class="rq-user">${by.name}</span>`;
     if (isRule(by)) return html`<p>${who(by)}</p>`;
     const p = personOf(by);
     const q = quotaOf(p);
@@ -406,7 +412,7 @@
     const pick = () => {
       const s = st();
       const words = s.q.toLowerCase().split(/\s+/).filter(Boolean);
-      const text = r => `${r.title.title} ${r.title.year || ''} ${r.by?.name || ''} ${askedWords(r.what).text} ${MQ.state(r.status).label} ${r.target || ''}`.toLowerCase();
+      const text = r => `${r.code || ''} ${r.intentId ? MQ.episodes.label(r.status) : ''} ${r.title.title} ${r.title.year || ''} ${r.by?.name || ''} ${askedWords(r.what).text} ${MQ.state(r.status).label} ${r.target || ''}`.toLowerCase();
       const base = rows.filter(r => (!words.length || words.every(w => text(r).includes(w))) && (!s.by || r.by?.id === s.by));
       const inKind = s.kind === 'all' ? base : base.filter(r => kindOf(r) === s.kind);
 
@@ -439,6 +445,7 @@
     };
 
     view.onclick = e => {
+      const native = e.target.closest('[data-episode-open]'); if (native) { e.preventDefault(); MQ.hash.set({ id: native.dataset.episodeOpen }); return; }
       const v = e.target.closest('[data-rqview]');
       if (v) { MQ.hash.set({ view: v.dataset.rqview === 'all' ? null : v.dataset.rqview }); return; }
       const only = e.target.closest('[data-only]');
@@ -491,6 +498,19 @@
     if (!id) { if (openId) MQ.drawer.current?.close(); return; }
     if (openId === id || MQ.hash.get('tab') === 'people') return;
     const r = rows.find(x => x.id === id);
+    const native = /^episode-([1-9]\d*)$/.exec(id);
+    if (native && MQ.episodes.enabled() && Number.isSafeInteger(Number(native[1]))) {
+      openId = id;
+      MQ.episodes.open(Number(native[1]), r, update => {
+        const row = inbox?.rows.get(id);
+        if (row) { if (row.status !== update.state) { row.status = update.state; drawRequests.pick?.(); } }
+      }, () => {
+        if (openId === id) { openId = null; if (MQ.hash.get('id') === id) MQ.hash.set({id: null}); }
+        MQ.table.unmark();
+        if (document.activeElement === document.body) document.querySelector('a[data-episode-open="' + id + '"]')?.focus();
+      });
+      return;
+    }
     if (!r) return;
     openRequest(r);
     setTimeout(() => document.querySelectorAll('tr[data-id]').forEach(tr => (tr.dataset.id === id ? (tr.dataset.open = '1') : tr.removeAttribute('data-open'))), 0);
@@ -546,24 +566,32 @@
       roles = new Map((dir?.roles || data.roles || []).map(x => [x.id, x.label]));
       queueById = new Map((act?.queue || []).map(q => [q.id, q]));
       queueKnown = !!act;
+      if (MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
+        rows = allRows(); drawRequests.pick?.(); checkId();
+        inbox.controls($('[data-intake-pages]', root));
+        tabs?.setCount('requests', rows.length);
+        const head = $('.mq-head-meta', root);
+        if (head) head.textContent = summary();
+      });
+      const summary = () => MQ.plural(rows.filter(isWait).length, 'pending request') + ', ' + rows.filter(r => MOVING.includes(r.status)).length + ' in progress';
+      let tabs = null;
       rows = allRows();
-      const waiting = rows.filter(isWait).length;
-      const moving = rows.filter(r => MOVING.includes(r.status)).length;
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: 'Requests',
-        meta: rows.length ? `${fmt.num(waiting)} pending, ${fmt.num(moving)} in progress` : '',
+        meta: inbox || rows.length ? summary() : '',
         actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}Request rules</a>`,
-      })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div></div>`);
+      })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div><div class="ep-pages" data-intake-pages></div></div>`);
       const view = $('#view', root);
       const q = $('#q', root);
       q.value = MQ.hash.get('q', '');
       q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
 
       let tab = null;
-      MQ.tabs.mount($('#tabs', root), [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: people.length }], next => {
+      tabs = MQ.tabs.mount($('#tabs', root), [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: people.length }], next => {
         MQ.drawer.current?.close();
         tab = next;
+        $('[data-intake-pages]', root).hidden = next === 'people' || kindNow() === 'movie';
         $('#qbox', root).hidden = next === 'people';
         $('#kind', root).hidden = next === 'people';
         /* The sidebar marks one place: a kind belongs to the requests tab, people to their own. */
@@ -572,6 +600,7 @@
       });
       addEventListener('mq:hash', () => {
         if (tab === 'requests') {
+          $('[data-intake-pages]', root).hidden = kindNow() === 'movie';
           if (document.activeElement !== q) q.value = MQ.hash.get('q', '');
           /* The kind decides which blocks exist and how many rows each shows, so a change of kind draws the view again. */
           if (kindNow() !== drawRequests.kind) drawRequests(view, $('#kind', root));
@@ -580,6 +609,7 @@
         }
         checkWho();
       });
+      inbox?.more();
     },
   });
 })();
