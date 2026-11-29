@@ -444,6 +444,31 @@ fn rating_url(raw: &serde_json::Value, host: &str, prefix: &str) -> Option<Strin
     .then(|| format!("https://{host}{prefix}{slug}"))
 }
 
+// A proxy or provider may return HTTP 200 for an error envelope. Keep this out of the
+// negative cache, including an explicit error for one publisher in a combined response.
+fn rating_error(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let reported = |error: &Value| match error {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::Bool(true) => true,
+    };
+    value.get("error").is_some_and(reported)
+        || value.get("errors").is_some_and(reported)
+        || value.get("success").and_then(Value::as_bool) == Some(false)
+        || ["status", "statusCode"]
+            .iter()
+            .filter_map(|key| value.get(*key).and_then(Value::as_u64))
+            .any(|code| code >= 400)
+        || matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("error" | "failed")
+        )
+}
+
 fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSource> {
     let mut readings = Vec::new();
     let (rt, prefix) = match kind {
@@ -523,7 +548,21 @@ impl RequestSite for Seerr {
         }
         expect_ok(&self.url(&path), &res)?;
         let raw: serde_json::Map<String, serde_json::Value> = self.decode("ratings", &res.body)?;
-        Ok(native_ratings(kind, &serde_json::Value::Object(raw)))
+        let answer = serde_json::Value::Object(raw);
+        if rating_error(&answer)
+            || (kind == TitleKind::Movie
+                && ["rt", "imdb"]
+                    .iter()
+                    .filter_map(|key| answer.get(*key))
+                    .any(rating_error))
+        {
+            return Err(EngineError::Decode {
+                engine: self.id.clone(),
+                what: "ratings",
+                message: "the provider reported an error".into(),
+            });
+        }
+        Ok(native_ratings(kind, &answer))
     }
 
     fn id(&self) -> &str {
@@ -924,6 +963,42 @@ mod tests {
         );
         assert!(site.ratings(TitleKind::Movie, 41).await.unwrap().is_empty());
         assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
+    }
+
+    #[tokio::test]
+    async fn ratings_distinguish_reported_errors_empty_publishers_and_zero_scores() {
+        let recorded = Recorded::new();
+        let site = seerr(recorded.clone());
+        for body in [
+            r#"{"error":"temporary provider failure"}"#,
+            r#"{"errors":[{"message":"temporarily unavailable"}]}"#,
+            r#"{"rt":{"criticsScore":54},"imdb":{"success":false}}"#,
+            r#"{"statusCode":503,"message":"provider unavailable"}"#,
+            r#"{"status":"error","message":"provider unavailable"}"#,
+        ] {
+            recorded.answer_once(Method::Get, "/movie/42/ratingscombined", 200, body, &[]);
+            assert!(matches!(
+                site.ratings(TitleKind::Movie, 42).await,
+                Err(EngineError::Decode { .. })
+            ));
+        }
+        for body in ["{}", r#"{"rt":{},"imdb":null}"#] {
+            recorded.answer_once(Method::Get, "/movie/42/ratingscombined", 200, body, &[]);
+            assert!(site.ratings(TitleKind::Movie, 42).await.unwrap().is_empty());
+        }
+        recorded.answer_once(
+            Method::Get,
+            "/tv/42/ratings",
+            200,
+            r#"{"error":null,"errors":[],"audienceScore":0}"#,
+            &[],
+        );
+        let scores = site.ratings(TitleKind::Show, 42).await.unwrap();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(
+            (scores[0].source.as_str(), scores[0].score),
+            ("rtAudience", 0.0)
+        );
     }
 
     #[test]

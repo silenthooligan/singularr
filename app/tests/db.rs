@@ -9655,15 +9655,23 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
         && r.via == "plex"
         && r.score == 8.3
         && r.url.as_deref() == Some("https://www.imdb.com/title/tt1234567")));
-    sqlx::query("UPDATE request_rating_sets SET retry_at=now() WHERE kind='movie'")
-        .execute(&t.pool)
-        .await
-        .unwrap();
-    recorded.answer(Method::Get, "/movie/42/ratingscombined", 503, "{}");
-    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
-        .await
-        .unwrap();
-    assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
+    for (status, body) in [
+        (503, "{}"),
+        (200, r#"{"error":"temporary provider failure"}"#),
+    ] {
+        sqlx::query("UPDATE request_rating_sets SET retry_at=now() WHERE kind='movie'")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        recorded.answer_once(Method::Get, "/movie/42/ratingscombined", status, body, &[]);
+        ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
+            .await
+            .unwrap();
+        assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
+        let retry_soon: bool = sqlx::query_scalar("SELECT retry_at BETWEEN now() AND now()+interval '5 minutes' FROM request_rating_sets WHERE connector='seerr' AND kind='movie' AND tmdb_id=42")
+            .fetch_one(&t.pool).await.unwrap();
+        assert!(retry_soon);
+    }
     t.drop_db().await;
 }
 
