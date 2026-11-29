@@ -84,7 +84,7 @@ def check(image):
         docker("run", "-d", "--name", td, "--network", name, "-v", vol + ":/stock",
                "--cpus", "2", "--memory", "3g", "-e", "internalNode=true", "-e", "nodeName=fixture",
                "-e", "serverIP=127.0.0.1", "-e", "serverPort=8266", "-e", "webUIPort=8265",
-               "-e", "inContainer=true", "-e", "ffmpegVersion=7", "-e", "openBrowser=false", "-e", "auth=false",
+               "-e", "inContainer=true", "-e", "openBrowser=false", "-e", "auth=false",
                "-e", "transcodecpuWorkers=1", "-e", "transcodegpuWorkers=0",
                "-e", "healthcheckcpuWorkers=0", "-e", "healthcheckgpuWorkers=0", TDARR)
         wait("Tdarr server", lambda: json.loads(inside("curl", "-fsS", "http://127.0.0.1:8266/api/v2/status")).get("version") == "3.10.00")
