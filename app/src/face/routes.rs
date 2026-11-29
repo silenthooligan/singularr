@@ -578,9 +578,9 @@ async fn episode_provider_ids(
     season: i32,
     episode: i32,
     posted: Option<i64>,
-) -> Result<(i64, Option<i64>), Response> {
+) -> Result<(i64, Option<i64>), (StatusCode, String)> {
     let unavailable = || {
-        html_response(
+        (
             StatusCode::BAD_GATEWAY,
             html::message(
                 None,
@@ -590,7 +590,7 @@ async fn episode_provider_ids(
         )
     };
     let changed = || {
-        html_response(
+        (
             StatusCode::CONFLICT,
             html::public_page(
                 "Episode details changed",
@@ -606,7 +606,7 @@ async fn episode_provider_ids(
         .ok_or_else(changed)?;
     let mut matches = listed.episodes.iter().filter(|e| e.number == episode);
     let Some(item) = matches.next() else {
-        return Err(html_response(
+        return Err((
             StatusCode::BAD_REQUEST,
             html::message(
                 None,
@@ -808,7 +808,7 @@ async fn request_title(
             provider_ids = match episode_provider_ids(state, tmdb_id, season, episode, posted).await
             {
                 Ok(ids) => Some(ids),
-                Err(response) => return response,
+                Err((status, body)) => return html_response(status, body),
             };
             match requests_store::face_episode_states(&state.pool, &token, tmdb_id, season).await {
                 Ok(rows) => match rows

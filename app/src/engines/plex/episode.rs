@@ -122,7 +122,6 @@ impl Plex {
         let libraries = self.get("sections", "/library/sections").await?;
         let mut incomplete = false;
         let mut unidentified_show = false;
-        let mut matched_show = false;
         for library in rows(self, &libraries, "Directory")?
             .iter()
             .filter(|s| s["type"] == "show")
@@ -147,7 +146,6 @@ impl Plex {
                     unidentified_show = true;
                     continue;
                 }
-                matched_show = true;
                 let path = format!("/library/metadata/{show}/allLeaves?includeGuids=1");
                 let requested_order = Some((i64::from(season), i64::from(episode)));
                 let episodes = self
@@ -239,7 +237,7 @@ impl Plex {
                 }
             }
         }
-        if incomplete || (unidentified_show && !matched_show) {
+        if incomplete || unidentified_show {
             Err(self.incomplete())
         } else {
             Ok(false)
