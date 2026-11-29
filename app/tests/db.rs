@@ -7250,8 +7250,8 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
         .unwrap();
     sqlx::query(
         "INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,
-        season_number,episode_numbers,relative_path,release_name,name_source)
-        VALUES ($1,'plex','sonarr',8123,8123,1,'{1}','episode.mkv','fixture','scene')",
+        season_number,episode_numbers,relative_path,release_name,name_source,parsed,held)
+        VALUES ($1,'plex','sonarr',8123,8123,1,'{1}','episode.mkv','fixture','scene','{}','{}')",
     )
     .bind(tid)
     .execute(&t.pool)
