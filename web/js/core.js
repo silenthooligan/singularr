@@ -252,9 +252,9 @@
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
-  MQ.send = async (method, path, body) => {
+  MQ.send = async (method, path, body, signal) => {
     try {
-      const r = await fetch('/api/v1' + path, { method, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const r = await fetch('/api/v1' + path, { method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -611,7 +611,7 @@
       (stops[e.shiftKey ? stops.length - 1 : 0] || layer.node).focus();
     }
   });
-  function overlay(node, { scrim = true, onClose } = {}) {
+  function overlay(node, { scrim = true, onClose, canClose } = {}) {
     const s = scrim ? MQ.el('<div class="mq-scrim"></div>') : null;
     if (s) doc.body.append(s);
     doc.body.append(node);
@@ -626,6 +626,7 @@
     node.tabIndex = -1;
     refreshModal();
     const close = () => {
+      if (canClose && !canClose()) return;
       const index = modalLayers.indexOf(layer);
       if (index < 0) return;
       const wasTop = index === modalLayers.length - 1;
@@ -662,7 +663,7 @@
     const el = MQ.el(html`<div class="mq-dialog${opts.wide ? ' mq-dialog--wide' : ''}" role="dialog" aria-modal="true" aria-label="${opts.title}">
       <header class="mq-dialog-head"><h2>${opts.title}</h2><button class="mq-btn mq-btn--ghost mq-btn--icon" data-close aria-label="Close">${icon('x')}</button></header>
       <div class="mq-dialog-body">${opts.body || ''}</div>${opts.foot ? html`<footer class="mq-dialog-foot">${opts.foot}</footer>` : ''}</div>`);
-    return { el, close: overlay(el, { onClose: opts.onClose }) };
+    return { el, close: overlay(el, { onClose: opts.onClose, canClose: opts.canClose }) };
   };
   /** A menu under a button. items: [{label, icon, hint, href, tone, disabled, onClick}] | '-' | {heading}; or markup. Returns {el, close}. */
   MQ.menu = (anchor, items, opts = {}) => {
