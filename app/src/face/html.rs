@@ -55,6 +55,8 @@ pub struct Shell<'a> {
 pub fn state_label(state: &str) -> &'static str {
     match state {
         "available" => "Available",
+        "partial" => "Partially available",
+        "recorded" => "Recorded",
         "processing" => "Processing",
         "requested" => "Requested",
         _ => "",
@@ -168,17 +170,23 @@ pub fn signin_shared(public_url: &str) -> String {
 
 /// What a person just asked for, as the confirmation says it: "You requested Severance, season
 /// 2". `None` without an intent to name.
+fn request_scope(r: &FaceMyRequest) -> String {
+    if let ([season], Some(episode)) = (r.seasons.as_slice(), r.episode_number) {
+        format!(", S{season:02}E{episode:02}")
+    } else if r.kind == "show" && !r.seasons.is_empty() {
+        format!(", {}", seasons_text(&r.seasons))
+    } else {
+        String::new()
+    }
+}
+
 pub fn requested(items: &[FaceMyRequest]) -> Option<String> {
     let r = items
         .iter()
         .filter(|r| r.source == "intent")
         .max_by_key(|r| (r.asked_at, r.id))?;
     let name = r.title.as_deref().unwrap_or("a title");
-    let scope = if r.kind == "show" && !r.seasons.is_empty() {
-        format!(", {}", seasons_text(&r.seasons))
-    } else {
-        String::new()
-    };
+    let scope = request_scope(r);
     let quality = if r.is_4k { " in 4K" } else { "" };
     Some(format!("You requested {name}{scope}{quality}"))
 }
@@ -333,7 +341,10 @@ pub fn title(
         .unwrap_or_default();
     let action = format!("{}/request", title_href(kind, t.tmdb_id));
     let request = if is_show {
-        let open: Vec<&SeasonRow<'_>> = seasons.iter().filter(|s| s.state.is_none()).collect();
+        let open: Vec<&SeasonRow<'_>> = seasons
+            .iter()
+            .filter(|s| matches!(s.state, None | Some("partial")))
+            .collect();
         let rows: String = seasons
             .iter()
             .map(|s| {
@@ -346,16 +357,16 @@ pub fn title(
                 } else {
                     String::new()
                 };
-                let input = if s.state.is_none() {
+                let input = if matches!(s.state, None | Some("partial")) {
                     format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}">"#, s.number, s.number)
                 } else {
                     format!(r#"<input type="checkbox" disabled id="season-{}">"#, s.number)
                 };
                 format!(
-                    r#"<label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label>"#,
+                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}" aria-label="Choose an episode in season {}">Choose an episode</a></div>"#,
                     s.number,
                     esc(&name),
-                    state_badge(s.state)
+                    state_badge(s.state), title_href("show", t.tmdb_id), s.number, s.number
                 )
             })
             .collect();
@@ -368,7 +379,9 @@ pub fn title(
         if seasons.is_empty() {
             r#"<p class="rq-facts">No seasons listed</p>"#.to_string()
         } else if open.is_empty() {
-            r#"<p class="rq-facts">All seasons available or requested</p>"#.to_string()
+            format!(
+                r#"<div class="rq-seasons">{rows}</div><p class="rq-facts">All seasons available or requested</p>"#
+            )
         } else {
             // The button names the action and its scope: the one season open, or the ones picked.
             let (rows, button) = if open.len() == 1 {
@@ -409,6 +422,46 @@ pub fn title(
     page(shell, &t.title, &main)
 }
 
+pub fn episode_picker(
+    shell: &Shell<'_>,
+    tmdb: i64,
+    season: &crate::metadata::record::SeasonRecord,
+    states: &std::collections::HashMap<i32, String>,
+    season_state: Option<&str>,
+) -> String {
+    let back = title_href("show", tmdb);
+    let number = season.number;
+    let mut main = format!(
+        r#"<a href="{back}">Back to show</a><h1>Season {number} episodes</h1><ul class="rq-list">"#
+    );
+    for ep in &season.episodes {
+        if ep.number < 1 {
+            continue;
+        }
+        let n = ep.number;
+        let title = ep.title.as_deref().map(esc).unwrap_or_default();
+        let state = states
+            .get(&n)
+            .map(String::as_str)
+            .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
+        let action = match state {
+            Some(s) => state_badge(Some(s)),
+            None => format!(
+                r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><button class="rq-button" name="episode" value="{n}" aria-label="Request S{number:02}E{n:02}">Request episode</button></form>"#
+            ),
+        };
+        main.push_str(&format!(
+            r#"<li><span><strong>S{number:02}E{n:02}</strong> {title}</span>{action}</li>"#
+        ));
+    }
+    main.push_str("</ul>");
+    if season.episodes.is_empty() {
+        main.push_str("<p>No episodes listed.</p>");
+    }
+    main.push_str(TEST_RUN);
+    page(shell, &format!("Season {number} episodes"), &main)
+}
+
 /// The words of one of the person's requests.
 fn request_status(r: &FaceMyRequest) -> String {
     match (r.source.as_str(), r.status.as_str()) {
@@ -443,11 +496,7 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
         for r in items {
             let name = r.title.clone().unwrap_or_else(|| "A title".to_string());
             let year = r.year.map(|y| format!(" ({y})")).unwrap_or_default();
-            let seasons = if r.kind == "show" && !r.seasons.is_empty() {
-                format!(", {}", seasons_text(&r.seasons))
-            } else {
-                String::new()
-            };
+            let seasons = request_scope(r);
             let quality = if r.is_4k { ", 4K" } else { "" };
             let link = match r.tmdb_id {
                 Some(id) => format!(
@@ -613,6 +662,29 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_season_offers_only_the_missing_episodes() {
+        let person = person(false);
+        let shell = Shell {
+            person: &person,
+            owner_url: None,
+            here: Here::Title,
+        };
+        let season = crate::metadata::records::season_record(
+            42,
+            &serde_json::json!({
+                "season_number": 1, "episodes": [
+                    {"episode_number": 1, "name": "First"}, {"episode_number": 3, "name": "<Third>"}
+                ]
+            }),
+        );
+        let held = [(1, "available".to_string())].into_iter().collect();
+        let page = episode_picker(&shell, 42, &season, &held, Some("partial"));
+        assert!(page.contains("Request S01E03") && page.contains("&lt;Third&gt;"));
+        assert!(!page.contains("Request S01E01") && !page.contains("S01E02"));
+        assert!(page.contains("Available") && page.contains("Test run"));
+    }
+
+    #[test]
     fn a_request_is_confirmed_in_the_person_s_words() {
         let ask = |id, kind: &str, seasons: Vec<i32>, minutes: i64| FaceMyRequest {
             source: "intent".to_string(),
@@ -620,6 +692,7 @@ mod tests {
             kind: kind.to_string(),
             tmdb_id: Some(42),
             seasons,
+            episode_number: None,
             title: Some("Signal Coast".to_string()),
             year: Some(2026),
             asked_at: Utc::now() - chrono::Duration::minutes(minutes),
@@ -631,6 +704,12 @@ mod tests {
         };
         assert_eq!(requested(&[]), None);
         let older = ask(1, "movie", vec![], 30);
+        let mut episode = ask(2, "show", vec![1], 0);
+        episode.episode_number = Some(2);
+        assert_eq!(
+            requested(&[episode]).as_deref(),
+            Some("You requested Signal Coast, S01E02")
+        );
         let newest = ask(2, "show", vec![2], 1);
         assert_eq!(
             requested(&[older.clone(), newest]).as_deref(),

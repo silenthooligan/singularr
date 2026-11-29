@@ -97,6 +97,7 @@ pub fn router(state: FaceState) -> Router {
         .route("/search", get(search))
         .route("/movie/{tmdb}", get(movie_page))
         .route("/show/{tmdb}", get(show_page))
+        .route("/show/{tmdb}/season/{season}", get(episode_page))
         .route("/movie/{tmdb}/request", post(movie_request))
         .route("/show/{tmdb}/request", post(show_request))
         .route("/requests", get(my_requests))
@@ -401,11 +402,10 @@ async fn title_page(
     let marks = states(state, &[tmdb_id]).await;
     let title_state = marks.get(&(kind.as_str().to_string(), tmdb_id)).cloned();
     let season_states: HashMap<i32, String> = if kind == TitleKind::Show {
-        requests_store::face_seasons(&state.pool, tmdb_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+        match requests_store::face_seasons(&state.pool, tmdb_id).await {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => return failed(e, "the season availability could not be read"),
+        }
     } else {
         HashMap::new()
     };
@@ -448,6 +448,67 @@ async fn show_page(
     title_page(&state, &headers, TitleKind::Show, tmdb, None).await
 }
 
+async fn season_metadata(
+    state: &FaceState,
+    tmdb: i64,
+    season: i32,
+) -> Result<Option<crate::metadata::record::SeasonRecord>, crate::metadata::MetadataError> {
+    use crate::metadata::records::{season_path, season_record};
+    if tmdb < 1 || season < 1 {
+        return Ok(None);
+    }
+    let raw = state.tmdb.get_json(&season_path(tmdb, season)).await?;
+    Ok(raw
+        .filter(|r| r["season_number"].as_i64() == Some(i64::from(season)))
+        .map(|r| season_record(tmdb, &r)))
+}
+
+async fn episode_page(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    Path((tmdb, number)): Path<(i64, i32)>,
+) -> Response {
+    let (me, token) = signed_in!(state, headers);
+    let rules = rules(&state).await;
+    let shell = shell(&me, rules.as_ref(), Here::Title);
+    let season = match season_metadata(&state, tmdb, number).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return html_response(
+                StatusCode::NOT_FOUND,
+                html::message(Some(&shell), "Not found", "Season not found."),
+            );
+        }
+        Err(_) => {
+            return html_response(
+                StatusCode::BAD_GATEWAY,
+                html::message(
+                    Some(&shell),
+                    "Episodes unavailable",
+                    "Try again in a moment.",
+                ),
+            );
+        }
+    };
+    let episodes =
+        match requests_store::face_episode_states(&state.pool, &token, tmdb, number).await {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => return failed(e, "the episode availability could not be read"),
+        };
+    let seasons = match requests_store::face_seasons(&state.pool, tmdb).await {
+        Ok(rows) => rows,
+        Err(e) => return failed(e, "the season availability could not be read"),
+    };
+    let mark = seasons
+        .iter()
+        .find(|(n, _)| *n == number)
+        .map(|(_, s)| s.as_str());
+    html_response(
+        StatusCode::OK,
+        html::episode_picker(&shell, tmdb, &season, &episodes, mark),
+    )
+}
+
 /// A request for a title: checked, then recorded as an intent. HD only.
 async fn request_title(
     state: &FaceState,
@@ -465,6 +526,19 @@ async fn request_title(
     }
     let pairs = form_pairs(body);
     let query = form_pairs(raw_query.unwrap_or(""));
+    if query
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), "episode" | "seasons"))
+    {
+        return html_response(
+            StatusCode::BAD_REQUEST,
+            html::message(
+                None,
+                "Invalid scope",
+                "Choose the season or episode in the request form.",
+            ),
+        );
+    }
     if pairs
         .iter()
         .chain(query.iter())
@@ -476,6 +550,28 @@ async fn request_title(
         );
     }
     let (me, token) = signed_in!(state, headers);
+    let mut episodes = pairs.iter().filter(|(k, _)| k == "episode");
+    let episode_number = match episodes.next() {
+        None => None,
+        Some((_, value)) => {
+            let number = value.parse::<i32>().ok().filter(|n| *n > 0);
+            if kind != TitleKind::Show
+                || number.is_none()
+                || episodes.next().is_some()
+                || pairs.iter().filter(|(k, _)| k == "seasons").count() != 1
+            {
+                return html_response(
+                    StatusCode::BAD_REQUEST,
+                    html::message(
+                        None,
+                        "Invalid episode",
+                        "Choose one season and one episode.",
+                    ),
+                );
+            }
+            number
+        }
+    };
     let t = match state.tmdb.details(kind, tmdb_id).await {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -501,16 +597,23 @@ async fn request_title(
     let mut seasons: Vec<i32> = Vec::new();
     if kind == TitleKind::Show {
         let listed: Vec<i32> = t.seasons.iter().map(|s| s.number).collect();
-        let taken: HashMap<i32, String> = requests_store::face_seasons(&state.pool, tmdb_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let taken: HashMap<i32, String> =
+            match requests_store::face_seasons(&state.pool, tmdb_id).await {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(e) => return failed(e, "the season availability could not be read"),
+            };
         seasons = pairs
             .iter()
             .filter(|(k, _)| k == "seasons")
             .filter_map(|(_, v)| v.trim().parse::<i32>().ok())
-            .filter(|n| listed.contains(n) && !taken.contains_key(n))
+            .filter(|n| {
+                listed.contains(n)
+                    && match taken.get(n).map(String::as_str) {
+                        None | Some("partial") => true,
+                        Some("available") => episode_number.is_some(),
+                        _ => false,
+                    }
+            })
             .collect();
         seasons.sort_unstable();
         seasons.dedup();
@@ -523,6 +626,35 @@ async fn request_title(
                 Some("Choose a season that is not available or requested."),
             )
             .await;
+        }
+        if let Some(episode) = episode_number {
+            let season = seasons[0];
+            match season_metadata(state, tmdb_id, season).await {
+                Ok(Some(s)) if s.episodes.iter().any(|ep| ep.number == episode) => {}
+                Ok(_) => {
+                    return html_response(
+                        StatusCode::BAD_REQUEST,
+                        html::message(
+                            None,
+                            "Invalid episode",
+                            "That episode is not listed for this season.",
+                        ),
+                    );
+                }
+                Err(_) => {
+                    return html_response(
+                        StatusCode::BAD_GATEWAY,
+                        html::message(None, "Episodes unavailable", "Try again in a moment."),
+                    );
+                }
+            }
+            match requests_store::face_episode_states(&state.pool, &token, tmdb_id, season).await {
+                Ok(rows) if rows.iter().any(|(n, _)| *n == episode) => {
+                    return see_other(&format!("/show/{tmdb_id}/season/{season}"), &[]);
+                }
+                Ok(_) => {}
+                Err(e) => return failed(e, "the episode availability could not be read"),
+            }
         }
     } else if marks.contains_key(&(kind.as_str().to_string(), tmdb_id)) {
         return title_page(
@@ -557,6 +689,7 @@ async fn request_title(
         kind: kind.as_str(),
         tmdb_id,
         seasons: &seasons,
+        episode_number,
         title: Some(&t.title),
         year: t.year,
     };

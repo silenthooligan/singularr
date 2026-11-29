@@ -7151,6 +7151,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
         kind: "show",
         tmdb_id: 1396,
         seasons: &[3, 4, 5],
+        episode_number: None,
         title: Some("Breaking Bad"),
         year: Some(2008),
     };
@@ -7236,6 +7237,76 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
             .await
             .is_err()
     );
+
+    // Two episodes can share a season without sharing their request or availability.
+    sqlx::query("INSERT INTO libraries (id,name) VALUES ('episode-fixture','Fixture library')")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title)
+         VALUES ('show:episode-fixture','show',876123,'Episode fixture','episode fixture') RETURNING id")
+        .fetch_one(&t.pool).await.unwrap();
+    sqlx::query("INSERT INTO seasons (title_id,season_number,total_episode_count) VALUES ($1,1,3)")
+        .bind(tid)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,
+        season_number,episode_numbers,relative_path,release_name,name_source,parsed,held)
+        VALUES ($1,'episode-fixture','sonarr',8123,8123,1,'{1}','episode.mkv','fixture','scene','{}','{}')",
+    )
+    .bind(tid)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rs::face_seasons(&face, 876123).await.unwrap(),
+        vec![(1, "partial".into())]
+    );
+    assert_eq!(
+        rs::face_availability(&face, &[876123]).await.unwrap()[0].2,
+        "partial"
+    );
+    let ep = rs::IntentWrite {
+        tmdb_id: 876123,
+        seasons: &[1],
+        episode_number: Some(2),
+        ..w
+    };
+    rs::insert_intent(&face, &token, &ep).await.unwrap();
+    rs::insert_intent(&face, &token, &ep).await.unwrap();
+    let mine = rs::face_my_requests(&face, &token).await.unwrap();
+    assert_eq!(
+        mine.iter().filter(|r| r.episode_number == Some(2)).count(),
+        1
+    );
+    let marks = rs::face_episode_states(&face, &token, 876123, 1)
+        .await
+        .unwrap();
+    assert!(marks.contains(&(1, "available".into())) && marks.contains(&(2, "recorded".into())));
+    let other = rs::face_episode_states(&face, &stranger, 876123, 1)
+        .await
+        .unwrap();
+    assert_eq!(other, vec![(1, "available".into())]);
+    for bad in [
+        rs::IntentWrite {
+            episode_number: Some(0),
+            ..ep
+        },
+        rs::IntentWrite {
+            seasons: &[1, 2],
+            ..ep
+        },
+        rs::IntentWrite {
+            kind: "movie",
+            seasons: &[],
+            ..ep
+        },
+    ] {
+        assert!(rs::insert_intent(&face, &token, &bad).await.is_err());
+    }
 
     // Sign-out ends the session.
     rs::end_session(&face, &hash).await.unwrap();
@@ -7859,6 +7930,67 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
             .urls_seen()
             .iter()
             .all(|u| u.contains("plex.tv") || u.contains("themoviedb.org"))
+    );
+
+    recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/876123",
+        200,
+        r#"{"id":876123,"name":"Test Show","seasons":[{"season_number":1,"episode_count":2}]}"#,
+    );
+    recorded.answer(Method::Get, "https://api.themoviedb.org/3/tv/876123/season/1", 200,
+        r#"{"season_number":1,"episodes":[{"episode_number":1,"name":"Pilot"},{"episode_number":3,"name":"Follow-up"}]}"#);
+    let (status, _, page) = send("GET", "/show/876123", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"href="/show/876123/season/1""#));
+    let (status, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Request S01E03"));
+    assert_eq!(
+        send(
+            "POST",
+            "/show/876123/request?episode=3",
+            Some(&session),
+            Some("seasons=1")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let broad: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM request_intents WHERE tmdb_id = 876123")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(broad, 0);
+    for form in [
+        "seasons=1&episode=2",
+        "seasons=1&episode=0",
+        "seasons=1&seasons=1&episode=3",
+    ] {
+        assert_eq!(
+            send("POST", "/show/876123/request", Some(&session), Some(form))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, headers, _) = send(
+        "POST",
+        "/show/876123/request",
+        Some(&session),
+        Some("seasons=1&episode=3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers["location"], "/requests?asked=1");
+    let (_, _, receipt) = send("GET", "/requests?asked=1", Some(&session), None).await;
+    assert!(receipt.contains("S01E03"));
+    let (_, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
+    assert!(
+        page.contains("Recorded")
+            && !page.contains("Request S01E03")
+            && page.contains("Request S01E01")
     );
 
     // Sign-out ends it.
