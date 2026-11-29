@@ -293,14 +293,21 @@ pub async fn next_due(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Erro
 /// Take a waiting delivery for an attempt, before anything is sent. Returns the number of the
 /// attempt; `None` when it is not waiting (another round took it). While it is sending,
 /// `next_at` holds when the attempt began.
-pub async fn claim(pool: &PgPool, id: i64) -> Result<Option<i32>, sqlx::Error> {
+pub async fn claim(
+    pool: &PgPool,
+    id: i64,
+    previous_attempts: i32,
+    due_at: DateTime<Utc>,
+) -> Result<Option<i32>, sqlx::Error> {
     sqlx::query_scalar::<_, i32>(
         "UPDATE notification_deliveries
          SET state = 'sending', attempts = attempts + 1, next_at = now()
-         WHERE id = $1 AND state = 'pending'
+         WHERE id = $1 AND state = 'pending' AND attempts = $2 AND next_at <= $3
          RETURNING attempts",
     )
     .bind(id)
+    .bind(previous_attempts)
+    .bind(due_at)
     .fetch_optional(pool)
     .await
 }
@@ -316,7 +323,13 @@ pub struct Ended {
     pub detail: Option<String>,
 }
 
-pub async fn finish(pool: &PgPool, id: i64, ended: &Ended) -> Result<(), sqlx::Error> {
+/// Only the sender holding this attempt may record its result.
+pub async fn finish(
+    pool: &PgPool,
+    id: i64,
+    attempt: i32,
+    ended: &Ended,
+) -> Result<bool, sqlx::Error> {
     sqlx::query(
         "UPDATE notification_deliveries
          SET state = $2,
@@ -324,7 +337,7 @@ pub async fn finish(pool: &PgPool, id: i64, ended: &Ended) -> Result<(), sqlx::E
              finished_at = CASE WHEN $2 = 'pending' THEN NULL ELSE $4 END,
              status = $5,
              detail = $6
-         WHERE id = $1",
+         WHERE id = $1 AND state = 'sending' AND attempts = $7",
     )
     .bind(id)
     .bind(ended.state)
@@ -332,30 +345,10 @@ pub async fn finish(pool: &PgPool, id: i64, ended: &Ended) -> Result<(), sqlx::E
     .bind(ended.at)
     .bind(ended.status)
     .bind(&ended.detail)
+    .bind(attempt)
     .execute(pool)
     .await
-    .map(|_| ())
-}
-
-/// Attempts a stop cut short: each waits again, or has failed when it had its last attempt.
-pub async fn reset_interrupted(
-    pool: &PgPool,
-    attempts: i32,
-    now: DateTime<Utc>,
-) -> Result<u64, sqlx::Error> {
-    sqlx::query(
-        "UPDATE notification_deliveries
-         SET state = CASE WHEN attempts >= $1 OR test THEN 'failed' ELSE 'pending' END,
-             finished_at = CASE WHEN attempts >= $1 OR test THEN $2 ELSE NULL END,
-             next_at = $2,
-             detail = COALESCE(detail, 'Interrupted')
-         WHERE state = 'sending'",
-    )
-    .bind(attempts)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map(|r| r.rows_affected())
+    .map(|result| result.rows_affected() == 1)
 }
 
 /// Attempts a dropped round left sending: they began more than `older` ago. One with attempts left
