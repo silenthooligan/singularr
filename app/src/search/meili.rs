@@ -269,12 +269,16 @@ mod tests {
     const BASE: &str = "http://10.0.0.9:7700";
 
     fn meili(recorded: Arc<Recorded>) -> Meili {
+        meili_for(recorded, "singularr_")
+    }
+
+    fn meili_for(recorded: Arc<Recorded>, prefix: &str) -> Meili {
         let mut allow = Allowlist::default();
         allow.allow_service("meilisearch", BASE).unwrap();
         Meili::new(
             BASE,
             "search-key",
-            "singularr_",
+            prefix,
             Outbound::with_transport(allow, recorded),
         )
     }
@@ -297,62 +301,71 @@ mod tests {
     #[tokio::test]
     async fn a_full_write_waits_for_every_task_before_the_old_documents_go() {
         let recorded = Recorded::new();
-        let at = |p: &str| format!("{BASE}{p}");
-        for (method, path, uid) in [
-            (
-                Method::Put,
-                "/indexes/singularr_library/settings/searchable-attributes",
-                1,
-            ),
-            (
-                Method::Put,
-                "/indexes/singularr_library/settings/filterable-attributes",
-                2,
-            ),
-            (
-                Method::Post,
-                "/indexes/singularr_library/documents?primaryKey=id",
-                3,
-            ),
-            (
-                Method::Post,
-                "/indexes/singularr_library/documents/delete",
-                4,
-            ),
-        ] {
-            recorded.answer(method, &at(path), 202, &format!("{{\"taskUid\": {uid}}}"));
+        for prefix in ["cinema_", "series_"] {
+            let index = format!("{prefix}library");
+            let start = recorded.seen.lock().unwrap().len();
+            let at = |p: &str| format!("{BASE}{}", p.replace("singularr_library", &index));
+            for (method, path, uid) in [
+                (
+                    Method::Put,
+                    "/indexes/singularr_library/settings/searchable-attributes",
+                    1,
+                ),
+                (
+                    Method::Put,
+                    "/indexes/singularr_library/settings/filterable-attributes",
+                    2,
+                ),
+                (
+                    Method::Post,
+                    "/indexes/singularr_library/documents?primaryKey=id",
+                    3,
+                ),
+                (
+                    Method::Post,
+                    "/indexes/singularr_library/documents/delete",
+                    4,
+                ),
+            ] {
+                recorded.answer(method, &at(path), 202, &format!("{{\"taskUid\": {uid}}}"));
+            }
+            recorded.answer(
+                Method::Get,
+                &at("/tasks/"),
+                200,
+                "{\"status\": \"succeeded\"}",
+            );
+            recorded.answer(
+                Method::Get,
+                &at("/indexes/singularr_library/stats"),
+                200,
+                "{\"numberOfDocuments\": 2}",
+            );
+            let m = meili_for(recorded.clone(), prefix);
+            let n = m
+                .replace(&[
+                    doc("movie-603", "movie", "The Matrix"),
+                    doc("album-1", "album", "Kind of Blue"),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(n, 2);
+            let seen = recorded.seen.lock().unwrap()[start..].to_vec();
+            assert!(
+                seen.iter()
+                    .filter(|(_, u)| u.contains("/indexes/"))
+                    .all(|(_, u)| u.contains(&format!("/indexes/{index}/")))
+            );
+            let delete_at = seen
+                .iter()
+                .position(|(_, u)| u.ends_with("/documents/delete"))
+                .unwrap();
+            let waits_before = seen[..delete_at]
+                .iter()
+                .filter(|(m, u)| *m == Method::Get && u.contains("/tasks/"))
+                .count();
+            assert_eq!(waits_before, 3, "every write is waited for first: {seen:?}");
         }
-        recorded.answer(
-            Method::Get,
-            &at("/tasks/"),
-            200,
-            "{\"status\": \"succeeded\"}",
-        );
-        recorded.answer(
-            Method::Get,
-            &at("/indexes/singularr_library/stats"),
-            200,
-            "{\"numberOfDocuments\": 2}",
-        );
-        let m = meili(recorded.clone());
-        let n = m
-            .replace(&[
-                doc("movie-603", "movie", "The Matrix"),
-                doc("album-1", "album", "Kind of Blue"),
-            ])
-            .await
-            .unwrap();
-        assert_eq!(n, 2);
-        let seen = recorded.seen.lock().unwrap().clone();
-        let delete_at = seen
-            .iter()
-            .position(|(_, u)| u.ends_with("/documents/delete"))
-            .unwrap();
-        let waits_before = seen[..delete_at]
-            .iter()
-            .filter(|(m, u)| *m == Method::Get && u.contains("/tasks/"))
-            .count();
-        assert_eq!(waits_before, 3, "every write is waited for first: {seen:?}");
     }
 
     #[tokio::test]

@@ -104,6 +104,7 @@ mod service {
         pool: PgPool,
         builtin: Builtin,
         meili: Option<Meili>,
+        prefix_warning: Option<&'static str>,
         /// The last failure of Meilisearch, cleared by its next success.
         meili_error: Mutex<Option<String>>,
         /// The first media server, whose albums and artists have the short ids.
@@ -119,6 +120,11 @@ mod service {
                     .meilisearch()
                     .map(|(url, key)| Meili::new(url, key, &search.prefix, out.clone())),
                 pool,
+                prefix_warning: if search.url.is_some() && search.key.is_some() {
+                    search.prefix_warning()
+                } else {
+                    None
+                },
                 meili_error: Mutex::new(None),
                 first_server: config.first_media_server().map(str::to_string),
             }
@@ -132,7 +138,7 @@ mod service {
 
         /// The provider the configuration asks for.
         pub fn configured(&self) -> &'static str {
-            if self.meili.is_some() {
+            if self.meili.is_some() || self.prefix_warning.is_some() {
                 MEILISEARCH
             } else {
                 BUILTIN
@@ -268,6 +274,10 @@ mod service {
                         "Meilisearch offline ({why}); built-in search in use"
                     )),
                 ),
+                (None, _, Some(r)) if r.state == "down" => (r.state.clone(), r.detail.clone()),
+                (None, _, _) if self.prefix_warning.is_some() => {
+                    ("warn".to_string(), self.prefix_warning.map(str::to_string))
+                }
                 (_, _, None) => ("warn".to_string(), Some("Index not written".to_string())),
                 (_, _, Some(r)) => (r.state.clone(), r.detail.clone()),
             };

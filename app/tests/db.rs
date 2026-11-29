@@ -9647,6 +9647,49 @@ async fn search_falls_back_to_built_in_when_meilisearch_does_not_answer() {
         after["detail"].as_str().unwrap().contains("overloaded"),
         "{after}"
     );
+    let isolated = Recorded::new();
+    let invalid = state_on(
+        &t.pool,
+        journal.clone(),
+        &[
+            ("SINGULARR_SEARCH_URL", MEILI),
+            ("SINGULARR_SEARCH_KEY", "fixture"),
+            ("SINGULARR_SEARCH_PREFIX", ""),
+        ],
+        isolated.clone(),
+    );
+    let indexed = singularr::search::index::pass(&t.pool, &invalid.search, &invalid.metadata)
+        .await
+        .unwrap();
+    assert!(indexed.builtin.is_ok() && indexed.meilisearch.is_none());
+    let local = routes::router(invalid);
+    let (_, _, status) = call(&local, "GET", "/api/v1/search/status", &session, None).await;
+    assert_eq!(status["provider"], "postgresql");
+    assert_eq!(status["configured"], "meilisearch");
+    assert_eq!(status["state"], "warn");
+    assert!(
+        status["detail"]
+            .as_str()
+            .unwrap()
+            .contains("SINGULARR_SEARCH_PREFIX")
+    );
+    let (_, _, local_hits) = call(
+        &local,
+        "GET",
+        "/api/v1/search?q=cloverfield&kind=movie",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(local_hits["library"][0]["id"], "movie-333371");
+    assert!(
+        isolated
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, address)| !address.starts_with(MEILI))
+    );
     // Writes went to Meilisearch alone, with its key in a header and never in an address.
     let seen = recorded.seen.lock().unwrap().clone();
     assert!(

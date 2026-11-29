@@ -467,9 +467,20 @@ pub struct SearchConfig {
 }
 
 impl SearchConfig {
+    pub(crate) fn prefix_warning(&self) -> Option<&'static str> {
+        let p = &self.prefix;
+        let valid = !p.is_empty()
+            && p.len() <= 64
+            && p.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+        (!valid).then_some("SINGULARR_SEARCH_PREFIX must be 1 to 64 ASCII letters, digits, hyphens or underscores. Built-in search is in use.")
+    }
+
     /// The Meilisearch address and key, when both are set.
     pub fn meilisearch(&self) -> Option<(&str, &str)> {
-        Some((self.url.as_deref()?, self.key.as_deref()?))
+        self.prefix_warning()
+            .is_none()
+            .then_some((self.url.as_deref()?, self.key.as_deref()?))
     }
 }
 
@@ -1362,6 +1373,9 @@ impl Config {
             sign_out_url: set(env, "SINGULARR_SIGN_OUT_URL"),
         };
 
+        let prefix = env
+            .get("SINGULARR_SEARCH_PREFIX")
+            .unwrap_or_else(|| "singularr_".to_string());
         let search = SearchConfig {
             url: set(env, "SINGULARR_SEARCH_URL").and_then(|u| {
                 if u.starts_with("http://") || u.starts_with("https://") {
@@ -1374,25 +1388,12 @@ impl Config {
                 }
             }),
             key: set(env, "SINGULARR_SEARCH_KEY"),
-            prefix: match set(env, "SINGULARR_SEARCH_PREFIX") {
-                None => "singularr_".to_string(),
-                Some(p)
-                    if p.len() <= 64
-                        && p
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
-                {
-                    p
-                }
-                Some(p) => {
-                    warnings.push(format!(
-                        "SINGULARR_SEARCH_PREFIX={p:?} may hold only letters, digits, - and _; using singularr_"
-                    ));
-                    "singularr_".to_string()
-                }
-            },
+            prefix,
             interval: seconds(env, "SINGULARR_SEARCH_INDEX_SECS", 900, 60, &mut warnings),
         };
+        if let Some(warning) = search.prefix_warning() {
+            warnings.push(warning.to_string());
+        }
         let geoip = GeoIpConfig {
             path: set(env, "SINGULARR_GEOIP_PATH"),
             download: set(env, "SINGULARR_GEOIP_DOWNLOAD").map(|v| {
@@ -1889,6 +1890,25 @@ mod tests {
     use super::*;
 
     use std::collections::BTreeMap;
+
+    #[test]
+    fn external_search_requires_a_valid_installation_prefix() {
+        let mut vars = BTreeMap::from([
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("SINGULARR_SEARCH_URL", "http://search.example.test"),
+            ("SINGULARR_SEARCH_KEY", "fixture"),
+        ]);
+        for prefix in ["", "tenant/shared", " tenant"] {
+            vars.insert("SINGULARR_SEARCH_PREFIX", prefix);
+            assert!(Config::from(&vars).unwrap().search.meilisearch().is_none());
+        }
+        for prefix in ["first_", "second-"] {
+            vars.insert("SINGULARR_SEARCH_PREFIX", prefix);
+            let search = Config::from(&vars).unwrap().search;
+            assert!(search.meilisearch().is_some());
+            assert_eq!(search.prefix, prefix);
+        }
+    }
 
     /// `core` knows no engine: the parsing reads every fact of a type from the table it is
     /// handed. The code above the tests, its comments left out, names no engine and calls no

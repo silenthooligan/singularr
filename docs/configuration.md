@@ -9,7 +9,7 @@ them unset.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | required | the PostgreSQL database (PostgreSQL 18 is the tested version). Migrations are built in and run at start |
+| `POSTGRES_PASSWORD` | required | Password for the database created by Compose. Singularr connects to the `db` service and applies migrations at startup. |
 | `SINGULARR_DB_MAX_CONNECTIONS` | 10 | pool size. The job runtime keeps a pool of its own beside it: 15 connections at most (its listener, its tick, its reaper and two for each of its six workers) |
 | `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
 | `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
@@ -176,10 +176,13 @@ License, Copyright (c) 2021 TRaSH.
 | `SINGULARR_TMDB_TOKEN` | unset | a TMDB API read token |
 | `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key |
 | `SINGULARR_WATCH_REGION` | `US` | the region of release dates, certifications and where to watch |
-| `SINGULARR_SEARCH_URL`, `SINGULARR_SEARCH_KEY` | unset | a Meilisearch for search, used when both are set. The compose file sets both to its `meilisearch` service and `MEILI_MASTER_KEY` unless `.env` sets them. Otherwise search is built in (PostgreSQL, typo tolerant with the `pg_trgm` extension). When Meilisearch does not answer, the built-in search does and `GET /api/v1/search/status` reports `provider: postgresql` with `state: warn`. Singularr waits for the compose file's Meilisearch to be healthy and starts without it when it never is |
-| `MEILI_MASTER_KEY` | required by the compose file | the master key of the compose file's Meilisearch, at least 16 characters (`openssl rand -hex 32`). The compose file passes it to Meilisearch and to Singularr. Its volume `search` holds the index. The next index pass rebuilds the index when the volume is lost |
-| `SINGULARR_SEARCH_PREFIX` | `singularr_` | the start of every Meilisearch index name |
+| `MEILI_MASTER_KEY` | required | Key for the bundled Meilisearch service. Generate at least 16 characters with `openssl rand -hex 32`. |
 | `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link. Jellyfin and Emby titles open in the server's own web app (`JELLYFIN_WEB_URL`, `EMBY_WEB_URL`) |
+
+Compose creates PostgreSQL (`db`) and Meilisearch (`meilisearch`) on the application network.
+The `db` volume holds the catalog. The `search` volume holds the rebuildable search index.
+If Meilisearch becomes unavailable, the workspace searches PostgreSQL and reports the fallback
+at `GET /api/v1/search/status`.
 
 ## Policy and editions
 

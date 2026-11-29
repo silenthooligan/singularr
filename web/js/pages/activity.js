@@ -13,7 +13,7 @@
   const EVENT = { grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'] };
   const epLine = x => (x.episode ? html`<span class="mq-cell-two"><b class="mq-coord">${fmt.ep(x.episode.season, x.episode.number)}</b><small>${x.episode.title || ''}</small></span>` : x.pack ? html`<span class="mq-cell-two"><b style="font-weight:550">Season ${x.pack.season}</b><small>Full season</small></span>` : '');
   const epText = x => (x.episode ? `${fmt.ep(x.episode.season, x.episode.number)} ${x.episode.title || ''}` : x.pack ? `Season ${x.pack.season}` : '');
-  const more = () => html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`;
+  const more = () => html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-queue-actions aria-label="More actions">${icon('more')}</button>`;
   const kindOf = q => (q.kind === 'show' ? 'show' : 'movie');
 
   /* What is asked of a download's manager: asked first, said in a toast, and the queue read again (the page sets
@@ -393,7 +393,7 @@
           const wk = e.target.closest('[data-worker]'); if (wk && proc) { const sv = (proc.services || []).find(x => x.id === wk.dataset.worker); if (sv) MQ.proc.workerDrawer(sv); return; }
           const load = e.target.closest('[data-load]'); if (load && set.load) { const m = load.closest('#more'); set.load(m.dataset.view, m.dataset.words); return; }
           const ws = e.target.closest('[data-wsearch]'); if (ws) { const w = data.wanted.find(x => x.id === ws.dataset.wsearch); if (w) searchWanted([w]); return; }
-          const m = e.target.closest('[data-more]'); if (m) { const tr = m.closest('tr'); const k = m.closest('[data-table]').dataset.kind; rowMenu(m, tables[k].visible()[tr.dataset.i]); }
+          const m = e.target.closest('[data-queue-actions]'); if (m) { const tr = m.closest('tr'); const k = m.closest('[data-table]').dataset.kind; rowMenu(m, tables[k].visible()[tr.dataset.i]); }
         };
         q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
         draw.pick = pick;

@@ -22,7 +22,7 @@ Singularr is built to manage a media library from one application. The public ed
 
 - Select only the Plex connector when building the default edition. [Plex edition](https://github.com/silenthooligan/singularr/issues/56)
 - Find a title's files in one place and inspect release facts during interactive search. [File search](https://github.com/silenthooligan/singularr/issues/45) and [release search](https://github.com/silenthooligan/singularr/issues/46)
-- Isolate shared search indexes and make dialogs keyboard accessible. [Search isolation](https://github.com/silenthooligan/singularr/issues/51) and [dialog navigation](https://github.com/silenthooligan/singularr/issues/52)
+- Keep catalog searches available during index failures and make dialogs keyboard accessible. [Search fallback](https://github.com/silenthooligan/singularr/issues/51) and [dialog navigation](https://github.com/silenthooligan/singularr/issues/52)
 
 **[0.3.0](https://github.com/silenthooligan/singularr/milestone/4)**
 
