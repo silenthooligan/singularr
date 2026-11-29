@@ -38,7 +38,7 @@ Both paths include Plex playback statistics. Choose **Integrations → Playback 
 
 ### Give someone access to Requests
 
-On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal.
+On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal�s `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a fresh Native installation.
 
 Connected installations continue to admit Plex accounts synced from Seerr. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
 

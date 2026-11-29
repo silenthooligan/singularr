@@ -367,7 +367,10 @@ async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Respons
         .collect();
     let mut shell = shell(&me, rules.as_ref(), Here::Discover);
     shell.poster_sources = poster_sources(&headers);
-    html_response(StatusCode::OK, html::discover(&shell, &lists))
+    html_response(
+        StatusCode::OK,
+        html::discover(&shell, &lists, state.config.tmdb_token.is_some()),
+    )
 }
 
 async fn search(
@@ -382,6 +385,9 @@ async fn search(
         .map(|s| s.trim().chars().take(100).collect())
         .unwrap_or_default();
     let mut shell = shell(&me, rules.as_ref(), Here::Search);
+    if state.config.tmdb_token.is_none() {
+        return html_response(StatusCode::OK, html::search_setup(&shell));
+    }
     shell.poster_sources = poster_sources(&headers);
     if words.is_empty() {
         return html_response(StatusCode::OK, html::search(&shell, "", None, None));

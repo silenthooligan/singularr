@@ -157,6 +157,8 @@ def exercise():
     set_access(bob, True, "Second viewer")
     first = signin(alice, True)
     second = signin(bob, True)
+    _, home = request("portal", "GET", "/", 200, {"Cookie": first})
+    assert 'role="search"' in home and "Find a movie or show by its title" in home
     request("portal", "GET", "/api/v1" + VIEWERS, 404, {"Cookie": first})
     form = urlencode({"seasons": 1, "episode": 1, "episode_id": 81})
     write_headers = {"Cookie": first, "Origin": PORTAL_ORIGIN, "Content-Type": "application/x-www-form-urlencoded"}

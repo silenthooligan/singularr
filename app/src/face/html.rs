@@ -357,17 +357,22 @@ pub fn cards(items: &[Card<'_>], selection: Option<&[&str]>) -> String {
     out
 }
 
-/// Discover: the lists Singularr holds from Seerr.
-pub fn discover(shell: &Shell<'_>, lists: &[(&str, Vec<Card<'_>>)]) -> String {
-    let mut main = format!(
-        r#"<h1>Discover</h1>
-<form class="rq-search" method="get" action="/search" role="search"><input type="search" name="q" aria-label="Search movies and shows" placeholder="Search movies and shows"><button class="rq-button" type="submit">Search</button></form>
-{}"#,
-        REQUEST_GUIDANCE
-    );
-    main.push_str(&poster_preferences(shell.poster_sources.as_deref()));
-    if lists.iter().all(|(_, items)| items.is_empty()) {
-        main.push_str(r#"<p class="rq-facts">No lists</p>"#);
+const SEARCH_SETUP: &str = r#"<p class="rq-note">Ask the library owner to connect TMDB to search for movies and shows. You can still open <a href="/requests">My requests</a>.</p>"#;
+
+/// The signed-in landing page, including a fresh portal with no discovery lists yet.
+pub fn discover(shell: &Shell<'_>, lists: &[(&str, Vec<Card<'_>>)], can_search: bool) -> String {
+    let mut main = String::from("<h1>Discover</h1>");
+    if can_search {
+        if lists.iter().all(|(_, items)| items.is_empty()) {
+            main.push_str("<p>Find a movie or show by its title to start a request.</p>");
+        }
+        main.push_str(r#"<form class="rq-search" method="get" action="/search" role="search"><input type="search" name="q" aria-label="Search movies and shows" placeholder="Search movies and shows"><button class="rq-button" type="submit">Search</button></form>"#);
+    } else {
+        main.push_str(SEARCH_SETUP);
+    }
+    main.push_str(REQUEST_GUIDANCE);
+    if lists.iter().any(|(_, items)| !items.is_empty()) {
+        main.push_str(&poster_preferences(shell.poster_sources.as_deref()));
     }
     for (label, items) in lists.iter().filter(|(_, items)| !items.is_empty()) {
         main.push_str(&format!(
@@ -377,6 +382,10 @@ pub fn discover(shell: &Shell<'_>, lists: &[(&str, Vec<Card<'_>>)]) -> String {
         ));
     }
     page(shell, "Discover", &main)
+}
+
+pub fn search_setup(shell: &Shell<'_>) -> String {
+    page(shell, "Search", &format!("<h1>Search</h1>{SEARCH_SETUP}"))
 }
 
 /// Search, with the words searched for and what TMDB found.
@@ -996,8 +1005,15 @@ mod tests {
             poster_sources: None,
             here: Here::Discover,
         };
+        let empty = discover(&shell, &[], true);
+        assert!(empty.contains("Find a movie or show by its title"));
+        assert!(!empty.contains("Ratings on posters"));
+        let unconfigured = discover(&shell, &[], false);
+        assert!(unconfigured.contains("connect TMDB"));
+        assert!(!unconfigured.contains(r#"role="search""#));
         for html in [
-            discover(&shell, &[]),
+            empty,
+            unconfigured,
             signin(Some("x")),
             waiting(),
             my_requests(&shell, &[], None),
@@ -1340,13 +1356,13 @@ mod tests {
                 ratings: &facts,
             }],
         )];
-        let discover_html = discover(&shell, &lists);
+        let discover_html = discover(&shell, &lists, true);
         let cards_html = cards(&lists[0].1, None);
         assert!(cards_html.contains("RT critics</span> <b>0%</b>"));
         assert!(cards_html.contains("RT audience</span> <b>87%</b>"));
         assert!(!cards_html.contains("8.1/10") && !cards_html.contains("www.themoviedb.org"));
         shell.poster_sources = Some(vec!["tmdb"]);
-        let selected_html = discover(&shell, &lists);
+        let selected_html = discover(&shell, &lists, true);
         let selected = cards(&lists[0].1, shell.poster_sources.as_deref());
         assert!(selected.contains("TMDB</span> <b>8.1/10</b>") && !selected.contains("RT critics"));
         assert!(!cards(&lists[0].1, Some(&[])).contains("rq-ratings"));
