@@ -993,8 +993,8 @@ async fn my_requests(
                 .unwrap_or_else(|| "Your episode requests appear below.".to_string());
         }
         html::requested(&items)
-            .map(|words| format!("{words}."))
-            .unwrap_or_else(|| "Request recorded.".to_string())
+            .map(|words| format!("{words}. Test run: nothing is sent."))
+            .unwrap_or_else(|| "Recorded. Test run: nothing is sent.".to_string())
     });
     let message = asked.as_deref();
     html_response(

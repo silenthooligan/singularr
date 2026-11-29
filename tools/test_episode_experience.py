@@ -74,7 +74,11 @@ def run_case(browser, base, width):
         }
         return route.fulfill(status=200 if name in replies else 404, json=replies.get(name, {}))
     page.route("**/api/v1/**", api)
+    page.goto(base + "/title?id=show-42#tab=episodes&season=0")
+    expect(page.locator("#seasons [data-s='0'] [data-season-open]")).to_have_attribute("aria-expanded", "true")
+    expect(page.locator("#seasons [data-s='1'] [data-season-open]")).to_have_attribute("aria-expanded", "false")
     page.goto(base + "/title?id=show-42")
+    expect(page.locator("#seasons [data-s='1'] [data-season-open]")).to_have_attribute("aria-expanded", "true")
     page.locator("[data-request]").first.press("Enter")
     chooser = page.get_by_role("dialog")
     specials = chooser.locator(".mq-season[data-s='0']")

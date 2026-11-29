@@ -8859,7 +8859,13 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
         r#"{"id":876123,"name":"Test Show","seasons":[{"season_number":1,"episode_count":2}]}"#,
     );
     recorded.answer(Method::Get, "https://api.themoviedb.org/3/tv/876123/season/1", 200,
-        r#"{"season_number":1,"episodes":[{"episode_number":1,"name":"Pilot"},{"episode_number":3,"name":"Follow-up"}]}"#);
+        r#"{"season_number":1,"episodes":[{"id":81,"episode_number":1,"name":"Pilot"},{"id":83,"episode_number":3,"name":"Follow-up"}]}"#);
+    recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/876123/season/1/episode/3/external_ids",
+        200,
+        r#"{"id":83,"tvdb_id":803}"#,
+    );
     let (status, _, page) = send("GET", "/show/876123", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(r#"href="/show/876123/season/1""#));
@@ -8899,16 +8905,17 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
         "POST",
         "/show/876123/request",
         Some(&session),
-        Some("seasons=1&episode=3"),
+        Some("seasons=1&episode=3&episode_id=83"),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(headers["location"], "/requests?asked=1");
-    let (_, _, receipt) = send("GET", "/requests?asked=1", Some(&session), None).await;
-    assert!(receipt.contains("S01E03"));
+    let location = headers["location"].to_str().unwrap();
+    assert_eq!(location, "/requests?asked=1&show=876123&season=1&episode=3");
+    let (_, _, receipt) = send("GET", location, Some(&session), None).await;
+    assert!(receipt.contains("S01E03") && receipt.contains("Track its progress here."));
     let (_, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
     assert!(
-        page.contains("Recorded")
+        page.contains("Awaiting approval")
             && !page.contains("Request S01E03")
             && page.contains("Request S01E01")
     );

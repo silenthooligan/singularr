@@ -457,9 +457,10 @@
     /* Whether the episode rows show file names: kept in this browser, since it is how one person likes to read the list. */
     let names = false;
     try { names = localStorage.getItem('mq:epnames') === '1'; } catch { /* no storage: the switch starts off */ }
-    const wanted = Number(MQ.hash.get('season'));
+    const wanted = MQ.hash.get('season');
     const latest = [...seasons].reverse().find(s => s.number > 0 && s.eps.some(e => e.state === 'available')) || seasons.filter(s => s.number > 0).slice(-1)[0] || seasons[0];
-    const open = new Set([wanted || latest.number]);
+    const initial = seasons.find(s => String(s.number) === wanted) || latest;
+    const open = new Set([initial.number]);
     const keyOf = (s, e) => `${s}:${e}`;
     const stateOfEp = e => e.state || (e.placeholder ? '' : t.library ? 'missing' : '');
     const askable = e => !['available', 'requested', 'approved', 'searching', 'downloading', 'importing', 'processing'].includes(stateOfEp(e));
