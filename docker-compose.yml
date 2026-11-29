@@ -38,10 +38,9 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgres://singularr:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/singularr
-      # The search: the meilisearch service below with its master key, unless .env names another.
-      SINGULARR_SEARCH_PREFIX: ${SINGULARR_SEARCH_PREFIX-singularr_}
-      SINGULARR_SEARCH_URL: ${SINGULARR_SEARCH_URL:-http://meilisearch:7700}
-      SINGULARR_SEARCH_KEY: ${SINGULARR_SEARCH_KEY:-${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}}
+      SINGULARR_SEARCH_URL: http://meilisearch:7700
+      SINGULARR_SEARCH_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
+      SINGULARR_SEARCH_PREFIX: singularr_
     ports:
       - "${SINGULARR_PORT:-7300}:3000"
     volumes:
