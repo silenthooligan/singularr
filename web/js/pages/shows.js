@@ -46,6 +46,7 @@
       const seasonsCell = r => (r.seasonsHave != null && r.seasons ? html`<span class="num">${fmt.num(r.seasonsHave)} <span class="faint">of</span> ${fmt.num(r.seasons)}</span>` : r.seasons ? fmt.num(r.seasons) : '');
       const episodesCell = r => (r.episodes ? MQ.progress(pct(r), complete(r) ? 'ok' : 'info', `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)}`) : none('No episodes'));
 
+      const ratings = MQ.table.ratings(rows);
       const columns = [
         { key: 'title', label: 'Title', always: true, m: 'main', width: '28%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true }) },
         { key: 'network', label: 'Network', cls: 'hide-md', render: r => (r.network ? filterLink('network', r.network) : '') },
@@ -56,7 +57,7 @@
         { key: 'size', label: 'Size', type: 'size', render: r => (r.size ? fmt.size(r.size) : '') },
         { key: 'added', label: 'Added', type: 'date', cls: 'hide-lg c-dim', render: r => (r.added ? html`<span data-tip="${fmt.datetime(r.added)}">${fmt.date(r.added, true)}</span>` : '') },
         { key: 'state', label: 'Status', m: 'side', value: r => MQ.state(r.state).label, render: stateCell },
-        { key: 'rating', label: 'Rating', type: 'num', optional: true, tip: 'TMDB rating', render: r => (r.rating ? html`<span class="lib-rating">${icon('star')}${Number(r.rating).toFixed(1)}</span>` : '') },
+        ...ratings.columns,
         { key: 'certification', label: 'Certification', optional: true, render: r => (r.certification ? html`<span class="mq-cert">${r.certification}</span>` : '') },
         { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => (libs.find(l => l.id === r.library)?.name || r.library || '') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
@@ -77,6 +78,7 @@
         { id: 'unmonitored', label: 'Unmonitored', filter: r => r.monitored === false },
       ].filter((v, i) => !i || rows.some(v.filter) || MQ.hash.get('view') === v.id);
       const facets = [
+        ...ratings.facets,
         { key: 'status', label: 'Show status', labels: { continuing: 'Continuing', ended: 'Ended', upcoming: 'Upcoming' }, order: ['continuing', 'upcoming', 'ended'] },
         { key: 'network', label: 'Network', sort: 'count' },
         ...MQ.media.facets(r => r.media),
@@ -106,7 +108,7 @@
         ],
         rowHref: r => MQ.link(r.id),
         grid: r => {
-          const card = String(MQ.card({ id: r.id, kind: 'show', title: r.title, year: r.year, poster: r.poster, rating: r.rating, state: r.state }, {
+          const card = String(MQ.card({ ...r, kind: 'show' }, {
             flag: r.state === 'available' ? '' : undefined, progress: r.episodes ? pct(r) : null,
             meta: MQ.join([r.year, r.episodes ? `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)} episodes` : 'No episodes'], dot),
           }));

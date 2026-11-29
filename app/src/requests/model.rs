@@ -205,6 +205,8 @@ pub struct DiscoverQuery {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct DiscoverItem {
+    #[serde(default, rename = "ratingSources")]
+    pub rating_sources: Vec<crate::metadata::record::RatingSource>,
     /// `movie` or `show`.
     pub kind: String,
     pub tmdb_id: i64,
@@ -324,6 +326,9 @@ pub struct FaceAccount {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(sqlx::FromRow))]
 pub struct FaceDiscoverItem {
+    #[serde(default, rename = "ratingSources")]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub rating_sources: Vec<crate::metadata::record::RatingSource>,
     pub list: String,
     pub position: i32,
     /// `movie` or `show`.

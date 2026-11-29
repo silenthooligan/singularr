@@ -1091,8 +1091,8 @@ pub async fn upsert_link(
     sqlx::query(
         "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, path, monitored,
                                     profile, lane, tags, status, added_at, file_count, size_bytes,
-                                    facts_hash, episode_count, total_episode_count, seasons)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                                    facts_hash, episode_count, total_episode_count, seasons, rating_sources, ratings_observed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, now())
          ON CONFLICT (engine, engine_title_id) DO UPDATE SET
              title_id = EXCLUDED.title_id, library_id = EXCLUDED.library_id, path = EXCLUDED.path,
              monitored = EXCLUDED.monitored, profile = EXCLUDED.profile, lane = EXCLUDED.lane,
@@ -1100,6 +1100,7 @@ pub async fn upsert_link(
              file_count = EXCLUDED.file_count, size_bytes = EXCLUDED.size_bytes,
              facts_hash = EXCLUDED.facts_hash, episode_count = EXCLUDED.episode_count,
              total_episode_count = EXCLUDED.total_episode_count, seasons = EXCLUDED.seasons,
+             rating_sources = EXCLUDED.rating_sources, ratings_observed_at = CASE WHEN title_engines.rating_sources = EXCLUDED.rating_sources THEN COALESCE(title_engines.ratings_observed_at, now()) ELSE now() END,
              updated_at = now()",
     )
     .bind(&engine.id)
@@ -1119,6 +1120,7 @@ pub async fn upsert_link(
     .bind(t.episode_count)
     .bind(t.total_episode_count)
     .bind(Json(&t.seasons))
+    .bind(Json(&t.about.rating_sources))
     .execute(conn)
     .await
     .map(|_| ())
@@ -1948,6 +1950,8 @@ pub async fn write_server_libraries(
 /// What the server says about one of its items.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleServerWrite {
+    pub server_kind: &'static str,
+    pub rating_sources: Vec<singularr_sdk::model::RatingSource>,
     pub rating_key: String,
     /// `movie` or `show`.
     pub kind: String,
@@ -1994,8 +1998,8 @@ pub async fn write_title_server(
         matched += sqlx::query(
             "INSERT INTO title_server (server, rating_key, title_id, library_id, critic_rating,
                                        critic_image, audience_rating, audience_image, plays,
-                                       last_played, edition, added_at, seen_at)
-             SELECT $1, $2, t.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp()
+                                       last_played, edition, added_at, seen_at, server_kind, rating_sources)
+             SELECT $1, $2, t.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), $16, $17
              FROM titles t
              WHERE t.kind = $12
                AND (($13::bigint IS NOT NULL AND t.tmdb_id = $13)
@@ -2005,6 +2009,7 @@ pub async fn write_title_server(
              LIMIT 1
              ON CONFLICT (server, rating_key) DO UPDATE SET
                  title_id = EXCLUDED.title_id, library_id = EXCLUDED.library_id,
+                 server_kind = EXCLUDED.server_kind, rating_sources = EXCLUDED.rating_sources,
                  critic_rating = EXCLUDED.critic_rating, critic_image = EXCLUDED.critic_image,
                  audience_rating = EXCLUDED.audience_rating,
                  audience_image = EXCLUDED.audience_image, plays = EXCLUDED.plays,
@@ -2026,6 +2031,8 @@ pub async fn write_title_server(
         .bind(r.tmdb)
         .bind(r.tvdb)
         .bind(&r.imdb)
+        .bind(r.server_kind)
+        .bind(Json(&r.rating_sources))
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -2171,7 +2178,7 @@ pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, 
              SELECT sum(ts.plays)::bigint AS plays, min(ts.added_at) AS added,
                     (array_agg(sl.name ORDER BY ts.plays DESC, ts.rating_key)
                          FILTER (WHERE sl.name IS NOT NULL))[1] AS library,
-                    max(CASE WHEN ts.critic_image LIKE 'rottentomatoes://%'
+                    max(CASE WHEN ts.server_kind = 'plex' AND ts.critic_image IN ('rottentomatoes://image.rating.ripe','rottentomatoes://image.rating.rotten','rottentomatoes://image.rating.certified') AND ts.critic_rating BETWEEN 0 AND 10
                              THEN round(ts.critic_rating * 10)::int END) AS critics
              FROM title_server ts LEFT JOIN libraries sl ON sl.id = ts.library_id
              WHERE ts.title_id = t.id

@@ -13,6 +13,8 @@ pub mod rules;
 pub mod discover;
 #[cfg(feature = "ssr")]
 pub mod intents;
+#[cfg(feature = "ssr")]
+pub mod ratings;
 /// The portal's database role, kept by the full process at each start.
 #[cfg(feature = "ssr")]
 pub mod role;

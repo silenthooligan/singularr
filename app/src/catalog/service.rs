@@ -105,7 +105,17 @@ pub async fn titles(
         store::list_titles(pool, q, &uhd_lanes, edition_key.as_deref(), paging).await?;
     let ids: Vec<i64> = items.iter().map(|t| t.id).collect();
     let mut leads = store::lead_copies(pool, &ids).await?;
+    let keys: Vec<_> = items
+        .iter()
+        .filter_map(|t| t.tmdb_id.map(|id| (t.kind.clone(), id)))
+        .collect();
+    let ratings = crate::requests::store::face_ratings(pool, &keys).await?;
     for item in &mut items {
+        item.about.rating_sources = item
+            .tmdb_id
+            .and_then(|id| ratings.get(&(item.kind.clone(), id)))
+            .cloned()
+            .unwrap_or_default();
         if let Some(at) = leads.iter().position(|l| l.title_id == item.id) {
             item.lead = Some(leads.swap_remove(at));
         }
@@ -261,9 +271,17 @@ pub async fn title_kind(pool: &PgPool, id: i64) -> AppResult<String> {
 }
 
 pub async fn title(pool: &PgPool, slots: &[LaneSlot], id: i64) -> AppResult<TitleDetail> {
-    let row = store::title(pool, id)
+    let mut row = store::title(pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no title {id}.")))?;
+    if let Some(tmdb) = row.tmdb_id {
+        let key = (row.kind.clone(), tmdb);
+        row.about.rating_sources =
+            crate::requests::store::face_ratings(pool, std::slice::from_ref(&key))
+                .await?
+                .remove(&key)
+                .unwrap_or_default();
+    }
     let engines = store::title_engines(pool, id).await?;
     let seasons = store::title_seasons(pool, id).await?;
     let paging = Paging::new(Some(1), Some(DETAIL_COPIES));

@@ -29,6 +29,116 @@ impl TitleKind {
     }
 }
 
+/// A named publisher's score. The connector in `via` is the system that supplied it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RatingSource {
+    pub source: String,
+    pub score: f64,
+    pub scale: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+impl RatingSource {
+    pub fn new(
+        source: &str,
+        via: &str,
+        score: Option<f64>,
+        votes: Option<i64>,
+        url: Option<String>,
+    ) -> Option<Self> {
+        let scale = match source {
+            "tmdb" | "imdb" | "trakt" | "tvdb" => 10,
+            "rtCritics" | "rtAudience" | "metacritic" => 100,
+            _ => return None,
+        };
+        let score = score.filter(|s| (0.0..=f64::from(scale)).contains(s))?;
+        let mut reading = Self {
+            source: source.into(),
+            score,
+            scale,
+            votes: votes.filter(|v| *v > 0),
+            url,
+            via: via.into(),
+            observed_at: None,
+        };
+        reading.url = reading.publisher_url();
+        Some(reading)
+    }
+
+    /// A canonical public page on this rating's publisher. Drop userinfo, local hosts,
+    /// nonstandard ports and arbitrary paths. Only Trakt needs a query to resolve its ID.
+    pub fn publisher_url(&self) -> Option<String> {
+        let input = url::Url::parse(self.url.as_deref()?).ok()?;
+        if input.scheme() != "https"
+            || input.port().is_some()
+            || !input.username().is_empty()
+            || input.password().is_some()
+        {
+            return None;
+        }
+        let host = input.host_str()?;
+        let path = input.path().trim_end_matches('/');
+        let parts: Vec<_> = path.strip_prefix('/')?.split('/').collect();
+        let digits =
+            |s: &str| !s.is_empty() && s.len() <= 18 && s.bytes().all(|c| c.is_ascii_digit());
+        let slug = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 200
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        };
+        let good = match (self.source.as_str(), host, parts.as_slice()) {
+            ("imdb", "www.imdb.com", ["title", id]) => id.strip_prefix("tt").is_some_and(digits),
+            ("tmdb", "www.themoviedb.org", ["movie" | "tv", id]) => digits(id),
+            ("rtCritics" | "rtAudience", "www.rottentomatoes.com", ["m" | "tv", id]) => slug(id),
+            ("metacritic", "www.metacritic.com", ["movie" | "tv", id]) => slug(id),
+            ("tvdb", "thetvdb.com", ["dereferrer", "series", id]) => digits(id),
+            ("trakt", "trakt.tv", ["search", "tmdb", id]) if digits(id) => {
+                let mut kinds = input.query_pairs().filter(|(k, _)| k == "id_type");
+                let (_, kind) = kinds.next()?;
+                return (kinds.next().is_none() && matches!(kind.as_ref(), "movie" | "show"))
+                    .then(|| format!("https://{host}{path}?id_type={kind}"));
+            }
+            _ => false,
+        };
+        good.then(|| format!("https://{host}{path}"))
+    }
+
+    pub fn tmdb(kind: &str, tmdb_id: i64, score: Option<f64>, votes: Option<i64>) -> Option<Self> {
+        let path = match kind {
+            "movie" => "movie",
+            "show" | "tv" => "tv",
+            _ => return None,
+        };
+        if tmdb_id <= 0 || votes.is_some_and(|v| v <= 0) || (score == Some(0.0) && votes.is_none())
+        {
+            return None;
+        }
+        Self::new(
+            "tmdb",
+            "tmdb",
+            score,
+            votes,
+            Some(format!("https://www.themoviedb.org/{path}/{tmdb_id}")),
+        )
+    }
+
+    pub fn prefer_tmdb(readings: &mut Vec<Self>, native: Option<Self>) {
+        if let Some(native) = native {
+            readings.retain(|r| r.source != "tmdb");
+            readings.push(native);
+        }
+    }
+}
+
 /// What a title is, as the arrs describe it in their title lists. A field is absent until an
 /// engine gives it. In the API these fields sit next to the title's other fields.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +169,13 @@ pub struct TitleAbout {
     pub rating: Option<f64>,
     /// Movies: IMDb's rating, from 0 to 10.
     pub imdb_rating: Option<f64>,
+    #[serde(
+        default,
+        rename = "ratingSources",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[cfg_attr(feature = "sqlx", sqlx(skip))]
+    pub rating_sources: Vec<RatingSource>,
     /// A wide background image, next to `poster_url`.
     pub fanart_url: Option<String>,
     /// A banner image. Shows have one more often than movies.

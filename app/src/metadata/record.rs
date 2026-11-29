@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+pub use singularr_sdk::model::RatingSource;
 use std::collections::BTreeMap;
 
 /// Every poster in a row or grid. `state` is absent for a title outside the library that no
@@ -22,6 +23,8 @@ pub struct Card {
     pub poster: Option<String>,
     /// TMDB's vote average, 0 to 10.
     pub rating: Option<f64>,
+    #[serde(default, rename = "ratingSources")]
+    pub rating_sources: Vec<RatingSource>,
     /// One word of the status vocabulary: `available`, `partial`, `requested`, `approved`,
     /// `downloading`, `missing`, `unaired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +501,8 @@ pub struct TitleRecord {
     pub poster: Option<String>,
     pub backdrop: Option<String>,
     pub ratings: Ratings,
+    #[serde(default, rename = "ratingSources")]
+    pub rating_sources: Vec<RatingSource>,
     pub links: Links,
     pub rich: bool,
     /// The title's word in the status vocabulary: what the library has of it, else whether it
@@ -842,6 +847,8 @@ pub struct Billboard {
     pub runtime: Option<i32>,
     pub genres: Vec<String>,
     pub rating: Option<f64>,
+    #[serde(default, rename = "ratingSources")]
+    pub rating_sources: Vec<RatingSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }

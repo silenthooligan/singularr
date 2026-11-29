@@ -749,8 +749,21 @@
   .mq-rating { display: inline-flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; }
   .mq-rating em { font-style: normal; font-size: 10px; font-weight: 750; letter-spacing: 0.02em; padding: 0 5px; border-radius: 3px; line-height: 17px; color: #111; background: var(--text-2); }
   .mq-rating em[data-src="tmdb"] { background: #5cc3a5; } .mq-rating em[data-src="imdb"] { background: #e2b616; }
-  .mq-rating em[data-src="rt"] { background: #f0553d; color: #fff; } .mq-rating em[data-src="rta"] { background: #f0a23d; }
-  .mq-rating em[data-src="mc"] { background: #6c3; }
+  .mq-rating em[data-src="rtCritics"] { background: #ff8d78; color: #111; } .mq-rating em[data-src="rtAudience"] { background: #f0a23d; }
+  .mq-rating em[data-src="metacritic"] { background: #6c3; }
+  .mq-row-rating { display: block; padding-block-start: 3px; font-size: var(--fs-sm); color: var(--text-2); }
+  @media (min-width: 721px) { [data-sortbox].mq-sort-stacked, .mq-row-rating--in-column { display: none; } }
+  .mq-ratings--card { gap: 4px 9px; margin-block-start: 4px; font-size: var(--fs-sm); line-height: 1.4; }
+  .mq-ratings--card .mq-rating { gap: 4px; white-space: nowrap; }
+  a.mq-rating:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .mq-rating-range, .mq-rating-prefs { min-inline-size: 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  .mq-rating-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-block: 8px; }
+  .mq-rating-range input { display: block; inline-size: 100%; min-inline-size: 0; }
+  .mq-rating-prefs { margin-block: 16px; }
+  .mq-rating-prefs legend { font-weight: 650; }
+  .mq-rating-prefs p { color: var(--text-2); margin-block: 0 6px; }
+  .mq-rating-prefs > div { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+  .mq-rating-prefs label { display: inline-flex; align-items: center; gap: 6px; min-block-size: 38px; }
   .mq-rating b { font-weight: 600; } .mq-rating small { color: var(--text-2); font-size: var(--fs-sm); }
 }
 

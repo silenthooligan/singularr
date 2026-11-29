@@ -90,8 +90,7 @@
   /** A card's state with this browser's requests laid over: a title asked for here reads "Requested". */
   P.stateOf = c => c.state || (asked().has(c.id) ? 'requested' : undefined);
   /** A poster card with the person's requests laid over. opts as MQ.card, plus noKind (rows of one kind leave out "Movie" or "Show"). */
-  P.card = (c, opts = {}) => MQ.card({ ...c, state: P.stateOf(c) }, opts.noKind && opts.meta == null
-    ? { ...opts, meta: MQ.join([c.year, c.rating ? html`<span class="mq-inline" style="gap:3px">${icon('star')}${Number(c.rating).toFixed(1)}</span>` : ''], raw('<span class="faint">·</span>')) } : opts);
+  P.card = (c, opts = {}) => MQ.card({ ...c, state: P.stateOf(c) }, opts);
   /** True when every card is of one kind. */
   P.oneKind = cards => new Set((cards || []).map(c => c.kind)).size <= 1;
   P.inLibrary = c => ['available', 'partial'].includes(P.stateOf(c));
