@@ -162,6 +162,7 @@ def check(browser, base, width, path):
     button("Test connection").click()
     expect(page.get_by_text("Connection verified", exact=True)).to_be_visible()
     api.sections = [{"id":"studio-plex-4", "plexKey":"4", "name":"Documentaries", "kind":"movie"},
+                    {"id":"studio-plex-6", "plexKey":"6", "name":"Limited series", "kind":"show"},
                     {"id":"studio-plex-east-1", "plexKey":"1", "name":"Other server"},
                     {"id":"radarr", "plexKey":None, "name":"Manager library"}]
     api.index_error = True
@@ -170,6 +171,9 @@ def check(browser, base, width, path):
     api.index_error = False
     button("Refresh list").click()
     expect(page.get_by_text("Documentaries", exact=True)).to_be_visible()
+    rows = page.locator("[data-pc-libs] li")
+    expect(rows.filter(has_text="Documentaries")).to_contain_text("Movies")
+    expect(rows.filter(has_text="Limited series")).to_contain_text("Shows")
     expect(page.get_by_text("Other server", exact=True)).to_have_count(0)
     expect(page.get_by_text("Manager library", exact=True)).to_have_count(0)
     link("Libraries").click()

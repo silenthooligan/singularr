@@ -21,6 +21,7 @@
       throw e;
     }
   }
+  const libraryKinds = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home video', photo: 'Photos' };
   const matchingSections = (rows, view) => view?.configured
     ? rows.filter(l => typeof l.plexKey === 'string' && l.plexKey && l.id === view.integrationId + '-' + l.plexKey && l.name)
     : [];
@@ -128,7 +129,7 @@
         const data = await MQ.fetchJson('/libraries', { tries: 1 });
         if (!Array.isArray(data?.libraries)) throw new Error();
         const rows = matchingSections(data.libraries, view);
-        box.innerHTML = String(rows.length ? html`<ul>${rows.map(l => html`<li>${l.name}</li>`)}</ul><small>From the last library sync for this integration.</small>`
+        box.innerHTML = String(rows.length ? html`<ul>${rows.map(l => html`<li><span>${l.name}</span><small>${libraryKinds[l.kind] || l.kind || 'Library'}</small></li>`)}</ul><small>From the last library sync for this integration.</small>`
           : html`<p>No Plex sections indexed yet. Refresh after the next library sync.</p>`);
       } catch { box.textContent = 'Could not read the library index. Use Refresh list to try again.'; }
       finally { btn.removeAttribute('aria-busy'); }

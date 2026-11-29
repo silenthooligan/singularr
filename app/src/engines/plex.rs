@@ -652,7 +652,7 @@ impl Plex {
     pub fn new(config: &MediaServerConfig, out: Outbound) -> Option<Self> {
         Some(Plex {
             id: config.id.clone(),
-            base: config.url.clone()?,
+            base: config.endpoint()?,
             token: config.secret.clone()?,
             web: WEB_APP.to_string(),
             out,

@@ -149,22 +149,11 @@ async fn serve_owner() -> Result<(), String> {
         applied,
     });
     let (revision, effective, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
-    // General deployment pruning runs once at startup. Saving Plex only refreshes Plex data.
-    let pruned = if trusted && !updates.bootstrap.integrations.is_empty() {
-        singularr::api::state::prune_unconfigured(&pool, &journal, &effective)
-            .await
-            .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
-    } else {
-        Default::default()
-    };
-    if !pruned.is_empty() {
-        tracing::warn!(report = ?pruned, "rows of integrations the configuration no longer lists were removed or set aside");
-    }
     let initial = owner_generation(
         effective,
         revision,
         trusted,
-        pool.clone(),
+        true,
         journal.clone(),
         updates.clone(),
         prometheus_layer.clone(),
@@ -302,7 +291,7 @@ async fn serve_owner() -> Result<(), String> {
                 config,
                 next,
                 trusted,
-                pool.clone(),
+                false,
                 journal.clone(),
                 updates.clone(),
                 prometheus_layer.clone(),
@@ -379,7 +368,7 @@ async fn effective_connection(
 /// One complete set of consumers of the same immutable configuration and transport.
 struct Generation {
     router: Router,
-    jobs: singularr::lifecycle::jobs::Jobs,
+    jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
     fenced: Option<sqlx::PgPool>,
@@ -403,7 +392,9 @@ impl Generation {
         if let Some(sync) = &self.sync {
             sync.stop();
         }
-        self.jobs.stop().await;
+        if let Some(jobs) = self.jobs {
+            jobs.stop().await;
+        }
         if let Some(pool) = self.fenced {
             pool.close().await;
         }
@@ -417,7 +408,7 @@ async fn owner_generation(
     config: Config,
     revision: i64,
     trusted: bool,
-    pool: sqlx::PgPool,
+    starting: bool,
     journal: Journal,
     updates: Arc<ConnectionUpdates>,
     metrics: axum_prometheus::PrometheusMetricLayer<'static>,
@@ -442,12 +433,23 @@ async fn owner_generation(
         ),
         None => None,
     };
-    let pool = fenced.clone().unwrap_or(pool);
+    let pool = fenced.clone().unwrap_or_else(|| updates.pool.clone());
     let plex_id = config
         .media_servers
         .iter()
         .find(|s| s.kind == singularr::core::config::MediaServerKind::Plex)
         .map(|s| s.id.clone());
+    // General deployment pruning runs once at startup. Saving Plex only refreshes Plex data.
+    let pruned = if starting && trusted && !updates.bootstrap.integrations.is_empty() {
+        singularr::api::state::prune_unconfigured(&pool, &journal, &config)
+            .await
+            .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
+    } else {
+        Default::default()
+    };
+    if !pruned.is_empty() {
+        tracing::warn!(report = ?pruned, "rows of integrations the configuration no longer lists were removed or set aside");
+    }
     let loaded = policy::load(&config.policy_path).map_err(|e| e.to_string())?;
     if let Some(warning) = &loaded.warning {
         tracing::warn!("{warning}");
@@ -499,7 +501,7 @@ async fn owner_generation(
         tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, reads = rule.reads.len(), acts = rule.acts.len(), gets = rule.gets.len(), "outbound allowlist");
     }
     let outbound =
-        Outbound::new(allow, config.bootstrap.http_timeout).map_err(|e| e.to_string())?;
+        singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
     let engines = Arc::new(EngineSet::from_config(&config, &outbound));
     // What Singularr may do with each integration: what the configuration fixes is in force
     // already, what the owner saved in the interface is put in force here.
@@ -581,19 +583,20 @@ async fn owner_generation(
         observe::engine_up(&engine.id, false);
     }
     // The pass rows of a loop this process does not run would keep their integration down.
-    match engines
-        .forget_other_passes(&pool, config.sync.enabled)
-        .await
-    {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(
-            rows = n,
-            "pass rows of passes this process does not run removed"
-        ),
-        Err(e) => tracing::warn!(error = %e, "the pass rows could not be tidied"),
+    if trusted {
+        match engines
+            .forget_other_passes(&pool, config.sync.enabled)
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                rows = n,
+                "pass rows of passes this process does not run removed"
+            ),
+            Err(e) => tracing::warn!(error = %e, "the pass rows could not be tidied"),
+        }
     }
-
-    let sync = if config.sync.enabled {
+    let sync = if trusted && config.sync.enabled {
         let assess = Arc::new(Assessor::live(
             active.clone(),
             editions.clone(),
@@ -611,9 +614,7 @@ async fn owner_generation(
             Requests::new(&config.request_rules).rules,
         ))
     } else {
-        tracing::warn!(
-            "SINGULARR_SYNC_ENABLED is off: the catalog is served as it is and no engine is asked"
-        );
+        tracing::warn!("Integration sync is inactive: serving the existing catalog");
         None
     };
 
@@ -705,42 +706,48 @@ async fn owner_generation(
     // index and the dispatcher read Singularr's own tables. With the sync it runs the passes of the
     // integrations, the processing rules and the plays too. The runtime's own statements have a
     // pool of their own: a heartbeat never waits behind a query of the app.
-    let sync_engines = sync.as_ref().map(|_| engines.as_ref());
-    let runtime_pool = db::connect_url(
-        &config.bootstrap.database_url,
-        singularr::lifecycle::jobs::connections(sync_engines),
-    )
-    .await
-    .map_err(|e| format!("the job runtime could not reach the database: {e}"))?;
-    let jobs = singularr::lifecycle::jobs::start(
-        &config,
-        singularr::lifecycle::jobs::JobsDeps {
-            runtime: runtime_pool,
-            pool: pool.clone(),
-            journal: journal.clone(),
-            settings: settings.clone(),
-            editions: Arc::new(editions.list.clone()),
-            music: music_library.clone(),
-            home_movies: home_movies.clone(),
-            search: search.clone(),
-            metadata: metadata.clone(),
-            notify: notify.clone(),
-            describe: Arc::new(singularr::api::notifications::Describer::new(
-                pool.clone(),
-                &config,
-                settings.clone(),
-            )),
-            engines: engines.clone(),
-            sync: sync.as_ref().map(|s| s.jobs()),
-            processing: processing_deps,
-            plays: plays_deps,
-            locations: location_deps,
-            guides: Some(guide_deps),
-            intents: rules,
-        },
-    )
-    .await
-    .map_err(|e| format!("the job schedules could not be written: {e}"))?;
+    let jobs = if trusted {
+        let sync_engines = sync.as_ref().map(|_| engines.as_ref());
+        let runtime_pool = db::connect_url(
+            &config.bootstrap.database_url,
+            singularr::lifecycle::jobs::connections(sync_engines),
+        )
+        .await
+        .map_err(|e| format!("the job runtime could not reach the database: {e}"))?;
+        let jobs = singularr::lifecycle::jobs::start(
+            &config,
+            singularr::lifecycle::jobs::JobsDeps {
+                runtime: runtime_pool,
+                pool: pool.clone(),
+                journal: journal.clone(),
+                settings: settings.clone(),
+                editions: Arc::new(editions.list.clone()),
+                music: music_library.clone(),
+                home_movies: home_movies.clone(),
+                search: search.clone(),
+                metadata: metadata.clone(),
+                notify: notify.clone(),
+                describe: Arc::new(singularr::api::notifications::Describer::new(
+                    pool.clone(),
+                    &config,
+                    settings.clone(),
+                )),
+                engines: engines.clone(),
+                sync: sync.as_ref().map(|s| s.jobs()),
+                processing: processing_deps,
+                plays: plays_deps,
+                locations: location_deps,
+                guides: Some(guide_deps),
+                intents: rules,
+            },
+        )
+        .await
+        .map_err(|e| format!("the job schedules could not be written: {e}"))?;
+
+        Some(jobs)
+    } else {
+        None
+    };
 
     let state = AppState::new(Inner {
         notify,

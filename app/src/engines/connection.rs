@@ -1,9 +1,11 @@
 //! Effective Plex connection. Read deployment pins from the original bootstrap configuration.
 //! The public view never opens a credential. Only an owner runtime resolves a saved token.
 mod overlay;
+mod resolver;
 use crate::core::config::{Config, MediaServerConfig, MediaServerKind};
 use crate::core::error::{AppError, AppResult};
 pub use overlay::with_saved_plex;
+pub use resolver::outbound;
 use serde::Serialize;
 use singularr_platform::credentials::{CredentialError, CredentialKey};
 use sqlx::{PgConnection, PgPool};

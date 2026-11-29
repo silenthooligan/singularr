@@ -556,6 +556,14 @@ async fn plex_connection_projections_withhold_embedded_credentials_everywhere() 
             &[("PLEX_URL", &url), ("PLEX_TOKEN", token)],
         );
         assert!(!st.config.to_string().contains(token));
+        let allow = singularr::engines::service::allowlist(&st.config).unwrap();
+        assert!(
+            !allow
+                .hosts()
+                .any(|(address, rule)| address.contains(token) || rule.label == "plex")
+        );
+        assert!(st.engines.plex_server().is_none());
+        assert!(!st.config.integration("plex").unwrap().configured());
         let app = routes::router(st);
         for path in [
             "/api/v1/integrations/plex/connection",
@@ -568,6 +576,8 @@ async fn plex_connection_projections_withhold_embedded_credentials_everywhere() 
             if path.ends_with("/connection") {
                 assert!(v["url"].is_null());
                 assert_eq!(v["tokenSet"], true);
+                assert_eq!(v["configured"], false);
+                assert_eq!(v["editable"], false);
             } else if path.ends_with("/plex") {
                 let field = v["settings"]
                     .as_array()

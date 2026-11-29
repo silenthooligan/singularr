@@ -1014,7 +1014,7 @@ pub static SECTIONS: &[Section] = &[
                     .restart(),
                     Field::new(
                         "system.connectionKey", "Deployment connection key", Kind::Secret,
-                        "Used across owner servers. When unset, connection credentials use the key file in the data folder.",
+                        "Encrypts saved connection credentials when set by the deployment",
                     )
                     .env(&["SINGULARR_CONNECTION_KEY"])
                     .restart(),

@@ -234,6 +234,8 @@ pub struct Outbound {
     allow: Arc<Allowlist>,
     targets: Targets,
     transport: Arc<dyn Transport>,
+    /// An integration that needs a direct connection with its own address policy.
+    direct_integration: Option<(String, Arc<dyn Transport>)>,
     /// Each integration's guard, by the label it is called under.
     guards: Arc<Mutex<HashMap<String, Arc<Guard>>>>,
 }
@@ -439,21 +441,21 @@ pub(crate) fn jitter() -> f64 {
 }
 
 /// One reqwest client: a connect timeout, a total timeout, no redirects, and a user agent that
-/// names the program. With `proxies`, the environment's proxy (`HTTP_PROXY`, `ALL_PROXY` and
-/// their lower-case forms) carries the calls.
-fn reqwest_client(timeout: Duration, proxies: bool) -> Result<reqwest::Client, OutboundError> {
-    let mut builder = reqwest::Client::builder()
+/// names the program. The caller chooses the proxy and DNS settings.
+fn reqwest_client(
+    builder: reqwest::ClientBuilder,
+    timeout: Duration,
+) -> Result<reqwest::Client, OutboundError> {
+    builder
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10).min(timeout))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("singularr/", env!("CARGO_PKG_VERSION")));
-    if !proxies {
-        builder = builder.no_proxy();
-    }
-    builder.build().map_err(|e| OutboundError::Transport {
-        host: "(client)".to_string(),
-        message: e.to_string(),
-    })
+        .user_agent(concat!("singularr/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| OutboundError::Transport {
+            host: "(client)".to_string(),
+            message: e.to_string(),
+        })
 }
 
 impl Outbound {
@@ -469,14 +471,30 @@ impl Outbound {
     /// The production client: one reqwest client, a connect timeout, a total timeout, no
     /// redirects, and a user agent that names the program.
     pub fn new(allow: Allowlist, timeout: Duration) -> Result<Self, OutboundError> {
-        Ok(Outbound {
-            allow: Arc::new(allow),
-            targets: Targets::default(),
-            transport: Arc::new(ReqwestTransport {
-                client: reqwest_client(timeout, true)?,
+        Ok(Self::with_transport(
+            allow,
+            Arc::new(ReqwestTransport {
+                client: reqwest_client(reqwest::Client::builder(), timeout)?,
             }),
-            guards: Arc::default(),
-        })
+        ))
+    }
+
+    /// Route calls admitted under this integration's label through its resolver. Proxies
+    /// would resolve the endpoint themselves, so this client connects directly.
+    pub fn with_direct_resolver(
+        mut self,
+        label: &str,
+        timeout: Duration,
+        resolver: impl reqwest::dns::Resolve + 'static,
+    ) -> Result<Self, OutboundError> {
+        let builder = reqwest::Client::builder().no_proxy().dns_resolver(resolver);
+        self.direct_integration = Some((
+            label.to_owned(),
+            Arc::new(ReqwestTransport {
+                client: reqwest_client(builder, timeout)?,
+            }),
+        ));
+        Ok(self)
     }
 
     /// A client for one address of this machine and one GET there, past any proxy: a proxy
@@ -505,14 +523,12 @@ impl Outbound {
         }
         let mut allow = Allowlist::default();
         allow.allow_integration(label, base, Calls::default().get(get))?;
-        Ok(Outbound {
-            allow: Arc::new(allow),
-            targets: Targets::default(),
-            transport: Arc::new(ReqwestTransport {
-                client: reqwest_client(timeout, false)?,
+        Ok(Self::with_transport(
+            allow,
+            Arc::new(ReqwestTransport {
+                client: reqwest_client(reqwest::Client::builder().no_proxy(), timeout)?,
             }),
-            guards: Arc::default(),
-        })
+        ))
     }
 
     /// A client over another transport (recorded answers in tests).
@@ -521,6 +537,7 @@ impl Outbound {
             allow: Arc::new(allow),
             targets: Targets::default(),
             transport,
+            direct_integration: None,
             guards: Arc::default(),
         }
     }
@@ -702,15 +719,15 @@ impl Outbound {
             checked.url.path().to_string()
         };
         let label = checked.label.clone();
+        let transport = match &self.direct_integration {
+            Some((id, direct)) if !checked.target && id == &label => direct,
+            _ => &self.transport,
+        };
         let started = Instant::now();
         let result = match sink {
-            Some(sink) => {
-                self.transport
-                    .send_into(checked.url.clone(), req, sink)
-                    .await
-            }
+            Some(sink) => transport.send_into(checked.url.clone(), req, sink).await,
             None => {
-                self.transport
+                transport
                     .send_capped(checked.url.clone(), req, max_body)
                     .await
             }
@@ -801,6 +818,42 @@ pub fn expect_ok(url: &str, res: &OutResponse) -> Result<(), OutboundError> {
 mod tests {
     use super::recorded::Recorded;
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_selected_integration_uses_the_direct_resolver() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::sync::atomic::AtomicBool;
+
+        struct Denied(Arc<AtomicBool>);
+        impl Resolve for Denied {
+            fn resolve(&self, name: Name) -> Resolving {
+                assert_eq!(name.as_str(), "media.invalid");
+                self.0.store(true, Ordering::Relaxed);
+                Box::pin(async { Err(std::io::Error::other("fixture refused address").into()) })
+            }
+        }
+
+        let mut allow = allow();
+        allow
+            .allow_integration("media", "http://media.invalid", Calls::default().get("/"))
+            .unwrap();
+        let recorded = Recorded::new();
+        recorded.answer(Method::Get, "/api/v3/tag", 200, "[]");
+        let called = Arc::new(AtomicBool::new(false));
+        let out = Outbound::with_transport(allow, recorded.clone())
+            .with_direct_resolver("media", Duration::from_secs(2), Denied(called.clone()))
+            .unwrap();
+        let other = out
+            .send(OutRequest::get("http://192.0.2.61:7979/api/v3/tag"))
+            .await
+            .unwrap();
+        assert_eq!(other.status, 200);
+        assert!(!called.load(Ordering::Relaxed));
+        let req = OutRequest::get("http://media.invalid/").timeout(Duration::from_secs(2));
+        assert!(out.send(req).await.is_err());
+        assert!(called.load(Ordering::Relaxed));
+        assert_eq!(recorded.methods_seen(), vec![Method::Get]);
+    }
 
     fn allow() -> Allowlist {
         let mut a = Allowlist::with_metadata_providers();

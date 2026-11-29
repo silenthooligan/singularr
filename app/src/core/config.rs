@@ -182,9 +182,15 @@ pub struct Integration {
 }
 
 impl Integration {
+    fn usable_url(&self) -> bool {
+        self.url.is_some()
+            && (self.kind != IntegrationType::Plex
+                || visible_plex_url(self.url.as_deref(), self.secret.as_deref()).is_some())
+    }
+
     /// Address and (where the type needs one) secret are set, so the integration is asked.
     pub fn configured(&self) -> bool {
-        self.url.is_some() && (self.secret.is_some() || self.secret_optional)
+        self.usable_url() && (self.secret.is_some() || self.secret_optional)
     }
 
     pub fn configured_manager(&self) -> bool {
@@ -195,6 +201,8 @@ impl Integration {
     pub fn missing(&self) -> Option<String> {
         if self.url.is_none() {
             Some(format!("{} is not set", self.url_var))
+        } else if !self.usable_url() {
+            Some("Use a Plex base address without credentials, a query or a fragment".into())
         } else if self.secret.is_none() && !self.secret_optional {
             Some(format!("{} is not set", self.secret_var))
         } else {
@@ -286,8 +294,18 @@ pub struct MediaServerConfig {
 }
 
 impl MediaServerConfig {
+    /// An address eligible for both adapter construction and outbound registration. Reject
+    /// a legacy Plex URL carrying credentials before its prefix can appear in a rule or log.
+    pub(crate) fn endpoint(&self) -> Option<String> {
+        if self.kind == MediaServerKind::Plex {
+            visible_plex_url(self.url.as_deref(), self.secret.as_deref())
+        } else {
+            self.url.clone()
+        }
+    }
+
     pub fn configured(&self) -> bool {
-        self.url.is_some() && self.secret.is_some()
+        self.secret.is_some() && self.endpoint().is_some()
     }
 }
 
@@ -856,14 +874,16 @@ pub(crate) fn plex_base_url(input: &str) -> Option<String> {
     if matches!(
         host,
         "metadata.google.internal" | "instance-data.ec2.internal" | "metadata.azure.internal"
-    ) || host.parse::<std::net::IpAddr>().is_ok_and(forbidden_ip)
+    ) || host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(forbidden_plex_ip)
     {
         return None;
     }
     Some(url.as_str().trim_end_matches('/').to_owned())
 }
 
-fn forbidden_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn forbidden_plex_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ip) => {
             ip.is_link_local()
@@ -879,17 +899,22 @@ fn forbidden_ip(ip: std::net::IpAddr) -> bool {
                 || ip == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
                 || ip
                     .to_ipv4_mapped()
-                    .is_some_and(|v4| forbidden_ip(std::net::IpAddr::V4(v4)))
+                    .is_some_and(|v4| forbidden_plex_ip(std::net::IpAddr::V4(v4)))
         }
     }
 }
 
 /// Safe address for logs and public views. Even a syntactically valid proxy prefix can
-/// contain the configured token. Such addresses can still be used by a pinned deployment.
+/// contain the configured token. They stay deployment-owned but are ineligible for transport.
 pub(crate) fn visible_plex_url(input: Option<&str>, token: Option<&str>) -> Option<String> {
-    input
-        .and_then(plex_base_url)
-        .filter(|url| !token.is_some_and(|secret| !secret.is_empty() && url.contains(secret)))
+    let input = input?;
+    let url = plex_base_url(input)?;
+    if token.is_some_and(|secret| {
+        !secret.is_empty() && (input.contains(secret) || url.contains(secret))
+    }) {
+        return None;
+    }
+    Some(url)
 }
 
 /// An address without its trailing `/`.

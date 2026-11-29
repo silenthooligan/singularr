@@ -210,9 +210,9 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     for site in config.seerr.iter().filter(|s| s.configured()) {
         allow.allow_engine(&site.id, &site.url, &[])?;
     }
-    for m in config.media_servers.iter().filter(|m| m.configured()) {
-        if let Some(url) = &m.url {
-            let (root, calls) = media_server_calls(m, url);
+    for m in config.media_servers.iter().filter(|m| m.secret.is_some()) {
+        if let Some(url) = m.endpoint() {
+            let (root, calls) = media_server_calls(m, &url);
             allow.allow_integration(&m.id, &root, calls)?;
         }
     }

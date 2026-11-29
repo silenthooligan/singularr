@@ -128,7 +128,7 @@
   .pc-check, .pc-libraries { padding-block-start: 12px; border-block-start: 1px solid var(--line); }
   .pc-libraries header { justify-content: space-between; }
   .pc-libraries ul { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; padding: 0; margin: 0 0 5px; }
-  .pc-libraries li { padding: 3px 9px; border-radius: var(--r); background: var(--sunk); overflow-wrap: anywhere; }
+  .pc-libraries li { display: grid; min-inline-size: 0; gap: 2px; padding: 5px 9px; border-radius: var(--r); background: var(--sunk); overflow-wrap: anywhere; }
   .pc-verify { display: grid; align-content: start; gap: 16px; }
   @media (min-width: 1200px) {
     .st-panel > .pc-panel:has(.pc-verify) { grid-template-columns: minmax(0, 3fr) minmax(240px, 2fr); column-gap: 32px; }

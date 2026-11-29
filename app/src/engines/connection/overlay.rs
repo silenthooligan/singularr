@@ -13,6 +13,11 @@ pub fn with_saved_plex(config: &Config, server: &MediaServerConfig) -> Result<Co
         return Err("Plex is configured by the deployment.".into());
     }
     let url = server.url.as_deref().expect("configured server");
+    // Literal addresses bypass DNS in the HTTP connector. Check restored connections at
+    // the same boundary as new ones before giving them to any adapter.
+    if crate::core::config::plex_base_url(url).is_none() {
+        return Err("This address cannot be used for Plex.".into());
+    }
     let mut reserved = crate::engines::service::allowlist(config).map_err(|e| e.to_string())?;
     // A listed connection may still await its key or have no adapter yet.
     for i in &config.integrations {
