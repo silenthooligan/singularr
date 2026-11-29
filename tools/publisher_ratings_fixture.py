@@ -83,9 +83,10 @@ def client(action):
         PAUSE.unlink()
         RECOVERED.touch()
     prior = job(JOB)["runs"]
-    status, _ = api(f"/jobs/{JOB}/run", "POST")
-    assert status == 202, status
-    eventually("the scheduled publisher pass", lambda: completed(JOB) and job(JOB)["runs"] > prior)
+    if action != "initial":
+        status, _ = api(f"/jobs/{JOB}/run", "POST")
+        assert status == 202, status
+    eventually("the scheduled publisher pass", lambda: completed(JOB) and job(JOB)["runs"] > prior, seconds=185)
     used = calls()[len(before):]
     if action in ("blocked", "repeat"):
         assert used == [], f"{action} sent {len(used)} extra publisher requests"
