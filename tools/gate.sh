@@ -94,6 +94,8 @@ fi
 # The SDK alone, with no feature: what a connector built on it compiles against.
 step "tests (singularr-sdk, no features)" \
   cargo test --locked -p singularr-sdk
+step "tests (standalone Tautulli connector)" \
+  cargo test --locked -p singularr-connector-tautulli
 # The platform alone, against the same server: its database tests (keys, the journal, the
 # migration runner, the settings, the access book, the job runtime) build and pass without the
 # app. Its test kit (`testkit`) holds what only tests call.

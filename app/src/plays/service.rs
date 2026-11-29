@@ -456,7 +456,7 @@ pub async fn tautulli_pass(
             .collect();
         read += size;
         new += absorb_all(deps, records).await.map_err(db)?.new;
-        if size < TAUTULLI_PAGE as usize {
+        if page.received < TAUTULLI_PAGE as usize {
             break;
         }
     }

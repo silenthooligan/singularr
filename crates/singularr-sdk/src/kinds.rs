@@ -1205,6 +1205,8 @@ pub struct HistoryPlay {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryPage {
     pub plays: Vec<HistoryPlay>,
+    /// Source rows received before incomplete records were discarded. Used for paging.
+    pub received: usize,
     /// Plays the question matches, over every page.
     pub total: i64,
 }
