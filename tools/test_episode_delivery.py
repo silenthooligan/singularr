@@ -57,6 +57,12 @@ def exercise(phase):
     eventually("workspace readiness", lambda: ready("workspace"))
     if phase == "owner-ready":
         return
+    if phase == "grant-viewers":
+        for account in (11, 12):
+            viewer = owner(f"/requests/viewers/{account}", "PUT",
+                           {"allowed": True, "displayName": f"Fixture viewer {account}"})
+            assert viewer["allowed"] and viewer["plexAccountId"] == str(account)
+        return
     eventually("restricted portal readiness", lambda: ready("portal"))
     if phase == "seed-legacy":
         location, _ = page("/show/42/request", "OTHER_VIEWER", {"seasons": VIEWER_SEASON, "episode": 1, "episode_id": 81})
@@ -135,7 +141,8 @@ def exercise(phase):
         result = owner(request + "/verify", "POST")
         assert result["state"] == "available" and owner(request + "/verify", "POST")["state"] == "available"
         url, receipt = page("/requests")
-        assert url == "/requests" and "Fixture series" in receipt and "Available" in receipt
+        assert url == "/requests", f"Viewer was redirected after the workspace restart: {url}"
+        assert "Fixture series" in receipt and "Available" in receipt
         assert "Fixture series" not in page("/requests", "OTHER_VIEWER")[1]
         assert RECEIPT.read_text().splitlines() == ["import"], "Duplicate manager command"
         assert file_hash(DEST) == file_hash(SOURCE) == os.environ["SOURCE_SHA256"]
@@ -226,12 +233,14 @@ def run(image, asset, folder, viewer_season=1, native_viewers=False):
         phase("owner-ready")
         def sql(statement):
             return docker("exec", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
+        # Sonarr imports need no Seerr connection. Grant these fixture viewers access
+        # through the same owner API used by a real installation before minting their cookies.
         seeded = () if native_viewers else ("VIEWER", "OTHER_VIEWER")
+        if seeded:
+            phase("grant-viewers")
         for index, viewer in enumerate(seeded, 11):
             token_hash = hashlib.sha256(credentials[viewer].encode()).hexdigest()
-            sql(f"""INSERT INTO seerr_users(site,seerr_user_id,display_name,plex_id)
-                        VALUES('plex',{index + 10},'Fixture viewer {index}',{index});
-                    INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
+            sql(f"""INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
                         VALUES('{token_hash}',{index},now()+interval '1 day');""")
         docker("create", "--network", label, "--network-alias", "portal", "--name", portal, *env({
             "SINGULARR_FACE": "requests", "SINGULARR_REQUESTS_DATABASE_URL": f"postgres://singularr_requests:{portal_pass}@db/singularr",
