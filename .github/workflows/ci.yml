@@ -56,6 +56,8 @@ jobs:
         run: SMOKE_IMAGE="$IMAGE" bash tools/smoke.sh
       - name: Connect Plex in a fresh installation
         run: python3 tools/test_plex_runtime.py "$IMAGE"
+      - name: Admit and revoke native Plex viewers
+        run: python3 tools/test_native_viewers.py "$IMAGE"
       - name: Fulfill an individual episode request
         run: |
           python3 tools/test_episode_delivery.py "$IMAGE"
@@ -77,6 +79,7 @@ jobs:
           python tools/test_management_paths.py
           python tools/test_plex_connection.py
           python tools/test_episode_experience.py
+          python tools/test_viewer_access_ui.py
 
   blocklists:
     name: content blocker lists
