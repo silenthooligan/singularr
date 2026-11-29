@@ -1,11 +1,10 @@
 # Roadmap
 
-Singularr is built to manage a media library as one application in place of a set of single-purpose
-apps. It is designed for any media server (Plex, Jellyfin, Emby, Kodi) and any download client.
+Singularr is built to manage a media library from one application. The public edition targets Plex, its managers and download clients. The engine uses service connectors so other editions can select their own services.
 
 ## Releases
 
-**[0.2.0](https://github.com/silenthooligan/singularr/milestone/3), done:**
+**[0.2.0](https://github.com/silenthooligan/singularr/milestone/3) beta**
 
 - The act outbox: every change Singularr asks of a service is written down first, sent once and
   confirmed by reading the service ([#25](https://github.com/silenthooligan/singularr/issues/25)).
@@ -17,8 +16,15 @@ apps. It is designed for any media server (Plex, Jellyfin, Emby, Kodi) and any d
 - The dependency audit in CI ([#29](https://github.com/silenthooligan/singularr/issues/29)).
 - Signed release images with a record of their build
   ([#28](https://github.com/silenthooligan/singularr/issues/28)).
+- Scoped program keys for reading and acting through the API. Viewer addresses and locations stay owner-only. [API key grants](https://github.com/silenthooligan/singularr/issues/50)
 
-**[0.3.0](https://github.com/silenthooligan/singularr/milestone/4), next:**
+**[0.2.1](https://github.com/silenthooligan/singularr/milestone/5)**
+
+- Select only the Plex connector when building the default edition. [Plex edition](https://github.com/silenthooligan/singularr/issues/56)
+- Find a title's files in one place and inspect release facts during interactive search. [File search](https://github.com/silenthooligan/singularr/issues/45) and [release search](https://github.com/silenthooligan/singularr/issues/46)
+- Isolate shared search indexes and make dialogs keyboard accessible. [Search isolation](https://github.com/silenthooligan/singularr/issues/51) and [dialog navigation](https://github.com/silenthooligan/singularr/issues/52)
+
+**[0.3.0](https://github.com/silenthooligan/singularr/milestone/4)**
 
 - The Tdarr controller, second half: processing rules start runs and take over from the processing
   bridge one flow at a time, each after a week in shadow; batches; protection. The processing bridge
@@ -30,16 +36,18 @@ apps. It is designed for any media server (Plex, Jellyfin, Emby, Kodi) and any d
   ([#41](https://github.com/silenthooligan/singularr/issues/41)).
 - Basic steps for a stock Tdarr, built from Tdarr's Community plugins, beside the smart steps that
   need the processing toolkit on the node ([#42](https://github.com/silenthooligan/singularr/issues/42)).
+- Request an individual episode from the public portal and follow its fulfillment. Show ratings with their sources on title pages. [Native requests](https://github.com/silenthooligan/singularr/issues/47) and [ratings](https://github.com/silenthooligan/singularr/issues/48)
+- Connect demand-based triggers, signed webhooks and optional user scripts to the same actions exposed by the API. [Automation](https://github.com/silenthooligan/singularr/issues/53) and [webhook delivery ownership](https://github.com/silenthooligan/singularr/issues/55)
 
 ## Milestones
 
 - **[MVP](https://github.com/silenthooligan/singularr/milestone/1):** Singularr runs a library without
   Radarr, Sonarr and Seerr. Native search, grab and import, requests fulfilled by Singularr, its own
-  catalog, built-in sign-in and first-run setup, and viewer sign-in on every supported media server. A
+  catalog, built-in sign-in and first-run setup, and Plex viewer sign-in. A
   new install needs no sign-in proxy.
 - **[Product launch](https://github.com/silenthooligan/singularr/milestone/2):** every job on the roadmap
-  is native: subtitles, retention, download cleanup, collections and gaps. Kodi as a player and a light
-  theme.
+  is native: subtitles, retention, download cleanup, collections and gaps. A light theme and documentation at singularr.org. [Documentation](https://github.com/silenthooligan/singularr/issues/49)
+- **[Alternate media server editions](https://github.com/silenthooligan/singularr/milestone/6)** tracks separate distributions.
 
 ## Principles
 
@@ -64,7 +72,7 @@ a time.
 | Quality profiles, lists and naming ([profiles.md](profiles.md)) | custom formats, profiles, naming screens | Singularr's rules score every release; the managers apply their own; the TRaSH Guides read in Rules, Guides | the guide's items imported into Singularr's rules; Singularr's rules only (stage 3) |
 | Search and grab | Radarr, Sonarr | through the managers, with Singularr's verdict beside theirs | through indexers and download clients directly (stage 2) |
 | Import, renaming and upgrades | Radarr, Sonarr, import scripts | the managers | Singularr places, names, verifies and upgrades files (stage 2) |
-| Requests | Seerr, Jellyseerr | Singularr Requests in front of Seerr | Singularr fulfills them (stage 3) |
+| Requests | Seerr | The portal records movie and season requests. For fulfillment the viewer submits them separately in Seerr | Native episode selection and fulfillment (stage 3) |
 | Play statistics | Tautulli | recorded from each media server's sessions, with a Tautulli import | |
 | Notifications | Notifiarr, Apprise | built in since 0.1 | |
 | Processing | import scripts, Tdarr's own screens | flows built in Singularr and run on Tdarr: Apply, runs started by hand, the output handed back through the managers. Rules send through the processing bridge | rules start runs, import checks as rules, every manager and plain folders, basic steps for a stock Tdarr (0.3.0) |
@@ -78,7 +86,7 @@ a time.
 
 | Kind | 0.2.0 (beta) | Next |
 |---|---|---|
-| Media servers and players | Plex: libraries, items, sessions, plays, images, viewer sign-in; Jellyfin and Emby: libraries, items, sessions, plays, images (read only; Emby untested against a real server) | Kodi as a player; viewer sign-in with Jellyfin and Emby |
+| Media servers and players | Plex provides libraries, items, sessions, plays, images and viewer sign-in. The current registry also contains read-only adapters for Jellyfin and Emby. | Ship only the Plex connector in the default edition ([#56](https://github.com/silenthooligan/singularr/issues/56)) |
 | Download clients | qBittorrent, Transmission, Deluge, SABnzbd, NZBGet (read only) | write actions for download cleanup (stage 4) |
 | Indexers | through the managers | Prowlarr, Jackett, Torznab and Newznab (stage 2) |
 | Transcoders | Tdarr: Singularr's own flows and libraries, runs, workers and libraries. Smart steps need the processing toolkit on the node | basic steps for a stock Tdarr (0.3.0); others on the same layer |

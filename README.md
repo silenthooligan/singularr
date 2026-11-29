@@ -25,7 +25,8 @@ covers the library, the quality rules and the interface. Each release verdict li
 Singularr connects to services by kind: media servers, download clients, indexers and transcoders.
 Each kind has one layer. Each service has an adapter on its layer. Version 0.2 has adapters for
 Plex, Jellyfin and Emby (media servers), qBittorrent, Transmission, Deluge, SABnzbd and NZBGet
-(download clients) and Tdarr (transcoder). Kodi is next.
+(download clients) and Tdarr (transcoder). The public edition targets Plex. Separate editions for
+other media servers have their own milestone.
 
 ## Status
 
@@ -42,8 +43,8 @@ once and confirms it, and release images that are signed, with a record of their
 ([Verify an image](#verify-an-image)).
 
 The [roadmap](docs/roadmap.md) lists what works today and what comes next. The
-[project board](https://github.com/users/silenthooligan/projects/2) tracks each item. The work is grouped
-in two [milestones](https://github.com/silenthooligan/singularr/milestones): MVP, then Product launch. A release before
+[project board](https://github.com/users/silenthooligan/projects/2) tracks each item. The [milestones](https://github.com/silenthooligan/singularr/milestones) track beta releases, the MVP,
+product launch and alternate media server editions. A release before
 1.0 may change settings or behavior. The [changelog](CHANGELOG.md) lists the changes.
 
 ## Contributing
@@ -60,8 +61,10 @@ cleanup and built-in sign-in. Bug reports from other setups are welcome too.
 views. Each title lists its files, editions and copies. The activity queue shows each item's title,
 edition or episode, the service handling it and its state.
 
-**Singularr Requests** is the portal for viewers. Viewers sign in with their Plex account and request a movie, a
-season or a single episode. Sign-in with Jellyfin and Emby accounts is on the roadmap.
+**Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
+movie or selected seasons. The worker evaluates the request rules and records its decision. For
+fulfillment today, submit the request through Seerr. Single episodes and fulfillment from the
+portal are tracked in [Requests made in Singularr](https://github.com/silenthooligan/singularr/issues/47).
 
 ## Features
 
