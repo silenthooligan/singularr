@@ -541,9 +541,13 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
                    END $$; CREATE TRIGGER test_setup_failure BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION test_setup_failure();")
         .execute(&t.pool).await.unwrap();
     let before = one.settings.value(KEY);
+    let (status, _, failure) = call(&app, "PATCH", path, &owner, Some(connected)).await;
     assert_eq!(
-        call(&app, "PATCH", path, &owner, Some(connected)).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
+        (status, &failure["code"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("singularr.database")
+        )
     );
     assert_eq!(current().await.unwrap(), None);
     assert_eq!(one.settings.value(KEY), before);

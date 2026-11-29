@@ -3,21 +3,22 @@ use super::routes::ApiJson;
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
+use crate::core::journal::event;
+use crate::core::schema::ProblemDoc;
 use crate::settings::{
     INSTANCE, PatchError,
     model::{SettingsPatch, SettingsRefused},
 };
-use axum::response::{IntoResponse, Response};
-use std::collections::BTreeMap;
-const MANAGEMENT_PATH: &str = "general.managementPath";
-use crate::core::journal::event;
-use crate::core::schema::ProblemDoc;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use utoipa::{OpenApi, ToSchema};
+
+const MANAGEMENT_PATH: &str = "general.managementPath";
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
