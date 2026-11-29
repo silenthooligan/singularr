@@ -272,6 +272,9 @@ pub struct RequestIntent {
     pub tmdb_id: i64,
     /// The seasons asked for; empty for a movie.
     pub seasons: Vec<i32>,
+    /// A single episode within the selected season, when the viewer chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i32>,
     pub title: Option<String>,
     pub year: Option<i32>,
     pub asked_at: DateTime<Utc>,
@@ -355,6 +358,9 @@ pub struct FaceMyRequest {
     pub kind: String,
     pub tmdb_id: Option<i64>,
     pub seasons: Vec<i32>,
+    /// A single episode within the selected season, when the viewer chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i32>,
     pub title: Option<String>,
     pub year: Option<i32>,
     pub asked_at: DateTime<Utc>,

@@ -84,6 +84,9 @@ p { margin: 0 0 var(--mq-3); }
 .rq-seasons { border: 0; margin: 0 0 var(--mq-4); padding: 0; }
 .rq-seasons legend { font-weight: 600; margin-bottom: var(--mq-2); }
 .rq-season { display: flex; align-items: center; gap: var(--mq-3); min-height: 44px; border-bottom: 1px solid var(--mq-line); }
+.rq-season-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--mq-3); border-bottom: 1px solid var(--mq-line); }
+.rq-season-row .rq-season { flex: 1 1 12rem; border: 0; }
+.rq-season-row > a { display: inline-flex; align-items: center; min-height: 44px; }
 .rq-season input { width: 20px; height: 20px; accent-color: var(--mq-accent); }
 .rq-season span.rq-season-name { flex: 1; }
 

@@ -647,7 +647,7 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, title, year, created_at AS asked_at, state, processed_at, outcome
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome
      FROM request_intents";
 
 /// Intents not picked up yet, oldest first.
@@ -812,6 +812,25 @@ pub async fn face_seasons(pool: &PgPool, tmdb_id: i64) -> Result<Vec<(i32, Strin
     .await
 }
 
+/// Held episodes and the viewer's own recorded requests in this season.
+pub async fn face_episode_states(
+    pool: &PgPool,
+    token: &str,
+    tmdb_id: i64,
+    season: i32,
+) -> Result<Vec<(i32, String)>, sqlx::Error> {
+    let mut tx = as_session(pool, token).await?;
+    let rows = sqlx::query_as(
+        "SELECT episode_number, CASE WHEN bool_or(held) THEN 'available' ELSE 'recorded' END
+         FROM (SELECT episode_number, true AS held FROM face_episodes WHERE tmdb_id = $1 AND season_number = $2
+               UNION ALL SELECT episode_number, false FROM face_my_requests WHERE tmdb_id = $1 AND seasons = ARRAY[$2]
+                  AND source = 'intent' AND episode_number IS NOT NULL AND status IN ('new','shadow')
+                  AND gate IS DISTINCT FROM 'decline') e GROUP BY episode_number",
+    ).bind(tmdb_id).bind(season).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
 /// Every stored discover list, in order.
 pub async fn face_discover(pool: &PgPool) -> Result<Vec<FaceDiscoverItem>, sqlx::Error> {
     sqlx::query_as::<_, FaceDiscoverItem>(
@@ -836,7 +855,7 @@ pub async fn face_my_requests(
 ) -> Result<Vec<FaceMyRequest>, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
     let rows = sqlx::query_as::<_, FaceMyRequest>(
-        "SELECT source, id, kind, tmdb_id, seasons, title, year, asked_at, status, gate,
+        "SELECT source, id, kind, tmdb_id, seasons, episode_number, title, year, asked_at, status, gate,
                 gate_reason, poster_path, is_4k
          FROM face_my_requests ORDER BY asked_at DESC, id DESC LIMIT 200",
     )
@@ -852,6 +871,7 @@ pub struct IntentWrite<'a> {
     pub kind: &'a str,
     pub tmdb_id: i64,
     pub seasons: &'a [i32],
+    pub episode_number: Option<i32>,
     pub title: Option<&'a str>,
     pub year: Option<i32>,
 }
@@ -863,14 +883,15 @@ pub async fn insert_intent(
 ) -> Result<(), sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
     sqlx::query(
-        "INSERT INTO request_intents (kind, tmdb_id, seasons, title, year)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO request_intents (kind, tmdb_id, seasons, title, year, episode_number)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
     )
     .bind(w.kind)
     .bind(w.tmdb_id)
     .bind(w.seasons)
     .bind(w.title)
     .bind(w.year)
+    .bind(w.episode_number)
     .execute(&mut *tx)
     .await?;
     tx.commit().await

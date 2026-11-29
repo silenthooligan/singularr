@@ -48,7 +48,7 @@ pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput
         seasons: &intent.seasons,
     };
     let gate = season_gate(rules, &input, others);
-    let would_send = if gate.result == "decline" {
+    let would_send = if gate.result == "decline" || intent.episode_number.is_some() {
         Value::Null
     } else {
         let mut body = json!({
@@ -107,6 +107,7 @@ pub async fn process_new(
                         "tmdb_id": intent.tmdb_id,
                         "title": intent.title,
                         "seasons": intent.seasons,
+                        "episode_number": intent.episode_number,
                         "gate": outcome["gate"]["result"],
                         "would_send": outcome["would_send"],
                     }),
@@ -293,6 +294,7 @@ mod tests {
             kind: kind.to_string(),
             tmdb_id: 1396,
             seasons: seasons.to_vec(),
+            episode_number: None,
             title: Some("A Show".to_string()),
             year: Some(2008),
             asked_at: Utc.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap(),
@@ -300,6 +302,16 @@ mod tests {
             processed_at: None,
             outcome: None,
         }
+    }
+
+    #[test]
+    fn an_episode_never_generates_a_whole_season_payload() {
+        let mut single = intent("show", &[1], 1);
+        single.episode_number = Some(2);
+        let result = shadow_outcome(&single, &rules(), &[]);
+        assert_ne!(result["gate"]["result"], "decline");
+        assert_eq!(result["sent"], false);
+        assert!(result["would_send"].is_null());
     }
 
     #[test]
