@@ -7239,6 +7239,10 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     );
 
     // Two episodes can share a season without sharing their request or availability.
+    sqlx::query("INSERT INTO libraries (id,name) VALUES ('episode-fixture','Fixture library')")
+        .execute(&t.pool)
+        .await
+        .unwrap();
     let tid: i64 = sqlx::query_scalar(
         "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title)
          VALUES ('show:episode-fixture','show',876123,'Episode fixture','episode fixture') RETURNING id")
@@ -7251,7 +7255,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     sqlx::query(
         "INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,
         season_number,episode_numbers,relative_path,release_name,name_source,parsed,held)
-        VALUES ($1,'plex','sonarr',8123,8123,1,'{1}','episode.mkv','fixture','scene','{}','{}')",
+        VALUES ($1,'episode-fixture','sonarr',8123,8123,1,'{1}','episode.mkv','fixture','scene','{}','{}')",
     )
     .bind(tid)
     .execute(&t.pool)
