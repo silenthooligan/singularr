@@ -565,9 +565,7 @@ async fn season_metadata(
         return Ok(None);
     }
     let raw = state.tmdb.get_json(&season_path(tmdb, season)).await?;
-    Ok(raw
-        .filter(|r| r["season_number"].as_i64() == Some(i64::from(season)))
-        .map(|r| season_record(tmdb, &r)))
+    Ok(raw.and_then(|r| season_record(tmdb, season, &r)))
 }
 
 // A posted episode number is meaningful only with the provider ID shown in the picker.

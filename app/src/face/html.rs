@@ -1120,10 +1120,11 @@ mod tests {
         );
         let special = crate::metadata::records::season_record(
             42,
+            0,
             &serde_json::json!({
             "season_number":0, "name":"Winter <anthology>", "episodes":[
                 {"id":81,"episode_number":1,"name":"Part One"},{"id":83,"episode_number":3,"name":"Part Three"}]}),
-        );
+        ).unwrap();
         let picker = episode_picker(
             &shell,
             42,
@@ -1159,12 +1160,13 @@ mod tests {
         };
         let season = crate::metadata::records::season_record(
             42,
+            1,
             &serde_json::json!({
                 "season_number": 1, "episodes": [
                     {"id": 81, "episode_number": 1, "name": "First"}, {"id": 83, "episode_number": 3, "name": "<Third>"}
                 ]
             }),
-        );
+        ).unwrap();
         let held = [(1, "available".to_string())].into_iter().collect();
         let page = episode_picker(&shell, 42, &season, &held, Some("partial"));
         assert!(page.contains(r#"id="episode-3" tabindex="-1""#));
@@ -1436,9 +1438,10 @@ mod tests {
         );
         let season = crate::metadata::records::season_record(
             42,
+            1,
             &json!({"season_number":1,"overview":"A coastal signal changes.","episodes":[
             {"episode_number":1,"name":"North","runtime":47,"air_date":"2020-03-20","overview":"An old receiver crackles."}]}),
-        );
+        ).unwrap();
         let season_html = episode_picker(
             &shell,
             42,

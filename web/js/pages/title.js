@@ -513,7 +513,7 @@
           <input type="checkbox" class="mq-check" data-season aria-label="Select ${s.name}"${raw(sel && sel === s.eps.length ? ' checked' : '')}${raw(sel && sel < s.eps.length ? ' data-some="1"' : '')}>
           ${icon('right', 'mq-icon--sm mq-chev')}
           <span class="mq-season-thumb hide-md">${MQ.art(s.poster || t.poster, 'w92', '')}</span>
-          <h3><button type="button" data-season-open aria-expanded="${isOpen}">${s.name}</button> <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
+          <h3><button type="button" data-season-open aria-expanded="${String(isOpen)}">${s.name}</button> <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
           <span class="hide-md" style="inline-size:190px">${MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`)}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fmt.size(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
