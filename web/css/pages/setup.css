@@ -80,8 +80,11 @@
   .su-roles span { color: var(--text-2); font-size: var(--fs-sm); }
 
   /* done */
-  .su-done { display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: var(--r-lg); background: color-mix(in srgb, var(--ok) 12%, transparent); border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--line)); }
-  .su-done > .mq-icon { inline-size: 32px; block-size: 32px; padding: 6px; border-radius: 50%; background: var(--ok); color: var(--on-accent); stroke-width: 2.6; flex: none; }
+  .su-done { --su-status-color: var(--info); display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: var(--r-lg); background: color-mix(in srgb, var(--su-status-color) 12%, transparent); border: 1px solid color-mix(in srgb, var(--su-status-color) 45%, var(--line)); }
+  .su-done > .mq-icon { inline-size: 32px; block-size: 32px; padding: 6px; border-radius: 50%; background: var(--su-status-color); color: var(--on-accent); stroke-width: 2.6; flex: none; }
+  .su-done[data-tone="ok"] { --su-status-color: var(--ok); }
+  .su-done[data-tone="warn"] { --su-status-color: var(--warn); }
+  .su-done[data-tone="bad"] { --su-status-color: var(--bad); }
   .su-done b { font-size: var(--fs-lg); }
   .su-done p { color: var(--text-2); }
   .su-summary { display: grid; border: 1px solid var(--line); border-radius: var(--r-lg); }

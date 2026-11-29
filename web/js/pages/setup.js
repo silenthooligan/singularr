@@ -239,18 +239,19 @@
         const plex = MQ.mediaServer(all.filter(i => !MQ.live || i.configured === true));
         const libraries = libraryRows.map(l => l.name).filter(Boolean);
         const connected = all.filter(i => (i.group || types.get(i.type)?.group) !== 'server' && (!MQ.live || i.configured === true));
-        let status = 'Plex connection still needed';
-        if (plex) {
-          status = plex.state === 'ok' ? 'Plex responded at its last sync' : 'Plex connection needs verification';
-          if (probes.has(plex.id)) {
-            const result = probes.get(plex.id);
-            status = result === null ? 'The last Plex test could not be verified'
-              : result ? 'Plex passed the connection test' : 'Plex failed the connection test';
-          }
+        let status = ['Plex connection still needed', 'info'];
+        if (plex && probes.has(plex.id)) {
+          const result = probes.get(plex.id);
+          status = result === null ? ['The last Plex test could not be verified', 'warn']
+            : result ? ['Plex passed the connection test', 'ok'] : ['Plex failed the connection test', 'bad'];
+        } else if (plex) {
+          status = plex.state === 'ok' ? ['Plex responded at its last sync', 'ok'] : ['Plex connection needs verification', 'warn'];
         }
+        const [message, tone] = status;
+        const statusIcon = { info: 'server', warn: 'info', bad: 'alert', ok: 'check' }[tone];
         const selectedPath = reviewFields.find(f => f.key === 'general.managementPath')?.value || currentPath();
         const methods = reviewFields.find(f => f.key === 'access.methods');
-        body.innerHTML = String(html`<div class="su-done">${icon(plex?.state === 'ok' ? 'check' : 'server', 'mq-icon--lg')}<div><b>${status}</b><p>Finish to open your workspace. You can return to setup from Settings.</p></div></div>
+        body.innerHTML = String(html`<div class="su-done" data-tone="${tone}">${icon(statusIcon, 'mq-icon--lg')}<div><b>${message}</b><p>Finish to open your workspace. You can return to setup from Settings.</p></div></div>
           <dl class="su-summary">${[
             ['Management path', pathNames[selectedPath], 'path'],
             ['Media server', plex ? MQ.join([plex.name, plex.version, plex.detail], ' · ') : 'Not configured', 'server'],
