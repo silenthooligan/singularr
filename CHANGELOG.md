@@ -8,8 +8,8 @@ change settings or behavior.
 - Search from the movie, show, season, episode or file you are viewing. Choose an automatic manager search or compare releases for that selection.
 - Compare results with the selected file. Sort and filter by release facts, inspect the manager's reasons, and follow an accepted grab into the download queue when the client can be identified.
 - Record a request for one episode using Plex sign-in. The portal shows partial seasons and identifies each episode in the viewer's history. Episode requests stay scoped to that episode throughout the API and worker.
-- The default distribution exposes Plex and its management integrations. Standalone installations use the bundled PostgreSQL and Meilisearch services. Shared installations can supply their own endpoints and search index prefix.
-- Invalid search index prefixes switch search to PostgreSQL and report a warning in search status.
+- The default distribution exposes Plex and its management integrations. Compose creates PostgreSQL and Meilisearch on the application network and keeps their data in the installation's own volumes.
+- The workspace searches its PostgreSQL catalog if the search index becomes unavailable and reports the fallback in search status.
 - Keyboard users can navigate dialogs and nested menus and return to the originating control. After creating an API key, use **Copy key**, then **Done**. An uncertain response directs you to check the key list before retrying.
 
 ## 0.2.0 (beta)

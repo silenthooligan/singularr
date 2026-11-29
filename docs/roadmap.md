@@ -23,7 +23,7 @@ Singularr is built to manage a media library from one application. The public ed
 - Ship the Plex media-server connector and supported management services in the default edition. Record a request for an individual missing episode from the Plex viewer portal. [Plex edition](https://github.com/silenthooligan/singularr/issues/56)
 - Find a title's files in one place and inspect release facts during interactive search. [File search](https://github.com/silenthooligan/singularr/issues/45) and [release search](https://github.com/silenthooligan/singularr/issues/46)
 - Complete API key creation with a one-time copy screen and a keyboard-accessible return to the key list. [Key creation](https://github.com/silenthooligan/singularr/issues/58)
-- Isolate shared search indexes and make dialogs keyboard accessible. [Search isolation](https://github.com/silenthooligan/singularr/issues/51) and [dialog navigation](https://github.com/silenthooligan/singularr/issues/52)
+- Keep catalog searches available during index failures and make dialogs keyboard accessible. [Search fallback](https://github.com/silenthooligan/singularr/issues/51) and [dialog navigation](https://github.com/silenthooligan/singularr/issues/52)
 
 **[0.3.0](https://github.com/silenthooligan/singularr/milestone/4)**
 

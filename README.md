@@ -113,8 +113,7 @@ records the decision. The workspace links to the configured Requests portal, whe
 
 Requirements: Docker with Compose, Plex Media Server, a download client
 (qBittorrent, Transmission, Deluge, SABnzbd or NZBGet), Radarr or Sonarr (until native search and import), and a reverse proxy that signs people in
-(oauth2-proxy, Authelia, Authentik or similar). PostgreSQL and Meilisearch (the search) are part of
-the compose file.
+(oauth2-proxy, Authelia, Authentik or similar). Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
 ```bash
 git clone https://github.com/silenthooligan/singularr.git
@@ -125,8 +124,7 @@ docker compose up -d
 
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
 builds from the checkout instead. Point the proxy at port 7300. The volume `data` (at `/data`) holds
-the files Singularr downloads: the location database, once a month unless turned off. The volume
-`search` holds Meilisearch's index. Singularr writes it again when it is lost.
+the files Singularr downloads: the location database, once a month unless turned off. The `db` volume stores the catalog and the `search` volume stores the rebuildable search index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
 ### Verify an image
