@@ -258,6 +258,7 @@ impl ArrClient {
                 Some(ManagerEpisode {
                     id: e.id?,
                     series_id: e.series_id,
+                    tvdb_id: e.tvdb_id,
                     season: e.season_number?,
                     number: e.episode_number?,
                     has_file: e.has_file,
@@ -292,14 +293,16 @@ impl ArrClient {
                 let conflicting = target.is_some_and(|target| {
                     raw.episodes.iter().flatten().any(|e| {
                         e.id == target.id
-                            && e.episode_number
+                            && (e
+                                .episode_number
                                 .is_some_and(|number| number != target.number)
+                                || e.tvdb_id.is_some_and(|id| Some(id) != target.tvdb_id))
                     })
                 });
                 let mut file = import_file(raw)?;
                 if conflicting {
                     file.rejections
-                        .push("Conflicting episode number on the import offer.".into());
+                        .push("Conflicting episode identity on the import offer.".into());
                 }
                 Some(file)
             })
@@ -835,6 +838,7 @@ struct RawHistoryPage {
 struct RawEpisode {
     id: Option<i64>,
     series_id: Option<i64>,
+    tvdb_id: Option<i64>,
     season_number: Option<i32>,
     episode_number: Option<i32>,
     title: Option<String>,
@@ -1845,6 +1849,7 @@ struct ImportEpisode {
     series_id: Option<i64>,
     season_number: Option<i32>,
     episode_number: Option<i32>,
+    tvdb_id: Option<i64>,
 }
 
 /// One file a manual import offers, as the manager writes it.
@@ -4010,6 +4015,7 @@ mod tests {
                 ManagerEpisode {
                     id: 16846,
                     series_id: Some(513),
+                    tvdb_id: None,
                     season: 2,
                     number: 1,
                     has_file: false,
@@ -4019,6 +4025,7 @@ mod tests {
                 ManagerEpisode {
                     id: 16847,
                     series_id: Some(513),
+                    tvdb_id: None,
                     season: 2,
                     number: 2,
                     has_file: true,

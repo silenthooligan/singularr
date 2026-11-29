@@ -26,15 +26,18 @@ def page(path, viewer="VIEWER", form=None):
         return res.url.split(":3000", 1)[1], res.read().decode()
 
 
-def owner(path, method="GET", body=None):
+def owner(path, method="GET", body=None, expected=200):
     req = Request("http://workspace:3000/api/v1" + path, method=method,
                   headers={"Content-Type": "application/json", "X-Edge-Token": os.environ["OWNER_EDGE"],
                            "X-Auth-Request-Email": "owner@example.com"},
                   data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=30) as res:
+            assert res.status == expected, f"{method} {path} returned {res.status}, expected {expected}"
             return json.load(res)
     except HTTPError as exc:
+        if exc.code == expected:
+            return json.load(exc)
         raise RuntimeError(f"{method} {path} returned {exc.code}: {exc.read(450).decode(errors='replace')}") from None
 
 
@@ -44,7 +47,7 @@ def file_hash(path):
 
 
 def exercise(phase):
-    from episode_services import SOURCE, NEIGHBOR, DEST, INDEXED, RECEIPT
+    from episode_services import SOURCE, NEIGHBOR, DEST, INDEXED, RECEIPT, REPLACEMENT
     def ready(host):
         with urlopen("http://" + host + ":3000/readyz", timeout=4) as response:
             return response.status == 200
@@ -52,10 +55,29 @@ def exercise(phase):
     if phase == "owner-ready":
         return
     eventually("restricted portal readiness", lambda: ready("portal"))
+    if phase == "seed-legacy":
+        location, _ = page("/show/42/request", "OTHER_VIEWER", {"seasons": 1, "episode": 1, "episode_id": 81})
+        assert location.startswith("/requests?asked")
+        return
+    if phase == "legacy":
+        assert "Confirm S01E01" in page("/requests", "OTHER_VIEWER")[1]
+        url, pick = page("/show/42/season/1", "OTHER_VIEWER")
+        assert "Confirm S01E01" in pick, "An old receipt could not be confirmed from the picker"
+        page("/show/42/request", "OTHER_VIEWER", {"seasons": 1, "episode": 1, "episode_id": 81})
+        assert "Confirm S01E01" not in page("/show/42/season/1", "OTHER_VIEWER")[1]
+        return
     if phase == "submit":
         url, pick = page("/show/42/season/1")
         assert url == "/show/42/season/1" and 'value="1"' in pick and "Episode 1" in pick, "Missing the viewer episode picker"
-        form = {"seasons": 1, "episode": 1}
+        # Follow a form rendered before an episode-order change. It must ask for another selection.
+        try:
+            page("/show/42/request", form={"seasons": 1, "episode": 1, "episode_id": "9999"})
+        except HTTPError as exc:
+            assert exc.code == 409
+        else:
+            raise AssertionError("An obsolete season picker could request a different episode")
+        assert 'name="episode_id" value="81"' in pick
+        form = {"seasons": 1, "episode": 1, "episode_id": 81}
         url, receipt = page("/show/42/request", form=form)
         assert url.startswith("/requests?asked") and "Fixture series" in receipt, "Viewer request was not recorded"
         page("/show/42/request", form=form)
@@ -76,11 +98,22 @@ def exercise(phase):
         assert approved["allowed"]["import"] and len(approved["candidates"]) == 1, f"Matching downloads: {approved}"
         choice = approved["candidates"][0]
         assert choice["downloadId"] == "queue-one" and choice["name"]
-        action = {"downloadId": choice["downloadId"]}
+        action = {"downloadId": choice["downloadId"], "selection": choice["selection"]}
+        # The manager now offers a different path under the same download. Confirming the
+        # old selection must send no command. Restore the reviewed file before the real import.
+        os.link(SOURCE, REPLACEMENT)
+        changed = view()["candidates"]
+        assert len(changed) == 1 and changed[0]["selection"] != choice["selection"]
+        owner(request + "/import", "POST", action, expected=409)
+        assert not RECEIPT.exists()
+        REPLACEMENT.unlink()
+        assert view()["candidates"][0]["selection"] == choice["selection"]
         queued = owner(request + "/import", "POST", action)
         assert queued["actId"] and owner(request + "/import", "POST", action)["actId"] == queued["actId"]
         eventually("Sonarr's exact imported file to be confirmed", lambda: view()["state"] == "awaitingPlex", 150)
         assert owner(request + "/verify", "POST")["state"] == "awaitingPlex"
+        picker = page("/show/42/season/1")[1]
+        assert "Waiting for Plex" in picker and "Request S01E02" in picker and "Request S01E01" not in picker
     else:
         assert view()["state"] == "awaitingPlex", "Receipt did not survive the workspace restart"
         assert not INDEXED.exists()
@@ -186,6 +219,18 @@ def run(image, asset, folder):
         docker("restart", "--time", "20", app)
         phase("verify")
         assert sql("SELECT count(*) FROM request_intents") == "1"
+        # A pre-upgrade viewer receipt may coexist with a manager's season request.
+        # Confirming the catalog identity must keep that receipt and create no import.
+        phase("seed-legacy")
+        sql("""BEGIN;
+            UPDATE request_intents SET episode_tmdb_id=NULL, episode_tvdb_id=NULL WHERE plex_account_id=12;
+            INSERT INTO requests(site,seerr_id,kind,tmdb_id,seasons,request_status,media_status,status,requested_by,requested_at)
+                VALUES('fixture-site',1,'show',42,ARRAY[1],'pending','pending','pending','Fixture viewer',now()); COMMIT;""")
+        old = sql("SELECT id FROM request_intents WHERE plex_account_id=12")
+        phase("legacy")
+        assert sql("SELECT count(*) FROM request_intents") == "2"
+        assert sql("SELECT id FROM request_intents WHERE plex_account_id=12 AND episode_tmdb_id=81 AND episode_tvdb_id=801") == old
+        assert sql("SELECT count(*) FROM episode_fulfillments WHERE act_id IS NOT NULL") == "1"
         print(f"Single episode passed viewer intake, approval, one import, restart, Plex confirmation and viewer isolation. "
               f"{asset.stat().st_size:,} input bytes matched the imported file; adjacent episode preserved.")
     finally:

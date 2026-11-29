@@ -702,6 +702,37 @@ pub fn episode_picker(
             .map(String::as_str)
             .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
         let action = match state {
+            None | Some("catalogOnly" | "needsIdentity") => {
+                let (caption, explanation) = match state {
+                    Some("needsIdentity") => (
+                        "Confirm episode",
+                        "Confirm the episode for your existing request.",
+                    ),
+                    Some("catalogOnly") => (
+                        "Request episode",
+                        "In the catalog. Playback in Plex is unconfirmed.",
+                    ),
+                    _ => ("Request episode", ""),
+                };
+                match ep.tmdb_episode_id {
+                    Some(id) => {
+                        let note = if explanation.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<small>{explanation}</small>")
+                        };
+                        let verb = if state == Some("needsIdentity") {
+                            "Confirm"
+                        } else {
+                            "Request"
+                        };
+                        format!(
+                            r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><input type="hidden" name="episode_id" value="{id}">{note}<button class="rq-button" name="episode" value="{n}" aria-label="{verb} S{number:02}E{n:02}">{caption}</button></form>"#
+                        )
+                    }
+                    None => "<span>Episode identity unavailable</span>".to_string(),
+                }
+            }
             Some(s) => {
                 let label = match s {
                     "requested" => "Awaiting approval",
@@ -718,9 +749,6 @@ pub fn episode_picker(
                     esc(s)
                 )
             }
-            None => format!(
-                r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><button class="rq-button" name="episode" value="{n}" aria-label="Request S{number:02}E{n:02}">Request episode</button></form>"#
-            ),
         };
         let date = ep.air_date.as_deref().map(esc);
         let runtime = ep.runtime.filter(|m| *m > 0).map(|m| format!("{m} min"));
@@ -756,6 +784,12 @@ pub fn episode_picker(
 
 /// The words of one of the person's requests.
 fn request_status(r: &FaceMyRequest) -> String {
+    if r.needs_identity
+        && matches!(r.status.as_str(), "requested" | "approved")
+        && r.gate.as_deref() != Some("decline")
+    {
+        return "Confirm the episode to continue".into();
+    }
     match (r.source.as_str(), r.status.as_str()) {
         ("intent", status)
             if r.kind == "show" && r.episode_number.is_some() && r.seasons.len() == 1 =>
@@ -769,6 +803,8 @@ fn request_status(r: &FaceMyRequest) -> String {
                 "importing" => "Import in progress",
                 "awaitingPlex" => "Imported · Waiting for Plex",
                 "available" => "Available in Plex",
+                "declined" => "Outside request rules",
+                "failed" => "Request intake failed",
                 _ => "Awaiting an update",
             }
             .to_string()
@@ -823,9 +859,19 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
                 r.seasons.as_slice(),
                 r.episode_number,
             ) {
-                ("show", Some(id), [season], Some(ep)) => format!(
-                    r#" <a href="/show/{id}/season/{season}#episode-{ep}">View S{season:02}E{ep:02}</a>"#
-                ),
+                ("show", Some(id), [season], Some(ep)) => {
+                    let label = if r.needs_identity
+                        && matches!(r.status.as_str(), "requested" | "approved")
+                        && r.gate.as_deref() != Some("decline")
+                    {
+                        "Confirm"
+                    } else {
+                        "View"
+                    };
+                    format!(
+                        r#" <a href="/show/{id}/season/{season}#episode-{ep}">{label} S{season:02}E{ep:02}</a>"#
+                    )
+                }
                 _ => String::new(),
             };
             let reason = r
@@ -1027,7 +1073,7 @@ mod tests {
             42,
             &serde_json::json!({
                 "season_number": 1, "episodes": [
-                    {"episode_number": 1, "name": "First"}, {"episode_number": 3, "name": "<Third>"}
+                    {"id": 81, "episode_number": 1, "name": "First"}, {"id": 83, "episode_number": 3, "name": "<Third>"}
                 ]
             }),
         );
@@ -1070,6 +1116,7 @@ mod tests {
             here: Here::MyRequests,
         };
         let mut item = FaceMyRequest {
+            needs_identity: false,
             source: "intent".into(),
             id: 10,
             kind: "show".into(),
@@ -1122,6 +1169,7 @@ mod tests {
     #[test]
     fn a_request_is_confirmed_in_the_person_s_words() {
         let ask = |id, kind: &str, seasons: Vec<i32>, minutes: i64| FaceMyRequest {
+            needs_identity: false,
             source: "intent".to_string(),
             id,
             kind: kind.to_string(),

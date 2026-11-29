@@ -654,6 +654,9 @@ pub struct EpisodeFile {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeRecord {
+    /// The identifier of this episode in the provider catalog, independent of air order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_episode_id: Option<i64>,
     pub number: i32,
     pub title: Option<String>,
     pub air_date: Option<String>,

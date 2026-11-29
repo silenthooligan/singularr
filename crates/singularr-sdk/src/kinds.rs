@@ -250,11 +250,34 @@ pub struct FoundRelease {
     pub temporarily_rejected: bool,
 }
 
+/// A specific episode in the request's numbering and its provider identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EpisodeIdentity {
+    /// The show's TMDB id.
+    pub tmdb_id: i64,
+    pub season: i32,
+    pub episode: i32,
+    pub tmdb_episode_id: Option<i64>,
+    pub tvdb_episode_id: Option<i64>,
+}
+
+impl EpisodeIdentity {
+    pub fn valid(self) -> bool {
+        self.tmdb_id > 0
+            && self.season >= 0
+            && self.episode > 0
+            && (self.tmdb_episode_id.is_some() || self.tvdb_episode_id.is_some())
+            && self.tmdb_episode_id.is_none_or(|id| id > 0)
+            && self.tvdb_episode_id.is_none_or(|id| id > 0)
+    }
+}
+
 /// An episode as the manager numbers it, with its id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerEpisode {
     pub id: i64,
     pub series_id: Option<i64>,
+    pub tvdb_id: Option<i64>,
     pub season: i32,
     pub number: i32,
     pub has_file: bool,
@@ -1132,12 +1155,7 @@ pub struct ItemLink {
 #[async_trait]
 pub trait MediaServer: Send + Sync {
     /// True only when the exact episode of the specified show has accessible media.
-    async fn holds_episode(
-        &self,
-        _tmdb_id: i64,
-        _season: i32,
-        _episode: i32,
-    ) -> Result<bool, EngineError> {
+    async fn holds_episode(&self, _identity: EpisodeIdentity) -> Result<bool, EngineError> {
         Err(EngineError::Decode {
             engine: self.id().to_owned(),
             what: "episode availability",

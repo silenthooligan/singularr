@@ -229,6 +229,34 @@ pub async fn saved_access(pool: &PgPool) -> Result<Vec<(String, String, String)>
     .await
 }
 
+/// Serialize changes to an integration's grants with dispatches that rely on its saved access.
+/// Lock the integration even if an action row does not exist yet, including legacy wildcard grants.
+pub async fn lock_access(
+    conn: &mut PgConnection,
+    integration: &str,
+    writing: bool,
+) -> Result<(), sqlx::Error> {
+    let sql = if writing {
+        "SELECT pg_advisory_xact_lock(hashtextextended('singularr:access:' || $1::text,0))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('singularr:access:' || $1::text,0))"
+    };
+    sqlx::query(sql).bind(integration).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn integration_access(
+    conn: &mut PgConnection,
+    id: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT action,access FROM integration_access WHERE integration=$1 ORDER BY action",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await
+}
+
 /// Save what Singularr may do with one action of an integration, replacing what was saved
 /// before.
 pub async fn save_access(

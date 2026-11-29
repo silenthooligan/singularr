@@ -19,11 +19,33 @@ fn flag(row: &Value, field: &str) -> Option<bool> {
     })
 }
 
-fn exact_episode(item: &Value, series: &str, season: i32, episode: i32) -> bool {
-    item["type"] == "episode"
-        && text(item, "grandparentRatingKey").as_deref() == Some(series)
-        && int(item, "parentIndex") == Some(i64::from(season))
-        && int(item, "index") == Some(i64::from(episode))
+fn native_order(item: &Value) -> Option<(i64, i64)> {
+    let season = int(item, "parentIndex")?;
+    let episode = int(item, "index")?;
+    (season >= 0 && episode > 0).then_some((season, episode))
+}
+
+/// None means the checked metadata contains no comparable episode GUID. Matching one
+/// provider cannot outweigh a contradictory ID from another known provider.
+fn episode_guids(item: &Value, expected: EpisodeIdentity) -> Option<bool> {
+    let mut matched = false;
+    for guid in list(item, "Guid").iter().filter_map(|g| g["id"].as_str()) {
+        let Some((provider, id)) = guid.split_once("://") else {
+            continue;
+        };
+        let wanted = match provider {
+            "tmdb" => expected.tmdb_episode_id,
+            "tvdb" => expected.tvdb_episode_id,
+            _ => None,
+        };
+        if let Some(wanted) = wanted {
+            if id.parse::<i64>().ok() != Some(wanted) {
+                return Some(false);
+            }
+            matched = true;
+        }
+    }
+    matched.then_some(true)
 }
 
 impl Plex {
@@ -36,12 +58,12 @@ impl Plex {
     }
 
     /// A complete filtered list. PMS may impose a smaller page than requested.
-    async fn matching_metadata(
+    async fn matching_metadata<T: PartialEq>(
         &self,
         path: &str,
-        matches: impl Fn(&Value) -> bool + Sync,
-    ) -> Result<Vec<String>, EngineError> {
-        let mut keys = Vec::new();
+        select: impl Fn(&Value) -> Option<T> + Sync,
+    ) -> Result<std::collections::BTreeMap<String, T>, EngineError> {
+        let mut keys = std::collections::BTreeMap::new();
         let mut start = 0_i64;
         let separator = if path.contains('?') { '&' } else { '?' };
         for _ in 0..MAX_PAGES {
@@ -53,13 +75,14 @@ impl Plex {
             {
                 return Err(self.incomplete());
             }
-            for item in batch.iter().filter(|item| matches(item)) {
+            for (item, selected) in batch.iter().filter_map(|item| Some((item, select(item)?))) {
                 let id = text(item, "ratingKey")
                     .filter(|id| is_key(id))
                     .ok_or_else(|| self.incomplete())?;
-                if !keys.contains(&id) {
-                    keys.push(id);
+                if keys.get(&id).is_some_and(|prior| prior != &selected) {
+                    return Err(self.incomplete());
                 }
+                keys.insert(id, selected);
             }
             start += batch.len() as i64;
             if int(container, "totalSize").map_or(batch.len() < PAGE, |total| start >= total) {
@@ -74,13 +97,17 @@ impl Plex {
 
     pub(super) async fn available_episode(
         &self,
-        tmdb: i64,
-        season: i32,
-        episode: i32,
+        identity: EpisodeIdentity,
     ) -> Result<bool, EngineError> {
-        if tmdb <= 0 || season < 0 || episode <= 0 {
-            return Ok(false);
+        if !identity.valid() {
+            return Err(self.incomplete());
         }
+        let EpisodeIdentity {
+            tmdb_id: tmdb,
+            season,
+            episode,
+            ..
+        } = identity;
         let libraries = self.get("sections", "/library/sections").await?;
         let guid = format!("tmdb://{tmdb}");
         let mut incomplete = false;
@@ -98,30 +125,64 @@ impl Plex {
                         .iter()
                         .filter_map(|g| g["id"].as_str())
                         .filter(|s| s.starts_with("tmdb://"));
-                    item["type"] == "show"
+                    (item["type"] == "show"
                         && ids.next() == Some(guid.as_str())
-                        && ids.all(|id| id == guid)
+                        && ids.all(|id| id == guid))
+                    .then_some(())
                 })
                 .await?;
-            for show in shows {
-                let path = format!("/library/metadata/{show}/allLeaves");
+            for show in shows.into_keys() {
+                let path = format!("/library/metadata/{show}/allLeaves?includeGuids=1");
+                let requested_order = Some((i64::from(season), i64::from(episode)));
                 let episodes = self
-                    .matching_metadata(&path, |row| exact_episode(row, &show, season, episode))
+                    .matching_metadata(&path, |row| {
+                        if row["type"] != "episode"
+                            || text(row, "grandparentRatingKey").as_deref() != Some(show.as_str())
+                        {
+                            return None;
+                        }
+                        let order = native_order(row);
+                        match episode_guids(row, identity) {
+                            Some(true) => Some((true, order)),
+                            None if order == requested_order => Some((false, order)),
+                            _ => None,
+                        }
+                    })
                     .await?;
-                for key in episodes {
+                // Prefer leaves with affirmative episode IDs. Older PMS responses may
+                // supply GUIDs only on the individual episode, which we always re-read.
+                let mut episodes: Vec<_> = episodes.into_iter().collect();
+                episodes.sort_by_key(|(_, (identified, _))| !identified);
+                for (key, (identified, order)) in episodes {
+                    let order = order.ok_or_else(|| self.incomplete())?;
                     let body = self
                         .get(
                             "episode media",
-                            &format!("/library/metadata/{key}?checkFileAvailability=1"),
+                            &format!(
+                                "/library/metadata/{key}?checkFileAvailability=1&includeGuids=1"
+                            ),
                         )
                         .await?;
                     let [item] = rows(self, &body, "Metadata")? else {
                         return Err(self.incomplete());
                     };
                     if text(item, "ratingKey").as_deref() != Some(key.as_str())
-                        || !exact_episode(item, &show, season, episode)
+                        || item["type"] != "episode"
+                        || text(item, "grandparentRatingKey").as_deref() != Some(show.as_str())
+                        || native_order(item) != Some(order)
                     {
                         return Err(self.incomplete());
+                    }
+                    match episode_guids(item, identity) {
+                        Some(true) => {}
+                        Some(false) => {
+                            incomplete |= identified;
+                            continue;
+                        }
+                        None => {
+                            incomplete = true;
+                            continue;
+                        }
                     }
                     if list(item, "Media").iter().any(|media| {
                         let parts = list(media, "Part");

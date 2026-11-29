@@ -9,26 +9,25 @@ import ssl
 from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
-SOURCE = Path("/downloads/queue-one/Fixture.S01E01.mkv")
-DEST = Path("/library/Season 01/Fixture.S01E01.mkv")
-NEIGHBOR = SOURCE.with_name("Fixture.S01E02.mkv")
+# The viewer selected TMDB S01E01. The two native libraries order that same
+# episode as S03E07. A second file has the requested ordinal but different IDs.
+SOURCE = Path("/downloads/queue-one/Fixture.S03E07.mkv")
+DEST = Path("/library/Season 03/Fixture.S03E07.mkv")
+NEIGHBOR = SOURCE.with_name("Fixture.S01E01.mkv")
+REPLACEMENT = SOURCE.with_name("Other.Edition.S01E01.mkv")
 INDEXED = Path("/tmp/plex-scan-complete")
 RECEIPT = Path("/tmp/manager-commands")
 LOCK = Lock()
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat()
-
-
 def episode(n):
-    return {"id": 70 + n, "seriesId": 7, "seasonNumber": 1, "episodeNumber": n,
+    return {"id": 70 + n, "tvdbId": 800 + n, "seriesId": 7, "seasonNumber": 3 if n == 1 else 1, "episodeNumber": 7 if n == 1 else 1,
             "hasFile": n == 1 and DEST.is_file(), "episodeFileId": 81 if n == 1 and DEST.is_file() else 0,
             "monitored": True, "title": f"Episode {n}"}
 
 
 def offer(path, n):
-    return {"series": {"id": 7}, "episodes": [{"id": 70 + n}], "seasonNumber": 1,
+    return {"series": {"id": 7}, "episodes": [{"id": 70 + n, "tvdbId": 800 + n}], "seasonNumber": 3 if n == 1 else 1,
             "path": str(path), "size": path.stat().st_size, "downloadId": "queue-one",
             "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}, "revision": {"version": 1, "real": 0}},
             "rejections": [], "languages": [], "releaseType": "singleEpisode"}
@@ -43,22 +42,22 @@ def manager(path, query):
     if path == "/api/v3/episode":
         return [episode(n) for n in (1, 2)] if query.get("seriesId") == ["7"] else []
     if path == "/api/v3/queue":
-        records = [{"id": 10, "seriesId": 7, "episodeId": 71, "downloadId": "queue-one", "title": "Fixture S01E01",
+        records = [{"id": 10, "seriesId": 7, "episodeId": 71, "downloadId": "queue-one", "title": "Fixture S03E07",
                     "status": "completed", "trackedDownloadState": "importPending", "trackedDownloadStatus": "warning",
                     "size": SOURCE.stat().st_size, "sizeleft": 0, "protocol": "torrent", "downloadClient": "Fixture"}]
         return {"page": 1, "pageSize": 100, "totalRecords": len(records), "records": records}
     if path == "/api/v3/manualimport":
-        return [offer(SOURCE, 1), offer(NEIGHBOR, 2)] if query.get("downloadId") == ["queue-one"] else []
+        return [offer(REPLACEMENT if REPLACEMENT.exists() else SOURCE, 1), offer(NEIGHBOR, 2)] if query.get("downloadId") == ["queue-one"] else []
     if path == "/api/v3/episodefile":
-        return [{"id": 81, "seriesId": 7, "seasonNumber": 1, "size": DEST.stat().st_size, "episodeNumbers": [1],
-                 "path": str(DEST), "relativePath": "Season 01/Fixture.S01E01.mkv",
-                 "dateAdded": datetime.fromtimestamp(DEST.stat().st_mtime, timezone.utc).isoformat()}] if DEST.is_file() else []
+        return [{"id": 81, "seriesId": 7, "seasonNumber": 3, "size": DEST.stat().st_size, "episodeNumbers": [7],
+                 "path": str(DEST), "relativePath": "Season 03/Fixture.S03E07.mkv",
+                 "dateAdded": datetime.fromtimestamp(DEST.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")}] if DEST.is_file() else []
     if path == "/api/v3/command/100":
         return {"id": 100, "name": "ManualImport", "status": "completed", "result": "successful"}
     if path == "/api/v3/history" and DEST.is_file() and query.get("episodeId") == ["71"] and query.get("downloadId") == ["queue-one"]:
         return {"page": 1, "pageSize": 100, "totalRecords": 1, "records": [{
             "eventType": "downloadFolderImported", "seriesId": 7, "episodeId": 71, "downloadId": "queue-one",
-            "date": datetime.fromtimestamp(DEST.stat().st_mtime, timezone.utc).isoformat(),
+            "date": datetime.fromtimestamp(DEST.stat().st_mtime, timezone.utc).isoformat(timespec="seconds"),
             "data": {"fileId": "81", "droppedPath": str(SOURCE)}}]}
     if path.startswith("/api/v3/history") or path == "/api/v3/wanted/missing":
         return {"page": 1, "pageSize": 100, "totalRecords": 0, "records": []}
@@ -69,7 +68,8 @@ def manager(path, query):
 
 def plex(path, query):
     series = {"type": "show", "ratingKey": "90", "title": "Fixture series", "Guid": [{"id": "tmdb://42"}, {"id": "tvdb://702"}]}
-    leaf = {"type": "episode", "ratingKey": "91", "grandparentRatingKey": "90", "parentIndex": 1, "index": 1}
+    leaf = {"type": "episode", "ratingKey": "91", "grandparentRatingKey": "90", "parentIndex": 3, "index": 7,
+            "Guid": [{"id": "tmdb://81"}, {"id": "tvdb://801"}]}
     if path == "/":
         return {"machineIdentifier": "episode-fixture", "friendlyName": "Fixture Plex", "version": "1.42.0"}
     if path == "/library/sections":
@@ -77,7 +77,8 @@ def plex(path, query):
     if path == "/library/sections/2/all":
         rows = [series]
     elif path == "/library/metadata/90/allLeaves":
-        rows = [leaf] if INDEXED.exists() and DEST.is_file() else []
+        neighbor = {**leaf, "ratingKey": "92", "parentIndex": 1, "index": 1, "Guid": [{"id": "tmdb://82"}, {"id": "tvdb://802"}]}
+        rows = [neighbor, leaf] if INDEXED.exists() and DEST.is_file() else [neighbor]
     elif path == "/library/metadata/91" and query.get("checkFileAvailability") == ["1"] and INDEXED.exists() and DEST.is_file():
         rows = [{**leaf, "Media": [{"Part": [{"id": 101, "size": DEST.stat().st_size, "key": "/library/parts/101/1/file.mkv",
                                              "exists": True, "accessible": True}]}]}]
@@ -109,6 +110,8 @@ class Services(BaseHTTPRequestHandler):
             if path == "/3/tv/42":
                 result = {"id": 42, "name": "Fixture series", "first_air_date": "2021-01-01",
                           "seasons": [{"season_number": 1, "name": "Season 1", "episode_count": 2}]}
+            elif path == "/3/tv/42/season/1/episode/1/external_ids":
+                result = {"id": 81, "tvdb_id": 801}
             elif path == "/3/tv/42/season/1":
                 result = {"id": 50, "season_number": 1, "episodes": [
                     {"id": 80 + n, "name": f"Episode {n}", "episode_number": n, "season_number": 1} for n in (1, 2)]}

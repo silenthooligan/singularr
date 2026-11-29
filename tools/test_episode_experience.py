@@ -39,7 +39,11 @@ def run_case(browser, base, width):
                     state["fail"] = False
                     return route.fulfill(status=409, json={"detail": "Changed"})
                 if action == "import":
-                    assert state["state"] == "approved" and request.post_data_json == {"downloadId": "db-selected"}
+                    assert state["state"] == "approved" and request.post_data_json == {"downloadId": "db-selected", "selection": "a" * 64}
+                    if state.pop("recorded_failure", False):
+                        return route.fulfill(json={"intentId":4,"tmdbId":42,"title":"Signal Coast","season":1,"episode":8,
+                            "state":"approved","actId":21,"actStatus":"failed","candidates":[],
+                            "allowed":{"approve":False,"verify":True,"import":False},"issue":"The import failed. Review the action."})
                     state["state"] = "importing"
                 if action == "approve":
                     assert request.post_data is None and state["state"] == "requested"
@@ -52,7 +56,7 @@ def run_case(browser, base, width):
                 "episode": 8, "state": state["state"], "actId": 23 if state["state"] in ("importing", "awaitingPlex", "available") else None,
                 "allowed": {"approve": state["state"] == "requested" and state["can_approve"], "import": state["state"] == "approved",
                             "verify": state["state"] != "requested"},
-                "candidates": [{"name": "Signal Coast S01E08 HD", "downloadId": "db-selected"}] if state["candidate"] else []})
+                "candidates": [{"name": "Signal Coast S01E08 HD", "downloadId": "db-selected", "selection": "a" * 64}] if state["candidate"] else []})
         replies = {
             "whoami": {"kind": "owner", "name": "Owner", "grants": []},
             "workspace": {"name": "Workspace", "user": {}, "integrations": [], "libraries": [], "server": {}},
@@ -110,6 +114,13 @@ def run_case(browser, base, width):
     page.get_by_role("button", name="Confirm import").press("Enter")
     expect(drawer.get_by_role("alert")).to_contain_text("changed")
     act("Reload request").click()
+    state["recorded_failure"] = True
+    select.select_option(label="Signal Coast S01E08 HD")
+    act("Import episode").click()
+    page.get_by_role("button", name="Confirm import").click()
+    expect(drawer.get_by_role("status")).to_have_text("The recorded import failed.")
+    expect(drawer).to_contain_text("Review the action")
+    act("Refresh request").click()
     select.select_option(label="Signal Coast S01E08 HD")
     act("Import episode").click()
     page.get_by_role("button", name="Confirm import").click()
@@ -126,7 +137,7 @@ def run_case(browser, base, width):
     page.keyboard.press("Escape")
     expect(drawer).to_have_count(0)
     expect(title).to_be_focused()
-    assert writes == ["approve","approve","import","import","verify","verify"]
+    assert writes == ["approve","approve","import","import","import","verify","verify"]
     expect(page.locator(".mq-head-meta").first).to_contain_text("2 pending requests")
     page.goto(base + "/requests#kind=movie")
     expect(page.get_by_text("Signal Movie", exact=True)).to_be_visible()
@@ -149,6 +160,14 @@ def run_case(browser, base, width):
     page.goto(base + "/activity#kind=movie")
     expect(panel).to_be_hidden()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    # Opening a terminal receipt must keep its list badge after the detail refresh.
+    state["state"] = "declined"
+    page.goto(base + "/activity#kind=show")
+    expect(panel).to_contain_text("Outside request rules")
+    panel.get_by_role("link", name="Signal Coast").click()
+    expect(page.get_by_role("dialog", name="Episode request")).to_contain_text("Outside request rules")
+    page.keyboard.press("Escape")
+    expect(panel).to_contain_text("Outside request rules")
     assert not errors, errors
     page.close()
 

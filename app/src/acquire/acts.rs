@@ -406,7 +406,10 @@ pub fn import(
         action: IMPORT.to_string(),
         key: String::new(),
         ask: Some(import_ask(download.hash)),
-        open_key: Some(format!("import:{manager}:{}", download.hash)),
+        open_key: Some(format!(
+            "import:{manager}:{}",
+            download.hash.to_ascii_uppercase()
+        )),
         request: json!({
             "download": {"hash": download.hash, "name": download.name},
             "files": files.iter().map(file_json).collect::<Vec<_>>(),
@@ -426,11 +429,19 @@ pub fn import(
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct EpisodeTarget {
     pub intent: i64,
-    pub tmdb: i64,
-    pub season: i32,
-    pub episode: i32,
+    pub identity: crate::engines::EpisodeIdentity,
     pub series: i64,
     pub native_episode: i64,
+}
+
+pub fn episode_selection(c: &super::episode::EpisodeCandidate, target: &EpisodeTarget) -> String {
+    crate::core::outbox::request_hash(
+        &c.manager,
+        IMPORT,
+        &json!({
+            "target":target,"download":c.download_id,"name":c.display_name,"file":file_json(&c.file),"mode":c.mode.as_str()
+        }),
+    )
 }
 
 pub fn episode_import(
@@ -457,11 +468,15 @@ pub fn episode_import(
         target.intent,
         crate::core::outbox::request_hash(&c.manager, IMPORT, &identity)
     );
-    act.open_key = Some(format!("import:{}:{canonical}", c.manager));
     act.subject = Some(("request_intent".into(), target.intent.to_string()));
     act.ask = Some(json!({"target":target,"download":canonical,"file":c.file.path}));
     act.request["episode_target"] = json!(target);
+    act.request["episode_selection"] = json!(episode_selection(c, target));
     act
+}
+
+pub fn is_episode_import(act: &Act) -> bool {
+    act.kind == KIND && act.action == IMPORT && act.request.get("episode_target").is_some()
 }
 
 fn episode_target(act: &Act) -> Result<Option<EpisodeTarget>, String> {
@@ -615,8 +630,13 @@ pub(crate) async fn import_allowed_now(
     if !value.allows(IMPORT) || value.fixed() {
         return Ok(value.allows(IMPORT));
     }
-    let grant:Option<String>=sqlx::query_scalar("SELECT access FROM integration_access WHERE integration=$1 AND action IN ('import','*') ORDER BY (action='import') DESC LIMIT 1")
-        .bind(id).fetch_optional(conn).await?;
+    let grant: Option<String> = sqlx::query_scalar(
+        "SELECT access FROM integration_access WHERE integration=$1 AND action IN ('import','*')
+         ORDER BY (action='import') DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
     Ok(grant.as_deref() == Some("act"))
 }
 
@@ -778,6 +798,11 @@ impl ManagerActs {
         let engine = self.manager(act)?;
         Ok(match engine.command(id).await.map_err(|e| e.to_string())? {
             Some(c) if c.failed() || c.status == "cancelled" => {
+                if is_episode_import(act) {
+                    return Ok(Confirmation::Failed(
+                        "Sonarr did not complete the episode import".into(),
+                    ));
+                }
                 Confirmation::Failed(c.message.unwrap_or_else(|| format!("Import {}", c.status)))
             }
             Some(c) if c.open() => Confirmation::NotYet,
@@ -793,9 +818,7 @@ impl ManagerActs {
             return super::episode::imported(
                 engine.as_ref(),
                 super::episode::NativeEpisode {
-                    tmdb_id: scope.tmdb,
-                    season: scope.season,
-                    episode: scope.episode,
+                    identity: scope.identity,
                     series_id: scope.series,
                     episode_id: scope.native_episode,
                 },
@@ -954,6 +977,10 @@ impl Deliver for ManagerActs {
         area_of_act(&act.kind, &act.action)
     }
 
+    fn accepts_manual_confirmation(&self, act: &Act) -> bool {
+        !is_episode_import(act)
+    }
+
     fn plan(&self, act: &Act) -> Plan {
         match act.action.as_str() {
             GRAB => GRAB_PLAN,
@@ -979,18 +1006,16 @@ impl Deliver for ManagerActs {
         let Some(engine) = self.engines.arr(&act.integration) else {
             return no("Not configured", UNAVAILABLE);
         };
-        match episode_target(act) {
+        let permit = match episode_target(act) {
             Err(_) => return no("Invalid stored episode selection", BROKEN),
-            Ok(None) => {}
+            Ok(None) => None,
             Ok(Some(target)) => {
                 let hash = text(&act.request, &["download", "hash"]).unwrap_or_default();
                 let candidate = match super::episode::candidate(
                     &self.engines,
                     &act.integration,
                     hash,
-                    target.tmdb,
-                    target.season,
-                    target.episode,
+                    target.identity,
                 )
                 .await
                 {
@@ -1004,30 +1029,51 @@ impl Deliver for ManagerActs {
                     || candidate.episode_id != target.native_episode
                     || !candidate.download_id.eq_ignore_ascii_case(hash)
                     || act.request["files"] != json!([file_json(&candidate.file)])
-                    || act.request["mode"] != json!(candidate.mode.as_str())
+                    || act.request["episode_selection"]
+                        != json!(episode_selection(&candidate, &target))
                 {
                     return no("The selected file or its episode changed", NOT_OFFERED);
                 }
-                let Ok(mut conn) = self.pool.acquire().await else {
-                    return no("Could not check import access", UNAVAILABLE);
-                };
-                match import_allowed_now(&self.engines, &mut conn, &act.integration).await {
-                    Ok(true) => {}
-                    Ok(false) => return no("Read-only", ACCESS),
-                    Err(_) => return no("Could not check import access", UNAVAILABLE),
+                if self.engines.access.of(&act.integration).fixed() {
+                    None
+                } else {
+                    let Ok(mut tx) = self.pool.begin().await else {
+                        return no("Could not check import access", UNAVAILABLE);
+                    };
+                    if crate::engines::store::lock_access(&mut tx, &act.integration, false)
+                        .await
+                        .is_err()
+                    {
+                        return no("Could not check import access", UNAVAILABLE);
+                    }
+                    match import_allowed_now(&self.engines, &mut tx, &act.integration).await {
+                        Ok(true) => Some(tx),
+                        Ok(false) => return no("Read-only", ACCESS),
+                        Err(_) => return no("Could not check import access", UNAVAILABLE),
+                    }
                 }
             }
-        }
+        };
         let Some(call) = call_of(act) else {
             return no("The act names no call", BROKEN);
         };
-        match engine.act(&call).await {
+        let sent = engine.act(&call).await;
+        // The owner can revoke the grant as soon as the attempted POST returns or is cancelled.
+        drop(permit);
+        match sent {
             Ok(ManagerActed::Done { command }) => Delivered::Answered(json!({"command": command})),
             Ok(ManagerActed::NotOffered) => no("Not supported", NOT_OFFERED),
-            Ok(ManagerActed::Refused(words)) if words.trim().is_empty() => no("Refused", REFUSED),
+            Ok(ManagerActed::Refused(words))
+                if is_episode_import(act) || words.trim().is_empty() =>
+            {
+                no("Refused", REFUSED)
+            }
             Ok(ManagerActed::Refused(words)) => no(words.trim(), REFUSED),
             // The way out refused the act: the access was taken back while it was on its way.
             Err(EngineError::Outbound(OutboundError::NotAllowed { .. })) => no("Read-only", ACCESS),
+            Err(e) if e.act_settled_no() && is_episode_import(act) => {
+                no("Sonarr did not accept the episode import", UNREACHABLE)
+            }
             Err(e) if e.act_settled_no() => no(&e.to_string(), UNREACHABLE),
             Err(_) => Delivered::Unknown {
                 error: NO_CLEAR_ANSWER.to_string(),
@@ -1048,6 +1094,10 @@ impl Deliver for ManagerActs {
     fn words(&self, act: &Act) -> Map<String, Value> {
         let r = &act.request;
         let mut out = Map::new();
+        if is_episode_import(act) {
+            out.insert("label".into(), json!("Episode import"));
+            return out;
+        }
         if let Some(t) = r.get("title").filter(|t| t.is_object()) {
             for (key, from) in [
                 ("title_id", "id"),
@@ -1085,6 +1135,15 @@ impl Deliver for ManagerActs {
     }
 
     async fn changed(&self, tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {
+        if let Ok(Some(scope)) = episode_target(act) {
+            if act.state == CONFIRMED
+                && act.error_class.as_deref() != Some(crate::core::outbox::DONE_BY_HAND)
+            {
+                tx.append_one(event("episode_import_confirmed","request_intent",scope.intent,&act.actor,
+                    json!({"act_id":act.id,"season":scope.identity.season,"episode":scope.identity.episode}))).await?;
+            }
+            return Ok(());
+        }
         let domain = match (act.action.as_str(), act.state.as_str()) {
             (GRAB, CONFIRMED) => Some(release_grabbed(act)),
             (SEARCH, SENT) => Some(search_sent(act)),

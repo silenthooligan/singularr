@@ -8,7 +8,9 @@
     requested: ['Awaiting approval', 'warn', 'A viewer requested the episode from Singularr Requests.'],
     approved: ['Approved', 'info', 'Choose a matching download when it is ready for import.'],
     importing: ['Import in progress', 'info', 'The import is being tracked. Plex availability still needs verification.'],
-    awaitingPlex: ['Awaiting Plex', 'info', 'The manager confirmed the import. Check whether Plex has indexed this episode.'],
+    awaitingPlex: ['Awaiting Plex', 'info', 'The import is recorded. Check whether Plex has indexed this episode.'],
+    declined: ['Outside request rules', 'mute', 'This request falls outside the current request rules.'],
+    failed: ['Intake failed', 'bad', 'The request could not be processed.'],
     available: ['Available in Plex', 'ok', 'Plex confirmed this season and episode.'],
   };
   const enabled = () => MQ.live && MQ.caller?.kind === 'owner';
@@ -58,6 +60,8 @@
   const label = state => states[state]?.[0] || 'Status unavailable';
   const badge = state => html`<span class="mq-chip" data-episode-state="${state}">${label(state)}</span>`;
   const route = id => path + '/' + id + '/episode';
+  const validChoice = c => c && typeof c.downloadId === 'string' && c.downloadId && typeof c.name === 'string' && c.name
+    && typeof c.selection === 'string' && /^[0-9a-f]{64}$/.test(c.selection);
   function valid(j, id, previous) {
     return j?.intentId === id && positive(j.tmdbId) && Number.isInteger(j.season) && j.season >= 0 && positive(j.episode)
       && Object.hasOwn(states, j.state) && Array.isArray(j.candidates)
@@ -76,7 +80,7 @@
       $('[data-read]', host).focus();
     }
     function render(message = '', focus = false) {
-      const d = detail, candidates = d.candidates.filter(c => typeof c.downloadId === 'string' && c.downloadId && typeof c.name === 'string' && c.name);
+      const d = detail, candidates = d.candidates.filter(validChoice);
       const importable = d.state === 'approved' && d.allowed.import && candidates.length;
       host.innerHTML = String(html`<section class="ep-detail"><header><span class="ep-scope">${code(d.season, d.episode)}</span><h3 tabindex="-1">${d.title || original?.title.title || 'Show ' + d.tmdbId}</h3>
           <a class="mq-link" href="${MQ.link('show-' + d.tmdbId)}">Open show</a></header>
@@ -111,9 +115,9 @@
       if (action === 'import') {
         const selected = $('#ep-download', host)?.selectedOptions[0];
         if (!selected || selected.value === '') return;
-        const candidate = detail.candidates.filter(c => typeof c.downloadId === 'string' && c.downloadId && typeof c.name === 'string' && c.name)[Number(selected.value)];
+        const candidate = detail.candidates.filter(validChoice)[Number(selected.value)];
         if (!candidate || !await MQ.ask('Import this episode?', 'Import “' + candidate.name + '” for ' + code(detail.season, detail.episode) + '?', 'Confirm import')) return;
-        body = { downloadId: candidate.downloadId };
+        body = { downloadId: candidate.downloadId, selection: candidate.selection };
       }
       if (busy || !live()) return;
       busy = true;
@@ -122,13 +126,19 @@
       const r = await MQ.send('POST', route(id) + '/' + action, body, AbortSignal.timeout(45000), { redirect: 'error', mode: 'same-origin' });
       busy = false;
       if (!live()) return;
-      const confirmsAction = action === 'approve' ? r.data?.state !== 'requested' : action === 'import'
-        ? ['importing', 'awaitingPlex', 'available'].includes(r.data?.state) && positive(r.data?.actId) : true;
+      const failedImport = action === 'import' && r.data?.state === 'approved' && positive(r.data?.actId)
+        && ['failed', 'cancelled'].includes(r.data?.actStatus);
+      const confirmsAction = failedImport || (action === 'approve' ? r.data?.state !== 'requested' : action === 'import'
+        ? ['importing', 'awaitingPlex', 'available'].includes(r.data?.state) && positive(r.data?.actId) : true);
       if (!r.ok || !valid(r.data, id, detail) || !confirmsAction) {
         failure(r.status === 403 ? 'Permission to act on this request is unavailable.' : r.status === 409 ? 'The request or matching download changed. Reload before continuing.'
           : 'The server did not confirm the outcome. Reload the request before trying again.'); return;
       }
       detail = r.data; changed(detail);
+      if (failedImport) {
+        render(detail.actStatus === 'failed' ? 'The recorded import failed.' : 'The recorded import was cancelled.', true);
+        return;
+      }
       render(action === 'verify' && detail.state !== 'available' ? 'Plex availability has not been confirmed.' : 'Request updated. ' + label(detail.state) + '.', true);
     }
     host.addEventListener('click', e => {

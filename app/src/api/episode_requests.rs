@@ -63,6 +63,7 @@ async fn approve(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EpisodeImport {
     download_id: String,
+    selection: String,
 }
 
 #[utoipa::path(post,path="/api/v1/requests/intents/{id}/episode/import",tag="requests",params(("id"=i64,Path)),request_body=EpisodeImport,responses(
@@ -76,8 +77,14 @@ async fn import(
     let w = workflow(&state);
     reply(
         async {
-            w.import(id, &input.download_id, &caller, &state.outbox())
-                .await?;
+            w.import(
+                id,
+                &input.download_id,
+                &input.selection,
+                &caller,
+                &state.outbox(),
+            )
+            .await?;
             w.detail(id).await
         }
         .await,

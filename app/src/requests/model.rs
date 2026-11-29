@@ -365,6 +365,8 @@ pub struct FaceRules {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(sqlx::FromRow))]
 pub struct FaceMyRequest {
+    #[serde(default)]
+    pub needs_identity: bool,
     /// `intent` (asked here) or `seerr` (on the Plex site).
     pub source: String,
     pub id: i64,

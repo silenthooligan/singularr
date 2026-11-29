@@ -325,6 +325,12 @@ async fn migrations_apply_and_the_database_reports_ready() {
     };
     assert!(db::pending_migrations(&t.pool).await.unwrap().is_empty());
     assert!((db::ready_check(t.pool.clone()))().await.is_ok());
+    let protected: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+         WHERE n.nspname='public' AND p.proname IN ('request_sessions_from_account','request_intents_from_session','reconfirm_requested_episode')
+           AND p.prosecdef AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)",
+    ).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(protected, 3);
     // Running them again changes nothing.
     db::migrate(&t.pool).await.unwrap();
     // Libraries come from the configuration and the engines, never from a seed.
@@ -8022,6 +8028,8 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
 
     // An intent: who it is for comes from the session. HD only.
     let w = rs::IntentWrite {
+        episode_tmdb_id: None,
+        episode_tvdb_id: None,
         kind: "show",
         tmdb_id: 1396,
         seasons: &[3, 4, 5],
@@ -8159,11 +8167,13 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     let marks = rs::face_episode_states(&face, &token, 876123, 1)
         .await
         .unwrap();
-    assert!(marks.contains(&(1, "available".into())) && marks.contains(&(2, "recorded".into())));
+    assert!(
+        marks.contains(&(1, "catalogOnly".into())) && marks.contains(&(2, "needsIdentity".into()))
+    );
     let other = rs::face_episode_states(&face, &stranger, 876123, 1)
         .await
         .unwrap();
-    assert_eq!(other, vec![(1, "available".into())]);
+    assert_eq!(other, vec![(1, "catalogOnly".into())]);
     for bad in [
         rs::IntentWrite {
             episode_number: Some(0),

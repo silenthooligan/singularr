@@ -397,6 +397,11 @@ pub trait Deliver: Send + Sync + 'static {
         Area::Processing
     }
 
+    /// Some domain receipts require independent native evidence.
+    fn accepts_manual_confirmation(&self, _act: &Act) -> bool {
+        true
+    }
+
     /// Send it once. The sender never retries an act.
     async fn send(&self, act: &Act) -> Delivered;
 
@@ -1185,6 +1190,12 @@ impl Outbox {
         let Some(act) = store::get(tx.conn(), id).await? else {
             return Ok(None);
         };
+        if self
+            .of(&act)
+            .is_some_and(|delivery| !delivery.accepts_manual_confirmation(&act))
+        {
+            return Ok(None);
+        }
         let mut result = match act.result.clone() {
             Some(Value::Object(m)) => m,
             _ => Map::new(),

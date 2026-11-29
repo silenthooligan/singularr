@@ -4,7 +4,8 @@ use super::service::AcquireError;
 use crate::catalog::model::TitleKind;
 use crate::engines::service::EngineSet;
 use crate::engines::{
-    EngineError, ImportFile, ImportMode, LibraryEngine, ManagerEpisode, QueueEntry, arr,
+    EngineError, EpisodeIdentity, ImportFile, ImportMode, LibraryEngine, ManagerEpisode,
+    QueueEntry, arr,
 };
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -27,15 +28,15 @@ pub struct EpisodeCandidate {
 fn unique_episode(
     rows: &[ManagerEpisode],
     series: i64,
-    season: i32,
-    episode: i32,
+    identity: EpisodeIdentity,
 ) -> Option<&ManagerEpisode> {
-    let mut matching = rows
-        .iter()
-        .filter(|row| row.season == season && row.number == episode);
+    let tvdb = identity.tvdb_episode_id?;
+    let mut matching = rows.iter().filter(|row| row.tvdb_id == Some(tvdb));
     let row = matching.next()?;
     (matching.next().is_none()
         && row.series_id == Some(series)
+        && row.season >= 0
+        && row.number > 0
         && row.id > 0
         && rows.iter().filter(|other| other.id == row.id).count() == 1)
         .then_some(row)
@@ -82,21 +83,23 @@ fn exact_file(
 
 async fn on_manager(
     engine: &dyn LibraryEngine,
-    tmdb: i64,
-    season: i32,
-    episode: i32,
+    identity: EpisodeIdentity,
     wanted_download: Option<&str>,
 ) -> Result<Vec<EpisodeCandidate>, EngineError> {
     let mut found = Vec::new();
-    if tmdb <= 0 || season < 0 || episode <= 0 || engine.engine().kind != TitleKind::Show {
+    if !identity.valid()
+        || identity.tvdb_episode_id.is_none()
+        || engine.engine().kind != TitleKind::Show
+    {
         return Ok(found);
     }
-    let ids = engine.series_for_tmdb(tmdb).await?;
+    let ids = engine.series_for_tmdb(identity.tmdb_id).await?;
     let [series] = ids.as_slice() else {
         return Ok(found);
     };
-    let rows = engine.episodes(*series, Some(season)).await?;
-    let Some(row) = unique_episode(&rows, *series, season, episode) else {
+    // The same episode can belong to another season in Sonarr's episode order.
+    let rows = engine.episodes(*series, None).await?;
+    let Some(row) = unique_episode(&rows, *series, identity) else {
         return Ok(found);
     };
     if *series <= 0 || row.has_file || row.file_id.is_some() {
@@ -153,14 +156,12 @@ fn upstream(error: EngineError) -> AcquireError {
 
 pub async fn candidates(
     engines: &EngineSet,
-    tmdb_id: i64,
-    season: i32,
-    episode: i32,
+    identity: EpisodeIdentity,
 ) -> Result<Vec<EpisodeCandidate>, AcquireError> {
     let mut found = Vec::new();
     for engine in &engines.arrs {
         found.extend(
-            on_manager(engine.as_ref(), tmdb_id, season, episode, None)
+            on_manager(engine.as_ref(), identity, None)
                 .await
                 .map_err(upstream)?,
         );
@@ -172,14 +173,12 @@ pub async fn candidate(
     engines: &EngineSet,
     manager: &str,
     download_id: &str,
-    tmdb_id: i64,
-    season: i32,
-    episode: i32,
+    identity: EpisodeIdentity,
 ) -> Result<Option<EpisodeCandidate>, AcquireError> {
     let Some(engine) = engines.arr(manager) else {
         return Ok(None);
     };
-    let mut found = on_manager(engine.as_ref(), tmdb_id, season, episode, Some(download_id))
+    let mut found = on_manager(engine.as_ref(), identity, Some(download_id))
         .await
         .map_err(upstream)?;
     Ok(found.pop())
@@ -187,9 +186,7 @@ pub async fn candidate(
 
 #[derive(Clone, Copy, Debug)]
 pub struct NativeEpisode {
-    pub tmdb_id: i64,
-    pub season: i32,
-    pub episode: i32,
+    pub identity: EpisodeIdentity,
     pub series_id: i64,
     pub episode_id: i64,
 }
@@ -204,24 +201,21 @@ pub async fn imported(
     source_path: &str,
 ) -> Result<Option<String>, EngineError> {
     let NativeEpisode {
-        tmdb_id: tmdb,
-        season,
-        episode,
+        identity,
         series_id: series,
         episode_id,
     } = scope;
-    if tmdb <= 0
+    if !identity.valid()
+        || identity.tvdb_episode_id.is_none()
         || series <= 0
         || episode_id <= 0
-        || season < 0
-        || episode <= 0
         || engine.engine().kind != TitleKind::Show
-        || engine.series_for_tmdb(tmdb).await? != [series]
+        || engine.series_for_tmdb(identity.tmdb_id).await? != [series]
     {
         return Ok(None);
     }
     let rows = engine.episodes(series, None).await?;
-    let Some(row) = unique_episode(&rows, series, season, episode) else {
+    let Some(row) = unique_episode(&rows, series, identity) else {
         return Ok(None);
     };
     let Some(file_id) = row
@@ -240,13 +234,16 @@ pub async fn imported(
     let Some(file) = files.next() else {
         return Ok(None);
     };
+    // Stock Sonarr serializes these UTC timestamps to whole seconds. Compare the
+    // timestamps at their common precision, after matching the native identities.
+    let sent_second = since.timestamp();
     let added = file["dateAdded"]
         .as_str()
         .and_then(|date| date.parse::<DateTime<Utc>>().ok());
     if files.next().is_some()
         || file["seriesId"].as_i64() != Some(series)
-        || file["seasonNumber"].as_i64() != Some(i64::from(season))
-        || added.is_none_or(|at| at < since)
+        || file["seasonNumber"].as_i64() != Some(i64::from(row.season))
+        || added.is_none_or(|at| at.timestamp() < sent_second)
         || file["size"].as_i64().unwrap_or(0) <= 0
     {
         return Ok(None);
@@ -265,7 +262,7 @@ pub async fn imported(
             && h["date"]
                 .as_str()
                 .and_then(|s| s.parse::<DateTime<Utc>>().ok())
-                .is_some_and(|at| at >= since)
+                .is_some_and(|at| at.timestamp() >= sent_second)
             && native_file.and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
                 == Some(file_id)
             && dropped.and_then(|v| v.as_str()) == Some(source_path)
