@@ -137,6 +137,39 @@ fn every_key_is_unique_well_formed_and_in_its_own_section() {
 }
 
 #[test]
+fn the_management_path_follows_configured_services_and_explicit_choices() {
+    let plain = settings(&[]);
+    assert_eq!(plain.value("general.managementPath"), json!("native"));
+    save(
+        &plain,
+        INSTANCE,
+        "general.managementPath",
+        json!("connected"),
+    );
+    assert_eq!(plain.value("general.managementPath"), json!("connected"));
+    let previous_template = settings(&[("SONARR_URL", "http://shows:8989")]);
+    assert_eq!(
+        previous_template.value("general.managementPath"),
+        json!("native")
+    );
+    let managed = settings(&[
+        ("SONARR_URL", "http://shows:8989"),
+        ("SONARR_API_KEY", "test-connector"),
+    ]);
+    save(
+        &managed,
+        INSTANCE,
+        "general.managementPath",
+        json!("native"),
+    );
+    let view = managed.view(&owner());
+    let field = find(&view, "general.managementPath");
+    assert_eq!(field.value, Some(json!("connected")));
+    assert!(!field.editable);
+    assert_eq!(field.source, "integration");
+}
+
+#[test]
 fn every_default_of_a_field_that_saves_passes_its_own_check() {
     let s = settings(&[]);
     for f in registry::fields().filter(|f| f.saves) {
