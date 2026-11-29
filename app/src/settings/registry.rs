@@ -137,21 +137,6 @@ pub static SECTIONS: &[Section] = &[
         panels: &["server"],
         groups: &[
             Group {
-                id: "management",
-                label: "Library management",
-                help: "Choose the setup guide for the services you run",
-                fields: &[Field::new(
-                    "general.managementPath",
-                    "Management path",
-                    Kind::Select(MANAGEMENT_PATHS),
-                    "Configured managers select the connected path",
-                )
-                .by_default(Fallback::Text("native"))
-                .env(&["SINGULARR_MANAGEMENT_PATH"])
-                .read(|c| json!(c.management_path))
-                .saves()],
-            },
-            Group {
                 id: "names",
                 label: "Names",
                 help: "",
@@ -244,6 +229,21 @@ pub static SECTIONS: &[Section] = &[
                     .by_default(Fallback::Text("24h"))
                     .saves(),
                 ],
+            },
+            Group {
+                id: "management",
+                label: "Library management",
+                help: "Choose the setup guide for the services you run",
+                fields: &[Field::new(
+                    "general.managementPath",
+                    "Management path",
+                    Kind::Select(MANAGEMENT_PATHS),
+                    "Configured managers select the connected path",
+                )
+                .by_default(Fallback::Text("native"))
+                .env(&["SINGULARR_MANAGEMENT_PATH"])
+                .read(|c| json!(c.management_path))
+                .saves()],
             },
         ],
     },
