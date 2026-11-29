@@ -24,7 +24,7 @@ def check(browser):
     page.add_init_script("""const realFetch = window.fetch;
         window.fetch = async (...args) => {
             const response = await realFetch(...args);
-            if (args[0] === '/api/v1/keys' && args[1]?.method === 'POST' && response.ok) {
+            if (args[0] === '/api/v1/keys' && args[1]?.method === 'POST' && response.status === 201) {
                 await new Promise(resolve => { window.finishCreation = resolve; });
             }
             return response;
@@ -41,6 +41,12 @@ def check(browser):
         path = route.request.url.split("/api/v1/")[1]
         if path == "keys" and route.request.method == "POST":
             posts.append(route.request.post_data_json)
+            if len(posts) == 3:
+                route.fulfill(status=200, content_type="text/html", body="<title>Sign in</title>")
+                return
+            if len(posts) == 4:
+                route.abort("connectionreset")
+                return
             if len(posts) == 1:
                 route.fulfill(status=422, json={"detail": "Choose another name"})
                 return
@@ -89,6 +95,16 @@ def check(browser):
             assert posts == [{"name": name, "grants": []} for name in ("First name", "Working key")]
             assert fake not in page.locator("body").inner_text()
             assert not page.evaluate("JSON.stringify(localStorage).includes('fixture-once')")
+            for name in ("Missing receipt", "Lost connection"):
+                opener.click()
+                field.fill(name)
+                create.click()
+                expect(dialog).to_have_accessible_name("Check your API keys")
+                expect(dialog.get_by_text("revoke it", exact=False)).to_be_visible()
+                expect(dialog.get_by_role("button", name="View keys")).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(dialog).to_have_count(0)
+            assert len(posts) == 4
             assert not errors, errors
         finally:
             server.shutdown()

@@ -667,12 +667,12 @@
         });
       };
       function createKey(done) {
-        let created = false;
+        let refreshOnClose = false;
         let pending = false;
         const dlg = MQ.dialog({
           title: 'Create key', wide: true,
           canClose: () => !pending,
-          onClose: () => { if (created) done(); },
+          onClose: () => { if (refreshOnClose) done(); },
           body: html`<div data-step="form"><div class="mq-field"><label for="key-name">Name</label><input class="mq-input" id="key-name" placeholder="Home dashboard" autofocus><small class="st-err" data-name-err role="alert"></small></div>
             <div class="mq-field mt-5"><span class="mq-label">Grants</span><small class="st-fine">None: read-only</small><div class="st-scopes st-grants" data-grants><span class="faint">Loading</span></div></div></div>
             <div data-step="done" hidden></div>`,
@@ -708,10 +708,22 @@
             pending = true;
             dlg.el.setAttribute('aria-busy', 'true');
             for (const button of $$('[data-close]', dlg.el)) button.disabled = true;
-            const r = await MQ.send('POST', '/keys', { name, grants });
+            const r = await MQ.send('POST', '/keys', { name, grants }, AbortSignal.timeout(30000));
             pending = false;
             dlg.el.removeAttribute('aria-busy');
             for (const button of $$('[data-close]', dlg.el)) button.disabled = false;
+            if (r.status === 0 || r.status === 408 || r.status >= 500 ||
+                (r.ok && (typeof r.data?.secret !== 'string' || !r.data.secret.trim()))) {
+              refreshOnClose = true;
+              const title = 'Check your API keys';
+              $('.mq-dialog-head h2', dlg.el).textContent = title;
+              dlg.el.setAttribute('aria-label', title);
+              $('.mq-dialog-body', dlg.el).innerHTML = String(MQ.callout("Couldn't confirm key creation",
+                'Check the key list for this name. If it was created, revoke it before creating a replacement.', 'warn'));
+              $('.mq-dialog-foot', dlg.el).innerHTML = String(html`<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-close>View keys</button>`);
+              $('.mq-dialog-foot [data-close]', dlg.el).focus();
+              return;
+            }
             if (!r.ok) { create.disabled = false; $('[data-name-err]', dlg.el).textContent = r.data?.detail || r.data?.title || "Couldn't create key"; return; }
             secret = r.data.secret;
           } else {
@@ -722,7 +734,7 @@
             if (!putDemoKeys(dk)) { create.disabled = false; $('[data-name-err]', dlg.el).textContent = "Couldn't save in this browser"; return; }
             note = 'Demo key, not valid';
           }
-          created = true;
+          refreshOnClose = true;
           const title = 'API key created';
           $('.mq-dialog-head h2', dlg.el).textContent = title;
           dlg.el.setAttribute('aria-label', title);
