@@ -138,6 +138,11 @@ def exercise():
         assert row in owner(VIEWERS)
         return row
 
+    api = owner("/openapi.json")
+    for path, method in [(VIEWERS, "get"), (VIEWERS + "/{plex_account_id}", "put")]:
+        responses = api["paths"]["/api/v1" + path][method]["responses"]
+        assert "200" in responses and "403" in responses
+    assert api["components"]["schemas"]["ViewerAccess"]["properties"]["plexAccountId"]["type"] == "string"
     assert owner(VIEWERS) == []
     signin(alice, False)
     key = owner("/keys", "POST", {"name": "Viewer access check", "grants": [{"area": "all"}]}, expected=201)["secret"]
