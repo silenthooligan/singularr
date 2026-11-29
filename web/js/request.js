@@ -129,8 +129,8 @@
       };
       const dlg = MQ.dialog({
         title: opts.edit ? `Edit request for ${rec.title}` : `Request ${rec.title}`, wide: show && !blind,
-        body: html`<div id="rq-body"></div>${MQ.live ? html`<p class="muted mt-3" id="rq-handoff-note" role="status"></p>` : ''}`,
-        foot: html`<span class="mq-spacer" id="rq-sum"></span><button class="mq-btn" data-close>${MQ.live ? 'Close' : 'Cancel'}</button>${MQ.live ? html`<a class="mq-btn mq-btn--primary" id="rq-review" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Review in Requests ${icon('external', 'mq-icon--sm')}</a>` : html`<button class="mq-btn mq-btn--primary" id="rq-send">${icon('check', 'mq-icon--sm')}${sendLabel()}</button>`}`,
+        body: html`<div id="rq-body"></div>`,
+        foot: html`${MQ.live ? html`<p class="muted" id="rq-handoff-note" role="status"></p>` : ''}<span class="mq-spacer" id="rq-sum"></span><button class="mq-btn" data-close>${MQ.live ? 'Close' : 'Cancel'}</button>${MQ.live ? html`<a class="mq-btn mq-btn--primary" id="rq-review" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Review in Requests ${icon('external', 'mq-icon--sm')}</a>` : html`<button class="mq-btn mq-btn--primary" id="rq-send">${icon('check', 'mq-icon--sm')}${sendLabel()}</button>`}`,
       });
       dlg.el.classList.add('mq-dialog--sheet');
       const root = $('#rq-body', dlg.el);
