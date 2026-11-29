@@ -9,7 +9,7 @@
 //!   at least once a minute. It reads the journal past the channels' cursors. It has the events
 //!   that are notification events described ([`Describe`]). It writes one delivery for each
 //!   channel that wants each event and moves the cursors, in one transaction. The cursors are
-//!   stored: nothing is sent twice across a restart. A channel's cursor starts at the event of its
+//!   stored, so a restart does not create a second delivery for the same event. A channel's cursor starts at the event of its
 //!   own creation: nothing from before it is sent. A disabled channel's cursor moves without a
 //!   delivery. A channel enabled again starts at that change.
 //! - **Sending.** A delivery is claimed (its attempt counted) before anything is sent. Three
@@ -302,8 +302,7 @@ impl Notifier {
         }
     }
 
-    /// At start: every channel's address into the way out, and the attempts a stop cut short
-    /// back in the queue. Returns how many channels there are.
+    /// Register channel destinations on startup. The dispatcher recovers expired sends.
     pub async fn load(&self) -> Result<usize, sqlx::Error> {
         let channels = store::channels(&self.pool).await?;
         for c in &channels {
@@ -311,7 +310,6 @@ impl Notifier {
                 self.list(c.id, kind, &checked_of(c));
             }
         }
-        store::reset_interrupted(&self.pool, ATTEMPTS, Utc::now()).await?;
         Ok(channels.len())
     }
 
@@ -585,9 +583,10 @@ impl Notifier {
         let delivery = store::insert_attempt(&self.pool, id, model::TEST, &json, now).await?;
         self.list(id, kind, &checked);
         let attempt = self.deliver(kind, &checked, &notice, Some(delivery)).await;
-        store::finish(
+        let recorded = store::finish(
             &self.pool,
             delivery,
+            1,
             &Ended {
                 state: if attempt.ok {
                     store::SENT
@@ -601,6 +600,16 @@ impl Notifier {
             },
         )
         .await?;
+        if !recorded {
+            return Ok(TestOutcome {
+                ok: false,
+                status: None,
+                detail: "This test attempt ended before the reply arrived. Check delivery history."
+                    .into(),
+                ms: attempt.ms,
+                delivery: Some(delivery),
+            });
+        }
         Ok(TestOutcome {
             ok: attempt.ok,
             status: attempt.status,
@@ -736,7 +745,7 @@ impl Notifier {
             .collect();
         let mut made = 0;
         for d in due {
-            let Some(number) = store::claim(&self.pool, d.id)
+            let Some(number) = store::claim(&self.pool, d.id, d.attempts, now)
                 .await
                 .map_err(|e| e.to_string())?
             else {
@@ -785,7 +794,7 @@ impl Notifier {
                     detail: Some(attempt.detail),
                 }
             };
-            store::finish(&self.pool, d.id, &ended)
+            store::finish(&self.pool, d.id, number, &ended)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -843,7 +852,7 @@ impl Notifier {
 }
 
 /// The dispatcher's job: one round. Its deliveries are keyed by channel and event. Each attempt
-/// claims its delivery first: a round after one that lost its lease sends nothing twice.
+/// claims its delivery first. A retry keeps the delivery ID for receiver deduplication.
 pub struct DispatchJob {
     pub notifier: Notifier,
     pub describe: Arc<dyn Describe>,

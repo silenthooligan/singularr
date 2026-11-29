@@ -104,7 +104,9 @@ records the decision. The workspace links to the configured Requests portal, whe
   owner turns that off. IP geolocation by [DB-IP](https://db-ip.com).
 - **Calendar:** episodes and movies by air and release date.
 - **Notifications:** a choice of channels per event: Slack, Discord, email, webhooks, ntfy, Telegram,
-  Pushover and Gotify.
+  Pushover and Gotify. Webhooks use at-least-once delivery. A retry carries the same
+  `Singularr-Delivery` header. A receiver can commit that identifier with its local changes
+  in one transaction, or pass it as an idempotency key to the service it calls.
 - **Journal:** every change and decision and the person or job behind it.
 - **API:** every action in the interface is available under `/api/v1`. The OpenAPI description is at
   `/api/v1/openapi.json`.

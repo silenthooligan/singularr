@@ -1245,6 +1245,14 @@ async fn a_round_gives_back_the_attempts_a_dropped_round_left_sending() {
     .execute(&t.pool)
     .await
     .unwrap();
+    // A second process starting up leaves every in-flight attempt for the lease recovery.
+    n.load().await.unwrap();
+    let active: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM notification_deliveries WHERE state = 'sending'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(active, 4);
     assert_eq!(
         store::reset_stranded(&t.pool, 3, Duration::from_secs(120))
             .await
@@ -1261,5 +1269,38 @@ async fn a_round_gives_back_the_attempts_a_dropped_round_left_sending() {
         states,
         vec![(1, "pending"), (3, "failed"), (1, "failed"), (1, "sending")]
     );
+    let first: i64 = sqlx::query_scalar("SELECT min(id) FROM notification_deliveries")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let due = Utc::now() + chrono::Duration::seconds(1);
+    let (one, two) = tokio::join!(
+        store::claim(&t.pool, first, 1, due),
+        store::claim(&t.pool, first, 1, due)
+    );
+    let owners: Vec<i32> = [one.unwrap(), two.unwrap()].into_iter().flatten().collect();
+    assert_eq!(owners, [2]);
+    let success = store::Ended {
+        state: store::SENT,
+        next_at: None,
+        at: due,
+        status: Some(200),
+        detail: None,
+    };
+    assert!(!store::finish(&t.pool, first, 1, &success).await.unwrap());
+    assert!(store::finish(&t.pool, first, 2, &success).await.unwrap());
+    let late = store::Ended {
+        state: store::FAILED,
+        status: Some(503),
+        ..success
+    };
+    assert!(!store::finish(&t.pool, first, 1, &late).await.unwrap());
+    let state: (String, i32, i32) =
+        sqlx::query_as("SELECT state, attempts, status FROM notification_deliveries WHERE id = $1")
+            .bind(first)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("sent".into(), 2, 200));
     t.drop_db().await;
 }
