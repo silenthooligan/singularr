@@ -737,6 +737,9 @@
     }
     return null;
   };
+  /** A manager accepted the action and returned its durable outbox id. */
+  MQ.managerReceipt = data => Number.isSafeInteger(data?.act_id) && data.act_id > 0
+    && typeof data.manager === 'string' && data.manager.length > 0 && ['sent', 'confirmed'].includes(data.state);
   /** What a manager's route answers for an act at rest, in its shape ({ok, status, data}): the answer a page shows
       when it followed the act past the route's wait. */
   MQ.actAnswer = act => {

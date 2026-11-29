@@ -22,14 +22,23 @@
   /* An act that outlasts the route's wait: followed until it rests, then answered as the route would. The reads end
      with `el`, what shows the act: a drawer, the page's view. */
   async function rested(r, el) {
-    if (r.status !== 202) return r;
+    const unclear = { ok:false, data:{ detail:"Couldn't confirm the request. Check Activity." } };
+    if (r.status !== 202) {
+      if (!r.ok) return r;
+      const receipts = r.data?.sent ?? [r.data];
+      return Array.isArray(receipts) && receipts.length && receipts.every(MQ.managerReceipt) ? r : unclear;
+    }
     MQ.toast('Waiting for manager', 'info');
     const shown = el || document.querySelector('main.mq-page');
     const acts = Array.isArray(r.data?.acts) ? r.data.acts : [r.data];
-    const ends = await Promise.all(acts.map(a => MQ.follow(a?.id, () => !!shown?.isConnected)));
+    if (!acts.length || !acts.every(a => Number.isSafeInteger(a?.id) && a.id > 0)) return unclear;
+    const ends = await Promise.all(acts.map(a => MQ.follow(a.id, () => !!shown?.isConnected)));
     const answers = ends.filter(Boolean).map(MQ.actAnswer);
     if (answers.length !== acts.length) return { ok: false, data: { detail: 'Still awaiting confirmation.' } };
-    return answers.find(x => !x.ok) || (answers.length === 1 ? answers[0] : { ok:true, data:{ acts:answers.map(a => a.data) } });
+    const failed = answers.find(a => !a.ok);
+    if (failed) return failed;
+    if (!answers.every(a => MQ.managerReceipt(a.data))) return unclear;
+    return answers.length === 1 ? answers[0] : { ok:true, data:{ acts:answers.map(a => a.data) } };
   }
   async function importAnyway(q, d) {
     if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;

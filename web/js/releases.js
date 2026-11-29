@@ -94,24 +94,26 @@
     if (scope.copyId != null) payload.copyId = scope.copyId;
     let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/grab`, payload);
     if (r.status === 202) {
-      const act = await MQ.follow(r.data?.id, () => alive());
-      if (!act || !alive()) return;
-      r = MQ.actAnswer(act);
+      const act = Number.isSafeInteger(r.data?.id) && r.data.id > 0 && await MQ.follow(r.data.id, () => alive());
+      if (!alive()) return;
+      r = act ? MQ.actAnswer(act) : { ok:false, status:504 };
+
     }
+    if (r.ok && !MQ.managerReceipt(r.data)) r = { ok:false, status:504 };
     if (!r.ok) {
-      if (r.status === 504 || !r.status) {
+      if (r.status === 504 || !r.status || (r.status >= 500 && !r.data?.act)) {
         show('Unconfirmed', 'warn');
         followGrab(r.data?.act, alive, show);
       } else { row.outcome = null; ctl.patch(row); }
-      MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", 'bad'); return;
+      MQ.toast(r.data?.detail || r.data?.title || (row.outcome ? "Couldn't confirm the grab. Check Activity." : "Couldn't grab"), row.outcome ? 'warn' : 'bad'); return;
     }
     if (r.data?.earlier) {
       show('Grabbed', 'ok');
       if (await MQ.ask('Grab this release again?', `${list.manager.name} grabbed this release ${fmt.rel(r.data.confirmed_at)}.`, 'Grab again')) return grab(t, scope, row, list, ctl, alive, true);
-    } else if (['sent', 'confirmed'].includes(r.data?.state)) {
+    } else {
       show('Grabbed', 'ok');
       MQ.toast(`Grabbed ${row.name}`, 'ok');
-    } else { show('Waiting for manager', 'info'); }
+    }
     followGrab(r.data?.act_id, alive, show);
   }
 
@@ -167,11 +169,12 @@
     if (r.status === 202) {
       MQ.toast('Waiting for manager', 'info');
       const page = document.querySelector('main.mq-page') || document.body;
-      const act = await MQ.follow(r.data?.id, () => page.isConnected);
-      if (!act) return false;
-      r = MQ.actAnswer(act);
+      const act = Number.isSafeInteger(r.data?.id) && r.data.id > 0 && await MQ.follow(r.data.id, () => page.isConnected);
+      if (!page.isConnected) return false;
+      r = act ? MQ.actAnswer(act) : { ok:false, status:504 };
     }
-    if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return false; }
+    if (r.ok && !MQ.managerReceipt(r.data)) r = { ok:false, status:504 };
+    if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't confirm the search. Check Activity.", 'bad'); return false; }
     const evidence = r.data?.state === 'confirmed' && r.data.act_id ? await MQ.api(`/acts/${encodeURIComponent(r.data.act_id)}`) : null;
     const finished = evidence?.result?.confirmed?.status === 'completed';
     MQ.toast(`${finished ? 'Searched by' : 'Search accepted by'} ${nameOf(r.data?.manager)}`, 'ok');
