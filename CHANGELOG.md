@@ -6,6 +6,7 @@ change settings or behavior.
 ## Unreleased
 
 - Home and Settings open management setup. Choose Singularr Native for the built-in library tools or Connected stack to configure existing services. Each path explains who performs acquisition, what works on a fresh installation, and which capabilities are planned.
+- The workspace opens the Plex request portal at the selected HD movie or individual episode. Unsupported scopes keep their selection and explain how to proceed. An owner can review the request before confirming it in the portal.
 - The native viewer title page brings together certification, runtime, cast roles, related titles, ratings and episode availability. Missing artwork keeps the primary action near the top on phones.
 - The processing controller supports a stock Tdarr health-check flow. The result names the worker that reported it and preserves the original file.
 - Webhook channels support optional HMAC signing and stable delivery identifiers. An example external script verifies delivery signatures and handles retries.

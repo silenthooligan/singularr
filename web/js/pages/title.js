@@ -596,7 +596,7 @@
         const scope = row ? episodeScope(s, s.eps.find(ep => ep.number === Number(row.dataset.e))) : seasonScope(s);
         searchMenu(search, t, [scope]); return;
       }
-      if (el.closest('[data-reqseason]')) { await fill(s); MQ.request.open(t, { preset: { [s.number]: s.eps.filter(askable).map(x => x.number) } }); return; }
+      if (el.closest('[data-reqseason]')) { await fill(s); MQ.request.open(t, { wholeSeason: s.number, preset: { [s.number]: s.eps.filter(askable).map(x => x.number) } }); return; }
       if (el.matches('[data-season]')) {
         const all = s.eps.every(x => picked.has(keyOf(s.number, x.number)));
         s.eps.forEach(x => (all ? picked.delete(keyOf(s.number, x.number)) : picked.set(keyOf(s.number, x.number), 1)));

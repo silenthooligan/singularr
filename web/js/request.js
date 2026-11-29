@@ -7,9 +7,8 @@
      MQ.request.add(entry)           stores a request without the dialog (a collection's missing parts)
      MQ.request.cancel(id)           removes one stored here
      MQ.request.quick                optional (id, element): a face sets it to take over the plus on a poster
-   With a server behind the page a request is sent to it (POST /api/v1/requests); when the server cannot take
-   requests, a short toast says so and nothing is marked as requested. In the demo the result lives in this
-   browser's storage, so the Requests page shows it. */
+   The workspace hands off supported selections to the configured Plex Requests face for confirmation.
+   The demo records its own requests in browser storage. */
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
@@ -17,6 +16,14 @@
   const read = () => { if (MQ.live) return []; try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch { return []; } };
   const write = list => { try { localStorage.setItem(KEY, JSON.stringify(list.slice(0, 60))); } catch { /* private mode */ } };
   const aired = e => !e.airDate || new Date(e.airDate) <= MQ.now;
+  function portalPage(base, path) {
+    try {
+      const url = new URL(base);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
+      url.pathname = url.pathname.replace(/\/+$/, '') + '/' + path;
+      return url.href;
+    } catch { return null; }
+  }
   MQ.request = {
     local: read,
     add(entry) { const e = { id: 'r-local-' + Date.now() + '-' + Math.floor(Math.random() * 1e4), at: new Date(MQ.now).toISOString(), status: MQ.face === 'portal' ? 'pending' : 'approved', by: { id: 'me', name: MQ.workspace?.user?.name || 'Owner' }, local: true, target: 'HD', ...entry }; write([e, ...read()]); return e; },
@@ -29,7 +36,7 @@
       const seasons = !show ? [] : (rec.seasons || []).filter(s => s.number > 0 || (rec.seasons || []).length === 1).map(s => {
         const held = new Set(s.inLibrary || []);
         const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || s.episodeCount || 0 }, (_, i) => ({ number: i + 1, state: held.has(i + 1) ? 'available' : 'missing' }));
-        return { number: s.number, name: s.name || `Season ${s.number}`, year: fmt.year(s.airDate), episodes: eps };
+        return { known: Array.isArray(s.episodes) && s.episodes.length > 0, number: s.number, name: s.name || `Season ${s.number}`, year: fmt.year(s.airDate), episodes: eps };
       }).filter(s => s.episodes.length);
       /* A show whose seasons are not known is asked for by a plain choice. */
       const blind = show && !seasons.length;
@@ -40,6 +47,7 @@
       const lacks = e => open(e) && e.state !== 'unaired' && aired(e);
       const picked = new Map(seasons.map(s => [s.number, new Set()]));
       const expanded = new Set();
+      const seasonSelection = new Set(opts.wholeSeason == null ? [] : [opts.wholeSeason]);
       for (const [n, list] of Object.entries(opts.preset || {})) { const s = picked.get(Number(n)); if (s) { list.forEach(x => s.add(x)); expanded.add(Number(n)); } }
 
       const what = () => {
@@ -49,6 +57,32 @@
         return items.every(i => !i.episodes.length) ? { type: 'seasons', seasons: items.map(i => i.season) } : { type: 'episodes', items };
       };
       const count = () => seasons.reduce((n, s) => n + picked.get(s.number).size, 0);
+      function handoff() {
+        if (opts.edit) return { note: 'Existing requests cannot be edited here.' };
+        if (target !== 'HD') return { note: 'The Requests portal accepts HD. Your 4K selection remains here.' };
+        if (!Number.isSafeInteger(rec.tmdb) || rec.tmdb < 1) return { note: 'This title needs a verified TMDB ID before you can open it in Requests.' };
+        let path = `movie/${rec.tmdb}`;
+        let anchor = '';
+        let subject = rec.title;
+        if (show) {
+          if (blind || seasonSelection.size || count() !== 1) return { note: 'To continue in Requests, choose one individual HD episode. Whole seasons and multiple episodes stay in this dialog.' };
+          const season = seasons.find(s => picked.get(s.number).size);
+          const [episode] = picked.get(season.number);
+          if (!season.known) return { note: 'Open the season to verify this episode and its availability.' };
+          if (!Number.isSafeInteger(season.number) || season.number < 1 || !Number.isSafeInteger(episode) || episode < 1
+              || !season.episodes.some(e => e.number === episode && open(e))) {
+            return { note: 'This episode is unavailable to request in HD. Choose a listed missing episode.' };
+          }
+          path = `show/${rec.tmdb}/season/${season.number}`;
+          subject = `${rec.title} ${fmt.ep(season.number, episode)}`;
+          anchor = `#episode-${episode}`;
+        } else if (rec.kind !== 'movie') {
+          return { note: 'Requests supports movies and individual show episodes here.' };
+        }
+        const base = portalPage(MQ.workspace?.portal?.url, path);
+        if (!base) return { note: 'Set a valid Requests portal address in Settings → Portal to continue.' };
+        return { url: base + anchor, note: `Review ${subject} in HD in a new tab. Confirm there to record your request. Automatic fulfillment is planned. If prompted to sign in with Plex, return here and open the link again.` };
+      }
       /* The send button names the action and its scope. */
       const sendLabel = () => {
         if (opts.edit) return 'Save';
@@ -77,70 +111,120 @@
           return html`<div class="mq-season" data-s="${s.number}"${raw(expanded.has(s.number) ? ' data-open="1"' : '')}>
             <div class="mq-season-head mq-rq-head" data-toggle>
               <input type="checkbox" class="mq-check" data-season aria-label="${s.name}"${raw(full ? ' checked' : '')}${raw(!can.length ? ' disabled' : '')}${raw(p.size && !full ? ' data-some="1"' : '')}>
-              ${icon('right', 'mq-icon--sm mq-chev')}<h3>${s.name}${s.year ? html` <span class="muted" style="font-weight:400">${s.year}</span>` : ''}</h3>
+              ${icon('right', 'mq-icon--sm mq-chev')}<h3><button type="button" data-expand aria-expanded="${String(expanded.has(s.number))}">${s.name}${s.year ? html` <span class="muted" style="font-weight:400">${s.year}</span>` : ''}</button></h3>
               <span class="muted" style="font-size:12px">${p.size ? html`<b style="color:var(--accent)">${p.size} selected</b> · ` : ''}${have === s.episodes.length ? 'All in the library' : `${have} of ${s.episodes.length} in the library${target === '4K' ? ' in 4K' : ''}`}</span>
               ${MQ.stateDot(have === s.episodes.length ? 'available' : have ? 'partial' : 'missing', ' ')}</div>
-            ${expanded.has(s.number) ? html`<div class="mq-rq-eps">${s.episodes.map(e => html`<label class="mq-rq-ep"${raw(!open(e) ? ' data-have="1"' : '')}><input type="checkbox" class="mq-check" data-ep="${e.number}"${raw(p.has(e.number) ? ' checked' : '')}${raw(!open(e) ? ' disabled' : '')}>
+            ${expanded.has(s.number) && MQ.live && !s.known ? html`<p class="muted">${s.failed ? html`Episode list unavailable. <button type="button" class="mq-link" data-retry>Retry</button>` : 'Loading episodes…'}</p>` : expanded.has(s.number) ? html`<div class="mq-rq-eps">${s.episodes.map(e => html`<label class="mq-rq-ep"${raw(!open(e) ? ' data-have="1"' : '')}><input type="checkbox" class="mq-check" data-ep="${e.number}"${raw(p.has(e.number) ? ' checked' : '')}${raw(!open(e) ? ' disabled' : '')}>
               <span class="mq-coord muted">E${String(e.number).padStart(2, '0')}</span><span class="mq-rq-ep-title">${e.title || `Episode ${e.number}`}</span><span class="muted">${fmt.date(e.airDate, true)}</span>${has(e) ? html`<span class="muted">In the library</span>` : e.state && e.state !== 'missing' && target !== '4K' ? MQ.stateDot(e.state) : html`<span></span>`}</label>`)}</div>` : ''}</div>`;
         })}</div>`}`;
 
       const summary = () => {
         if (!show) return `Movie, ${target}`;
         if (blind) return html`<b style="color:var(--text)">${MQ.what(what())}</b>, ${target}`;
+        if (MQ.live && !seasonSelection.size && count() === 1) {
+          const [season, eps] = [...picked].find(([, eps]) => eps.size);
+          return `${fmt.ep(season, [...eps][0])}, ${target}`;
+        }
         const n = count(); return n ? html`<b style="color:var(--text)">${MQ.what(what())}</b> · ${MQ.plural(n, 'episode')}, ${target}` : 'Select seasons or episodes';
       };
       const dlg = MQ.dialog({
         title: opts.edit ? `Edit request for ${rec.title}` : `Request ${rec.title}`, wide: show && !blind,
-        body: html`<div id="rq-body"></div>`,
-        foot: html`<span class="mq-spacer" id="rq-sum"></span><button class="mq-btn" data-close>Cancel</button><button class="mq-btn mq-btn--primary" id="rq-send">${icon('check', 'mq-icon--sm')}${sendLabel()}</button>`,
+        body: html`<div id="rq-body"></div>${MQ.live ? html`<p class="muted mt-3" id="rq-handoff-note" role="status"></p>` : ''}`,
+        foot: html`<span class="mq-spacer" id="rq-sum"></span><button class="mq-btn" data-close>${MQ.live ? 'Close' : 'Cancel'}</button>${MQ.live ? html`<a class="mq-btn mq-btn--primary" id="rq-review" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Review in Requests ${icon('external', 'mq-icon--sm')}</a>` : html`<button class="mq-btn mq-btn--primary" id="rq-send">${icon('check', 'mq-icon--sm')}${sendLabel()}</button>`}`,
       });
       dlg.el.classList.add('mq-dialog--sheet');
       const root = $('#rq-body', dlg.el);
+      const updateActions = () => {
+        $('#rq-sum', dlg.el).innerHTML = String(summary());
+        if (MQ.live) {
+          const next = handoff();
+          const link = $('#rq-review', dlg.el);
+          if (next.url) link.href = next.url;
+          else link.removeAttribute('href');
+          link.hidden = !next.url;
+          $('#rq-handoff-note', dlg.el).textContent = next.note;
+        } else {
+          $('#rq-send', dlg.el).disabled = show && !blind && !count();
+          $('#rq-send', dlg.el).innerHTML = String(html`${icon('check', 'mq-icon--sm')}${sendLabel()}`);
+        }
+      };
+      async function loadSeason(s) {
+        if (!MQ.live || !Number.isSafeInteger(rec.tmdb) || !s || s.known || s.loading) return;
+        s.loading = true;
+        const showId = `show-${rec.tmdb}`;
+        const data = await MQ.season(showId, s.number).catch(() => null);
+        s.loading = false;
+        if (data?.show === showId && data.number === s.number && Array.isArray(data.episodes)) {
+          s.episodes = data.episodes;
+          s.known = true;
+        } else { s.failed = true; }
+        if (dlg.el.isConnected) paint();
+      }
       const paint = () => {
+        const previous = document.activeElement;
+        const focus = previous && root.contains(previous) ? ['data-v','data-pick','data-expand','data-ep','data-season','data-retry'].find(k => previous.hasAttribute(k)) : null;
+        const group = focus && previous.closest('[data-s]')?.dataset.s;
         const y = $('.mq-dialog-body', dlg.el).scrollTop;
         root.innerHTML = String(body());
         $$('[data-some]', root).forEach(c => (c.indeterminate = true));
-        const tg = $('#rq-target', root); if (tg) tg.replaceWith(MQ.seg(targets.map(t => ({ id: t, label: t })), target, v => { target = v; picked.forEach(x => x.clear()); paint(); }, 'Quality'));
-        $('#rq-sum', dlg.el).innerHTML = String(summary());
-        $('#rq-send', dlg.el).disabled = show && !blind && !count();
-        $('#rq-send', dlg.el).innerHTML = String(html`${icon('check', 'mq-icon--sm')}${sendLabel()}`);
+        const tg = $('#rq-target', root); if (tg) tg.replaceWith(MQ.seg(targets.map(t => ({ id: t, label: t })), target, v => { target = v;
+          if (!MQ.live) { picked.forEach(x => x.clear()); seasonSelection.clear(); }
+          paint(); }, 'Quality'));
+        updateActions();
+        if (focus) {
+          const place = group ? $('[data-s="' + CSS.escape(group) + '"]', root) : root;
+          if (place) $('[' + focus + '="' + CSS.escape(previous.getAttribute(focus)) + '"]', place)?.focus({ preventScroll: true });
+        }
         $('.mq-dialog-body', dlg.el).scrollTop = y;
       };
-      root.addEventListener('change', e => { if (e.target.name === 'rq-blind') { blindPick = e.target.value; $('#rq-sum', dlg.el).innerHTML = String(summary()); $('#rq-send', dlg.el).innerHTML = String(html`${icon('check', 'mq-icon--sm')}${sendLabel()}`); } });
+      root.addEventListener('change', e => { if (e.target.name === 'rq-blind') { blindPick = e.target.value; updateActions(); } });
       root.addEventListener('click', e => {
         const pick = e.target.closest('[data-pick]');
         if (pick) {
-          picked.forEach(s => s.clear());
+          picked.forEach(s => s.clear()); seasonSelection.clear();
           const fill = (s, test = open) => s.episodes.filter(test).forEach(x => picked.get(s.number).add(x.number));
           const k = pick.dataset.pick; const withOpen = seasons.filter(s => s.episodes.some(open));
           if (k === 'all') withOpen.forEach(s => fill(s));
           if (k === 'missing') seasons.forEach(s => { fill(s, lacks); if (s.episodes.some(lacks)) expanded.add(s.number); });
           if (k === 'latest' && withOpen.length) fill(withOpen[withOpen.length - 1]);
           if (k === 'first' && withOpen.length) fill(withOpen[0]);
+          if (k !== 'none') {
+            for (const [n, selected] of picked) if (selected.size) seasonSelection.add(n);
+            for (const s of seasons) if (expanded.has(s.number)) loadSeason(s);
+          }
           paint(); return;
         }
         const box = e.target.closest('.mq-season[data-s]'); if (!box) return;
         const s = seasons.find(x => x.number === Number(box.dataset.s)); const p = picked.get(s.number);
-        if (e.target.matches('[data-season]')) { const can = s.episodes.filter(open); p.size === can.length ? p.clear() : can.forEach(x => p.add(x.number)); paint(); return; }
-        if (e.target.matches('[data-ep]')) { const n = Number(e.target.dataset.ep); e.target.checked ? p.add(n) : p.delete(n); paint(); return; }
-        if (e.target.closest('[data-toggle]')) { expanded.has(s.number) ? expanded.delete(s.number) : expanded.add(s.number); paint(); }
+        if (e.target.matches('[data-season]')) {
+          const can = s.episodes.filter(open);
+          if (p.size === can.length) {
+            p.clear(); seasonSelection.delete(s.number);
+          } else {
+            can.forEach(x => p.add(x.number)); seasonSelection.add(s.number);
+          }
+          paint(); return;
+        }
+        if (e.target.matches('[data-ep]')) {
+          const n = Number(e.target.dataset.ep);
+          seasonSelection.delete(s.number);
+          if (e.target.checked) p.add(n); else p.delete(n);
+          paint(); return;
+        }
+        if (e.target.closest('[data-retry]')) { s.failed = false; loadSeason(s); paint(); return; }
+        if (e.target.closest('[data-toggle]')) {
+          if (expanded.has(s.number)) expanded.delete(s.number);
+          else { expanded.add(s.number); loadSeason(s); }
+          paint();
+        }
       });
-      $('#rq-send', dlg.el).addEventListener('click', async () => {
+      $('#rq-send', dlg.el)?.addEventListener('click', () => {
         const w = what();
         const said = html`<b>${rec.title}</b>${show ? html`: ${MQ.what(w)}` : ''}, ${target}`;
         /* The portal confirms in the viewer's words; the workspace keeps its own. */
         const sent = MQ.face === 'portal'
           ? html`You requested <b>${rec.title}</b>${scopeWords(w)}${target === '4K' ? ' in 4K' : ''} <a class="mq-link" href="${MQ.to('requests')}">View requests</a>`
-          : html`Request sent: ${said} <a class="mq-link" href="${MQ.to('requests')}">View requests</a>`;
-        if (MQ.live) {
-          /* The server decides. Until it takes requests, say so; never mark a title as requested on our own. */
-          const r = await MQ.send(opts.edit ? 'PATCH' : 'POST', opts.edit ? `/requests/${encodeURIComponent(opts.id || '')}` : '/requests', { title: rec.id, what: w, target });
-          if (r.ok) { dlg.close(); MQ.toast(opts.edit ? html`Request updated: ${said} <a class="mq-link" href="${MQ.to('requests')}">View requests</a>` : sent, 'ok'); opts.onSend?.(w, target, r.data); return; }
-          if ([404, 405, 501].includes(r.status)) { dlg.close(); MQ.toast('Requests not available on this server', 'warn'); return; }
-          const why = r.data?.error?.message || r.data?.detail || r.data?.title;
-          MQ.toast(html`${opts.edit ? "Couldn't save request" : "Couldn't send request"}${why ? `: ${why}` : ''}`, 'bad');
-          return;
-        }
+          : html`Request saved in this browser: ${said} <a class="mq-link" href="${MQ.to('requests')}">View requests</a>`;
         if (opts.edit) { dlg.close(); MQ.toast(html`Request updated: ${said}`, 'ok'); opts.onSend?.(w, target, null); return; }
         const entry = MQ.request.add({ title: { id: rec.id, kind: rec.kind, title: rec.title, year: rec.year, poster: rec.poster }, what: w, target });
         dlg.close();
@@ -148,6 +232,7 @@
         opts.onSend?.(w, target, entry);
       });
       if (show && !expanded.size && seasons.length === 1) expanded.add(seasons[0].number);
+      for (const s of seasons) if (expanded.has(s.number)) loadSeason(s);
       paint();
       return dlg;
     },

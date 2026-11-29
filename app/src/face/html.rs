@@ -730,7 +730,7 @@ pub fn episode_picker(
                 )
             })
             .unwrap_or_default();
-        main.push_str(&format!(r#"<li><div><strong>S{number:02}E{n:02}</strong> {title}{meta}{summary}</div>{action}</li>"#));
+        main.push_str(&format!(r#"<li id="episode-{n}" tabindex="-1"><div><strong>S{number:02}E{n:02}</strong> {title}{meta}{summary}</div>{action}</li>"#));
     }
     main.push_str("</ul>");
     if season.episodes.is_empty() {
@@ -989,6 +989,7 @@ mod tests {
         );
         let held = [(1, "available".to_string())].into_iter().collect();
         let page = episode_picker(&shell, 42, &season, &held, Some("partial"));
+        assert!(page.contains(r#"id="episode-3" tabindex="-1""#));
         assert!(page.contains("Request S01E03") && page.contains("&lt;Third&gt;"));
         assert!(!page.contains("Request S01E01") && !page.contains("S01E02"));
         assert!(page.contains("Available") && page.contains("Test run"));
