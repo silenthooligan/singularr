@@ -444,6 +444,7 @@
     }).sort((a, b) => (a.number || 99) - (b.number || 99));
     if (!seasons.length) { host.innerHTML = String(MQ.empty('No seasons', '', 'show')); return; }
     const picked = new Map();
+    const wholeSeasons = new Set();
     /* The Filter of the episodes: what their files are, as on the library tables. The chosen values live in the
        address (ep.f.<facet>); while any is chosen every season is listed and shows only the episodes whose file
        matches, and a season with none is left out. */
@@ -475,7 +476,7 @@
     const asWhat = () => {
       const by = new Map();
       for (const k of picked.keys()) { const [s, e] = k.split(':').map(Number); if (!by.has(s)) by.set(s, []); by.get(s).push(e); }
-      return { type: 'episodes', items: [...by.entries()].sort((a, b) => a[0] - b[0]).map(([season, eps]) => ({ season, episodes: eps.length === seasons.find(x => x.number === season).eps.length ? [] : eps.sort((a, b) => a - b) })) };
+      return { type: 'episodes', items: [...by.entries()].sort((a, b) => a[0] - b[0]).map(([season, eps]) => ({ season, episodes: wholeSeasons.has(season) ? [] : eps.sort((a, b) => a - b) })) };
     };
     /* The mark of an episode that a flow ran on, or is running on: the tip says what it did. */
     const procMark = (tt, season, number) => {
@@ -576,14 +577,14 @@
       if (el.closest('[data-expand]')) { open.size === seasons.length ? open.clear() : seasons.forEach(s => open.add(s.number)); paint(); seasons.forEach(fill); return; }
       if (el.closest('[data-pickall]')) {
         await Promise.all(seasons.map(fill));
-        picked.clear();
+        picked.clear(); wholeSeasons.clear();
         seasons.forEach(s => s.eps.forEach(x => stateOfEp(x) === 'missing' && picked.set(keyOf(s.number, x.number), 1)));
         seasons.forEach(s => s.eps.some(x => stateOfEp(x) === 'missing') && open.add(s.number));
         paint(); return;
       }
-      if (el.closest('[data-clear]')) { picked.clear(); paint(); return; }
+      if (el.closest('[data-clear]')) { picked.clear(); wholeSeasons.clear(); paint(); return; }
       if (el.closest('[data-names]')) { names = !names; try { localStorage.setItem('mq:epnames', names ? '1' : '0'); } catch { /* no storage */ } paint(); return; }
-      if (el.closest('[data-reqsel]')) { MQ.request.open(t, { preset: presetOf(picked.keys()) }); return; }
+      if (el.closest('[data-reqsel]')) { MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset: presetOf(picked.keys()) }); return; }
       const search = el.closest('[data-title-search]');
       if (search?.dataset.titleSearch === 'picked') {
         const scopes = seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
@@ -596,13 +597,15 @@
         const scope = row ? episodeScope(s, s.eps.find(ep => ep.number === Number(row.dataset.e))) : seasonScope(s);
         searchMenu(search, t, [scope]); return;
       }
-      if (el.closest('[data-reqseason]')) { await fill(s); MQ.request.open(t, { wholeSeason: s.number, preset: { [s.number]: s.eps.filter(askable).map(x => x.number) } }); return; }
+      if (el.closest('[data-reqseason]')) { await fill(s); MQ.request.open(t, { wholeSeasons: [s.number], preset: { [s.number]: s.eps.filter(askable).map(x => x.number) } }); return; }
       if (el.matches('[data-season]')) {
+        await fill(s);
         const all = s.eps.every(x => picked.has(keyOf(s.number, x.number)));
+        if (all) wholeSeasons.delete(s.number); else wholeSeasons.add(s.number);
         s.eps.forEach(x => (all ? picked.delete(keyOf(s.number, x.number)) : picked.set(keyOf(s.number, x.number), 1)));
         paint(); return;
       }
-      if (el.matches('[data-ep]')) { const n = Number(el.closest('tr').dataset.e); el.checked ? picked.set(keyOf(s.number, n), 1) : picked.delete(keyOf(s.number, n)); paint(); return; }
+      if (el.matches('[data-ep]')) { wholeSeasons.delete(s.number); const n = Number(el.closest('tr').dataset.e); el.checked ? picked.set(keyOf(s.number, n), 1) : picked.delete(keyOf(s.number, n)); paint(); return; }
       if (el.closest('[data-toggle]')) {
         open.has(s.number) ? open.delete(s.number) : open.add(s.number);
         paint(); if (el.closest('[data-season-open]')) host.querySelector(`[data-s="${s.number}"] [data-season-open]`)?.focus({ preventScroll: true });

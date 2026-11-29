@@ -47,7 +47,7 @@
       const lacks = e => open(e) && e.state !== 'unaired' && aired(e);
       const picked = new Map(seasons.map(s => [s.number, new Set()]));
       const expanded = new Set();
-      const seasonSelection = new Set(opts.wholeSeason == null ? [] : [opts.wholeSeason]);
+      const seasonSelection = new Set(opts.wholeSeasons || []);
       for (const [n, list] of Object.entries(opts.preset || {})) { const s = picked.get(Number(n)); if (s) { list.forEach(x => s.add(x)); expanded.add(Number(n)); } }
 
       const what = () => {
