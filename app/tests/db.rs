@@ -69,6 +69,8 @@ const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
 #[path = "db_cases/episode_workflow.rs"]
 mod episode_workflow;
+#[path = "db_cases/viewer_access.rs"]
+mod viewer_access;
 const SONARR: &str = "http://192.0.2.61:8989";
 const QBIT: &str = "http://192.0.2.62:8080";
 const SEERR: &str = "http://192.0.2.62:5055";
@@ -7913,6 +7915,8 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
         "requests",
         "seerr_users",
         "request_sessions",
+        "request_viewer_grants",
+        "request_viewer_access",
         "request_session_ends",
         "request_intents",
         "home_movies",
@@ -7980,7 +7984,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
             friend.display_name.as_str(),
             friend.is_owner
         ),
-        (7, "Bright Friend", false)
+        (Some(7), "Bright Friend", false)
     );
     assert!(rs::face_account(&face, 1_000_404).await.unwrap().is_none());
     let none: Option<i64> = sqlx::query_scalar("SELECT seerr_user_id FROM face_account")
@@ -8021,7 +8025,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
             me.seerr_user_id,
             me.display_name.as_str()
         ),
-        (1_000_007, 7, "Bright Friend")
+        (1_000_007, Some(7), "Bright Friend")
     );
     assert!(rs::face_session(&face, &stranger).await.unwrap().is_none());
     assert!(rs::face_session(&face, "").await.unwrap().is_none());

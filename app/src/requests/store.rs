@@ -5,8 +5,8 @@
 
 use super::diff::{RequestFacts, StoredRequest};
 use super::model::{
-    FaceAccount, FaceDiscoverItem, FaceMyRequest, FaceRules, FaceSession, RequestCounts,
-    RequestIntent,
+    FaceAccount, FaceDiscoverItem, FaceMyRequest, FaceRules, FaceSession, PortalViewer,
+    RequestCounts, RequestIntent,
 };
 use crate::core::model::Paging;
 use chrono::{DateTime, Utc};
@@ -747,7 +747,51 @@ pub async fn face_session(pool: &PgPool, token: &str) -> Result<Option<FaceSessi
     Ok(row)
 }
 
-/// The Seerr account of a Plex account, when the Seerr integration knows it.
+/// The owner can see native decisions and inherited access in the same list.
+pub async fn portal_viewers(pool: &PgPool) -> Result<Vec<PortalViewer>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT plex_account_id, display_name, allowed, source FROM request_viewer_access
+         ORDER BY lower(display_name), plex_account_id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// An explicit block also suppresses inherited access. Each transition to blocked retires
+/// all previously issued cookies, even if the same identity is admitted again.
+pub async fn set_portal_viewer(
+    pool: &PgPool,
+    plex_account_id: i64,
+    display_name: &str,
+    allowed: bool,
+) -> Result<PortalViewer, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(plex_account_id)
+        .execute(&mut *tx)
+        .await?;
+    let viewer = sqlx::query_as(
+        "INSERT INTO request_viewer_grants AS g (plex_account_id, display_name, allowed, generation)
+         VALUES ($1, CASE WHEN $3 THEN $2 ELSE COALESCE(
+             (SELECT display_name FROM request_viewer_access WHERE plex_account_id = $1
+                AND length(btrim(display_name)) BETWEEN 1 AND 120 AND display_name !~ '[[:cntrl:]@]'), $2) END,
+             $3, CASE WHEN $3 THEN 0 ELSE 1 END)
+         ON CONFLICT (plex_account_id) DO UPDATE SET
+             display_name = CASE WHEN EXCLUDED.allowed THEN EXCLUDED.display_name ELSE g.display_name END,
+             generation = g.generation + (g.allowed AND NOT EXCLUDED.allowed)::integer,
+             allowed = EXCLUDED.allowed
+         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source",
+    )
+    .bind(plex_account_id)
+    .bind(display_name)
+    .bind(allowed)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(viewer)
+}
+
+/// Look up the single verified Plex identity for the portal's sign-in callback.
 pub async fn face_account(
     pool: &PgPool,
     plex_account_id: i64,
@@ -767,8 +811,7 @@ pub async fn face_account(
     Ok(row)
 }
 
-/// A new session. The Seerr account and the name come from `seerr_users` (a trigger); an
-/// account the Seerr integration does not know is refused there too.
+/// Start a viewer session. The database rechecks admission and supplies the name and mapping.
 pub async fn insert_session(
     pool: &PgPool,
     token_sha256: &str,

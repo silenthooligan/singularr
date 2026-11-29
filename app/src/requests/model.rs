@@ -267,8 +267,8 @@ pub struct RequestIntent {
     pub site: String,
     /// The requester's display name on the Plex site (never an address).
     pub requested_by: String,
-    /// The requester's Seerr account, which a forwarded request would go out as.
-    pub seerr_user_id: i64,
+    /// The connected account a Seerr request would go out as, when one exists.
+    pub seerr_user_id: Option<i64>,
     /// `movie` or `show`.
     pub kind: String,
     pub tmdb_id: i64,
@@ -315,19 +315,30 @@ pub struct FaceSession {
     pub plex_account_id: i64,
     pub display_name: String,
     pub site: String,
-    pub seerr_user_id: i64,
+    pub seerr_user_id: Option<i64>,
     pub expires_at: DateTime<Utc>,
     pub is_owner: bool,
 }
 
-/// The plexseerr account of one Plex account: the sign-in check.
+/// The effective portal grant for one Plex identity, checked after sign-in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(sqlx::FromRow))]
 pub struct FaceAccount {
     pub plex_account_id: i64,
     pub display_name: String,
-    pub seerr_user_id: i64,
+    pub seerr_user_id: Option<i64>,
     pub is_owner: bool,
+}
+
+/// A viewer listed in the owner's access settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(sqlx::FromRow, utoipa::ToSchema))]
+pub struct PortalViewer {
+    pub plex_account_id: i64,
+    pub display_name: String,
+    pub allowed: bool,
+    /// `native` for an explicit owner decision, or `seerr` for a connected account.
+    pub source: String,
 }
 
 /// One title of a discover list as the face shows it.

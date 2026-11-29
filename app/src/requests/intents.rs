@@ -42,12 +42,19 @@ pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput
         request_status: "pending",
         media_status: "unknown",
         requested_by: &intent.requested_by,
-        requested_by_id: Some(intent.seerr_user_id),
+        requested_by_id: intent.seerr_user_id,
         tmdb_id: Some(intent.tmdb_id),
         created_at: intent.asked_at,
         seasons: &intent.seasons,
     };
-    let mut gate = season_gate(rules, &input, others);
+    // A native Plex identity cannot hold another viewer's connected seasons through a
+    // matching display name. Only a linked identity can contribute Seerr history.
+    let history = if intent.seerr_user_id.is_some() {
+        others
+    } else {
+        &[]
+    };
+    let mut gate = season_gate(rules, &input, history);
     // A legacy or directly submitted season-zero row must never become a whole-season request.
     if intent.kind == "show" && intent.seasons.contains(&0) && intent.episode_number.is_none() {
         gate.result = "decline".into();
@@ -55,7 +62,10 @@ pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput
         gate.approved.clear();
         gate.declined.clone_from(&gate.asked);
     }
-    let would_send = if gate.result == "decline" || intent.episode_number.is_some() {
+    let would_send = if gate.result == "decline"
+        || intent.episode_number.is_some()
+        || intent.seerr_user_id.is_none()
+    {
         Value::Null
     } else {
         let mut body = json!({
@@ -73,7 +83,7 @@ pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput
         "stage": "R1",
         "sent": false,
         "note": "Shadow: what would be sent is recorded; nothing reaches Seerr.",
-        "owner": rules.is_owner(Some(intent.seerr_user_id)),
+        "owner": rules.is_owner(intent.seerr_user_id),
         "gate": gate,
         "would_send": would_send,
     })
@@ -106,7 +116,7 @@ pub(super) async fn process_one(
     rules: &Rules,
     intent: &RequestIntent,
 ) -> Result<(), sqlx::Error> {
-    let stored = if intent.kind == "show" {
+    let stored = if intent.kind == "show" && intent.seerr_user_id.is_some() {
         store::show_requests(pool, &[intent.tmdb_id]).await?
     } else {
         Vec::new()
@@ -323,7 +333,7 @@ mod tests {
             episode_state: None,
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
-            seerr_user_id: user,
+            seerr_user_id: Some(user),
             kind: kind.to_string(),
             tmdb_id: 1396,
             seasons: seasons.to_vec(),
@@ -371,6 +381,30 @@ mod tests {
         );
         assert_eq!(body["is4k"], false);
         assert!(body.get("seasons").is_none());
+    }
+
+    #[test]
+    fn unmapped_viewers_share_neither_owner_privileges_nor_a_namesakes_season_history() {
+        let mut native = intent("show", &[3], 1);
+        native.seerr_user_id = None;
+        let namesake = RuleInput {
+            seerr_id: 40,
+            site: "plex",
+            kind: "show",
+            is_4k: false,
+            request_status: "approved",
+            media_status: "processing",
+            requested_by: "Friend",
+            requested_by_id: Some(1),
+            tmdb_id: Some(native.tmdb_id),
+            created_at: native.asked_at - chrono::Duration::days(1),
+            seasons: &[1, 2],
+        };
+        let outcome = shadow_outcome(&native, &rules(), &[namesake]);
+        assert_eq!(outcome["owner"], false);
+        assert_eq!(outcome["gate"]["result"], "approve");
+        assert_eq!(outcome["gate"]["held"], json!([]));
+        assert!(outcome["would_send"].is_null());
     }
 
     #[test]
