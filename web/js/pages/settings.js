@@ -632,7 +632,13 @@
           ],
         });
         slot.onclick = e => {
-          if (e.target.closest('[data-newkey]')) { createKey(() => PANELS.keys(slot)); return; }
+          if (e.target.closest('[data-newkey]')) {
+            createKey(async () => {
+              await PANELS.keys(slot);
+              if (document.activeElement === document.body) $('[data-newkey]', slot)?.focus();
+            });
+            return;
+          }
           const rv = e.target.closest('[data-revoke]'); if (!rv) return;
           const k = d.items.find(x => String(x.id) === rv.dataset.revoke); if (k) revokeKey(k, () => PANELS.keys(slot));
         };
@@ -661,9 +667,13 @@
         });
       };
       function createKey(done) {
+        let created = false;
+        let pending = false;
         const dlg = MQ.dialog({
           title: 'Create key', wide: true,
-          body: html`<div data-step="form"><div class="mq-field"><label for="key-name">Name</label><input class="mq-input" id="key-name" placeholder="Home dashboard" autofocus><small class="st-err" data-name-err></small></div>
+          canClose: () => !pending,
+          onClose: () => { if (created) done(); },
+          body: html`<div data-step="form"><div class="mq-field"><label for="key-name">Name</label><input class="mq-input" id="key-name" placeholder="Home dashboard" autofocus><small class="st-err" data-name-err role="alert"></small></div>
             <div class="mq-field mt-5"><span class="mq-label">Grants</span><small class="st-fine">None: read-only</small><div class="st-scopes st-grants" data-grants><span class="faint">Loading</span></div></div></div>
             <div data-step="done" hidden></div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-create>Create key</button>`,
@@ -686,33 +696,44 @@
           for (const x of $$('[data-mode]', row)) x.setAttribute('aria-pressed', String(x === b));
           $('.st-grant-actions', row).hidden = b.dataset.mode !== 'only';
         });
-        $('[data-create]', dlg.el).addEventListener('click', async e => {
+        const create = $('[data-create]', dlg.el);
+        create.addEventListener('click', async () => {
           const name = $('#key-name', dlg.el).value.trim();
           const grants = grantsIn(box);
           if (!name) { $('[data-name-err]', dlg.el).textContent = 'Name required'; return; }
-          e.currentTarget.disabled = true;
+          create.disabled = true;
+          $('[data-name-err]', dlg.el).textContent = '';
           let secret; let note = '';
           if (MQ.live) {
+            pending = true;
+            dlg.el.setAttribute('aria-busy', 'true');
+            for (const button of $$('[data-close]', dlg.el)) button.disabled = true;
             const r = await MQ.send('POST', '/keys', { name, grants });
-            if (!r.ok) { e.currentTarget.disabled = false; $('[data-name-err]', dlg.el).textContent = r.data?.detail || r.data?.title || "Couldn't create key"; return; }
+            pending = false;
+            dlg.el.removeAttribute('aria-busy');
+            for (const button of $$('[data-close]', dlg.el)) button.disabled = false;
+            if (!r.ok) { create.disabled = false; $('[data-name-err]', dlg.el).textContent = r.data?.detail || r.data?.title || "Couldn't create key"; return; }
             secret = r.data.secret;
           } else {
             const bytes = new Uint8Array(20); crypto.getRandomValues(bytes);
             secret = 'mq_' + [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
             const dk = demoKeys();
             dk.added.unshift({ id: 'demo-' + Date.now(), name, prefix: secret.slice(0, 7), grants, reads: true, created_by: 'This browser', created_at: new Date(MQ.now).toISOString(), last_used: null, revoked_at: null });
-            if (!putDemoKeys(dk)) { $('[data-name-err]', dlg.el).textContent = "Couldn't save in this browser"; return; }
+            if (!putDemoKeys(dk)) { create.disabled = false; $('[data-name-err]', dlg.el).textContent = "Couldn't save in this browser"; return; }
             note = 'Demo key, not valid';
           }
+          created = true;
+          const title = 'API key created';
+          $('.mq-dialog-head h2', dlg.el).textContent = title;
+          dlg.el.setAttribute('aria-label', title);
           $('[data-step="form"]', dlg.el).hidden = true;
           const shown = $('[data-step="done"]', dlg.el); shown.hidden = false;
           shown.innerHTML = String(html`${MQ.callout('Copy the key now', 'Shown only once', 'warn')}
             <div class="mq-field mt-5"><span class="mq-label">${name} · ${grants.length ? grants.map(grantWords).join(', ') : 'Read-only'}</span><pre class="mq-code st-newkey">${secret}</pre></div>${note ? html`<p class="st-fine mt-3">${note}</p>` : ''}`);
-          e.currentTarget.remove();
-          $('.mq-dialog-foot', dlg.el).insertAdjacentHTML('beforeend', String(html`<button type="button" class="mq-btn mq-btn--primary" data-copykey>${icon('copy', 'mq-icon--sm')}Copy</button>`));
-          $('[data-copykey]', dlg.el).addEventListener('click', () => MQ.copy(secret, 'API key'));
-          $('.mq-dialog-foot [data-close]', dlg.el).textContent = 'Close';
-          done();
+          $('.mq-dialog-foot', dlg.el).innerHTML = String(html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-copykey>${icon('copy', 'mq-icon--sm')}Copy key</button><button type="button" class="mq-btn mq-btn--primary" data-close>Done</button>`);
+          const copy = $('[data-copykey]', dlg.el);
+          copy.addEventListener('click', () => MQ.copy(secret, 'API key'));
+          copy.focus();
         });
       }
       function revokeKey(k, done) {

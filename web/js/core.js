@@ -575,14 +575,14 @@
 
   /* -------------------------------------------------------------------- overlays */
   const closers = [];
-  const closeTop = () => { const c = closers.pop(); if (c) c(); return !!c; };
+  const closeTop = () => { const c = closers.at(-1); if (c) c(); return !!c; };
   doc.addEventListener('keydown', e => { if (e.key === 'Escape' && closeTop()) e.stopPropagation(); });
-  function overlay(node, { scrim = true, onClose } = {}) {
+  function overlay(node, { scrim = true, onClose, canClose } = {}) {
     const s = scrim ? MQ.el('<div class="mq-scrim"></div>') : null;
     if (s) doc.body.append(s);
     doc.body.append(node);
     const prev = doc.activeElement;
-    const close = () => { const i = closers.indexOf(close); if (i >= 0) closers.splice(i, 1); node.remove(); s?.remove(); onClose?.(); prev?.focus?.(); };
+    const close = () => { if (canClose && !canClose()) return; const i = closers.indexOf(close); if (i >= 0) closers.splice(i, 1); node.remove(); s?.remove(); onClose?.(); prev?.focus?.(); };
     s?.addEventListener('click', close);
     node.addEventListener('click', e => { if (e.target.closest('[data-close]')) close(); });
     closers.push(close);
@@ -602,7 +602,7 @@
     const el = MQ.el(html`<div class="mq-dialog${opts.wide ? ' mq-dialog--wide' : ''}" role="dialog" aria-modal="true" aria-label="${opts.title}">
       <header class="mq-dialog-head"><h2>${opts.title}</h2><button class="mq-btn mq-btn--ghost mq-btn--icon" data-close aria-label="Close">${icon('x')}</button></header>
       <div class="mq-dialog-body">${opts.body || ''}</div>${opts.foot ? html`<footer class="mq-dialog-foot">${opts.foot}</footer>` : ''}</div>`);
-    return { el, close: overlay(el, { onClose: opts.onClose }) };
+    return { el, close: overlay(el, { onClose: opts.onClose, canClose: opts.canClose }) };
   };
   /** A menu under a button. items: [{label, icon, hint, href, tone, disabled, onClick}] | '-' | {heading}; or markup. Returns {el, close}. */
   MQ.menu = (anchor, items, opts = {}) => {
