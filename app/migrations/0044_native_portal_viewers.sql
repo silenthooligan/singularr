@@ -40,7 +40,7 @@ SELECT s.plex_account_id, a.display_name, s.site,
        s.expires_at, (a.is_owner AND a.seerr_user_id IS NOT DISTINCT FROM s.seerr_user_id) AS is_owner
 FROM public.request_sessions s
 JOIN public.request_viewer_access a ON a.plex_account_id = s.plex_account_id
-WHERE s.token_sha256 = public.face_token_sha256() AND s.expires_at > now()
+WHERE s.token_sha256 = public.face_token_sha256() AND s.expires_at > clock_timestamp()
   AND a.allowed AND a.generation = s.viewer_generation
   AND NOT EXISTS (SELECT FROM public.request_session_ends e WHERE e.token_sha256 = s.token_sha256);
 
@@ -70,6 +70,7 @@ BEGIN
     NEW.expires_at := least(NEW.expires_at, now() + interval '30 days');
     RETURN NEW;
 END $$;
+REVOKE ALL ON FUNCTION public.request_sessions_from_account() FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION public.request_intents_from_session() RETURNS trigger
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
@@ -97,6 +98,7 @@ BEGIN
     NEW.outcome := NULL;
     RETURN NEW;
 END $$;
+REVOKE ALL ON FUNCTION public.request_intents_from_session() FROM PUBLIC;
 
 -- Retire orphaned connected cookies on upgrade and whenever a synced identity goes away.
 -- A separate native grant keeps that person's portal available without the connector.

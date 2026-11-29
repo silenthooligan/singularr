@@ -22,6 +22,14 @@ async fn native_viewers_keep_separate_receipts_and_revoked_sessions_stay_ended()
     let (role, face) = face_role(&t).await;
     let id = 1_000_007;
     assert!(rs::portal_viewers(&t.pool).await.unwrap().is_empty());
+    let private_functions: bool = sqlx::query_scalar(
+        "SELECT NOT (has_function_privilege('request_sessions_from_account()', 'execute')
+           OR has_function_privilege('request_intents_from_session()', 'execute'))",
+    )
+    .fetch_one(&face)
+    .await
+    .unwrap();
+    assert!(private_functions);
     assert!(sign_viewer(&face, id).await.is_err());
     let first = rs::set_portal_viewer(&t.pool, id, "Same name", true)
         .await
