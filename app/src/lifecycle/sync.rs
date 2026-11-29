@@ -57,6 +57,7 @@ pub const SERVER: &str = "server.pass";
 pub const REQUESTS: &str = "requests.pass";
 pub const ACCOUNTS: &str = "requests.accounts";
 pub const DISCOVER: &str = "requests.discover";
+pub const RATINGS: &str = "requests.ratings";
 
 /// The marker of a Seerr site's discover lists: when they were last stored.
 pub const DISCOVER_AT: &str = "discover.at";
@@ -900,6 +901,20 @@ impl Handler for AccountsJob {
                 Err(Failed::from(e.to_string()))
             }
         }
+    }
+}
+
+/// Warm publisher ratings independently of the discovery lists' cache lifetime.
+pub struct RatingsJob(pub Arc<SyncJobs>);
+
+#[async_trait]
+impl Handler for RatingsJob {
+    async fn run(&self, cx: Cx) -> Result<Done, Failed> {
+        let site = self.0.site(&cx)?;
+        let report = crate::requests::ratings::warm(&self.0.deps.pool, site.as_ref())
+            .await
+            .map_err(|e| Failed::from(e.to_string()))?;
+        Ok(Done::from(report))
     }
 }
 

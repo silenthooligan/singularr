@@ -76,6 +76,7 @@ fn parse_id(text: &str, prefix: &str) -> AppResult<i64> {
 
 #[derive(Default)]
 struct CardStates {
+    posters: HashMap<(String, i64), String>,
     states: HashMap<(String, i64), &'static str>,
     catalog: HashSet<(String, i64)>,
 }
@@ -91,7 +92,25 @@ async fn card_states(pool: &sqlx::PgPool, keys: &[(String, i64)]) -> AppResult<C
     if tmdb_ids.is_empty() {
         return Ok(out);
     }
-    let links = catalog_store::title_links(pool, &tmdb_ids, &[]).await?;
+    let mut links = catalog_store::title_links(pool, &tmdb_ids, &[]).await?;
+    super::artwork::fill(
+        pool,
+        links
+            .iter_mut()
+            .filter(|l| l.native_holding)
+            .filter_map(|l| Some((TitleKind::parse(&l.kind)?, l.tmdb_id?, &mut l.poster_url))),
+    )
+    .await?;
+    out.posters = links
+        .iter()
+        .filter(|l| l.native_holding)
+        .filter_map(|l| {
+            Some((
+                (l.kind.clone(), l.tmdb_id?),
+                super::pages::labels::poster(l.poster_url.as_deref())?,
+            ))
+        })
+        .collect();
     out.catalog = links
         .iter()
         .filter_map(|l| Some((l.kind.clone(), l.tmdb_id?)))
@@ -134,6 +153,11 @@ pub async fn mark(
         for card in list.iter_mut() {
             if let Some(stored) = card.key().and_then(|k| readings.get(&k)) {
                 merge_sources(&mut card.rating_sources, stored);
+            }
+            if card.poster.is_none()
+                && let Some(key) = card.key()
+            {
+                card.poster = states.posters.get(&key).cloned();
             }
             card.state = card
                 .key()
@@ -892,11 +916,11 @@ async fn title_record(
     let mut lists = [&mut r.recommendations, &mut r.similar];
     mark(pool, &mut lists).await?;
     let key = (kind.as_str().to_string(), tmdb);
-    let card_state = card_states(pool, std::slice::from_ref(&key))
-        .await?
-        .states
-        .get(&key)
-        .copied();
+    let states = card_states(pool, std::slice::from_ref(&key)).await?;
+    if r.poster.is_none() {
+        r.poster = states.posters.get(&key).cloned();
+    }
+    let card_state = states.states.get(&key).copied();
     r.requests = requests_store::title_requests(pool, kind.as_str(), tmdb)
         .await?
         .iter()

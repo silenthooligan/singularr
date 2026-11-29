@@ -3234,7 +3234,7 @@ mod tests {
 
     #[test]
     fn the_guide_catalog_is_downloaded_unless_a_folder_or_the_environment_says_otherwise() {
-        let with = |extra: &[(&'static str, &'static str)]| {
+        let with = |extra: &[(&str, &str)]| {
             let mut e = env();
             e.extend(extra.iter().copied());
             Config::from(&e).unwrap()
@@ -3275,10 +3275,13 @@ mod tests {
         assert!(!folder.guides.may_download() && !folder.guides.off);
         assert!(folder.warnings.iter().all(|w| !w.contains("GUIDES")));
         // A relative path, a path that is not there, a file: one warning each, the catalog off.
+        let missing =
+            std::env::temp_dir().join(format!("singularr-no-such-guides-{}", uuid::Uuid::new_v4()));
+        let missing = missing.to_string_lossy();
         for (bad, why) in [
             ("guides", "is no absolute path"),
             ("./guides", "is no absolute path"),
-            ("/singularr-no-such-folder/guides", "is not there"),
+            (missing.as_ref(), "is not there"),
             (
                 concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
                 "is no folder",

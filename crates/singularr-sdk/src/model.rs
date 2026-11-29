@@ -29,6 +29,18 @@ impl TitleKind {
     }
 }
 
+/// Classification reported alongside a Rotten Tomatoes score by the upstream publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum RtClassification {
+    Fresh,
+    CertifiedFresh,
+    Rotten,
+    Upright,
+    Spilled,
+}
+
 /// A named publisher's score. The connector in `via` is the system that supplied it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -37,6 +49,8 @@ pub struct RatingSource {
     pub source: String,
     pub score: f64,
     pub scale: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<RtClassification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub votes: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +78,7 @@ impl RatingSource {
             source: source.into(),
             score,
             scale,
+            classification: None,
             votes: votes.filter(|v| *v > 0),
             url,
             via: via.into(),

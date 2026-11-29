@@ -105,6 +105,9 @@ pub struct Links {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct Dates {
+    /// The general TMDB movie release date. Specific release formats use their own fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theatrical: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

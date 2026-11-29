@@ -20,6 +20,9 @@ pub enum EngineError {
         what: &'static str,
         message: String,
     },
+    /// A provider asked for a pause. Other lookups against it share this deadline.
+    #[error("the provider limited requests for {seconds} seconds")]
+    RateLimited { seconds: u32 },
     #[error("{engine} refused the sign-in: {message}")]
     Login { engine: String, message: String },
     /// An act was not sent: a read it needs first failed. Nothing of the act reached the service.
@@ -37,7 +40,9 @@ impl EngineError {
         match self {
             EngineError::Outbound(OutboundError::TooLarge { .. }) => false,
             EngineError::Outbound(e) => e.taxonomy().act_settled_no(),
-            EngineError::Login { .. } | EngineError::NotSent { .. } => true,
+            EngineError::Login { .. }
+            | EngineError::NotSent { .. }
+            | EngineError::RateLimited { .. } => true,
             EngineError::Decode { .. } => false,
         }
     }
@@ -1229,6 +1234,15 @@ pub trait MediaServer: Send + Sync {
     async fn item_media(&self, rating_key: &str) -> Result<Option<ItemMedia>, EngineError>;
     /// The items of a plain video library, with their files.
     async fn videos(&self, section: &str) -> Result<Vec<ServerVideo>, EngineError>;
+    /// A verified raster poster for a server item. Unsupported media servers have no poster.
+    async fn poster(
+        &self,
+        _rating_key: &str,
+        _size: u32,
+    ) -> Result<Option<ServerImage>, EngineError> {
+        Ok(None)
+    }
+
     /// An image of the server (`thumb` as an item names it), resized to `size` pixels.
     async fn photo(&self, thumb: &str, size: u32) -> Result<ServerImage, EngineError>;
     /// The image of an item by its key, as [`MediaServer::photo`] takes it. `None` for a

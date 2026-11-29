@@ -510,8 +510,5 @@ pub async fn discover_pass(pool: &PgPool, site: &Arc<dyn RequestSite>) -> usize 
             }
         }
     }
-    if let Err(error) = super::ratings::warm_discover(pool, site.as_ref()).await {
-        tracing::warn!(%error, "could not refresh discover ratings");
-    }
     stored
 }

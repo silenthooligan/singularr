@@ -444,6 +444,31 @@ fn rating_url(raw: &serde_json::Value, host: &str, prefix: &str) -> Option<Strin
     .then(|| format!("https://{host}{prefix}{slug}"))
 }
 
+// A proxy or provider may return HTTP 200 for an error envelope. Keep this out of the
+// negative cache, including an explicit error for one publisher in a combined response.
+fn rating_error(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let reported = |error: &Value| match error {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::Bool(true) => true,
+    };
+    value.get("error").is_some_and(reported)
+        || value.get("errors").is_some_and(reported)
+        || value.get("success").and_then(Value::as_bool) == Some(false)
+        || ["status", "statusCode"]
+            .iter()
+            .filter_map(|key| value.get(*key).and_then(Value::as_u64))
+            .any(|code| code >= 400)
+        || matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("error" | "failed")
+        )
+}
+
 fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSource> {
     let mut readings = Vec::new();
     let (rt, prefix) = match kind {
@@ -469,17 +494,26 @@ fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSour
     };
     if let Some(rt) = rt {
         let url = rating_url(rt, "www.rottentomatoes.com", prefix);
-        for (source, key) in [
-            ("rtCritics", "criticsScore"),
-            ("rtAudience", "audienceScore"),
+        for (source, key, rating) in [
+            ("rtCritics", "criticsScore", "criticsRating"),
+            ("rtAudience", "audienceScore", "audienceRating"),
         ] {
-            if let Some(score) = RatingSource::new(
+            if let Some(mut score) = RatingSource::new(
                 source,
                 "seerr",
                 rt.get(key).and_then(|n| n.as_f64()),
                 None,
                 url.clone(),
             ) {
+                use singularr_sdk::model::RtClassification::*;
+                score.classification = match (source, rt.get(rating).and_then(|v| v.as_str())) {
+                    ("rtCritics", Some("Fresh")) => Some(Fresh),
+                    ("rtCritics", Some("Certified Fresh")) => Some(CertifiedFresh),
+                    ("rtCritics", Some("Rotten")) => Some(Rotten),
+                    ("rtAudience", Some("Upright")) => Some(Upright),
+                    ("rtAudience", Some("Spilled")) => Some(Spilled),
+                    _ => None,
+                };
                 readings.push(score);
             }
         }
@@ -502,13 +536,42 @@ impl RequestSite for Seerr {
             TitleKind::Movie => format!("/movie/{tmdb_id}/ratingscombined"),
             TitleKind::Show => format!("/tv/{tmdb_id}/ratings"),
         };
-        let res = self.fetch(&path).await?;
+        // The ratings cache owns retries. A single attempt also preserves Retry-After.
+        let req = OutRequest::get(self.url(&path))
+            .header("X-Api-Key", self.api_key.clone())
+            .timeout(std::time::Duration::from_secs(3));
+        let res = self.out.send(req).await?;
+        if res.status == 429 {
+            let wait = res.header("retry-after").and_then(|v| {
+                v.trim().parse::<u32>().ok().or_else(|| {
+                    let date = DateTime::parse_from_rfc2822(v).ok()?;
+                    u32::try_from((date.to_utc() - Utc::now()).num_seconds().max(1)).ok()
+                })
+            });
+            return Err(EngineError::RateLimited {
+                seconds: wait.unwrap_or(300).max(1),
+            });
+        }
         if res.status == 404 {
             return Ok(Vec::new());
         }
         expect_ok(&self.url(&path), &res)?;
         let raw: serde_json::Map<String, serde_json::Value> = self.decode("ratings", &res.body)?;
-        Ok(native_ratings(kind, &serde_json::Value::Object(raw)))
+        let answer = serde_json::Value::Object(raw);
+        if rating_error(&answer)
+            || (kind == TitleKind::Movie
+                && ["rt", "imdb"]
+                    .iter()
+                    .filter_map(|key| answer.get(*key))
+                    .any(rating_error))
+        {
+            return Err(EngineError::Decode {
+                engine: self.id.clone(),
+                what: "ratings",
+                message: "the provider reported an error".into(),
+            });
+        }
+        Ok(native_ratings(kind, &answer))
     }
 
     fn id(&self) -> &str {
@@ -872,9 +935,9 @@ mod tests {
     async fn native_ratings_follow_each_kind_and_keep_the_publishers_separate() {
         let recorded = Recorded::new();
         recorded.answer(Method::Get, "/movie/42/ratingscombined", 200,
-          r#"{"imdb":{"criticsScore":8.2,"criticsScoreCount":80,"url":"https://www.imdb.com/title/tt0042/?secret=x"},"rt":{"criticsScore":0,"audienceScore":98,"url":"https://private.example/token"}}"#);
+          r#"{"imdb":{"criticsScore":8.2,"criticsScoreCount":80,"url":"https://www.imdb.com/title/tt0042/?secret=x"},"rt":{"criticsScore":0,"criticsRating":"Rotten","audienceScore":98,"audienceRating":"Upright","url":"https://private.example/token"}}"#);
         recorded.answer(Method::Get, "/tv/42/ratings", 200,
-          r#"{"criticsScore":101,"audienceScore":27,"url":"https://www.rottentomatoes.com/tv/example","imdb":{"criticsScore":8}}"#);
+          r#"{"criticsScore":101,"audienceScore":27,"audienceRating":"not-a-rating","url":"https://www.rottentomatoes.com/tv/example","imdb":{"criticsScore":8}}"#);
         recorded.answer(Method::Get, "/movie/41/ratingscombined", 404, "{}");
         let site = seerr(recorded.clone());
         let movie = site.ratings(TitleKind::Movie, 42).await.unwrap();
@@ -897,7 +960,11 @@ mod tests {
             ),
             ("rtCritics", 0.0, 100, None)
         );
+        use singularr_sdk::model::RtClassification::*;
+        assert_eq!(movie[1].classification, Some(Rotten));
+        assert_eq!(movie[2].classification, Some(Upright));
         let show = site.ratings(TitleKind::Show, 42).await.unwrap();
+        assert_eq!(show[0].classification, None);
         assert_eq!(show.len(), 1);
         assert_eq!(
             (show[0].source.as_str(), show[0].score),
@@ -909,6 +976,42 @@ mod tests {
         );
         assert!(site.ratings(TitleKind::Movie, 41).await.unwrap().is_empty());
         assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
+    }
+
+    #[tokio::test]
+    async fn ratings_distinguish_reported_errors_empty_publishers_and_zero_scores() {
+        let recorded = Recorded::new();
+        let site = seerr(recorded.clone());
+        for body in [
+            r#"{"error":"temporary provider failure"}"#,
+            r#"{"errors":[{"message":"temporarily unavailable"}]}"#,
+            r#"{"rt":{"criticsScore":54},"imdb":{"success":false}}"#,
+            r#"{"statusCode":503,"message":"provider unavailable"}"#,
+            r#"{"status":"error","message":"provider unavailable"}"#,
+        ] {
+            recorded.answer_once(Method::Get, "/movie/42/ratingscombined", 200, body, &[]);
+            assert!(matches!(
+                site.ratings(TitleKind::Movie, 42).await,
+                Err(EngineError::Decode { .. })
+            ));
+        }
+        for body in ["{}", r#"{"rt":{},"imdb":null}"#] {
+            recorded.answer_once(Method::Get, "/movie/42/ratingscombined", 200, body, &[]);
+            assert!(site.ratings(TitleKind::Movie, 42).await.unwrap().is_empty());
+        }
+        recorded.answer_once(
+            Method::Get,
+            "/tv/42/ratings",
+            200,
+            r#"{"error":null,"errors":[],"audienceScore":0}"#,
+            &[],
+        );
+        let scores = site.ratings(TitleKind::Show, 42).await.unwrap();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(
+            (scores[0].source.as_str(), scores[0].score),
+            ("rtAudience", 0.0)
+        );
     }
 
     #[test]

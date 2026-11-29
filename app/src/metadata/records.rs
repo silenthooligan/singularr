@@ -648,9 +648,8 @@ fn movie_dates(raw: &Value, region: &str) -> (Option<String>, Dates) {
             .find_map(|d| text(d, "certification"))
     });
     let dates = Dates {
-        theatrical: first_of(&[3])
-            .or_else(|| first_of(&[2]))
-            .or_else(|| date(raw, "release_date")),
+        release: date(raw, "release_date"),
+        theatrical: first_of(&[3]).or_else(|| first_of(&[2])),
         digital: first_of(&[4]),
         physical: first_of(&[5]),
         ..Dates::default()
@@ -932,7 +931,11 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
             (c, d, runtime)
         }
     };
-    let released = dates.theatrical.clone().or_else(|| dates.first.clone());
+    let released = dates
+        .theatrical
+        .as_deref()
+        .or(dates.release.as_deref())
+        .or(dates.first.as_deref());
     let rating = RatingSource::tmdb(
         kind.as_str(),
         tmdb,
@@ -980,7 +983,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         tmdb,
         imdb: imdb.clone(),
         tvdb,
-        year: year(released.as_deref()),
+        year: year(released),
         overview: text(raw, "overview"),
         certification,
         runtime: runtime.and_then(|m| i32::try_from(m).ok()),
@@ -1282,6 +1285,21 @@ mod tests {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn general_release_date_does_not_imply_a_theatrical_showing() {
+        let raw = serde_json::json!({
+            "release_date": "2026-03-04",
+            "release_dates": {"results": [{
+                "iso_3166_1": "US",
+                "release_dates": [{"type": 4, "release_date": "2026-03-11T00:00:00Z"}]
+            }]}
+        });
+        let (_, dates) = movie_dates(&raw, "US");
+        assert_eq!(dates.theatrical, None);
+        assert_eq!(dates.release.as_deref(), Some("2026-03-04"));
+        assert_eq!(dates.digital.as_deref(), Some("2026-03-11"));
     }
 
     #[test]

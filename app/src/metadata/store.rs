@@ -70,6 +70,26 @@ pub async fn posters_of(
     .await
 }
 
+/// Available poster art for typed catalog identities, including localized cached TMDB
+/// records. The indexed identity requires the response id to agree with its title path.
+pub async fn catalog_posters(
+    pool: &PgPool,
+    kinds: &[&str],
+    ids: &[i64],
+) -> Result<Vec<(String, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (w.kind,w.id) w.kind, w.id, c.body->>'poster_path'
+        FROM unnest($1::text[],$2::bigint[]) AS w(kind,id) JOIN metadata_cache c
+          ON c.rating_tmdb_id=w.id AND (c.key LIKE '/movie/%')=(w.kind='movie')
+        WHERE c.body->>'poster_path' ~ '^/[A-Za-z0-9][A-Za-z0-9_.-]{0,240}[.](jpg|jpeg|png|webp)$'
+        ORDER BY w.kind,w.id,c.fetched_at DESC,c.key",
+    )
+    .bind(kinds)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// The paths among these with no stored answer, or one older than `ttl_days`, in the order
 /// given.
 pub async fn stale_of(

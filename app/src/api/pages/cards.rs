@@ -51,7 +51,20 @@ pub struct Cards {
 }
 
 impl Cards {
-    async fn from_rows(pool: &PgPool, rows: Vec<CardRow>) -> AppResult<Cards> {
+    async fn from_rows(pool: &PgPool, mut rows: Vec<CardRow>) -> AppResult<Cards> {
+        crate::api::artwork::fill(
+            pool,
+            rows.iter_mut()
+                .filter(|r| r.native_holding)
+                .filter_map(|r| {
+                    Some((
+                        crate::catalog::model::TitleKind::parse(&r.kind)?,
+                        r.tmdb_id?,
+                        &mut r.poster_url,
+                    ))
+                }),
+        )
+        .await?;
         let tmdb: Vec<i64> = rows.iter().filter_map(|r| r.tmdb_id).collect();
         let requested = requested(pool, &tmdb).await?;
         let keys: Vec<_> = rows

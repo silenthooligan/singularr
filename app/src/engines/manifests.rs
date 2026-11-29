@@ -388,6 +388,7 @@ pub const SEERR: Manifest = Manifest {
         "Requester display names",
         "Title lookups",
         "Discover lists",
+        "Publisher ratings",
     ],
     env_prefixes: &["SEERR", "PLEXSEERR"],
     secret: API_KEY,

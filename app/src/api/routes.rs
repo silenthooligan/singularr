@@ -413,9 +413,11 @@ async fn admit_plex_view(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
+    let poster = path.starts_with("/library/posters/");
     let live_view = matches!(path, "/server/sessions" | "/music" | "/library/videos")
         || path.starts_with("/music/")
         || path.starts_with("/library/videos/")
+        || poster
         || (path != "/integrations/plex/connection"
             && path
                 .strip_prefix("/integrations/")
@@ -424,7 +426,11 @@ async fn admit_plex_view(
     if live_view && !authority.ready(&pool).await {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    next.run(req).await
+    let response = next.run(req).await;
+    if poster && !authority.ready(&pool).await {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response
 }
 
 #[cfg(test)]

@@ -232,8 +232,9 @@
         return html`<th class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.cls || ''}"${raw(c.width ? ` style="inline-size:${c.width}"` : '')}${raw(sorted ? ` aria-sort="${sorted}"` : '')}${raw(c.tip ? ` data-tip="${esc(c.tip)}"` : '')}>${c.sort === false || !c.label ? c.label || '' : html`<button class="mq-th-sort" data-sort="${c.key}">${c.label}${icon('sort')}</button>`}</th>`;
       })}</tr>`);
 
-      /* The phone header is hidden. Keep the selected rating alongside the title it orders. */
-      const scoreOrder = cols.find(c => c.key === s.sort?.key && c.ratingSource);
+      /* On a phone, show the selected publisher beside its title, or the visible critics score. */
+      const scoreOrder = cols.find(c => c.key === s.sort?.key && c.ratingSource)
+        || visible.find(c => c.ratingSource === 'rtCritics');
       const scoreShown = visible.includes(scoreOrder);
       const cells = r => visible.map((c, ci) => {
             const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
@@ -425,7 +426,7 @@
       const key = ({ tmdb: 'rating', rtCritics: 'rt' })[source] || source;
       const fact = r => display.scores(r).find(f => f.source === source);
       const value = r => { const f = fact(r); return f ? f.score * scale / f.scale : null; };
-      columns.push({ key, label: spec.short || spec.label, type: 'num', optional: source !== 'tmdb', value, ratingSource: source,
+      columns.push({ key, label: spec.short || spec.label, type: 'num', optional: source !== 'tmdb' && source !== 'rtCritics', value, ratingSource: source,
         tip: spec.label, render: r => { const f = fact(r); return f ? display.value(f) : ''; } });
       facets.push({ key, label: `${spec.short || spec.label} (0 to ${scale})`, value, range: scale });
     }

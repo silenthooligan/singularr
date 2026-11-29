@@ -1,7 +1,8 @@
 """Verify owner-managed Plex with the packaged workspace and disposable local services.
 
 Run python3 tools/test_plex_runtime.py <image> on a Docker host. Add --catalog to
-exercise Native catalog discovery on a new database. No host ports or
+exercise Native catalog discovery on a new database or --ratings to verify the
+scheduled Seerr publisher refresh across an existing library. No host ports or
 media mounts are used. The fixture and workspace communicate on an internal network.
 """
 import json
@@ -23,11 +24,19 @@ SECTIONS = {"MVP Movie Library", "MVP Series Library"}
 
 class Plex(BaseHTTPRequestHandler):
     def do_GET(self):
+        if os.environ.get("FIXTURE_RATINGS") == "1":
+            from publisher_ratings_fixture import serve
+            serve(self)
+            return
         token = self.headers.get("X-Plex-Token")
         if token not in (os.environ["FIXTURE_TOKEN"], os.environ["FIXTURE_LIMITED"]):
             self.send_error(401)
             return
         path = urlsplit(self.path).path
+        if path == "/photo/:/transcode" and os.environ.get("FIXTURE_CATALOG") == "1":
+            from plex_catalog_fixture import serve_cover
+            serve_cover(self, token == os.environ["FIXTURE_LIMITED"])
+            return
         if path == "/":
             data = {"machineIdentifier": "fixture-mvp", "friendlyName": "Fixture Plex", "version": "1.42.0"}
         elif path.startswith("/library/sections") and os.environ.get("FIXTURE_CATALOG") == "1":
@@ -154,7 +163,7 @@ def exercise(phase):
         eventually("Plex to detach from the running workspace", detached)
 
 
-def run(image, catalog=False):
+def run(image, catalog=False, ratings=False):
     label = "singularr-plex-" + secrets.token_hex(6)
     pg, app, fixture, volume = (label + suffix for suffix in ("-db", "-app", "-fixture", "-data"))
     password, token, limited, edge = (secrets.token_hex(24) for _ in range(4))
@@ -173,10 +182,13 @@ def run(image, catalog=False):
                "-e", "POSTGRES_PASSWORD=" + password, os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
         docker("create", "--network", label, "--network-alias", "plex-fixture", "--name", fixture,
                "-e", "FIXTURE_TOKEN=" + token, "-e", "FIXTURE_LIMITED=" + limited, "-e", "FIXTURE_EDGE=" + edge,
-               "-e", "FIXTURE_CATALOG=" + ("1" if catalog else "0"), PYTHON, "python", "/fixture.py", "--serve")
+               "-e", "FIXTURE_CATALOG=" + ("1" if catalog else "0"),
+               "-e", "FIXTURE_RATINGS=" + ("1" if ratings else "0"), PYTHON, "python", "/fixture.py", "--serve")
         docker("cp", str(Path(__file__).resolve()), fixture + ":/fixture.py")
         if catalog:
             docker("cp", str(Path(__file__).with_name("plex_catalog_fixture.py")), fixture + ":/plex_catalog_fixture.py")
+        if ratings:
+            docker("cp", str(Path(__file__).with_name("publisher_ratings_fixture.py")), fixture + ":/publisher_ratings_fixture.py")
         docker("start", fixture)
         peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", fixture)
         eventually("PostgreSQL", lambda: "accepting connections" in docker(
@@ -190,10 +202,15 @@ def run(image, catalog=False):
                "-e", "SINGULARR_TRUSTED_PROXY_IPS=" + peer, "-e", "SINGULARR_EDGE_TOKEN=" + edge,
                "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_SYNC_ENABLED=true",
                "-e", "SINGULARR_SYNC_JITTER_SECS=0", "-e", "SINGULARR_GEOIP_DOWNLOAD=off",
-               "-e", "SINGULARR_GUIDES_DOWNLOAD=off", image)
+               "-e", "SINGULARR_GUIDES_DOWNLOAD=off",
+               *(["-e", "SEERR_URL=http://plex-fixture:32400", "-e", "SEERR_API_KEY=" + token] if ratings else []), image)
         def sql(statement):
             return docker("exec", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
 
+        if ratings:
+            from publisher_ratings_fixture import exercise
+            exercise(docker, sql, fixture)
+            return
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "ready")
         if catalog:
             docker("exec", fixture, "python", "/plex_catalog_fixture.py", "install")
@@ -243,4 +260,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--exercise":
         exercise(sys.argv[2])
     else:
-        run(sys.argv[1], catalog="--catalog" in sys.argv[2:])
+        run(sys.argv[1], catalog="--catalog" in sys.argv[2:], ratings="--ratings" in sys.argv[2:])

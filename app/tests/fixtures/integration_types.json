@@ -569,7 +569,8 @@
         "Requests and status",
         "Requester display names",
         "Title lookups",
-        "Discover lists"
+        "Discover lists",
+        "Publisher ratings"
       ],
       "type": "seerr",
       "writes": []

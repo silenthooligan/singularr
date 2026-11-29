@@ -1028,6 +1028,10 @@ fn kept(bytes: &'static [u8], content_type: &'static str) -> Response {
 /// The portal's marks, icons and share card, from `web/brand` in the repository.
 pub fn brand_file(name: &str) -> Option<(&'static [u8], &'static str)> {
     Some(match name {
+        "publisher-credits.txt" => (
+            include_bytes!("../../../web/brand/publisher-credits.txt").as_slice(),
+            "text/plain; charset=utf-8",
+        ),
         "publisher-marks.svg" => (
             include_bytes!("../../../web/brand/publisher-marks.svg").as_slice(),
             "image/svg+xml",
