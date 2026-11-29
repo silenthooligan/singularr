@@ -102,28 +102,25 @@ def exercise(phase):
     if phase == "install":
         return
 
-    def run_job(job_id):
+    def refresh(inventory):
+        INVENTORY.write_text(inventory)
         def job():
-            return next(r for r in read("/jobs")["jobs"] if r["id"] == job_id)
+            return next(r for r in read("/jobs")["jobs"] if r["id"] == "plex:server")
 
         def start():
             current = job()
             if current["running"]:
                 return None
-            status, _ = api(f"/jobs/{job_id}/run", "POST")
+            status, _ = api("/jobs/plex:server/run", "POST")
             if status == 409:
                 return None
             assert status == 202, status
             return (current["lastRun"],)
-        previous, = eventually(f"requesting a new {job_id} pass", start)
+        previous, = eventually("requesting a new Plex pass", start)
         def finished():
             current = job()
             return current if current["lastRun"] != previous and not current["running"] else None
-        return eventually(f"the new {job_id} pass to finish", finished)
-
-    def refresh(inventory):
-        INVENTORY.write_text(inventory)
-        return run_job("plex:server")
+        return eventually("the new Plex pass to finish", finished)
 
     for partial in ("truncated-items", "truncated-sections"):
         refresh(partial)
@@ -135,9 +132,10 @@ def exercise(phase):
     assert len(remaining) == 1 and remaining[0]["id"] == by_kind["movie"]["id"]
     assert remaining[0]["libraries"] == ["plex-1"]
     search = "/search?" + urlencode({"q": "Crossing", "kind": "title"})
-    indexed = run_job("singularr:index")
-    assert indexed["lastResult"] == "ok", indexed["lastDetail"]
-    hits = read(search)["library"]
+    def indexed():
+        hits = read(search)["library"]
+        return hits if len(hits) == 2 else None
+    hits = eventually("automatic indexing of both Native titles", indexed)
     assert {(row["id"], row["state"]) for row in hits} == {
         (f"movie-{TMDB}", "inPlex"), (f"show-{TMDB}", "inPlex")
     }
