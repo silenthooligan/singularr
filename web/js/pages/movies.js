@@ -22,14 +22,16 @@
   const index = document.body.dataset.source !== 'sample' && postersFirst()
     ? MQ.fetchJson('/library/movies?posters=true', { tries: 1 }).catch(() => null) : null;
   const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
-  function showIndex(root, data) {
+  function showIndex(root, data, failed = false) {
+    if (!Array.isArray(data?.columns) || !Array.isArray(data?.rows) || !data.rows.length) return false;
     const rows = MQ.rows(data);
-    if (!rows.length) return;
     for (const row of rows) row.sortKey = sortTitle(row.title);
     rows.sort((a, b) => collator.compare(a.sortKey, b.sortKey));
     root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({title:'Movies', meta:MQ.plural(rows.length, 'movie')})}
-      <div class="mq-muted mq-movie-loading" role="status">Loading library filters and file details…</div>
+      <div class="mq-muted mq-movie-loading" role="status">${failed ? html`File details and filters couldn’t load. <button type="button" class="mq-btn mq-btn--sm" data-retry-library>Retry</button>` : 'Loading library filters and file details…'}</div>
       <div class="mq-grid" data-movie-preview>${rows.slice(0, 24).map(r => MQ.card(r, { quick:false, meta:r.year || '' }))}</div></div>`);
+    root.querySelector('[data-retry-library]')?.addEventListener('click', () => location.reload());
+    return true;
   }
 
   MQ.page({
@@ -38,7 +40,11 @@
       let pending = true;
       if (MQ.live && index) index.then(data => { if (pending && data && postersFirst() && root.isConnected) showIndex(root, data); });
       let data;
-      try { data = await MQ.data('library-movies.json'); } finally { pending = false; }
+      try { data = await MQ.data('library-movies.json'); }
+      catch (error) {
+        if (MQ.live && index && postersFirst() && showIndex(root, await index, true)) return;
+        throw error;
+      } finally { pending = false; }
       const focused = root.querySelector('[data-movie-preview] a:focus')?.dataset.id;
       const libs = (ws.libraries || []).filter(l => l.kind === 'movie');
       /* One library of several: ?library=<id>; a row names its library by id or by name. */

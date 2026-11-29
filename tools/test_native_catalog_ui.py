@@ -60,6 +60,35 @@ def api(route):
     route.fulfill(status=200 if key in replies else 404, json=replies.get(key, {}))
 
 
+def check_first_paint(browser, base):
+    page = browser.new_page()
+    held = []
+    requests = []
+
+    def routes(route):
+        url = urlsplit(route.request.url)
+        requests.append(url.path)
+        if url.path == "/api/v1/library/movies":
+            if url.query == "posters=true":
+                route.fulfill(json={"columns": ["id","title","year","poster"], "rows": [
+                    ["movie-42", MOVIE, 2026, "/api/v1/library/posters/movie/42"]]})
+            else:
+                held.append(route)
+        else:
+            api(route)
+
+    page.route("**/api/v1/**", routes)
+    page.goto(base + "/movies", wait_until="domcontentloaded")
+    preview = page.locator("[data-movie-preview] .mq-card")
+    expect(preview).to_have_attribute("href", "/title?id=movie-42")
+    preview.focus()
+    assert held, "full library not requested"
+    api(held.pop())
+    expect(page.locator('#lib .mq-card[data-id="movie-42"]')).to_be_focused()
+    assert "/api/v1/discover" not in requests
+    page.close()
+
+
 def check(browser, base, width):
     page = browser.new_page(viewport={"width": width, "height": 900}, reduced_motion="reduce")
     errors = []
@@ -145,6 +174,7 @@ if __name__ == "__main__":
         try:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+                check_first_paint(browser, f"http://127.0.0.1:{server.server_port}")
                 for width in (390, 1440):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width)
                     print(f"{width}px native movie and show artwork, search, sections, and episode details passed", flush=True)
