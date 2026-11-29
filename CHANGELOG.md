@@ -5,6 +5,8 @@ change settings or behavior.
 
 ## Unreleased
 
+- A fresh owner workspace opens guided setup automatically and remembers the current step across devices. Upgrades keep their usual landing page.
+- Owners can save, test, update or disconnect Plex from setup and Settings. The workspace uses the saved connection immediately and retains it across restarts. Deployment-managed connections show their source and remain read-only in the editor.
 - Home and Settings open management setup. Choose Singularr Native for the built-in library tools or Connected stack to configure existing services. Each path explains who performs acquisition, what works on a fresh installation, and which capabilities are planned.
 - The workspace opens the Plex request portal at the selected HD movie or individual episode. Unsupported scopes keep their selection and explain how to proceed. An owner can review the request before confirming it in the portal.
 - The native viewer title page brings together certification, runtime, cast roles, related titles, ratings and episode availability. Missing artwork keeps the primary action near the top on phones.

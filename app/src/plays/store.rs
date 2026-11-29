@@ -203,6 +203,23 @@ pub async fn set_cursor(pool: &PgPool, source: &str, cursor: i64) -> Result<(), 
     Ok(())
 }
 
+/// Keep plays and their cursor with the original endpoint when a Plex integration is
+/// repointed. Restoring that endpoint reattaches the history and its cursor.
+pub async fn rename_plex_history(
+    conn: &mut PgConnection,
+    from: &str,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE plays SET server = $2, stopped_at = COALESCE(stopped_at, updated_at, started_at) WHERE server = $1")
+        .bind(from).bind(to).execute(&mut *conn).await?;
+    sqlx::query("UPDATE play_sources SET source = $2 WHERE source = $1")
+        .bind(format!("{from}:history"))
+        .bind(format!("{to}:history"))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// When the newest play Tautulli told of started.
 pub async fn newest_tautulli(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<DateTime<Utc>>>(

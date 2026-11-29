@@ -54,9 +54,11 @@ jobs:
           test "$rc" = 1
       - name: Smoke check against a throwaway PostgreSQL
         run: SMOKE_IMAGE="$IMAGE" bash tools/smoke.sh
+      - name: Connect Plex in a fresh installation
+        run: python3 tools/test_plex_runtime.py "$IMAGE"
 
   key-dialog:
-    name: API key dialog in Chromium
+    name: Owner setup and keys in Chromium
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -69,6 +71,7 @@ jobs:
           python -m playwright install --with-deps --only-shell chromium
           python tools/test_key_dialog.py
           python tools/test_management_paths.py
+          python tools/test_plex_connection.py
 
   blocklists:
     name: content blocker lists

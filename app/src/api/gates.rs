@@ -353,6 +353,9 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("get", "/integrations/plex/connection"),
+    ("put", "/integrations/plex/connection"),
+    ("delete", "/integrations/plex/connection"),
     ("get", "/setup"),
     ("patch", "/setup"),
     ("get", "/keys"),
@@ -496,7 +499,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
-        return caller.owner_only(if path == "/setup" {
+        return caller.owner_only(if path == "/integrations/plex/connection" {
+            "Plex connection credentials"
+        } else if path == "/setup" {
             "Installation setup"
         } else {
             "API keys"
@@ -535,6 +540,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     if path == "/health" {
         return "**Grant:** none; no sign-in.".to_string();
+    }
+    if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
+            .to_owned();
     }
     if path == "/setup" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();

@@ -650,6 +650,8 @@ pub struct Config {
     /// `https://app.plex.tv/desktop`). The link adds the server's machine identifier and the
     /// item's key.
     pub plex_web_url: String,
+    /// Optional deployment key for encrypted owner-managed credentials. Never printed.
+    pub connection_key: Option<String>,
     pub search: SearchConfig,
     pub geoip: GeoIpConfig,
     pub guides: GuidesConfig,
@@ -666,6 +668,7 @@ pub struct Config {
 pub const NOT_FOR_THE_FACE: &[&str] = &[
     "DATABASE_URL",
     "SINGULARR_INSTANCE",
+    "SINGULARR_CONNECTION_KEY",
     "PLEX_TOKEN",
     "JELLYFIN_API_KEY",
     "EMBY_API_KEY",
@@ -1650,6 +1653,7 @@ impl Config {
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
             watch_region: watch_region(env),
+            connection_key: set(env, "SINGULARR_CONNECTION_KEY"),
             plex_web_url: set(env, "SINGULARR_PLEX_WEB_URL")
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
                 .map(|u| base_url(&u))
@@ -2890,6 +2894,7 @@ mod tests {
             "PLEXSEERR_API_KEY",
             "SEERR_API_KEY",
             "PLEX_TOKEN",
+            "SINGULARR_CONNECTION_KEY",
             "DATABASE_URL",
             "SINGULARR_INSTANCE",
             "SINGULARR_EDGE_TOKEN",

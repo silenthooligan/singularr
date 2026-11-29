@@ -57,7 +57,9 @@
       let progress = initial;
       let current = progress && progress !== 'complete' ? progress : ids.includes(hashStep()) ? hashStep() : 'path';
       let busy = false;
-      const dirty = () => (ctl?.dirty() || 0) + Number(current === 'path' && picked !== currentPath());
+      let plexEditor = null;
+      const dirtyFields = () => (ctl?.dirty() || 0) + Number(!!plexEditor?.dirty());
+      const dirty = () => dirtyFields() + Number(current === 'path' && picked !== currentPath());
       let ctl = null;
 
       const pathField = fields.find(f => f.key === 'general.managementPath');
@@ -120,6 +122,24 @@
       /* ------------------------------------------------------- steps */
       async function serverStep(body) {
         const rows = integrations();
+        let effective;
+        try { effective = await MQ.plexConnection.read(); }
+        catch { MQ.plexConnection.failed(body, () => paint(true)); return []; }
+        if (!body.isConnected) return [];
+        if (effective) {
+          const row = rows.find(i => i.type === 'plex' && i.id === effective.integrationId);
+          const detail = effective.source === 'deployment' ? await MQ.api('/integrations/' + encodeURIComponent(effective.integrationId)) : null;
+          if (!body.isConnected) return [];
+          const showNext = view => {
+            const next = $('[data-next]', root);
+            if (next) next.innerHTML = String(html`${view.configured ? 'Continue' : 'Continue without Plex'}${icon('right', 'mq-icon--sm')}`);
+          };
+          showNext(effective);
+          plexEditor = MQ.plexConnection.editor(body, effective, {
+            onChange: showNext, name: row?.name || 'Plex', pins: (detail?.settings || []).filter(f => (f.part || 'connection') === 'connection' && (f.env || f.file)),
+          });
+          return [];
+        }
         const plex = MQ.mediaServer(rows.filter(i => !MQ.live || i.configured === true));
         const t = types.get('plex') || { fields: [] };
         if (MQ.live && !plex) {
@@ -185,13 +205,21 @@
         });
         return [];
       }
-      function librariesStep(body) {
+      async function librariesStep(body) {
+        let libraryRows = libs;
+        if (MQ.live) {
+          try { libraryRows = (await readPart('libraries', 'libraries')).libraries; }
+          catch {
+            body.innerHTML = String(html`<p role="alert">Could not read your libraries.</p><button type="button" class="mq-btn" data-review-retry>Retry libraries</button>`);
+            return [];
+          }
+        }
         const all = integrations();
         const name = id => all.find(i => i.id === id)?.name || id;
         const g = groupOf('libraries', 'new');
         body.innerHTML = String(html`<div data-libs></div>${g ? group(g, {}) : ''}`);
         MQ.table($('[data-libs]', body), {
-          id: 'su-libs', rows: libs, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false,
+          id: 'su-libs', rows: libraryRows, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false,
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
             { key: 'name', label: 'Library', always: true, m: 'main', render: l => html`<span class="su-lib">${icon(l.kind, 'mq-icon--sm')}<span class="mq-cell-two"><b>${l.name}</b><small>${MQ.join([l.name === KIND[l.kind] ? '' : KIND[l.kind] || humanize(l.kind), `${fmt.num(l.titles)} titles`, fmt.size(l.size)], ' · ')}</small></span></span>` },
@@ -221,13 +249,13 @@
         const finish = $('[data-finish]', root);
         reviewVerified = false; finish.disabled = true;
         body.innerHTML = String(html`<p class="su-note" role="status">Checking current connections and libraries…</p>`);
-        let all = integrations(), libraryRows = libs, reviewFields = fields;
+        let all = integrations(), libraryRows = libs, reviewFields = fields, effective = null;
         if (MQ.live) {
           try {
-            const [catalog, library, settings] = await Promise.all([
-              readPart('integrations', 'integrations'), readPart('libraries', 'libraries'), readPart('settings', 'sections'),
+            const [catalog, library, settings, connection] = await Promise.all([
+              readPart('integrations', 'integrations'), readPart('libraries', 'libraries'), readPart('settings', 'sections'), MQ.plexConnection.read(),
             ]);
-            all = catalog.integrations; libraryRows = library.libraries;
+            effective = connection; all = catalog.integrations; libraryRows = library.libraries;
             reviewFields = settings.sections.flatMap(s => (s.groups || []).flatMap(g => g.fields || []));
           } catch {
             body.innerHTML = String(html`<div role="alert">Could not verify current connections, libraries and settings. Retry before finishing.</div><button type="button" class="mq-btn" data-review-retry>Retry review</button>`);
@@ -236,16 +264,18 @@
         }
         if (!body.isConnected) return [];
         reviewVerified = true; finish.disabled = false;
-        const plex = MQ.mediaServer(all.filter(i => !MQ.live || i.configured === true));
+        const plex = effective ? (effective.configured ? all.find(i => i.type === 'plex' && i.id === effective.integrationId) || { name: 'Plex' } : null)
+          : MQ.mediaServer(all.filter(i => !MQ.live || i.configured === true));
         const libraries = libraryRows.map(l => l.name).filter(Boolean);
         const connected = all.filter(i => (i.group || types.get(i.type)?.group) !== 'server' && (!MQ.live || i.configured === true));
         let status = ['Plex connection still needed', 'info'];
-        if (plex && probes.has(plex.id)) {
-          const result = probes.get(plex.id);
+        const lastTest = effective ? MQ.plexConnection.proof(effective) : probes.get(plex?.id);
+        if (plex && lastTest !== undefined) {
+          const result = lastTest;
           status = result === null ? ['The last Plex test could not be verified', 'warn']
             : result ? ['Plex passed the connection test', 'ok'] : ['Plex failed the connection test', 'bad'];
         } else if (plex) {
-          status = plex.state === 'ok' ? ['Plex responded at its last sync', 'ok'] : ['Plex connection needs verification', 'warn'];
+          status = !effective && plex.state === 'ok' ? ['Plex responded at its last sync', 'ok'] : ['Plex connection needs verification', 'warn'];
         }
         const [message, tone] = status;
         const statusIcon = { info: 'server', warn: 'info', bad: 'alert', ok: 'check' }[tone];
@@ -254,7 +284,7 @@
         body.innerHTML = String(html`<div class="su-done" data-tone="${tone}">${icon(statusIcon, 'mq-icon--lg')}<div><b>${message}</b><p>Finish to open your workspace. You can return to setup from Settings.</p></div></div>
           <dl class="su-summary">${[
             ['Management path', pathNames[selectedPath], 'path'],
-            ['Media server', plex ? MQ.join([plex.name, plex.version, plex.detail], ' · ') : 'Not configured', 'server'],
+            ['Media server', plex ? (effective ? MQ.join([plex.name, effective.url], ' · ') : MQ.join([plex.name, plex.version, plex.detail], ' · ')) : 'Not configured', 'server'],
             ['Integrations', MQ.plural(connected.length, 'configured integration'), 'integrations'],
             ['Libraries', libraries.length ? libraries.join(', ') : 'No libraries discovered', 'libraries'],
             ['Sign-in methods', methods ? MQ.cfg.display(methods) : '', 'people'],
@@ -295,6 +325,7 @@
       let paintRevision = 0;
       async function paint(focusStep = false) {
         const revision = ++paintRevision;
+        plexEditor = null;
         const id = current; const n = ids.indexOf(id);
         const [, , title] = STEPS[n];
         root.innerHTML = String(html`<div class="su">
@@ -334,7 +365,7 @@
         if (!discard && dirty() && !await MQ.ask('Setup changed in another tab', 'Reload the saved setup and discard your unsaved edits on this step?', 'Reload setup')) {
           say('Your edits are still here. Continue again to reload the saved setup.'); return;
         }
-        ctl?.discardAll(); picked = currentPath();
+        plexEditor?.discard(); ctl?.discardAll(); picked = currentPath();
         const target = new URL(location.href);
         target.searchParams.set('setupChanged', '1');
         target.hash = 'step=' + (latest === 'complete' ? 'review' : latest);
@@ -342,13 +373,14 @@
       }
       async function navigate(to, skip = false) {
         if (busy || !to || (to === current && !skip)) return;
+        if (plexEditor?.pending()) { say('Wait for the Plex operation to finish before leaving this step.'); return; }
         busy = true;
         try {
           const pathChanges = current === 'path' && picked !== currentPath();
-          const discard = skip || !!ctl?.dirty();
+          const discard = skip || !!dirtyFields();
           if (skip) {
             if (!await MQ.ask('Skip setup?', 'Open the workspace and stop automatic setup on future visits. Unsaved edits on this step will be discarded. You can reopen setup from Settings.', 'Skip setup')) return;
-          } else if (ctl?.dirty() && !await MQ.ask('Leave without saving?', `Discard ${MQ.plural(ctl.dirty(), 'unsaved change')} on this step?`, 'Discard changes')) return;
+          } else if (dirtyFields() && !await MQ.ask('Leave without saving?', `Discard ${MQ.plural(dirtyFields(), 'unsaved change')} on this step?`, 'Discard changes')) return;
           const tracking = !!progress && progress !== 'complete';
           if (pathChanges && !skip) {
             if (!pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'))) { say('Select the current management path to continue.'); return; }
@@ -382,7 +414,7 @@
             if (pathChanges && !skip) pathField.value = picked;
             progress = to;
           }
-          ctl?.discardAll();
+          plexEditor?.discard(); ctl?.discardAll();
           if (to === 'complete') {
             try { sessionStorage.removeItem(probeKey); } catch { /* private mode */ }
             picked = currentPath(); location.assign(MQ.to('index')); return;
@@ -425,7 +457,7 @@
         }
       });
       addEventListener('beforeunload', e => {
-        if (dirty()) { e.preventDefault(); e.returnValue = ''; }
+        if (dirty() || plexEditor?.pending()) { e.preventDefault(); e.returnValue = ''; }
       });
       addEventListener('hashchange', () => {
         const proposed = hashStep();

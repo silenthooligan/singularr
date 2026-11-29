@@ -400,7 +400,7 @@ pub fn integration_panel(
     jobs: Vec<String>,
     instance_path: Option<&str>,
 ) -> IntegrationPanel {
-    let from_file = i.source != "environment";
+    let from_file = i.source == "instance file";
     let last_check = [
         row.and_then(|r| r.last_sync_at),
         checks.first().map(|c| c.at),
@@ -418,8 +418,8 @@ pub fn integration_panel(
         detail: view.detail,
         version: view.version,
         address: i.url.as_deref().map(without_credentials),
-        source: if from_file { "file" } else { "environment" }.to_string(),
-        env: (!from_file).then(|| i.url_var.clone()),
+        source: if from_file { "file" } else { i.source }.to_string(),
+        env: (i.source == "environment").then(|| i.url_var.clone()),
         file: if from_file {
             instance_path.map(str::to_string)
         } else {

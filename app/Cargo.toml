@@ -26,6 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # server
 axum = { version = "0.8", features = ["macros"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
 # Compressed answers (gzip, brotli), negotiated by Accept-Encoding: the API and the web client.
 tower-http = { version = "0.7", features = ["compression-gzip", "compression-br"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "process"], optional = true }
@@ -69,6 +70,7 @@ ssr = [
     "dep:singularr-platform",
     "dep:singularr-connector-tautulli",
     "dep:axum",
+    "dep:tower",
     "dep:tower-http",
     "dep:tokio",
     "dep:sqlx",

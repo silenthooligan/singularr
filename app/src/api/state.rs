@@ -48,11 +48,64 @@ pub struct Inner {
 }
 
 #[derive(Clone)]
-pub struct AppState(Arc<Inner>);
+pub struct AppState(Arc<Inner>, Option<Arc<ConnectionUpdates>>);
+
+/// Shared by successive owner routers. A committed change is acknowledged only after
+/// the replacement router and its jobs have been installed.
+pub struct ConnectionUpdates {
+    pub bootstrap: Config,
+    pub requested: tokio::sync::watch::Sender<i64>,
+    pub applied: tokio::sync::watch::Sender<i64>,
+}
 
 impl AppState {
     pub fn new(inner: Inner) -> Self {
-        AppState(Arc::new(inner))
+        AppState(Arc::new(inner), None)
+    }
+
+    pub fn with_connection_updates(mut self, updates: Arc<ConnectionUpdates>) -> Self {
+        self.1 = Some(updates);
+        self
+    }
+
+    /// Deployment settings before any saved connection was overlaid.
+    pub fn bootstrap_config(&self) -> &Config {
+        self.1.as_ref().map_or(&self.config, |u| &u.bootstrap)
+    }
+
+    /// Another owner replica may have just saved a revision and still be draining this one.
+    pub async fn plex_is_current(&self) -> AppResult<bool> {
+        let Some(updates) = &self.1 else {
+            return Ok(true);
+        };
+        let revision = crate::engines::connection::revision(&self.pool).await?;
+        Ok(*updates.applied.borrow() == revision)
+    }
+
+    /// Wake the owner process that serves this request and wait for its effective revision.
+    pub async fn plex_changed(&self, revision: i64) -> AppResult<()> {
+        let Some(updates) = &self.1 else {
+            return Ok(());
+        };
+        let mut applied = updates.applied.subscribe();
+        updates.requested.send_if_modified(|requested| {
+            if *requested >= revision {
+                return false;
+            }
+            *requested = revision;
+            true
+        });
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            applied.wait_for(|value| *value >= revision),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(crate::core::error::AppError::Upstream(
+                "The Plex change was saved and is waiting to be applied.".to_string(),
+            )),
+        }
     }
 
     /// The outbox of this process: the deliveries of the actions it sends acts of.

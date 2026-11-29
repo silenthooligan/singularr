@@ -55,20 +55,28 @@
 
       /* Panel data, asked for once each. */
       const cache = new Map();
-      const get = name => { if (!cache.has(name)) cache.set(name, MQ.maybe(name)); return cache.get(name); };
+      const get = name => {
+        if (!cache.has(name)) {
+          const livePath = { 'integrations.json': '/integrations', 'libraries.json': '/libraries' }[name];
+          const data = MQ.live && livePath ? MQ.fetchJson(livePath).catch(() => MQ.maybe(name)) : MQ.maybe(name);
+          cache.set(name, data);
+        }
+        return cache.get(name);
+      };
       const integrationsData = async () => normalizeIntegrations(await get('integrations.json'));
 
       root.innerHTML = String(html`<div class="mq-wrap st">
         <div class="st-switch" id="st-switch"></div>
         <div id="st-section"></div></div>`);
-      let ctl = null; let drawn = null; let openers = {};
+      let ctl = null; let drawn = null; let openers = {}; let plexEditor = null;
+      const dirty = () => (ctl?.dirty() || 0) + Number(!!plexEditor?.dirty());
 
       /* ------------------------------------------------------------ section */
       async function draw() {
         const id = current();
         const s = sections.find(x => x.id === id);
         if (!s) { $('#st-section', root).innerHTML = String(MQ.empty('No settings', '', 'settings')); return; }
-        drawn = id; openers = {};
+        drawn = id; openers = {}; plexEditor = null;
         MQ.drawer.current?.close();
         $('#st-switch', root).innerHTML = String(html`<button type="button" class="mq-btn st-switch-btn" aria-haspopup="menu">${icon(iconOf(s.id), 'mq-icon--sm')}<span>${s.label}</span><small>${sections.findIndex(x => x.id === s.id) + 1} of ${sections.length}</small>${icon('down', 'mq-icon--sm')}</button>`);
         const host = MQ.el('<div class="st-body"></div>');
@@ -173,7 +181,21 @@
 
       /* ------------------------------------------- general: the media server */
       PANELS.server = async slot => {
+        let view;
+        try { view = await MQ.plexConnection.read(); }
+        catch { MQ.plexConnection.failed(slot, () => PANELS.server(slot)); return; }
         const d = await integrationsData();
+        if (view) {
+          const info = d.integrations.find(i => i.type === 'plex' && i.id === view.integrationId);
+          const detail = view.source === 'deployment' ? await integrationDetail(view.integrationId) : null;
+          if (!slot.isConnected) return;
+          plexEditor = MQ.plexConnection.editor(slot, view, {
+            name: info?.name || 'Plex', pins: (detail?.settings || []).filter(f => (f.part || 'connection') === 'connection' && (f.env || f.file)),
+            onChange: () => { cache.delete('integrations.json'); cache.delete('libraries.json'); },
+          });
+          if (MQ.hash.get('panel') === 'plex') $('h2', slot).focus();
+          return;
+        }
         const plex = MQ.mediaServer(d.integrations);
         if (!plex) { slot.innerHTML = String(MQ.callout('No media server', '', 'warn', html`<a class="mq-btn mq-btn--sm" href="#tab=integrations">Integrations</a>`)); return; }
         const libs = (await get('libraries.json'))?.libraries || ws.libraries || [];
@@ -280,6 +302,7 @@
         const det = (await integrationDetail(id)) || {};
         const i = { ...base, ...det, typeLabel: base.typeLabel, group: base.group };
         const t = d.typeMap.get(i.type) || {};
+        const plexManage = i.type === 'plex' && MQ.plexConnection.available() && await MQ.plexConnection.read().then(Boolean, () => true);
         let fields = (det.settings || []).map(f => ({ ...f }));
         if (!fields.length && base.demo) fields = (t.fields || []).map(f => ({ ...f, key: `integrations.${id}.${f.key}`, value: demo.all()[`integrations.${id}.${f.key}`] ?? null, set: !!demo.all()[`integrations.${id}.${f.key}`], source: 'saved', editable: true }));
         MQ.cfg.applyDemo(fields);
@@ -294,6 +317,7 @@
           head: html`<div class="mq-row st-dhead">${MQ.badge(i.state)}<span class="muted">${i.detail || ''}</span></div>`,
           body: html`<div data-result></div>
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
+            ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
             ${accessBlock(i)}
             <div class="st-dgroups">${conn.fields.length ? group(conn, { flush: true }) : ''}${sched.fields.length ? group(sched, { flush: true }) : ''}</div>
             ${!conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
@@ -307,6 +331,9 @@
           onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
         });
         if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
+        $('[data-pc-manage]', dr.el)?.addEventListener('click', e => {
+          e.preventDefault(); dr.close(); MQ.hash.set({ tab: 'general', open: null, panel: 'plex' });
+        });
         wire(dr.el, [conn, sched], { flush: true });
         const acc = accessOf(i);
         if (acc) {
@@ -363,11 +390,25 @@
         const out = $('[data-result]', el);
         if (!MQ.live) return;
         const label = btn.innerHTML; btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}${what === 'test' ? 'Testing' : 'Starting'}`);
+        if (what === 'test' && i.type === 'plex' && MQ.plexConnection.available()) {
+          try {
+            const view = await MQ.plexConnection.read();
+            if (view?.integrationId === i.id) {
+              const result = view.configured ? await MQ.plexConnection.verify(view) : { message: 'Configure Plex before testing this connection.' };
+              btn.disabled = false; btn.innerHTML = label;
+              out.innerHTML = String(MQ.callout(result.ok === true ? 'Connection verified' : result.ok === false ? 'Connection test failed' : 'Verification unavailable', result.message, result.ok === true ? 'ok' : 'warn'));
+              return;
+            }
+          } catch {
+            btn.disabled = false; btn.innerHTML = label;
+            out.innerHTML = String(MQ.callout('Verification unavailable', 'Could not load the current Plex connection.', 'warn')); return;
+          }
+        }
         const r = await MQ.send('POST', `/integrations/${encodeURIComponent(i.id)}/${what}`);
         btn.disabled = false; btn.innerHTML = label;
         const at = fmt.time(new Date());
         if (what === 'test') {
-          const ok = r.ok && r.data?.ok !== false;
+          const ok = r.ok && r.data?.ok === true;
           out.innerHTML = String(MQ.callout(ok ? `Test passed at ${at}` : `Test failed at ${at}`, ok ? MQ.join([r.data?.ms != null ? `${fmt.num(r.data.ms)} ms` : '', r.data?.version ? `Version ${r.data.version}` : '', r.data?.detail], ' · ') : r.data?.detail || r.data?.title || '', ok ? 'ok' : 'bad'));
           const cell = $(`[data-state-of="${CSS.escape(i.id)}"]`); if (cell && r.ok) cell.innerHTML = String(MQ.stateDot(ok ? 'ok' : 'down'));
         } else {
@@ -392,7 +433,11 @@
         });
         dlg.el.addEventListener('click', e => { const b = e.target.closest('[data-type]'); if (!b || b.disabled) return; dlg.close(); integrationForm(d, d.typeMap.get(b.dataset.type)); });
       }
-      function integrationForm(d, t) {
+      async function integrationForm(d, t) {
+        if (t.type === 'plex' && MQ.plexConnection.available()) {
+          try { if (await MQ.plexConnection.read()) { MQ.hash.set({ tab: 'general', panel: 'plex', open: null, configure: null }); return; } }
+          catch { MQ.hash.set({ tab: 'general', panel: 'plex', open: null, configure: null }); return; }
+        }
         const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || t.type;
         const taken = new Set(d.integrations.map(i => i.id));
         let id = t.type; for (let n = 2; taken.has(id); n++) id = `${t.type}-${n}`;
@@ -889,14 +934,18 @@
         }
       });
       document.addEventListener('click', e => { if (e.target.closest('.mq-drawer [data-export]')) exportConfig(); });
-      addEventListener('beforeunload', e => { if (ctl?.dirty()) { e.preventDefault(); e.returnValue = ''; } });
+      addEventListener('beforeunload', e => { if (dirty() || plexEditor?.pending()) { e.preventDefault(); e.returnValue = ''; } });
       let shownTab = null; let asking = false;
       const onHash = () => {
         const tab = current();
         if (tab !== shownTab) {
           /* The question is asked once: while it is on the screen another change of the address waits for its answer. */
           if (asking) return;
-          const n = shownTab ? ctl?.dirty() || 0 : 0;
+          if (plexEditor?.pending()) {
+            history.replaceState(null, '', location.pathname + location.search + '#tab=' + shownTab);
+            MQ.toast('Wait for the Plex operation to finish.', 'warn'); return;
+          }
+          const n = shownTab ? dirty() : 0;
           if (n) {
             const back = shownTab; let leave = false;
             asking = true;
@@ -912,7 +961,7 @@
               },
             });
             $('[data-stay]', dlg.el).addEventListener('click', () => dlg.close());
-            $('[data-leave]', dlg.el).addEventListener('click', () => { leave = true; dlg.close(); ctl.discardAll(); undoPreview(); shownTab = current(); draw().then(() => scrollTo({ top: 0 })); });
+            $('[data-leave]', dlg.el).addEventListener('click', () => { leave = true; dlg.close(); plexEditor?.discard(); ctl.discardAll(); undoPreview(); shownTab = current(); draw().then(() => scrollTo({ top: 0 })); });
             return;
           }
           shownTab = tab; draw().then(() => scrollTo({ top: 0 }));

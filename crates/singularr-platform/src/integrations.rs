@@ -195,6 +195,18 @@ pub async fn record_error(
 }
 
 /// Remove the state of engines outside `keep`, their passes with it. The count is the engines'.
+pub async fn forget_server(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM integration_health WHERE integration = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM engine_state WHERE engine = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn prune(conn: &mut PgConnection, keep: &[String]) -> Result<u64, sqlx::Error> {
     sqlx::query("DELETE FROM integration_health WHERE NOT (integration = ANY($1))")
         .bind(keep)

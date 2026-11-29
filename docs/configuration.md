@@ -13,6 +13,18 @@ Work through Management, Media server, Integrations, Libraries and People, then 
 
 The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"integrations"}`. When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"connected"}`. Omit `managementPath` to keep the active choice. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
 
+### Connect Plex from setup
+
+On a 0.3.0 development build, open the **Media server** step and enter the server address as Singularr reaches it and a Plex token. Save the connection, then test it. Library sections appear after a successful sync. Both management paths use the same connection. The owner can return to **Settings → Integrations** to update or disconnect it.
+
+The owner API exposes `GET`, `PUT` and `DELETE` on `/api/v1/integrations/plex/connection`. Read the current revision before a change and include it in the write. If another session has edited the connection, reload its current values before retrying. Responses report whether a token is present. Enter a new token when changing the server address.
+
+A connection defined in the environment or instance file stays under the deployment's control, including a partially configured entry. To let Setup manage a previously pinned connection, clear its Plex connection variables or remove its instance-file entry and recreate the owner service. Older sample environments prefilled `PLEX_URL`; on a new installation using that sample, clear it before the first start if you want to use the editor.
+
+### Back up a saved connection
+
+PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.
+
 ## Management path
 
 Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. Choose **Connected stack** to set up existing services. The choice is stored for the workspace. Changing the setup path does not install software or grant write access.
@@ -45,7 +57,7 @@ A management service with its required address and credentials selects **Connect
 | `SINGULARR_REQUESTS_PUBLIC_URL` | unset | the portal's public address, linked from the workspace |
 | `SINGULARR_SIGN_OUT_URL` | unset | the target of the workspace's Sign out (the sign-in proxy's sign-out address) |
 | `SINGULARR_INSTANCE` | unset | an instance file (`singularr.toml`) with workspace names and integrations beyond the environment's (below) |
-| `SINGULARR_DATA_DIR` | `/data` | the folder Singularr writes to: the location database it downloads (Statistics, below) and the media tools' scratch files (`scratch`). The compose file mounts the volume `data` there. The image creates `/data` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Data folder`) |
+| `SINGULARR_DATA_DIR` | `/data` | the owner data folder. It contains the local connection encryption key when generated, the downloaded location database and the media tools' scratch files (`scratch`). The compose file mounts the volume `data` there. The image creates `/data` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Data folder`) |
 | `RUST_LOG` | `info` | log filter |
 | `TZ` | `UTC` | time zone of the container |
 

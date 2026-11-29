@@ -21,6 +21,8 @@ pub mod arr;
 #[cfg(feature = "ssr")]
 pub mod clients;
 #[cfg(feature = "ssr")]
+pub mod connection;
+#[cfg(feature = "ssr")]
 pub mod deluge;
 #[cfg(feature = "ssr")]
 pub mod hush;

@@ -13,6 +13,8 @@ pub mod compress;
 #[cfg(feature = "ssr")]
 pub mod config;
 #[cfg(feature = "ssr")]
+pub mod connection;
+#[cfg(feature = "ssr")]
 pub mod gates;
 #[cfg(feature = "ssr")]
 pub mod guides;

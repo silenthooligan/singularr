@@ -388,3 +388,67 @@ pub async fn download_names(pool: &PgPool, limit: i64) -> Result<Vec<String>, sq
     .fetch_all(pool)
     .await
 }
+
+#[derive(sqlx::FromRow)]
+pub struct PlexRuntime {
+    pub revision: i64,
+    pub integration: Option<String>,
+    pub endpoint_hash: Option<String>,
+}
+
+pub async fn plex_runtime(conn: &mut PgConnection) -> Result<PlexRuntime, sqlx::Error> {
+    sqlx::query_as("SELECT revision, integration, endpoint_hash FROM plex_runtime WHERE singleton")
+        .fetch_one(conn)
+        .await
+}
+
+pub async fn set_plex_runtime(
+    conn: &mut PgConnection,
+    revision: i64,
+    id: Option<&str>,
+    hash: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE plex_runtime SET revision=$1, integration=$2, endpoint_hash=$3 WHERE singleton",
+    )
+    .bind(revision)
+    .bind(id)
+    .bind(hash)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+// Database-local lock namespace for the owner generation's Plex connector.
+const PLEX_RUNTIME_LOCK: i64 = 0x53504700504c4558;
+
+pub async fn plex_lock_shared(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_lock_shared($1)")
+        .bind(PLEX_RUNTIME_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn plex_unlock_shared(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_unlock_shared($1)")
+        .bind(PLEX_RUNTIME_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn plex_try_exclusive(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(PLEX_RUNTIME_LOCK)
+        .fetch_one(conn)
+        .await
+}
+
+pub async fn plex_unlock_exclusive(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(PLEX_RUNTIME_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}

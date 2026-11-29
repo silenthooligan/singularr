@@ -2,9 +2,11 @@
 //! database, build the engines, start the sync loops, serve the API and the web client.
 
 use axum::Router;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use singularr::api::routes;
-use singularr::api::state::{AppState, Inner};
+use singularr::api::state::{AppState, ConnectionUpdates, Inner};
 use singularr::core::config::{Config, Face, ProcessEnv, RequestsFaceConfig};
 use singularr::core::identity::{self, Edge};
 use singularr::core::journal::Journal;
@@ -24,6 +26,7 @@ use singularr::requests::service::Requests;
 use singularr::settings::Settings;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tower::ServiceExt;
 
 pub fn init_logging() {
     let filter =
@@ -101,6 +104,287 @@ async fn serve_owner() -> Result<(), String> {
         );
     }
 
+    let pool = db::connect(&config).await.map_err(|e| {
+        format!(
+            "the database is not reachable: {e}. Check DATABASE_URL (now {}) and that the database exists.",
+            singularr::core::config::redact_url(&config.bootstrap.database_url)
+        )
+    })?;
+    db::migrate(&pool)
+        .await
+        .map_err(|e| format!("the migrations could not be applied: {e}"))?;
+    tracing::info!("database migrations are applied");
+    // The portal's role, when a portal password is set (requests::role). A refusal is one
+    // warning. The start goes on.
+    singularr::requests::role::keep(&pool, &config.portal_role)
+        .await
+        .log();
+    let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")
+        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
+        .parse()
+        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
+    // No proxy is trusted until one is listed, and a fresh install says so here.
+    let edge = Edge::from_env(&ProcessEnv);
+    if edge.trusted().is_empty() {
+        tracing::warn!(
+            "SINGULARR_TRUSTED_PROXY_IPS lists no proxy: no identity header is trusted, so nobody signs in through a proxy until it names the proxy's address"
+        );
+    } else {
+        tracing::info!("identity headers are trusted from {:?}", edge.trusted());
+        if !edge.token_configured() {
+            tracing::warn!(
+                "SINGULARR_EDGE_TOKEN is not set: identity headers are trusted on the peer address alone"
+            );
+        }
+    }
+
+    let journal = Journal::new();
+    let gauges = sync::spawn_gauges(pool.clone());
+    let (requested, mut requests) = tokio::sync::watch::channel(0);
+    let (applied, _) = tokio::sync::watch::channel(-1);
+    let updates = Arc::new(ConnectionUpdates {
+        bootstrap: config,
+        requested,
+        applied,
+    });
+    let (revision, effective, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
+    let initial = owner_generation(
+        effective,
+        revision,
+        trusted,
+        pool.clone(),
+        journal.clone(),
+        updates.clone(),
+        prometheus_layer.clone(),
+    )
+    .await?;
+    let current = Arc::new(tokio::sync::RwLock::new(Some(initial.router.clone())));
+    updates
+        .applied
+        .send_replace(if trusted { revision } else { -1 });
+    let front = current.clone();
+    let live = current.clone();
+    let database_ready = db::ready_check(pool.clone());
+    let ready: http::ReadyCheck = Arc::new(move || {
+        let live = live.clone();
+        let database_ready = database_ready.clone();
+        Box::pin(async move {
+            if live.read().await.is_none() {
+                return Err("The workspace is applying a connection change.".into());
+            }
+            database_ready().await
+        })
+    });
+    let app = Router::new()
+        .merge(http::health_routes(ready))
+        .route(
+            "/metrics",
+            get(move || {
+                let handle = metric_handle.clone();
+                async move { handle.render() }
+            }),
+        )
+        .fallback(move |req: axum::extract::Request| {
+            let front = front.clone();
+            async move {
+                // A credential mutation waits for its replacement. It only reads the bootstrap
+                // config and writes the store, so let its generation drain while it waits.
+                let changes = req.uri().path() == "/api/v1/integrations/plex/connection"
+                    && matches!(
+                        *req.method(),
+                        axum::http::Method::PUT | axum::http::Method::DELETE
+                    );
+                let guard = front.read().await;
+                let Some(router) = guard.as_ref().cloned() else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                let guard = if changes {
+                    drop(guard);
+                    None
+                } else {
+                    Some(guard)
+                };
+                let result = router.oneshot(req).await;
+                drop(guard);
+                match result {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                }
+            }
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            edge,
+            identity::strip_untrusted_identity,
+        ))
+        .layer(axum::middleware::from_fn(http::request_id));
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    tracing::info!("Singularr is listening on http://{addr}");
+
+    let (stopping, mut stop) = tokio::sync::watch::channel(false);
+    let serve = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = stop.wait_for(|s| *s).await;
+    });
+    let mut serving = tokio::spawn(serve.into_future());
+    let mut shutdown = std::pin::pin!(http::shutdown_signal());
+    let mut installed = Some(initial);
+    let mut loaded = revision;
+    let mut check = tokio::time::interval(std::time::Duration::from_secs(4));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            served = &mut serving => {
+                if let Some(old) = installed.take() { old.stop().await; }
+                gauges.abort();
+                return served.map_err(|e| e.to_string())?.map_err(|e| e.to_string());
+            }
+            _ = check.tick() => {}
+            _ = requests.changed() => {}
+        }
+        let durable = match singularr::engines::connection::revision(&pool).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "Plex connection revision could not be read");
+                continue;
+            }
+        };
+        if durable == loaded
+            && let Some(installed) = &installed
+        {
+            // Restore a repaired key without another save or a process restart.
+            if installed._lease.is_some()
+                || !matches!(
+                    effective_connection(&pool, &updates.bootstrap).await,
+                    Ok((_, _, true))
+                )
+            {
+                continue;
+            }
+        }
+
+        // Stop admitting work on the retired adapter, then drain its workers and active
+        // HTTP handlers before replacing the read model or acknowledging the new revision.
+        current.write().await.take();
+        if let Some(old) = installed.take() {
+            old.stop().await;
+        }
+        let result = async {
+            let (next, config, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
+            let generation = owner_generation(
+                config,
+                next,
+                trusted,
+                pool.clone(),
+                journal.clone(),
+                updates.clone(),
+                prometheus_layer.clone(),
+            )
+            .await?;
+            Ok::<_, String>((next, generation))
+        }
+        .await;
+        match result {
+            Ok((next, generation)) => {
+                current.write().await.replace(generation.router.clone());
+                installed = Some(generation);
+                loaded = next;
+                let effective = installed.as_ref().is_some_and(|g| g._lease.is_some());
+                updates
+                    .applied
+                    .send_replace(if effective { next } else { -1 });
+                tracing::info!(revision = next, "Plex connection applied");
+            }
+            Err(e) => tracing::warn!(error = %e, "owner runtime could not be started; retrying"),
+        }
+    }
+    stopping.send_replace(true);
+    if let Some(old) = installed {
+        old.stop().await;
+    }
+    gauges.abort();
+    // Event streams can outlive an HTTP shutdown. Workers are drained before the process ends.
+    if tokio::time::timeout(std::time::Duration::from_secs(3), &mut serving)
+        .await
+        .is_err()
+    {
+        serving.abort();
+    }
+    Ok(())
+}
+
+async fn effective_connection(
+    pool: &sqlx::PgPool,
+    bootstrap: &Config,
+) -> Result<(i64, Config, bool), String> {
+    use singularr::engines::connection::{self, ConnectionSource};
+    let resolved = match connection::resolve(pool, bootstrap).await {
+        Ok(resolved) => resolved,
+        Err(singularr::core::error::AppError::Db(e)) => return Err(e.to_string()),
+        Err(_) => {
+            // The owner can still restore the key or explicitly disconnect an unreadable
+            // saved credential. A failed decrypt never puts the old adapter back in service.
+            let revision = connection::revision(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            tracing::error!(revision, "Saved Plex credential is unavailable");
+            return Ok((revision, bootstrap.clone(), false));
+        }
+    };
+    let effective = match (resolved.view.source, resolved.server) {
+        (ConnectionSource::Saved, Some(server)) => {
+            match connection::with_saved_plex(bootstrap, &server) {
+                Ok(config) => config,
+                Err(_) => {
+                    tracing::warn!(
+                        revision = resolved.revision,
+                        "Saved Plex connection conflicts with deployment settings"
+                    );
+                    return Ok((resolved.revision, bootstrap.clone(), false));
+                }
+            }
+        }
+        _ => bootstrap.clone(),
+    };
+    Ok((resolved.revision, effective, true))
+}
+
+/// One complete set of consumers of the same immutable configuration and transport.
+struct Generation {
+    router: Router,
+    jobs: singularr::lifecycle::jobs::Jobs,
+    sync: Option<sync::SyncHandle>,
+    _lease: Option<singularr::lifecycle::plex_runtime::Lease>,
+}
+
+impl Generation {
+    async fn stop(self) {
+        if let Some(sync) = &self.sync {
+            sync.stop();
+        }
+        self.jobs.stop().await;
+    }
+}
+
+async fn owner_generation(
+    config: Config,
+    revision: i64,
+    trusted: bool,
+    pool: sqlx::PgPool,
+    journal: Journal,
+    updates: Arc<ConnectionUpdates>,
+    metrics: axum_prometheus::PrometheusMetricLayer<'static>,
+) -> Result<Generation, String> {
+    let lease = if trusted {
+        Some(singularr::lifecycle::plex_runtime::Lease::acquire(&config, revision).await?)
+    } else {
+        None
+    };
     let loaded = policy::load(&config.policy_path).map_err(|e| e.to_string())?;
     if let Some(warning) = &loaded.warning {
         tracing::warn!("{warning}");
@@ -126,25 +410,13 @@ async fn serve_owner() -> Result<(), String> {
         "edition list loaded"
     );
 
-    let pool = db::connect(&config).await.map_err(|e| {
-        format!(
-            "the database is not reachable: {e}. Check DATABASE_URL (now {}) and that the database exists.",
-            singularr::core::config::redact_url(&config.bootstrap.database_url)
-        )
-    })?;
-    db::migrate(&pool)
-        .await
-        .map_err(|e| format!("the migrations could not be applied: {e}"))?;
-    tracing::info!("database migrations are applied");
-    // The portal's role, when a portal password is set (requests::role). A refusal is one
-    // warning. The start goes on.
-    singularr::requests::role::keep(&pool, &config.portal_role)
-        .await
-        .log();
-    let journal = Journal::new();
-    let pruned = singularr::api::state::prune_unconfigured(&pool, &journal, &config)
-        .await
-        .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?;
+    let pruned = if trusted {
+        singularr::api::state::prune_unconfigured(&pool, &journal, &config)
+            .await
+            .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
+    } else {
+        Default::default()
+    };
     if !pruned.is_empty() {
         tracing::warn!(report = ?pruned, "rows of integrations the configuration no longer lists were removed or set aside");
     }
@@ -252,21 +524,6 @@ async fn serve_owner() -> Result<(), String> {
         .map_err(|e| format!("the policy could not be recorded: {e}"))?;
 
     let owners = identity::Allowlist::parse(&config.bootstrap.owner_emails);
-    // No proxy is trusted until one is listed, and a fresh install says so here.
-    let edge = Edge::from_env(&ProcessEnv);
-    if edge.trusted().is_empty() {
-        tracing::warn!(
-            "SINGULARR_TRUSTED_PROXY_IPS lists no proxy: no identity header is trusted, so nobody signs in through a proxy until it names the proxy's address"
-        );
-    } else {
-        tracing::info!("identity headers are trusted from {:?}", edge.trusted());
-        if !edge.token_configured() {
-            tracing::warn!(
-                "SINGULARR_EDGE_TOKEN is not set: identity headers are trusted on the peer address alone"
-            );
-        }
-    }
-
     for engine in &engines.slots {
         observe::engine_up(&engine.id, false);
     }
@@ -282,8 +539,7 @@ async fn serve_owner() -> Result<(), String> {
         ),
         Err(e) => tracing::warn!(error = %e, "the pass rows could not be tidied"),
     }
-    // The gauges at /metrics are refreshed from the tables whether or not the sync runs.
-    let gauges = sync::spawn_gauges(pool.clone());
+
     let sync = if config.sync.enabled {
         let assess = Arc::new(Assessor::live(
             active.clone(),
@@ -449,12 +705,9 @@ async fn serve_owner() -> Result<(), String> {
         pages: Default::default(),
         search,
         guides,
-    });
+    })
+    .with_connection_updates(updates);
 
-    let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")
-        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
-        .parse()
-        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
     // The interface is a client of the API: static files, handed out for every address the
     // API does not answer.
     let web_dir = std::env::var("SINGULARR_WEB_DIR").unwrap_or_else(|_| "/app/web".to_string());
@@ -465,78 +718,13 @@ async fn serve_owner() -> Result<(), String> {
         );
     }
 
-    let app = Router::new()
-        .merge(routes::router(state))
-        .merge(http::health_routes(db::ready_check(pool)))
-        .route(
-            "/metrics",
-            get(move || {
-                let handle = metric_handle.clone();
-                async move { handle.render() }
-            }),
-        )
-        // The request metrics cover the routes above. The client's files are added after the
-        // layer, so each file does not become a series of its own.
-        .layer(prometheus_layer)
-        .fallback_service(singularr::client::router(web_dir))
-        // Identity headers from the edge are honored only from the trusted proxy carrying
-        // the edge token; from anyone else they are removed before a handler runs.
-        .layer(axum::middleware::from_fn_with_state(
-            edge,
-            identity::strip_untrusted_identity,
-        ))
-        .layer(axum::middleware::from_fn(http::request_id));
-
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
-    tracing::info!("Singularr is listening on http://{addr}");
-    // The job runtime's stop: the shutdown signal begins it. The process ends after it.
-    let (stopped, stopping) = tokio::sync::watch::channel(false);
-    let mut waiting = stopping.clone();
-    let served = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        http::shutdown_signal().await;
-        tracing::info!("shutdown requested: stopping the sync and the job runtime");
-        if let Some(sync) = &sync {
-            sync.stop();
-        }
-        gauges.abort();
-        // Running jobs have the runtime's grace period to finish. A job still running then goes
-        // back to its queue.
-        tokio::spawn(async move {
-            jobs.stop().await;
-            let _ = stopped.send(true);
-        });
-        // Open event streams would hold the server open. After the runtime's stop and a moment
-        // for requests the process goes.
-        let mut stopping = stopping;
-        tokio::spawn(async move {
-            tokio::join!(
-                async {
-                    let _ = stopping.wait_for(|done| *done).await;
-                },
-                tokio::time::sleep(std::time::Duration::from_secs(3))
-            );
-            std::process::exit(0);
-        });
+    let router = routes::router(state)
+        .layer(metrics)
+        .fallback_service(singularr::client::router(web_dir));
+    Ok(Generation {
+        router,
+        jobs,
+        sync,
+        _lease: lease,
     })
-    .await
-    .map_err(|e| format!("the server stopped: {e}"));
-    // The server ended first: the runtime's stop ends here. Its grace period and 3 s are 13 s,
-    // inside the 15 s a compose stop allows.
-    if served.is_ok() {
-        let done = tokio::time::timeout(
-            std::time::Duration::from_secs(14),
-            waiting.wait_for(|done| *done),
-        )
-        .await;
-        if done.is_err() {
-            tracing::warn!("the job runtime did not stop within 14 s");
-        }
-    }
-    served
 }

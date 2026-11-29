@@ -43,7 +43,7 @@ def check(browser, base, width, locked):
 
     def api(route):
         path = urlsplit(route.request.url).path.removeprefix("/api/v1/")
-        if path == "setup":
+        if path in ("setup", "integrations/plex/connection"):
             return route.fulfill(status=404,json={})
         if route.request.method == "PATCH":
             assert path == "settings" and not locked
@@ -140,6 +140,7 @@ def onboarding(browser, base, width):
         if name == "whoami":
             if state["kind"] == "signed-out": return route.fulfill(status=401,json={})
             return route.fulfill(json={"kind": state["kind"], "name": "Taylor", "grants": []})
+        if name == "integrations/plex/connection": return route.fulfill(status=404, json={})
         if name == "setup":
             if state["legacy"]: return route.fulfill(status=404, json={})
             if state.get("fail_read"): return route.fulfill(status=500, json={})
