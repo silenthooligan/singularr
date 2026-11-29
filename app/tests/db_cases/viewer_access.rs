@@ -14,6 +14,154 @@ async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
     Ok(token)
 }
 
+async fn ask_show(face: &PgPool, cookie: &str, seasons: &[i32], episode: Option<i32>) -> i64 {
+    rs::insert_intent(
+        face,
+        cookie,
+        &rs::IntentWrite {
+            kind: "show",
+            tmdb_id: 1402,
+            seasons,
+            episode_number: episode,
+            episode_tmdb_id: episode.map(|n| i64::from(seasons[0] * 1000 + n)),
+            episode_tvdb_id: None,
+            title: Some("Example series"),
+            year: None,
+        },
+    )
+    .await
+    .unwrap();
+    rs::face_my_requests(face, cookie).await.unwrap()[0].id
+}
+
+async fn saved_gate(pool: &PgPool, id: i64) -> serde_json::Value {
+    sqlx::query_scalar("SELECT outcome -> 'gate' FROM request_intents WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn native_season_limit_survives_out_of_order_approval_retries_and_display_namesakes() {
+    let Some(t) = TestDb::new("native_seasons").await else {
+        return;
+    };
+    let (role, face) = face_role(&t).await;
+    for id in [17, 19] {
+        rs::set_portal_viewer(&t.pool, id, "Viewer", true)
+            .await
+            .unwrap();
+    }
+    let a = sign_viewer(&face, 17).await.unwrap();
+    let b = sign_viewer(&face, 19).await.unwrap();
+    let namesake = ask_show(&face, &b, &[6], Some(1)).await;
+    let failed = ask_show(&face, &a, &[7], Some(1)).await;
+    sqlx::query("UPDATE request_intents SET state = 'failed' WHERE id = $1")
+        .bind(failed)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let first = ask_show(&face, &a, &[3, 2, 1], None).await;
+    let following_episode = ask_show(&face, &a, &[2], Some(1)).await;
+    let above_limit = ask_show(&face, &a, &[3], Some(1)).await;
+    let later = ask_show(&face, &a, &[4], Some(1)).await;
+    // Older installations can have equal timestamps. The stable ID breaks the tie.
+    sqlx::query("UPDATE request_intents SET created_at = now() WHERE id = ANY($1)")
+        .bind(vec![first, following_episode, above_limit, later])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let journal = Journal::new();
+    let app = routes::router(state_with(
+        &t.pool,
+        journal.clone(),
+        &[("SINGULARR_REQUEST_MAX_SEASONS", "2")],
+    ));
+    let headers = [("x-auth-request-email", "owner@example.com")];
+    let over = format!("/api/v1/requests/intents/{above_limit}/episode/approve");
+    // The owner selects a later episode before the scheduled worker touches anything.
+    for _ in 0..2 {
+        let (status, _, _) = call(&app, "POST", &over, &headers, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let first_gate = saved_gate(&t.pool, first).await;
+    assert_eq!(first_gate["result"], "trim");
+    assert_eq!(first_gate["approved"], serde_json::json!([1, 2]));
+    let follow_gate = saved_gate(&t.pool, following_episode).await;
+    assert_eq!(follow_gate["result"], "approve");
+    assert_eq!(follow_gate["held"], serde_json::json!([1, 2]));
+    assert_eq!(saved_gate(&t.pool, above_limit).await["result"], "decline");
+    let remaining = rs::new_intents(&t.pool, 20).await.unwrap();
+    assert_eq!(
+        remaining.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![namesake, later]
+    );
+    let approved = format!("/api/v1/requests/intents/{following_episode}/episode/approve");
+    assert_eq!(
+        call(&app, "POST", &approved, &headers, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        singularr::requests::intents::process_new(&t.pool, &journal, &request_rules())
+            .await
+            .unwrap(),
+        2
+    );
+    let last = saved_gate(&t.pool, later).await;
+    assert_eq!(last["result"], "decline");
+    assert_eq!(last["held"], serde_json::json!([1, 2]));
+    assert_eq!(
+        saved_gate(&t.pool, namesake).await["held"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        singularr::requests::intents::process_new(&t.pool, &journal, &request_rules())
+            .await
+            .unwrap(),
+        0
+    );
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn native_season_slots_follow_the_plex_identity_across_a_connector_change() {
+    let Some(t) = TestDb::new("native_slots").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let id = 1_000_007;
+    rs::set_portal_viewer(&t.pool, id, "Viewer", true)
+        .await
+        .unwrap();
+    let cookie = sign_viewer(&face, id).await.unwrap();
+    let earlier = ask_show(&face, &cookie, &[1], None).await;
+    sqlx::query("DELETE FROM seerr_users WHERE plex_id = $1")
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let episode = ask_show(&face, &cookie, &[1], Some(2)).await;
+    let seasons = ask_show(&face, &cookie, &[2, 3], None).await;
+    singularr::requests::intents::process_new(&t.pool, &Journal::new(), &request_rules())
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_gate(&t.pool, earlier).await["approved"],
+        serde_json::json!([1])
+    );
+    assert_eq!(
+        saved_gate(&t.pool, episode).await["approved"],
+        serde_json::json!([1])
+    );
+    let gate = saved_gate(&t.pool, seasons).await;
+    assert_eq!(gate["held"], serde_json::json!([1]));
+    assert_eq!(gate["approved"], serde_json::json!([2]));
+    assert_eq!(gate["declined"], serde_json::json!([3]));
+    drop_role(t, &role, face).await;
+}
+
 #[tokio::test]
 async fn native_viewers_keep_separate_receipts_and_revoked_sessions_stay_ended() {
     let Some(t) = TestDb::new("nativeviewers").await else {

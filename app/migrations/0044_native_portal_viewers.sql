@@ -11,6 +11,8 @@ ALTER TABLE public.request_intents ALTER COLUMN seerr_user_id DROP NOT NULL;
 ALTER TABLE public.request_sessions ALTER COLUMN seerr_user_id DROP NOT NULL,
     ADD COLUMN viewer_generation bigint NOT NULL DEFAULT 0;
 CREATE INDEX request_sessions_account ON public.request_sessions (plex_account_id);
+CREATE INDEX request_intents_viewer_show_order ON public.request_intents (plex_account_id, tmdb_id, created_at, id)
+    WHERE kind = 'show' AND NOT is_4k;
 
 -- Keep one deterministic mapping even if a connected installation mirrors duplicates.
 CREATE VIEW public.request_viewer_access AS
@@ -93,7 +95,11 @@ BEGIN
     NEW.seerr_user_id := s.seerr_user_id;
     NEW.is_4k := false;
     NEW.state := 'new';
-    NEW.created_at := now();
+    -- The transaction and sequence may predate another intake waiting on this viewer.
+    -- Allocate receipt order after obtaining the lock so a later commit cannot jump ahead
+    -- of an already evaluated season reservation, even across a clock adjustment.
+    SELECT greatest(clock_timestamp(), max(created_at) + interval '1 microsecond') INTO NEW.created_at
+        FROM public.request_intents WHERE plex_account_id = s.plex_account_id;
     NEW.processed_at := NULL;
     NEW.outcome := NULL;
     RETURN NEW;

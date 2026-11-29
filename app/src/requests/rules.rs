@@ -192,6 +192,17 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// What the season gate makes of a request.
 pub fn season_gate(rules: &Rules, req: &RuleInput<'_>, others: &[RuleInput<'_>]) -> SeasonGate {
+    season_gate_with_held(rules, req, held_seasons(req, others), false)
+}
+
+/// Evaluate the same limit using a viewer's already identified seasons. A native episode
+/// may share a slot with another episode from that season.
+pub(super) fn season_gate_with_held(
+    rules: &Rules,
+    req: &RuleInput<'_>,
+    held: Vec<i32>,
+    individual_episode: bool,
+) -> SeasonGate {
     let mut asked = req.seasons.to_vec();
     asked.sort_unstable();
     asked.dedup();
@@ -217,7 +228,18 @@ pub fn season_gate(rules: &Rules, req: &RuleInput<'_>, others: &[RuleInput<'_>])
     if rules.is_owner(req.requested_by_id) {
         return not("exempt", "Owner account, exempt".to_string());
     }
-    let held = held_seasons(req, others);
+    if let [season] = asked.as_slice()
+        && individual_episode
+        && held.contains(season)
+    {
+        return SeasonGate {
+            held,
+            ..not(
+                "approve",
+                format!("Season {season} already counts toward the limit of {limit}"),
+            )
+        };
+    }
     let room = rules.max_seasons.saturating_sub(held.len());
     let approved: Vec<i32> = asked
         .iter()

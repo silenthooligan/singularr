@@ -167,8 +167,8 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<Option<RequestRow>, sqlx::Err
 }
 
 /// Every show request for one of these TMDB ids, on either site: what the season gate counts.
-pub async fn show_requests(
-    pool: &PgPool,
+pub async fn show_requests<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     tmdb_ids: &[i64],
 ) -> Result<Vec<StoredRequest>, sqlx::Error> {
     if tmdb_ids.is_empty() {
@@ -178,7 +178,7 @@ pub async fn show_requests(
     qb.push(" WHERE r.kind = 'show' AND r.tmdb_id = ANY(")
         .push_bind(tmdb_ids.to_vec())
         .push(")");
-    qb.build_query_as::<StoredRequest>().fetch_all(pool).await
+    qb.build_query_as::<StoredRequest>().fetch_all(db).await
 }
 
 /// The other requests for one title, newest first.
@@ -664,6 +664,51 @@ pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>
     qb.push(" WHERE state = 'new' ORDER BY id LIMIT ")
         .push_bind(limit);
     qb.build_query_as::<RequestIntent>().fetch_all(pool).await
+}
+
+/// Settle a viewer's outstanding receipts for this show through the selected one. Both
+/// scheduled intake and an immediate owner approval take the same lock as portal inserts.
+pub(super) async fn pending_show_through(
+    conn: &mut PgConnection,
+    intent: &RequestIntent,
+) -> Result<Vec<RequestIntent>, sqlx::Error> {
+    sqlx::query("SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id = $1")
+        .bind(intent.id)
+        .execute(&mut *conn)
+        .await?;
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE state = 'new' AND kind = 'show' AND NOT is_4k AND tmdb_id = ")
+        .push_bind(intent.tmdb_id)
+        .push(" AND plex_account_id = (SELECT plex_account_id FROM request_intents WHERE id = ")
+        .push_bind(intent.id)
+        .push(" AND state = 'new') AND (created_at, id) <= (")
+        .push_bind(intent.asked_at)
+        .push(", ")
+        .push_bind(intent.id)
+        .push(") ORDER BY created_at, id");
+    qb.build_query_as().fetch_all(conn).await
+}
+
+/// Only accepted seasons occupy a slot. A trimmed receipt contributes its approved subset.
+/// Account identity comes from the receipt, including when its connected mapping changed.
+pub(super) async fn held_portal_seasons(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT h.season FROM request_intents current
+         JOIN request_intents earlier USING (plex_account_id, tmdb_id)
+         CROSS JOIN LATERAL unnest(earlier.seasons) AS h(season)
+         WHERE current.id = $1 AND earlier.kind = 'show' AND NOT earlier.is_4k
+           AND (earlier.created_at, earlier.id) < (current.created_at, current.id)
+           AND earlier.state = 'shadow'
+           AND earlier.outcome -> 'gate' ->> 'result' IN ('approve', 'trim', 'exempt', 'not_gated')
+           AND (earlier.outcome -> 'gate' -> 'approved') @> to_jsonb(ARRAY[h.season])
+         ORDER BY h.season",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await
 }
 
 /// Record what was made of an intent. Only an intent still `new` is changed; returns whether

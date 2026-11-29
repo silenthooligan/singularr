@@ -8,11 +8,11 @@
 //! would be sent always says `is4k: false`.
 
 use super::model::RequestIntent;
-use super::rules::{RuleInput, Rules, season_gate};
+use super::rules::{RuleInput, Rules, season_gate, season_gate_with_held};
 use super::service::rule_input;
 use super::store;
 use crate::core::error::{AppError, AppResult};
-use crate::core::journal::{Journal, event};
+use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::model::{Page, Paging};
 use crate::core::runtime::{self, RunNow};
 use serde_json::{Value, json};
@@ -30,9 +30,14 @@ pub const CHANNEL: &str = "request_intents";
 pub const STATES: [&str; 3] = ["new", "shadow", "failed"];
 
 /// What the full process makes of one intent: the season gate, and what it would send.
-/// `others` are the stored Seerr requests for the same show (the gate counts the seasons the
-/// requester already holds).
-pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput<'_>]) -> Value {
+/// Connected viewers use Seerr's request history. Native viewers use the seasons already
+/// accepted on earlier portal receipts for their Plex identity.
+fn shadow_outcome(
+    intent: &RequestIntent,
+    rules: &Rules,
+    others: &[RuleInput<'_>],
+    held: Vec<i32>,
+) -> Value {
     let input = RuleInput {
         // An intent has no Seerr id yet; a negative one never matches a stored request.
         seerr_id: -intent.id,
@@ -47,14 +52,11 @@ pub fn shadow_outcome(intent: &RequestIntent, rules: &Rules, others: &[RuleInput
         created_at: intent.asked_at,
         seasons: &intent.seasons,
     };
-    // A native Plex identity cannot hold another viewer's connected seasons through a
-    // matching display name. Only a linked identity can contribute Seerr history.
-    let history = if intent.seerr_user_id.is_some() {
-        others
+    let mut gate = if intent.seerr_user_id.is_some() {
+        season_gate(rules, &input, others)
     } else {
-        &[]
+        season_gate_with_held(rules, &input, held, intent.episode_number.is_some())
     };
-    let mut gate = season_gate(rules, &input, history);
     // A legacy or directly submitted season-zero row must never become a whole-season request.
     if intent.kind == "show" && intent.seasons.contains(&0) && intent.episode_number.is_none() {
         gate.result = "decline".into();
@@ -102,28 +104,52 @@ pub async fn process_new(
             return Ok(handled);
         }
         for intent in batch {
-            process_one(pool, journal, rules, &intent).await?;
-            handled += 1;
+            handled += process_one(pool, journal, rules, &intent).await?;
         }
     }
 }
 
-/// Evaluate the existing intake rules for exactly one intent. The owner can approve a new
-/// request immediately; this conditional write also serializes with the scheduled intake.
+/// Evaluate intake through this intent. Approving a later episode from the owner screen
+/// settles earlier reservations in the same order as the scheduled worker.
 pub(super) async fn process_one(
     pool: &PgPool,
     journal: &Journal,
     rules: &Rules,
     intent: &RequestIntent,
-) -> Result<(), sqlx::Error> {
-    let stored = if intent.kind == "show" && intent.seerr_user_id.is_some() {
-        store::show_requests(pool, &[intent.tmdb_id]).await?
+) -> Result<usize, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let pending = if intent.kind == "show" {
+        store::pending_show_through(tx.conn(), intent).await?
+    } else {
+        vec![intent.clone()]
+    };
+    let stored = if intent.kind == "show" && pending.iter().any(|i| i.seerr_user_id.is_some()) {
+        store::show_requests(tx.conn(), &[intent.tmdb_id]).await?
     } else {
         Vec::new()
     };
     let others: Vec<RuleInput<'_>> = stored.iter().map(|s| rule_input(&s.facts)).collect();
-    let outcome = shadow_outcome(intent, rules, &others);
-    let mut tx = journal.begin(pool).await?;
+    let mut handled = 0;
+    for queued in pending {
+        let held = if queued.kind == "show" && queued.seerr_user_id.is_none() && rules.season_gate {
+            store::held_portal_seasons(tx.conn(), queued.id).await?
+        } else {
+            Vec::new()
+        };
+        let outcome = shadow_outcome(&queued, rules, &others, held);
+        if record_outcome(&mut tx, &queued, outcome).await? {
+            handled += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok(handled)
+}
+
+async fn record_outcome(
+    tx: &mut JournalTx,
+    intent: &RequestIntent,
+    outcome: Value,
+) -> Result<bool, sqlx::Error> {
     if store::finish_intent(tx.conn(), intent.id, "shadow", &outcome).await? {
         tx.append_one(event(
             "request_intent_shadowed",
@@ -144,9 +170,9 @@ pub(super) async fn process_one(
             }),
         ))
         .await?;
+        return Ok(true);
     }
-    tx.commit().await?;
-    Ok(())
+    Ok(false)
 }
 
 /// The key of the intents' schedule in the job runtime.
@@ -352,14 +378,14 @@ mod tests {
         for number in [0, 1] {
             let mut single = intent("show", &[number], 7);
             single.episode_number = Some(2);
-            let result = shadow_outcome(&single, &rules(), &[]);
+            let result = shadow_outcome(&single, &rules(), &[], Vec::new());
             assert_ne!(result["gate"]["result"], "decline");
             assert_eq!(result["gate"]["approved"], json!([number]));
             assert_eq!(result["sent"], false);
             assert!(result["would_send"].is_null());
         }
         for scope in [vec![0], vec![0, 1]] {
-            let result = shadow_outcome(&intent("show", &scope, 1), &rules(), &[]);
+            let result = shadow_outcome(&intent("show", &scope, 1), &rules(), &[], Vec::new());
             assert_eq!(result["gate"]["result"], "decline");
             assert!(result["would_send"].is_null());
         }
@@ -367,7 +393,7 @@ mod tests {
 
     #[test]
     fn a_movie_would_go_out_as_the_requester_in_hd() {
-        let o = shadow_outcome(&intent("movie", &[], 7), &rules(), &[]);
+        let o = shadow_outcome(&intent("movie", &[], 7), &rules(), &[], Vec::new());
         assert_eq!(o["sent"], false);
         assert_eq!(o["gate"]["result"], "not_gated");
         let body = &o["would_send"]["body"];
@@ -400,7 +426,7 @@ mod tests {
             created_at: native.asked_at - chrono::Duration::days(1),
             seasons: &[1, 2],
         };
-        let outcome = shadow_outcome(&native, &rules(), &[namesake]);
+        let outcome = shadow_outcome(&native, &rules(), &[namesake], Vec::new());
         assert_eq!(outcome["owner"], false);
         assert_eq!(outcome["gate"]["result"], "approve");
         assert_eq!(outcome["gate"]["held"], json!([]));
@@ -409,11 +435,11 @@ mod tests {
 
     #[test]
     fn the_season_gate_trims_a_friend_and_spares_the_owner() {
-        let friend = shadow_outcome(&intent("show", &[1, 2, 3], 7), &rules(), &[]);
+        let friend = shadow_outcome(&intent("show", &[1, 2, 3], 7), &rules(), &[], Vec::new());
         assert_eq!(friend["gate"]["result"], "trim");
         assert_eq!(friend["would_send"]["body"]["seasons"], json!([1, 2]));
         assert_eq!(friend["owner"], false);
-        let owner = shadow_outcome(&intent("show", &[1, 2, 3], 1), &rules(), &[]);
+        let owner = shadow_outcome(&intent("show", &[1, 2, 3], 1), &rules(), &[], Vec::new());
         assert_eq!(owner["gate"]["result"], "exempt");
         assert_eq!(owner["would_send"]["body"]["seasons"], json!([1, 2, 3]));
         assert_eq!(owner["owner"], true);
@@ -432,7 +458,7 @@ mod tests {
             created_at: Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap(),
             seasons: &held,
         };
-        let full = shadow_outcome(&intent("show", &[3], 7), &rules(), &[earlier]);
+        let full = shadow_outcome(&intent("show", &[3], 7), &rules(), &[earlier], Vec::new());
         assert_eq!(full["gate"]["result"], "decline");
         assert!(full["would_send"].is_null(), "nothing would be sent");
     }
