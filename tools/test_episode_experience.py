@@ -1,0 +1,221 @@
+"""Owner Requests and Activity, exercised through the shipped web pages."""
+import os
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+from test_management_paths import QuietFiles
+
+
+def run_case(browser, base, width):
+    page = browser.new_page(viewport={"width": width, "height": 840}, reduced_motion="reduce")
+    errors, writes = [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    state = {"state": "requested", "bad": False, "candidate": False, "verify": False, "fail": False, "can_approve": False, "identity_error": False}
+    def api(route):
+        request = route.request
+        url = urlsplit(request.url)
+        name = url.path.removeprefix("/api/v1/")
+        if name == "requests/intents":
+            q = parse_qs(url.query)
+            assert q["scope"] == ["episode"]
+            number = int(q["page"][0])
+            ident, title = (4, "Signal Coast") if number == 1 else (8, "Harbor Line")
+            return route.fulfill(json={"page": number, "total": 2, "per_page": 100, "items": [{
+                "id": ident, "kind": "show", "tmdb_id": 42, "title": title, "seasons": [1], "episode_number": 8,
+                "asked_at": "2026-01-03T10:00:00Z", "requested_by": "Taylor", "episodeState": state["state"]}]})
+        if name.startswith("requests/intents/4/episode"):
+            if request.method == "POST":
+                action = name.rsplit("/", 1)[1]
+                writes.append(action)
+                if state["bad"]:
+                    state["bad"] = False
+                    return route.fulfill(content_type="text/html", body="Session expired")
+                if state["fail"]:
+                    state["fail"] = False
+                    return route.fulfill(status=409, json={"detail": "Changed"})
+                if action == "import":
+                    assert state["state"] == "approved" and request.post_data_json == {"downloadId": "db-selected", "selection": "a" * 64}
+                    if state.pop("recorded_failure", False):
+                        return route.fulfill(json={"intentId":4,"tmdbId":42,"title":"Signal Coast","season":1,"episode":8,
+                            "state":"approved","actId":21,"actStatus":"failed","candidates":[],
+                            "allowed":{"approve":False,"verify":True,"import":False},"issue":"The import failed. Review the action."})
+                    state["state"] = "importing"
+                if action == "approve":
+                    assert request.post_data is None and state["state"] == "requested"
+                    state["state"] = "approved"
+                if action == "verify":
+                    assert request.post_data is None
+                    if state["verify"]:
+                        state["state"] = "available"
+            return route.fulfill(json={"intentId": 64 if state["identity_error"] else 4, "tmdbId": 42, "title": "Signal Coast", "season": 1,
+                "episode": 8, "state": state["state"], "actId": 23 if state["state"] in ("importing", "awaitingPlex", "available") else None,
+                "allowed": {"approve": state["state"] == "requested" and state["can_approve"], "import": state["state"] == "approved",
+                            "verify": state["state"] != "requested"},
+                "candidates": [{"name": "Signal Coast S01E08 HD", "downloadId": "db-selected", "selection": "a" * 64}] if state["candidate"] else []})
+        replies = {
+            "whoami": {"kind": "owner", "name": "Owner", "grants": []},
+            "workspace": {"name": "Workspace", "user": {}, "integrations": [], "libraries": [], "server": {}},
+            "requests": {"requests": [{"id":"movie-request", "title":{"id":"movie-9","kind":"movie","title":"Signal Movie"},
+                "status":"requested","what":{"type":"movie"},"at":"2026-01-02T10:00:00Z"}],"people":[]},
+            "activity/queue": {"queue": []}, "activity/history": {"history": []}, "activity/wanted": {"wanted": []},
+            "people": {"people": []}, "processing": {"runs": [], "flows": [], "services": [], "counts": {}},
+        }
+        return route.fulfill(status=200 if name in replies else 404, json=replies.get(name, {}))
+    page.route("**/api/v1/**", api)
+    page.goto(base + "/requests#kind=show")
+    title = page.get_by_role("link", name="Signal Coast", exact=True)
+    expect(title).to_be_visible()
+    expect(page.get_by_text("Signal Movie", exact=True)).to_have_count(0)
+    page.get_by_role("button", name="Load older episode requests").click()
+    expect(page.get_by_role("link", name="Harbor Line")).to_be_visible()
+    search = page.get_by_role("searchbox", name="Filter requests")
+    search.fill("S01E08 Taylor Coast")
+    expect(title).to_be_visible()
+    expect(page.get_by_role("link", name="Harbor Line")).to_have_count(0)
+    title.press("Enter")
+    drawer = page.get_by_role("dialog", name="Episode request")
+    def act(name):
+        return drawer.get_by_role("button", name=name, exact=True)
+    expect(drawer).to_contain_text("S01E08")
+    expect(drawer.get_by_role("link", name="Open show")).to_have_attribute("href", "/title?id=show-42")
+    expect(drawer).to_contain_text("Intake review required")
+    expect(act("Approve episode")).to_have_count(0)
+    state["can_approve"] = True
+    state["identity_error"] = True
+    act("Refresh request").click()
+    expect(drawer.get_by_role("alert")).to_contain_text("Could not read")
+    state["identity_error"] = False
+    act("Reload request").click()
+    state["bad"] = True
+    act("Approve episode").press("Enter")
+    expect(drawer.get_by_role("alert")).to_contain_text("did not confirm")
+    expect(act("Approve episode")).to_have_count(0)
+    act("Reload request").press("Enter")
+    act("Approve episode").press("Enter")
+    expect(drawer).to_contain_text("No eligible download")
+    expect(act("Import episode")).to_have_count(0)
+    state["candidate"] = True
+    act("Refresh request").click()
+    select = drawer.get_by_label("Matching download")
+    expect(act("Import episode")).to_be_disabled()
+    select.select_option(label="Signal Coast S01E08 HD")
+    act("Import episode").press("Enter")
+    confirm = page.get_by_role("dialog", name="Import this episode?")
+    expect(confirm).to_contain_text("Signal Coast S01E08 HD")
+    confirm.get_by_role("button", name="Cancel").press("Enter")
+    assert "import" not in writes
+    state["fail"] = True
+    act("Import episode").press("Enter")
+    page.get_by_role("button", name="Confirm import").press("Enter")
+    expect(drawer.get_by_role("alert")).to_contain_text("changed")
+    act("Reload request").click()
+    state["recorded_failure"] = True
+    select.select_option(label="Signal Coast S01E08 HD")
+    act("Import episode").click()
+    page.get_by_role("button", name="Confirm import").click()
+    expect(drawer.get_by_role("status")).to_have_text("The recorded import failed.")
+    expect(drawer).to_contain_text("Review the action")
+    act("Refresh request").click()
+    select.select_option(label="Signal Coast S01E08 HD")
+    act("Import episode").click()
+    page.get_by_role("button", name="Confirm import").click()
+    expect(drawer).to_contain_text("Import in progress")
+    expect(drawer.get_by_text("Available in Plex", exact=True)).to_have_count(0)
+    state["state"] = "awaitingPlex"
+    act("Refresh request").click()
+    expect(drawer.get_by_text("Awaiting Plex", exact=True)).to_be_visible()
+    act("Check Plex availability").press("Enter")
+    expect(drawer.get_by_role("status")).to_have_text("Plex availability has not been confirmed.")
+    state["verify"] = True
+    act("Check Plex availability").press("Enter")
+    expect(drawer.get_by_text("Available in Plex", exact=True)).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(drawer).to_have_count(0)
+    expect(title).to_be_focused()
+    assert writes == ["approve","approve","import","import","import","verify","verify"]
+    expect(page.locator(".mq-head-meta").first).to_contain_text("2 pending requests")
+    page.goto(base + "/requests#kind=movie")
+    expect(page.get_by_text("Signal Movie", exact=True)).to_be_visible()
+    expect(title).to_have_count(0)
+    page.goto(base + "/activity#kind=show")
+    panel = page.locator("[data-episode-activity]")
+    expect(panel.get_by_role("link", name="Signal Coast")).to_be_visible()
+    expect(panel).to_contain_text("S01E08")
+    expect(panel).to_contain_text("Available in Plex")
+    page.get_by_role("searchbox", name="Filter", exact=True).fill("other show")
+    expect(panel.get_by_role("link", name="Signal Coast")).to_have_count(0)
+    page.get_by_role("searchbox", name="Filter", exact=True).fill("")
+    panel.get_by_role("link", name="Signal Coast").press("Enter")
+    expect(page.get_by_role("dialog", name="Episode request")).to_contain_text("Available in Plex")
+    page.goto(base + "/activity#kind=show")
+    expect(panel).to_contain_text("Available in Plex")
+    state["state"] = "awaitingPlex"
+    panel.get_by_role("button", name="Refresh episode requests").click()
+    expect(panel).to_contain_text("Awaiting Plex")
+    page.goto(base + "/activity#kind=movie")
+    expect(panel).to_be_hidden()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    # Opening a terminal receipt must keep its list badge after the detail refresh.
+    state["state"] = "declined"
+    page.goto(base + "/requests#kind=show")
+    row = page.get_by_role("row").filter(has=title)
+    expect(row).to_contain_text("Outside request rules")
+    title.click()
+    expect(drawer).to_contain_text("Outside request rules")
+    page.keyboard.press("Escape")
+    expect(row).to_contain_text("Outside request rules")
+    assert not errors, errors
+    page.close()
+
+
+def check_native_viewer(browser, base, width, rendered):
+    page = browser.new_page(viewport={"width": width, "height": 840})
+    project = Path(__file__).resolve().parents[1]
+    native = project / "app" / "src" / "face"
+    css = (native / "tokens.css").read_text(encoding="utf-8") + (native / "requests.css").read_text(encoding="utf-8")
+    page.route("**/assets/requests.css", lambda r: r.fulfill(content_type="text/css", body=css))
+    page.route("**/viewer-receipts", lambda r: r.fulfill(content_type="text/html", body=rendered.read_text(encoding="utf-8")))
+    page.goto(base + "/viewer-receipts")
+    expect(page.get_by_role("heading", name="My requests")).to_be_visible()
+    receipts = page.get_by_role("list", name="Requests, newest first")
+    expect(receipts.get_by_text("Imported · Waiting for Plex", exact=True)).to_be_visible()
+    expect(receipts.get_by_text("Available in Plex", exact=True)).to_have_count(0)
+    link = receipts.get_by_role("link", name="View S01E08")
+    link.focus()
+    expect(link).to_be_focused()
+    expect(link).to_have_attribute("href", "/show/42/season/1#episode-8")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    picker = rendered.with_name("viewer-picker.html")
+    page.route("**/viewer-picker", lambda r: r.fulfill(content_type="text/html", body=picker.read_text(encoding="utf-8")))
+    page.goto(base + "/viewer-picker")
+    expect(page.locator("#episode-1")).to_contain_text("S01E01 status: Imported · Waiting for Plex")
+    expect(page.locator("#episode-1").get_by_role("button")).to_have_count(0)
+    neighbor = page.get_by_role("button", name="Request S01E03")
+    neighbor.focus()
+    expect(neighbor).to_be_focused()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.close()
+
+
+if __name__ == "__main__":
+    web = Path(__file__).resolve().parents[1] / "web"
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+                for width in (390, 1440):
+                    run_case(browser, f"http://127.0.0.1:{server.server_port}", width)
+                    rendered = os.environ.get("SINGULARR_REVIEW_HTML")
+                    if rendered:
+                        check_native_viewer(browser, f"http://127.0.0.1:{server.server_port}", width,
+                                            Path(rendered) / "viewer-episodes.html")
+                    print(f"{width}px owner episode intake, import and availability passed", flush=True)
+                browser.close()
+        finally:
+            server.shutdown()

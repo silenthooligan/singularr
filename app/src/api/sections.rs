@@ -43,7 +43,14 @@ async fn request_intents(
     ApiQuery(q): ApiQuery<IntentQuery>,
 ) -> ApiResult<Page<RequestIntent>> {
     Ok(Json(
-        crate::requests::intents::list(&state.pool, q.state.as_deref(), q.page, q.per_page).await?,
+        crate::requests::intents::list_scoped(
+            &state.pool,
+            q.state.as_deref(),
+            q.scope.as_deref(),
+            q.page,
+            q.per_page,
+        )
+        .await?,
     ))
 }
 

@@ -283,6 +283,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi()
         .merge_from(singularr_platform::api::openapi())
         .merge_from(super::sections::openapi())
+        .merge_from(super::episode_requests::openapi())
         .merge_from(super::metadata::openapi())
         .merge_from(super::server::openapi())
         .merge_from(super::config::openapi())
@@ -349,6 +350,7 @@ pub fn router_with_plex_authority(
         // The caller, the journal and the keys: the platform's.
         .merge(singularr_platform::api::router())
         .merge(super::sections::router())
+        .merge(super::episode_requests::router())
         .merge(super::metadata::router())
         .merge(super::server::router())
         .merge(super::config::router())

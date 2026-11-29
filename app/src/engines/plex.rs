@@ -14,8 +14,8 @@
 //! a rating key is left out.
 
 use super::{
-    Delivery, EngineError, ItemLink, ItemMedia, MediaServer, ServerAccount, ServerAlbum,
-    ServerArtist, ServerDevice, ServerIdentity, ServerImage, ServerItem, ServerPlay,
+    Delivery, EngineError, EpisodeIdentity, ItemLink, ItemMedia, MediaServer, ServerAccount,
+    ServerAlbum, ServerArtist, ServerDevice, ServerIdentity, ServerImage, ServerItem, ServerPlay,
     ServerPlayPage, ServerSection, ServerSession, ServerTrack, ServerVideo, height_word,
 };
 use crate::core::config::MediaServerConfig;
@@ -30,6 +30,8 @@ pub const KIND: &str = "plex";
 /// (`SINGULARR_PLEX_WEB_URL`).
 pub const WEB_APP: &str = "https://app.plex.tv/desktop";
 
+mod episode;
+
 /// The calls the adapter sends, the only GETs Plex is sent: the paths above, each with any
 /// query.
 pub fn calls() -> Calls {
@@ -42,6 +44,7 @@ pub fn calls() -> Calls {
         "/accounts",
         "/devices",
         "/library/metadata/{id}",
+        "/library/metadata/{id}/allLeaves",
         "/photo/:/transcode",
     ]
     .into_iter()
@@ -726,6 +729,9 @@ impl Plex {
 
 #[async_trait]
 impl MediaServer for Plex {
+    async fn holds_episode(&self, identity: EpisodeIdentity) -> Result<bool, EngineError> {
+        self.available_episode(identity).await
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -911,6 +917,388 @@ mod tests {
     fn fixture(name: &str) -> String {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    #[tokio::test]
+    async fn only_accessible_parts_of_the_exact_episode_prove_availability() {
+        use serde_json::json;
+        let target = json!({"type":"episode","ratingKey":"91","grandparentRatingKey":"90","parentIndex":1,"index":1});
+        let other = json!({"type":"episode","ratingKey":"92","grandparentRatingKey":"90","parentIndex":1,"index":2,"Guid":[{"id":"tmdb://81002"},{"id":"tvdb://91002"}]});
+        let other_show = json!({"type":"episode","ratingKey":"93","grandparentRatingKey":"99","parentIndex":1,"index":1});
+        let part =
+            json!({"exists":true,"accessible":1,"size":999,"key":"/library/parts/101/1/file.mkv"});
+        for (guid, leaves, parts, status, expected) in [
+            (
+                "tmdb://42",
+                json!([other, target, other_show]),
+                json!([part]),
+                200,
+                Some(true),
+            ),
+            (
+                "tmdb://42",
+                json!([other, other_show]),
+                json!([part]),
+                200,
+                Some(false),
+            ),
+            (
+                "tmdb://43",
+                json!([target]),
+                json!([part]),
+                200,
+                Some(false),
+            ),
+            (
+                "tmdb://42",
+                json!([target]),
+                json!([part,{"exists":true,"accessible":false}]),
+                200,
+                Some(false),
+            ),
+            ("tmdb://42", json!([target]), json!([]), 200, Some(false)),
+            (
+                "tmdb://42",
+                json!([target]),
+                json!([{"size":99,"key":"/library/parts/101/1/file.mkv"}]),
+                200,
+                None,
+            ),
+            ("tmdb://42", json!([target]), json!([part]), 401, None),
+        ] {
+            let recorded = Recorded::new();
+            let mut checked = target.clone();
+            checked["Media"] = json!([{"Part":parts}]);
+            checked["Guid"] = json!([{"id":"tvdb://91001"},{"id":"tmdb://81001"}]);
+            for (path, code, body) in [
+                (
+                    "/library/sections",
+                    200,
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    200,
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":[{"id":guid}]}]}),
+                ),
+                (
+                    "/library/metadata/90/allLeaves",
+                    200,
+                    json!({"Metadata":leaves}),
+                ),
+                (
+                    "/library/metadata/91?checkFileAvailability=1",
+                    status,
+                    json!({"Metadata":[checked]}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    code,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            let identity = EpisodeIdentity {
+                tmdb_id: 42,
+                season: 1,
+                episode: 1,
+                tmdb_episode_id: Some(81001),
+                tvdb_episode_id: Some(91001),
+            };
+            let held = plex(recorded.clone()).holds_episode(identity).await;
+            assert_eq!(held.ok(), expected);
+            if expected == Some(true) {
+                let adapter = plex(recorded.clone());
+                // Same show and ordinals under an alternate ordering, with one conflicting
+                // canonical episode id, cannot satisfy the request.
+                assert!(
+                    !adapter
+                        .holds_episode(EpisodeIdentity {
+                            tvdb_episode_id: Some(91002),
+                            ..identity
+                        })
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !adapter
+                        .holds_episode(EpisodeIdentity {
+                            tmdb_episode_id: Some(81002),
+                            ..identity
+                        })
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    adapter
+                        .holds_episode(EpisodeIdentity {
+                            tvdb_episode_id: None,
+                            ..identity
+                        })
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    adapter
+                        .holds_episode(EpisodeIdentity {
+                            tmdb_episode_id: None,
+                            ..identity
+                        })
+                        .await
+                        .unwrap()
+                );
+                checked["Guid"] = json!([{"id":"plex://episode/local"}]);
+                recorded.answer_once(
+                    Method::Get,
+                    "/library/metadata/91?checkFileAvailability=1&includeGuids=1",
+                    200,
+                    &json!({"MediaContainer":{"Metadata":[checked]}}).to_string(),
+                    &[],
+                );
+                assert!(
+                    adapter.holds_episode(identity).await.is_err(),
+                    "missing canonical evidence is unconfirmed"
+                );
+            }
+            assert!(
+                recorded
+                    .urls_seen()
+                    .iter()
+                    .all(|url| !url.contains("/metadata/92") && !url.contains("/metadata/93"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_episode_under_an_alternate_native_order_requires_current_detail_and_media() {
+        use serde_json::json;
+        let identity = EpisodeIdentity {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            tmdb_episode_id: Some(81001),
+            tvdb_episode_id: Some(91001),
+        };
+        let alternate = json!({"type":"episode","ratingKey":"93","grandparentRatingKey":"90","parentIndex":3,"index":7,"Guid":[{"id":"tvdb://91001"}]});
+        let neighbor = json!({"type":"episode","ratingKey":"91","grandparentRatingKey":"90","parentIndex":1,"index":1,"Guid":[{"id":"tvdb://91002"}]});
+        let other_show = json!({"type":"episode","ratingKey":"92","grandparentRatingKey":"99","parentIndex":3,"index":7,"Guid":[{"id":"tvdb://91001"}]});
+        let mut checked = alternate.clone();
+        checked["Guid"] = json!([{"id":"tmdb://81001"},{"id":"tvdb://91001"}]);
+        checked["Media"] = json!([{"Part":[{"exists":true,"accessible":true,"size":999,"key":"/library/parts/81/file.mkv"}]}]);
+        for (field, value, expected) in [
+            ("index", json!(7), Some(true)),
+            ("parentIndex", json!(1), None),
+            ("grandparentRatingKey", json!("99"), None),
+            ("ratingKey", json!("92"), None),
+            (
+                "Guid",
+                json!([{"id":"tmdb://81001"},{"id":"tvdb://91002"}]),
+                None,
+            ),
+            (
+                "Media",
+                json!([{"Part":[{"exists":false,"accessible":false}]}]),
+                Some(false),
+            ),
+        ] {
+            let recorded = Recorded::new();
+            let mut detail = checked.clone();
+            detail[field] = value;
+            for (path, body) in [
+                (
+                    "/library/sections",
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":[{"id":"tmdb://42"}]}]}),
+                ),
+                (
+                    "/library/metadata/90/allLeaves?includeGuids=1",
+                    json!({"Metadata":[neighbor,other_show,alternate]}),
+                ),
+                (
+                    "/library/metadata/93?checkFileAvailability=1&includeGuids=1",
+                    json!({"Metadata":[detail]}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    200,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            assert_eq!(
+                plex(recorded.clone()).holds_episode(identity).await.ok(),
+                expected,
+                "{field}"
+            );
+            assert!(
+                recorded
+                    .urls_seen()
+                    .iter()
+                    .all(|u| !u.contains("/metadata/91?") && !u.contains("/metadata/92?"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_unidentified_leaves_in_a_bounded_number_of_native_detail_reads() {
+        use serde_json::json;
+        let wanted = EpisodeIdentity {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            tmdb_episode_id: None,
+            tvdb_episode_id: Some(91001),
+        };
+        for (count, matching, expected, reads) in [
+            (4, 2, Some(true), 2),
+            (4, 0, Some(false), 4),
+            (12, 12, None, 8),
+            (12, 1, Some(true), 1),
+        ] {
+            let recorded = Recorded::new();
+            let mut leaves = Vec::new();
+            // The requested ordinal has the last key; it must be checked before other unknown ordinals.
+            for index in 1..=count {
+                let key = if index == 1 { 999 } else { 100 + index };
+                let leaf = json!({"type":"episode","ratingKey":key.to_string(),"grandparentRatingKey":"90","parentIndex":if index==1 {1} else {3},"index":index});
+                leaves.push(leaf.clone());
+                let mut detail = leaf;
+                detail["Guid"] = json!([{"id":format!("tvdb://{}",if index==matching {91001} else {92000+index})}]);
+                detail["Media"] = json!([{"Part":[{"exists":true,"accessible":true,"size":99,"key":"/library/parts/81/file.mkv"}]}]);
+                recorded.answer(
+                    Method::Get,
+                    &format!("/library/metadata/{key}?checkFileAvailability=1&includeGuids=1"),
+                    200,
+                    &json!({"MediaContainer":{"Metadata":[detail]}}).to_string(),
+                );
+            }
+            for (path, body) in [
+                (
+                    "/library/sections",
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":[{"id":"tmdb://42"}]}]}),
+                ),
+                (
+                    "/library/metadata/90/allLeaves?includeGuids=1",
+                    json!({"Metadata":leaves}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    200,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            let held = plex(recorded.clone()).holds_episode(wanted).await;
+            assert_eq!(held.ok(), expected, "match at {matching} of {count}");
+            let urls = recorded.urls_seen();
+            let details: Vec<_> = urls
+                .iter()
+                .filter(|u| u.contains("checkFileAvailability=1"))
+                .collect();
+            assert_eq!(details.len(), reads);
+            assert!(
+                details[0].contains("/999?"),
+                "requested native ordinal checked first"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unidentifiable_show_keeps_a_missing_show_inconclusive() {
+        use serde_json::json;
+        let identity = EpisodeIdentity {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            tmdb_episode_id: Some(81001),
+            tvdb_episode_id: None,
+        };
+        for (guids, expected) in [
+            (json!([{"id":"tmdb://43"}]), Some(false)),
+            (json!([]), None),
+            (json!([{"id":"tvdb://42"}]), None),
+            (json!([{"id":"tmdb://0"}]), None),
+            (json!([{"id":"tmdb://42"},{"id":"tmdb://43"}]), None),
+        ] {
+            let recorded = Recorded::new();
+            for (path, body) in [
+                (
+                    "/library/sections",
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":guids}]}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    200,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            let held = plex(recorded.clone()).holds_episode(identity).await;
+            assert_eq!(held.ok(), expected);
+            assert_eq!(recorded.urls_seen().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_library_with_an_unidentified_show_preserves_a_missing_copy() {
+        use serde_json::json;
+        let recorded = Recorded::new();
+        for (path, body) in [
+            (
+                "/library/sections",
+                json!({"Directory":[{"key":"2","type":"show"},{"key":"3","type":"show"}]}),
+            ),
+            (
+                "/library/sections/2/all",
+                json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":[{"id":"tmdb://42"}]}]}),
+            ),
+            ("/library/metadata/90/allLeaves", json!({"size":0})),
+            (
+                "/library/sections/3/all",
+                json!({"Metadata":[{"type":"show","ratingKey":"100"}]}),
+            ),
+        ] {
+            recorded.answer(
+                Method::Get,
+                path,
+                200,
+                &json!({"MediaContainer":body}).to_string(),
+            );
+        }
+        let identity = EpisodeIdentity {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            tmdb_episode_id: Some(81001),
+            tvdb_episode_id: None,
+        };
+        assert!(
+            plex(recorded.clone())
+                .holds_episode(identity)
+                .await
+                .is_err()
+        );
+        assert!(
+            !recorded
+                .urls_seen()
+                .iter()
+                .any(|u| u.contains("/metadata/100"))
+        );
     }
 
     /// The adapter over recorded answers, held to the calls it declares.

@@ -74,7 +74,7 @@ pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: 
         engines,
         sync,
     );
-    let acts = crate::acquire::acts::with(acts, engines, sync);
+    let acts = crate::acquire::acts::with(acts, pool, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, engines, sync);
     let acts = crate::processing::handback::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)

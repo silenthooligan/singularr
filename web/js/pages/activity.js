@@ -213,8 +213,35 @@
           <div class="mq-head-actions">${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
-        <div id="view"></div></div>`);
+        <div id="view"></div><section class="ep-activity" data-episode-activity hidden></section></div>`);
       const view = $('#view', root);
+      const episodePanel = $('[data-episode-activity]', root);
+      let episodeTable = null, episodeInbox = null;
+      if (MQ.episodes.enabled()) episodeInbox = MQ.episodes.list(updateEpisodes);
+      function updateEpisodes() {
+        if (!episodeTable) return;
+        const words = MQ.hash.get('q', '').toLowerCase().split(/\s+/).filter(Boolean);
+        episodeTable.update([...episodeInbox.rows.values()].filter(r =>
+          words.every(w => (r.title.title + ' ' + r.code + ' ' + MQ.episodes.label(r.status)).toLowerCase().includes(w))));
+        episodeInbox.controls($('[data-episode-pages]', episodePanel));
+      }
+      function showEpisodes(tab, kind) {
+        episodePanel.hidden = !episodeInbox || tab !== 'queue' || kind === 'movie';
+        if (episodePanel.hidden) return;
+        if (episodeTable) { updateEpisodes(); return; }
+        episodePanel.innerHTML = String(html`<div data-episode-table></div><div class="ep-pages" data-episode-pages></div>`);
+        const href = r => MQ.to('requests', null, {kind:'show', id:r.id});
+        episodeTable = MQ.table($('[data-episode-table]', episodePanel), {
+          id:'activity-episode-intents', title:'Viewer episode requests', rows:[], toolbar:'mini', pageSize:10, sort:{key:'at',dir:'desc'},
+          columns:[
+            {key:'title',label:'Show',always:true,m:'main',value:r=>r.title.title,render:r=>html`<a class="mq-link" href="${href(r)}">${r.title.title}</a>`},
+            {key:'episode',label:'Episode',m:'sub',value:r=>r.code},
+            {key:'status',label:'Status',m:'side',value:r=>MQ.episodes.label(r.status),render:r=>MQ.episodes.badge(r.status)},
+            {key:'at',label:'Requested',type:'rel',m:'hide'}
+          ], empty:{title:'No matching viewer episode requests',icon:'show'}
+        });
+        episodeInbox.more();
+      }
       const count = (n, one, many) => (n ? MQ.plural(n, one, many) : '');
 
       const SETS = {
@@ -343,6 +370,7 @@
       function draw(tab) {
         const set = SETS[tab];
         const kind = MQ.hash.get('kind', 'all');
+        showEpisodes(tab, kind);
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
         if (set.part && set.state !== 'ready') {
           draw.tables = null; draw.pick = null; draw.kind = kind;
@@ -370,6 +398,7 @@
           tables[k].el.dataset.kind = k;
         }
         const pick = () => {
+          if (!episodePanel.hidden) updateEpisodes();
           const chip = set.chips.find(c => c[0] === MQ.hash.get('state')) || set.chips.find(c => c[0] === set.dflt);
           const words = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
           const base = set.rows.filter(r => !words.length || words.every(w => set.search(r).toLowerCase().includes(w)));

@@ -293,6 +293,9 @@ async fn found(state: &AppState, id: i64) -> AppResult<Act> {
 /// and action.
 async fn settled_by(state: &AppState, caller: &Caller, id: i64) -> AppResult<Act> {
     let act = found(state, id).await?;
+    if crate::acquire::acts::is_episode_import(&act) {
+        caller.owner_only("Managing an episode request's import")?;
+    }
     let area = super::gates::area_of_act(&act.kind, &act.action);
     caller.may(Need::act(area, &act.integration, &act.action))?;
     Ok(act)
@@ -317,6 +320,9 @@ async fn acts_one(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Json<ActView>> {
     let act = found(&state, id).await?;
+    if crate::acquire::acts::is_episode_import(&act) {
+        caller.owner_only("Reading an episode request's import")?;
+    }
     caller.may(Need::read(super::gates::area_of_act(
         &act.kind,
         &act.action,
@@ -379,6 +385,15 @@ async fn acts_done(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
     let act = settled_by(&state, &caller, id).await?;
+    if crate::acquire::acts::is_episode_import(&act) {
+        let mut problem = Problem::new(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Native evidence required",
+        );
+        problem.detail = Some("Use the episode request to verify it in Plex. A manual confirmation cannot certify this import.".into());
+        return Ok(problem.with_act(id).into_response());
+    }
     // A manual success can release additional acts under the original principal.
     // Another principal can vouch for an external workflow only as its owner.
     if act.actor != caller.actor()

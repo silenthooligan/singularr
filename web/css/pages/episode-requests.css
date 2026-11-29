@@ -1,0 +1,22 @@
+@layer pages {
+  .ep-detail, .ep-import, .ep-stage, .ep-detail header { display: grid; gap: 8px; min-inline-size: 0; }
+  .ep-detail { gap: 20px; }
+  .ep-detail .mq-btn, .ep-detail .mq-link { justify-self: start; }
+  .ep-scope { color: var(--accent); font-family: var(--mono); font-weight: 650; }
+  .ep-detail h3 { font-size: var(--fs-xl); overflow-wrap: anywhere; }
+  .ep-detail header a { width: fit-content; }
+  .ep-stage { padding: 16px; background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r-lg); }
+  [data-episode-state] { width: fit-content; white-space: normal; font-weight: 600; }
+  [data-episode-state="available"] { color: var(--ok); }
+  [data-episode-state="requested"] { color: var(--warn); }
+  .ep-stage p, .ep-pages { color: var(--text-2); }
+  .ep-issue { border-inline-start: 2px solid var(--warn); padding-inline-start: 10px; }
+  .ep-import select { width: 100%; min-width: 0; }
+  .ep-actions, .ep-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .ep-pages { margin-block: 12px; }
+  .ep-pages[hidden], .ep-activity[hidden], .ep-pages:has(span:empty):not(:has(button)), [data-ep-note]:empty { display: none; }
+  .ep-activity { margin-block-start: 24px; }
+  @media (max-width: 720px) {
+    .ep-detail button, .ep-detail select, .ep-actions .mq-link { min-block-size: 44px; }
+  }
+}

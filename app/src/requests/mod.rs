@@ -12,6 +12,8 @@ pub mod rules;
 #[cfg(feature = "ssr")]
 pub mod discover;
 #[cfg(feature = "ssr")]
+pub mod fulfillment;
+#[cfg(feature = "ssr")]
 pub mod intents;
 #[cfg(feature = "ssr")]
 pub mod ratings;

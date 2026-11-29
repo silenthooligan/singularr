@@ -67,6 +67,8 @@ use tower::ServiceExt;
 
 const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
+#[path = "db_cases/episode_workflow.rs"]
+mod episode_workflow;
 const SONARR: &str = "http://192.0.2.61:8989";
 const QBIT: &str = "http://192.0.2.62:8080";
 const SEERR: &str = "http://192.0.2.62:5055";
@@ -323,6 +325,12 @@ async fn migrations_apply_and_the_database_reports_ready() {
     };
     assert!(db::pending_migrations(&t.pool).await.unwrap().is_empty());
     assert!((db::ready_check(t.pool.clone()))().await.is_ok());
+    let protected: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+         WHERE n.nspname='public' AND p.proname IN ('request_sessions_from_account','request_intents_from_session','reconfirm_requested_episode')
+           AND p.prosecdef AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)",
+    ).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(protected, 3);
     // Running them again changes nothing.
     db::migrate(&t.pool).await.unwrap();
     // Libraries come from the configuration and the engines, never from a seed.
@@ -7896,6 +7904,8 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     for table in [
         "setup_state",
         "plex_connection",
+        "episode_fulfillments",
+        "episode_fulfillment_facts",
         "copies",
         "titles",
         "api_keys",
@@ -8018,6 +8028,8 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
 
     // An intent: who it is for comes from the session. HD only.
     let w = rs::IntentWrite {
+        episode_tmdb_id: None,
+        episode_tvdb_id: None,
         kind: "show",
         tmdb_id: 1396,
         seasons: &[3, 4, 5],
@@ -8155,11 +8167,13 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     let marks = rs::face_episode_states(&face, &token, 876123, 1)
         .await
         .unwrap();
-    assert!(marks.contains(&(1, "available".into())) && marks.contains(&(2, "recorded".into())));
+    assert!(
+        marks.contains(&(1, "catalogOnly".into())) && marks.contains(&(2, "needsIdentity".into()))
+    );
     let other = rs::face_episode_states(&face, &stranger, 876123, 1)
         .await
         .unwrap();
-    assert_eq!(other, vec![(1, "available".into())]);
+    assert_eq!(other, vec![(1, "catalogOnly".into())]);
     for bad in [
         rs::IntentWrite {
             episode_number: Some(0),
@@ -8845,7 +8859,13 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
         r#"{"id":876123,"name":"Test Show","seasons":[{"season_number":1,"episode_count":2}]}"#,
     );
     recorded.answer(Method::Get, "https://api.themoviedb.org/3/tv/876123/season/1", 200,
-        r#"{"season_number":1,"episodes":[{"episode_number":1,"name":"Pilot"},{"episode_number":3,"name":"Follow-up"}]}"#);
+        r#"{"season_number":1,"episodes":[{"id":81,"episode_number":1,"name":"Pilot"},{"id":83,"episode_number":3,"name":"Follow-up"}]}"#);
+    recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/876123/season/1/episode/3/external_ids",
+        200,
+        r#"{"id":83,"tvdb_id":803}"#,
+    );
     let (status, _, page) = send("GET", "/show/876123", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(r#"href="/show/876123/season/1""#));
@@ -8885,16 +8905,17 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
         "POST",
         "/show/876123/request",
         Some(&session),
-        Some("seasons=1&episode=3"),
+        Some("seasons=1&episode=3&episode_id=83"),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(headers["location"], "/requests?asked=1");
-    let (_, _, receipt) = send("GET", "/requests?asked=1", Some(&session), None).await;
-    assert!(receipt.contains("S01E03"));
+    let location = headers["location"].to_str().unwrap();
+    assert_eq!(location, "/requests?asked=1&show=876123&season=1&episode=3");
+    let (_, _, receipt) = send("GET", location, Some(&session), None).await;
+    assert!(receipt.contains("S01E03") && receipt.contains("Track its progress here."));
     let (_, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
     assert!(
-        page.contains("Recorded")
+        page.contains("Awaiting approval")
             && !page.contains("Request S01E03")
             && page.contains("Request S01E01")
     );

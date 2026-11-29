@@ -85,39 +85,51 @@ pub async fn process_new(
             return Ok(handled);
         }
         for intent in batch {
-            let stored = if intent.kind == "show" {
-                store::show_requests(pool, &[intent.tmdb_id]).await?
-            } else {
-                Vec::new()
-            };
-            let others: Vec<RuleInput<'_>> = stored.iter().map(|s| rule_input(&s.facts)).collect();
-            let outcome = shadow_outcome(&intent, rules, &others);
-            let mut tx = journal.begin(pool).await?;
-            if store::finish_intent(tx.conn(), intent.id, "shadow", &outcome).await? {
-                tx.append_one(event(
-                    "request_intent_shadowed",
-                    "request_intent",
-                    intent.id,
-                    "requests:shadow",
-                    json!({
-                        "intent_id": intent.id,
-                        "site": intent.site,
-                        "requested_by": intent.requested_by,
-                        "kind": intent.kind,
-                        "tmdb_id": intent.tmdb_id,
-                        "title": intent.title,
-                        "seasons": intent.seasons,
-                        "episode_number": intent.episode_number,
-                        "gate": outcome["gate"]["result"],
-                        "would_send": outcome["would_send"],
-                    }),
-                ))
-                .await?;
-            }
-            tx.commit().await?;
+            process_one(pool, journal, rules, &intent).await?;
             handled += 1;
         }
     }
+}
+
+/// Evaluate the existing intake rules for exactly one intent. The owner can approve a new
+/// request immediately; this conditional write also serializes with the scheduled intake.
+pub(super) async fn process_one(
+    pool: &PgPool,
+    journal: &Journal,
+    rules: &Rules,
+    intent: &RequestIntent,
+) -> Result<(), sqlx::Error> {
+    let stored = if intent.kind == "show" {
+        store::show_requests(pool, &[intent.tmdb_id]).await?
+    } else {
+        Vec::new()
+    };
+    let others: Vec<RuleInput<'_>> = stored.iter().map(|s| rule_input(&s.facts)).collect();
+    let outcome = shadow_outcome(intent, rules, &others);
+    let mut tx = journal.begin(pool).await?;
+    if store::finish_intent(tx.conn(), intent.id, "shadow", &outcome).await? {
+        tx.append_one(event(
+            "request_intent_shadowed",
+            "request_intent",
+            intent.id,
+            "requests:shadow",
+            json!({
+                "intent_id": intent.id,
+                "site": intent.site,
+                "requested_by": intent.requested_by,
+                "kind": intent.kind,
+                "tmdb_id": intent.tmdb_id,
+                "title": intent.title,
+                "seasons": intent.seasons,
+                "episode_number": intent.episode_number,
+                "gate": outcome["gate"]["result"],
+                "would_send": outcome["would_send"],
+            }),
+        ))
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The key of the intents' schedule in the job runtime.
@@ -259,6 +271,19 @@ pub async fn list(
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
+    list_scoped(pool, state, None, page, per_page).await
+}
+
+pub async fn list_scoped(
+    pool: &PgPool,
+    state: Option<&str>,
+    scope: Option<&str>,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> AppResult<Page<RequestIntent>> {
+    if scope.is_some_and(|word| word != "episode") {
+        return Err(AppError::bad_request("Use episode for the intent scope."));
+    }
     let state = state.map(str::trim).filter(|s| !s.is_empty());
     if let Some(s) = state
         && !STATES.contains(&s)
@@ -268,7 +293,7 @@ pub async fn list(
         )));
     }
     let paging = Paging::new(page, per_page);
-    let (items, total) = store::list_intents(pool, state, paging).await?;
+    let (items, total) = store::list_intents(pool, state, scope.is_some(), paging).await?;
     Ok(Page::new(items, paging, total))
 }
 
@@ -288,6 +313,7 @@ mod tests {
     fn intent(kind: &str, seasons: &[i32], user: i64) -> RequestIntent {
         RequestIntent {
             id: 7,
+            episode_state: None,
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
             seerr_user_id: user,

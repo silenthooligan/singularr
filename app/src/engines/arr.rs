@@ -127,7 +127,17 @@ impl ArrClient {
 
     /// Every item of the queue as the manager writes it, page by page.
     async fn queue_raw(&self, unknown_flag: &str) -> Result<Vec<RawQueueItem>, EngineError> {
+        self.queue_pages(unknown_flag, false).await
+    }
+
+    async fn queue_pages(
+        &self,
+        unknown_flag: &str,
+        complete: bool,
+    ) -> Result<Vec<RawQueueItem>, EngineError> {
         let mut items = Vec::new();
+        let mut expected = None;
+        let mut seen = std::collections::HashSet::new();
         for page in 1..=QUEUE_MAX_PAGES {
             let raw: RawQueuePage = self
                 .get(
@@ -136,12 +146,40 @@ impl ArrClient {
                 )
                 .await?;
             let got = raw.records.len();
-            items.extend(raw.records);
-            if got == 0 || items.len() as i64 >= raw.total_records.unwrap_or(0) {
+            if complete && !raw.records.iter().all(|row| seen.insert(row.id)) {
                 break;
             }
+            items.extend(raw.records);
+            if complete {
+                let Some(total) = raw.total_records else {
+                    break;
+                };
+                if expected
+                    .replace(total)
+                    .is_some_and(|previous| previous != total)
+                    || total < items.len() as i64
+                {
+                    break;
+                }
+                if items.len() as i64 == total {
+                    return Ok(items);
+                }
+                if got == 0 {
+                    break;
+                }
+            } else if got == 0 || items.len() as i64 >= raw.total_records.unwrap_or(0) {
+                return Ok(items);
+            }
         }
-        Ok(items)
+        if complete {
+            Err(EngineError::Decode {
+                engine: self.engine.id.clone(),
+                what: "episode import queue",
+                message: "The queue changed or could not be read completely.".into(),
+            })
+        } else {
+            Ok(items)
+        }
     }
 
     async fn queue(&self, unknown_flag: &str) -> Result<Vec<QueueItem>, EngineError> {
@@ -219,6 +257,8 @@ impl ArrClient {
             .filter_map(|e| {
                 Some(ManagerEpisode {
                     id: e.id?,
+                    series_id: e.series_id,
+                    tvdb_id: e.tvdb_id,
                     season: e.season_number?,
                     number: e.episode_number?,
                     has_file: e.has_file,
@@ -231,6 +271,13 @@ impl ArrClient {
 
     /// What a manual import offers for one download, named by its id as the manager wrote it.
     async fn import_offer(&self, download_id: &str) -> Result<Vec<ImportFile>, EngineError> {
+        self.import_offer_for(download_id, None).await
+    }
+    async fn import_offer_for(
+        &self,
+        download_id: &str,
+        target: Option<&ManagerEpisode>,
+    ) -> Result<Vec<ImportFile>, EngineError> {
         let raw: Vec<RawImport> = self
             .get(
                 "manual import",
@@ -240,7 +287,26 @@ impl ArrClient {
                 ),
             )
             .await?;
-        Ok(raw.into_iter().filter_map(import_file).collect())
+        Ok(raw
+            .into_iter()
+            .filter_map(|raw| {
+                let conflicting = target.is_some_and(|target| {
+                    raw.episodes.iter().flatten().any(|e| {
+                        e.id == target.id
+                            && (e
+                                .episode_number
+                                .is_some_and(|number| number != target.number)
+                                || e.tvdb_id.is_some_and(|id| Some(id) != target.tvdb_id))
+                    })
+                });
+                let mut file = import_file(raw)?;
+                if conflicting {
+                    file.rejections
+                        .push("Conflicting episode identity on the import offer.".into());
+                }
+                Some(file)
+            })
+            .collect())
     }
 
     /// One act, in the form [`calls`] declares. The manager answers a change it takes with
@@ -722,6 +788,7 @@ struct RawStatusMessage {
 #[serde(rename_all = "camelCase")]
 struct RawQueueItem {
     id: i64,
+    episode_id: Option<i64>,
     movie_id: Option<i64>,
     series_id: Option<i64>,
     title: Option<String>,
@@ -771,6 +838,7 @@ struct RawHistoryPage {
 struct RawEpisode {
     id: Option<i64>,
     series_id: Option<i64>,
+    tvdb_id: Option<i64>,
     season_number: Option<i32>,
     episode_number: Option<i32>,
     title: Option<String>,
@@ -1774,6 +1842,16 @@ struct RawId {
     id: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportEpisode {
+    id: i64,
+    series_id: Option<i64>,
+    season_number: Option<i32>,
+    episode_number: Option<i32>,
+    tvdb_id: Option<i64>,
+}
+
 /// One file a manual import offers, as the manager writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1789,7 +1867,7 @@ struct RawImport {
     #[serde(default, deserialize_with = "lenient")]
     season_number: Option<i32>,
     #[serde(default, deserialize_with = "lenient")]
-    episodes: Option<Vec<RawId>>,
+    episodes: Option<Vec<ImportEpisode>>,
     #[serde(default)]
     quality: Option<Value>,
     #[serde(default)]
@@ -1807,17 +1885,25 @@ struct RawImport {
 }
 
 fn import_file(raw: RawImport) -> Option<ImportFile> {
+    let series = raw.series.as_ref().map(|s| s.id);
+    let episodes = raw.episodes.unwrap_or_default();
+    // A malformed multi-episode mapping must never be narrowed to one good id.
+    let episode_ids = if raw.movie.is_none()
+        && episodes.iter().all(|e| {
+            e.id > 0
+                && e.series_id.is_none_or(|id| Some(id) == series)
+                && e.season_number
+                    .is_none_or(|s| raw.season_number.is_none_or(|season| s == season))
+        }) {
+        episodes.into_iter().map(|e| e.id).collect()
+    } else {
+        Vec::new()
+    };
     Some(ImportFile {
         path: text(raw.path)?,
         size: raw.size.filter(|n| *n > 0),
         title_id: raw.movie.or(raw.series).map(|t| t.id).filter(|id| *id > 0),
-        episode_ids: raw
-            .episodes
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.id)
-            .filter(|id| *id > 0)
-            .collect(),
+        episode_ids,
         season: raw.season_number,
         quality: raw.quality.filter(Value::is_object),
         languages: raw
@@ -1839,6 +1925,8 @@ fn queue_entry(raw: RawQueueItem) -> Option<QueueEntry> {
     Some(QueueEntry {
         queue_id: raw.id,
         engine_title_id: raw.movie_id.or(raw.series_id).filter(|id| *id > 0),
+        episode_id: raw.episode_id,
+        status: text(raw.status),
         download_id: written.to_ascii_uppercase(),
         download_id_as_written: written,
         title: raw.title.unwrap_or_default(),
@@ -2252,6 +2340,46 @@ impl LibraryEngine for Sonarr {
 
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
         self.0.queue("includeUnknownSeriesItems").await
+    }
+
+    async fn series_for_tmdb(&self, tmdb_id: i64) -> Result<Vec<i64>, EngineError> {
+        let rows: Vec<RawSeries> = self.0.get("series", "/series").await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.tmdb_id == Some(tmdb_id))
+            .map(|row| row.id)
+            .collect())
+    }
+
+    async fn episode_import_offer(
+        &self,
+        download_id: &str,
+        episode: &ManagerEpisode,
+    ) -> Result<Vec<ImportFile>, EngineError> {
+        self.0.import_offer_for(download_id, Some(episode)).await
+    }
+
+    async fn episode_queue(&self) -> Result<Vec<QueueEntry>, EngineError> {
+        Ok(self
+            .0
+            .queue_pages("includeUnknownSeriesItems", true)
+            .await?
+            .into_iter()
+            .filter_map(queue_entry)
+            .collect())
+    }
+
+    async fn episode_import_history(
+        &self,
+        episode_id: i64,
+        download_id: &str,
+    ) -> Result<Vec<Value>, EngineError> {
+        #[derive(Deserialize)]
+        struct HistoryPage {
+            records: Vec<Value>,
+        }
+        let page: HistoryPage = self.0.get("episode import history", &format!("/history?page=1&pageSize=10&sortKey=date&sortDirection=descending&eventType=3&episodeId={episode_id}&downloadId={}",encode_component(download_id))).await?;
+        Ok(page.records)
     }
 
     async fn title_files(&self, engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError> {
@@ -3886,6 +4014,8 @@ mod tests {
             vec![
                 ManagerEpisode {
                     id: 16846,
+                    series_id: Some(513),
+                    tvdb_id: None,
                     season: 2,
                     number: 1,
                     has_file: false,
@@ -3894,6 +4024,8 @@ mod tests {
                 },
                 ManagerEpisode {
                     id: 16847,
+                    series_id: Some(513),
+                    tvdb_id: None,
                     season: 2,
                     number: 2,
                     has_file: true,

@@ -15,6 +15,8 @@ pub mod config;
 #[cfg(feature = "ssr")]
 pub mod connection;
 #[cfg(feature = "ssr")]
+pub mod episode_requests;
+#[cfg(feature = "ssr")]
 pub mod gates;
 #[cfg(feature = "ssr")]
 pub mod guides;

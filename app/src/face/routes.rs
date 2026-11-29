@@ -570,6 +570,68 @@ async fn season_metadata(
         .map(|r| season_record(tmdb, &r)))
 }
 
+// A posted episode number is meaningful only with the provider ID shown in the picker.
+// External IDs are looked up by the portal, never supplied by the viewer.
+async fn episode_provider_ids(
+    state: &FaceState,
+    series: i64,
+    season: i32,
+    episode: i32,
+    posted: Option<i64>,
+) -> Result<(i64, Option<i64>), (StatusCode, String)> {
+    let unavailable = || {
+        (
+            StatusCode::BAD_GATEWAY,
+            html::message(
+                None,
+                "Episode details unavailable",
+                "The episode could not be verified. Try again in a moment.",
+            ),
+        )
+    };
+    let changed = || {
+        (
+            StatusCode::CONFLICT,
+            html::public_page(
+                "Episode details changed",
+                &format!(
+                    r#"<h1>Episode details changed</h1><p>Choose the episode again to confirm its current listing.</p><a href="/show/{series}/season/{season}#episode-{episode}">Back to the episode</a>"#
+                ),
+            ),
+        )
+    };
+    let listed = season_metadata(state, series, season)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(changed)?;
+    let mut matches = listed.episodes.iter().filter(|e| e.number == episode);
+    let Some(item) = matches.next() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            html::message(
+                None,
+                "Invalid episode",
+                "That episode is not listed for this season.",
+            ),
+        ));
+    };
+    let id = item.tmdb_episode_id.ok_or_else(unavailable)?;
+    if matches.next().is_some() || posted != Some(id) {
+        return Err(changed());
+    }
+    let path = format!("/tv/{series}/season/{season}/episode/{episode}/external_ids");
+    let ids = state
+        .tmdb
+        .get_json(&path)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    if ids["id"].as_i64() != Some(id) {
+        return Err(changed());
+    }
+    Ok((id, ids["tvdb_id"].as_i64().filter(|n| *n > 0)))
+}
+
 async fn episode_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
@@ -702,6 +764,8 @@ async fn request_title(
     // Already here, or already asked for: say so, ask nothing.
     let marks = states(state, &[tmdb_id]).await;
     let mut seasons: Vec<i32> = Vec::new();
+    let mut provider_ids = None;
+    let mut reconfirm = false;
     if kind == TitleKind::Show {
         let listed: Vec<i32> = t.seasons.iter().map(|s| s.number).collect();
         let taken: HashMap<i32, String> =
@@ -715,11 +779,8 @@ async fn request_title(
             .filter_map(|(_, v)| v.trim().parse::<i32>().ok())
             .filter(|n| {
                 listed.contains(n)
-                    && match taken.get(n).map(String::as_str) {
-                        None | Some("partial") => true,
-                        Some("available") => episode_number.is_some(),
-                        _ => false,
-                    }
+                    && (episode_number.is_some()
+                        || matches!(taken.get(n).map(String::as_str), None | Some("partial")))
             })
             .collect();
         seasons.sort_unstable();
@@ -736,30 +797,38 @@ async fn request_title(
         }
         if let Some(episode) = episode_number {
             let season = seasons[0];
-            match season_metadata(state, tmdb_id, season).await {
-                Ok(Some(s)) if s.episodes.iter().any(|ep| ep.number == episode) => {}
-                Ok(_) => {
-                    return html_response(
-                        StatusCode::BAD_REQUEST,
-                        html::message(
-                            None,
-                            "Invalid episode",
-                            "That episode is not listed for this season.",
-                        ),
-                    );
-                }
-                Err(_) => {
-                    return html_response(
-                        StatusCode::BAD_GATEWAY,
-                        html::message(None, "Episodes unavailable", "Try again in a moment."),
-                    );
-                }
+            let mut submitted = pairs.iter().filter(|(key, _)| key == "episode_id");
+            let posted = submitted.next().and_then(|(_, id)| id.parse::<i64>().ok());
+            if submitted.next().is_some() {
+                return html_response(
+                    StatusCode::BAD_REQUEST,
+                    html::message(None, "Invalid episode", "Choose one episode."),
+                );
             }
+            provider_ids = match episode_provider_ids(state, tmdb_id, season, episode, posted).await
+            {
+                Ok(ids) => Some(ids),
+                Err((status, body)) => return html_response(status, body),
+            };
             match requests_store::face_episode_states(&state.pool, &token, tmdb_id, season).await {
-                Ok(rows) if rows.iter().any(|(n, _)| *n == episode) => {
-                    return see_other(&format!("/show/{tmdb_id}/season/{season}"), &[]);
-                }
-                Ok(_) => {}
+                Ok(rows) => match rows
+                    .iter()
+                    .find(|(n, _)| *n == episode)
+                    .map(|(_, stage)| stage.as_str())
+                {
+                    Some("needsIdentity") => reconfirm = true,
+                    Some("catalogOnly") => {}
+                    None if !matches!(
+                        taken.get(&season).map(String::as_str),
+                        Some("requested" | "processing")
+                    ) => {}
+                    _ => {
+                        return see_other(
+                            &format!("/show/{tmdb_id}/season/{season}#episode-{episode}"),
+                            &[],
+                        );
+                    }
+                },
                 Err(e) => return failed(e, "the episode availability could not be read"),
             }
         }
@@ -782,7 +851,7 @@ async fn request_title(
         .iter()
         .filter(|r| r.source == "intent" && r.asked_at > hour_ago)
         .count();
-    if recent >= REQUESTS_PER_HOUR {
+    if !reconfirm && recent >= REQUESTS_PER_HOUR {
         return title_page(
             state,
             headers,
@@ -793,6 +862,8 @@ async fn request_title(
         .await;
     }
     let write = requests_store::IntentWrite {
+        episode_tmdb_id: provider_ids.map(|(id, _)| id),
+        episode_tvdb_id: provider_ids.and_then(|(_, id)| id),
         kind: kind.as_str(),
         tmdb_id,
         seasons: &seasons,
@@ -811,7 +882,13 @@ async fn request_title(
         )
         .await;
     }
-    see_other("/requests?asked=1", &[])
+    let destination = match (seasons.as_slice(), episode_number) {
+        ([season], Some(episode)) => {
+            format!("/requests?asked=1&show={tmdb_id}&season={season}&episode={episode}")
+        }
+        _ => "/requests?asked=1".to_owned(),
+    };
+    see_other(&destination, &[])
 }
 
 async fn movie_request(
@@ -879,13 +956,32 @@ async fn my_requests(
         Ok(items) => items,
         Err(e) => return failed(e, "the person's requests could not be read"),
     };
-    // Just asked: say what, in the person's words, and that nothing is sent yet.
-    let asked = q
-        .contains_key("asked")
-        .then(|| match html::requested(&items) {
-            Some(words) => format!("{words}. Test run: nothing is sent."),
-            None => "Recorded. Test run: nothing is sent.".to_string(),
-        });
+    let asked = q.contains_key("asked").then(|| {
+        let episode = || {
+            Some((
+                q.get("show")?.parse::<i64>().ok()?,
+                q.get("season")?.parse::<i32>().ok()?,
+                q.get("episode")?.parse::<i32>().ok()?,
+            ))
+        };
+        if let Some((show, season, ep)) = episode() {
+            return items
+                .iter()
+                .find(|r| {
+                    r.source == "intent"
+                        && r.kind == "show"
+                        && r.tmdb_id == Some(show)
+                        && r.seasons == [season]
+                        && r.episode_number == Some(ep)
+                })
+                .and_then(|r| html::requested(std::slice::from_ref(r)))
+                .map(|text| format!("{text}. Track its progress here."))
+                .unwrap_or_else(|| "Your episode requests appear below.".to_string());
+        }
+        html::requested(&items)
+            .map(|words| format!("{words}. Test run: nothing is sent."))
+            .unwrap_or_else(|| "Recorded. Test run: nothing is sent.".to_string())
+    });
     let message = asked.as_deref();
     html_response(
         StatusCode::OK,

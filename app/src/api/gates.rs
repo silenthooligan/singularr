@@ -353,6 +353,10 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("get", "/requests/intents/{id}/episode"),
+    ("post", "/requests/intents/{id}/episode/approve"),
+    ("post", "/requests/intents/{id}/episode/import"),
+    ("post", "/requests/intents/{id}/episode/verify"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
@@ -499,7 +503,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
-        return caller.owner_only(if path == "/integrations/plex/connection" {
+        return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
+            "Episode request fulfillment"
+        } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
         } else if path == "/setup" {
             "Installation setup"
@@ -540,6 +546,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     if path == "/health" {
         return "**Grant:** none; no sign-in.".to_string();
+    }
+    if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Import also requires the manager's import access."
+            .into();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."

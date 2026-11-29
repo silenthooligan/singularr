@@ -250,10 +250,34 @@ pub struct FoundRelease {
     pub temporarily_rejected: bool,
 }
 
+/// A specific episode in the request's numbering and its provider identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EpisodeIdentity {
+    /// The show's TMDB id.
+    pub tmdb_id: i64,
+    pub season: i32,
+    pub episode: i32,
+    pub tmdb_episode_id: Option<i64>,
+    pub tvdb_episode_id: Option<i64>,
+}
+
+impl EpisodeIdentity {
+    pub fn valid(self) -> bool {
+        self.tmdb_id > 0
+            && self.season >= 0
+            && self.episode > 0
+            && (self.tmdb_episode_id.is_some() || self.tvdb_episode_id.is_some())
+            && self.tmdb_episode_id.is_none_or(|id| id > 0)
+            && self.tvdb_episode_id.is_none_or(|id| id > 0)
+    }
+}
+
 /// An episode as the manager numbers it, with its id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerEpisode {
     pub id: i64,
+    pub series_id: Option<i64>,
+    pub tvdb_id: Option<i64>,
     pub season: i32,
     pub number: i32,
     pub has_file: bool,
@@ -267,6 +291,8 @@ pub struct ManagerEpisode {
 pub struct QueueEntry {
     pub queue_id: i64,
     pub engine_title_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    pub status: Option<String>,
     /// Upper case.
     pub download_id: String,
     /// The download id as the manager wrote it. The manager's own lookups (the manual
@@ -493,10 +519,34 @@ pub trait LibraryEngine: Send + Sync {
     async fn queue_entries(&self, _download_id: &str) -> Result<Vec<QueueEntry>, EngineError> {
         Ok(Vec::new())
     }
+    /// Live series ids matching this show's external TMDB identity.
+    async fn series_for_tmdb(&self, _tmdb_id: i64) -> Result<Vec<i64>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// Queue rows with episode and as-written download identities for exact import preparation.
+    async fn episode_queue(&self) -> Result<Vec<QueueEntry>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The manager's imported history for this exact episode and queued download.
+    async fn episode_import_history(
+        &self,
+        _episode_id: i64,
+        _download_id: &str,
+    ) -> Result<Vec<Value>, EngineError> {
+        Ok(Vec::new())
+    }
     /// What a manual import offers for one download: its files, each with the manager's
     /// reading and why it would not import it. The id goes as the manager wrote it.
     async fn import_offer(&self, _download_id: &str) -> Result<Vec<ImportFile>, EngineError> {
         Ok(Vec::new())
+    }
+    /// Manual import with contradictory native episode-number mappings marked unusable.
+    async fn episode_import_offer(
+        &self,
+        download_id: &str,
+        _episode: &ManagerEpisode,
+    ) -> Result<Vec<ImportFile>, EngineError> {
+        self.import_offer(download_id).await
     }
     /// Change something in the manager. This is an act: refused on the way out unless the
     /// integration's access is `act`.
@@ -1104,6 +1154,14 @@ pub struct ItemLink {
 /// servers keep (a history of plays, the devices behind it) has a default of none.
 #[async_trait]
 pub trait MediaServer: Send + Sync {
+    /// True only when the exact episode of the specified show has accessible media.
+    async fn holds_episode(&self, _identity: EpisodeIdentity) -> Result<bool, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.id().to_owned(),
+            what: "episode availability",
+            message: "This server does not offer an exact episode check.".into(),
+        })
+    }
     /// The integration id.
     fn id(&self) -> &str;
     /// The integration type: `plex`, `jellyfin`, `emby`.

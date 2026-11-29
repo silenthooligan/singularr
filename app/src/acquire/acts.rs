@@ -406,7 +406,10 @@ pub fn import(
         action: IMPORT.to_string(),
         key: String::new(),
         ask: Some(import_ask(download.hash)),
-        open_key: Some(format!("import:{manager}:{}", download.hash)),
+        open_key: Some(format!(
+            "import:{manager}:{}",
+            download.hash.to_ascii_uppercase()
+        )),
         request: json!({
             "download": {"hash": download.hash, "name": download.name},
             "files": files.iter().map(file_json).collect::<Vec<_>>(),
@@ -420,6 +423,70 @@ pub fn import(
         actor: actor.to_string(),
         caused_by: None,
     }
+}
+
+/// Immutable native and catalog identity for an import attached to a viewer's exact intent.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct EpisodeTarget {
+    pub intent: i64,
+    pub identity: crate::engines::EpisodeIdentity,
+    pub series: i64,
+    pub native_episode: i64,
+}
+
+pub fn episode_selection(c: &super::episode::EpisodeCandidate, target: &EpisodeTarget) -> String {
+    crate::core::outbox::request_hash(
+        &c.manager,
+        IMPORT,
+        &json!({
+            "target":target,"download":c.download_id,"name":c.display_name,"file":file_json(&c.file),"mode":c.mode.as_str()
+        }),
+    )
+}
+
+pub fn episode_import(
+    c: &super::episode::EpisodeCandidate,
+    target: &EpisodeTarget,
+    actor: &str,
+) -> NewAct {
+    let canonical = c.download_id.to_ascii_lowercase();
+    let mut act = import(
+        &c.manager,
+        &c.manager_name,
+        None,
+        DownloadRef {
+            hash: &c.download_id,
+            name: &c.display_name,
+        },
+        std::slice::from_ref(&c.file),
+        c.mode,
+        actor,
+    );
+    let identity = json!({"intent":target.intent,"download":canonical});
+    act.key = format!(
+        "episode:{}:{}",
+        target.intent,
+        crate::core::outbox::request_hash(&c.manager, IMPORT, &identity)
+    );
+    act.subject = Some(("request_intent".into(), target.intent.to_string()));
+    act.ask = Some(json!({"target":target,"download":canonical,"file":c.file.path}));
+    act.request["episode_target"] = json!(target);
+    act.request["episode_selection"] = json!(episode_selection(c, target));
+    act
+}
+
+pub fn is_episode_import(act: &Act) -> bool {
+    act.kind == KIND && act.action == IMPORT && act.request.get("episode_target").is_some()
+}
+
+fn episode_target(act: &Act) -> Result<Option<EpisodeTarget>, String> {
+    act.request
+        .get("episode_target")
+        .map(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|_| "Invalid stored episode selection".to_string())
+        })
+        .transpose()
 }
 
 /// A removal of a download from its manager's queue and its download client. Its key comes from
@@ -552,15 +619,41 @@ pub fn area_of_act(kind: &str, action: &str) -> crate::core::model::Area {
     }
 }
 
+/// An owner may revoke saved manager access on another replica while the queue is in flight.
+/// Deployment grants are fixed, while a saved grant must still exist for this action.
+pub(crate) async fn import_allowed_now(
+    engines: &EngineSet,
+    conn: &mut sqlx::PgConnection,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    let value = engines.access.of(id);
+    if !value.allows(IMPORT) || value.fixed() {
+        return Ok(value.allows(IMPORT));
+    }
+    let grant: Option<String> = sqlx::query_scalar(
+        "SELECT access FROM integration_access WHERE integration=$1 AND action IN ('import','*')
+         ORDER BY (action='import') DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(grant.as_deref() == Some("act"))
+}
+
 pub struct ManagerActs {
+    pool: sqlx::PgPool,
     engines: Arc<EngineSet>,
     /// The integrations' sync runs (`SINGULARR_SYNC_ENABLED`). Off, no act goes out.
     sync: bool,
 }
 
 impl ManagerActs {
-    pub fn new(engines: Arc<EngineSet>, sync: bool) -> ManagerActs {
-        ManagerActs { engines, sync }
+    pub fn new(pool: sqlx::PgPool, engines: Arc<EngineSet>, sync: bool) -> ManagerActs {
+        ManagerActs {
+            pool,
+            engines,
+            sync,
+        }
     }
 
     fn manager(&self, act: &Act) -> Result<&Arc<dyn LibraryEngine>, String> {
@@ -705,6 +798,11 @@ impl ManagerActs {
         let engine = self.manager(act)?;
         Ok(match engine.command(id).await.map_err(|e| e.to_string())? {
             Some(c) if c.failed() || c.status == "cancelled" => {
+                if is_episode_import(act) {
+                    return Ok(Confirmation::Failed(
+                        "Sonarr did not complete the episode import".into(),
+                    ));
+                }
                 Confirmation::Failed(c.message.unwrap_or_else(|| format!("Import {}", c.status)))
             }
             Some(c) if c.open() => Confirmation::NotYet,
@@ -715,6 +813,26 @@ impl ManagerActs {
     /// The file of an import's own among the title's files, added since the send: its source
     /// was one of the import's files. A file that holds one of its episodes is its own too.
     async fn own_file(&self, act: &Act) -> Result<Option<String>, String> {
+        if let Some(scope) = episode_target(act)? {
+            let engine = self.manager(act)?;
+            return super::episode::imported(
+                engine.as_ref(),
+                super::episode::NativeEpisode {
+                    identity: scope.identity,
+                    series_id: scope.series,
+                    episode_id: scope.native_episode,
+                },
+                act.sent_at.unwrap_or(act.created_at),
+                text(&act.request, &["download", "hash"])
+                    .ok_or("Missing episode download identity")?,
+                act.request["files"]
+                    .get(0)
+                    .and_then(|file| file["path"].as_str())
+                    .ok_or("Missing episode file identity")?,
+            )
+            .await
+            .map_err(|_| "Sonarr could not verify the imported episode".to_owned());
+        }
         let Some(title) = act.request.get("engine_title_id").and_then(Value::as_i64) else {
             return Ok(None);
         };
@@ -845,8 +963,9 @@ fn same_search(act: &Act, c: &crate::engines::ManagerCommand) -> bool {
 }
 
 /// This outbox with the managers' acts. `sync` says whether the integrations' sync runs.
-pub fn with(outbox: Outbox, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
-    let delivery: Arc<dyn Deliver> = Arc::new(ManagerActs::new(engines.clone(), sync));
+pub fn with(outbox: Outbox, pool: &sqlx::PgPool, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
+    let delivery: Arc<dyn Deliver> =
+        Arc::new(ManagerActs::new(pool.clone(), engines.clone(), sync));
     ACTIONS.iter().fold(outbox, |outbox, action| {
         outbox.deliver(KIND, action, delivery.clone())
     })
@@ -856,6 +975,10 @@ pub fn with(outbox: Outbox, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
 impl Deliver for ManagerActs {
     fn area(&self, act: &Act) -> crate::core::model::Area {
         area_of_act(&act.kind, &act.action)
+    }
+
+    fn accepts_manual_confirmation(&self, act: &Act) -> bool {
+        !is_episode_import(act)
     }
 
     fn plan(&self, act: &Act) -> Plan {
@@ -883,16 +1006,74 @@ impl Deliver for ManagerActs {
         let Some(engine) = self.engines.arr(&act.integration) else {
             return no("Not configured", UNAVAILABLE);
         };
+        let permit = match episode_target(act) {
+            Err(_) => return no("Invalid stored episode selection", BROKEN),
+            Ok(None) => None,
+            Ok(Some(target)) => {
+                let hash = text(&act.request, &["download", "hash"]).unwrap_or_default();
+                let candidate = match super::episode::candidate(
+                    &self.engines,
+                    &act.integration,
+                    hash,
+                    target.identity,
+                )
+                .await
+                {
+                    Ok(Some(candidate)) => candidate,
+                    Ok(None) => {
+                        return no("The download no longer matches this episode", NOT_OFFERED);
+                    }
+                    Err(_) => return no("Sonarr could not recheck the selected file", UNAVAILABLE),
+                };
+                if candidate.series_id != target.series
+                    || candidate.episode_id != target.native_episode
+                    || !candidate.download_id.eq_ignore_ascii_case(hash)
+                    || act.request["files"] != json!([file_json(&candidate.file)])
+                    || act.request["episode_selection"]
+                        != json!(episode_selection(&candidate, &target))
+                {
+                    return no("The selected file or its episode changed", NOT_OFFERED);
+                }
+                if self.engines.access.of(&act.integration).fixed() {
+                    None
+                } else {
+                    let Ok(mut tx) = self.pool.begin().await else {
+                        return no("Could not check import access", UNAVAILABLE);
+                    };
+                    if crate::engines::store::lock_access(&mut tx, &act.integration, false)
+                        .await
+                        .is_err()
+                    {
+                        return no("Could not check import access", UNAVAILABLE);
+                    }
+                    match import_allowed_now(&self.engines, &mut tx, &act.integration).await {
+                        Ok(true) => Some(tx),
+                        Ok(false) => return no("Read-only", ACCESS),
+                        Err(_) => return no("Could not check import access", UNAVAILABLE),
+                    }
+                }
+            }
+        };
         let Some(call) = call_of(act) else {
             return no("The act names no call", BROKEN);
         };
-        match engine.act(&call).await {
+        let sent = engine.act(&call).await;
+        // The owner can revoke the grant as soon as the attempted POST returns or is cancelled.
+        drop(permit);
+        match sent {
             Ok(ManagerActed::Done { command }) => Delivered::Answered(json!({"command": command})),
             Ok(ManagerActed::NotOffered) => no("Not supported", NOT_OFFERED),
-            Ok(ManagerActed::Refused(words)) if words.trim().is_empty() => no("Refused", REFUSED),
+            Ok(ManagerActed::Refused(words))
+                if is_episode_import(act) || words.trim().is_empty() =>
+            {
+                no("Refused", REFUSED)
+            }
             Ok(ManagerActed::Refused(words)) => no(words.trim(), REFUSED),
             // The way out refused the act: the access was taken back while it was on its way.
             Err(EngineError::Outbound(OutboundError::NotAllowed { .. })) => no("Read-only", ACCESS),
+            Err(e) if e.act_settled_no() && is_episode_import(act) => {
+                no("Sonarr did not accept the episode import", UNREACHABLE)
+            }
             Err(e) if e.act_settled_no() => no(&e.to_string(), UNREACHABLE),
             Err(_) => Delivered::Unknown {
                 error: NO_CLEAR_ANSWER.to_string(),
@@ -913,6 +1094,10 @@ impl Deliver for ManagerActs {
     fn words(&self, act: &Act) -> Map<String, Value> {
         let r = &act.request;
         let mut out = Map::new();
+        if is_episode_import(act) {
+            out.insert("label".into(), json!("Episode import"));
+            return out;
+        }
         if let Some(t) = r.get("title").filter(|t| t.is_object()) {
             for (key, from) in [
                 ("title_id", "id"),
@@ -950,6 +1135,15 @@ impl Deliver for ManagerActs {
     }
 
     async fn changed(&self, tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {
+        if let Ok(Some(scope)) = episode_target(act) {
+            if act.state == CONFIRMED
+                && act.error_class.as_deref() != Some(crate::core::outbox::DONE_BY_HAND)
+            {
+                tx.append_one(event("episode_import_confirmed","request_intent",scope.intent,&act.actor,
+                    json!({"act_id":act.id,"season":scope.identity.season,"episode":scope.identity.episode}))).await?;
+            }
+            return Ok(());
+        }
         let domain = match (act.action.as_str(), act.state.as_str()) {
             (GRAB, CONFIRMED) => Some(release_grabbed(act)),
             (SEARCH, SENT) => Some(search_sent(act)),

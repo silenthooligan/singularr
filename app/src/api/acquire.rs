@@ -102,7 +102,7 @@ pub struct SearchManyRequest {
 }
 
 /// The answer of an ask that did not go through.
-fn refused(e: AcquireError) -> Response {
+pub(super) fn refused(e: AcquireError) -> Response {
     match e {
         AcquireError::NotFound(m) => AppError::not_found(m).into_response(),
         AcquireError::BadRequest(m) => AppError::bad_request(m).into_response(),
@@ -209,6 +209,14 @@ async fn settle(
             key
         };
         match outbox.enqueue(&mut tx, act).await {
+            Ok(outbox::Enqueued::Open(held)) if held.request.get("episode_target").is_some() => {
+                return Err(Box::new(problem(
+                    StatusCode::CONFLICT,
+                    "singularr.busy",
+                    "Download is in use",
+                    "An episode request is importing a file from this download.",
+                )));
+            }
             Ok(enqueued) => ids.push(enqueued.act().id),
             Err(EnqueueError::Mismatch(found)) => return Err(Box::new(mismatch(&found))),
             Err(EnqueueError::Db(e)) => return Err(failed(e)),

@@ -649,8 +649,14 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state
      FROM request_intents";
+
+pub(super) async fn intent(pool: &PgPool, id: i64) -> Result<Option<RequestIntent>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE id=").push_bind(id);
+    qb.build_query_as().fetch_optional(pool).await
+}
 
 /// Intents not picked up yet, oldest first.
 pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>, sqlx::Error> {
@@ -685,17 +691,22 @@ pub async fn finish_intent(
 pub async fn list_intents(
     pool: &PgPool,
     state: Option<&str>,
+    episode_only: bool,
     paging: Paging,
 ) -> Result<(Vec<RequestIntent>, i64), sqlx::Error> {
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1)",
+        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND (NOT $2 OR episode_number IS NOT NULL)",
     )
-    .bind(state)
+    .bind(state).bind(episode_only)
     .fetch_one(pool)
     .await?;
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
-    qb.push(" WHERE (")
-        .push_bind(state.map(str::to_string))
+    if episode_only {
+        qb.push(" WHERE episode_number IS NOT NULL AND (");
+    } else {
+        qb.push(" WHERE (");
+    }
+    qb.push_bind(state.map(str::to_string))
         .push("::text IS NULL OR state = ")
         .push_bind(state.map(str::to_string))
         .push(") ORDER BY id DESC LIMIT ")
@@ -814,7 +825,7 @@ pub async fn face_seasons(pool: &PgPool, tmdb_id: i64) -> Result<Vec<(i32, Strin
     .await
 }
 
-/// Held episodes and the viewer's own recorded requests in this season.
+/// The viewer's own fulfillment stage takes precedence over general catalog inventory.
 pub async fn face_episode_states(
     pool: &PgPool,
     token: &str,
@@ -823,11 +834,20 @@ pub async fn face_episode_states(
 ) -> Result<Vec<(i32, String)>, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
     let rows = sqlx::query_as(
-        "SELECT episode_number, CASE WHEN bool_or(held) THEN 'available' ELSE 'recorded' END
-         FROM (SELECT episode_number, true AS held FROM face_episodes WHERE tmdb_id = $1 AND season_number = $2
-               UNION ALL SELECT episode_number, false FROM face_my_requests WHERE tmdb_id = $1 AND seasons = ARRAY[$2]
-                  AND source = 'intent' AND episode_number IS NOT NULL AND status IN ('new','shadow')
-                  AND gate IS DISTINCT FROM 'decline') e GROUP BY episode_number",
+        "WITH mine AS (
+             SELECT DISTINCT ON (episode_number) episode_number,
+                    CASE WHEN needs_identity THEN 'needsIdentity'
+                         WHEN status IN ('new','shadow') THEN 'recorded' ELSE status END AS state
+             FROM face_my_requests
+             WHERE tmdb_id=$1 AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
+               AND status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
+               AND gate IS DISTINCT FROM 'decline'
+             ORDER BY episode_number,id DESC
+         ), held AS (
+             SELECT DISTINCT episode_number FROM face_episodes WHERE tmdb_id=$1 AND season_number=$2
+         )
+         SELECT episode_number,coalesce(mine.state,'catalogOnly') FROM mine FULL JOIN held USING(episode_number)
+         ORDER BY episode_number",
     ).bind(tmdb_id).bind(season).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(rows)
@@ -899,7 +919,7 @@ pub async fn face_my_requests(
     let mut tx = as_session(pool, token).await?;
     let rows = sqlx::query_as::<_, FaceMyRequest>(
         "SELECT source, id, kind, tmdb_id, seasons, episode_number, title, year, asked_at, status, gate,
-                gate_reason, poster_path, is_4k
+                gate_reason, poster_path, is_4k, needs_identity
          FROM face_my_requests ORDER BY asked_at DESC, id DESC LIMIT 200",
     )
     .fetch_all(&mut *tx)
@@ -911,6 +931,8 @@ pub async fn face_my_requests(
 /// What the face asks for: kind, TMDB id, seasons, title and year. Who asks comes from the
 /// session of the token (a trigger), never from here.
 pub struct IntentWrite<'a> {
+    pub episode_tmdb_id: Option<i64>,
+    pub episode_tvdb_id: Option<i64>,
     pub kind: &'a str,
     pub tmdb_id: i64,
     pub seasons: &'a [i32],
@@ -926,8 +948,8 @@ pub async fn insert_intent(
 ) -> Result<(), sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
     sqlx::query(
-        "INSERT INTO request_intents (kind, tmdb_id, seasons, title, year, episode_number)
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        "INSERT INTO request_intents (kind, tmdb_id, seasons, title, year, episode_number, episode_tmdb_id, episode_tvdb_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
     )
     .bind(w.kind)
     .bind(w.tmdb_id)
@@ -935,6 +957,8 @@ pub async fn insert_intent(
     .bind(w.title)
     .bind(w.year)
     .bind(w.episode_number)
+    .bind(w.episode_tmdb_id)
+    .bind(w.episode_tvdb_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await

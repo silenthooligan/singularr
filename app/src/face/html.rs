@@ -350,7 +350,7 @@ pub fn discover(shell: &Shell<'_>, lists: &[(&str, Vec<Card<'_>>)]) -> String {
         r#"<h1>Discover</h1>
 <form class="rq-search" method="get" action="/search" role="search"><input type="search" name="q" aria-label="Search movies and shows" placeholder="Search movies and shows"><button class="rq-button" type="submit">Search</button></form>
 {}"#,
-        TEST_RUN
+        REQUEST_GUIDANCE
     );
     main.push_str(&poster_preferences(shell.poster_sources.as_deref()));
     if lists.iter().all(|(_, items)| items.is_empty()) {
@@ -391,8 +391,7 @@ pub fn search(
 }
 
 /// The plain statement on every request: this is a test run.
-pub const TEST_RUN: &str =
-    r#"<p class="rq-note"><strong>Test run</strong> Requests are recorded, not sent.</p>"#;
+pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. Movie and season requests are recorded for reference.</p>"#;
 
 /// One season on a show's page, with its state.
 pub struct SeasonRow<'a> {
@@ -663,7 +662,7 @@ pub fn title(
     };
     let kind_label = if is_show { "Show" } else { "Movie" };
     let main = format!(
-        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{}</p><h1>{}</h1><p class="rq-facts">{facts}</p></div><div class="rq-title-ratings">{ratings}</div><div class="rq-title-action">{action}{jumps}</div></header>{note}{TEST_RUN}{tagline}{overview}{extra}{seasons}{cast}{related}</article>"#,
+        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{}</p><h1>{}</h1><p class="rq-facts">{facts}</p></div><div class="rq-title-ratings">{ratings}</div><div class="rq-title-action">{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{tagline}{overview}{extra}{seasons}{cast}{related}</article>"#,
         state_badge(state),
         esc(&t.title)
     );
@@ -703,10 +702,53 @@ pub fn episode_picker(
             .map(String::as_str)
             .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
         let action = match state {
-            Some(s) => state_badge(Some(s)),
-            None => format!(
-                r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><button class="rq-button" name="episode" value="{n}" aria-label="Request S{number:02}E{n:02}">Request episode</button></form>"#
-            ),
+            None | Some("catalogOnly" | "needsIdentity") => {
+                let (caption, explanation) = match state {
+                    Some("needsIdentity") => (
+                        "Confirm episode",
+                        "Confirm the episode for your existing request.",
+                    ),
+                    Some("catalogOnly") => (
+                        "Request episode",
+                        "In the catalog. Playback in Plex is unconfirmed.",
+                    ),
+                    _ => ("Request episode", ""),
+                };
+                match ep.tmdb_episode_id {
+                    Some(id) => {
+                        let note = if explanation.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<small>{explanation}</small>")
+                        };
+                        let verb = if state == Some("needsIdentity") {
+                            "Confirm"
+                        } else {
+                            "Request"
+                        };
+                        format!(
+                            r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><input type="hidden" name="episode_id" value="{id}">{note}<button class="rq-button" name="episode" value="{n}" aria-label="{verb} S{number:02}E{n:02}">{caption}</button></form>"#
+                        )
+                    }
+                    None => "<span>Episode identity unavailable</span>".to_string(),
+                }
+            }
+            Some(s) => {
+                let label = match s {
+                    "requested" => "Awaiting approval",
+                    "approved" => "Approved",
+                    "importing" => "Import in progress",
+                    "awaitingPlex" => "Imported · Waiting for Plex",
+                    "available" => "Available",
+                    "processing" => "Processing",
+                    "recorded" => "Recorded",
+                    _ => "Status unavailable",
+                };
+                format!(
+                    r#"<span class="rq-state" data-state="{}"><span class="rq-sr">S{number:02}E{n:02} status: </span>{label}</span>"#,
+                    esc(s)
+                )
+            }
         };
         let date = ep.air_date.as_deref().map(esc);
         let runtime = ep.runtime.filter(|m| *m > 0).map(|m| format!("{m} min"));
@@ -736,17 +778,41 @@ pub fn episode_picker(
     if season.episodes.is_empty() {
         main.push_str("<p>No episodes listed.</p>");
     }
-    main.push_str(TEST_RUN);
+    main.push_str(REQUEST_GUIDANCE);
     page(shell, &format!("Season {number} episodes"), &main)
 }
 
 /// The words of one of the person's requests.
 fn request_status(r: &FaceMyRequest) -> String {
+    if r.needs_identity
+        && matches!(r.status.as_str(), "requested" | "approved")
+        && r.gate.as_deref() != Some("decline")
+    {
+        return "Confirm the episode to continue".into();
+    }
     match (r.source.as_str(), r.status.as_str()) {
+        ("intent", status)
+            if r.kind == "show" && r.episode_number.is_some() && r.seasons.len() == 1 =>
+        {
+            match status {
+                "requested" | "new" | "shadow" if r.gate.as_deref() == Some("decline") => {
+                    "Outside request rules"
+                }
+                "requested" | "new" | "shadow" => "Awaiting owner approval",
+                "approved" => "Approved",
+                "importing" => "Import in progress",
+                "awaitingPlex" => "Imported · Waiting for Plex",
+                "available" => "Available in Plex",
+                "declined" => "Outside request rules",
+                "failed" => "Request intake failed",
+                _ => "Awaiting an update",
+            }
+            .to_string()
+        }
         ("intent", "new") => "Requested, checking".to_string(),
         ("intent", "shadow") => match r.gate.as_deref() {
-            Some("decline") => "Test run: would be declined".to_string(),
-            _ => "Test run: recorded, not sent".to_string(),
+            Some("decline") => "Recorded · Outside request rules".to_string(),
+            _ => "Recorded".to_string(),
         },
         ("intent", _) => "Requested, not checked".to_string(),
         (_, status) => match status {
@@ -770,7 +836,9 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
     let list = if items.is_empty() {
         r#"<p class="rq-facts">No requests</p>"#.to_string()
     } else {
-        let mut out = String::from(r#"<ul class="rq-list">"#);
+        let mut out = String::from(
+            r#"<ul class="rq-list rq-my-requests" aria-label="Requests, newest first">"#,
+        );
         for r in items {
             let name = r.title.clone().unwrap_or_else(|| "A title".to_string());
             let year = r.year.map(|y| format!(" ({y})")).unwrap_or_default();
@@ -785,19 +853,41 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
                 ),
                 None => format!("{}{}", esc(&name), esc(&year)),
             };
+            let episode_link = match (
+                r.kind.as_str(),
+                r.tmdb_id,
+                r.seasons.as_slice(),
+                r.episode_number,
+            ) {
+                ("show", Some(id), [season], Some(ep)) => {
+                    let label = if r.needs_identity
+                        && matches!(r.status.as_str(), "requested" | "approved")
+                        && r.gate.as_deref() != Some("decline")
+                    {
+                        "Confirm"
+                    } else {
+                        "View"
+                    };
+                    format!(
+                        r#" <a href="/show/{id}/season/{season}#episode-{ep}">{label} S{season:02}E{ep:02}</a>"#
+                    )
+                }
+                _ => String::new(),
+            };
             let reason = r
                 .gate_reason
                 .as_deref()
-                .filter(|_| r.source == "intent")
+                .filter(|_| r.source == "intent" && r.episode_number.is_none())
                 .map(|g| format!(r#"<span class="rq-facts">{}</span>"#, esc(g)))
                 .unwrap_or_default();
             out.push_str(&format!(
-                r#"<li>{link}<span class="rq-facts">{}{}{} · {} · {}</span>{reason}</li>"#,
+                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
                 if r.kind == "show" { "Show" } else { "Movie" },
                 esc(&seasons),
                 quality,
-                esc(&request_status(r)),
-                r.asked_at.format("%-d %b %Y")
+                r.asked_at.format("%-d %b %Y"),
+                esc(&r.status),
+                esc(&request_status(r))
             ));
         }
         out.push_str("</ul>");
@@ -806,7 +896,7 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
     page(
         shell,
         "My requests",
-        &format!("<h1>My requests</h1>{note}{TEST_RUN}{list}"),
+        &format!("<h1>My requests</h1>{note}{list}"),
     )
 }
 
@@ -983,7 +1073,7 @@ mod tests {
             42,
             &serde_json::json!({
                 "season_number": 1, "episodes": [
-                    {"episode_number": 1, "name": "First"}, {"episode_number": 3, "name": "<Third>"}
+                    {"id": 81, "episode_number": 1, "name": "First"}, {"id": 83, "episode_number": 3, "name": "<Third>"}
                 ]
             }),
         );
@@ -992,12 +1082,94 @@ mod tests {
         assert!(page.contains(r#"id="episode-3" tabindex="-1""#));
         assert!(page.contains("Request S01E03") && page.contains("&lt;Third&gt;"));
         assert!(!page.contains("Request S01E01") && !page.contains("S01E02"));
-        assert!(page.contains("Available") && page.contains("Test run"));
+        assert!(page.contains("Available") && page.contains("Single episodes go to the owner"));
+        for (state, words) in [
+            ("requested", "Awaiting approval"),
+            ("approved", "Approved"),
+            ("importing", "Import in progress"),
+            ("awaitingPlex", "Imported · Waiting for Plex"),
+            ("available", "Available"),
+        ] {
+            let states = [(1, state.to_owned())].into_iter().collect();
+            let page = episode_picker(&shell, 42, &season, &states, Some("partial"));
+            assert!(page.contains(words) && page.contains("S01E01 status: "));
+            assert!(!page.contains("Request S01E01") && page.contains("Request S01E03"));
+            if state == "awaitingPlex"
+                && let Some(directory) = std::env::var_os("SINGULARR_REVIEW_HTML")
+            {
+                std::fs::write(
+                    std::path::PathBuf::from(directory).join("viewer-picker.html"),
+                    page,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_episode_progress_distinguishes_import_from_plex() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::MyRequests,
+        };
+        let mut item = FaceMyRequest {
+            needs_identity: false,
+            source: "intent".into(),
+            id: 10,
+            kind: "show".into(),
+            tmdb_id: Some(42),
+            seasons: vec![1],
+            episode_number: Some(8),
+            title: Some("Signal <Coast>".into()),
+            year: Some(2024),
+            asked_at: Utc::now(),
+            status: "requested".into(),
+            gate: None,
+            gate_reason: Some("Superseded season rule".into()),
+            poster_path: None,
+            is_4k: false,
+        };
+        for (status, label) in [
+            ("requested", "Awaiting owner approval"),
+            ("approved", "Approved"),
+            ("importing", "Import in progress"),
+            ("awaitingPlex", "Imported · Waiting for Plex"),
+            ("available", "Available in Plex"),
+        ] {
+            item.status = status.into();
+            let page = my_requests(&shell, std::slice::from_ref(&item), None);
+            assert!(page.contains(label) && page.contains("Signal &lt;Coast&gt;"));
+            assert!(page.contains("/show/42/season/1#episode-8"));
+            assert!(
+                !page.contains("Superseded season rule")
+                    && !page.contains("/api/v1")
+                    && !page.contains("Confirm import")
+            );
+            if status != "available" {
+                assert!(!page.contains("Available in Plex"));
+            }
+            if status == "awaitingPlex"
+                && let Some(directory) = std::env::var_os("SINGULARR_REVIEW_HTML")
+            {
+                std::fs::write(
+                    std::path::PathBuf::from(directory).join("viewer-episodes.html"),
+                    page,
+                )
+                .unwrap();
+            }
+        }
+        item.status = "requested".into();
+        item.gate = Some("decline".into());
+        assert_eq!(request_status(&item), "Outside request rules");
     }
 
     #[test]
     fn a_request_is_confirmed_in_the_person_s_words() {
         let ask = |id, kind: &str, seasons: Vec<i32>, minutes: i64| FaceMyRequest {
+            needs_identity: false,
             source: "intent".to_string(),
             id,
             kind: kind.to_string(),

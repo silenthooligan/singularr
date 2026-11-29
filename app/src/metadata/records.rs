@@ -1115,6 +1115,7 @@ pub fn season_record(tmdb: i64, raw: &Value) -> SeasonRecord {
         .filter_map(|e| {
             let air_date = date(e, "air_date");
             Some(EpisodeRecord {
+                tmdb_episode_id: int(e, "id").filter(|id| *id > 0),
                 number: i32::try_from(int(e, "episode_number")?).ok()?,
                 title: text(e, "name"),
                 runtime: int(e, "runtime").and_then(|m| i32::try_from(m).ok()),

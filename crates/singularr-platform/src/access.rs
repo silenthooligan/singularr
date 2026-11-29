@@ -447,7 +447,14 @@ impl AccessBook {
         }
         // One writer at a time holds the journal. `from` is the value each change replaces.
         let mut tx = journal.begin(pool).await?;
-        let mut mine = self.saved_of(id);
+        store::lock_access(tx.conn(), id, true).await?;
+        let declared: Vec<_> = entry.actions.iter().map(|a| a.id).collect();
+        store::expand_saved(tx.conn(), id, &declared).await?;
+        let mut mine: BTreeMap<String, Access> = store::integration_access(tx.conn(), id)
+            .await?
+            .into_iter()
+            .filter_map(|(a, value)| Access::parse(&value).map(|v| (a, v)))
+            .collect();
         let mut changed = 0;
         for (action, to) in asked {
             let from = mine.get(action.id).copied().unwrap_or(Access::Read);

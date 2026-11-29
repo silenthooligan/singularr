@@ -87,7 +87,7 @@ a time.
 | Quality profiles, lists and naming ([profiles.md](profiles.md)) | custom formats, profiles, naming screens | Singularr's rules score every release; the managers apply their own; the TRaSH Guides read in Rules, Guides | the guide's items imported into Singularr's rules; Singularr's rules only (stage 3) |
 | Search and grab | Radarr, Sonarr | through the managers, with Singularr's verdict beside theirs | through indexers and download clients directly (stage 2) |
 | Import, renaming and upgrades | Radarr, Sonarr, import scripts | the managers | Singularr places, names, verifies and upgrades files (stage 2) |
-| Requests | Seerr | The portal records movies, seasons and individual episodes. Fulfillment uses Seerr separately | Fulfillment from Singularr (stage 3) |
+| Requests | Seerr | The portal records movies, seasons and individual episodes. Owners can import a matching Sonarr episode and confirm availability in Plex | Fulfillment from Singularr (stage 3) |
 | Play statistics | Tautulli | recorded from each media server's sessions, with a Tautulli import | |
 | Notifications | Notifiarr, Apprise | built in since 0.1 | |
 | Processing | import scripts, Tdarr's own screens | flows built in Singularr and run on Tdarr: Apply, runs started by hand, the output handed back through the managers. Rules send through the processing bridge | rules start runs, import checks as rules, every manager and plain folders, basic steps for a stock Tdarr (0.3.0) |

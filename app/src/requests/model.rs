@@ -279,6 +279,12 @@ pub struct RequestIntent {
     pub episode_number: Option<i32>,
     pub title: Option<String>,
     pub year: Option<i32>,
+    #[serde(
+        default,
+        rename = "episodeState",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub episode_state: Option<String>,
     pub asked_at: DateTime<Utc>,
     /// `new` (not picked up yet), `shadow` (what would be sent is recorded) or `failed`.
     pub state: String,
@@ -294,6 +300,8 @@ pub struct RequestIntent {
 #[cfg_attr(feature = "ssr", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "ssr", into_params(parameter_in = Query))]
 pub struct IntentQuery {
+    /// Limit the page and total to individual episodes with `scope=episode`.
+    pub scope: Option<String>,
     /// `new`, `shadow` or `failed`.
     pub state: Option<String>,
     pub page: Option<u32>,
@@ -357,6 +365,8 @@ pub struct FaceRules {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(sqlx::FromRow))]
 pub struct FaceMyRequest {
+    #[serde(default)]
+    pub needs_identity: bool,
     /// `intent` (asked here) or `seerr` (on the Plex site).
     pub source: String,
     pub id: i64,
