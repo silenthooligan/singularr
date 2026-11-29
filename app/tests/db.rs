@@ -4206,6 +4206,7 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
         serde_json::from_str(&fixture("seerr_requests.json")).unwrap();
     // The job reads the requests in pages of 100, as the loop did.
     record_seerr(&recorded, &requests, 100);
+    recorded.answer(Method::Get, "/ratings", 404, "{}");
     recorded.answer(
         Method::Get,
         &format!("{SEERR}/api/v1/user?take=100&skip=0"),
@@ -4244,6 +4245,7 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
             ("seerr:requests", "requests.pass", 300, true),
             ("seerr:accounts", "requests.accounts", 300, false),
             ("seerr:discover", "requests.discover", 1800, false),
+            ("seerr:ratings", "requests.ratings", 120, true),
         ]
     );
     let passes = st.engines.passes(true);
@@ -4261,7 +4263,12 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
                 .unwrap()
         }
     };
-    for key in ["seerr:requests", "seerr:accounts", "seerr:discover"] {
+    for key in [
+        "seerr:requests",
+        "seerr:accounts",
+        "seerr:discover",
+        "seerr:ratings",
+    ] {
         let ended = run(key).await;
         assert!(ended.ok(), "{key}: {ended:?}");
     }
@@ -4331,6 +4338,7 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
         listed,
         vec![
             ("plex:server".to_string(), 3600, "failed".to_string()),
+            ("seerr:ratings".to_string(), 120, "ok".to_string()),
             ("seerr:requests".to_string(), 300, "ok".to_string()),
         ]
     );
@@ -4345,7 +4353,12 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     assert_eq!(
         started["jobs"],
-        serde_json::json!(["seerr:requests", "seerr:accounts", "seerr:discover"])
+        serde_json::json!([
+            "seerr:requests",
+            "seerr:accounts",
+            "seerr:discover",
+            "seerr:ratings"
+        ])
     );
     jobs.stop().await;
     sync.stop();
@@ -9585,9 +9598,14 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
         Method::Get,
         "/movie/42/ratingscombined",
         200,
-        r#"{"rt":{"criticsScore":48,"audienceScore":0}}"#,
+        r#"{"rt":{"criticsScore":48,"audienceScore":0,"audienceRating":"Spilled"}}"#,
     );
-    recorded.answer(Method::Get, "/tv/42/ratings", 200, r#"{"criticsScore":81}"#);
+    recorded.answer(
+        Method::Get,
+        "/tv/42/ratings",
+        200,
+        r#"{"criticsScore":81,"criticsRating":"Certified Fresh"}"#,
+    );
     let (a, b) = tokio::join!(
         ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42),
         ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
@@ -9621,7 +9639,33 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
     let keys = [movie.clone(), show.clone(), movie.clone()];
     let show_id:i64 = sqlx::query_scalar("INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,imdb_id) VALUES('show:test-42','show',42,'Test show','test show','tt1234567') RETURNING id").fetch_one(&t.pool).await.unwrap();
     sqlx::query("INSERT INTO title_server(server,rating_key,title_id,audience_image,audience_rating,server_kind) VALUES('server','42',$1,'imdb://image.rating',8.3,'plex')").bind(show_id).execute(&t.pool).await.unwrap();
+    use singularr_sdk::model::RtClassification::*;
+    sqlx::query("INSERT INTO title_server(server,rating_key,title_id,audience_image,audience_rating,server_kind) VALUES('server','43',$1,'rottentomatoes://image.rating.upright',7.4,'plex')")
+        .bind(show_id).execute(&t.pool).await.unwrap();
+    // Unrecognized or cross-publisher labels in old connector JSON must never leave the restricted view.
+    sqlx::query("UPDATE request_rating_sets SET readings=jsonb_set(readings,'{0,classification}', to_jsonb('some-private-connector-text'::text)) WHERE kind='movie'")
+        .execute(&t.pool).await.unwrap();
     let before = face_ratings(&t.pool, &keys).await.unwrap();
+    assert!(
+        before[&movie]
+            .iter()
+            .any(|r| r.source == "rtCritics" && r.classification.is_none())
+    );
+    assert!(
+        before[&movie]
+            .iter()
+            .any(|r| r.source == "rtAudience" && r.classification == Some(Spilled))
+    );
+    assert!(
+        before[&show]
+            .iter()
+            .any(|r| r.source == "rtCritics" && r.classification == Some(CertifiedFresh))
+    );
+    assert!(
+        before[&show]
+            .iter()
+            .any(|r| r.source == "rtAudience" && r.classification == Some(Upright))
+    );
     assert_eq!(before[&movie].len(), 3);
     assert!(before[&movie].iter().any(|r| r.source == "tmdb"
         && r.score == 0.0
@@ -9632,7 +9676,7 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
             .iter()
             .any(|r| r.source == "rtAudience" && r.score == 0.0)
     );
-    assert_eq!(before[&show].len(), 2);
+    assert_eq!(before[&show].len(), 3);
     assert!(
         before[&show]
             .iter()
@@ -9642,15 +9686,83 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
         && r.via == "plex"
         && r.score == 8.3
         && r.url.as_deref() == Some("https://www.imdb.com/title/tt1234567")));
-    sqlx::query("UPDATE request_rating_sets SET retry_at=now() WHERE kind='movie'")
-        .execute(&t.pool)
+    for (status, body) in [
+        (503, "{}"),
+        (200, r#"{"error":"temporary provider failure"}"#),
+    ] {
+        sqlx::query("UPDATE request_rating_sets SET retry_at=now() WHERE kind='movie'")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        recorded.answer_once(Method::Get, "/movie/42/ratingscombined", status, body, &[]);
+        ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
+            .await
+            .unwrap();
+        assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
+        let retry_soon: bool = sqlx::query_scalar("SELECT retry_at BETWEEN now() AND now()+interval '5 minutes' FROM request_rating_sets WHERE connector='seerr' AND kind='movie' AND tmdb_id=42")
+            .fetch_one(&t.pool).await.unwrap();
+        assert!(retry_soon);
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn ratings_batches_share_capacity_and_keep_missing_scores_distinct_from_zero() {
+    use singularr::catalog::model::TitleKind;
+    use singularr::requests::{ratings, store};
+    let Some(t) = TestDb::new("rating_batches").await else {
+        return;
+    };
+    sqlx::raw_sql("INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+          SELECT kind||'-'||n,kind,n,'Fixture','fixture' FROM generate_series(1,30) n CROSS JOIN (VALUES ('movie'),('show')) k(kind);
+        INSERT INTO title_server(server,rating_key,title_id,server_kind,critic_image,critic_rating)
+          SELECT 'server',id::text,id,'plex',CASE WHEN tmdb_id BETWEEN 11 AND 20 THEN 'rottentomatoes://image.rating.rotten' END,0 FROM titles;
+        INSERT INTO request_rating_sets(connector,kind,tmdb_id,retry_at) SELECT 'seerr',kind,tmdb_id,now()-interval '1 hour' FROM titles WHERE tmdb_id>20;
+        INSERT INTO discover_items(list,position,kind,tmdb_id,title) SELECT 'popular',n,'show',n,'Discover' FROM generate_series(29,60) n")
+        .execute(&t.pool).await.unwrap();
+    let due = store::due_ratings(&t.pool, "seerr", 12).await.unwrap();
+    let unique: std::collections::HashSet<_> = due.iter().collect();
+    assert_eq!((due.len(), unique.len()), (12, 12));
+    for kind in ["movie", "show"] {
+        let has = |first, last| {
+            due.iter()
+                .any(|(k, id)| k == kind && (first..=last).contains(id))
+        };
+        assert!(has(1, 10) && has(11, 20) && has(21, 30), "{due:?}");
+    }
+    assert!(due.iter().any(|(_, n)| *n > 30));
+    let recorded = Recorded::new();
+    let site = seerr_site(&outbound(recorded.clone()));
+    recorded.answer(Method::Get, "/ratings", 404, "{}");
+    let (first, second) = tokio::join!(
+        ratings::warm(&t.pool, site.as_ref()),
+        ratings::warm(&t.pool, site.as_ref())
+    );
+    let reports = [first.unwrap(), second.unwrap()];
+    assert!(
+        reports.iter().any(|r| r.contains("12 without scores")),
+        "{reports:?}"
+    );
+    assert!(reports.iter().any(|r| r.contains("window")), "{reports:?}");
+    assert_eq!(recorded.urls_seen().len(), 12);
+    let empty:i64=sqlx::query_scalar("SELECT count(*) FROM request_rating_sets WHERE observed_at IS NOT NULL AND readings='[]' AND retry_at>now()+interval '6 days'").fetch_one(&t.pool).await.unwrap();
+    assert_eq!(empty, 12);
+    recorded.answer_once(
+        Method::Get,
+        "/tv/100/ratings",
+        429,
+        "{}",
+        &[("Retry-After", "900")],
+    );
+    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Show, 100)
         .await
         .unwrap();
-    recorded.answer(Method::Get, "/movie/42/ratingscombined", 503, "{}");
-    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 42)
+    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 101)
         .await
         .unwrap();
-    assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
+    assert_eq!(recorded.urls_seen().len(), 13);
+    let paused:bool=sqlx::query_scalar("SELECT blocked_until>now()+interval '14 minutes' FROM request_rating_windows WHERE connector='seerr'").fetch_one(&t.pool).await.unwrap();
+    assert!(paused);
     t.drop_db().await;
 }
 

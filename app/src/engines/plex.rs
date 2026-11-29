@@ -70,6 +70,34 @@ pub fn item_link(web: &str, machine_id: &str, rating_key: &str) -> ItemLink {
 fn is_key(rating_key: &str) -> bool {
     (1..=10).contains(&rating_key.len()) && rating_key.chars().all(|c| c.is_ascii_digit())
 }
+/// Accept only negotiated raster formats whose pixels decode within the owner's image budget.
+fn raster_poster_type(declared: Option<&str>, bytes: &[u8]) -> Option<&'static str> {
+    use image::{ImageFormat, ImageReader, Limits};
+    let format = image::guess_format(bytes).ok()?;
+    let mime = match format {
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Png => "image/png",
+        ImageFormat::WebP => "image/webp",
+        _ => return None,
+    };
+    if !declared?
+        .split(';')
+        .next()?
+        .trim()
+        .eq_ignore_ascii_case(mime)
+    {
+        return None;
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader.decode().ok()?;
+    Some(mime)
+}
+
 /// Items asked for per page, and the most pages read of one section.
 const PAGE: usize = 500;
 const MAX_PAGES: usize = 200;
@@ -260,7 +288,8 @@ fn ratings(
     list(v, "Rating")
         .iter()
         .filter_map(|r| {
-            let source = rating_source(r.get("image")?.as_str()?, r.get("type")?.as_str()?)?;
+            let image = r.get("image")?.as_str()?;
+            let source = rating_source(image, r.get("type")?.as_str()?)?;
             let mut score = float(r, "value").filter(|s| (0.0..=10.0).contains(s))?;
             let url = match source {
                 "imdb" => imdb.map(|id| format!("https://www.imdb.com/title/{id}")),
@@ -270,7 +299,17 @@ fn ratings(
                     None
                 }
             };
-            RatingSource::new(source, "plex", Some(score), None, url)
+            use singularr_sdk::model::RtClassification::*;
+            let mut reading = RatingSource::new(source, "plex", Some(score), None, url)?;
+            reading.classification = match image {
+                "rottentomatoes://image.rating.ripe" => Some(Fresh),
+                "rottentomatoes://image.rating.certified" => Some(CertifiedFresh),
+                "rottentomatoes://image.rating.rotten" => Some(Rotten),
+                "rottentomatoes://image.rating.upright" => Some(Upright),
+                "rottentomatoes://image.rating.spilled" => Some(Spilled),
+                _ => None,
+            };
+            Some(reading)
         })
         .collect()
 }
@@ -722,6 +761,18 @@ impl Plex {
         })
     }
 
+    fn photo_request(&self, thumb: &str, size: u32) -> OutRequest {
+        let size = size.clamp(64, 1200);
+        let path = format!(
+            "/photo/:/transcode?url={}&width={size}&height={size}&minSize=1&upscale=1",
+            encode_component(thumb)
+        );
+        let url = format!("{}{path}", self.base);
+        OutRequest::get(&url)
+            .header("X-Plex-Token", self.token.clone())
+            .header("Accept", "image/jpeg,image/png,image/webp")
+    }
+
     fn invalid_listing(&self, what: &'static str) -> EngineError {
         EngineError::Decode {
             engine: self.id.clone(),
@@ -929,16 +980,48 @@ impl MediaServer for Plex {
             .collect())
     }
 
+    async fn poster(
+        &self,
+        rating_key: &str,
+        size: u32,
+    ) -> Result<Option<ServerImage>, EngineError> {
+        let Some(thumb) = self.item_thumb(rating_key) else {
+            return Ok(None);
+        };
+        // Limit both the compressed response and concurrent decoder working sets. Keeping
+        // the permit inside the blocking task also counts work after client cancellation.
+        const MAX_POSTER: usize = 4 * 1024 * 1024;
+        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let invalid = || EngineError::Decode {
+            engine: self.id.clone(),
+            what: "poster",
+            message: "The server returned an unsupported image.".into(),
+        };
+        let permit = PERMITS.acquire().await.map_err(|_| invalid())?;
+        let req = self.photo_request(&thumb, size);
+        let res = self.out.send_limited(req, MAX_POSTER).await?;
+        if matches!(res.status, 401 | 403 | 404 | 410) {
+            return Ok(None);
+        }
+        expect_ok(&self.base, &res)?;
+        let claimed = res.header("content-type").map(str::to_string);
+        let image = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let content_type = raster_poster_type(claimed.as_deref(), &res.body)?;
+            Some(ServerImage {
+                content_type: content_type.into(),
+                bytes: res.body,
+            })
+        })
+        .await
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+        Ok(Some(image))
+    }
+
     async fn photo(&self, thumb: &str, size: u32) -> Result<ServerImage, EngineError> {
-        let size = size.clamp(64, 1200);
-        let path = format!(
-            "/photo/:/transcode?url={}&width={size}&height={size}&minSize=1&upscale=1",
-            encode_component(thumb)
-        );
-        let url = format!("{}{path}", self.base);
-        let req = OutRequest::get(&url)
-            .header("X-Plex-Token", self.token.clone())
-            .header("Accept", "image/jpeg,image/png,image/webp");
+        let req = self.photo_request(thumb, size);
+        let url = req.url.clone();
         let res = self.out.send(req).await?;
         expect_ok(&url, &res)?;
         let content_type = res
@@ -980,7 +1063,11 @@ mod tests {
             readings[1].url.as_deref(),
             Some("https://www.themoviedb.org/tv/42")
         );
+        use singularr_sdk::model::RtClassification::*;
         assert_eq!((readings[2].score, readings[3].score), (91.0, 0.0));
+        assert_eq!(readings[0].classification, None);
+        assert_eq!(readings[2].classification, Some(Fresh));
+        assert_eq!(readings[3].classification, Some(Upright));
     }
     use crate::core::outbound::recorded::Recorded;
     use crate::core::outbound::{Allowlist, Method};
@@ -1463,6 +1550,57 @@ mod tests {
                 .starts_with("https://plex.example.org/web/#!/server/abc123/")
         );
         assert_eq!((p.kind(), p.keeps_history()), ("plex", true));
+    }
+
+    #[tokio::test]
+    async fn native_posters_require_a_matching_raster_type_and_bound_the_response() {
+        let png = include_bytes!("../../tests/fixtures/native_poster.png");
+        assert_eq!(
+            raster_poster_type(Some("image/png; charset=binary"), png),
+            Some("image/png")
+        );
+        for (format, mime) in [
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+            (image::ImageFormat::WebP, "image/webp"),
+        ] {
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 1)
+                .write_to(&mut buffer, format)
+                .unwrap();
+            assert_eq!(raster_poster_type(Some(mime), buffer.get_ref()), Some(mime));
+        }
+        for claimed in [Some("image/jpeg"), Some("image/svg+xml"), None] {
+            assert_eq!(raster_poster_type(claimed, png), None);
+        }
+        assert_eq!(raster_poster_type(Some("image/png"), &png[..16]), None);
+        let mut corrupt = png.to_vec();
+        let idat = corrupt
+            .windows(4)
+            .position(|chunk| chunk == b"IDAT")
+            .unwrap();
+        corrupt[idat + 6] ^= 0xff;
+        assert_eq!(raster_poster_type(Some("image/png"), &corrupt), None);
+        let mut oversized = png.to_vec();
+        oversized[16..20].copy_from_slice(&50000_u32.to_be_bytes());
+        assert_eq!(raster_poster_type(Some("image/png"), &oversized), None);
+        let recorded = Recorded::new();
+        recorded.answer_bytes_with(
+            Method::Get,
+            "/photo/:/transcode",
+            200,
+            &vec![0; 4 * 1024 * 1024 + 1],
+            &[("content-type", "image/png")],
+        );
+        let server = plex(recorded.clone());
+        assert!(server.poster("invalid", 100).await.unwrap().is_none());
+        assert!(recorded.calls_sent().is_empty());
+        assert!(matches!(
+            server.poster("7", 1201).await,
+            Err(EngineError::Outbound(
+                crate::core::outbound::OutboundError::TooLarge { limit: 4194304, .. }
+            ))
+        ));
+        assert!(recorded.calls_sent()[0].url.contains("width=1200"));
     }
 
     #[test]

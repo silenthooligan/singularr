@@ -204,7 +204,7 @@ def check_native_viewer(browser, base, width, rendered):
     project = Path(__file__).resolve().parents[1]
     native = project / "app" / "src" / "face"
     css = (native / "tokens.css").read_text(encoding="utf-8") + (native / "requests.css").read_text(encoding="utf-8")
-    page.route("**/assets/requests.css", lambda r: r.fulfill(content_type="text/css", body=css))
+    page.route("**/assets/requests.css*", lambda r: r.fulfill(content_type="text/css", body=css))
     page.route("**/viewer-receipts", lambda r: r.fulfill(content_type="text/html", body=rendered.read_text(encoding="utf-8")))
     page.goto(base + "/viewer-receipts")
     expect(page.get_by_role("heading", name="My requests")).to_be_visible()

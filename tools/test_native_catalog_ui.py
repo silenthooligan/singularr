@@ -18,21 +18,30 @@ SECTIONS = [
 ]
 MOVIE = "Night Ferry"
 SHOW = "Ferry Diaries"
-COLUMNS = ["id", "title", "library", "nativeLibraries", "state", "monitored", "files", "episodes", "have", "genres"]
+COLUMNS = ["id", "title", "library", "nativeLibraries", "state", "monitored", "files", "episodes", "have", "genres", "poster"]
 
 
 def api(route):
     key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+    if key.startswith("library/posters/"):
+        payload = (Path(__file__).resolve().parents[1] / "app/tests/fixtures/native_poster.png").read_bytes()
+        route.fulfill(status=200, content_type="image/png", body=payload)
+        return
     replies = {
         "whoami": {"kind": "owner"},
         "workspace": {"name": "Workspace", "integrations": [], "libraries": SECTIONS, "portal": {"url": "https://requests.example.test"}},
         "discover": {"rows": []},
+        "search": {"query": "Ferry", "library": [
+            {"id": f"{kind}-42", "kind": kind, "title": title, "state": "inPlex",
+             "poster": f"/api/v1/library/posters/{kind}/42"}
+            for kind, title in (("movie", MOVIE), ("show", SHOW))
+        ], "titles": [], "people": [], "collections": [], "albums": [], "artists": []},
         "library/movies": {"columns": COLUMNS, "rows": [
-            ["movie-42", MOVIE, "plex-a", ["plex-a", "plex-b"], "inPlex", None, None, None, None, []],
-            ["movie-43", "Another Film", "plex-a", ["plex-a"], "inPlex", None, None, None, None, []],
+            ["movie-42", MOVIE, "plex-a", ["plex-a", "plex-b"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/movie/42"],
+            ["movie-43", "Another Film", "plex-a", ["plex-a"], "inPlex", None, None, None, None, [], None],
         ]},
         "library/shows": {"columns": COLUMNS, "rows": [
-            ["show-42", SHOW, "plex-tv", ["plex-tv"], "inPlex", None, None, None, None, []],
+            ["show-42", SHOW, "plex-tv", ["plex-tv"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/show/42"],
         ]},
         "metadata/shows/42/seasons/1": {"show": "show-42", "number": 1, "episodes": [{"number": 1, "title": "Harbour", "state": "unverified"}]},
     }
@@ -43,6 +52,7 @@ def api(route):
         ]
         replies[f"metadata/titles/{kind}/42"] = {
             "kind": kind, "id": f"{kind}-42", "tmdb": 42, "title": title,
+            "poster": f"/api/v1/library/posters/{kind}/42",
             "library": {"state": "inPlex", "library": sections[0]["name"], "monitored": None,
                         "nativeHoldings": holdings, "plex": {"url": "https://app.plex.tv/desktop/"}},
             "seasons": [{"number": 1, "total": 1}] if kind == "show" else [],
@@ -62,7 +72,15 @@ def check(browser, base, width):
     expect(library).not_to_contain_text("Another Film")
     expect(library).not_to_contain_text(SHOW)
     expect(library).not_to_contain_text("Unmonitored")
+    def decoded_art(container, kind):
+        image = container.locator(f'img[src^="/api/v1/library/posters/{kind}/42?size="]:visible').first
+        expect(image).to_be_visible()
+        assert image.evaluate("img => img.decode().then(() => img.naturalWidth)") == 1
+
+    library.get_by_role("button", name="Posters", exact=True).click()
+    decoded_art(library, "movie")
     library.get_by_role("button", name="Table", exact=True).click()
+    decoded_art(library, "movie")
     row = library.locator("tbody tr").filter(has_text=MOVIE)
     expect(row).to_contain_text("In Plex")
     expect(row).to_contain_text("Cinema, Restorations")
@@ -73,16 +91,23 @@ def check(browser, base, width):
         expect(sort).to_have_attribute("aria-sort", "descending")
     page.goto(f"{base}/shows")
     expect(library).to_contain_text(SHOW)
+    library.get_by_role("button", name="Posters", exact=True).click()
+    decoded_art(library, "show")
     library.get_by_role("button", name="Table", exact=True).click()
+    decoded_art(library, "show")
     row = library.locator("tbody tr").filter(has_text=SHOW)
     expect(row).to_contain_text("In Plex")
     expect(row.locator('[data-k="episodes"]')).to_have_text("Unknown")
     expect(library).not_to_contain_text(MOVIE)
+    page.goto(f"{base}/search?q=Ferry")
+    for kind in ("movie", "show"):
+        decoded_art(page.locator(f'.sr-section[data-kind="{kind}"]'), kind)
     for kind, title in (("movie", MOVIE), ("show", SHOW)):
         page.goto(f"{base}/title?id={kind}-42")
         expect(page.get_by_role("heading", name=title)).to_be_visible()
         hero = page.locator(".mq-hero")
         expect(hero).to_contain_text("In Plex")
+        decoded_art(hero, kind)
         expect(hero.get_by_role("link", name="Open in Plex")).to_have_attribute("href", "https://app.plex.tv/desktop/")
         expect(hero).not_to_contain_text("Unmonitored")
         band = page.locator('[data-sec="library"]')
@@ -95,6 +120,7 @@ def check(browser, base, width):
             expect(band).to_contain_text("Episode availability")
             expect(band.locator("[data-pickall], [data-title-search]")).to_have_count(0)
             expect(hero.get_by_role("button", name="Request more")).to_be_visible()
+            band.get_by_text("Browse seasons and episodes", exact=False).first.click()
             episode = band.locator("tr[data-e]").filter(has_text="Harbour")
             expect(episode).to_contain_text("Unverified")
             episode.get_by_role("button", name="Harbour").click()
@@ -121,7 +147,7 @@ if __name__ == "__main__":
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
                 for width in (390, 1440):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width)
-                    print(f"{width}px native movies, shows, sections, and episode details passed", flush=True)
+                    print(f"{width}px native movie and show artwork, search, sections, and episode details passed", flush=True)
                 browser.close()
         finally:
             server.shutdown()

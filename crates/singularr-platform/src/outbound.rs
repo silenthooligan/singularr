@@ -608,6 +608,16 @@ impl Outbound {
     /// profile says is sent again. An act is sent once. The call's final outcome counts once
     /// toward a pause of its integration.
     pub async fn send(&self, req: OutRequest) -> Result<OutResponse, OutboundError> {
+        self.send_limited(req, usize::MAX).await
+    }
+
+    /// Apply a smaller streaming response limit for a particular read, while retaining the
+    /// connector's own ceiling, admission, retries and transport.
+    pub async fn send_limited(
+        &self,
+        req: OutRequest,
+        max_body: usize,
+    ) -> Result<OutResponse, OutboundError> {
         let checked = self.admit(&req)?;
         let guard = self.guard(&checked.label);
         // A notification's post and a call of Singularr's own count toward no pause. Their
@@ -631,7 +641,13 @@ impl Outbound {
             }
             let permit = guard.permits.acquire().await.ok();
             let result = self
-                .dispatch(&req, &checked, None, guard.profile.max_body, attempt)
+                .dispatch(
+                    &req,
+                    &checked,
+                    None,
+                    max_body.min(guard.profile.max_body),
+                    attempt,
+                )
                 .await;
             drop(permit);
             let (count, cause, retry) = verdict(&result, checked.class, &host);

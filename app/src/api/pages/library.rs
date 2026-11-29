@@ -203,7 +203,15 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
 
 /// The whole table of one kind.
 pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult<LibraryTable> {
-    let titles = catalog_store::library_rows(pool, kind.as_str()).await?;
+    let mut titles = catalog_store::library_rows(pool, kind.as_str()).await?;
+    crate::api::artwork::fill(
+        pool,
+        titles
+            .iter_mut()
+            .filter(|r| !r.native_libraries.is_empty())
+            .filter_map(|r| Some((kind, r.tmdb_id?, &mut r.poster_url))),
+    )
+    .await?;
     let motions: HashMap<i64, Motion> = cards::motions(pool).await?;
     let tmdb: Vec<i64> = titles.iter().filter_map(|r| r.tmdb_id).collect();
     let requested: HashSet<(String, i64)> = cards::requested(pool, &tmdb).await?;

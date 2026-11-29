@@ -1,0 +1,10 @@
+Seerr v3.5.2, commit 18a90b4ed962cc56abc9087e305da5c18a3c7275
+The owner media facts card ports the movie and TV layouts, release icons and external links to Singularr’s HTML renderer.
+https://github.com/seerr-team/seerr/blob/18a90b4ed962cc56abc9087e305da5c18a3c7275/src/components/MovieDetails/index.tsx
+https://github.com/seerr-team/seerr/blob/18a90b4ed962cc56abc9087e305da5c18a3c7275/src/components/TvDetails/index.tsx
+https://github.com/seerr-team/seerr/blob/18a90b4ed962cc56abc9087e305da5c18a3c7275/src/components/ExternalLinkBlock/index.tsx
+https://github.com/seerr-team/seerr/blob/18a90b4ed962cc56abc9087e305da5c18a3c7275/src/styles/globals.css
+
+The service SVG files are verbatim copies from src/assets/services. The physical release icon comes from MovieDetails. See LICENSE-Seerr.txt.
+The theatrical and digital release icons use the paths from @heroicons/react 2.2.0, TicketIcon and CloudIcon. See LICENSE-heroicons.txt.
+flags.css is the original 3x2 stylesheet from country-flag-icons 1.6.16. See LICENSE-flags.txt.

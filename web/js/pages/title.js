@@ -1,6 +1,5 @@
 /* The title page, for a movie or a show: one page in sections under the header.
-   Overview (what it is, the key people, the details), what the library has of it (a movie's
-   files by edition, a show's seasons and episodes), cast, crew, videos, related titles and
+   Library files, asset metadata, cast, crew, videos, related titles and
    history. A bar of the sections stays under the top bar and follows the scroll. */
 (() => {
   'use strict';
@@ -36,14 +35,10 @@
   const trackNav = key => html`<span class="mq-slider-nav">
     <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-slide="-1" data-for="tr-${key}" aria-label="Scroll back">${icon('left')}</button>
     <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-slide="1" data-for="tr-${key}" aria-label="Scroll forward">${icon('right')}</button></span>`;
-  /* A tile: a label, a value and a line under it. o.word marks a value that is a word (set smaller than a number), o.tone colors the value. */
-  const stat = (label, value, sub, o = {}) => html`<div class="mq-stat"${raw(o.tone ? ` data-tone="${o.tone}"` : '')}><span class="mq-stat-label">${label}</span><span class="mq-stat-value${o.word ? ' mq-stat-value--word' : ''}">${value}</span><span class="mq-stat-sub">${sub || ''}</span></div>`;
+
   const copyBtn = (text, what, label) => html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-copy="${text}" data-copied="${what}" aria-label="${label}" data-tip="${label}">${icon('copy', 'mq-icon--sm')}</button>`;
   /* The folder a title is kept in: one line under what the library has of it, with a button that copies it. */
   const folderLine = (lib, alone) => (lib?.path ? html`<div class="mq-folder${alone ? ' mq-folder--alone' : ''}"><span class="mq-folder-label">${icon('folder', 'mq-icon--sm')}Folder</span><code>${lib.path}</code>${copyBtn(lib.path, 'Path', 'Copy path')}</div>` : '');
-  /* Whether a file meets the cutoff of its quality profile. */
-  const fitMark = below => html`<span class="mq-state" data-tone="${below ? 'info' : 'ok'}"${raw(below ? ' data-tip="Below the cutoff"' : '')}><span class="mq-dot"></span>${below ? 'Can be upgraded' : 'Cutoff met'}</span>`;
-  const playedTile = plays => (plays ? stat('Played', plays.count ? MQ.plural(plays.count, 'time') : 'Never', plays.last ? `Last on ${fmt.date(plays.last, true)}` : '', { word: !plays.count }) : '');
 
   const searchButton = (level, name, small = false) => html`<button type="button" class="mq-btn${small ? ' mq-btn--sm' : ''}" data-title-search="${level}" aria-label="Search ${name}" aria-haspopup="menu" aria-expanded="false">${icon('search', 'mq-icon--sm')}Search</button>`;
 
@@ -189,7 +184,6 @@
           show ? fmt.cap(t.status) : '',
         ])}
         ${t.tagline ? html`<p class="mq-hero-tagline">${t.tagline}</p>` : ''}
-        ${MQ.ratings(t)}
         <div class="mq-hero-actions">${actions}</div>
       </div></div></div>`;
   }
@@ -204,39 +198,70 @@
     return [...by.entries()].sort((a, b) => KEY_JOBS.indexOf(a[0]) - KEY_JOBS.indexOf(b[0])).slice(0, 6);
   }
   function detailsPanel(t) {
-    const d = t.dates || {};
-    const names = list => MQ.join((list || []).map(x => (x.browse || x.key ? html`<a href="${MQ.to('browse', { key: x.browse || x.key })}">${x.name}</a>` : x.name)), ', ');
+    // Port of Seerr MovieDetails, TvDetails and ExternalLinkBlock (v3.5.2).
+    const dates = t.dates || {};
+    const stack = values => values.length ? html`<span class="mq-fact-stack">${values.map(value => html`<span>${value}</span>`)}</span>` : '';
+    const names = list => stack((list || []).map(x => x.browse || x.key
+      ? html`<a href="${MQ.to('browse', { key: x.browse || x.key })}">${x.name}</a>` : x.name));
+    const dateLabel = value => {
+      if (!value) return '';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat(undefined, {
+        year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC',
+      }).format(date);
+    };
+    const artRoot = 'brand/seerr-links/';
+    const releaseTypes = [['Theatrical', dates.theatrical], ['Digital', dates.digital], ['Physical', dates.physical]];
+    const releases = releaseTypes.filter(([, date]) => date).map(([label, date]) => html`<span class="mq-release-date"><img src="${artRoot}${label.toLowerCase()}.svg" alt="${label}" title="${label} release"> ${dateLabel(date)}</span>`);
+    const money = amount => Number.isFinite(amount) && amount > 0
+      ? new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }).format(amount) : '';
+    const countries = stack((t.countries || []).map(c => html`${/^[A-Z]{2}$/.test(c) ? html`<span aria-hidden="true" class="mq-country-flag flag:${c}"></span>` : ''}${fmt.country(c)}`));
     const episodes = (t.seasons || []).reduce((n, s) => n + (s.total || s.episodes?.length || 0), 0);
-    const facts = show
-      ? [['Status', fmt.cap(t.status)], ['First aired', fmt.date(d.first)], ['Last aired', fmt.date(d.last)],
-        ['Next episode', d.next ? html`${fmt.date(d.next)} <span class="muted">(${fmt.rel(d.next)})</span>` : ''],
-        ['Network', names(t.networks)], ['Episodes', episodes ? `${fmt.num(episodes)} in ${MQ.plural(t.seasons.length, 'season')}` : ''],
-        ['Episode length', t.runtime ? fmt.dur(t.runtime) : ''], ['Original title', t.originalTitle && t.originalTitle !== t.title ? t.originalTitle : ''],
-        ['Language', fmt.lang(t.language)], ['Country', (t.countries || []).map(fmt.country).join(', ')], ['Studios', names(t.studios)]]
-      : [['Status', t.status], ['In theaters', fmt.date(d.theatrical)], ['Digital', fmt.date(d.digital)], ['Physical', fmt.date(d.physical)],
-        ['Runtime', fmt.dur(t.runtime)], ['Original title', t.originalTitle && t.originalTitle !== t.title ? t.originalTitle : ''],
-        ['Language', fmt.lang(t.language)], ['Country', (t.countries || []).map(fmt.country).join(', ')], ['Studios', names(t.studios)],
-        ['Budget', fmt.money(t.budget)], ['Revenue', fmt.money(t.revenue)]];
-    const ratings = MQ.ratingDetails(t);
-    const L = t.links || {};
-    const outside = [['TMDB', L.tmdb], ['IMDb', L.imdb], ['TVDB', L.tvdb], ['Trakt', L.trakt], ['Letterboxd', L.letterboxd], ['Website', L.homepage]].filter(x => x[1]);
-    return html`<section class="mq-panel"><div class="mq-panel-head"><h3>Details</h3></div>
-      ${MQ.facts(facts)}
-      ${ratings ? html`<div class="mq-title-rating-details"><h4>Publisher ratings</h4>${ratings}</div>` : ''}
-      ${t.watch?.length ? html`<div class="mq-facts"><div style="border-block-start:1px solid var(--line)"><dt>Streaming on</dt><dd><span class="mq-logos">${t.watch.slice(0, 8).map(w => html`<img src="${MQ.img(w.logo, 'w92')}" alt="${w.name}" data-tip="${w.name}" loading="lazy">`)}</span></dd></div></div>` : ''}
-      ${outside.length ? html`<div class="mq-extlinks">${outside.map(([k, u]) => html`<a class="mq-tag" href="${u}" target="_blank" rel="noopener noreferrer">${k}</a>`)}</div>` : ''}</section>`;
+    const facts = [
+      ['Original title', t.originalTitle && t.originalTitle !== t.title ? t.originalTitle : ''], ['Status', fmt.cap(t.status)],
+      ...(show ? [['First aired', dateLabel(dates.first)], ['Last aired', dateLabel(dates.last)], ['Next episode', dateLabel(dates.next)],
+        ['Network', names(t.networks)], ['Episodes', episodes ? `${fmt.num(episodes)} in ${MQ.plural(t.seasons.length, 'season')}` : '']]
+        : [[releases.length > 1 ? 'Release dates' : 'Release date', releases.length ? stack(releases) : dateLabel(dates.release)], ['Revenue', money(t.revenue)], ['Budget', money(t.budget)]]),
+      ['Original language', fmt.lang(t.language)], ['Production countries', countries], ['Studios', names(t.studios)],
+    ];
+    const scores = MQ.ratings(t);
+    const readings = MQ.ratingDetails(t);
+    const links = t.links || {};
+    const rt = MQ.ratingDisplay.scores(t).find(r => ['rtCritics', 'rtAudience'].includes(r.source) && r.url);
+    const imdb = /^tt[0-9]+$/.test(t.imdb || '') ? t.imdb : '';
+    const destinations = [
+      ['Plex', 'plex', t.library?.plex?.url], ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb],
+      ['IMDb', 'imdb', links.imdb], ['Rotten Tomatoes', 'rt', rt?.url], ['Trakt', 'trakt', links.trakt],
+      ['Simkl', 'simkl', imdb && `https://api.simkl.com/redirect?to=Simkl&imdb=${encodeURIComponent(imdb)}`],
+      ['Letterboxd', 'letterboxd', !show && links.letterboxd],
+    ];
+    const external = destinations.filter(([label, , url]) => {
+      try {
+        const u = new URL(url);
+        return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password &&
+          (label !== 'Rotten Tomatoes' || (u.protocol === 'https:' && u.hostname === 'www.rottentomatoes.com'));
+      } catch { return false; }
+    });
+    const homepage = /^https?:\/\//i.test(links.homepage || '') ? links.homepage : null;
+    return html`<section class="mq-panel mq-asset-record media-facts" aria-label="Asset metadata">
+      ${scores ? html`<div class="mq-asset-ratings media-ratings">${scores}</div>` : ''}
+      <dl>${facts.filter(([, v]) => String(v ?? '') !== '').map(([label, value]) => html`<div class="media-fact"><dt>${label}</dt><dd class="media-fact-value">${value}</dd></div>`)}</dl>
+      ${external.length ? html`<nav class="mq-asset-links" aria-label="External title links">${external.map(([label, logo, url]) => html`<a href="${url}" aria-label="${label}" title="${label}" target="_blank" rel="noopener noreferrer"><img class="mq-service-${logo}" src="${artRoot}${logo}.svg" alt=""></a>`)}</nav>` : ''}
+      </section>
+      ${t.watch?.length ? html`<div class="mq-asset-watch"><b>Streaming on</b><span class="mq-logos">${t.watch.slice(0, 8).map(w => w.logo ? html`<img src="${MQ.img(w.logo, 'w92')}" alt="${w.name}" title="${w.name}" loading="lazy">` : html`<span>${w.name}</span>`)}</span></div>` : ''}
+      ${readings || homepage ? html`<details class="mq-title-rating-details"><summary>Rating sources</summary>${readings}${homepage ? html`<a class="mq-link" href="${homepage}" target="_blank" rel="noopener noreferrer">Official website</a>` : ''}</details>` : ''}`;
   }
   function overviewBand(t) {
     const people = keyPeople(t);
     const stars = (t.cast || []).slice(0, 6);
-    return band('overview', 'Overview', html`<div class="mq-grid-2">
+    return band('overview', 'Asset details', html`<div class="mq-asset-layout"><aside>${detailsPanel(t)}</aside>
       <div>
         <p class="mq-overview">${t.overview || 'No overview'}</p>
         ${people.length ? html`<dl class="mq-crewgrid">${people.map(([job, list]) => html`<div><dt>${job}</dt><dd>${MQ.join(list.slice(0, 3).map(p => html`<a href="${MQ.link(p.id)}">${p.name}</a>`), ', ')}</dd></div>`)}</dl>` : ''}
         ${stars.length ? html`<div class="mq-starring"><h3>Starring</h3><div class="mq-stars">${stars.map(p => html`<a class="mq-star" href="${MQ.link(p.id)}">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}<span><b>${p.name}</b><small>${p.role || ''}</small></span></a>`)}</div></div>` : ''}
         ${t.keywords?.length ? html`<div class="mq-tags mt-5">${t.keywords.slice(0, 14).map(k => html`<span class="mq-tag">${k}</span>`)}</div>` : ''}
       </div>
-      <aside>${detailsPanel(t)}</aside></div>`);
+      </div>`);
   }
 
   /* ------------------------------------------- what the library has: a movie */
@@ -249,10 +274,6 @@
         ${asked.map(r => html`<div class="mq-row">${MQ.user(r.by)}<span class="muted">${MQ.what(r.what)} · ${fmt.rel(r.at)}</span>${MQ.stateDot(r.status)}</div>`)}</div>
       <button class="mq-btn mq-btn--primary mq-btn--lg" data-request>${icon('plus')}Request</button></div>`;
   }
-  /* A movie's files. The tiles say what the library has of the title at a glance. Under them each file is
-     a card of its own: who it is (edition, quality, whether it is at its profile) with what can be done to
-     it, its name written out in full, what it is as a row of facts that every card lays out the same way
-     (so several files compare down the page), and what processing did to it. The folder closes the list. */
   const fileRows = t => {
     const rows = filesOf(t).map((f, i) => ({ ...f, id: 'f' + i }));
     for (const e of t.library?.editions || []) if (!e.files?.length && e.wanted) rows.push({ id: 'w' + e.key, edition: e.label, missing: true });
@@ -261,57 +282,10 @@
   /* The runs of a title that are about one file: it is what a run made, or what a run was sent. */
   const runsOf = (t, f) => (t.processing?.runs || []).filter(r => r.id === f.processing?.run || r.result?.file === f.fileName || r.source?.file === f.fileName);
   const megabits = f => (f.size && typeof f.runtime === 'number' && f.runtime > 0 ? (f.size * 8) / (f.runtime * 60) / 1e6 : null);
-  /* How long ago, for the line under a date: days while it is recent, then months, then years. */
-  const ago = v => {
-    if (!v) return '';
-    const days = Math.floor((MQ.now - new Date(v)) / 86400000);
-    if (days < 0) return '';
-    if (days < 31) return fmt.rel(v);
-    if (days < 365) return `${Math.round(days / 30.4)} months ago`;
-    const years = Math.round((days / 365.25) * 10) / 10;
-    return `${Number.isInteger(years) || years >= 10 ? Math.round(years) : years} ${years === 1 ? 'year' : 'years'} ago`;
-  };
-  /* The line under a score: how many traits made it, and the one that weighs most. */
-  const scoreLine = f => {
-    const top = [...(f.trace || [])].sort((a, b) => Math.abs(b.points || 0) - Math.abs(a.points || 0))[0];
-    return MQ.join([f.trace?.length ? MQ.plural(f.trace.length, 'trait') : '', top ? `${top.label} ${top.points > 0 ? '+' : ''}${fmt.num(top.points)}` : ''], ' · ');
-  };
-  /* One fact of a file: a small label, the value, and a quieter line of detail. */
-  const fact = (label, value, detail, tip) => html`<div class="mq-fact"${raw(tip ? ` data-tip="${MQ.esc(tip)}"` : '')}><dt>${label}</dt><dd><b>${value || html`<span class="faint">Unknown</span>`}</b>${detail ? html`<small>${detail}</small>` : ''}</dd></div>`;
-  function fileFacts(f) {
-    const mbps = megabits(f);
-    const subs = f.subs || [];
-    return html`<dl class="mq-facts-row">
-      ${fact('Video', MQ.media.video({ video: mediaOf(f).video, bitDepth: mediaOf(f).bitDepth }), MQ.join([resolutionWord(f), mediaOf(f).range, f.fps ? `${f.fps} fps` : ''], ' · '))}
-      ${fact('Audio', audio(f), fmt.langs(f.audioLangs))}
-      ${fact('Subtitles', subs.length ? (subs.length > 2 ? MQ.plural(subs.length, 'language') : fmt.langs(subs)) : html`<span class="faint">None</span>`, subs.length > 2 ? fmt.langs(subs, 6) : '', subs.length > 6 ? fmt.langs(subs, 99) : '')}
-      ${fact('Size', fmt.size(f.size), MQ.join([mbps ? `${mbps >= 10 ? Math.round(mbps) : mbps.toFixed(1)} Mbps` : '', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : ''], ' · '), mbps ? 'Average bitrate' : '')}
-      ${fact('Score', f.score != null ? fmt.num(f.score) : '', scoreLine(f), 'Quality profile score')}
-      ${fact('Release group', f.group || html`<span class="faint">None</span>`, (f.formats || []).filter(x => x !== f.group).slice(0, 3).join(', '))}
-      ${fact('Added', fmt.date(f.added), ago(f.added), f.added ? fmt.datetime(f.added) : '')}</dl>`;
-  }
+
   /* The runs of a show that are about one episode, newest first. */
   const episodeRuns = (t, season, number) => (t.processing?.runs || []).filter(r => r.episode && r.episode.season === season && r.episode.number === number);
-  /* A title's processing as a tile: what is open now, else how many runs there were and the last one. */
-  function processTile(t) {
-    const p = t.processing; if (!p || !MQ.proc) return '';
-    const runs = p.runs || [];
-    const open = runs.filter(MQ.proc.isOpen);
-    const stuck = open.filter(r => r.stuck).length;
-    const last = runs[0];
-    if (open.length) return stat('Processing', `${open.length} open`, stuck ? `${stuck} stuck` : `${open[0].flowLabel || open[0].flow}, ${MQ.proc.word(open[0]).toLowerCase()}`, { word: true, tone: stuck ? 'warn' : '' });
-    if (!runs.length) return stat('Processing', 'None', '', { word: true });
-    return stat('Processing', MQ.plural(p.total || runs.length, 'run'), last ? `Last: ${last.flowLabel || last.flow}, ${fmt.date(last.finished || last.at, true)}` : '', { word: true });
-  }
-  /* What processing did to a file, in one line. Nothing is drawn when the installation reads no processing service. */
-  function processLine(t, f) {
-    if (!t.processing || !MQ.proc) return '';
-    const mine = runsOf(t, f);
-    const run = mine.find(r => MQ.proc.isOpen(r)) || mine[0];
-    if (!run) return html`<div class="mq-file-proc" data-none="1">${icon('refresh', 'mq-icon--sm')}<span class="mq-file-proc-text muted">Not processed</span></div>`;
-    return html`<div class="mq-file-proc" data-tone="${run.stuck ? 'warn' : (MQ.proc.STATES[run.state] || ['', 'mute'])[1]}">${icon('refresh', 'mq-icon--sm')}<span class="mq-file-proc-text">${MQ.proc.sentence(run)}</span>
-      <button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-run="${run.id}">${mine.length > 1 ? `${mine.length} runs` : 'View run'}${icon('right', 'mq-icon--sm')}</button></div>`;
-  }
+
   /* Runs of the title on a file this page does not list (a file that was replaced since, or one in another
      folder): the open ones and the ones that failed, so nothing is in motion or broken out of sight. */
   function otherRuns(t, files) {
@@ -325,40 +299,25 @@
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
-    if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Library', MQ.kv([
-      ['Plex library', plexLibraries(lib)], ['File details', 'Unknown'],
-    ]), { sunk: true });
-    if (!lib || !rows.length) return band('library', 'Request', askBox(t), { sunk: true });
+    if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
+    if (!lib || !rows.length) return band('library', 'Files', html`<div class="mq-files-empty">${askBox(t)}</div>`);
     const real = rows.filter(r => !r.missing);
-    const best = [...real].sort((a, b) => (b.resolution || 0) - (a.resolution || 0) || (b.score || 0) - (a.score || 0))[0];
-    const below = rows.some(r => r.cutoffMet === false);
-    const size = real.reduce((n, f) => n + (f.size || 0), 0);
-    const editions = new Set(real.map(r => r.edition)).size;
-    const many = real.length > 1;
-    const tiles = html`<div class="mq-stats">
-      ${stat('Library', lib.library || 'None', lib.added ? `Added ${fmt.date(lib.added)}` : '', { word: true })}
-      ${stat('Quality profile', lib.profile || 'None', lib.profile ? fitMark(below) : '', { word: true })}
-      ${stat('On disk', fmt.size(size) || 'Unknown', `${MQ.plural(real.length, 'file')}${editions > 1 ? ` in ${editions} editions` : ''}`)}
-      ${many && best ? stat('Best file', MQ.quality(best), MQ.join([video(best), audio(best)], ' · '), { word: true }) : ''}
-      ${stat('Monitored', lib.monitored === false ? 'No' : 'Yes', '', { word: true })}
-      ${playedTile(lib.plays)}</div>`;
-    const canProcess = !!t.processing && !!MQ.proc;
-    const card = f => (f.missing
-      ? html`<article class="mq-file mq-file--missing" data-file="${f.id}">
-          <header class="mq-file-head"><div class="mq-file-id"><b>${f.edition}</b>${MQ.stateDot('missing')}</div>
-            <div class="mq-file-actions">${MQ.act('Unmonitor', { sm: true, ghost: true, icon: 'x', needs: 'manager', kind })}</div></header></article>`
-      : html`<article class="mq-file" data-file="${f.id}" tabindex="0" aria-label="${f.edition}, ${f.fileName || ''}">
-          <header class="mq-file-head">
-            <div class="mq-file-id"><b>${f.edition}</b>${f.isDefault && rows.length > 1 ? html`<span class="mq-badge mq-badge--line" data-tip="Edition played first">Default</span>` : ''}${MQ.quality(f)}${fitMark(f.cutoffMet === false)}</div>
-            <div class="mq-file-actions">${searchButton('file', f.fileName || f.edition, true)}${canProcess ? html`<button type="button" class="mq-btn mq-btn--sm" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Process</button>` : ''}
-              <button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-filemenu="${f.id}" aria-label="More actions">${icon('more')}</button></div></header>
-          <div class="mq-file-name" aria-label="File name">${icon('file', 'mq-icon--sm')}<code>${f.fileName || 'Unknown'}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}</div>
-          ${fileFacts(f)}
-          ${processLine(t, f)}</article>`);
-    const tools = html`${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}`;
-    return band('library', 'Files', html`${tiles}
-      ${!MQ.live && t.sample?.includes('editions') ? html`<p class="mq-section-note mt-3"><span class="mq-badge mq-badge--line" data-tip="Sample editions">Sample</span></p>` : ''}
-      <div class="mq-files mt-5" id="files">${rows.map(card)}${otherRuns(t, real)}${folderLine(lib)}</div>`, { sunk: true, count: real.length, tools });
+    const bytes = real.every(f => f.size > 0) ? real.reduce((n, f) => n + f.size, 0) : null;
+    const row = f => f.missing
+      ? html`<div class="mq-file-row mq-file-row--missing"><span>${f.edition}</span>${MQ.stateDot('missing')}${MQ.act('Unmonitor', { sm: true, ghost: true, icon: 'x', needs: 'manager', kind })}</div>`
+      : html`<article class="mq-file mq-file-row" data-file="${f.id}">
+          <button type="button" class="mq-file-open" data-file-open aria-label="File details for ${f.fileName || f.edition}">
+            ${icon('file')}<span class="mq-file-caption"><b>${f.edition || 'File'}${f.isDefault && real.length > 1 ? html` <small>Default</small>` : ''}</b>
+            <code title="${f.fileName || ''}">${f.fileName || 'File name unavailable'}</code></span></button>
+          <div class="mq-file-format">${MQ.quality(f)}${video(f) ? html`<small>${video(f)}</small>` : ''}</div>
+          <span class="mq-file-size">${fmt.size(f.size) || '—'}</span>
+          <button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-filemenu="${f.id}" aria-label="Actions for ${f.fileName || f.edition}">${icon('more')}</button>
+        </article>`;
+    return band('library', 'Files', html`<div class="mq-compact-files" id="files">${rows.map(row)}${otherRuns(t, real)}</div>
+      <details class="mq-library-more"><summary>Library details${bytes ? html`<span>${fmt.size(bytes)} total</span>` : ''}</summary>
+        ${MQ.kv([['Library', lib.library], ['Quality profile', lib.profile], ['Monitored', lib.monitored == null ? '' : lib.monitored ? 'Yes' : 'No'],
+          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']])}${folderLine(lib)}
+        <div class="mq-row">${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}</div></details>`, { count: real.length });
   }
   function wireFiles(t, root) {
     const host = $('#files', root); if (!host) return;
@@ -373,9 +332,9 @@
       const mine = t.processing && MQ.proc ? runsOf(t, f) : [];
       const d = MQ.drawer({
         title: `${f.edition}, ${[resolutionWord(f), f.source].filter(Boolean).join(' ')}`, sub: t.title, wide: true, onClose: () => el.removeAttribute('data-open'),
-        body: html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>
+        body: html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}
             <div style="margin-top:12px">${MQ.kv([['Release name', f.sceneName ? html`<span class="mono" style="font-size:12px">${f.sceneName}</span>` : ''], ['Folder', t.library?.path ? html`<span class="mono" style="font-size:12px">${t.library.path}</span>` : ''], ['Library', f.library], ['Added', fmt.datetime(f.added)], ['Size', fmt.size(f.size)]])}</div>
-            <h4>Media</h4>${MQ.kv([['Quality', MQ.quality(f)], ['Video', video(f)], ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Audio', audio(f)], ['Audio languages', fmt.langs(f.audioLangs, 99)], ['Subtitles', fmt.langs(f.subs, 99)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime], ['Release group', f.group],
+            <h4>Media</h4>${MQ.kv([['Quality', MQ.quality(f)], ['Cutoff', f.cutoffMet == null ? '' : f.cutoffMet ? 'Met' : 'Can be upgraded'], ['Score', f.score == null ? '' : String(f.score)], ['Bitrate', megabits(f) ? megabits(f).toFixed(1) + ' Mbps' : ''], ['Video', video(f)], ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Audio', audio(f)], ['Audio languages', fmt.langs(f.audioLangs, 99)], ['Subtitles', fmt.langs(f.subs, 99)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime], ['Release group', f.group],
               ['Formats', f.formats?.length ? html`<span class="mq-tags">${f.formats.map(x => html`<span class="mq-tag">${x}</span>`)}</span>` : '']])}
             ${f.trace?.length ? html`<h4>Score</h4>${MQ.trace(f.trace, f.score)}` : ''}
             ${mine.length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${mine.map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`,
@@ -388,10 +347,11 @@
         if (e.target.closest('[data-process]')) MQ.proc.send(t, f);
       });
     };
-    /* A press on a card opens the file, except on a control in it or at the end of selecting its name. */
+    /* Keep edition actions bound to the selected file as the drawer or menu opens. */
     host.addEventListener('click', e => {
       const el = e.target.closest('.mq-file'); if (!el) return;
       const f = byId(el.dataset.file);
+      if (e.target.closest('[data-file-open]')) { details(el); return; }
       const search = e.target.closest('[data-title-search="file"]');
       if (search) { searchMenu(search, t, [fileScope(f)]); return; }
       const run = e.target.closest('[data-run]'); if (run) { $$('.mq-file[data-open]', host).forEach(x => x.removeAttribute('data-open')); el.dataset.open = '1'; openRun(run.dataset.run, el); return; }
@@ -400,6 +360,8 @@
       if (menu) {
         MQ.menu(menu, [
           { label: 'Open details', icon: 'panel', onClick: () => details(el) },
+          { label: 'Search releases', icon: 'search', onClick: () => searchMenu(menu, t, [fileScope(f)]) },
+          ...(t.processing && MQ.proc ? [{ label: 'Send to processing', icon: 'refresh', onClick: () => MQ.proc.send(t, f) }] : []),
           { label: 'Copy path', icon: 'copy', onClick: () => MQ.copy([t.library?.path, f.fileName].filter(Boolean).join('/'), 'Path') }, '-',
           { label: 'Make default', icon: 'star', disabled: true, tip: MQ.needTip('manager', kind) },
           { label: 'Delete file', icon: 'trash', tone: 'bad', disabled: true, tip: MQ.needTip('manager', kind) },
@@ -426,17 +388,17 @@
   }
   function seasonsBand(t) {
     const lib = t.library;
-    const known = (t.seasons || []).length;
-    const n = episodeCounts(t);
-    const tiles = plexOnly(t) ? MQ.kv([['Plex library', plexLibraries(lib)], ['Episode availability', 'Unverified']]) : lib ? html`<div class="mq-stats">
-      ${stat('Library', lib.library || 'None', lib.added ? `Added ${fmt.date(lib.added)}` : '', { word: true })}
-      ${stat('Episodes', html`${fmt.num(n.have)}<small>of ${fmt.num(n.total)}</small>`, n.have >= n.total ? '' : `${fmt.num(n.total - n.have)} not in the library`, { tone: n.have >= n.total ? '' : 'warn' })}
-      ${lib.size ? stat('On disk', fmt.size(lib.size), `${MQ.plural(known, 'season')}${t.status ? ', ' + String(t.status).toLowerCase() : ''}`) : stat('Seasons', known, t.status ? fmt.cap(t.status) : '')}
-      ${stat('Quality profile', lib.profile || 'None', lib.monitored === false ? 'Unmonitored' : 'Monitored', { word: true })}
-      ${t.dates?.next ? stat('Next episode', fmt.date(t.dates.next, true), fmt.cap(fmt.rel(t.dates.next)), { word: true }) : ''}
-      ${processTile(t)}
-      ${playedTile(lib.plays)}</div>` : askBox(t);
-    return band('library', 'Seasons', html`${tiles}<div id="seasons" class="mt-5"></div>${folderLine(lib, true)}`, { sunk: true, count: known || undefined });
+    const seasons = (t.seasons || []).length;
+    const counts = episodeCounts(t);
+    const tracked = lib && !plexOnly(t);
+    const summary = plexOnly(t) ? [plexLibraries(lib), 'Episode availability unverified']
+      : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fmt.size(lib.size) : ''];
+    const opened = MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
+    return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
+      <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
+        <div id="seasons"></div>${folderLine(lib, true)}
+        ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null ? '' : lib.monitored ? 'Yes' : 'No'],
+          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']]) : ''}</details>`);
   }
   function wireSeasons(t, root) {
     const host = $('#seasons', root); if (!host) return;
@@ -636,8 +598,8 @@
       title: ep.title || `Episode ${ep.number}`, sub: `${t.title} · ${fmt.ep(s.number, ep.number)}${ep.airDate ? ' · ' + fmt.date(ep.airDate) : ''}`, wide: true,
       head: st ? html`<div class="mq-row" style="margin-top:6px">${MQ.badge(st)}</div>` : '',
       body: html`${ep.still ? html`<img src="${MQ.img(ep.still, 'w780')}" alt="" style="border-radius:6px;margin-top:14px;inline-size:100%">` : ''}<p class="mt-3">${ep.overview || ''}</p>
-        ${f ? html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>
-            <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(f)], ['Video', video(f)], ['Audio', audio(f)], ['Size', fmt.size(f.size)], ['Release group', f.group], ['Score', fmt.num(f.score)], ['Added', fmt.datetime(f.added)]])}</div>
+        ${f ? html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}
+            <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(f)], ['Cutoff', f.cutoffMet == null ? '' : f.cutoffMet ? 'Met' : 'Can be upgraded'], ['Score', f.score == null ? '' : String(f.score)], ['Bitrate', megabits(f) ? megabits(f).toFixed(1) + ' Mbps' : ''], ['Video', video(f)], ['Audio', audio(f)], ['Size', fmt.size(f.size)], ['Release group', f.group], ['Score', fmt.num(f.score)], ['Added', fmt.datetime(f.added)]])}</div>
             ${t.processing && MQ.proc && episodeRuns(t, s.number, ep.number).length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${episodeRuns(t, s.number, ep.number).map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`
           : html`<div class="mt-5">${MQ.callout(st === 'unaired' ? 'Not aired' : plexOnly(t) ? 'Episode availability is unverified' : 'Not in the library', '', st === 'unaired' ? 'info' : 'warn')}</div>`}`,
       foot: f
@@ -815,10 +777,17 @@
         root.innerHTML = String(MQ.empty('Title not found', '', 'alert'));
         return;
       }
+      if (t.countries?.length && !document.querySelector('link[data-title-flags]')) {
+        const flags = document.createElement('link');
+        flags.rel = 'stylesheet';
+        flags.href = 'brand/seerr-links/flags.css';
+        flags.dataset.titleFlags = '';
+        document.head.append(flags);
+      }
       document.title = `${t.title} · ${MQ.workspace?.name || 'Singularr'}`;
       const col = t.collection ? await MQ.collection(t.collection.id) : null;
       root.innerHTML = String(html`${hero(t)}<nav class="mq-secnav" id="secnav" aria-label="Sections"></nav>
-        ${overviewBand(t)}${show ? seasonsBand(t) : filesBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t, col)}${historyBand(t)}`);
+        ${show ? seasonsBand(t) : filesBand(t)}${overviewBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t, col)}${historyBand(t)}`);
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
       wireHistory(t, root);

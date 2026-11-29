@@ -265,3 +265,167 @@ async fn native_catalog_pruning_retires_only_records_whose_last_owner_went() {
     assert_eq!(keys, vec!["unrelated".to_owned()]);
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn native_poster_uses_current_typed_holdings_and_preserves_existing_artwork() {
+    use super::{
+        Area, Body, Grant, Journal, Method, PLEX, Recorded, Request, ServiceExt, StatusCode,
+        get_ok, granted, routes, state_on, table_rows,
+    };
+    use singularr::metadata::records::title_path;
+    let Some(db) = TestDb::new("native_poster").await else {
+        return;
+    };
+    let pool = &db.pool;
+    let movie = item("100", "movie", "plex-1", Some(42));
+    let show = item("200", "show", "plex-2", Some(42));
+    let mut edition = movie.clone();
+    edition.rating_key = "101".into();
+    edition.library_id = "plex-3".into();
+    listing(pool, "plex", &[movie.clone(), edition, show.clone()], true).await;
+    listing(pool, "offline", std::slice::from_ref(&movie), true).await;
+    let first = store::native_poster_sources(
+        pool,
+        TitleKind::Movie,
+        42,
+        &["plex".into(), "offline".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first,
+        vec![
+            ("offline".into(), "100".into()),
+            ("plex".into(), "100".into()),
+            ("plex".into(), "101".into())
+        ]
+    );
+    let recorded = Recorded::new();
+    let png = include_bytes!("../fixtures/native_poster.png");
+    recorded.answer_with(
+        Method::Get,
+        "%2F100%2Fthumb",
+        200,
+        "not an image",
+        &[("content-type", "image/png")],
+    );
+    recorded.answer_bytes_with(
+        Method::Get,
+        "%2F101%2Fthumb",
+        200,
+        png,
+        &[("content-type", "image/png")],
+    );
+    recorded.answer_with(
+        Method::Get,
+        "%2F200%2Fthumb",
+        200,
+        "invalid",
+        &[("content-type", "text/plain")],
+    );
+    let new_state = || {
+        state_on(
+            pool,
+            Journal::new(),
+            &[("PLEX_URL", PLEX), ("PLEX_TOKEN", "fixture-token")],
+            recorded.clone(),
+        )
+    };
+    let state = new_state();
+    let app = || routes::router(state.clone());
+    let uri = "/api/v1/library/posters/movie/42";
+    let show_uri = "/api/v1/library/posters/show/42";
+    let owner = |url: &str| {
+        Request::builder()
+            .uri(url)
+            .header("x-auth-request-email", "owner@example.com")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = app()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let (read_only, _) = granted(&state, "ordinary read", Vec::new()).await;
+    let key_request = |credential: &str| {
+        Request::builder()
+            .uri(uri)
+            .header("authorization", credential)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app()
+            .oneshot(key_request(&read_only))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(recorded.calls_sent().is_empty());
+    let (library, _) = granted(
+        &state,
+        "artwork reader",
+        vec![Grant::only(Area::Library, &[])],
+    )
+    .await;
+    assert_eq!(
+        app().oneshot(key_request(&library)).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let res = app().oneshot(owner(uri)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "image/png");
+    assert_eq!(res.headers()["cache-control"], "private, no-store");
+    assert_eq!(
+        axum::body::to_bytes(res.into_body(), 4096)
+            .await
+            .unwrap()
+            .as_ref(),
+        png
+    );
+    let res = app().oneshot(owner(show_uri)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    let error = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+    let error = std::str::from_utf8(&error).unwrap();
+    assert!(
+        !error.contains(PLEX)
+            && !error.contains("fixture-token")
+            && !error.contains("/library/metadata/")
+    );
+    let patch = |kind: &str| format!("/api/v1/library/{kind}s");
+    let movies = get_ok(&app(), &patch("movie")).await;
+    let shows = get_ok(&app(), &patch("show")).await;
+    assert_eq!(table_rows(&movies)[0]["poster"], uri);
+    assert_eq!(table_rows(&shows)[0]["poster"], show_uri);
+    let cache = format!("{}&language=fr-FR", title_path(TitleKind::Show, 42));
+    singularr::metadata::store::put(
+        pool,
+        &cache,
+        Some(&serde_json::json!({"id":42,"name":"Series","poster_path":"/provider.jpg"})),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE titles SET poster_url='https://image.tmdb.org/t/p/original/manager.jpg' WHERE kind='movie'").execute(pool).await.unwrap();
+    // A fresh read after the library table's 30-second response cache expires.
+    let refreshed = routes::router(new_state());
+    assert_eq!(
+        table_rows(&get_ok(&refreshed, &patch("movie")).await)[0]["poster"],
+        "/manager.jpg"
+    );
+    assert_eq!(
+        table_rows(&get_ok(&refreshed, &patch("show")).await)[0]["poster"],
+        "/provider.jpg"
+    );
+    listing(pool, "plex", &[show], true).await;
+    let calls = recorded.calls_sent().len();
+    let res = app().oneshot(owner(uri)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        recorded.calls_sent().len(),
+        calls,
+        "the remaining disconnected source cannot supply a poster"
+    );
+    db.drop_db().await;
+}

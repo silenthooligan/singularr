@@ -93,7 +93,7 @@ fn document(title: &str, nav: &str, main: &str) -> String {
 <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/assets/requests.css">
+<link rel="stylesheet" href="/assets/requests.css?v=seerr-18a90b4">
 </head>
 <body>
 <header class="rq-top"><a class="rq-brand" href="/"><img src="/brand/requests-dark.svg" alt="Singularr Requests" width="1232" height="178"></a>{nav}</header>
@@ -262,15 +262,24 @@ pub const SOURCES: &[(&str, &str)] = &[
 ];
 const DEFAULT_SOURCES: &[&str] = &["rtCritics", "rtAudience", "imdb"];
 
-fn rating_marks(facts: &[RatingSource], compact: bool, selection: Option<&[&str]>) -> String {
+fn rating_marks(
+    facts: &[RatingSource],
+    compact: bool,
+    selection: Option<&[&str]>,
+) -> (String, String) {
     let mut marks = Vec::new();
+    let mut other_marks = Vec::new();
+    let mut details = Vec::new();
     let mut fallback = None;
     let choices = selection.unwrap_or(DEFAULT_SOURCES);
     for &(id, label) in SOURCES {
+        let scale = if matches!(id, "rtCritics" | "rtAudience" | "metacritic") {
+            100
+        } else {
+            10
+        };
         let Some(f) = facts.iter().find(|f| {
-            f.source == id
-                && matches!(f.scale, 10 | 100)
-                && (0.0..=f64::from(f.scale)).contains(&f.score)
+            f.source == id && f.scale == scale && (0.0..=f64::from(f.scale)).contains(&f.score)
         }) else {
             continue;
         };
@@ -290,45 +299,122 @@ fn rating_marks(facts: &[RatingSource], compact: bool, selection: Option<&[&str]
             .filter(|v| *v >= 0)
             .map(|v| format!(", {v} {}", if v == 1 { "vote" } else { "votes" }))
             .unwrap_or_default();
-        let count = if !compact && !votes.is_empty() {
-            format!("<small>{}</small>", votes.trim_start_matches(", "))
-        } else {
-            String::new()
+        if compact {
+            let item = format!(
+                r#"<span class="rq-rating" title="{label} {value}{votes}"><span class="rq-source" data-source="{id}">{label}</span> <b>{value}</b></span>"#
+            );
+            if choices.contains(&id) {
+                marks.push(item);
+            } else if fallback.is_none() {
+                fallback = Some(item);
+            }
+            continue;
+        }
+
+        use singularr_sdk::model::RtClassification::*;
+        let mark = match (id, f.classification) {
+            ("rtCritics", Some(Rotten)) => "rt-rotten",
+            ("rtCritics", Some(Fresh | CertifiedFresh)) => "rt-fresh",
+            ("rtAudience", Some(Spilled)) => "rt-stale",
+            ("rtAudience", Some(Upright)) => "rt-hot",
+            ("rtCritics", _) if f.score < 60.0 => "rt-rotten",
+            ("rtCritics", _) => "rt-fresh",
+            ("rtAudience", _) if f.score < 60.0 => "rt-stale",
+            ("rtAudience", _) => "rt-hot",
+            (source, _) => source,
         };
-        let mark = if compact {
-            String::new()
+        let strip_value = match id {
+            "tmdb" => format!("{:.0}%", (100.0 * f.score / f64::from(f.scale)).round()),
+            "imdb" => format!("{:.1}", f.score),
+            _ => value.clone(),
+        };
+        let publisher = match id {
+            "rtCritics" => "Rotten Tomatoes critics",
+            "rtAudience" => "Rotten Tomatoes audience",
+            _ => label,
+        };
+        let via = match f.via.as_str() {
+            "seerr" => "Seerr",
+            "plex" => "Plex",
+            "radarr" => "Radarr",
+            "sonarr" => "Sonarr",
+            "tmdb" => "TMDB",
+            _ => "",
+        };
+        let mut evidence = Vec::new();
+        if !votes.is_empty() {
+            evidence.push(votes.trim_start_matches(", ").to_string());
+        }
+        if !via.is_empty() {
+            evidence.push(format!("Via {via}"));
+        }
+        if let Some(at) = f.observed_at {
+            evidence.push(format!("Recorded {}", at.format("%d %b %Y")));
+        }
+        let description = [format!("{publisher} {value}"), evidence.join(", ")]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let icon = if id == "metacritic" {
+            r#"<small class="rq-rating-name" aria-hidden="true">MC</small>"#.to_string()
         } else {
             format!(
-                r#"<svg class="rq-publisher-mark" aria-hidden="true" focusable="false"><use href="/brand/publisher-marks.svg#{id}"></use></svg>"#
+                r#"<svg class="rq-publisher-mark" data-publisher="{id}" aria-hidden="true" focusable="false"><use href="/brand/publisher-marks.svg?v=seerr-18a90b4#{mark}"></use></svg>"#
             )
         };
-        let content = format!(
-            r#"{mark}<span class="rq-source" data-source="{id}">{label}</span> <b>{value}</b>{count}"#
-        );
-        let url = if compact { None } else { f.publisher_url() };
-        let mark = match url {
+        let content = format!("{icon}<b>{strip_value}</b>");
+        let url = f.publisher_url();
+        let item = match &url {
             Some(u) => format!(
-                r#"<a class="rq-rating" href="{}" title="{label} {value}{votes}" rel="noreferrer">{content}</a>"#,
+                r#"<a class="rq-rating" href="{}" aria-label="{description}" title="{description}" rel="noreferrer">{content}</a>"#,
                 esc(u.as_str())
             ),
             None => format!(
-                r#"<span class="rq-rating" title="{label} {value}{votes}">{content}</span>"#
+                r#"<span class="rq-rating" role="img" aria-label="{description}" title="{description}">{content}</span>"#
             ),
         };
-        if !compact || choices.contains(&id) {
-            marks.push(mark);
-        } else if fallback.is_none() {
-            fallback = Some(mark);
+        if matches!(id, "rtCritics" | "rtAudience" | "imdb" | "tmdb") {
+            marks.push(item);
+        } else {
+            other_marks.push(item);
         }
+        let source = match url {
+            Some(u) => format!(
+                r#"<a href="{}" rel="noreferrer">{publisher}</a>"#,
+                esc(u.as_str())
+            ),
+            None => publisher.into(),
+        };
+        details.push(format!(
+            "<li><span>{source}</span> <b>{value}</b><small>{}</small></li>",
+            evidence.join(" · ")
+        ));
+    }
+    if !compact && !details.is_empty() {
+        if marks.is_empty() {
+            marks = other_marks;
+        }
+        return (
+            format!(
+                r#"<div class="media-ratings rq-ratings rq-ratings--strip">{}</div>"#,
+                marks.join("")
+            ),
+            format!(
+                r#"<details class="rq-rating-sources"><summary>Rating sources</summary><ul>{}</ul><a href="/brand/publisher-credits.txt">Publisher artwork credits</a></details>"#,
+                details.join("")
+            ),
+        );
     }
     if marks.is_empty() && compact && selection.is_none() {
         marks.extend(fallback);
     }
-    if marks.is_empty() {
+    let badges = if marks.is_empty() {
         String::new()
     } else {
         format!(r#"<div class="rq-ratings">{}</div>"#, marks.join(""))
-    }
+    };
+    (badges, String::new())
 }
 
 fn poster_preferences(selection: Option<&[&str]>) -> String {
@@ -352,7 +438,7 @@ pub fn cards(items: &[Card<'_>], selection: Option<&[&str]>) -> String {
             .year
             .map(|y| format!(r#"<div class="rq-card-year">{y}</div>"#))
             .unwrap_or_default();
-        let ratings = rating_marks(c.ratings, true, selection);
+        let (ratings, _) = rating_marks(c.ratings, true, selection);
         out.push_str(&format!(
             r#"<li class="rq-card"><a href="{}">{}<div class="rq-card-title">{}{}</div>{year}{ratings}</a></li>"#,
             title_href(c.kind, c.tmdb_id),
@@ -509,26 +595,7 @@ pub fn title(
 ) -> String {
     let is_show = matches!(t.kind, crate::catalog::model::TitleKind::Show);
     let kind = if is_show { "show" } else { "movie" };
-    let mut facts: Vec<String> = Vec::new();
-    if let Some(y) = t.year {
-        facts.push(y.to_string());
-    }
-    if let Some(m) = t.runtime {
-        facts.push(if is_show {
-            format!("{m} min per episode")
-        } else if m < 60 {
-            format!("{m} min")
-        } else {
-            format!("{} h {:02} min", m / 60, m % 60)
-        });
-    }
-    if let Some(c) = &t.details.certification {
-        facts.push(format!("{c} ({})", t.details.region));
-    }
-    if !t.genres.is_empty() {
-        facts.push(t.genres.join(", "));
-    }
-    let facts = esc(&facts.join(" · "));
+    let year = t.year.map(|year| format!(" · {year}")).unwrap_or_default();
     let overview = t
         .overview
         .as_deref()
@@ -616,7 +683,7 @@ pub fn title(
             ),
         }
     };
-    let ratings = rating_marks(ratings, false, None);
+    let (rating_strip, rating_sources) = rating_marks(ratings, false, None);
     let art = image_url(t.poster_path.as_deref(), POSTER_SIZE)
         .map(|url| {
             format!(
@@ -679,6 +746,22 @@ pub fn title(
     if let Some(status) = &t.details.status {
         extra.push(("Status", status.clone()));
     }
+    if let Some(c) = &t.details.certification {
+        extra.push(("Certification", format!("{c} ({})", t.details.region)));
+    }
+    if let Some(m) = t.runtime {
+        let runtime = if is_show {
+            format!("{m} min per episode")
+        } else if m < 60 {
+            format!("{m} min")
+        } else {
+            format!("{} h {:02} min", m / 60, m % 60)
+        };
+        extra.push(("Runtime", runtime));
+    }
+    if !t.genres.is_empty() {
+        extra.push(("Genres", t.genres.join(", ")));
+    }
     if !t.details.networks.is_empty() {
         extra.push(("Network", t.details.networks.join(", ")));
     }
@@ -690,13 +773,25 @@ pub fn title(
     } else {
         let rows: String = extra
             .into_iter()
-            .map(|(label, value)| format!("<div><dt>{label}</dt><dd>{}</dd></div>", esc(&value)))
+            .map(|(label, value)| format!(r#"<div class="media-fact"><dt>{label}</dt><dd class="media-fact-value">{}</dd></div>"#, esc(&value)))
             .collect();
         format!(r#"<dl class="rq-title-facts">{rows}</dl>"#)
     };
+    let card = if extra.is_empty() && rating_strip.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<section class="media-facts" aria-label="Title details">{rating_strip}{extra}{rating_sources}</section>"#
+        )
+    };
+    let summary = if tagline.is_empty() && overview.is_empty() {
+        card
+    } else {
+        format!(r#"<div class="rq-title-summary"><div>{tagline}{overview}</div>{card}</div>"#)
+    };
     let kind_label = if is_show { "Show" } else { "Movie" };
     let main = format!(
-        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{}</p><h1>{}</h1><p class="rq-facts">{facts}</p></div><div class="rq-title-ratings">{ratings}</div><div class="rq-title-action">{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{tagline}{overview}{extra}{seasons}{cast}{related}</article>"#,
+        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{year}{}</p><h1>{}</h1></div><div class="rq-title-action">{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{summary}{seasons}{cast}{related}</article>"#,
         state_badge(state),
         esc(&t.title)
     );
@@ -1392,7 +1487,12 @@ mod tests {
         let facts = vec![
             RatingSource::tmdb("show", 42, Some(8.1), Some(16)).unwrap(),
             RatingSource::new("rtCritics", "seerr", Some(0.0), Some(2), None).unwrap(),
-            RatingSource::new("rtAudience", "seerr", Some(87.0), Some(30), None).unwrap(),
+            RatingSource::new("rtAudience", "seerr", Some(87.0), Some(30), None)
+                .map(|mut r| {
+                    r.classification = Some(singularr_sdk::model::RtClassification::Spilled);
+                    r
+                })
+                .unwrap(),
             RatingSource::new("metacritic", "radarr", Some(75.0), None, None).unwrap(),
         ];
         let lists = vec![(
@@ -1426,21 +1526,43 @@ mod tests {
             None,
             None,
         );
+        let article = title_html
+            .split_once(r#"<article class="rq-detail">"#)
+            .unwrap()
+            .1;
+        let (hero, record) = article.split_once("</header>").expect("title hero");
+        assert!(!hero.contains("rq-ratings--strip"));
+        assert!(record.contains(
+            r#"class="media-facts" aria-label="Title details"><div class="media-ratings"#
+        ));
         assert!(title_html.contains("TMDB 8.1/10, 16 votes"));
-        for source in ["rtCritics", "rtAudience", "tmdb", "metacritic"] {
-            assert!(title_html.contains(&format!("/brand/publisher-marks.svg#{source}")));
+        for source in ["rt-rotten", "rt-stale", "tmdb"] {
+            assert!(title_html.contains(&format!(
+                "/brand/publisher-marks.svg?v=seerr-18a90b4#{source}"
+            )));
         }
-        assert!(!title_html.contains("/brand/publisher-marks.svg#imdb"));
+        assert!(
+            title_html.contains("<b>81%</b>")
+                && title_html.contains("<summary>Rating sources</summary>")
+        );
+        assert!(!title_html.contains("/brand/publisher-marks.svg?v=seerr-18a90b4#imdb"));
         assert!(!discover_html.contains("/brand/publisher-marks.svg"));
         assert!(title_html.contains("Metacritic</span> <b>75/100</b>"));
         assert!(title_html.contains("https://www.themoviedb.org/tv/42"));
-        // The Chromium review can load the actual script-free pages produced by this test.
+        // Exercise the full strip beside a real poster in the script-free viewer.
+        let mut poster_title = a_title(TitleKind::Show);
+        poster_title.poster_path = Some("/fixture.jpg".into());
+        let mut all_facts = facts.clone();
+        all_facts.push(RatingSource::new("imdb", "plex", Some(6.1), None, None).unwrap());
+        let poster_html = title(&shell, &poster_title, &all_facts, None, &[], None, None);
+        assert!(poster_html.contains("seerr-18a90b4#imdb") && poster_html.contains("<b>6.1</b>"));
         if let Some(dir) = std::env::var_os("SINGULARR_REVIEW_HTML") {
             let dir = std::path::PathBuf::from(dir);
             for (name, content) in [
                 ("discover.html", discover_html),
                 ("selected.html", selected_html),
                 ("title.html", title_html),
+                ("viewer-title-publishers.html", poster_html),
             ] {
                 std::fs::write(dir.join(name), content).unwrap();
             }
@@ -1505,6 +1627,13 @@ mod tests {
         ] {
             assert!(show_html.contains(words), "{words}");
         }
+        assert!(show_html.contains(r#"<div class="media-fact"><dt>Network</dt><dd class="media-fact-value">Northern Television</dd>"#));
+        let article = show_html
+            .split_once(r#"<article class="rq-detail">"#)
+            .unwrap()
+            .1;
+        let (hero, _) = article.split_once("</header>").expect("title hero");
+        assert!(hero.contains("Browse seasons") && !hero.contains("media-facts"));
         assert_eq!(show_html.matches(r#"href="/show/7""#).count(), 1);
         assert!(!show_html.contains(r#"href="/show/42""#));
         for words in [

@@ -64,7 +64,7 @@ impl Recorded {
         body: &str,
         headers: &[(&str, &str)],
     ) {
-        self.record(method, url_part, None, status, body, headers);
+        self.record(method, url_part, None, status, body.as_bytes(), headers);
     }
 
     /// Answer `method` on a URL that contains `url_part` when the body of the call holds
@@ -77,7 +77,14 @@ impl Recorded {
         status: u16,
         body: &str,
     ) {
-        self.record(method, url_part, Some(body_part), status, body, &[]);
+        self.record(
+            method,
+            url_part,
+            Some(body_part),
+            status,
+            body.as_bytes(),
+            &[],
+        );
     }
 
     /// [`Recorded::answer_body`] with headers: a sign-in a service takes in the body of a
@@ -91,22 +98,32 @@ impl Recorded {
         body: &str,
         headers: &[(&str, &str)],
     ) {
-        self.record(method, url_part, Some(body_part), status, body, headers);
+        self.record(
+            method,
+            url_part,
+            Some(body_part),
+            status,
+            body.as_bytes(),
+            headers,
+        );
     }
 
     /// Answer `method` on a URL that contains `url_part` with bytes that are no text: a
     /// compressed file.
     pub fn answer_bytes(&self, method: Method, url_part: &str, status: u16, body: &[u8]) {
-        self.answers.lock().unwrap().push(Answer {
-            method,
-            url_part: url_part.to_string(),
-            body_part: None,
-            response: Ok(OutResponse {
-                status,
-                headers: Vec::new(),
-                body: body.to_vec(),
-            }),
-        });
+        self.record(method, url_part, None, status, body, &[]);
+    }
+
+    /// A binary response with headers, including the connector's image content type.
+    pub fn answer_bytes_with(
+        &self,
+        method: Method,
+        url_part: &str,
+        status: u16,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) {
+        self.record(method, url_part, None, status, body, headers);
     }
 
     fn record(
@@ -115,7 +132,7 @@ impl Recorded {
         url_part: &str,
         body_part: Option<&str>,
         status: u16,
-        body: &str,
+        body: &[u8],
         headers: &[(&str, &str)],
     ) {
         self.answers.lock().unwrap().push(Answer {
@@ -128,7 +145,7 @@ impl Recorded {
                     .iter()
                     .map(|(n, v)| (n.to_string(), v.to_string()))
                     .collect(),
-                body: body.as_bytes().to_vec(),
+                body: body.to_vec(),
             }),
         });
     }

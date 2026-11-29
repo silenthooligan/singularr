@@ -63,10 +63,17 @@ singularr-platform = { workspace = true, features = ["testkit"] }
 flate2 = "1"
 brotli = "9"
 
+[dependencies.image]
+version = "0.25"
+default-features = false
+features = ["jpeg", "png", "webp"]
+optional = true
+
 [features]
 # Everything that touches the database or the network is behind `ssr`, the server feature.
 default = ["ssr"]
 ssr = [
+    "dep:image",
     "dep:singularr-platform",
     "dep:singularr-connector-tautulli",
     "dep:axum",

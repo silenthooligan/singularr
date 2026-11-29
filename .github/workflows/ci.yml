@@ -58,6 +58,8 @@ jobs:
         run: python3 tools/test_plex_runtime.py "$IMAGE"
       - name: Discover and refresh a native movie and show catalog
         run: python3 tools/test_plex_runtime.py "$IMAGE" --catalog
+      - name: Enrich unopened titles through the background publisher service
+        run: python3 tools/test_plex_runtime.py "$IMAGE" --ratings
       - name: Admit and revoke native Plex viewers
         run: python3 tools/test_native_viewers.py "$IMAGE"
       - name: Fulfill an individual episode request
@@ -81,6 +83,7 @@ jobs:
           python tools/test_management_paths.py
           python tools/test_plex_connection.py
           python tools/test_rating_marks.py
+          python tools/test_title_files.py
           python tools/test_native_catalog_ui.py
           python tools/test_storage_check.py
           python tools/test_episode_experience.py

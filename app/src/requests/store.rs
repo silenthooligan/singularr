@@ -941,6 +941,77 @@ pub async fn face_episode_states(
     Ok(rows)
 }
 
+/// Reserve one background batch per connector and interval, including manual job runs.
+pub async fn claim_rating_batch(
+    pool: &PgPool,
+    site: &str,
+    interval: i32,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query("INSERT INTO request_rating_windows (connector,next_batch_at)
+                    VALUES ($1,now()+make_interval(secs => $2::int))
+                    ON CONFLICT (connector) DO UPDATE SET next_batch_at=EXCLUDED.next_batch_at
+                    WHERE request_rating_windows.next_batch_at <= now() AND request_rating_windows.blocked_until <= now()")
+        .bind(site).bind(interval).execute(pool).await?.rows_affected() == 1)
+}
+
+/// Respect a ratings provider's deadline across scheduled work and title detail requests.
+pub async fn block_rating_site(pool: &PgPool, site: &str, seconds: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO request_rating_windows (connector,blocked_until)
+                 VALUES ($1,now()+($2::bigint * interval '1 second'))
+                 ON CONFLICT (connector) DO UPDATE SET blocked_until=greatest(request_rating_windows.blocked_until, EXCLUDED.blocked_until)")
+        .bind(site).bind(seconds).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn claim_rating(
+    pool: &PgPool,
+    site: &str,
+    kind: &str,
+    tmdb: i64,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO request_rating_sets (connector,kind,tmdb_id,retry_at)
+         SELECT $1,$2,$3,now()+interval '5 minutes' WHERE NOT EXISTS
+           (SELECT 1 FROM request_rating_windows WHERE connector=$1 AND blocked_until>now())
+         ON CONFLICT (kind,tmdb_id,connector) DO UPDATE SET retry_at=EXCLUDED.retry_at
+         WHERE request_rating_sets.retry_at <= now() RETURNING retry_at",
+    )
+    .bind(site)
+    .bind(kind)
+    .bind(tmdb)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn record_ratings(
+    pool: &PgPool,
+    site: &str,
+    kind: &str,
+    tmdb: i64,
+    fence: DateTime<Utc>,
+    readings: &[singularr_sdk::model::RatingSource],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE request_rating_sets SET readings=$5, observed_at=now(),
+                 retry_at=now()+CASE WHEN $5='[]'::jsonb THEN interval '7 days' ELSE interval '1 day' END
+                 WHERE connector=$1 AND kind=$2 AND tmdb_id=$3 AND retry_at=$4")
+        .bind(site).bind(kind).bind(tmdb).bind(fence).bind(Json(readings)).execute(pool).await?;
+    Ok(())
+}
+
+/// Each lane advances unseen gaps, due revisits, and unseen titles that already have an RT
+/// critic score. Empty lanes and queues give their unused places back to the others.
+pub async fn due_ratings(
+    pool: &PgPool,
+    site: &str,
+    limit: i64,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(include_str!("due_ratings.sql"))
+        .bind(site)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
 /// Source-labelled public metadata for exactly these (kind, TMDB) pairs.
 pub async fn face_ratings(
     pool: &PgPool,

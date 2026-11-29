@@ -129,7 +129,15 @@ fn reconcile_titles(
     library.retain(|c| c.key().is_some_and(|key| catalog.contains(&key)));
     let mut outside_titles = Vec::new();
     for t in titles {
-        if library.iter().any(|l| l.id == t.id) {
+        if let Some(local) = library.iter_mut().find(|l| l.id == t.id) {
+            if local
+                .poster
+                .as_deref()
+                .is_none_or(|p| p.starts_with("/api/v1/library/posters/"))
+                && t.poster.is_some()
+            {
+                local.poster = t.poster;
+            }
             continue;
         }
         match t.state.as_deref() {
@@ -294,6 +302,27 @@ mod tests {
         let mut tracked = vec![missing.clone()];
         reconcile_titles(&mut tracked, Vec::new(), &catalog);
         assert_eq!(tracked, vec![missing]);
+    }
+
+    #[test]
+    fn search_keeps_available_manager_and_provider_posters_ahead_of_the_plex_fallback() {
+        let card = |poster: &str| -> Card {
+            serde_json::from_value(serde_json::json!({
+                "id":"movie-42","kind":"movie","title":"Ferry","state":"inPlex","poster":poster
+            }))
+            .unwrap()
+        };
+        let catalog = HashSet::from([("movie".to_string(), 42)]);
+        for (existing, expected) in [
+            ("/api/v1/library/posters/movie/42", "/provider.jpg"),
+            ("/manager.jpg", "/manager.jpg"),
+        ] {
+            let mut library = vec![card(existing)];
+            assert!(
+                reconcile_titles(&mut library, vec![card("/provider.jpg")], &catalog).is_empty()
+            );
+            assert_eq!(library[0].poster.as_deref(), Some(expected));
+        }
     }
 
     #[test]

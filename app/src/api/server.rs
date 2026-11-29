@@ -1014,13 +1014,17 @@ pub fn router() -> Router<AppState> {
         .route("/music/albums/{id}", get(album))
         .route("/music/artists/{id}", get(artist))
         .route("/music/artists/{id}/photo", get(artist_photo))
+        .route(
+            "/library/posters/{kind}/{tmdb}",
+            get(super::artwork::poster),
+        )
         .route("/library/videos", get(videos))
         .route("/library/videos/{id}/still", get(video_still))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(sessions, music, album, artist, artist_photo, videos, video_still),
+    paths(sessions, music, album, artist, artist_photo, videos, video_still, super::artwork::poster),
     components(schemas(AlbumDetail, ArtistDetail)),
     tags((name = "server", description = "The media servers: what is playing, their music, their plain video libraries, their images"))
 )]

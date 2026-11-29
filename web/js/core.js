@@ -411,7 +411,16 @@
     const [w, h] = kind === 'requests' ? [1232, 178] : [165, 104];
     return html`<img class="mq-mark mq-mark--${kind} mq-mark--dark" src="${MQ.root}brand/${kind}-dark.svg" alt="${alt}" width="${w}" height="${h}"><img class="mq-mark mq-mark--${kind} mq-mark--light" src="${MQ.root}brand/${kind}-light.svg" alt="${alt}" width="${w}" height="${h}">`;
   };
-  MQ.img = (path, size = 'w342') => (!path ? '' : /^(https?:|art\/|\.\.\/|\/)/.test(path) && !/^\/[A-Za-z0-9]+\.(jpg|png|svg|webp)$/.test(path) ? (path.startsWith('art/') ? MQ.root + path : path) : `https://image.tmdb.org/t/p/${size}${path}`);
+  MQ.img = (path, size = 'w342') => {
+    if (!path) return '';
+    if (/^\/api\/v1\/library\/posters\/(movie|show)\/[1-9][0-9]*$/.test(path)) {
+      const width = /^w[0-9]+$/.test(size) ? Number(size.slice(1)) : 1200;
+      return path + '?size=' + Math.max(64, Math.min(1200, width));
+    }
+    if (path.startsWith('art/')) return MQ.root + path;
+    if (/^(https?:|\.\.\/|\/)/.test(path) && !/^\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(jpe?g|png|svg|webp)$/.test(path)) return path;
+    return `https://image.tmdb.org/t/p/${size}${path}`;
+  };
   /** The address of a page of this client: MQ.to('title', {id}), MQ.to('activity', null, {kind: 'movie'}). */
   MQ.to = (page, query, hash) => {
     const enc = o => (o ? new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString() : '');
@@ -558,13 +567,30 @@
       { source: 'metacritic', score: legacy.metacritic, scale: 100 },
     ];
     const known = Array.isArray(facts) ? facts.filter(f => f && Object.hasOwn(ratingSources, f.source) && Number.isFinite(f.score)
-      && [10, 100].includes(f.scale) && f.score >= 0 && f.score <= f.scale) : [];
+      && f.scale === ratingSources[f.source].scale && f.score >= 0 && f.score <= f.scale) : [];
     const ordered = sourceIds.map(source => known.find(f => f.source === source)).filter(Boolean);
     ratingCache.set(title, ordered);
     return ordered;
   }
   const ratingNumber = f => f.scale === 10 ? f.score.toFixed(1) : String(Number(f.score.toFixed(1)));
   const ratingValue = f => ratingSources[f.source].percent && f.scale === 100 ? `${ratingNumber(f)}%` : `${ratingNumber(f)}/${f.scale}`;
+  const stripSources = ['rtCritics', 'rtAudience', 'imdb', 'tmdb'];
+  const stripValue = f => f.source === 'tmdb' ? `${Math.round(100 * f.score / f.scale)}%`
+    : f.source === 'imdb' ? ratingNumber(f) : ratingValue(f);
+  function publisherMark(f) {
+    if (f.source === 'rtCritics') {
+      if (f.classification === 'rotten') return 'rt-rotten';
+      if (['fresh', 'certifiedFresh'].includes(f.classification)) return 'rt-fresh';
+      return f.score >= 60 ? 'rt-fresh' : 'rt-rotten';
+    }
+    if (f.source === 'rtAudience') {
+      if (f.classification === 'spilled') return 'rt-stale';
+      if (f.classification === 'upright') return 'rt-hot';
+      return f.score >= 60 ? 'rt-hot' : 'rt-stale';
+    }
+    return f.source;
+  }
+  const providerNames = { seerr: 'Seerr', plex: 'Plex', radarr: 'Radarr', sonarr: 'Sonarr', tmdb: 'TMDB' };
   const publisherPages = {
     tmdb: ['www.themoviedb.org', /^\/(movie|tv)\/[1-9]\d{0,17}\/?$/],
     imdb: ['www.imdb.com', /^\/title\/tt\d{1,18}\/?$/],
@@ -598,23 +624,31 @@
       const preferred = facts.filter(f => (cardSources ?? defaultSources).includes(f.source));
       facts = !preferred.length && cardSources === undefined ? facts.slice(0, 1) : preferred;
     }
+    if (mode === 'header') {
+      const primary = facts.filter(f => stripSources.includes(f.source));
+      facts = primary.length ? primary : facts;
+    }
     if (!facts.length) return '';
     const items = facts.map(f => {
       const source = ratingSources[f.source], value = ratingValue(f);
       const votes = Number.isSafeInteger(f.votes) && f.votes >= 0 ? MQ.plural(f.votes, 'vote') : '';
-      const observed = details && f.observedAt ? fmt.date(f.observedAt) : '';
+      const observed = !compact && f.observedAt ? fmt.date(f.observedAt) : '';
       const recorded = observed ? 'Recorded ' + observed : '';
-      const label = [`${source.label} ${value}`, votes, recorded].filter(Boolean).join(', ');
+      const via = !compact && providerNames[f.via] ? 'Via ' + providerNames[f.via] : '';
+      const label = [`${source.label} ${value}`, votes, via, recorded].filter(Boolean).join(', ');
       let content;
       if (compact) {
         content = html`<em data-src="${f.source}">${source.short || source.label}</em><b>${value}</b>`;
       } else {
-        const mark = html`<svg class="mq-publisher-mark" aria-hidden="true" focusable="false"><use href="brand/publisher-marks.svg#${f.source}"></use></svg>`;
-        const reading = details ? [votes, recorded].filter(Boolean).join(' · ') : '';
-        content = html`${mark}<span class="mq-rating-publisher"><span>${details ? source.label : source.short || source.label}</span>${reading ? html`<small>${reading}</small>` : ''}</span><b>${value}</b>`;
+        const mark = f.source === 'metacritic' ? html`<small class="mq-rating-name" aria-hidden="true">MC</small>`
+          : html`<svg class="mq-publisher-mark" data-publisher="${f.source}" aria-hidden="true" focusable="false"><use href="brand/publisher-marks.svg?v=seerr-18a90b4#${publisherMark(f)}"></use></svg>`;
+        const reading = [votes, via, recorded].filter(Boolean).join(' · ');
+        content = details ? html`${mark}<span class="mq-rating-publisher"><span>${source.label}</span>${reading ? html`<small>${reading}</small>` : ''}</span><b>${value}</b>`
+          : html`${mark}<b>${stripValue(f)}</b>`;
       }
       const url = !compact && publisherLink(f);
       return url ? html`<a class="mq-rating" href="${url}" aria-label="${label}" data-tip="${label}" target="_blank" rel="noopener noreferrer">${content}</a>`
+        : mode === 'header' ? html`<span class="mq-rating" role="img" tabindex="0" aria-label="${label}" data-tip="${label}">${content}</span>`
         : html`<span class="mq-rating" data-tip="${label}" title="${label}">${content}</span>`;
     });
     return html`<span class="mq-ratings mq-ratings--${mode}">${items}</span>`;

@@ -9,6 +9,8 @@ pub mod acquire;
 #[cfg(feature = "ssr")]
 pub mod acts;
 #[cfg(feature = "ssr")]
+mod artwork;
+#[cfg(feature = "ssr")]
 pub mod compress;
 #[cfg(feature = "ssr")]
 pub mod config;

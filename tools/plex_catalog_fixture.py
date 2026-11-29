@@ -1,8 +1,13 @@
 """Plex inventory and owner API assertions for test_plex_runtime.py --catalog."""
 import os
+import re
+import struct
 import sys
+import zlib
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
 
 
 SECTIONS = [
@@ -15,6 +20,50 @@ MOVIE = "The Crossing"
 SHOW = "Crossing Stories"
 # Only the disposable fixture process and the in-container test read this file.
 INVENTORY = Path("/tmp/fixture-inventory")
+ART_STATE = Path("/tmp/fixture-cover-state")
+COLORS = {"101": (12, 78, 104), "202": (75, 10, 100), "303": (208, 82, 65)}
+
+
+def png(color, damaged=False):
+    def chunk(name, payload):
+        return struct.pack(">I", len(payload)) + name + payload + struct.pack(">I", zlib.crc32(name + payload))
+    pixels = b"incomplete raster data" if damaged else zlib.compress((b"\0" + bytes(color) * 2) * 3)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 3, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", pixels) + chunk(b"IEND", b""))
+
+
+def serve_cover(handler, limited):
+    args = parse_qs(urlsplit(handler.path).query)
+    key = re.fullmatch(r"/library/metadata/([0-9]+)/thumb", args.get("url", [""])[0])
+    if limited or not key or key[1] not in COLORS:
+        handler.send_error(404)
+        return
+    mode = ART_STATE.read_text() if ART_STATE.exists() else "good"
+    body = png(COLORS[key[1]], damaged=mode in ("malformed", "damaged-" + key[1]))
+    handler.send_response(200)
+    handler.send_header("Content-Type", "image/png")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def cover(url, expected=(), error=None):
+    assert url.startswith("/api/v1/library/posters/") and not urlsplit(url).netloc
+    headers = {"X-Edge-Token": os.environ["FIXTURE_EDGE"], "X-Auth-Request-Email": "owner@example.com"}
+    request = Request("http://workspace:3000" + url, headers=headers)
+    try:
+        response = urlopen(request, timeout=8)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        status, data, props = response.status, response.read(), response.headers
+    output = data + str(props).encode()
+    assert b"plex-fixture" not in output and all(os.environ[k].encode() not in output for k in ("FIXTURE_TOKEN", "FIXTURE_LIMITED"))
+    if error:
+        assert status == error, (url, status, error)
+        return
+    assert status == 200 and props.get_content_type() == "image/png" and "no-store" in props["Cache-Control"]
+    assert any(data == png(COLORS[key]) for key in expected), f"Wrong typed PNG returned by {url}"
 
 
 def section_response(path, limited):
@@ -30,7 +79,7 @@ def section_response(path, limited):
              "Guid": [{"id": f"tmdb://{TMDB}"}, {"id": "imdb://tt0000421"}]}
     if path == "/library/sections/1/all":
         # An unrelated namesake with only a Plex GUID cannot establish a catalog identity.
-        items = [movie, {**movie, "ratingKey": "109", "Guid": [{"id": "plex://movie/unlinked"}]}]
+        items = [] if state == "only-edition" else [movie, {**movie, "ratingKey": "109", "Guid": [{"id": "plex://movie/unlinked"}]}]
     elif path == "/library/sections/2/all":
         items = [{"ratingKey": "202", "type": "show", "title": SHOW,
                   "Guid": [{"id": f"tmdb://{TMDB}"}, {"id": "tvdb://7102"}]}]
@@ -99,6 +148,9 @@ def exercise(phase):
             assert row["files"] is None
         record = read(f"/metadata/titles/{kind}/{TMDB}")
         assert record["library"]["state"] == "inPlex" and record["title"] == name
+        route = f"/api/v1/library/posters/{kind}/{TMDB}"
+        assert record["poster"] == row["poster"] == route
+        cover(route, ("101", "303") if kind == "movie" else ("202",))
     if phase == "install":
         return
 
@@ -126,16 +178,29 @@ def exercise(phase):
         refresh(partial)
         movie = read("/titles?kind=movie")["items"][0]
         assert set(movie["libraries"]) == {"plex-1", "plex-3"}, f"{partial} discarded a known holding"
+    movie_art = f"/api/v1/library/posters/movie/{TMDB}"
+    show_art = f"/api/v1/library/posters/show/{TMDB}"
+    for damaged, other in (("101", "303"), ("303", "101")):
+        ART_STATE.write_text("damaged-" + damaged)
+        cover(movie_art, (other,))
+    ART_STATE.unlink()
+    assert refresh("only-edition")["lastResult"] == "ok"
+    cover(movie_art, ("303",))
     completed = refresh("removed")
     assert completed["lastResult"] == "ok", completed["lastDetail"]
     remaining = read("/titles?kind=movie")["items"]
     assert len(remaining) == 1 and remaining[0]["id"] == by_kind["movie"]["id"]
     assert remaining[0]["libraries"] == ["plex-1"]
+    cover(movie_art, ("101",))
+    ART_STATE.write_text("malformed")
+    cover(show_art, error=502)
+    ART_STATE.unlink()
     search = "/search?" + urlencode({"q": "Crossing", "kind": "title"})
     def indexed():
         hits = read(search)["library"]
         return hits if len(hits) == 2 else None
     hits = eventually("automatic indexing of both Native titles", indexed)
+    assert {(r["kind"],r["poster"]) for r in hits} == {("movie",movie_art),("show",show_art)}
     assert {(row["id"], row["state"]) for row in hits} == {
         (f"movie-{TMDB}", "inPlex"), (f"show-{TMDB}", "inPlex")
     }
@@ -146,6 +211,8 @@ def exercise(phase):
     eventually("holdings from the previous token to be withdrawn", lambda: catalog() == [])
     assert read("/library/movies")["rows"] == [] and read("/library/shows")["rows"] == []
     assert read(search)["library"] == [], "The old Plex credential's search hits survived rotation"
+    cover(movie_art, error=404)
+    cover(show_art, error=404)
 
 
 if __name__ == "__main__":

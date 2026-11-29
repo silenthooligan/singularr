@@ -4,8 +4,8 @@
 use super::ingest::{self, Assessment, EngineRef, FileFacts, TitleFacts};
 use super::model::{
     ArrReading, CatalogCounts, CopyEdition, CopyQuery, CopyView, DiffCounts, EngineFacts,
-    FolderScanStatus, Library, Season, SingularrReading, TitleAbout, TitleQuery, TitleSummary,
-    VerdictView,
+    FolderScanStatus, Library, Season, SingularrReading, TitleAbout, TitleKind, TitleQuery,
+    TitleSummary, VerdictView,
 };
 use crate::core::model::Paging;
 use chrono::{DateTime, Utc};
@@ -389,6 +389,7 @@ pub async fn list_titles(
 /// A catalog title found by an outside id, with the number of files it holds.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TitleLink {
+    pub poster_url: Option<String>,
     pub native_holding: bool,
     pub id: i64,
     pub kind: String,
@@ -408,7 +409,7 @@ pub async fn title_links(
         return Ok(Vec::new());
     }
     sqlx::query_as::<_, TitleLink>(
-        "SELECT t.id, t.kind, t.tmdb_id, t.tvdb_id,
+        "SELECT t.id, t.kind, t.tmdb_id, t.tvdb_id,t.poster_url,
                 EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding) AS native_holding,
                 (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies
          FROM titles t
@@ -2699,6 +2700,22 @@ pub async fn name_counts(pool: &PgPool, field: &str) -> Result<Vec<(String, i64)
         )
     };
     query.fetch_all(pool).await
+}
+
+/// Current Plex observations of one unambiguous, typed owner catalog identity. A second
+/// configured server gets a turn before a second edition from the first server.
+pub async fn native_poster_sources(
+    pool: &PgPool,
+    kind: TitleKind,
+    tmdb: i64,
+    servers: &[String],
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as("WITH title AS (SELECT min(id) AS id FROM titles WHERE kind=$1 AND tmdb_id=$2 HAVING count(*)=1)
+        SELECT ts.server,ts.rating_key FROM title JOIN title_server ts ON ts.title_id=title.id
+        WHERE ts.native_holding AND ts.server_kind='plex' AND ts.server=ANY($3)
+        AND ts.rating_key ~ '^[0-9]{1,10}$'
+        ORDER BY row_number() OVER (PARTITION BY ts.server ORDER BY ts.rating_key),ts.server LIMIT 8")
+        .bind(kind.as_str()).bind(tmdb).bind(servers).fetch_all(pool).await
 }
 
 /// Every movie of the library that belongs to a collection, by collection, then year.
