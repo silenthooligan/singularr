@@ -17,7 +17,6 @@ use crate::core::error::AppResult;
 use crate::engines::model::IntegrationView;
 use crate::engines::service as engines;
 use crate::engines::store as engine_store;
-use crate::lifecycle::server::plain_video;
 use crate::music::store as music_store;
 use crate::requests::service as requests;
 use chrono::{DateTime, Utc};
@@ -40,8 +39,7 @@ fn kind_order(kind: &str) -> u8 {
     }
 }
 
-/// The media server's sections as the workspace lists them. A video section that no manager
-/// looks after is `homevideo`; photo sections are left out (no page shows them).
+/// The workspace uses the media server's section types on both management paths.
 pub fn sections(
     libraries: &[Library],
     totals: &[LibraryTotals],
@@ -55,17 +53,10 @@ pub fn sections(
         .iter()
         .filter(|l| l.section_key.is_some())
         .filter_map(|l| {
-            let raw = l.kind.as_deref()?;
-            let kind = if plain_video(Some(raw), true, l.managed_by.is_some()) {
-                "homevideo"
-            } else {
-                match raw {
-                    "movie" => "movie",
-                    "show" => "show",
-                    "music" => "music",
-                    _ => return None,
-                }
-            };
+            let kind = l.kind.as_deref()?;
+            if !matches!(kind, "movie" | "show" | "music" | "homevideo") {
+                return None;
+            }
             let t = l
                 .managed_by
                 .as_deref()

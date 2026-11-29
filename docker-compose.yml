@@ -46,8 +46,8 @@ services:
     ports:
       - "${SINGULARR_PORT:-7300}:3000"
     volumes:
-      # The data folder (SINGULARR_DATA_DIR) holds what Singularr downloads: the location database,
-      # once a month unless SINGULARR_GEOIP_DOWNLOAD=off. The image owns /data as uid 10001.
+      # Keep this volume with the database backup. The owner service stores its local
+      # connection encryption key and downloaded location database here (uid 10001).
       - data:/data
       # Optional, read only: the music and home video folders Singularr scans and serves covers from.
       # - /path/to/music:/media/music:ro

@@ -234,8 +234,18 @@ pub struct Outbound {
     allow: Arc<Allowlist>,
     targets: Targets,
     transport: Arc<dyn Transport>,
+    /// An integration that needs a direct connection with its own address policy.
+    direct_integration: Option<(String, Arc<dyn Transport>)>,
+    admission: Option<(String, Arc<dyn DispatchAdmission>)>,
     /// Each integration's guard, by the label it is called under.
     guards: Arc<Mutex<HashMap<String, Arc<Guard>>>>,
+}
+
+/// An integration may require a live source generation on every physical call. The
+/// returned guard keeps that authority until the transport finishes this attempt.
+#[async_trait]
+pub trait DispatchAdmission: Send + Sync {
+    async fn acquire(&self) -> Option<Box<dyn Send>>;
 }
 
 /// What one integration's profile keeps between calls: the calls at once, the next turn and the
@@ -439,24 +449,28 @@ pub(crate) fn jitter() -> f64 {
 }
 
 /// One reqwest client: a connect timeout, a total timeout, no redirects, and a user agent that
-/// names the program. With `proxies`, the environment's proxy (`HTTP_PROXY`, `ALL_PROXY` and
-/// their lower-case forms) carries the calls.
-fn reqwest_client(timeout: Duration, proxies: bool) -> Result<reqwest::Client, OutboundError> {
-    let mut builder = reqwest::Client::builder()
+/// names the program. The caller chooses the proxy and DNS settings.
+fn reqwest_client(
+    builder: reqwest::ClientBuilder,
+    timeout: Duration,
+) -> Result<reqwest::Client, OutboundError> {
+    builder
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10).min(timeout))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("singularr/", env!("CARGO_PKG_VERSION")));
-    if !proxies {
-        builder = builder.no_proxy();
-    }
-    builder.build().map_err(|e| OutboundError::Transport {
-        host: "(client)".to_string(),
-        message: e.to_string(),
-    })
+        .user_agent(concat!("singularr/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| OutboundError::Transport {
+            host: "(client)".to_string(),
+            message: e.to_string(),
+        })
 }
 
 impl Outbound {
+    pub fn with_admission(mut self, label: &str, admission: Arc<dyn DispatchAdmission>) -> Self {
+        self.admission = Some((label.to_owned(), admission));
+        self
+    }
     /// Bind a connector to one configured GET endpoint. Calls go through the same policy,
     /// retry, circuit breaker, logging and limits as any other outbound request.
     pub fn query_endpoint(&self, endpoint: String) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
@@ -469,14 +483,30 @@ impl Outbound {
     /// The production client: one reqwest client, a connect timeout, a total timeout, no
     /// redirects, and a user agent that names the program.
     pub fn new(allow: Allowlist, timeout: Duration) -> Result<Self, OutboundError> {
-        Ok(Outbound {
-            allow: Arc::new(allow),
-            targets: Targets::default(),
-            transport: Arc::new(ReqwestTransport {
-                client: reqwest_client(timeout, true)?,
+        Ok(Self::with_transport(
+            allow,
+            Arc::new(ReqwestTransport {
+                client: reqwest_client(reqwest::Client::builder(), timeout)?,
             }),
-            guards: Arc::default(),
-        })
+        ))
+    }
+
+    /// Route calls admitted under this integration's label through its resolver. Proxies
+    /// would resolve the endpoint themselves, so this client connects directly.
+    pub fn with_direct_resolver(
+        mut self,
+        label: &str,
+        timeout: Duration,
+        resolver: impl reqwest::dns::Resolve + 'static,
+    ) -> Result<Self, OutboundError> {
+        let builder = reqwest::Client::builder().no_proxy().dns_resolver(resolver);
+        self.direct_integration = Some((
+            label.to_owned(),
+            Arc::new(ReqwestTransport {
+                client: reqwest_client(builder, timeout)?,
+            }),
+        ));
+        Ok(self)
     }
 
     /// A client for one address of this machine and one GET there, past any proxy: a proxy
@@ -505,14 +535,12 @@ impl Outbound {
         }
         let mut allow = Allowlist::default();
         allow.allow_integration(label, base, Calls::default().get(get))?;
-        Ok(Outbound {
-            allow: Arc::new(allow),
-            targets: Targets::default(),
-            transport: Arc::new(ReqwestTransport {
-                client: reqwest_client(timeout, false)?,
+        Ok(Self::with_transport(
+            allow,
+            Arc::new(ReqwestTransport {
+                client: reqwest_client(reqwest::Client::builder().no_proxy(), timeout)?,
             }),
-            guards: Arc::default(),
-        })
+        ))
     }
 
     /// A client over another transport (recorded answers in tests).
@@ -521,6 +549,8 @@ impl Outbound {
             allow: Arc::new(allow),
             targets: Targets::default(),
             transport,
+            direct_integration: None,
+            admission: None,
             guards: Arc::default(),
         }
     }
@@ -702,15 +732,24 @@ impl Outbound {
             checked.url.path().to_string()
         };
         let label = checked.label.clone();
+        let _authority = match &self.admission {
+            Some((id, admission)) if !checked.target && id == &label => Some(
+                admission
+                    .acquire()
+                    .await
+                    .ok_or(OutboundError::AuthorityUnavailable)?,
+            ),
+            _ => None,
+        };
+        let transport = match &self.direct_integration {
+            Some((id, direct)) if !checked.target && id == &label => direct,
+            _ => &self.transport,
+        };
         let started = Instant::now();
         let result = match sink {
-            Some(sink) => {
-                self.transport
-                    .send_into(checked.url.clone(), req, sink)
-                    .await
-            }
+            Some(sink) => transport.send_into(checked.url.clone(), req, sink).await,
             None => {
-                self.transport
+                transport
                     .send_capped(checked.url.clone(), req, max_body)
                     .await
             }
@@ -801,6 +840,42 @@ pub fn expect_ok(url: &str, res: &OutResponse) -> Result<(), OutboundError> {
 mod tests {
     use super::recorded::Recorded;
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_selected_integration_uses_the_direct_resolver() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::sync::atomic::AtomicBool;
+
+        struct Denied(Arc<AtomicBool>);
+        impl Resolve for Denied {
+            fn resolve(&self, name: Name) -> Resolving {
+                assert_eq!(name.as_str(), "media.invalid");
+                self.0.store(true, Ordering::Relaxed);
+                Box::pin(async { Err(std::io::Error::other("fixture refused address").into()) })
+            }
+        }
+
+        let mut allow = allow();
+        allow
+            .allow_integration("media", "http://media.invalid", Calls::default().get("/"))
+            .unwrap();
+        let recorded = Recorded::new();
+        recorded.answer(Method::Get, "/api/v3/tag", 200, "[]");
+        let called = Arc::new(AtomicBool::new(false));
+        let out = Outbound::with_transport(allow, recorded.clone())
+            .with_direct_resolver("media", Duration::from_secs(2), Denied(called.clone()))
+            .unwrap();
+        let other = out
+            .send(OutRequest::get("http://192.0.2.61:7979/api/v3/tag"))
+            .await
+            .unwrap();
+        assert_eq!(other.status, 200);
+        assert!(!called.load(Ordering::Relaxed));
+        let req = OutRequest::get("http://media.invalid/").timeout(Duration::from_secs(2));
+        assert!(out.send(req).await.is_err());
+        assert!(called.load(Ordering::Relaxed));
+        assert_eq!(recorded.methods_seen(), vec![Method::Get]);
+    }
 
     fn allow() -> Allowlist {
         let mut a = Allowlist::with_metadata_providers();
@@ -1148,6 +1223,75 @@ mod tests {
     }
 
     const RADARR: &str = "http://192.0.2.61:7979/api/v3";
+
+    #[tokio::test]
+    async fn each_physical_retry_requires_current_authority() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct Permit(Arc<AtomicBool>);
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        struct FirstAttempt {
+            held: Arc<AtomicBool>,
+            checks: AtomicUsize,
+        }
+        #[async_trait]
+        impl DispatchAdmission for FirstAttempt {
+            async fn acquire(&self) -> Option<Box<dyn Send>> {
+                assert!(!self.held.load(Ordering::SeqCst));
+                if self.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.held.store(true, Ordering::SeqCst);
+                    Some(Box::new(Permit(self.held.clone())))
+                } else {
+                    None
+                }
+            }
+        }
+        struct DuringAttempt {
+            held: Arc<AtomicBool>,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Transport for DuringAttempt {
+            async fn send(&self, _: Url, _: &OutRequest) -> Result<OutResponse, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                assert!(
+                    self.held.load(Ordering::SeqCst),
+                    "the permit spans the transport future"
+                );
+                Ok(OutResponse {
+                    status: 503,
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+        }
+        let held = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(FirstAttempt {
+            held: held.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let transport = Arc::new(DuringAttempt {
+            held,
+            calls: AtomicUsize::new(0),
+        });
+        let mut allow = allow();
+        allow.set_profile("radarr", quick(3));
+        let out = Outbound::with_transport(allow, transport.clone())
+            .with_admission("radarr", checks.clone());
+        let err = out
+            .send(OutRequest::get(format!("{RADARR}/movie")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, OutboundError::AuthorityUnavailable);
+        assert!(!err.taxonomy().retry_read());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(checks.checks.load(Ordering::SeqCst), 2);
+    }
 
     /// A read that got a 503 is sent again and its second answer comes back. An act that got
     /// one comes back as it is: it was sent once. So was an act that reached no one.

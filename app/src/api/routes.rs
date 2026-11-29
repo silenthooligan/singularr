@@ -287,6 +287,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::server::openapi())
         .merge_from(super::config::openapi())
         .merge_from(super::setup::openapi())
+        .merge_from(super::connection::openapi())
         .merge_from(super::rules::openapi())
         .merge_from(super::journal::openapi())
         .merge_from(super::pages::openapi())
@@ -316,6 +317,17 @@ async fn docs_page() -> Html<&'static str> {
 
 /// `/api/v1` and `/api/docs`.
 pub fn router(state: AppState) -> Router {
+    router_with_plex_authority(state, None)
+}
+
+/// Protect the authenticated live views even before the supervisor observes a lost
+/// coordinator. Every physical server call independently rechecks its own permit.
+pub fn router_with_plex_authority(
+    state: AppState,
+    plex: Option<(String, crate::lifecycle::plex_runtime::Authority)>,
+) -> Router {
+    let mut auth = PlatformState::from_ref(&state);
+    auth.pool = state.connection_pool().clone();
     let protected = Router::new()
         .route("/overview", get(overview))
         .route("/titles", get(titles))
@@ -341,6 +353,7 @@ pub fn router(state: AppState) -> Router {
         .merge(super::server::router())
         .merge(super::config::router())
         .merge(super::setup::router())
+        .merge(super::connection::router())
         .merge(super::rules::router())
         .merge(super::journal::router())
         .merge(super::pages::router())
@@ -357,11 +370,19 @@ pub fn router(state: AppState) -> Router {
         .merge(super::acquire::router())
         .merge(super::acts::router())
         .merge(super::guides::router())
-        .fallback(|| async { AppError::not_found("Unknown route.") })
+        .fallback(|| async { AppError::not_found("Unknown route.") });
+    let protected = match plex {
+        Some((id, authority)) => protected.layer(axum::middleware::from_fn_with_state(
+            (auth.pool.clone(), id, authority),
+            admit_plex_view,
+        )),
+        None => protected,
+    };
+    let protected = protected
         // What a key needs beyond reading, after the read check identified the caller.
         .layer(axum::middleware::from_fn(super::gates::gate))
         .layer(axum::middleware::from_fn_with_state(
-            PlatformState::from_ref(&state),
+            auth,
             singularr_platform::api::require_read,
         ));
     // `/health` needs no sign-in.
@@ -374,6 +395,30 @@ pub fn router(state: AppState) -> Router {
         // Long answers leave compressed for a caller that takes that; the event stream never.
         .layer(super::compress::layer())
         .with_state(state)
+}
+
+async fn admit_plex_view(
+    State((pool, id, authority)): State<(
+        sqlx::PgPool,
+        String,
+        crate::lifecycle::plex_runtime::Authority,
+    )>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let live_view = matches!(path, "/server/sessions" | "/music" | "/library/videos")
+        || path.starts_with("/music/")
+        || path.starts_with("/library/videos/")
+        || (path != "/integrations/plex/connection"
+            && path
+                .strip_prefix("/integrations/")
+                .and_then(|rest| rest.split('/').next())
+                == Some(id.as_str()));
+    if live_view && !authority.ready(&pool).await {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(req).await
 }
 
 #[cfg(test)]

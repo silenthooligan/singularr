@@ -475,6 +475,469 @@ async fn owner_setup_survives_restarts_and_competing_tabs() {
 }
 
 #[tokio::test]
+async fn plex_connection_acknowledges_only_the_revision_still_current() {
+    use singularr::api::state::ConnectionUpdates;
+    use tokio::sync::watch;
+    let Some(t) = TestDb::new("plex_apply").await else {
+        return;
+    };
+    let key = "12".repeat(32);
+    let config = [("SINGULARR_CONNECTION_KEY", key.as_str())];
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let route = "/api/v1/integrations/plex/connection";
+    let retiring = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_lazy_with(t.pool.connect_options().as_ref().clone());
+    let first = state_with(&retiring, Journal::new(), &config);
+    let other = routes::router(state_with(&t.pool, Journal::new(), &config));
+    let (requested, mut observed) = watch::channel(0);
+    let (applied, _) = watch::channel(0);
+    let updates = Arc::new(ConnectionUpdates {
+        bootstrap: first.config.clone(),
+        pool: t.pool.clone(),
+        requested,
+        applied: applied.clone(),
+    });
+    let slow = routes::router(first.with_connection_updates(updates));
+    let initial = r#"{"revision":0,"url":"http://plex-home","token":"test-secret-one"}"#;
+    let replace = r#"{"revision":1,"url":"http://plex-home","token":"test-secret-two"}"#;
+    let (saved, winning) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(call(&slow, "PUT", route, &owner, Some(initial)), async {
+            observed.wait_for(|v| *v == 1).await.unwrap();
+            let reply = call(&other, "PUT", route, &owner, Some(replace)).await;
+            retiring.close().await;
+            applied.send_replace(2);
+            reply
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(winning.0, StatusCode::OK);
+    assert_eq!(winning.2["revision"], 2);
+    assert_eq!(saved.0, StatusCode::CONFLICT);
+    assert_eq!(saved.2, winning.2);
+
+    // The same fence applies to retaining an existing token, which does not increment the revision.
+    applied.send_replace(1);
+    let keep = r#"{"revision":2,"url":"http://plex-home"}"#;
+    let (unchanged, removed) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(call(&slow, "PUT", route, &owner, Some(keep)), async {
+            observed.wait_for(|v| *v == 2).await.unwrap();
+            let reply = call(&other, "DELETE", route, &owner, Some(r#"{"revision":2}"#)).await;
+            applied.send_replace(3);
+            reply
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(removed.0, StatusCode::OK);
+    assert_eq!(removed.2["revision"], 3);
+    assert_eq!(unchanged.0, StatusCode::CONFLICT);
+    assert_eq!(unchanged.2, removed.2);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn plex_connection_projections_withhold_embedded_credentials_everywhere() {
+    let Some(t) = TestDb::new("plex_redaction").await else {
+        return;
+    };
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let token = "example-secret-pinned";
+    for url in [
+        format!("http://plex-home:32400/?x={token}"),
+        format!("http://plex-home:32400/#{token}"),
+        format!("http://owner:{token}@plex-home:32400"),
+        format!("http://plex-home:32400/proxy/{token}"),
+    ] {
+        let st = state_with(
+            &t.pool,
+            Journal::new(),
+            &[("PLEX_URL", &url), ("PLEX_TOKEN", token)],
+        );
+        assert!(!st.config.to_string().contains(token));
+        let allow = singularr::engines::service::allowlist(&st.config).unwrap();
+        assert!(
+            !allow
+                .hosts()
+                .any(|(address, rule)| address.contains(token) || rule.label == "plex")
+        );
+        assert!(st.engines.plex_server().is_none());
+        assert!(!st.config.integration("plex").unwrap().configured());
+        let app = routes::router(st);
+        for path in [
+            "/api/v1/integrations/plex/connection",
+            "/api/v1/integrations",
+            "/api/v1/integrations/plex",
+        ] {
+            let (status, _, v) = call(&app, "GET", path, &owner, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!v.to_string().contains(token));
+            if path.ends_with("/connection") {
+                assert!(v["url"].is_null());
+                assert_eq!(v["tokenSet"], true);
+                assert_eq!(v["configured"], false);
+                assert_eq!(v["editable"], false);
+            } else if path.ends_with("/plex") {
+                let field = v["settings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["key"] == "integrations.plex.address")
+                    .unwrap();
+                assert!(v["address"].is_null() && field["value"].is_null());
+            } else {
+                let plex = v["integrations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["id"] == "plex")
+                    .unwrap();
+                assert!(plex["address"].is_null());
+            }
+        }
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn plex_connection_owner_cas_seals_rotates_and_recovers_after_restart() {
+    use serde_json::json;
+    use singularr::engines::connection;
+    let Some(t) = TestDb::new("plex_store").await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let transport = Recorded::new();
+    let make = |extra: &[(&str, &str)]| {
+        let mut env = vec![("SINGULARR_DATA_DIR", path)];
+        env.extend_from_slice(extra);
+        state_on(&t.pool, Journal::new(), &env, transport.clone())
+    };
+    let first = make(&[]);
+    let other = make(&[]);
+    let (key, _) = granted(
+        &first,
+        "Plex connection check",
+        vec![Grant::whole(Area::All)],
+    )
+    .await;
+    let one = routes::router(first.clone());
+    let two = routes::router(other.clone());
+    let route = "/api/v1/integrations/plex/connection";
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let bearer = [("authorization", key.as_str())];
+    let url = "http://media.example.test:32400/plex";
+    let initial_token = "synthetic-start-only";
+    let save = |rev: i64, url: &str, token: &str| {
+        json!({"revision":rev,"url":url,"token":token}).to_string()
+    };
+    let init = save(0, url, initial_token);
+    for (method, body) in [
+        ("GET", None),
+        ("PUT", Some(init.as_str())),
+        ("DELETE", Some(r#"{"revision":0}"#)),
+    ] {
+        assert_eq!(
+            call(&one, method, route, &[], body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&one, method, route, &bearer, body).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let no_connection = json!({"integrationId":"plex","source":"none","url":null,"tokenSet":false,"configured":false,"editable":true,"revision":0});
+    assert_eq!(
+        call(&one, "GET", route, &owner, None).await.2,
+        no_connection
+    );
+    assert!(!dir.join("connection.key").exists());
+
+    for invalid in [
+        "ftp://media.example.test",
+        "http://user:pass@plex",
+        "http://media.example.test/?token=synthetic",
+        "http://media.example.test/#fragment",
+        "http://169.254.169.254",
+        "http://[::ffff:169.254.169.254]",
+        "https://api.themoviedb.org",
+        "http://metadata.google.internal",
+        RADARR,
+    ] {
+        let reply = call(
+            &one,
+            "PUT",
+            route,
+            &owner,
+            Some(&save(0, invalid, initial_token)),
+        )
+        .await;
+        assert_eq!(reply.0, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+        assert!(reply.2["errors"]["url"].is_string());
+        assert!(!reply.2.to_string().contains(initial_token));
+    }
+    let malformed = json!({"revision":initial_token,"url":url,"token":initial_token}).to_string();
+    let reply = call(&one, "PUT", route, &owner, Some(&malformed)).await;
+    assert_eq!(reply.0, StatusCode::BAD_REQUEST);
+    assert!(!reply.2.to_string().contains(initial_token));
+    for invalid in [
+        json!({"revision":0,"url":url}),
+        json!({"revision":0,"url":url,"token":"  "}),
+    ] {
+        let reply = call(&one, "PUT", route, &owner, Some(&invalid.to_string())).await;
+        assert_eq!(reply.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(reply.2["errors"]["token"].is_string());
+    }
+    // A failure after the storage update must not leave an unjournaled connection behind.
+    sqlx::raw_sql("CREATE FUNCTION test_plex_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 IF NEW.kind='plex_connection_changed' THEN RAISE EXCEPTION 'fixture failure'; END IF; RETURN NEW;
+                 END $$; CREATE TRIGGER test_plex_failure BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION test_plex_failure();")
+        .execute(&t.pool).await.unwrap();
+    assert_eq!(
+        call(&one, "PUT", route, &owner, Some(&init)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call(&two, "GET", route, &owner, None).await.2,
+        no_connection
+    );
+    sqlx::query("DROP TRIGGER test_plex_failure ON events")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let accepted = call(&one, "PUT", route, &owner, Some(&init)).await;
+    assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.2);
+    assert_eq!(
+        accepted.2,
+        json!({"integrationId":"plex","source":"saved","url":url,"tokenSet":true,"configured":true,"editable":true,"revision":1})
+    );
+    assert_eq!(
+        call(&two, "PUT", route, &owner, Some(&init)).await.0,
+        StatusCode::CONFLICT
+    );
+    let disk = || {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT sealed_token FROM plex_connection WHERE singleton")
+            .fetch_one(&t.pool)
+    };
+    let sealed = disk().await.unwrap();
+    assert!(
+        !sealed
+            .windows(initial_token.len())
+            .any(|w| w == initial_token.as_bytes())
+    );
+    // A fresh process opens the original file and gets exactly the credential the winner saved.
+    let restart = make(&[]);
+    let resolved = connection::resolve(&t.pool, restart.bootstrap_config())
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.server.unwrap().secret.as_deref(),
+        Some(initial_token)
+    );
+    let keep = json!({"url":format!("{url}/"),"revision":1}).to_string();
+    assert_eq!(
+        call(&two, "PUT", route, &owner, Some(&keep)).await.2,
+        accepted.2
+    );
+    let moved = json!({"url":"https://elsewhere.example.test","revision":1}).to_string();
+    assert_eq!(
+        call(&two, "PUT", route, &owner, Some(&moved)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let a = save(1, url, "synthetic-rotate-a");
+    let b = save(1, url, "synthetic-rotate-b");
+    let (a_reply, b_reply) = tokio::join!(
+        call(&one, "PUT", route, &owner, Some(&a)),
+        call(&two, "PUT", route, &owner, Some(&b))
+    );
+    let (win, lose, winner) = if a_reply.0 == StatusCode::OK {
+        (a_reply, b_reply, "synthetic-rotate-a")
+    } else {
+        (b_reply, a_reply, "synthetic-rotate-b")
+    };
+    assert_eq!((win.0, lose.0), (StatusCode::OK, StatusCode::CONFLICT));
+    assert_eq!(win.2, lose.2);
+    assert_eq!(win.2["revision"], 2);
+    let rotated = connection::resolve(&t.pool, restart.bootstrap_config())
+        .await
+        .unwrap();
+    assert_eq!(rotated.server.unwrap().secret.as_deref(), Some(winner));
+    assert_ne!(disk().await.unwrap(), sealed);
+
+    for pin in [
+        ("PLEX_URL", "http://pinned.example.test"),
+        ("PLEX_TOKEN", "fixture-deployment-token"),
+    ] {
+        let pinned = make(&[pin]);
+        assert!(
+            connection::resolve(&t.pool, pinned.bootstrap_config())
+                .await
+                .unwrap()
+                .server
+                .is_none()
+        );
+        let pinned = routes::router(pinned);
+        let view = call(&pinned, "GET", route, &owner, None).await.2;
+        assert_eq!(view["source"], "deployment");
+        assert_eq!(view["editable"], false);
+        assert_eq!(view["configured"], false);
+        assert_eq!(view["tokenSet"], pin.0 == "PLEX_TOKEN");
+        assert!(!view.to_string().contains("fixture-deployment-token"));
+        assert_eq!(
+            call(&pinned, "PUT", route, &owner, Some(&a)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&pinned, "DELETE", route, &owner, Some(r#"{"revision":2}"#))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let file_dir = dir.join("connection.toml");
+    std::fs::write(
+        &file_dir,
+        "[[integration]]\nid='screen-room'\ntype='plex'\n",
+    )
+    .unwrap();
+    let file = make(&[("SINGULARR_INSTANCE", file_dir.to_str().unwrap())]);
+    let explicit = connection::resolve(&t.pool, file.bootstrap_config())
+        .await
+        .unwrap();
+    assert_eq!(explicit.view.integration_id, "screen-room");
+    assert!(!explicit.view.editable);
+    assert!(explicit.server.is_none());
+    assert_eq!(
+        call(
+            &routes::router(file),
+            "DELETE",
+            route,
+            &owner,
+            Some(r#"{"revision":2}"#)
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    std::fs::remove_file(file_dir).unwrap();
+
+    let key_path = dir.join("connection.key");
+    let backup = dir.join("backup");
+    std::fs::rename(&key_path, &backup).unwrap();
+    assert!(
+        connection::resolve(&t.pool, restart.bootstrap_config())
+            .await
+            .is_err()
+    );
+    assert_eq!(call(&two, "GET", route, &owner, None).await.2, win.2);
+    assert_eq!(
+        call(
+            &two,
+            "PUT",
+            route,
+            &owner,
+            Some(&save(2, url, "synthetic-recovery"))
+        )
+        .await
+        .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(!key_path.exists());
+    std::fs::rename(&backup, &key_path).unwrap();
+    assert_eq!(
+        connection::resolve(&t.pool, restart.bootstrap_config())
+            .await
+            .unwrap()
+            .server
+            .unwrap()
+            .secret
+            .as_deref(),
+        Some(winner)
+    );
+    let wrong_key = "02".repeat(32);
+    assert!(
+        connection::resolve(
+            &t.pool,
+            make(&[("SINGULARR_CONNECTION_KEY", wrong_key.as_str())]).bootstrap_config()
+        )
+        .await
+        .is_err()
+    );
+
+    assert_eq!(
+        call(&one, "DELETE", route, &owner, Some(r#"{"revision":1}"#))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // Clear an inaccessible credential intentionally, without creating or decrypting a key.
+    std::fs::remove_file(&key_path).unwrap();
+    let removed = call(&two, "DELETE", route, &owner, Some(r#"{"revision":2}"#)).await;
+    assert_eq!(removed.0, StatusCode::OK);
+    assert_eq!(removed.2["source"], "none");
+    assert_eq!(removed.2["revision"], 3);
+    assert!(
+        connection::resolve(&t.pool, restart.bootstrap_config())
+            .await
+            .unwrap()
+            .server
+            .is_none()
+    );
+    assert_eq!(
+        call(&one, "PUT", route, &owner, Some(&a)).await.0,
+        StatusCode::CONFLICT
+    );
+    let events: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT body FROM events WHERE kind='plex_connection_changed' ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            json!({"revision":1,"configured":true}),
+            json!({"revision":2,"configured":true}),
+            json!({"revision":3,"configured":false})
+        ]
+    );
+    assert!(transport.calls_sent().is_empty());
+    assert!(!key_path.exists());
+    let deployment_key = "11".repeat(32);
+    let external = make(&[("SINGULARR_CONNECTION_KEY", deployment_key.as_str())]);
+    assert_eq!(
+        call(
+            &routes::router(external.clone()),
+            "PUT",
+            route,
+            &owner,
+            Some(&save(3, url, "external-key-sample"))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(!key_path.exists());
+    assert_eq!(
+        connection::resolve(&t.pool, external.bootstrap_config())
+            .await
+            .unwrap()
+            .server
+            .unwrap()
+            .secret
+            .as_deref(),
+        Some("external-key-sample")
+    );
+    std::fs::remove_dir(dir).unwrap();
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn setup_management_path_and_its_step_are_one_transaction() {
     use serde_json::{Value, json};
     let Some(t) = TestDb::new("setup_choice").await else {
@@ -7432,6 +7895,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     // with the players' addresses.
     for table in [
         "setup_state",
+        "plex_connection",
         "copies",
         "titles",
         "api_keys",
@@ -21327,5 +21791,166 @@ async fn delegated_replacement_rechecks_the_removal_grant_in_storage() {
             .is_some()
         );
     }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() {
+    use singularr::lifecycle::plex_runtime::Lease;
+    let Some(t) = TestDb::new("plex_runtime_fence").await else {
+        return;
+    };
+    let admin = std::env::var("SINGULARR_TEST_DATABASE_URL").unwrap();
+    let url = format!("{}/{}", admin.rsplit_once('/').unwrap().0, t.name);
+    let deployment = |endpoint: &'static str, token: &'static str| {
+        Config::from(&BTreeMap::from([
+            ("DATABASE_URL", url.as_str()),
+            ("PLEX_URL", endpoint),
+            ("PLEX_TOKEN", token),
+        ]))
+        .unwrap()
+    };
+    let first = deployment("http://plex-one.example.test:32400", "test-token-one");
+    let second = deployment("http://plex-two.example.test:32400", "test-token-two");
+    let mut lease = Lease::acquire(&first, 0).await.unwrap();
+    // This is the sole advisory-lock session in the database created just for this test.
+    let coordinator: i32 = sqlx::query_scalar(
+        "SELECT pid FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname=current_database())
+         AND locktype='advisory' AND mode='ShareLock' AND granted",
+    ).fetch_one(&t.pool).await.unwrap();
+    let sibling = Lease::acquire(&first, 0).await.unwrap();
+    let incompatible = deployment("http://plex-one.example.test:32400", "different-token");
+    let mismatch = tokio::time::timeout(Duration::from_secs(3), Lease::acquire(&incompatible, 0))
+        .await
+        .unwrap();
+    assert!(
+        mismatch.is_err(),
+        "two replicas with different pinned tokens cannot share one authority"
+    );
+    let workers = lease.authority.pool(&url, 2).await.unwrap();
+    let authority = lease.authority;
+    let recorded = Recorded::new();
+    recorded.answer(
+        Method::Get,
+        "/status/sessions",
+        200,
+        &fixture("plex_sessions.json"),
+    );
+    let send = Outbound::with_transport(
+        singularr::engines::service::allowlist(&first).unwrap(),
+        recorded.clone(),
+    );
+    let send = authority.guard_outbound(send, "plex", &first).unwrap();
+    let state = state_over(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("PLEX_URL", "http://plex-one.example.test:32400"),
+            ("PLEX_TOKEN", "test-token-one"),
+        ],
+        &send,
+    );
+    let app = routes::router_with_plex_authority(state, Some(("plex".into(), authority)));
+    let session = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, body) = call(&app, "GET", "/api/v1/server/sessions", &session, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sessions"][0]["decision"], "transcode");
+    assert_eq!(recorded.methods_seen(), vec![Method::Get]);
+    let mut tx = workers.begin().await.unwrap();
+    sqlx::query("INSERT INTO plays (server, kind, title, started_at) VALUES ('plex','movie','First server',now())").execute(&mut *tx).await.unwrap();
+    // Losing the coordinator session can happen independently of a worker that is finishing
+    // a database transaction. A new process cannot take over its integration before it drains.
+    let terminated: bool = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+         WHERE datname=current_database() AND pid=$1 AND pid <> pg_backend_pid()",
+    )
+    .bind(coordinator)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert!(terminated);
+    // A human owner can pass authentication without a DB checkout. The live view still
+    // refuses the old adapter as soon as its own coordinator disappears, before a tick.
+    let (status, _, _) = call(&app, "GET", "/api/v1/server/sessions", &session, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _, _) = call(&app, "GET", "/api/v1/server/sessions", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        "/api/v1/integrations/plex/connection",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the owner can still repair the connection"
+    );
+    let stale = send
+        .send(singularr::core::outbound::OutRequest::get(
+            "http://plex-one.example.test:32400/status/sessions",
+        ))
+        .await;
+    assert!(matches!(
+        stale,
+        Err(singularr::core::outbound::OutboundError::AuthorityUnavailable)
+    ));
+    assert_eq!(
+        recorded.methods_seen(),
+        vec![Method::Get],
+        "a background attempt was also refused before reaching the transport"
+    );
+    assert!(
+        !lease.alive().await,
+        "the supervisor can detect the lost session"
+    );
+    drop(lease);
+    assert!(!authority.ready(&t.pool).await);
+    let blocked = tokio::time::timeout(Duration::from_secs(3), Lease::acquire(&second, 0))
+        .await
+        .unwrap();
+    assert!(blocked.is_err());
+    tx.commit().await.unwrap();
+    drop(sibling);
+    // A new borrow rejects both the idle physical worker and any freshly opened replacement.
+    let stale = tokio::time::timeout(
+        Duration::from_millis(300),
+        sqlx::query(
+            "INSERT INTO libraries (id,name) VALUES ('stale-server-section','Stale section')",
+        )
+        .execute(&workers),
+    )
+    .await;
+    assert!(!matches!(stale, Ok(Ok(_))));
+    workers.close().await;
+    let next = Lease::acquire(&second, 0).await.unwrap();
+    assert!(next.authority.ready(&t.pool).await);
+    sqlx::query("UPDATE plex_connection SET revision = revision + 1 WHERE singleton")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        !next.authority.ready(&t.pool).await,
+        "a newer committed revision immediately retires dispatch on this replica"
+    );
+    let stale_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM libraries WHERE id='stale-server-section'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_rows, 0);
+    let archive: String = sqlx::query_scalar("SELECT server FROM plays WHERE title='First server'")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        archive.starts_with("retired:plex:"),
+        "historical play survived the switch"
+    );
+    drop(next);
+    drop(app);
+    drop(send);
     t.drop_db().await;
 }

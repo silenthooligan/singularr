@@ -35,6 +35,7 @@ pub mod api;
 pub mod auth;
 pub mod checks;
 pub mod config;
+pub mod credentials;
 pub mod db;
 pub mod error;
 pub mod http;

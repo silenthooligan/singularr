@@ -31,7 +31,16 @@ Singularr is built to manage a media library from one application. The public ed
 - Complete API key creation with a one-time copy screen and a keyboard-accessible return to the key list. [Key creation](https://github.com/silenthooligan/singularr/issues/58)
 - Keep catalog searches available during index failures and make dialogs keyboard accessible. [Search fallback](https://github.com/silenthooligan/singularr/issues/51) and [dialog navigation](https://github.com/silenthooligan/singularr/issues/52)
 
-**[0.3.0](https://github.com/silenthooligan/singularr/milestone/4)**
+### 0.3.0 is the Plex MVP
+
+The release milestone covers both installation paths. A new owner should be able to sign in and connect Plex, a viewer should be able to request exactly one episode, and the owner should be able to follow it through import to playback. Verify the following journeys on the standard Compose package. [0.3.0 milestone](https://github.com/silenthooligan/singularr/milestone/4)
+
+- **Set up a new library.** Sign in without requiring an authentication proxy, connect Plex from the wizard, and admit or revoke a Plex viewer. [Owner sign-in](https://github.com/silenthooligan/singularr/issues/18) · [Connection editor](https://github.com/silenthooligan/singularr/issues/76) · [Viewer access](https://github.com/silenthooligan/singularr/issues/67)
+- **Run Native.** Catalog movies and shows, search indexers, download, verify and import a file, then fulfill the original request. Exercise this path with Plex and a download client, with no movie, show or request manager installed. [Catalog](https://github.com/silenthooligan/singularr/issues/20) · [Search](https://github.com/silenthooligan/singularr/issues/12) · [Import](https://github.com/silenthooligan/singularr/issues/13) · [Fulfillment](https://github.com/silenthooligan/singularr/issues/14)
+- **Run Connected.** Follow the same request through the service responsible for each step. Keep movie and show Activity distinguishable, preserve the episode selection and display the upstream result. [Requests](https://github.com/silenthooligan/singularr/issues/47)
+- **Recover the installation.** Check media paths and capacity before an import, then restore a backup on a clean installation and verify its contents. [Storage checks](https://github.com/silenthooligan/singularr/issues/74) · [Verified restore](https://github.com/silenthooligan/singularr/issues/73)
+
+The milestone also includes the existing processing, metadata and platform work.
 
 - The Tdarr controller, second half: processing rules start runs and take over from the processing
   bridge one flow at a time, each after a week in shadow; batches; protection. The processing bridge
@@ -51,11 +60,6 @@ Singularr is built to manage a media library from one application. The public ed
 
 ## Milestones
 
-- **[MVP](https://github.com/silenthooligan/singularr/milestone/1):** Singularr runs a library without
-  Radarr, Sonarr and Seerr. Native search, grab and import, requests fulfilled by Singularr, its own
-  catalog, built-in sign-in and first-run setup, and Plex viewer sign-in. A
-  new install needs no sign-in proxy. The guided first visit ships separately from built-in authentication.
-- For safe operation on either path, verify media folder mappings and available space before an import, and rehearse recovering the workspace on a clean installation. [Storage checks](https://github.com/silenthooligan/singularr/issues/74) · [Backup and verified restore](https://github.com/silenthooligan/singularr/issues/73)
 - **[Product launch](https://github.com/silenthooligan/singularr/milestone/2):** every job on the roadmap
   is native: subtitles, retention, download cleanup, collections and gaps. A light theme and documentation at singularr.org. [Documentation](https://github.com/silenthooligan/singularr/issues/49)
 - **[Alternate media server editions](https://github.com/silenthooligan/singularr/milestone/6)** tracks separate distributions.

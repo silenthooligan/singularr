@@ -1243,6 +1243,17 @@ pub struct Allowlist {
 }
 
 impl Allowlist {
+    /// Does a registered authority cover this base address, or would the base cover a
+    /// registered authority? Compare whole path segments on their canonical origin.
+    pub fn overlaps(&self, url: &str) -> bool {
+        let Some(key) = Url::parse(url).ok().and_then(|url| rule_key(&url)) else {
+            return true;
+        };
+        self.rules
+            .keys()
+            .any(|base| path_holds(base, &key) || path_holds(&key, base))
+    }
+
     /// The metadata providers every installation may reach. Read-only, with the one login.
     pub fn with_metadata_providers() -> Self {
         let mut list = Allowlist::default();

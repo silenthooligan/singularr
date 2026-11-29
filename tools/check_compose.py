@@ -10,12 +10,15 @@ from urllib.parse import urlsplit
 
 def main():
     source = Path(__file__).resolve().parents[1]
+    example = (source / ".env.example").read_text(encoding="utf-8").splitlines()
+    assert "PLEX_URL=" in example and "PLEX_TOKEN=" in example, "Fresh owners can configure Plex in Setup"
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         shutil.copyfile(source / "docker-compose.yml", folder / "docker-compose.yml")
         (folder / ".env").write_text(
             "POSTGRES_PASSWORD=packagecheck\nMEILI_MASTER_KEY=package-check-key-12345678\n"
-            "SINGULARR_REQUESTS_DB_PASSWORD=portalcheck\n", encoding="utf-8")
+            "SINGULARR_REQUESTS_DB_PASSWORD=portalcheck\n"
+            f"SINGULARR_CONNECTION_KEY={'a' * 64}\n", encoding="utf-8")
         env = {**os.environ, "DATABASE_URL": "unused", "SINGULARR_SEARCH_URL": "unused",
                "SINGULARR_SEARCH_KEY": "unused", "SINGULARR_SEARCH_PREFIX": "unused",
                "SINGULARR_REQUESTS_DATABASE_URL": "unused"}
@@ -27,6 +30,9 @@ def main():
             services = cfg["services"]
             app = services["singularr"]["environment"]
             portal = services["requests"]["environment"]
+            assert app["SINGULARR_CONNECTION_KEY"] == "a" * 64
+            assert "SINGULARR_CONNECTION_KEY" not in portal
+            assert all(v.get("target") != "/data" for v in services["requests"].get("volumes", []))
             for dsn in (app["DATABASE_URL"], portal["SINGULARR_REQUESTS_DATABASE_URL"]):
                 url = urlsplit(dsn)
                 assert (url.hostname, url.port, url.path) == ("db", 5432, "/singularr")

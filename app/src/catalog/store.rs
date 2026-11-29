@@ -1963,6 +1963,37 @@ pub async fn write_server_libraries(
     .map(|r| r.rows_affected())
 }
 
+/// Legacy installations used the connector id across their inventory and playback history.
+pub async fn legacy_plex_servers(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT candidate FROM (
+            SELECT engine AS candidate FROM engine_state WHERE kind = 'plex'
+            UNION SELECT server FROM title_server WHERE server_kind = 'plex'
+            UNION SELECT server FROM plays WHERE server_kind = 'plex' AND (raw ? 'server' OR raw ? 'live')
+            UNION SELECT integration FROM libraries WHERE section_key IS NOT NULL
+                  AND (machine_id IS NOT NULL OR integration = 'plex')
+         ) AS legacy
+         WHERE candidate IS NOT NULL AND candidate NOT LIKE 'retired:%'
+           AND NOT EXISTS (SELECT 1 FROM engine_state e WHERE e.engine = candidate AND e.kind <> 'plex')"
+    ).fetch_all(conn).await
+}
+
+/// A different Plex authority must not inherit the previous token's sections or ratings.
+/// Preserve rows that also anchor manager-owned files, but strip their server attribution.
+pub async fn clear_server_inventory(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    write_title_server(conn, id, &[]).await?;
+    write_server_libraries(conn, id, &[]).await?;
+    sqlx::query(
+        "UPDATE libraries SET section_key=NULL, machine_id=NULL, locations='{}', managed_by=NULL,
+                name=id, integration=NULL
+         WHERE integration=$1 AND section_key IS NOT NULL",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// What the server says about one of its items.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleServerWrite {

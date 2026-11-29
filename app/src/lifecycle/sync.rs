@@ -128,6 +128,12 @@ pub struct SyncHandle {
     jobs: Arc<SyncJobs>,
 }
 
+impl Drop for SyncHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl SyncHandle {
     /// Stop every loop. A transaction in flight is rolled back by the database.
     pub fn stop(&self) {

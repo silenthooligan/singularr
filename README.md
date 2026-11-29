@@ -46,8 +46,7 @@ once and confirms it, and release images that are signed, with a record of their
 ([Verify an image](#verify-an-image)).
 
 The [roadmap](docs/roadmap.md) lists what works today and what comes next. The
-[project board](https://github.com/users/silenthooligan/projects/2) tracks each item. The [milestones](https://github.com/silenthooligan/singularr/milestones) track beta releases, the MVP,
-product launch and alternate media server editions. A release before
+[project board](https://github.com/users/silenthooligan/projects/2) tracks each item. The [milestones](https://github.com/silenthooligan/singularr/milestones) track the Plex MVP in [0.3.0](https://github.com/silenthooligan/singularr/milestone/4), product launch and alternate media server editions. A release before
 1.0 may change settings or behavior. The [changelog](CHANGELOG.md) lists the changes.
 
 ## Contributing
@@ -131,8 +130,7 @@ docker compose up -d
 ```
 
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
-builds from the checkout instead. Point the proxy at port 7300. The volume `data` (at `/data`) holds
-the files Singularr downloads: the location database, once a month unless turned off. The `db` volume stores the catalog and the `search` volume stores the rebuildable search index.
+builds the development version from the checkout. Point the proxy at port 7300. In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. The `search` volume holds a rebuildable index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
 ### Verify an image

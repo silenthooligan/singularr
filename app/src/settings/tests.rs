@@ -292,17 +292,28 @@ fn secrets_are_never_sent() {
     let s = settings(&[
         ("SINGULARR_TMDB_TOKEN", "tmdb-secret-value"),
         ("SINGULARR_EDGE_TOKEN", "edge-secret-value"),
+        ("SINGULARR_CONNECTION_KEY", "deployment-key-value"),
         ("SINGULARR_TVDB_KEY", "CHANGEME"),
     ]);
     for caller in [owner(), reader()] {
         let v = s.view(&caller);
         let text = serde_json::to_string(&v).unwrap();
-        for secret in ["tmdb-secret-value", "edge-secret-value", "db-password-here"] {
+        for secret in [
+            "tmdb-secret-value",
+            "edge-secret-value",
+            "deployment-key-value",
+            "db-password-here",
+        ] {
             assert!(!text.contains(secret), "the view leaks {secret}");
         }
         let tmdb = find(&v, "integrations.tmdbToken");
         assert_eq!(
             (tmdb.value.clone(), tmdb.set, tmdb.source.as_str()),
+            (None, Some(true), "environment")
+        );
+        let key = find(&v, "system.connectionKey");
+        assert_eq!(
+            (key.value.as_ref(), key.set, key.source.as_str()),
             (None, Some(true), "environment")
         );
         // The placeholder is no value.

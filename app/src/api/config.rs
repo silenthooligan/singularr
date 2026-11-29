@@ -21,7 +21,7 @@ use super::state::AppState;
 use crate::catalog::store as catalog_store;
 use crate::core::auth::{self, Caller};
 use crate::core::checks::{self, Check};
-use crate::core::config::Integration;
+use crate::core::config::{Integration, IntegrationType};
 use crate::core::db;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, EventQuery, Need, Paging};
@@ -281,7 +281,8 @@ pub fn test_route(m: &Manifest) -> Option<Kind> {
 /// An integration's configuration as fields: its name, address and secret (set or not) where
 /// they are set, and how often it is read.
 fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec<FieldView> {
-    let from_file = i.source != "environment";
+    let from_file = i.source == "instance file";
+    let saved = i.source == "saved";
     let file = state
         .config
         .bootstrap
@@ -290,9 +291,10 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
         .filter(|_| from_file);
     let fixed = |mut f: FieldView, set_here: bool, env: Option<String>| {
         if set_here {
-            f.source = if from_file { "file" } else { "environment" }.to_string();
-            f.env = if from_file { None } else { env };
+            f.source = if from_file { "file" } else { i.source }.to_string();
+            f.env = if i.source == "environment" { env } else { None };
             f.file = file.clone();
+            f.restart = !saved;
         }
         f
     };
@@ -305,7 +307,7 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
         i.url_var.strip_suffix("_URL").unwrap_or(&i.url_var)
     );
     let mut address = own_field(&i.id, "address", "Address", "url", "connection");
-    address.value = Some(json!(i.url.as_deref().map(panels::without_credentials)));
+    address.value = Some(json!(panels::integration_address(i)));
     address.help = "As reached from the server".to_string();
     address.placeholder = panels::kinds()
         .into_iter()
@@ -320,14 +322,19 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
         "connection",
     );
     secret.set = Some(i.secret.is_some());
-    secret.env = Some(i.secret_var.clone());
+    secret.env = (!saved).then(|| i.secret_var.clone());
     secret.source = if i.secret.is_some() {
-        "environment"
+        if saved { "saved" } else { "environment" }
     } else {
         "default"
     }
     .to_string();
-    secret.help = format!("Read from {} in the environment", i.secret_var);
+    secret.restart = !saved;
+    secret.help = if saved {
+        "Stored in this workspace. The token is write-only.".into()
+    } else {
+        format!("Read from {} in the environment", i.secret_var)
+    };
     let mut out = vec![
         fixed(name, named, (!from_file).then_some(name_var)),
         fixed(address, i.url.is_some(), Some(i.url_var.clone())),
@@ -590,6 +597,17 @@ async fn integration_test(
             detail: detail.to_string(),
         })
     };
+    if (id == "plex"
+        || state
+            .config
+            .integration(&id)
+            .is_some_and(|i| i.kind == IntegrationType::Plex))
+        && !state.plex_is_current().await?
+    {
+        return Ok(refused(
+            "The saved Plex connection is unavailable or still being applied.",
+        ));
+    }
     let started = std::time::Instant::now();
     let outcome: Result<(Option<String>, String), String> = match state.config.integration(&id) {
         Some(i) => {

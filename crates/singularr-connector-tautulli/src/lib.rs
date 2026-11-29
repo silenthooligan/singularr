@@ -251,6 +251,7 @@ impl Tautulli {
     fn clean(&self, e: OutboundError) -> EngineError {
         let s = |t: String| self.scrubbed(&t);
         EngineError::Outbound(match e {
+            OutboundError::AuthorityUnavailable => OutboundError::AuthorityUnavailable,
             OutboundError::BadUrl(u) => OutboundError::BadUrl(s(u)),
             OutboundError::HostNotAllowed { host } => {
                 OutboundError::HostNotAllowed { host: s(host) }

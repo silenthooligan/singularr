@@ -182,9 +182,15 @@ pub struct Integration {
 }
 
 impl Integration {
+    fn usable_url(&self) -> bool {
+        self.url.is_some()
+            && (self.kind != IntegrationType::Plex
+                || visible_plex_url(self.url.as_deref(), self.secret.as_deref()).is_some())
+    }
+
     /// Address and (where the type needs one) secret are set, so the integration is asked.
     pub fn configured(&self) -> bool {
-        self.url.is_some() && (self.secret.is_some() || self.secret_optional)
+        self.usable_url() && (self.secret.is_some() || self.secret_optional)
     }
 
     pub fn configured_manager(&self) -> bool {
@@ -195,6 +201,8 @@ impl Integration {
     pub fn missing(&self) -> Option<String> {
         if self.url.is_none() {
             Some(format!("{} is not set", self.url_var))
+        } else if !self.usable_url() {
+            Some("Use a Plex base address without credentials, a query or a fragment".into())
         } else if self.secret.is_none() && !self.secret_optional {
             Some(format!("{} is not set", self.secret_var))
         } else {
@@ -286,8 +294,18 @@ pub struct MediaServerConfig {
 }
 
 impl MediaServerConfig {
+    /// An address eligible for both adapter construction and outbound registration. Reject
+    /// a legacy Plex URL carrying credentials before its prefix can appear in a rule or log.
+    pub(crate) fn endpoint(&self) -> Option<String> {
+        if self.kind == MediaServerKind::Plex {
+            visible_plex_url(self.url.as_deref(), self.secret.as_deref())
+        } else {
+            self.url.clone()
+        }
+    }
+
     pub fn configured(&self) -> bool {
-        self.url.is_some() && self.secret.is_some()
+        self.secret.is_some() && self.endpoint().is_some()
     }
 }
 
@@ -650,6 +668,8 @@ pub struct Config {
     /// `https://app.plex.tv/desktop`). The link adds the server's machine identifier and the
     /// item's key.
     pub plex_web_url: String,
+    /// Optional deployment key for encrypted owner-managed credentials. Never printed.
+    pub connection_key: Option<String>,
     pub search: SearchConfig,
     pub geoip: GeoIpConfig,
     pub guides: GuidesConfig,
@@ -666,6 +686,7 @@ pub struct Config {
 pub const NOT_FOR_THE_FACE: &[&str] = &[
     "DATABASE_URL",
     "SINGULARR_INSTANCE",
+    "SINGULARR_CONNECTION_KEY",
     "PLEX_TOKEN",
     "JELLYFIN_API_KEY",
     "EMBY_API_KEY",
@@ -819,6 +840,81 @@ impl fmt::Display for RequestsFaceConfig {
         )?;
         write!(f, "  SINGULARR_REQUESTS_PUBLIC_URL     {}", self.public_url)
     }
+}
+
+/// A saved endpoint is an HTTP(S) base address. Local Plex servers and reverse proxy prefixes
+/// are supported. Secrets belong in the token field, never in userinfo, a query or fragment.
+/// Cloud metadata, link-local, multicast and unspecified addresses cannot be Plex endpoints.
+pub(crate) fn plex_base_url(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.len() > 2048
+        || input
+            .chars()
+            .any(|c| c.is_control() || c == '\\' || c == '@')
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(input).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url
+            .path()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
+    {
+        return None;
+    }
+    let host = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if matches!(
+        host,
+        "metadata.google.internal" | "instance-data.ec2.internal" | "metadata.azure.internal"
+    ) || host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(forbidden_plex_ip)
+    {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn forbidden_plex_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.octets() == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| forbidden_plex_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Safe address for logs and public views. Even a syntactically valid proxy prefix can
+/// contain the configured token. They stay deployment-owned but are ineligible for transport.
+pub(crate) fn visible_plex_url(input: Option<&str>, token: Option<&str>) -> Option<String> {
+    let input = input?;
+    let url = plex_base_url(input)?;
+    if token.is_some_and(|secret| {
+        !secret.is_empty() && (input.contains(secret) || url.contains(secret))
+    }) {
+        return None;
+    }
+    Some(url)
 }
 
 /// An address without its trailing `/`.
@@ -1650,6 +1746,7 @@ impl Config {
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
             watch_region: watch_region(env),
+            connection_key: set(env, "SINGULARR_CONNECTION_KEY"),
             plex_web_url: set(env, "SINGULARR_PLEX_WEB_URL")
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
                 .map(|u| base_url(&u))
@@ -1772,17 +1869,23 @@ impl fmt::Display for Config {
                 Some(grant) => format!(", access {}", grant.as_text()),
                 None => String::new(),
             };
-            let web = match &i.web_url {
-                Some(web) => format!(", web app at {web}"),
-                None => String::new(),
+            let printable = |url: &Option<String>| match (i.kind, url.as_deref()) {
+                (IntegrationType::Plex, Some(value)) => {
+                    visible_plex_url(Some(value), i.secret.as_deref())
+                        .or_else(|| Some("(withheld)".to_owned()))
+                }
+                (_, value) => value.map(str::to_owned),
             };
+            let web = printable(&i.web_url)
+                .map(|web| format!(", web app at {web}"))
+                .unwrap_or_default();
             writeln!(
                 f,
                 "  integration {:<16} {} \"{}\" at {} ({}{}, {key}{access}{web}; from the {})",
                 i.id,
                 i.kind.as_str(),
                 i.name,
-                i.url.as_deref().unwrap_or("unset"),
+                printable(&i.url).as_deref().unwrap_or("unset"),
                 if i.user.is_some() { "user set, " } else { "" },
                 i.role,
                 i.source
@@ -2890,6 +2993,7 @@ mod tests {
             "PLEXSEERR_API_KEY",
             "SEERR_API_KEY",
             "PLEX_TOKEN",
+            "SINGULARR_CONNECTION_KEY",
             "DATABASE_URL",
             "SINGULARR_INSTANCE",
             "SINGULARR_EDGE_TOKEN",

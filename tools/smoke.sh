@@ -393,6 +393,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     face_check "sign-in page" 200 "Sign in with Plex" "$F/signin"
     face_check "stylesheet with the tokens" 200 "--mq-accent" "$F/assets/requests.css"
     face_check "no owner api, even as the owner" 404 "" "${OWNER[@]}" "$F/api/v1/whoami"
+    face_check "no owner Plex connection" 404 "" "${OWNER[@]}" "$F/api/v1/integrations/plex/connection"
     face_check "no owner wizard state" 404 "" "${OWNER[@]}" "$F/api/v1/setup"
     face_check "no owner pages" 404 "" "${OWNER[@]}" "$F/settings"
     face_check "no metrics" 404 "" "$F/metrics"
