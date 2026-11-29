@@ -597,14 +597,14 @@
       const source = ratingSources[f.source], value = ratingValue(f);
       const votes = Number.isSafeInteger(f.votes) && f.votes >= 0 ? MQ.plural(f.votes, 'vote') : '';
       const observed = details && f.observedAt ? fmt.date(f.observedAt) : '';
-      const checked = observed ? 'Checked ' + observed : '';
-      const label = [`${source.label} ${value}`, votes, checked].filter(Boolean).join(', ');
+      const recorded = observed ? 'Recorded ' + observed : '';
+      const label = [`${source.label} ${value}`, votes, recorded].filter(Boolean).join(', ');
       let content;
       if (compact) {
         content = html`<em data-src="${f.source}">${source.short || source.label}</em><b>${value}</b>`;
       } else {
         const mark = html`<svg class="mq-publisher-mark" aria-hidden="true" focusable="false"><use href="brand/publisher-marks.svg#${f.source}"></use></svg>`;
-        const reading = details ? [votes, checked].filter(Boolean).join(' · ') : '';
+        const reading = details ? [votes, recorded].filter(Boolean).join(' · ') : '';
         content = html`${mark}<span class="mq-rating-publisher"><span>${details ? source.label : source.short || source.label}</span>${reading ? html`<small>${reading}</small>` : ''}</span><b>${value}</b>`;
       }
       const url = !compact && publisherLink(f);

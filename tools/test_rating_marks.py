@@ -53,7 +53,7 @@ def check(browser, base, width):
             link = group.get_by_role("link")
             expect(link).to_have_count(1)
             label = "TMDB 8.1/10, 15 votes"
-            expect(link).to_have_accessible_name(label + (", Checked 3 Feb 2026" if group is details else ""))
+            expect(link).to_have_accessible_name(label + (", Recorded 3 Feb 2026" if group is details else ""))
             link.focus()
             expect(link).to_be_focused()
         expect(details).to_contain_text("Rotten Tomatoes critics")
