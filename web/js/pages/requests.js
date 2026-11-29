@@ -79,7 +79,7 @@
   let queueById = new Map();
   let queueKnown = false;
   let rows = [];
-  let inbox = null;
+  let inbox = null, updateTotals = () => {};
   /* Title records of requested shows (episodes and their states), and the file of requested movies. */
   const records = new Map();
   const files = new Map();
@@ -503,7 +503,7 @@
       openId = id;
       MQ.episodes.open(Number(native[1]), r, update => {
         const row = inbox?.rows.get(id);
-        if (row) { if (row.status !== update.state) { row.status = update.state; drawRequests.pick?.(); } }
+        if (row && row.status !== update.state) { row.status = update.state; drawRequests.pick?.(); updateTotals(); }
       }, () => {
         if (openId === id) { openId = null; if (MQ.hash.get('id') === id) MQ.hash.set({id: null}); }
         MQ.table.unmark();
@@ -569,12 +569,15 @@
       if (MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
         rows = allRows(); drawRequests.pick?.(); checkId();
         inbox.controls($('[data-intake-pages]', root));
-        tabs?.setCount('requests', rows.length);
-        const head = $('.mq-head-meta', root);
-        if (head) head.textContent = summary();
+        updateTotals();
       });
       const summary = () => MQ.plural(rows.filter(isWait).length, 'pending request') + ', ' + rows.filter(r => MOVING.includes(r.status)).length + ' in progress';
       let tabs = null;
+      updateTotals = () => {
+        tabs?.setCount('requests', rows.length);
+        const head = $('.mq-head-meta', root);
+        if (head) head.textContent = summary();
+      };
       rows = allRows();
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({

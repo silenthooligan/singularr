@@ -26,6 +26,7 @@ fn workflow(state: &AppState) -> Workflow<'_> {
         journal: &state.journal,
         engines: &state.engines,
         sync: state.config.sync.enabled,
+        rules: &state.requests.rules,
     }
 }
 fn reply(result: Result<EpisodeFulfillment, AcquireError>) -> Response {
@@ -93,9 +94,7 @@ async fn verify(
     let w = workflow(&state);
     reply(
         async {
-            let present = w
-                .verify(id, &caller, async || state.plex_is_current().await)
-                .await?;
+            let present = w.verify(id, &caller, || state.plex_is_current()).await?;
             let mut view = w.detail(id).await?;
             if !present && view.state != EpisodeState::Available {
                 view.issue = Some("Plex does not currently have this episode.".into());

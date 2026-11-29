@@ -15,7 +15,7 @@ def run_case(browser, base, width):
     page = browser.new_page(viewport={"width": width, "height": 840}, reduced_motion="reduce")
     errors, writes = [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    state = {"state": "requested", "bad": False, "candidate": False, "verify": False, "fail": False}
+    state = {"state": "requested", "bad": False, "candidate": False, "verify": False, "fail": False, "can_approve": False, "identity_error": False}
     def api(route):
         request = route.request
         url = urlsplit(request.url)
@@ -48,9 +48,9 @@ def run_case(browser, base, width):
                     assert request.post_data is None
                     if state["verify"]:
                         state["state"] = "available"
-            return route.fulfill(json={"intentId": 4, "tmdbId": 42, "title": "Signal Coast", "season": 1,
+            return route.fulfill(json={"intentId": 64 if state["identity_error"] else 4, "tmdbId": 42, "title": "Signal Coast", "season": 1,
                 "episode": 8, "state": state["state"], "actId": 23 if state["state"] in ("importing", "awaitingPlex", "available") else None,
-                "allowed": {"approve": state["state"] == "requested", "import": state["state"] == "approved",
+                "allowed": {"approve": state["state"] == "requested" and state["can_approve"], "import": state["state"] == "approved",
                             "verify": state["state"] != "requested"},
                 "candidates": [{"name": "Signal Coast S01E08 HD", "downloadId": "db-selected"}] if state["candidate"] else []})
         replies = {
@@ -79,6 +79,14 @@ def run_case(browser, base, width):
         return drawer.get_by_role("button", name=name, exact=True)
     expect(drawer).to_contain_text("S01E08")
     expect(drawer.get_by_role("link", name="Open show")).to_have_attribute("href", "/title?id=show-42")
+    expect(drawer).to_contain_text("Intake review required")
+    expect(act("Approve episode")).to_have_count(0)
+    state["can_approve"] = True
+    state["identity_error"] = True
+    act("Refresh request").click()
+    expect(drawer.get_by_role("alert")).to_contain_text("Could not read")
+    state["identity_error"] = False
+    act("Reload request").click()
     state["bad"] = True
     act("Approve episode").press("Enter")
     expect(drawer.get_by_role("alert")).to_contain_text("did not confirm")
@@ -119,6 +127,7 @@ def run_case(browser, base, width):
     expect(drawer).to_have_count(0)
     expect(title).to_be_focused()
     assert writes == ["approve","approve","import","import","verify","verify"]
+    expect(page.locator(".mq-head-meta").first).to_contain_text("2 pending requests")
     page.goto(base + "/requests#kind=movie")
     expect(page.get_by_text("Signal Movie", exact=True)).to_be_visible()
     expect(title).to_have_count(0)
@@ -132,10 +141,44 @@ def run_case(browser, base, width):
     page.get_by_role("searchbox", name="Filter", exact=True).fill("")
     panel.get_by_role("link", name="Signal Coast").press("Enter")
     expect(page.get_by_role("dialog", name="Episode request")).to_contain_text("Available in Plex")
+    page.goto(base + "/activity#kind=show")
+    expect(panel).to_contain_text("Available in Plex")
+    state["state"] = "awaitingPlex"
+    panel.get_by_role("button", name="Refresh episode requests").click()
+    expect(panel).to_contain_text("Awaiting Plex")
     page.goto(base + "/activity#kind=movie")
     expect(panel).to_be_hidden()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
+    page.close()
+
+
+def check_native_viewer(browser, base, width, rendered):
+    page = browser.new_page(viewport={"width": width, "height": 840})
+    project = Path(__file__).resolve().parents[1]
+    native = project / "app" / "src" / "face"
+    css = (native / "tokens.css").read_text(encoding="utf-8") + (native / "requests.css").read_text(encoding="utf-8")
+    page.route("**/assets/requests.css", lambda r: r.fulfill(content_type="text/css", body=css))
+    page.route("**/viewer-receipts", lambda r: r.fulfill(content_type="text/html", body=rendered.read_text(encoding="utf-8")))
+    page.goto(base + "/viewer-receipts")
+    expect(page.get_by_role("heading", name="My requests")).to_be_visible()
+    receipts = page.get_by_role("list", name="Requests, newest first")
+    expect(receipts.get_by_text("Imported · Waiting for Plex", exact=True)).to_be_visible()
+    expect(receipts.get_by_text("Available in Plex", exact=True)).to_have_count(0)
+    link = receipts.get_by_role("link", name="View S01E08")
+    link.focus()
+    expect(link).to_be_focused()
+    expect(link).to_have_attribute("href", "/show/42/season/1#episode-8")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    picker = rendered.with_name("viewer-picker.html")
+    page.route("**/viewer-picker", lambda r: r.fulfill(content_type="text/html", body=picker.read_text(encoding="utf-8")))
+    page.goto(base + "/viewer-picker")
+    expect(page.locator("#episode-1")).to_contain_text("S01E01 status: Imported · Waiting for Plex")
+    expect(page.locator("#episode-1").get_by_role("button")).to_have_count(0)
+    neighbor = page.get_by_role("button", name="Request S01E03")
+    neighbor.focus()
+    expect(neighbor).to_be_focused()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.close()
 
 
@@ -148,6 +191,10 @@ if __name__ == "__main__":
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
                 for width in (390, 1440):
                     run_case(browser, f"http://127.0.0.1:{server.server_port}", width)
+                    rendered = os.environ.get("SINGULARR_REVIEW_HTML")
+                    if rendered:
+                        check_native_viewer(browser, f"http://127.0.0.1:{server.server_port}", width,
+                                            Path(rendered) / "viewer-episodes.html")
                     print(f"{width}px owner episode intake, import and availability passed", flush=True)
                 browser.close()
         finally:

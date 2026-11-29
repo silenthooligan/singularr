@@ -757,7 +757,10 @@ async fn request_title(
             }
             match requests_store::face_episode_states(&state.pool, &token, tmdb_id, season).await {
                 Ok(rows) if rows.iter().any(|(n, _)| *n == episode) => {
-                    return see_other(&format!("/show/{tmdb_id}/season/{season}"), &[]);
+                    return see_other(
+                        &format!("/show/{tmdb_id}/season/{season}#episode-{episode}"),
+                        &[],
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => return failed(e, "the episode availability could not be read"),

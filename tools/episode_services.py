@@ -55,6 +55,11 @@ def manager(path, query):
                  "dateAdded": datetime.fromtimestamp(DEST.stat().st_mtime, timezone.utc).isoformat()}] if DEST.is_file() else []
     if path == "/api/v3/command/100":
         return {"id": 100, "name": "ManualImport", "status": "completed", "result": "successful"}
+    if path == "/api/v3/history" and DEST.is_file() and query.get("episodeId") == ["71"] and query.get("downloadId") == ["queue-one"]:
+        return {"page": 1, "pageSize": 100, "totalRecords": 1, "records": [{
+            "eventType": "downloadFolderImported", "seriesId": 7, "episodeId": 71, "downloadId": "queue-one",
+            "date": datetime.fromtimestamp(DEST.stat().st_mtime, timezone.utc).isoformat(),
+            "data": {"fileId": "81", "droppedPath": str(SOURCE)}}]}
     if path.startswith("/api/v3/history") or path == "/api/v3/wanted/missing":
         return {"page": 1, "pageSize": 100, "totalRecords": 0, "records": []}
     if path in ("/api/v3/qualityprofile", "/api/v3/rootfolder", "/api/v3/calendar", "/api/v3/customformat", "/api/v3/tag"):

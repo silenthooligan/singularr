@@ -102,10 +102,7 @@ async fn on_manager(
     if *series <= 0 || row.has_file || row.file_id.is_some() {
         return Ok(found);
     }
-    let entries = match wanted_download {
-        Some(id) => engine.queue_entries(id).await?,
-        None => engine.episode_queue().await?,
-    };
+    let entries = engine.episode_queue().await?;
     let mut by_download: BTreeMap<String, Vec<QueueEntry>> = BTreeMap::new();
     for entry in entries {
         by_download
@@ -120,13 +117,19 @@ async fn on_manager(
         if entry.engine_title_id != Some(*series)
             || entry.episode_id != Some(row.id)
             || entry.status.as_deref() != Some("completed")
+            || !matches!(
+                entry.tracked_state.as_deref(),
+                Some("importPending" | "importBlocked")
+            )
             || entry.queue_id <= 0
             || entry.download_id_as_written.is_empty()
             || wanted_download.is_some_and(|id| id != entry.download_id_as_written)
         {
             continue;
         }
-        let offer = engine.import_offer(&entry.download_id_as_written).await?;
+        let offer = engine
+            .episode_import_offer(&entry.download_id_as_written, row)
+            .await?;
         if let Some(file) = exact_file(offer, entry, *series, row) {
             found.push(EpisodeCandidate {
                 manager: engine.engine().id.clone(),
@@ -182,17 +185,31 @@ pub async fn candidate(
     Ok(found.pop())
 }
 
-/// The newly added native file held by this exact episode. A name or a completed command
-/// cannot establish this result. A file shared with a neighbor does not qualify.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeEpisode {
+    pub tmdb_id: i64,
+    pub season: i32,
+    pub episode: i32,
+    pub series_id: i64,
+    pub episode_id: i64,
+}
+
+/// The held file must belong to this exact episode and its native import event must
+/// identify the selected download and source file.
 pub async fn imported(
     engine: &dyn LibraryEngine,
-    tmdb: i64,
-    season: i32,
-    episode: i32,
-    series: i64,
-    episode_id: i64,
+    scope: NativeEpisode,
     since: DateTime<Utc>,
+    download_id: &str,
+    source_path: &str,
 ) -> Result<Option<String>, EngineError> {
+    let NativeEpisode {
+        tmdb_id: tmdb,
+        season,
+        episode,
+        series_id: series,
+        episode_id,
+    } = scope;
     if tmdb <= 0
         || series <= 0
         || episode_id <= 0
@@ -232,6 +249,27 @@ pub async fn imported(
         || added.is_none_or(|at| at < since)
         || file["size"].as_i64().unwrap_or(0) <= 0
     {
+        return Ok(None);
+    }
+    let history = engine
+        .episode_import_history(episode_id, download_id)
+        .await?;
+    if !history.iter().any(|h| {
+        let data = &h["data"];
+        let native_file = data.get("fileId").or_else(|| data.get("FileId"));
+        let dropped = data.get("droppedPath").or_else(|| data.get("DroppedPath"));
+        h["eventType"] == "downloadFolderImported"
+            && h["downloadId"] == download_id
+            && h["seriesId"].as_i64() == Some(series)
+            && h["episodeId"].as_i64() == Some(episode_id)
+            && h["date"]
+                .as_str()
+                .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                .is_some_and(|at| at >= since)
+            && native_file.and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                == Some(file_id)
+            && dropped.and_then(|v| v.as_str()) == Some(source_path)
+    }) {
         return Ok(None);
     }
     Ok(file["relativePath"]

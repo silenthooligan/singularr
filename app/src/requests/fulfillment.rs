@@ -94,6 +94,7 @@ pub struct Workflow<'a> {
     pub journal: &'a Journal,
     pub engines: &'a EngineSet,
     pub sync: bool,
+    pub rules: &'a crate::requests::rules::Rules,
 }
 
 type Result<T> = std::result::Result<T, AcquireError>;
@@ -211,6 +212,12 @@ impl Workflow<'_> {
     }
 
     pub async fn approve(&self, id: i64, caller: &Caller) -> Result<()> {
+        let first = self.snapshot(id).await?;
+        if first.intent_state == "new"
+            && let Some(intent) = super::store::intent(self.pool, id).await?
+        {
+            super::intents::process_one(self.pool, self.journal, self.rules, &intent).await?;
+        }
         let (mut tx, f) = self.locked(id).await?;
         if f.version > 0 {
             return Ok(());
@@ -289,6 +296,11 @@ impl Workflow<'_> {
                 "Sonarr is read-only for imports.".into(),
             ));
         }
+        if !acts::import_allowed_now(self.engines, tx.conn(), &candidate.manager).await? {
+            return Err(AcquireError::NotAllowed(
+                "Sonarr is read-only for imports.".into(),
+            ));
+        }
         let target = acts::EpisodeTarget {
             intent: id,
             tmdb: f.tmdb_id,
@@ -328,12 +340,15 @@ impl Workflow<'_> {
 
     /// Only Plex can provide this receipt. Reject observations from an obsolete connector or
     /// a request changed during the remote read; a connection failure leaves the receipt intact.
-    pub async fn verify(
+    pub async fn verify<F>(
         &self,
         id: i64,
         caller: &Caller,
-        current: impl AsyncFn() -> AppResult<bool>,
-    ) -> Result<bool> {
+        current: impl Fn() -> F + Sync,
+    ) -> Result<bool>
+    where
+        F: std::future::Future<Output = AppResult<bool>> + Send,
+    {
         let before = self.snapshot(id).await?;
         if before.version == 0 {
             return Err(conflict("Approve this request before verifying it."));

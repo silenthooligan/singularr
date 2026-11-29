@@ -5,7 +5,7 @@
   const { html, $ } = MQ;
   const path = '/requests/intents';
   const states = {
-    requested: ['Awaiting approval', 'warn', 'A viewer requested this episode.'],
+    requested: ['Awaiting approval', 'warn', 'A viewer requested the episode from Singularr Requests.'],
     approved: ['Approved', 'info', 'Choose a matching download when it is ready for import.'],
     importing: ['Import in progress', 'info', 'The import is being tracked. Plex availability still needs verification.'],
     awaitingPlex: ['Awaiting Plex', 'info', 'The manager confirmed the import. Check whether Plex has indexed this episode.'],
@@ -28,26 +28,30 @@
   }
   function list(changed) {
     const rows = new Map();
-    let page = 0, total = null, busy = false, error = false, loaded = 0;
-    async function more() {
-      if (busy || (total !== null && loaded >= total)) return;
+    let page = 0, total = null, busy = false, error = false, loaded = 0, retryFirst = false;
+    async function more(first = false) {
+      const next = first ? 1 : page + 1;
+      if (busy || (!first && total !== null && loaded >= total)) return;
       busy = true; error = false; changed();
       try {
-        const j = await MQ.fetchJson(path + '?scope=episode&per_page=100&page=' + (page + 1), { tries: 1 });
-        if (!Array.isArray(j.items) || j.page !== page + 1 || !Number.isSafeInteger(j.total) || j.total < 0) throw new Error();
+        const j = await MQ.fetchJson(path + '?scope=episode&per_page=100&page=' + next, { tries: 1 });
+        if (!Array.isArray(j.items) || j.page !== next || !Number.isSafeInteger(j.total) || j.total < 0) throw new Error();
+        if (first) { rows.clear(); loaded = 0; }
         for (const item of j.items) {
           const row = mapped(item);
           if (row) rows.set(row.id, row);
         }
-        page++; loaded += j.items.length; total = j.items.length ? j.total : loaded;
-      } catch { error = true; }
+        page = next; loaded += j.items.length; total = j.items.length ? j.total : loaded;
+      } catch { error = true; retryFirst = first; }
       finally { busy = false; changed(); }
     }
     function controls(host) {
       if (!host) return;
       host.innerHTML = String(html`<span role="status">${error ? 'Could not load viewer episode requests.' : busy ? 'Loading viewer episode requests…' : total > loaded ? 'Loaded ' + loaded + ' of ' + total + ' viewer episode requests.' : ''}</span>
-        ${!busy && (error || total > loaded) ? html`<button type="button" class="mq-btn mq-btn--sm" data-older>${error ? 'Retry episode requests' : 'Load older episode requests'}</button>` : ''}`);
-      $('[data-older]', host)?.addEventListener('click', more);
+        ${!busy && (error || total > loaded) ? html`<button type="button" class="mq-btn mq-btn--sm" data-older>${error ? 'Retry episode requests' : 'Load older episode requests'}</button>` : ''}
+        ${!busy && !error && page ? html`<button class="mq-link" type="button" data-refresh-episodes>Refresh episode requests</button>` : ''}`);
+      $('[data-older]', host)?.addEventListener('click', () => more(error && retryFirst));
+      $('[data-refresh-episodes]', host)?.addEventListener('click', () => more(true));
     }
     return { rows, more, controls };
   }
@@ -76,12 +80,12 @@
       const importable = d.state === 'approved' && d.allowed.import && candidates.length;
       host.innerHTML = String(html`<section class="ep-detail"><header><span class="ep-scope">${code(d.season, d.episode)}</span><h3 tabindex="-1">${d.title || original?.title.title || 'Show ' + d.tmdbId}</h3>
           <a class="mq-link" href="${MQ.link('show-' + d.tmdbId)}">Open show</a></header>
-        <div class="ep-stage">${badge(d.state)}<p>${states[d.state][2]}</p></div>
+        <div class="ep-stage">${d.state === 'requested' && !d.allowed.approve ? html`<strong>Intake review required</strong>` : badge(d.state)}<p>${states[d.state][2]}</p></div>
         ${d.issue ? html`<p class="ep-issue">${d.issue}</p>` : ''}
         ${d.state === 'requested' && d.allowed.approve ? html`<button type="button" class="mq-btn mq-btn--primary" data-action="approve">Approve episode</button>` : ''}
         ${importable ? html`<div class="ep-import"><label for="ep-download">Matching download</label><select id="ep-download" class="mq-select"><option value="">Choose a download</option>${candidates.map((c, index) => html`<option value="${index}">${c.name}</option>`)}</select>
             <button type="button" class="mq-btn mq-btn--primary" data-action="import" disabled>Import episode</button></div>`
-          : d.state === 'approved' && !candidates.length && !d.issue ? html`<p>No eligible download is available for this episode.</p>` : ''}
+          : d.state === 'approved' && !importable && !d.issue ? html`<p>No eligible download is available for this episode.</p>` : ''}
         <div class="ep-actions">${d.allowed.verify ? html`<button type="button" class="mq-btn" data-action="verify">Check Plex availability</button>` : ''}
           <button class="mq-link" type="button" data-read>Refresh request</button></div>
         <p role="status" aria-live="polite" data-ep-note tabindex="-1">${message}</p></section>`);

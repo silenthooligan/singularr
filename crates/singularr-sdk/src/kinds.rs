@@ -504,10 +504,26 @@ pub trait LibraryEngine: Send + Sync {
     async fn episode_queue(&self) -> Result<Vec<QueueEntry>, EngineError> {
         Ok(Vec::new())
     }
+    /// The manager's imported history for this exact episode and queued download.
+    async fn episode_import_history(
+        &self,
+        _episode_id: i64,
+        _download_id: &str,
+    ) -> Result<Vec<Value>, EngineError> {
+        Ok(Vec::new())
+    }
     /// What a manual import offers for one download: its files, each with the manager's
     /// reading and why it would not import it. The id goes as the manager wrote it.
     async fn import_offer(&self, _download_id: &str) -> Result<Vec<ImportFile>, EngineError> {
         Ok(Vec::new())
+    }
+    /// Manual import with contradictory native episode-number mappings marked unusable.
+    async fn episode_import_offer(
+        &self,
+        download_id: &str,
+        _episode: &ManagerEpisode,
+    ) -> Result<Vec<ImportFile>, EngineError> {
+        self.import_offer(download_id).await
     }
     /// Change something in the manager. This is an act: refused on the way out unless the
     /// integration's access is `act`.

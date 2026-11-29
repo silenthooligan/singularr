@@ -702,7 +702,22 @@ pub fn episode_picker(
             .map(String::as_str)
             .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
         let action = match state {
-            Some(s) => state_badge(Some(s)),
+            Some(s) => {
+                let label = match s {
+                    "requested" => "Awaiting approval",
+                    "approved" => "Approved",
+                    "importing" => "Import in progress",
+                    "awaitingPlex" => "Imported · Waiting for Plex",
+                    "available" => "Available",
+                    "processing" => "Processing",
+                    "recorded" => "Recorded",
+                    _ => "Status unavailable",
+                };
+                format!(
+                    r#"<span class="rq-state" data-state="{}"><span class="rq-sr">S{number:02}E{n:02} status: </span>{label}</span>"#,
+                    esc(s)
+                )
+            }
             None => format!(
                 r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><button class="rq-button" name="episode" value="{n}" aria-label="Request S{number:02}E{n:02}">Request episode</button></form>"#
             ),
@@ -746,6 +761,9 @@ fn request_status(r: &FaceMyRequest) -> String {
             if r.kind == "show" && r.episode_number.is_some() && r.seasons.len() == 1 =>
         {
             match status {
+                "requested" | "new" | "shadow" if r.gate.as_deref() == Some("decline") => {
+                    "Outside request rules"
+                }
                 "requested" | "new" | "shadow" => "Awaiting owner approval",
                 "approved" => "Approved",
                 "importing" => "Import in progress",
@@ -1019,6 +1037,27 @@ mod tests {
         assert!(page.contains("Request S01E03") && page.contains("&lt;Third&gt;"));
         assert!(!page.contains("Request S01E01") && !page.contains("S01E02"));
         assert!(page.contains("Available") && page.contains("Single episodes go to the owner"));
+        for (state, words) in [
+            ("requested", "Awaiting approval"),
+            ("approved", "Approved"),
+            ("importing", "Import in progress"),
+            ("awaitingPlex", "Imported · Waiting for Plex"),
+            ("available", "Available"),
+        ] {
+            let states = [(1, state.to_owned())].into_iter().collect();
+            let page = episode_picker(&shell, 42, &season, &states, Some("partial"));
+            assert!(page.contains(words) && page.contains("S01E01 status: "));
+            assert!(!page.contains("Request S01E01") && page.contains("Request S01E03"));
+            if state == "awaitingPlex"
+                && let Some(directory) = std::env::var_os("SINGULARR_REVIEW_HTML")
+            {
+                std::fs::write(
+                    std::path::PathBuf::from(directory).join("viewer-picker.html"),
+                    page,
+                )
+                .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1041,7 +1080,7 @@ mod tests {
             year: Some(2024),
             asked_at: Utc::now(),
             status: "requested".into(),
-            gate: Some("decline".into()),
+            gate: None,
             gate_reason: Some("Superseded season rule".into()),
             poster_path: None,
             is_4k: false,
@@ -1075,6 +1114,9 @@ mod tests {
                 .unwrap();
             }
         }
+        item.status = "requested".into();
+        item.gate = Some("decline".into());
+        assert_eq!(request_status(&item), "Outside request rules");
     }
 
     #[test]

@@ -156,3 +156,6 @@ p { margin: 0 0 var(--mq-3); }
   .rq-my-requests li { display: grid; justify-items: start; }
   .rq-my-requests a { min-height: 40px; align-content: center; }
 }
+
+.rq-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.rq-state[data-state="awaitingPlex"], .rq-state[data-state="importing"] { border: 1px solid var(--mq-line); color: var(--mq-text); }

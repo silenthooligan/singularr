@@ -604,15 +604,36 @@ pub fn area_of_act(kind: &str, action: &str) -> crate::core::model::Area {
     }
 }
 
+/// An owner may revoke saved manager access on another replica while the queue is in flight.
+/// Deployment grants are fixed, while a saved grant must still exist for this action.
+pub(crate) async fn import_allowed_now(
+    engines: &EngineSet,
+    conn: &mut sqlx::PgConnection,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    let value = engines.access.of(id);
+    if !value.allows(IMPORT) || value.fixed() {
+        return Ok(value.allows(IMPORT));
+    }
+    let grant:Option<String>=sqlx::query_scalar("SELECT access FROM integration_access WHERE integration=$1 AND action IN ('import','*') ORDER BY (action='import') DESC LIMIT 1")
+        .bind(id).fetch_optional(conn).await?;
+    Ok(grant.as_deref() == Some("act"))
+}
+
 pub struct ManagerActs {
+    pool: sqlx::PgPool,
     engines: Arc<EngineSet>,
     /// The integrations' sync runs (`SINGULARR_SYNC_ENABLED`). Off, no act goes out.
     sync: bool,
 }
 
 impl ManagerActs {
-    pub fn new(engines: Arc<EngineSet>, sync: bool) -> ManagerActs {
-        ManagerActs { engines, sync }
+    pub fn new(pool: sqlx::PgPool, engines: Arc<EngineSet>, sync: bool) -> ManagerActs {
+        ManagerActs {
+            pool,
+            engines,
+            sync,
+        }
     }
 
     fn manager(&self, act: &Act) -> Result<&Arc<dyn LibraryEngine>, String> {
@@ -771,12 +792,20 @@ impl ManagerActs {
             let engine = self.manager(act)?;
             return super::episode::imported(
                 engine.as_ref(),
-                scope.tmdb,
-                scope.season,
-                scope.episode,
-                scope.series,
-                scope.native_episode,
+                super::episode::NativeEpisode {
+                    tmdb_id: scope.tmdb,
+                    season: scope.season,
+                    episode: scope.episode,
+                    series_id: scope.series,
+                    episode_id: scope.native_episode,
+                },
                 act.sent_at.unwrap_or(act.created_at),
+                text(&act.request, &["download", "hash"])
+                    .ok_or("Missing episode download identity")?,
+                act.request["files"]
+                    .get(0)
+                    .and_then(|file| file["path"].as_str())
+                    .ok_or("Missing episode file identity")?,
             )
             .await
             .map_err(|_| "Sonarr could not verify the imported episode".to_owned());
@@ -911,8 +940,9 @@ fn same_search(act: &Act, c: &crate::engines::ManagerCommand) -> bool {
 }
 
 /// This outbox with the managers' acts. `sync` says whether the integrations' sync runs.
-pub fn with(outbox: Outbox, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
-    let delivery: Arc<dyn Deliver> = Arc::new(ManagerActs::new(engines.clone(), sync));
+pub fn with(outbox: Outbox, pool: &sqlx::PgPool, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
+    let delivery: Arc<dyn Deliver> =
+        Arc::new(ManagerActs::new(pool.clone(), engines.clone(), sync));
     ACTIONS.iter().fold(outbox, |outbox, action| {
         outbox.deliver(KIND, action, delivery.clone())
     })
@@ -978,8 +1008,13 @@ impl Deliver for ManagerActs {
                 {
                     return no("The selected file or its episode changed", NOT_OFFERED);
                 }
-                if !self.engines.access.allows(&act.integration, IMPORT) {
-                    return no("Read-only", ACCESS);
+                let Ok(mut conn) = self.pool.acquire().await else {
+                    return no("Could not check import access", UNAVAILABLE);
+                };
+                match import_allowed_now(&self.engines, &mut conn, &act.integration).await {
+                    Ok(true) => {}
+                    Ok(false) => return no("Read-only", ACCESS),
+                    Err(_) => return no("Could not check import access", UNAVAILABLE),
                 }
             }
         }

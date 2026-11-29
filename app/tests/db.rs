@@ -67,6 +67,8 @@ use tower::ServiceExt;
 
 const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
+#[path = "db_cases/episode_workflow.rs"]
+mod episode_workflow;
 const SONARR: &str = "http://192.0.2.61:8989";
 const QBIT: &str = "http://192.0.2.62:8080";
 const SEERR: &str = "http://192.0.2.62:5055";

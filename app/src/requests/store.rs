@@ -652,6 +652,12 @@ const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seer
         tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state
      FROM request_intents";
 
+pub(super) async fn intent(pool: &PgPool, id: i64) -> Result<Option<RequestIntent>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE id=").push_bind(id);
+    qb.build_query_as().fetch_optional(pool).await
+}
+
 /// Intents not picked up yet, oldest first.
 pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);

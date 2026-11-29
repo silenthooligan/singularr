@@ -30,6 +30,10 @@ fn engines(series: Value, episodes: Value, queue: Value, offer: Value, files: Va
         ),
         ("/manualimport?downloadId=job_1", offer),
         ("/episodefile?", files),
+        (
+            "/history?",
+            json!({"totalRecords":1,"records":[{"eventType":"downloadFolderImported","downloadId":"job_1","episodeId":71,"seriesId":7,"date":"2026-01-01T01:00:00Z","data":{"fileId":"81","droppedPath":"/incoming/recorded.mkv"}}]}),
+        ),
     ] {
         recorded.answer(Method::Get, path, 200, &body.to_string());
     }
@@ -85,6 +89,10 @@ async fn refuse_ambiguous_and_conflicting_manager_evidence() {
     for (field, value) in [
         ("downloadId", json!("other")),
         ("downloadId", Value::Null),
+        (
+            "episodes",
+            json!([{"id":71,"seriesId":7,"seasonNumber":1,"episodeNumber":2}]),
+        ),
         ("series", json!({"id":8})),
         ("seasonNumber", json!(2)),
         ("releaseType", json!("seasonPack")),
@@ -110,6 +118,7 @@ async fn refuse_ambiguous_and_conflicting_manager_evidence() {
     }
     for (field, value) in [
         ("status", json!("downloading")),
+        ("trackedDownloadState", json!("importing")),
         ("seriesId", json!(5)),
         ("episodeId", json!(72)),
     ] {
@@ -191,17 +200,37 @@ async fn read_back_the_new_native_file_of_only_the_requested_episode() {
     ] {
         rows[1]["episodeFileId"] = neighbor;
         let managed = engines(series(), rows.clone(), json!([]), json!([]), files);
-        let result = imported(
-            managed.arr("sonarr").unwrap().as_ref(),
-            42,
-            1,
-            1,
-            7,
-            id,
-            since,
-        )
-        .await
-        .unwrap();
+        let engine = managed.arr("sonarr").unwrap().as_ref();
+        let scope = NativeEpisode {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            series_id: 7,
+            episode_id: id,
+        };
+        let result = imported(engine, scope, since, "job_1", "/incoming/recorded.mkv")
+            .await
+            .unwrap();
         assert_eq!(result.is_some(), positive);
+        if positive {
+            assert!(
+                imported(
+                    engine,
+                    scope,
+                    since,
+                    "different-job",
+                    "/incoming/recorded.mkv"
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                imported(engine, scope, since, "job_1", "/incoming/wrong.mkv")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
