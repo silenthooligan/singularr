@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use singularr_sdk::model::RatingSource;
 
 pub const API: &str = "/api/v1";
 /// The kind of engine a Seerr site is, in the engine list.
@@ -283,6 +284,8 @@ struct RawTitle {
     #[serde(default, deserialize_with = "lenient")]
     vote_average: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
+    vote_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
     poster_path: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     backdrop_path: Option<String>,
@@ -414,6 +417,7 @@ fn discover_entry(list: DiscoverList, raw: RawTitle) -> Option<DiscoverEntry> {
             .map(str::trim)
             .filter(|o| !o.is_empty())
             .map(str::to_string),
+        rating_votes: raw.vote_count,
         rating: raw
             .vote_average
             .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
@@ -423,8 +427,90 @@ fn discover_entry(list: DiscoverList, raw: RawTitle) -> Option<DiscoverEntry> {
     })
 }
 
+/// Accept only a direct link to the named publisher's page. Preserve no queries or credentials.
+fn rating_url(raw: &serde_json::Value, host: &str, prefix: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.get("url")?.as_str()?).ok()?;
+    let slug = url.path().trim_end_matches('/').strip_prefix(prefix)?;
+    (url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !slug.is_empty()
+        && slug.len() <= 200
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| format!("https://{host}{prefix}{slug}"))
+}
+
+fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSource> {
+    let mut readings = Vec::new();
+    let (rt, prefix) = match kind {
+        TitleKind::Movie => {
+            if let Some(imdb) = answer.get("imdb") {
+                let votes = imdb.get("criticsScoreCount").and_then(|n| n.as_i64());
+                let score = imdb.get("criticsScore").and_then(|n| n.as_f64());
+                if (score != Some(0.0) || votes.unwrap_or(0) > 0)
+                    && let Some(score) = RatingSource::new(
+                        "imdb",
+                        "seerr",
+                        score,
+                        votes,
+                        rating_url(imdb, "www.imdb.com", "/title/"),
+                    )
+                {
+                    readings.push(score);
+                }
+            }
+            (answer.get("rt"), "/m/")
+        }
+        TitleKind::Show => (Some(answer), "/tv/"),
+    };
+    if let Some(rt) = rt {
+        let url = rating_url(rt, "www.rottentomatoes.com", prefix);
+        for (source, key) in [
+            ("rtCritics", "criticsScore"),
+            ("rtAudience", "audienceScore"),
+        ] {
+            if let Some(score) = RatingSource::new(
+                source,
+                "seerr",
+                rt.get(key).and_then(|n| n.as_f64()),
+                None,
+                url.clone(),
+            ) {
+                readings.push(score);
+            }
+        }
+    }
+    readings
+}
+
 #[async_trait]
 impl RequestSite for Seerr {
+    fn supports_ratings(&self) -> bool {
+        true
+    }
+
+    async fn ratings(
+        &self,
+        kind: TitleKind,
+        tmdb_id: i64,
+    ) -> Result<Vec<RatingSource>, EngineError> {
+        let path = match kind {
+            TitleKind::Movie => format!("/movie/{tmdb_id}/ratingscombined"),
+            TitleKind::Show => format!("/tv/{tmdb_id}/ratings"),
+        };
+        let res = self.fetch(&path).await?;
+        if res.status == 404 {
+            return Ok(Vec::new());
+        }
+        expect_ok(&self.url(&path), &res)?;
+        let raw: serde_json::Map<String, serde_json::Value> = self.decode("ratings", &res.body)?;
+        Ok(native_ratings(kind, &serde_json::Value::Object(raw)))
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -779,6 +865,82 @@ mod tests {
                 .urls_seen()
                 .iter()
                 .any(|u| u.ends_with("/api/v1/discover/movies/upcoming?page=1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn native_ratings_follow_each_kind_and_keep_the_publishers_separate() {
+        let recorded = Recorded::new();
+        recorded.answer(Method::Get, "/movie/42/ratingscombined", 200,
+          r#"{"imdb":{"criticsScore":8.2,"criticsScoreCount":80,"url":"https://www.imdb.com/title/tt0042/?secret=x"},"rt":{"criticsScore":0,"audienceScore":98,"url":"https://private.example/token"}}"#);
+        recorded.answer(Method::Get, "/tv/42/ratings", 200,
+          r#"{"criticsScore":101,"audienceScore":27,"url":"https://www.rottentomatoes.com/tv/example","imdb":{"criticsScore":8}}"#);
+        recorded.answer(Method::Get, "/movie/41/ratingscombined", 404, "{}");
+        let site = seerr(recorded.clone());
+        let movie = site.ratings(TitleKind::Movie, 42).await.unwrap();
+        assert_eq!(movie.len(), 3);
+        let imdb = &movie[0];
+        assert_eq!(
+            (imdb.source.as_str(), imdb.score, imdb.scale, imdb.votes),
+            ("imdb", 8.2, 10, Some(80))
+        );
+        assert_eq!(
+            imdb.url.as_deref(),
+            Some("https://www.imdb.com/title/tt0042")
+        );
+        assert_eq!(
+            (
+                movie[1].source.as_str(),
+                movie[1].score,
+                movie[1].scale,
+                movie[1].url.as_ref()
+            ),
+            ("rtCritics", 0.0, 100, None)
+        );
+        let show = site.ratings(TitleKind::Show, 42).await.unwrap();
+        assert_eq!(show.len(), 1);
+        assert_eq!(
+            (show[0].source.as_str(), show[0].score),
+            ("rtAudience", 27.0)
+        );
+        assert_eq!(
+            show[0].url.as_deref(),
+            Some("https://www.rottentomatoes.com/tv/example")
+        );
+        assert!(site.ratings(TitleKind::Movie, 41).await.unwrap().is_empty());
+        assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
+    }
+
+    #[test]
+    fn publisher_urls_only_carry_source_page_ids() {
+        for address in [
+            "http://www.imdb.com/title/tt1",
+            "https://10.0.0.1/title/tt1",
+            concat!("https://test", "@", "www.imdb.com/title/tt1"),
+            "https://www.imdb.com:8000/title/tt1",
+            "https://www.imdb.com/title/secret",
+            "https://www.imdb.com/search/x",
+            "https://www.imdb.com/title/tt1%2Fevil",
+        ] {
+            assert!(
+                RatingSource::new("imdb", "seerr", Some(1.0), None, Some(address.into()))
+                    .unwrap()
+                    .url
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            RatingSource::new(
+                "trakt",
+                "radarr",
+                Some(1.0),
+                None,
+                Some("https://trakt.tv/search/tmdb/42?id_type=show&key=discard#x".into())
+            )
+            .unwrap()
+            .url
+            .as_deref(),
+            Some("https://trakt.tv/search/tmdb/42?id_type=show")
         );
     }
 

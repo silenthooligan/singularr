@@ -48,6 +48,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use singularr_core::naming::parse_library_name;
+use singularr_sdk::model::RatingSource;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -509,15 +510,26 @@ struct RawImage {
 /// One source's rating. The arrs write 0 for "not rated".
 #[derive(Deserialize, Default)]
 struct RawRating {
+    #[serde(default, deserialize_with = "lenient")]
+    votes: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
     value: Option<f64>,
 }
 
-/// Radarr keeps one rating per source. TMDB's and IMDb's are read; Metacritic and Rotten
-/// Tomatoes count to 100 and are left out.
+/// Radarr's native fields use two scales. Its Rotten Tomatoes field is the Tomatometer.
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct RawMovieRatings {
+    #[serde(default, deserialize_with = "lenient")]
     imdb: Option<RawRating>,
+    #[serde(default, deserialize_with = "lenient")]
     tmdb: Option<RawRating>,
+    #[serde(default, deserialize_with = "lenient")]
+    trakt: Option<RawRating>,
+    #[serde(default, deserialize_with = "lenient")]
+    metacritic: Option<RawRating>,
+    #[serde(default, deserialize_with = "lenient")]
+    rotten_tomatoes: Option<RawRating>,
 }
 
 /// The collection a movie belongs to. Newer Radarr versions call its name `title`, older
@@ -923,6 +935,47 @@ fn genres(list: Option<Vec<String>>) -> Vec<String> {
 fn rating_value(rating: Option<RawRating>) -> Option<f64> {
     let value = rating?.value?;
     (value > 0.0 && value <= 10.0).then(|| (value * 10.0).round() / 10.0)
+}
+
+impl RawMovieRatings {
+    fn observations(&self, tmdb: Option<i64>, imdb: Option<&str>) -> Vec<RatingSource> {
+        let tmdb = tmdb.filter(|id| *id > 0);
+        let imdb = imdb.filter(|id| {
+            id.strip_prefix("tt").is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.len() <= 12
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+        [
+            (
+                "tmdb",
+                &self.tmdb,
+                tmdb.map(|id| format!("https://www.themoviedb.org/movie/{id}")),
+            ),
+            (
+                "imdb",
+                &self.imdb,
+                imdb.map(|id| format!("https://www.imdb.com/title/{id}/")),
+            ),
+            (
+                "trakt",
+                &self.trakt,
+                tmdb.map(|id| format!("https://trakt.tv/search/tmdb/{id}?id_type=movie")),
+            ),
+            ("metacritic", &self.metacritic, None),
+            ("rtCritics", &self.rotten_tomatoes, None),
+        ]
+        .into_iter()
+        .filter_map(|(source, raw, url)| {
+            let raw = raw.as_ref()?;
+            if raw.value == Some(0.0) && raw.votes.unwrap_or_default() <= 0 {
+                return None;
+            }
+            RatingSource::new(source, "radarr", raw.value, raw.votes, url)
+        })
+        .collect()
+    }
 }
 
 fn tag_names(ids: &[i64], tags: &HashMap<i64, String>) -> Vec<String> {
@@ -1930,6 +1983,7 @@ impl LibraryEngine for Radarr {
                         .and_then(|c| text(c.title).or_else(|| text(c.name))),
                     collection_tmdb_id,
                     original_title,
+                    rating_sources: ratings.observations(m.tmdb_id, m.imdb_id.as_deref()),
                     rating: rating_value(ratings.tmdb),
                     imdb_rating: rating_value(ratings.imdb),
                     fanart_url: image(&m.images, "fanart"),
@@ -2131,6 +2185,7 @@ impl LibraryEngine for Sonarr {
                     collection: None,
                     collection_tmdb_id: None,
                     original_title: None,
+                    rating_sources: Vec::new(), // Sonarr gives the series score without its publisher.
                     rating: rating_value(s.ratings),
                     imdb_rating: None,
                     fanart_url: image(&s.images, "fanart"),
@@ -2468,6 +2523,34 @@ mod tests {
             )),
             recorded,
         )
+    }
+
+    #[test]
+    fn radarr_ratings_keep_native_scales_counts_and_independent_missing_fields() {
+        let ratings: RawMovieRatings = serde_json::from_value(serde_json::json!({
+            "imdb": {"value":0,"votes":2}, "trakt":{"value":8.6,"votes":30},
+            "tmdb":{"value":0,"votes":0}, "metacritic":{"value":83,"votes":0},
+            "rottenTomatoes":{"value":"not a score"}
+        }))
+        .unwrap();
+        let scores = ratings.observations(Some(2), Some("not-a-title"));
+        assert_eq!(scores.len(), 3);
+        assert_eq!(
+            (
+                scores[0].source.as_str(),
+                scores[0].score,
+                scores[0].url.as_ref()
+            ),
+            ("imdb", 0.0, None)
+        );
+        assert_eq!(
+            (scores[1].source.as_str(), scores[1].scale, scores[1].votes),
+            ("trakt", 10, Some(30))
+        );
+        assert_eq!(
+            (scores[2].score, scores[2].scale, scores[2].votes),
+            (83.0, 100, None)
+        );
     }
 
     #[tokio::test]

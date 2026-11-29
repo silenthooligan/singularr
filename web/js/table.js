@@ -60,7 +60,13 @@
   const labelOf = (fc, v) => (fc.labels && Object.hasOwn(fc.labels, v) ? fc.labels[v] : v);
   const facetVals = (fc, r) => { const v = fc.value ? fc.value(r) : r[fc.key]; return v == null || v === '' ? [] : Array.isArray(v) ? v : [String(v)]; };
   /* Whether a row passes every chosen facet but `skip`. */
-  const passes = (facets, chosen, r, skip) => facets.every(fc => fc.key === skip || !chosen[fc.key] || facetVals(fc, r).some(v => chosen[fc.key].includes(v)));
+  const boundValue = (values, edge) => values?.find(v => v.startsWith(edge + '='))?.split('=')[1] ?? '';
+  const matchesFacet = (fc, chosen, row) => {
+    if (!fc.range) return facetVals(fc, row).some(v => chosen.includes(v));
+    const v = fc.value(row), min = boundValue(chosen, 'min'), max = boundValue(chosen, 'max');
+    return v != null && (min === '' || v >= Number(min)) && (max === '' || v <= Number(max));
+  };
+  const passes = (facets, chosen, r, skip) => facets.every(fc => fc.key === skip || !chosen[fc.key] || matchesFacet(fc, chosen[fc.key], r));
   const SHOWN = 8;
   /* Whether a word is in a text at the start of a word of it. */
   const atStart = (t, w) => { for (let i = t.indexOf(w); i >= 0; i = t.indexOf(w, i + 1)) if (!i || !/[\p{L}\p{N}]/u.test(t[i - 1])) return true; return false; };
@@ -70,6 +76,11 @@
      facets showing all of them. */
   function panelOf(facets, rows, chosen, more) {
     const blocks = facets.map(fc => {
+      if (fc.range) {
+        return html`<fieldset class="mq-facet"><legend>${fc.label}</legend><div class="mq-rating-range">
+          ${['min', 'max'].map(edge => html`<label>${edge === 'min' ? 'At least' : 'At most'}<input class="mq-input" type="number" inputmode="decimal" min="0" max="${fc.range}" step="0.1" placeholder="${edge === 'min' ? 0 : fc.range}" data-range="${fc.key}" data-edge="${edge}" value="${boundValue(chosen[fc.key], edge)}" aria-label="${fc.label} ${edge === 'min' ? 'minimum' : 'maximum'}"></label>`)}
+          </div></fieldset>`;
+      }
       const counts = new Map();
       for (const r of rows) if (passes(facets, chosen, r, fc.key)) for (const v of new Set(facetVals(fc, r))) counts.set(v, (counts.get(v) || 0) + 1);
       const picked = chosen[fc.key] || [];
@@ -87,15 +98,16 @@
     return blocks.length ? html`<div class="mq-fpanel-grid">${blocks}</div>` : html`<div class="mq-search-empty">No values</div>`;
   }
   /* The chosen values, each a chip that drops it. */
-  const chipsOf = (facets, chosen) => facets.flatMap(fc => (chosen[fc.key] || []).map(v => html`<button class="mq-chip" data-drop="${fc.key}" data-v="${v}" data-active="1">${fc.label}: <b>${labelOf(fc, v)}</b>${icon('x')}</button>`));
+  const chipsOf = (facets, chosen) => facets.flatMap(fc => (chosen[fc.key] || []).map(v => html`<button class="mq-chip" data-drop="${fc.key}" data-v="${v}" data-active="1">${fc.label}: <b>${fc.range ? (v.startsWith('min=') ? 'At least ' : 'At most ') + v.split('=')[1] : labelOf(fc, v)}</b>${icon('x')}</button>`));
   /* The Filter button: how many values are chosen, and whether the panel is open. */
   const filterBtn = (n, open, sm) => html`<button type="button" class="mq-btn${sm ? ' mq-btn--sm' : ''} mq-fbtn" data-filters aria-expanded="${open}" data-active="${n ? 1 : 0}">${icon('filter', 'mq-icon--sm')}Filter${n ? html`<b>${fmt.num(n)}</b>` : ''}</button>`;
   /* A checkbox of the panel that had the focus gets it back after the panel is drawn again. */
   const keepFocus = (box, draw) => {
     const a = document.activeElement;
     const was = a && box.contains(a) && a.matches('[data-opt], [data-more]') ? (a.dataset.opt ? `[data-opt="${CSS.escape(a.dataset.opt)}"][data-v="${CSS.escape(a.dataset.v)}"]` : `[data-more="${CSS.escape(a.dataset.more)}"]`) : null;
+    const range = a && box.contains(a) && a.matches('[data-range]') ? `[data-range="${CSS.escape(a.dataset.range)}"][data-edge="${a.dataset.edge}"]` : null;
     draw();
-    if (was) $(was, box)?.focus();
+    if (was || range) $(was || range, box)?.focus({ preventScroll: true });
   };
 
   MQ.table = (host, cfg) => {
@@ -133,8 +145,8 @@
         <div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" placeholder="${cfg.searchPlaceholder || 'Filter'}" aria-label="Search" data-q></div>
         <span data-facets class="mq-row" style="gap:6px"></span>
         <div class="mq-toolbar-end"><span class="mq-toolbar-count" data-count></span>${cfg.extra ? raw(String(cfg.extra)) : ''}
-          ${cfg.grid || cfg.mobileSort ? html`<label class="mq-inline" data-sortbox><span class="sr">Sort by</span><select class="mq-select" data-sortsel aria-label="Sort by"></select><button class="mq-btn mq-btn--ghost mq-btn--icon" data-sortdir aria-label="Reverse order" data-tip="Reverse order">${icon('sort')}</button></label>` : ''}
-          ${cfg.grid ? html`<span class="mq-seg" role="group" aria-label="View"><button type="button" data-mode="grid" data-tip="Posters">${icon('grid')}</button><button type="button" data-mode="table" data-tip="Table">${icon('table')}</button></span>` : ''}
+          ${cfg.grid || cfg.mobileSort ? html`<span class="mq-inline" data-sortbox><span class="sr">Sort by</span><select class="mq-select" data-sortsel aria-label="Sort by"></select><button class="mq-btn mq-btn--ghost mq-btn--icon" data-sortdir aria-label="Reverse order" data-tip="Reverse order">${icon('sort')}</button></span>` : ''}
+          ${cfg.grid ? html`<span class="mq-seg" role="group" aria-label="View"><button type="button" data-mode="grid" aria-label="Posters" data-tip="Posters">${icon('grid')}</button><button type="button" data-mode="table" aria-label="Table" data-tip="Table">${icon('table')}</button></span>` : ''}
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-columns aria-label="Columns" data-tip="Columns">${icon('columns')}</button>
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-density aria-label="Row height" data-tip="Row height">${icon('density')}</button>
           ${cfg.api ? html`<button class="mq-btn mq-btn--ghost mq-btn--icon" data-api aria-label="API request" data-tip="API request">${icon('api')}</button>` : ''}
@@ -220,11 +232,15 @@
         return html`<th class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.cls || ''}"${raw(c.width ? ` style="inline-size:${c.width}"` : '')}${raw(sorted ? ` aria-sort="${sorted}"` : '')}${raw(c.tip ? ` data-tip="${esc(c.tip)}"` : '')}>${c.sort === false || !c.label ? c.label || '' : html`<button class="mq-th-sort" data-sort="${c.key}">${c.label}${icon('sort')}</button>`}</th>`;
       })}</tr>`);
 
-      /* body */
+      /* The phone header is hidden. Keep the selected rating alongside the title it orders. */
+      const scoreOrder = cols.find(c => c.key === s.sort?.key && c.ratingSource);
+      const scoreShown = visible.includes(scoreOrder);
       const cells = r => visible.map((c, ci) => {
             const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
             const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
-            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}</td>`;
+            const metric = c.key === mainKey && scoreOrder && scoreOrder.value(r) != null
+              ? html`<span class="mq-row-rating${scoreShown ? ' mq-row-rating--in-column' : ''}">${scoreOrder.label} ${scoreOrder.render(r)}</span>` : '';
+            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}${metric}</td>`;
           });
       const tb = $('tbody', table);
       if (!shown.length) {
@@ -243,7 +259,7 @@
       }
 
       const box = $('[data-sortbox]', el);
-      if (box) { box.hidden = !!cfg.grid && mode !== 'grid'; $('[data-sortsel]', el).innerHTML = String(MQ.join(cols.filter(c => c.label && c.sort !== false).map(c => html`<option value="${c.key}"${raw(s.sort?.key === c.key ? ' selected' : '')}>${c.label}</option>`))); $('[data-sortdir] svg', el).style.transform = s.sort?.dir === 'desc' ? 'rotate(180deg)' : ''; }
+      if (box) { box.classList.toggle('mq-sort-stacked', !!cfg.grid && mode !== 'grid'); $('[data-sortsel]', el).innerHTML = String(MQ.join(cols.filter(c => c.label && c.sort !== false).map(c => html`<option value="${c.key}"${raw(s.sort?.key === c.key ? ' selected' : '')}>${c.label}</option>`))); $('[data-sortdir] svg', el).style.transform = s.sort?.dir === 'desc' ? 'rotate(180deg)' : ''; }
 
       /* posters instead of the table */
       if (cfg.grid) {
@@ -279,7 +295,7 @@
       const t = e.target;
       const view = t.closest('[data-view]'); if (view) { e.preventDefault(); set({ view: view.dataset.view === views[0]?.id ? null : view.dataset.view, sort: null, page: null }); return; }
       const sort = t.closest('[data-sort]'); if (sort) { const s = st(); const k = sort.dataset.sort; const c = cols.find(x => x.key === k); const first = ['num', 'size', 'date', 'rel', 'progress'].includes(c?.type) ? 'desc' : 'asc'; const dir = s.sort?.key === k ? (s.sort.dir === 'asc' ? 'desc' : 'asc') : first; set({ sort: `${k}:${dir}`, page: null }); return; }
-      if (t.closest('[data-filters]')) { panelOpen = !panelOpen; draw(); if (panelOpen) $('[data-panel] [data-opt]', el)?.focus(); return; }
+      if (t.closest('[data-filters]')) { panelOpen = !panelOpen; draw(); if (panelOpen) $('[data-panel] :is([data-range], [data-opt])', el)?.focus(); return; }
       const mo = t.closest('[data-more]'); if (mo) { more.has(mo.dataset.more) ? more.delete(mo.dataset.more) : more.add(mo.dataset.more); draw(); return; }
       if (t.closest('[data-panel]')) return;
       const drop = t.closest('[data-drop]'); if (drop) { const s = st(); const left = (s.f[drop.dataset.drop] || []).filter(v => v !== drop.dataset.v); set({ ['f.' + drop.dataset.drop]: pack(left) || null, page: null }); return; }
@@ -298,6 +314,18 @@
       if (tr && !t.closest('a, button, input, select, label')) open(tr);
     });
     el.addEventListener('change', e => {
+      const input = e.target.closest('[data-range]');
+      if (input) {
+        const facet = input.dataset.range, edge = input.dataset.edge;
+        const bounds = (st().f[facet] || []).filter(v => !v.startsWith(edge + '='));
+        const opposite = boundValue(bounds, edge === 'min' ? 'max' : 'min');
+        const crossed = input.value !== '' && opposite !== '' && (edge === 'min' ? input.valueAsNumber > Number(opposite) : input.valueAsNumber < Number(opposite));
+        input.setCustomValidity(crossed ? 'The minimum must be at or below the maximum.' : '');
+        if (!input.reportValidity()) return;
+        if (input.value !== '') bounds.push(edge + '=' + input.valueAsNumber);
+        set({ ['f.' + facet]: pack(bounds) || null, page: null });
+        return;
+      }
       const opt = e.target.closest('[data-opt]');
       if (opt) { const k = opt.dataset.opt; const cur = new Set(st().f[k] || []); opt.checked ? cur.add(opt.dataset.v) : cur.delete(opt.dataset.v); set({ ['f.' + k]: pack([...cur]) || null, page: null }); return; }
       if (e.target.matches('[data-sortsel]')) { const c = cols.find(x => x.key === e.target.value); set({ sort: `${c.key}:${['num', 'size', 'date', 'rel', 'progress'].includes(c.type) ? 'desc' : 'asc'}`, page: null }); return; } if (e.target.matches('[data-size]')) { keep('size', Number(e.target.value)); set({ page: null }); draw(); } });
@@ -310,8 +338,34 @@
       if (tr.dataset.href) { location.href = tr.dataset.href; return; }
       if (cfg.onRow) { $$('tr[data-open]', table).forEach(x => x.removeAttribute('data-open')); tr.dataset.open = '1'; cfg.onRow(r, tr); }
     }
-    function columnMenu(btn) {
-      MQ.menu(btn, [{ heading: 'Columns' }, ...cols.filter(c => c.label && !c.always).map(c => ({ label: c.label, checked: !hidden.has(c.key), keepOpen: true, onClick() { hidden.has(c.key) ? hidden.delete(c.key) : hidden.add(c.key); keep('hidden', [...hidden]); draw(); btn._menu?.(); columnMenu($('button[data-columns]', el)); } })), '-', { label: 'Reset', icon: 'refresh', onClick() { hidden = new Set(cols.filter(c => c.optional).map(c => c.key)); keep('hidden', [...hidden]); draw(); } }], { align: 'end' });
+    function columnMenu(btn, focusKey) {
+      const selectable = cols.filter(c => c.label && !c.always);
+      const menu = MQ.menu(btn, [{ heading: 'Columns' }, ...selectable.map(c => ({
+        label: c.label, checked: !hidden.has(c.key), keepOpen: true,
+        onClick() {
+          hidden.has(c.key) ? hidden.delete(c.key) : hidden.add(c.key);
+          keep('hidden', [...hidden]); draw(); menu.close();
+          columnMenu($('button[data-columns]', el), c.key);
+        },
+      })), '-', { label: 'Reset', icon: 'refresh', onClick() {
+        hidden = new Set(cols.filter(c => c.optional).map(c => c.key)); keep('hidden', [...hidden]); draw();
+      } }], { align: 'end' });
+      if (!menu) return;
+      menu.el.setAttribute('aria-label', 'Columns');
+      const entries = $$('.mq-menu-item', menu.el);
+      entries.forEach((item, i) => {
+        item.setAttribute('role', selectable[i] ? 'menuitemcheckbox' : 'menuitem');
+        if (selectable[i]) item.setAttribute('aria-checked', String(!hidden.has(selectable[i].key)));
+        item.tabIndex = -1;
+      });
+      entries[Math.max(0, selectable.findIndex(c => c.key === focusKey))]?.focus({ preventScroll: true });
+      menu.el.addEventListener('keydown', event => {
+        const at = entries.indexOf(document.activeElement);
+        const index = { ArrowDown: (at + 1) % entries.length, ArrowUp: (at + entries.length - 1) % entries.length,
+          Home: 0, End: entries.length - 1 }[event.key];
+        if (index != null) { event.preventDefault(); entries[index].focus(); }
+        if (event.key === 'Tab') menu.close();
+      });
     }
     function apiMenu(btn) {
       const s = st();
@@ -360,6 +414,23 @@
       (pack, unpack), whether a row passes the chosen facets (passes(facets, chosen, row)), the panel
       (panel(facets, rows, chosen, more)), the chips of the chosen values (chips(facets, chosen)), the Filter
       button (button(count, open, small)) and keepFocus(panelBox, draw). The page keeps the state and draws. */
+  // Keep saved column keys for the original TMDB, IMDb and RT critics columns.
+  MQ.table.ratings = rows => {
+    const display = MQ.ratingDisplay;
+    const scales = new Map(rows.flatMap(r => display.scores(r).map(f => [f.source, f.scale])));
+    const columns = [], facets = [];
+    for (const [source, spec] of Object.entries(display.sources)) {
+      const scale = scales.get(source);
+      if (!scale) continue;
+      const key = ({ tmdb: 'rating', rtCritics: 'rt' })[source] || source;
+      const fact = r => display.scores(r).find(f => f.source === source);
+      const value = r => { const f = fact(r); return f ? f.score * scale / f.scale : null; };
+      columns.push({ key, label: spec.short || spec.label, type: 'num', optional: source !== 'tmdb', value, ratingSource: source,
+        tip: spec.label, render: r => { const f = fact(r); return f ? display.value(f) : ''; } });
+      facets.push({ key, label: `${spec.short || spec.label} (0 to ${scale})`, value, range: scale });
+    }
+    return { columns, facets };
+  };
   MQ.table.filters = { pack, unpack, passes, panel: panelOf, chips: chipsOf, button: filterBtn, keepFocus };
   document.addEventListener('keydown', e => {
     if (!active || e.ctrlKey || e.metaKey || e.altKey) return;

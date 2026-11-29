@@ -102,3 +102,13 @@ p { margin: 0 0 var(--mq-3); }
   .rq-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
   .rq-main { padding: var(--mq-5) var(--mq-6); }
 }
+
+.rq-ratings { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-block: 8px; font-variant-numeric: tabular-nums; }
+.rq-rating { display: inline-flex; gap: 4px; align-items: baseline; color: var(--mq-text); white-space: nowrap; }
+.rq-rating small { color: var(--mq-text-2); }
+.rq-source { color: var(--mq-text-2); }
+.rq-card .rq-ratings { font-size: var(--mq-fs-xs); gap: 3px 8px; }
+.rq-rating-prefs { margin-block: var(--mq-3); }
+.rq-rating-prefs summary { cursor: pointer; width: fit-content; }
+.rq-rating-prefs fieldset { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-block: var(--mq-2); border: 0; padding: 0; }
+.rq-rating-prefs label { display: flex; align-items: center; gap: 4px; min-height: 36px; }

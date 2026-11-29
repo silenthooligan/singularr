@@ -583,6 +583,7 @@ pub async fn seerr_user_count(pool: &PgPool, site: &str) -> Result<i64, sqlx::Er
 /// One title of a discover list, to store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoverWrite {
+    pub rating_votes: Option<i64>,
     pub kind: String,
     pub tmdb_id: i64,
     pub title: String,
@@ -606,8 +607,8 @@ pub async fn replace_discover(
     for (position, item) in items.iter().enumerate() {
         sqlx::query(
             "INSERT INTO discover_items (list, position, kind, tmdb_id, title, year, overview,
-                                         rating, poster_path, backdrop_path, fetched_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())",
+                                         rating, poster_path, backdrop_path, rating_votes, fetched_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())",
         )
         .bind(list)
         .bind(i32::try_from(position).unwrap_or(i32::MAX))
@@ -619,6 +620,7 @@ pub async fn replace_discover(
         .bind(item.rating)
         .bind(&item.poster_path)
         .bind(&item.backdrop_path)
+        .bind(item.rating_votes)
         .execute(&mut *conn)
         .await?;
     }
@@ -831,15 +833,56 @@ pub async fn face_episode_states(
     Ok(rows)
 }
 
+/// Source-labelled public metadata for exactly these (kind, TMDB) pairs.
+pub async fn face_ratings(
+    pool: &PgPool,
+    keys: &[(String, i64)],
+) -> Result<
+    std::collections::HashMap<(String, i64), Vec<crate::metadata::record::RatingSource>>,
+    sqlx::Error,
+> {
+    let mut result = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return Ok(result);
+    }
+    let (kinds, ids): (Vec<_>, Vec<_>) = keys.iter().cloned().unzip();
+    let rows: Vec<(String, i64, Json<crate::metadata::record::RatingSource>)> = sqlx::query_as(
+        "SELECT r.kind, r.tmdb_id, r.reading FROM face_rating_sources r JOIN
+         (SELECT DISTINCT * FROM unnest($1::text[], $2::bigint[]) AS k(kind,tmdb_id)) k
+         USING (kind,tmdb_id) WHERE r.tmdb_id=ANY($2) ORDER BY r.kind,r.tmdb_id,r.reading->>'source'",
+    )
+    .bind(kinds)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    for (kind, id, Json(mut reading)) in rows {
+        reading.url = reading.publisher_url();
+        result
+            .entry((kind, id))
+            .or_insert_with(Vec::new)
+            .push(reading);
+    }
+    Ok(result)
+}
+
 /// Every stored discover list, in order.
 pub async fn face_discover(pool: &PgPool) -> Result<Vec<FaceDiscoverItem>, sqlx::Error> {
-    sqlx::query_as::<_, FaceDiscoverItem>(
+    let mut items = sqlx::query_as::<_, FaceDiscoverItem>(
         "SELECT list, position, kind, tmdb_id, title, year, overview, rating, poster_path,
                 backdrop_path, fetched_at
          FROM face_discover ORDER BY list, position",
     )
     .fetch_all(pool)
-    .await
+    .await?;
+    let keys: Vec<_> = items.iter().map(|i| (i.kind.clone(), i.tmdb_id)).collect();
+    let sources = face_ratings(pool, &keys).await?;
+    for item in &mut items {
+        item.rating_sources = sources
+            .get(&(item.kind.clone(), item.tmdb_id))
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(items)
 }
 
 pub async fn face_rules(pool: &PgPool) -> Result<Option<FaceRules>, sqlx::Error> {

@@ -132,6 +132,8 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
             "movie" | "show" => {
                 for item in server.items(s).await.map_err(|e| e.to_string())? {
                     titles.push(TitleServerWrite {
+                        server_kind: server.kind(),
+                        rating_sources: item.rating_sources,
                         rating_key: item.rating_key,
                         kind: lib.kind.clone(),
                         library_id: lib.id.clone(),

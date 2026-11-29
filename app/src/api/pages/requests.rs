@@ -87,6 +87,11 @@ pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
     let accounts = requests_store::site_accounts(pool, SITE).await?;
     let title_ids: Vec<i64> = rows.iter().filter_map(|r| r.facts.title_id).collect();
     let cards = Cards::of_titles(pool, &title_ids).await?;
+    let keys: Vec<_> = rows
+        .iter()
+        .filter_map(|r| r.facts.tmdb_id.map(|id| (r.facts.kind.clone(), id)))
+        .collect();
+    let ratings = requests_store::face_ratings(pool, &keys).await?;
     // The downloads in motion of each requested title.
     let mut queue: HashMap<i64, Vec<(String, f64)>> = HashMap::new();
     for d in downloads_store::all(pool).await? {
@@ -134,6 +139,11 @@ pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
                 .clone()
                 .or_else(|| catalog.as_ref().and_then(|c| c.poster.clone())),
             rating: catalog.as_ref().and_then(|c| c.rating),
+            rating_sources: f
+                .tmdb_id
+                .and_then(|id| ratings.get(&(f.kind.clone(), id)))
+                .cloned()
+                .unwrap_or_default(),
             state: catalog
                 .as_ref()
                 .and_then(|c| c.state.clone())

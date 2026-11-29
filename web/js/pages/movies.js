@@ -53,11 +53,10 @@
         return e[0] === 'Theatrical' ? none('Theatrical') : e[0];
       };
 
+      const ratings = MQ.table.ratings(rows);
       const columns = [
         { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true }) },
-        { key: 'rating', label: 'Rating', type: 'num', tip: 'TMDB rating', render: r => (r.rating ? html`<span class="lib-rating">${icon('star')}${Number(r.rating).toFixed(1)}</span>` : '') },
-        { key: 'imdb', label: 'IMDb', type: 'num', optional: true, render: r => (r.imdb ? Number(r.imdb).toFixed(1) : '') },
-        { key: 'rt', label: 'Rotten Tomatoes', type: 'num', optional: true, tip: 'Critics score', render: r => (r.rt != null ? r.rt + '%' : '') },
+        ...ratings.columns,
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
         { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : none('No file')) },
         { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
@@ -89,6 +88,7 @@
         { id: 'unmonitored', label: 'Unmonitored', filter: r => r.monitored === false },
       ].filter((v, i) => !i || rows.some(v.filter) || MQ.hash.get('view') === v.id);
       const facets = [
+        ...ratings.facets,
         { key: 'resolution', label: 'Resolution', value: resKey, order: ['4K', '1080p', '720p', 'SD'] },
         { key: 'source', label: 'Source', sort: 'count' },
         ...MQ.media.facets(r => r.media),
@@ -118,7 +118,7 @@
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete movies'), icon: 'trash', tone: 'bad' },
         ],
         rowHref: r => MQ.link(r.id),
-        grid: r => MQ.card({ id: r.id, kind: 'movie', title: r.title, year: r.year, poster: r.poster, rating: r.rating, state: r.state }, {
+        grid: r => MQ.card({ ...r, kind: 'movie' }, {
           flag: r.state === 'available' ? '' : undefined,
           meta: MQ.join([r.year, hasFile(r) ? MQ.quality(r) : html`<span>${MQ.state(r.state).label}</span>`], dot),
         }),

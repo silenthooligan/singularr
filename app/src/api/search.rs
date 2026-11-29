@@ -111,6 +111,7 @@ fn card(d: &SearchDoc) -> Card {
         year: d.year,
         poster: d.poster.clone(),
         rating: d.rating,
+        rating_sources: Vec::new(),
         state: None,
         role: None,
         job: None,

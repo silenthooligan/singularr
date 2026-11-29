@@ -206,6 +206,7 @@ pub async fn queue(state: &AppState, full: bool) -> AppResult<Vec<Queued>> {
             year: p.year.map(i32::from),
             poster: None,
             rating: None,
+            rating_sources: Vec::new(),
             state: None,
         });
         let evs: &[&Event] = match by_hash.get(d.hash.as_str()) {

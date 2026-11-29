@@ -168,6 +168,7 @@ pub async fn discover(
     keys.sort();
     keys.dedup();
     let marks = library_status(pool, &keys).await?;
+    let ratings = store::face_ratings(pool, &keys).await?;
 
     let rows = fetched
         .into_iter()
@@ -185,7 +186,32 @@ pub async fn discover(
                                 .get(&(kind.clone(), e.tmdb_id))
                                 .copied()
                                 .unwrap_or(("none", None, None));
+                            let mut sources = ratings
+                                .get(&(kind.clone(), e.tmdb_id))
+                                .cloned()
+                                .unwrap_or_default();
+                            let use_list_score =
+                                sources.iter().find(|r| r.source == "tmdb").is_none_or(|r| {
+                                    r.via == "seerr"
+                                        && r.observed_at.is_none_or(|seen| seen <= c.fetched_at)
+                                });
+                            if use_list_score
+                                && let Some(mut r) = crate::metadata::record::RatingSource::tmdb(
+                                    &kind,
+                                    e.tmdb_id,
+                                    e.rating,
+                                    e.rating_votes,
+                                )
+                            {
+                                r.via = "seerr".into();
+                                r.observed_at = Some(c.fetched_at);
+                                crate::metadata::record::RatingSource::prefer_tmdb(
+                                    &mut sources,
+                                    Some(r),
+                                );
+                            }
                             DiscoverItem {
+                                rating_sources: sources,
                                 kind,
                                 tmdb_id: e.tmdb_id,
                                 title: e.title.clone(),

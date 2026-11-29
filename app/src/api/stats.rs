@@ -692,6 +692,7 @@ fn card(
             year,
             poster: None,
             rating: None,
+            rating_sources: Vec::new(),
             state: None,
         })
 }

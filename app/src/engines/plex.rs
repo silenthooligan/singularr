@@ -189,9 +189,59 @@ pub fn sections(v: &Value) -> Vec<ServerSection> {
         .collect()
 }
 
+/// Plex distinguishes its Tomatometer and audience badges by image and kind. All native
+/// values, including percentage scores, are supplied on a ten-point scale.
+pub fn rating_source(image: &str, role: &str) -> Option<&'static str> {
+    match (image, role) {
+        (
+            "rottentomatoes://image.rating.ripe"
+            | "rottentomatoes://image.rating.rotten"
+            | "rottentomatoes://image.rating.certified",
+            "critic",
+        ) => Some("rtCritics"),
+        (
+            "rottentomatoes://image.rating.upright" | "rottentomatoes://image.rating.spilled",
+            "audience",
+        ) => Some("rtAudience"),
+        ("imdb://image.rating", "audience" | "critic") => Some("imdb"),
+        ("themoviedb://image.rating", "audience" | "critic") => Some("tmdb"),
+        _ => None,
+    }
+}
+
+fn ratings(
+    v: &Value,
+    imdb: Option<&str>,
+    tmdb: Option<i64>,
+) -> Vec<singularr_sdk::model::RatingSource> {
+    use singularr_sdk::model::RatingSource;
+    let kind = if v.get("type").and_then(Value::as_str) == Some("movie") {
+        "movie"
+    } else {
+        "tv"
+    };
+    list(v, "Rating")
+        .iter()
+        .filter_map(|r| {
+            let source = rating_source(r.get("image")?.as_str()?, r.get("type")?.as_str()?)?;
+            let mut score = float(r, "value").filter(|s| (0.0..=10.0).contains(s))?;
+            let url = match source {
+                "imdb" => imdb.map(|id| format!("https://www.imdb.com/title/{id}")),
+                "tmdb" => tmdb.map(|id| format!("https://www.themoviedb.org/{kind}/{id}")),
+                _ => {
+                    score = (score * 10.0).round();
+                    None
+                }
+            };
+            RatingSource::new(source, "plex", Some(score), None, url)
+        })
+        .collect()
+}
+
 pub fn item(v: &Value) -> Option<ServerItem> {
     let (imdb, tmdb, tvdb) = guids(v);
     Some(ServerItem {
+        rating_sources: ratings(v, imdb.as_deref(), tmdb),
         rating_key: text(v, "ratingKey")?,
         kind: text(v, "type").unwrap_or_default(),
         title: text(v, "title")?,
@@ -643,13 +693,18 @@ impl Plex {
         kind: u32,
     ) -> Result<Vec<Value>, EngineError> {
         let mut out: Vec<Value> = Vec::new();
+        let ratings = if matches!(kind, TYPE_MOVIE | TYPE_SHOW) {
+            "&includeOptionalElements=Rating"
+        } else {
+            ""
+        };
         for page in 0..MAX_PAGES {
             let start = page * PAGE;
             let answer = self
                 .get(
                     what,
                     &format!(
-                        "/library/sections/{}/all?includeGuids=1&type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE}",
+                        "/library/sections/{}/all?includeGuids=1&type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE}{ratings}",
                         encode_component(section)
                     ),
                 )
@@ -823,6 +878,30 @@ impl MediaServer for Plex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_can_supply_more_ratings_than_its_two_display_badges() {
+        let record = serde_json::json!({"ratingKey":"2","type":"show","title":"Recorded series","Guid":[{"id":"tmdb://42"},{"id":"imdb://tt42"}],"Rating":[
+            {"image":"imdb://image.rating","type":"audience","value":8.2},
+            {"image":"themoviedb://image.rating","type":"audience","value":7.5},
+            {"image":"rottentomatoes://image.rating.ripe","type":"critic","value":9.1},
+            {"image":"rottentomatoes://image.rating.upright","type":"audience","value":0.0},
+            {"image":"rottentomatoes://image.rating.upright","type":"critic","value":5},
+            {"image":"imdb://image.rating","type":"audience","value":11}
+        ]});
+        let item = item(&record).unwrap();
+        let readings = &item.rating_sources;
+        assert_eq!(readings.len(), 4);
+        assert_eq!(
+            (readings[0].source.as_str(), readings[0].score),
+            ("imdb", 8.2)
+        );
+        assert_eq!(
+            readings[1].url.as_deref(),
+            Some("https://www.themoviedb.org/tv/42")
+        );
+        assert_eq!((readings[2].score, readings[3].score), (91.0, 0.0));
+    }
     use crate::core::outbound::recorded::Recorded;
     use crate::core::outbound::{Allowlist, Method};
     use std::sync::Arc;

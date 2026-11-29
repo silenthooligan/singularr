@@ -187,7 +187,7 @@
           show ? fmt.cap(t.status) : '',
         ])}
         ${t.tagline ? html`<p class="mq-hero-tagline">${t.tagline}</p>` : ''}
-        ${MQ.ratings(t.ratings)}
+        ${MQ.ratings(t)}
         <div class="mq-hero-actions">${actions}</div>
       </div></div></div>`;
   }

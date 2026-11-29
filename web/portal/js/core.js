@@ -456,10 +456,10 @@
   MQ.card = (c, opts = {}) => {
     const s = c.state && MQ.state(c.state);
     const mark = opts.flag ?? (s && MARKS[c.state] ? html`<span class="mq-card-mark" data-tone="${s.tone}" data-tip="${s.label}">${icon(MARKS[c.state])}</span>` : '');
-    const meta = opts.meta ?? MQ.join([c.year, opts.noKind ? '' : c.kind === 'show' ? 'Show' : c.kind === 'movie' ? 'Movie' : '', c.rating ? html`<span class="mq-inline" style="gap:3px">${icon('star')}${Number(c.rating).toFixed(1)}</span>` : ''], raw('<span class="faint">·</span>'));
+    const meta = opts.meta ?? MQ.join([c.year, opts.noKind ? '' : c.kind === 'show' ? 'Show' : c.kind === 'movie' ? 'Movie' : ''], raw('<span class="faint">·</span>'));
     return html`<a class="mq-card${opts.wide ? ' mq-card--wide' : ''}${opts.square ? ' mq-card--square' : ''}" href="${opts.href || MQ.link(c.id)}" data-id="${c.id}">
       <span class="mq-card-art">${MQ.art(opts.wide ? c.backdrop || c.poster : c.poster || c.cover, opts.wide ? 'w500' : 'w342', c.title)}${mark ? html`<span class="mq-card-flag">${mark}</span>` : ''}${opts.progress != null ? html`<span class="mq-card-bar"><span style="--p:${opts.progress}%"${raw(opts.progressTone ? ` data-tone="${opts.progressTone}"` : '')}></span></span>` : ''}${!c.state && opts.quick !== false && /^(movie|show)-\d+$/.test(c.id || '') ? html`<span class="mq-card-quick" role="button" tabindex="0" data-quickreq="${c.id}" data-tip="Request" aria-label="Request ${c.title}">${icon('plus')}</span>` : ''}</span>
-      <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span></a>`;
+      <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span>${MQ.ratings(c, true)}</a>`;
   };
   /** The first cell of a table row about a title: thumbnail, title with year, a second line. opts: href, mono, square, noYear, note (a red
       or amber line instead of sub), plain (the title is its own link inside a plain container, so the second line can hold links). */
@@ -523,16 +523,94 @@
       return html`<span class="mq-media"${raw(tip ? ` data-tip="${esc(tip)}"` : '')}>${words[0]}${words.length > 1 ? html` <span class="faint">+${words.length - 1}</span>` : ''}</span>`;
     },
   };
-  const SRC = [['tmdb', 'TMDB'], ['imdb', 'IMDb'], ['rt', 'RT'], ['metacritic', 'MC']];
-  MQ.ratings = r => {
-    if (!r) return '';
-    const out = [];
-    if (r.tmdb?.score) out.push(html`<span class="mq-rating" data-tip="TMDB, ${fmtNum(r.tmdb.votes)} votes"><em data-src="tmdb">TMDB</em><b>${Math.round(r.tmdb.score * 10)}%</b></span>`);
-    if (r.imdb?.score) out.push(html`<span class="mq-rating" data-tip="IMDb"><em data-src="imdb">IMDb</em><b>${Number(r.imdb.score).toFixed(1)}</b></span>`);
-    if (r.rt?.critics != null) out.push(html`<span class="mq-rating" data-tip="Rotten Tomatoes, critics"><em data-src="rt">RT</em><b>${r.rt.critics}%</b></span>`);
-    if (r.rt?.audience != null) out.push(html`<span class="mq-rating" data-tip="Rotten Tomatoes, audience"><em data-src="rta">Audience</em><b>${r.rt.audience}%</b></span>`);
-    if (r.metacritic) out.push(html`<span class="mq-rating" data-tip="Metacritic"><em data-src="mc">MC</em><b>${r.metacritic}</b></span>`);
-    return out.length ? html`<div class="mq-ratings">${out}</div>` : '';
+  const ratingSources = {
+    rtCritics: { label: 'Rotten Tomatoes critics', short: 'RT critics', scale: 100, percent: true },
+    rtAudience: { label: 'Rotten Tomatoes audience', short: 'RT audience', scale: 100, percent: true },
+    imdb: { label: 'IMDb', scale: 10 }, tmdb: { label: 'TMDB', scale: 10 },
+    metacritic: { label: 'Metacritic', scale: 100 }, trakt: { label: 'Trakt', scale: 10 },
+    tvdb: { label: 'TheTVDB', scale: 10 },
+  };
+  const defaultSources = ['rtCritics', 'rtAudience', 'imdb'];
+  const ratingCache = new WeakMap();
+  const sourceIds = Object.keys(ratingSources);
+  let cardSources;
+  try {
+    const saved = JSON.parse(localStorage.getItem('mq:card-ratings'));
+    if (Array.isArray(saved)) cardSources = saved.filter(source => sourceIds.includes(source));
+  } catch { /* Defaults apply when browser storage is unavailable. */ }
+
+  // Older detail responses explicitly name their sources. An unlabeled library score has
+  // different origins across managers, so only named facts can supply a provider rating.
+  function scores(title) {
+    if (!title || typeof title !== 'object') return [];
+    if (ratingCache.has(title)) return ratingCache.get(title);
+    const legacy = title.ratings || title;
+    const facts = title.ratingSources ?? [
+      { source: 'rtCritics', score: legacy.rt?.critics ?? (typeof title.rt === 'number' ? title.rt : null), scale: 100 },
+      { source: 'rtAudience', score: legacy.rt?.audience, scale: 100 },
+      { source: 'imdb', score: legacy.imdb?.score ?? (typeof title.imdb === 'number' ? title.imdb : null), votes: legacy.imdb?.votes, scale: 10 },
+      { source: 'tmdb', score: legacy.tmdb?.score, votes: legacy.tmdb?.votes, scale: 10 },
+      { source: 'metacritic', score: legacy.metacritic, scale: 100 },
+    ];
+    const known = Array.isArray(facts) ? facts.filter(f => f && Object.hasOwn(ratingSources, f.source) && Number.isFinite(f.score)
+      && [10, 100].includes(f.scale) && f.score >= 0 && f.score <= f.scale) : [];
+    const ordered = sourceIds.map(source => known.find(f => f.source === source)).filter(Boolean);
+    ratingCache.set(title, ordered);
+    return ordered;
+  }
+  const ratingNumber = f => f.scale === 10 ? f.score.toFixed(1) : String(Number(f.score.toFixed(1)));
+  const ratingValue = f => ratingSources[f.source].percent && f.scale === 100 ? `${ratingNumber(f)}%` : `${ratingNumber(f)}/${f.scale}`;
+  const publisherPages = {
+    tmdb: ['www.themoviedb.org', /^\/(movie|tv)\/[1-9]\d{0,17}\/?$/],
+    imdb: ['www.imdb.com', /^\/title\/tt\d{1,18}\/?$/],
+    rtCritics: ['www.rottentomatoes.com', /^\/(m|tv)\/[a-z0-9_-]{1,200}\/?$/i],
+    rtAudience: ['www.rottentomatoes.com', /^\/(m|tv)\/[a-z0-9_-]{1,200}\/?$/i],
+    metacritic: ['www.metacritic.com', /^\/(movie|tv)\/[a-z0-9_-]{1,200}\/?$/i],
+    trakt: ['trakt.tv', /^\/search\/tmdb\/[1-9]\d{0,17}\/?$/],
+    tvdb: ['thetvdb.com', /^\/dereferrer\/series\/[1-9]\d{0,17}\/?$/],
+  };
+  function publisherLink(fact) {
+    if (!fact.url) return null;
+    try {
+      const url = new URL(fact.url);
+      const [domain, page] = publisherPages[fact.source];
+      if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+          url.hostname !== domain || !page.test(url.pathname)) return null;
+      const kinds = url.searchParams.getAll('id_type');
+      url.hash = ''; url.search = '';
+      if (fact.source === 'trakt') {
+        if (kinds.length !== 1 || !['movie', 'show'].includes(kinds[0])) return null;
+        url.searchParams.set('id_type', kinds[0]);
+      }
+      return url.href;
+    } catch { return null; }
+  }
+  function ratingBadges(title, compact = false) {
+    let facts = scores(title);
+    if (compact) {
+      const preferred = facts.filter(f => (cardSources ?? defaultSources).includes(f.source));
+      facts = !preferred.length && cardSources === undefined ? facts.slice(0, 1) : preferred;
+    }
+    if (!facts.length) return '';
+    const items = facts.map(f => {
+      const source = ratingSources[f.source], value = ratingValue(f);
+      const votes = Number.isSafeInteger(f.votes) && f.votes >= 0 ? MQ.plural(f.votes, 'vote') : '';
+      const label = [`${source.label} ${value}`, votes].filter(Boolean).join(', ');
+      const content = html`<em data-src="${f.source}">${source.short || source.label}</em><b>${value}</b>${!compact && votes ? html`<small>${votes}</small>` : ''}`;
+      const url = !compact && publisherLink(f);
+      return url ? html`<a class="mq-rating" href="${url}" aria-label="${label}" data-tip="${label}" target="_blank" rel="noopener noreferrer">${content}</a>`
+        : html`<span class="mq-rating" data-tip="${label}" title="${label}">${content}</span>`;
+    });
+    return html`<span class="mq-ratings${compact ? ' mq-ratings--card' : ''}">${items}</span>`;
+  }
+  MQ.ratings = ratingBadges;
+  MQ.ratingDisplay = {
+    sources: ratingSources, scores, value: ratingValue,
+    selected: () => cardSources ?? defaultSources,
+    save(ids) {
+      cardSources = ids.filter(id => sourceIds.includes(id));
+      try { localStorage.setItem('mq:card-ratings', JSON.stringify(cardSources)); } catch { /* This page retains the selection. */ }
+    },
   };
   MQ.metaline = parts => html`<div class="mq-metaline">${parts.filter(p => p != null && p !== false && String(p) !== '').map(p => html`<span>${p}</span>`)}</div>`;
   /** A definition list from [label, value] pairs; empty values are left out. */

@@ -67,9 +67,10 @@
         const word = kindNow() !== 'all' ? KINDS[kindNow()] : listKind ? KINDS[listKind] : 'Movies and shows';
         $('#br-meta', root).innerHTML = String(MQ.metaline([word, MQ.plural(shown.length, 'title'), html`<b>${fmt.num(shown.filter(inLibrary).length)}</b> in the library`]));
       };
+      const ratings = MQ.table.ratings(items);
       const table = MQ.table($('#br-list', root), {
         id: '', rows: ofKind(), noun: 'title', mode: 'grid', pageSize: 0, sort: { key: 'rank', dir: 'asc' },
-        searchPlaceholder: 'Filter list',
+        searchPlaceholder: 'Filter list', facets: ratings.facets,
         search: c => `${c.title} ${c.year || ''}`,
         views: [
           { id: 'all', label: 'All' },
@@ -80,7 +81,7 @@
           { key: 'title', label: 'Title', always: true, width: '40%', sortValue: c => sortTitle(c.title), render: c => MQ.titleCell(c, mixed ? (c.kind === 'show' ? 'Show' : 'Movie') : '') },
           { key: 'rank', label: 'Popularity', type: 'num', tip: 'List order', render: c => html`<span class="muted">${fmt.num(c.rank)}</span>` },
           { key: 'year', label: 'Year', type: 'num', render: c => (c.year ? String(c.year) : '') },
-          { key: 'rating', label: 'Rating', type: 'num', render: c => (c.rating ? html`<span class="lib-rating">${icon('star')}${Number(c.rating).toFixed(1)}</span>` : '') },
+          ...ratings.columns,
           { key: 'state', label: 'Status', m: 'side', value: c => (c.state ? MQ.state(c.state).label : ''), render: c => (c.state ? MQ.stateDot(c.state) : html`<span class="faint">Not in the library</span>`) },
         ],
         rowHref: c => MQ.link(c.id),

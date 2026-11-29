@@ -79,9 +79,14 @@
           ${locked ? MQ.callout('Sample values', 'Settings cannot be saved on this server', 'warn') : ''}
           <div data-panels="top"></div>
           ${groups.map(g => group(g, { locked, widgets: WIDGETS, userSection: s.id === 'appearance' }))}
+          ${s.id === 'appearance' ? html`<fieldset class="mq-rating-prefs"><legend>Ratings on posters</legend><p>Choose which sources appear on posters in this browser. Title pages show every available source.</p>
+            <div>${Object.entries(MQ.ratingDisplay.sources).map(([id, source]) => html`<label><input type="checkbox" data-card-source="${id}" ${MQ.ratingDisplay.selected().includes(id) ? 'checked' : ''}>${source.label}</label>`)}</div></fieldset>` : ''}
           <div data-panels="bottom"></div>`);
         $('#st-section', root).replaceChildren(host);
         ctl = wire(host, groups, { locked, widgets: WIDGETS, userSection: s.id === 'appearance', onChange: preview, onDiscard: undoPreview, onSaved: applySaved });
+        host.querySelector('.mq-rating-prefs')?.addEventListener('change', () => {
+          MQ.ratingDisplay.save($$('[data-card-source]:checked', host).map(input => input.dataset.cardSource));
+        });
         for (const p of panels) {
           const fn = PANELS[p]; if (!fn) continue;
           const slot = MQ.el(`<div class="st-panel" data-panel="${p}"></div>`);

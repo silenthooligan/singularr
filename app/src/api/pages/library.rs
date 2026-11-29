@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 /// The movie table's columns, in the order of `web/data/library-movies.json`. `media` is what
 /// the title's files are ([`labels::media_profiles`]): each set of names with its count of files.
-pub const MOVIE_COLUMNS: [&str; 32] = [
+pub const MOVIE_COLUMNS: [&str; 33] = [
     "id",
     "title",
     "year",
@@ -49,11 +49,12 @@ pub const MOVIE_COLUMNS: [&str; 32] = [
     "plays",
     "rt",
     "media",
+    "ratingSources",
 ];
 
 /// The show table's columns, in the order of `web/data/library-shows.json`. `media` is what the
 /// show's episode files are, as on the movie table.
-pub const SHOW_COLUMNS: [&str; 21] = [
+pub const SHOW_COLUMNS: [&str; 22] = [
     "id",
     "title",
     "year",
@@ -75,6 +76,7 @@ pub const SHOW_COLUMNS: [&str; 21] = [
     "state",
     "plays",
     "media",
+    "ratingSources",
 ];
 
 fn day(at: Option<DateTime<Utc>>) -> Option<NaiveDate> {
@@ -209,11 +211,25 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
         TitleKind::Movie => MOVIE_COLUMNS.as_slice(),
         TitleKind::Show => SHOW_COLUMNS.as_slice(),
     };
+    let keys: Vec<_> = tmdb
+        .iter()
+        .map(|id| (kind.as_str().to_string(), *id))
+        .collect();
+    let sources = crate::requests::store::face_ratings(pool, &keys).await?;
     let rows = titles
         .iter()
-        .map(|r| match kind {
-            TitleKind::Movie => movie_row(r, motion(r), is_requested(r), policy),
-            TitleKind::Show => show_row(r, motion(r), is_requested(r), now),
+        .map(|r| {
+            let mut row = match kind {
+                TitleKind::Movie => movie_row(r, motion(r), is_requested(r), policy),
+                TitleKind::Show => show_row(r, motion(r), is_requested(r), now),
+            };
+            let readings = r
+                .tmdb_id
+                .and_then(|id| sources.get(&(kind.as_str().to_string(), id)))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            row.push(json!(readings));
+            row
         })
         .collect();
     Ok(LibraryTable {

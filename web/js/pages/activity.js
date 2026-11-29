@@ -89,7 +89,7 @@
       { key: 'score', label: 'Score', type: 'num', optional: true },
       { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
       { key: 'added', label: 'Added', type: 'rel', cls: 'hide-md c-dim' },
-      { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', render: more },
+      { key: 'actions', label: '', sort: false, always: true, m: 'sub', td: 'c-actions', render: more },
     ].filter(Boolean);
   }
   function queueDrawer(q) {
@@ -169,7 +169,7 @@
       { key: 'want', label: 'Cutoff', value: r => fmt.quality(r.want) },
       { key: 'profile', label: 'Quality profile', cls: 'hide-lg c-dim' },
       { key: 'lastSearch', label: 'Last search', type: 'rel', cls: 'hide-md c-dim' },
-      { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', render: r => (notOut(r) ? '' : r.title?.id ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-wsearch="${r.id}"` }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })) },
+      { key: 'actions', label: '', sort: false, always: true, m: 'sub', td: 'c-actions', render: r => (notOut(r) ? '' : r.title?.id ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-wsearch="${r.id}"` }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })) },
     ].filter(Boolean);
   }
   /* A wanted title with a release or air date still ahead: there is nothing to search for yet. */
