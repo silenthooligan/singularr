@@ -8,7 +8,7 @@
 //! start when the full process's secrets are present). It reaches TMDB and plex.tv only
 //! (`Allowlist::for_requests_face`).
 //!
-//! People sign in with Plex (`plex`), and only with a Plex account plexseerr knows. A request
+//! People sign in with Plex (`plex`) using an account admitted by the owner or through Seerr. A request
 //! is an intent: a row in `request_intents`, which the full process picks up
 //! (`requests::intents`). In R1 nothing reaches Seerr.
 //!

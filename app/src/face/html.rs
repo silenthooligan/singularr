@@ -143,10 +143,23 @@ pub fn signin(message: Option<&str>) -> String {
         "Sign in",
         &format!(
             r#"<h1>Sign in</h1>
-<p>Ask for movies and shows for the Plex server. Sign in with the Plex account the server is shared with.</p>
+<p>Sign in with your Plex account to request movies and shows from this library.</p>
 {note}
 <form method="post" action="/signin"><button class="rq-button" type="submit">Sign in with Plex</button></form>
 <p class="rq-facts">Plex opens to confirm it is you, then sends you back here. Singularr keeps your Plex name and id, never your Plex password or token.</p>"#
+        ),
+    )
+}
+
+/// Plex has verified this person. The owner can use their numeric account ID to admit them.
+pub fn admission_required(plex_account_id: i64) -> String {
+    public_page(
+        "Viewer access needed",
+        &format!(
+            r#"<h1>Viewer access needed</h1>
+<p>Send your Plex account ID to the library owner so they can give you access to Requests.</p>
+<p>Your Plex account ID <strong>{plex_account_id}</strong></p>
+<form method="post" action="/signin"><button class="rq-button" type="submit">Sign in again</button></form>"#,
         ),
     )
 }
@@ -938,7 +951,7 @@ mod tests {
             plex_account_id: 7,
             display_name: "<b>Friend</b>".to_string(),
             site: "plex".to_string(),
-            seerr_user_id: 7,
+            seerr_user_id: Some(7),
             expires_at: Utc::now(),
             is_owner: owner,
         }

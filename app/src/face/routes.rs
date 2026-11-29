@@ -1152,7 +1152,7 @@ async fn signin_start(
 }
 
 /// Plex sends the browser back here. The PIN is checked; once approved, the account is named,
-/// the Plex token is dropped, and a session starts for an account plexseerr knows.
+/// the Plex token is dropped, and a session starts for an admitted viewer.
 async fn signin_back(
     State(state): State<FaceState>,
     headers: HeaderMap,
@@ -1216,12 +1216,7 @@ async fn signin_back(
             "a sign-in by a Plex account the request site does not know was refused"
         );
         return with_cookies(
-            html_response(
-                StatusCode::FORBIDDEN,
-                html::signin(Some(
-                    "This Plex account has no access. The server must be shared with it.",
-                )),
-            ),
+            html_response(StatusCode::FORBIDDEN, html::admission_required(account.id)),
             &[clear_pin],
         );
     };
@@ -1235,6 +1230,13 @@ async fn signin_back(
     )
     .await
     {
+        // Admission can change between the lookup and the database's final check.
+        if e.as_database_error().and_then(|db| db.code()).as_deref() == Some("28000") {
+            return with_cookies(
+                html_response(StatusCode::FORBIDDEN, html::admission_required(account.id)),
+                &[clear_pin],
+            );
+        }
         return failed(e, "a session could not be started");
     }
     tracing::info!(plex_account = known.plex_account_id, "signed in");

@@ -32,6 +32,8 @@ pub mod pages;
 #[cfg(feature = "ssr")]
 pub mod panels;
 #[cfg(feature = "ssr")]
+pub mod portal_viewers;
+#[cfg(feature = "ssr")]
 pub mod processing;
 #[cfg(feature = "ssr")]
 pub mod processing_flows;
