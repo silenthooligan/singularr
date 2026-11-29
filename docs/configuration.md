@@ -36,7 +36,11 @@ Open **Setup → Management** or **Settings → General → Library management**
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. The Connected path lists Prowlarr as configuration only. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
-For viewer requests, this build admits Plex accounts previously synced through Seerr. A fresh native install can use the owner workspace. Independent viewer access and automatic fulfillment are planned.
+Viewer sign-in currently uses Plex accounts synced through Seerr. Fresh Native installations can use the owner workspace. Independent viewer admission is tracked in [Plex viewer access](https://github.com/silenthooligan/singularr/issues/67).
+
+A viewer can choose an individual episode from its season page and track it in **My Requests**. With a connected Sonarr, open **Requests → Shows**, review the episode, and select a completed download. Sonarr needs import permission and a matching TVDB episode identifier. Singularr checks the file, its source download and its native episode identity before reporting the import. **Check Plex availability** verifies the episode in the connected library, including when the server uses a different episode order. Owners can use the same Plex check for media they already hold.
+
+For the equivalent API flow, read `GET /api/v1/requests/intents?scope=episode`, then `GET /api/v1/requests/intents/{id}/episode`. The detail returns the current state and permitted actions. Post to its `/approve`, `/import` or `/verify` endpoint. Send the selected candidate’s `downloadId` and `selection` to import. A changed offer returns HTTP 409 and requires the owner to review the new choice.
 
 A management service with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
 

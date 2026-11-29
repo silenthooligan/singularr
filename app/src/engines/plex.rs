@@ -1213,6 +1213,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_unidentifiable_show_keeps_a_missing_show_inconclusive() {
+        use serde_json::json;
+        let identity = EpisodeIdentity {
+            tmdb_id: 42,
+            season: 1,
+            episode: 1,
+            tmdb_episode_id: Some(81001),
+            tvdb_episode_id: None,
+        };
+        for (guids, expected) in [
+            (json!([{"id":"tmdb://43"}]), Some(false)),
+            (json!([]), None),
+            (json!([{"id":"tvdb://42"}]), None),
+            (json!([{"id":"tmdb://0"}]), None),
+            (json!([{"id":"tmdb://42"},{"id":"tmdb://43"}]), None),
+        ] {
+            let recorded = Recorded::new();
+            for (path, body) in [
+                (
+                    "/library/sections",
+                    json!({"Directory":[{"key":"2","type":"show"}]}),
+                ),
+                (
+                    "/library/sections/2/all",
+                    json!({"Metadata":[{"type":"show","ratingKey":"90","Guid":guids}]}),
+                ),
+            ] {
+                recorded.answer(
+                    Method::Get,
+                    path,
+                    200,
+                    &json!({"MediaContainer":body}).to_string(),
+                );
+            }
+            let held = plex(recorded.clone()).holds_episode(identity).await;
+            assert_eq!(held.ok(), expected);
+            assert_eq!(recorded.urls_seen().len(), 2);
+        }
+    }
+
     /// The adapter over recorded answers, held to the calls it declares.
     fn plex(recorded: Arc<Recorded>) -> Plex {
         let mut allow = Allowlist::default();

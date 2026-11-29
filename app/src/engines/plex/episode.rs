@@ -28,6 +28,14 @@ fn native_order(item: &Value) -> Option<(i64, i64)> {
     (season >= 0 && episode > 0).then_some((season, episode))
 }
 
+fn show_guid(item: &Value, expected: i64) -> Option<bool> {
+    let mut ids = list(item, "Guid")
+        .iter()
+        .filter_map(|g| g["id"].as_str()?.strip_prefix("tmdb://"));
+    let first: i64 = ids.next()?.parse().ok()?;
+    (first > 0 && ids.all(|id| id.parse::<i64>().ok() == Some(first))).then_some(first == expected)
+}
+
 /// None means the checked metadata contains no comparable episode GUID. Matching one
 /// provider cannot outweigh a contradictory ID from another known provider.
 fn episode_guids(item: &Value, expected: EpisodeIdentity) -> Option<bool> {
@@ -112,8 +120,9 @@ impl Plex {
             ..
         } = identity;
         let libraries = self.get("sections", "/library/sections").await?;
-        let guid = format!("tmdb://{tmdb}");
         let mut incomplete = false;
+        let mut unidentified_show = false;
+        let mut matched_show = false;
         for library in rows(self, &libraries, "Directory")?
             .iter()
             .filter(|s| s["type"] == "show")
@@ -124,17 +133,21 @@ impl Plex {
             let path = format!("/library/sections/{library}/all?includeGuids=1&type={TYPE_SHOW}");
             let shows = self
                 .matching_metadata(&path, |item| {
-                    let mut ids = list(item, "Guid")
-                        .iter()
-                        .filter_map(|g| g["id"].as_str())
-                        .filter(|s| s.starts_with("tmdb://"));
-                    (item["type"] == "show"
-                        && ids.next() == Some(guid.as_str())
-                        && ids.all(|id| id == guid))
-                    .then_some(())
+                    if item["type"] != "show" {
+                        return None;
+                    }
+                    match show_guid(item, tmdb) {
+                        Some(false) => None,
+                        comparable => Some(comparable.is_some()),
+                    }
                 })
                 .await?;
-            for show in shows.into_keys() {
+            for (show, identified) in shows {
+                if !identified {
+                    unidentified_show = true;
+                    continue;
+                }
+                matched_show = true;
                 let path = format!("/library/metadata/{show}/allLeaves?includeGuids=1");
                 let requested_order = Some((i64::from(season), i64::from(episode)));
                 let episodes = self
@@ -226,7 +239,7 @@ impl Plex {
                 }
             }
         }
-        if incomplete {
+        if incomplete || (unidentified_show && !matched_show) {
             Err(self.incomplete())
         } else {
             Ok(false)
