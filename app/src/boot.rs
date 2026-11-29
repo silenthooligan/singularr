@@ -196,6 +196,9 @@ async fn serve_owner() -> Result<(), String> {
                 async move { handle.render() }
             }),
         )
+        // These routes live on the stable listener. Workspace routes record their own
+        // matched route pattern inside the current generation.
+        .route_layer(prometheus_layer.clone())
         .fallback(move |req: axum::extract::Request| {
             let front = front.clone();
             async move {
