@@ -65,7 +65,13 @@ def manager(path, query):
             "data": {"fileId": "81", "droppedPath": str(SOURCE)}}]}
     if path.startswith("/api/v3/history") or path == "/api/v3/wanted/missing":
         return {"page": 1, "pageSize": 100, "totalRecords": 0, "records": []}
-    if path in ("/api/v3/qualityprofile", "/api/v3/rootfolder", "/api/v3/calendar", "/api/v3/customformat", "/api/v3/tag"):
+    if path == "/api/v3/rootfolder":
+        return [{"id": 1, "path": "/library", "accessible": True, "freeSpace": 536870912}]
+    if path == "/api/v3/remotepathmapping":
+        if VIEWER_SEASON == 0:
+            return [{"id": 1, "host": "fixture-downloader", "remotePath": "/completed/series", "localPath": "/downloads"}]
+        return []
+    if path in ("/api/v3/qualityprofile", "/api/v3/calendar", "/api/v3/customformat", "/api/v3/tag"):
         return []
     return None
 

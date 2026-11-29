@@ -108,6 +108,7 @@
         <h4>Progress</h4>
         <div class="mq-stack">${raw(String(MQ.progress(q.progress, TONE[st])).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}
         ${MQ.kv([['Downloaded', `${fmt.size(q.done ?? (q.size * q.progress) / 100)} of ${fmt.size(q.size)}`], ['Speed', q.speed ? fmt.speed(q.speed) : ''], ['Time left', fmt.eta(q.eta)], ['Peers', q.seeds != null ? `${q.seeds} seeds, ${q.peers ?? 0} peers` : ''], ['Added', fmt.datetime(q.added)]])}</div>
+        ${MQ.storageCheck.available() && Number.isSafeInteger(q.size) && q.size > 0 ? html`<a class="mq-link" data-storage-size href="${MQ.to('activity', null, {tab:'storage', requiredBytes:q.size})}">Check storage for this download</a>` : ''}
         <h4>Release</h4>
         <code class="mq-code mq-code--wrap">${q.release}</code>
         <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(q)], ['Video', [q.codec, q.hdr].filter(Boolean).join(', ')], ['Release group', q.group], ['Indexer', q.indexer], ['Download client', q.client], ['Manager', q.manager], ['Quality profile', q.profile]])}</div>
@@ -117,6 +118,7 @@
       onClose: MQ.table.unmark,
     });
     d.el.addEventListener('click', e => {
+      if (e.target.closest('[data-storage-size]')) { d.close(); return; }
       if (e.target.closest('[data-qimport]')) { importAnyway(q, d); return; }
       const rm = e.target.closest('[data-qremove]'); if (rm) removeDownload(q, rm.dataset.qremove === '1', d);
     });
@@ -371,6 +373,15 @@
         const set = SETS[tab];
         const kind = MQ.hash.get('kind', 'all');
         showEpisodes(tab, kind);
+        const storage = tab === 'storage';
+        $('#q', root).parentElement.hidden = storage;
+        $('#kind', root).hidden = storage;
+        if (storage) {
+          draw.tables = null; draw.pick = null; draw.kind = kind;
+          view.onclick = null;
+          if (!$('.sc-panel', view)) MQ.storageCheck.mount(view, Number(MQ.hash.get('requiredBytes')));
+          return;
+        }
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
         if (set.part && set.state !== 'ready') {
           draw.tables = null; draw.pick = null; draw.kind = kind;
@@ -483,6 +494,7 @@
         { id: 'queue', label: 'Queue', count: live ? wsc.queue ?? null : data.queue.filter(q => !done(q)).length, tone: (live ? wsc.attention : data.queue.some(q => q.attention)) ? 'bad' : '' },
         { id: 'history', label: 'History' },
         { id: 'wanted', label: 'Wanted', count: live ? null : data.wanted.filter(w => !notOut(w)).length },
+        MQ.storageCheck.available() && { id: 'storage', label: 'Storage' },
         proc && { id: 'processing', label: 'Processing', count: proc.counts?.open || 0, tone: proc.counts?.stuck ? 'warn' : '' },
       ].filter(Boolean), tab => { if (draw.tab) MQ.hash.set({ state: null }); draw.tab = tab; draw(tab); });
       /* After the shown tab's part, the others are read in turn: a later tab then opens at once, and Wanted shows its count. */

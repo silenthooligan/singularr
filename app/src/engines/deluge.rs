@@ -1,9 +1,8 @@
 //! The Deluge adapter (the Web UI's JSON-RPC), read-only, behind [`DownloadClient`].
 //!
-//! Every call is a `POST /json` with a method in its body. Two are sent: `auth.login` with the
-//! web password (its answer sets a session cookie) and `web.update_ui` with the fields read.
-//! Both only read. Every other method on the same path, and every GET, is refused on the way
-//! out ([`calls`]).
+//! The adapter signs in to the Web UI, reads the torrent list and reads the three settings
+//! that describe the completed download destination. When downloads stay at the default
+//! location it can also read that location's free bytes.
 //!
 //! The web interface answers for the daemon it is connected to. An answer without that
 //! daemon's torrent list is an error: no daemon is connected, or the daemon's listing failed.
@@ -31,6 +30,9 @@ pub const KIND: &str = "deluge";
 pub const JSON_PATH: &str = "/json";
 pub const LOGIN: &str = "auth.login";
 pub const UPDATE_UI: &str = "web.update_ui";
+const CONFIG_VALUES: &str = "core.get_config_values";
+const DEFAULT_FREE: &str = "core.get_free_space";
+const FOLDER_KEYS: &[&str] = &["download_location", "move_completed", "move_completed_path"];
 
 /// What Singularr can do to Deluge beyond reading it: nothing.
 pub const ACTIONS: &[Action] = &[];
@@ -63,15 +65,29 @@ const KEYS: &[&str] = &[
     "is_finished",
 ];
 
-/// The calls Deluge is sent: its JSON-RPC with `auth.login` or `web.update_ui`. Both only
-/// read. Adding, removing, moving or reconfiguring through the same path is refused. No GET
-/// passes.
+/// The Web UI reads and storage RPCs accepted by the outbound policy.
 pub fn calls() -> Calls {
     Calls::default()
         .read_with(
             Method::Post,
             JSON_PATH,
             BodyRule::new().one_of("/method", &[LOGIN, UPDATE_UI]),
+        )
+        .read_with(
+            Method::Post,
+            JSON_PATH,
+            BodyRule::new()
+                .one_of("/method", &[CONFIG_VALUES])
+                .equals("/params", json!([FOLDER_KEYS]))
+                .only("", &["method", "params", "id"]),
+        )
+        .read_with(
+            Method::Post,
+            JSON_PATH,
+            BodyRule::new()
+                .one_of("/method", &[DEFAULT_FREE])
+                .equals("/params", json!([]))
+                .only("", &["method", "params", "id"]),
         )
         .no_get()
 }
@@ -270,9 +286,31 @@ impl Deluge {
             .ok_or_else(|| self.login_error("it signed in without a session cookie"))
     }
 
-    async fn update_ui(&self, cookie: &str) -> Result<Answer, EngineError> {
-        let (_, answer) = self.rpc(UPDATE_UI, json!([KEYS, {}]), Some(cookie)).await?;
-        Ok(answer)
+    async fn authenticated(&self, method: &str, params: Value) -> Result<Value, EngineError> {
+        let mut session = self.session.lock().await;
+        let cookie = match session.clone() {
+            Some(cookie) => cookie,
+            None => {
+                let fresh = self.login().await?;
+                *session = Some(fresh.clone());
+                fresh
+            }
+        };
+        let mut answer = self.rpc(method, params.clone(), Some(&cookie)).await?.1;
+        if answer
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code == NOT_AUTHENTICATED)
+        {
+            // The session ended. Sign in once more and ask again.
+            let fresh = self.login().await?;
+            *session = Some(fresh.clone());
+            answer = self.rpc(method, params, Some(&fresh)).await?.1;
+        }
+        if let Some(e) = answer.error {
+            return Err(self.decode_error(format!("its answer is an error: {}", e.message)));
+        }
+        Ok(answer.result.unwrap_or(Value::Null))
     }
 }
 
@@ -290,32 +328,41 @@ impl DownloadClient for Deluge {
         Protocol::Torrent
     }
 
-    async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
-        let mut session = self.session.lock().await;
-        let cookie = match session.clone() {
-            Some(cookie) => cookie,
-            None => {
-                let fresh = self.login().await?;
-                *session = Some(fresh.clone());
-                fresh
-            }
+    async fn download_folder(&self) -> Result<super::ReportedFolder, EngineError> {
+        let config = self
+            .authenticated(CONFIG_VALUES, json!([FOLDER_KEYS]))
+            .await?;
+        let default_location = config["download_location"].as_str();
+        let path = match config["move_completed"].as_bool() {
+            Some(true) => config["move_completed_path"].as_str(),
+            Some(false) => default_location,
+            None => None,
         };
-        let mut answer = self.update_ui(&cookie).await?;
-        if answer
-            .error
-            .as_ref()
-            .is_some_and(|e| e.code == NOT_AUTHENTICATED)
-        {
-            // The session ended. Sign in once more and ask again.
-            let fresh = self.login().await?;
-            *session = Some(fresh.clone());
-            answer = self.update_ui(&fresh).await?;
-        }
-        if let Some(e) = answer.error {
-            return Err(self.decode_error(format!("its answer is an error: {}", e.message)));
-        }
-        let result: UiResult = serde_json::from_value(answer.result.unwrap_or(Value::Null))
-            .map_err(|e| self.decode_error(e.to_string()))?;
+        // The zero-argument RPC reports space at download_location. A different move destination
+        // cannot inherit that capacity; the outbound policy forbids arbitrary filesystem paths.
+        let available_bytes = if path.is_some_and(|p| !p.is_empty()) && path == default_location {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.authenticated(DEFAULT_FREE, json!([])),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|v| v.as_u64())
+        } else {
+            None
+        };
+        Ok(super::ReportedFolder {
+            path: path.map(str::to_owned),
+            available_bytes,
+            accessible: None,
+        })
+    }
+
+    async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
+        let data = self.authenticated(UPDATE_UI, json!([KEYS, {}])).await?;
+        let result: UiResult =
+            serde_json::from_value(data).map_err(|e| self.decode_error(e.to_string()))?;
         if !result.connected {
             return Err(self.decode_error(
                 "its web interface is not connected to a Deluge daemon".to_string(),
@@ -377,6 +424,48 @@ mod tests {
             &fixture("login.json"),
             &[("set-cookie", COOKIE)],
         );
+    }
+
+    #[tokio::test]
+    async fn moved_downloads_do_not_inherit_the_incomplete_folders_capacity() {
+        for (moved, destination, path, bytes, calls) in [
+            (true, "/complete", "/complete", None, 2),
+            (true, "/incoming", "/incoming", Some(1024), 3),
+            (false, "/complete", "/incoming", Some(1024), 3),
+        ] {
+            let records = Recorded::new();
+            login(&records);
+            let answer = json!({"result":{"download_location":"/incoming","move_completed":moved,"move_completed_path":destination},"error":null,"id":1});
+            records.answer_body(
+                Method::Post,
+                JSON_PATH,
+                CONFIG_VALUES,
+                200,
+                &answer.to_string(),
+            );
+            records.answer_body(
+                Method::Post,
+                JSON_PATH,
+                DEFAULT_FREE,
+                200,
+                r#"{"result":1024,"error":null,"id":1}"#,
+            );
+            let facts = client(records.clone()).download_folder().await.unwrap();
+            assert_eq!(facts.path.as_deref(), Some(path));
+            assert_eq!(facts.available_bytes, bytes);
+            assert_eq!(records.seen.lock().unwrap().len(), calls);
+        }
+        for (method, params) in [
+            (CONFIG_VALUES, json!([["proxy"]])),
+            (DEFAULT_FREE, json!(["/unrelated"])),
+        ] {
+            let body = Body::Json(json!({"method":method, "params":params, "id":1}).to_string());
+            assert!(
+                allow()
+                    .check_call(Method::Post, &format!("{BASE}{JSON_PATH}"), &body)
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -537,10 +626,9 @@ mod tests {
         }
     }
 
-    /// The sign-in and the listing pass. Every other method on the path is refused. So is every
-    /// GET.
+    /// Sign-in and listing preserve existing session behavior.
     #[test]
-    fn the_json_rpc_passes_with_its_two_reads_alone() {
+    fn the_json_rpc_refuses_changes_and_batches() {
         let a = allow();
         let url = format!("{BASE}{JSON_PATH}");
         let body =

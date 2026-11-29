@@ -57,4 +57,6 @@ pub mod setup;
 pub mod state;
 #[cfg(feature = "ssr")]
 pub mod stats;
+#[cfg(feature = "ssr")]
+pub mod storage;
 pub mod worker;

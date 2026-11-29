@@ -150,6 +150,12 @@ def exercise():
     _, identity = request("workspace", "GET", "/api/v1/whoami", 200, key_headers)
     assert json.loads(identity)["kind"] == "key"
     request("workspace", "GET", "/api/v1" + VIEWERS, 403, key_headers)
+    storage_path = "/api/v1/storage/preflight"
+    request("workspace", "GET", storage_path, 200, key_headers)
+    for area, expected in [("library", 200), ("processing", 403)]:
+        scoped = owner("/keys", "POST", {"name": "Storage " + area,
+                       "grants": [{"area": area, "actions": {}}]}, expected=201)["secret"]
+        request("workspace", "GET", storage_path, expected, {"Authorization": "Bearer " + scoped})
     request("workspace", "PUT", f"/api/v1{VIEWERS}/{alice}", 403, key_headers, '{"allowed":true}')
     assert owner(VIEWERS) == []
 
@@ -160,6 +166,7 @@ def exercise():
     _, home = request("portal", "GET", "/", 200, {"Cookie": first})
     assert 'role="search"' in home and "Find a movie or show by its title" in home
     request("portal", "GET", "/api/v1" + VIEWERS, 404, {"Cookie": first})
+    request("portal", "GET", "/api/v1/storage/preflight", 404, {"Cookie": first})
     form = urlencode({"seasons": 1, "episode": 1, "episode_id": 81})
     write_headers = {"Cookie": first, "Origin": PORTAL_ORIGIN, "Content-Type": "application/x-www-form-urlencoded"}
     _, picker = request("portal", "GET", "/show/42/season/1", 200, {"Cookie": first})

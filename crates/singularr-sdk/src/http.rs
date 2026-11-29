@@ -806,6 +806,8 @@ impl QueryRule {
 pub struct GetCall {
     pub path: String,
     pub query: Option<QueryRule>,
+    /// Additional mandatory query values on a read with multiple fixed selectors.
+    pub required: Vec<QueryRule>,
     /// The keys the query may name beside the rule's own. `None`: any key.
     pub others: Option<Vec<String>>,
 }
@@ -814,9 +816,11 @@ impl GetCall {
     /// The query holds what the rule says, and no key but the rule's own and `others`.
     fn allows(&self, url: &Url) -> bool {
         self.query.as_ref().is_none_or(|q| q.allows(url))
+            && self.required.iter().all(|q| q.allows(url))
             && self.others.as_ref().is_none_or(|others| {
                 url.query_pairs().all(|(key, _)| {
                     self.query.as_ref().is_some_and(|q| key == q.key.as_str())
+                        || self.required.iter().any(|q| key == q.key.as_str())
                         || others.iter().any(|o| *o == key)
                 })
             })
@@ -902,6 +906,7 @@ impl Calls {
         self.gets.push(GetCall {
             path: path.to_string(),
             query: Some(QueryRule::listed(key, values)),
+            required: Vec::new(),
             others: None,
         });
         self
@@ -915,6 +920,7 @@ impl Calls {
         self.gets.push(GetCall {
             path: path.to_string(),
             query: None,
+            required: Vec::new(),
             others: None,
         });
         self
@@ -928,7 +934,22 @@ impl Calls {
         self.gets.push(GetCall {
             path: path.to_string(),
             query: Some(QueryRule::listed(key, values)),
+            required: Vec::new(),
             others: Some(others.iter().map(|o| o.to_string()).collect()),
+        });
+        self
+    }
+
+    /// One read with fixed selectors. Omitting, duplicating or changing any selector refuses it.
+    pub fn get_exact(mut self, path: &str, selectors: &[(&str, &str)], others: &[&str]) -> Calls {
+        self.gets.push(GetCall {
+            path: path.to_string(),
+            query: None,
+            required: selectors
+                .iter()
+                .map(|(key, value)| QueryRule::listed(key, &[*value]))
+                .collect(),
+            others: Some(others.iter().map(|key| key.to_string()).collect()),
         });
         self
     }

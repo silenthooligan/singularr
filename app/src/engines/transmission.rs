@@ -1,8 +1,7 @@
 //! The Transmission adapter (its RPC), read-only, behind [`DownloadClient`].
 //!
-//! One call: `POST /transmission/rpc` with the method `torrent-get` and the fields it reads. The
-//! RPC takes every method on that one path. The call passes the way out only with that method
-//! in its body ([`calls`]). No GET passes.
+//! The adapter lists torrents and reads the default download directory and its free space.
+//! Its RPC accepts POSTs with specific method names and storage fields ([`calls`]).
 //!
 //! Transmission guards its RPC with a session id. A call without the right one is answered 409
 //! with the id in `X-Transmission-Session-Id`. The call is then sent again with it. A user name
@@ -31,6 +30,8 @@ pub const RPC_PATH: &str = "/transmission/rpc";
 pub const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 /// The one method sent.
 pub const TORRENT_GET: &str = "torrent-get";
+const SESSION_GET: &str = "session-get";
+const STORAGE_FIELDS: &[&str] = &["download-dir", "download-dir-free-space"];
 
 /// What Singularr can do to Transmission beyond reading it: nothing.
 pub const ACTIONS: &[Action] = &[];
@@ -61,16 +62,22 @@ const FIELDS: &[&str] = &[
     "trackers",
 ];
 
-/// The calls Transmission is sent: its RPC with `torrent-get`. It only reads. Every other
-/// method on the same path (adding, removing, moving a torrent, changing the session) is
-/// refused on the way out. No GET passes: Transmission 3.00 runs a query string on the RPC
-/// path as a call.
+/// The torrent listing and the restricted session storage query share the RPC endpoint.
 pub fn calls() -> Calls {
     Calls::default()
         .read_with(
             Method::Post,
             RPC_PATH,
             BodyRule::new().one_of("/method", &[TORRENT_GET]),
+        )
+        .read_with(
+            Method::Post,
+            RPC_PATH,
+            BodyRule::new()
+                .one_of("/method", &[SESSION_GET])
+                .only("", &["method", "arguments"])
+                .only("/arguments", &["fields"])
+                .equals("/arguments/fields", json!(STORAGE_FIELDS)),
         )
         .no_get()
 }
@@ -86,10 +93,10 @@ pub struct Transmission {
 }
 
 #[derive(Deserialize)]
-struct Answer {
+struct Answer<T> {
     #[serde(default)]
     result: String,
-    arguments: Option<Arguments>,
+    arguments: Option<T>,
 }
 
 #[derive(Deserialize)]
@@ -234,8 +241,13 @@ impl Transmission {
         format!("{}{RPC_PATH}", self.base)
     }
 
-    async fn ask(&self, session: Option<&str>) -> Result<OutResponse, EngineError> {
-        let body = json!({"method": TORRENT_GET, "arguments": {"fields": FIELDS}});
+    async fn ask(
+        &self,
+        method: &str,
+        fields: &[&str],
+        session: Option<&str>,
+    ) -> Result<OutResponse, EngineError> {
+        let body = json!({"method": method, "arguments": {"fields": fields}});
         let mut req = OutRequest::post(self.url(), Body::Json(body.to_string()));
         if let Some(id) = session {
             req = req.header(SESSION_HEADER, id);
@@ -250,6 +262,44 @@ impl Transmission {
             );
         }
         Ok(self.out.send(req).await?)
+    }
+    async fn arguments<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        fields: &[&str],
+    ) -> Result<T, EngineError> {
+        let mut session = self.session.lock().await;
+        let mut res = self.ask(method, fields, session.as_deref()).await?;
+        if res.status == 409 {
+            // No session id yet, or an old one: the answer carries the one to send.
+            *session = res.header(SESSION_HEADER).map(str::to_string);
+            if session.is_none() {
+                return Err(EngineError::Login {
+                    engine: self.id.clone(),
+                    message: "it answered 409 without a session id".to_string(),
+                });
+            }
+            res = self.ask(method, fields, session.as_deref()).await?;
+        }
+        if res.status == 401 {
+            return Err(EngineError::Login {
+                engine: self.id.clone(),
+                message: "the user name or password is wrong".to_string(),
+            });
+        }
+        expect_ok(&self.url(), &res)?;
+        let decode = |message: String| EngineError::Decode {
+            engine: self.id.clone(),
+            what: method,
+            message,
+        };
+        let answer: Answer<T> = res.json().map_err(|e| decode(e.to_string()))?;
+        if answer.result != "success" {
+            return Err(decode(format!("its answer says `{}`", answer.result)));
+        }
+        answer
+            .arguments
+            .ok_or_else(|| decode("its answer has no arguments".to_string()))
     }
 }
 
@@ -267,39 +317,27 @@ impl DownloadClient for Transmission {
         Protocol::Torrent
     }
 
+    async fn download_folder(&self) -> Result<super::ReportedFolder, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct Storage {
+            download_dir: Option<String>,
+            download_dir_free_space: Option<i64>,
+        }
+        let storage: Storage = self.arguments(SESSION_GET, STORAGE_FIELDS).await?;
+        Ok(super::ReportedFolder {
+            path: storage.download_dir,
+            accessible: None,
+            available_bytes: storage
+                .download_dir_free_space
+                .and_then(|n| n.try_into().ok()),
+        })
+    }
+
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
-        let mut session = self.session.lock().await;
-        let mut res = self.ask(session.as_deref()).await?;
-        if res.status == 409 {
-            // No session id yet, or an old one: the answer carries the one to send.
-            *session = res.header(SESSION_HEADER).map(str::to_string);
-            if session.is_none() {
-                return Err(EngineError::Login {
-                    engine: self.id.clone(),
-                    message: "it answered 409 without a session id".to_string(),
-                });
-            }
-            res = self.ask(session.as_deref()).await?;
-        }
-        if res.status == 401 {
-            return Err(EngineError::Login {
-                engine: self.id.clone(),
-                message: "the user name or password is wrong".to_string(),
-            });
-        }
-        expect_ok(&self.url(), &res)?;
-        let decode = |message: String| EngineError::Decode {
-            engine: self.id.clone(),
-            what: "torrents",
-            message,
-        };
-        let answer: Answer = res.json().map_err(|e| decode(e.to_string()))?;
-        if answer.result != "success" {
-            return Err(decode(format!("its answer says `{}`", answer.result)));
-        }
-        let torrents = answer
-            .arguments
-            .ok_or_else(|| decode("its answer has no arguments".to_string()))?
+        let torrents = self
+            .arguments::<Arguments>(TORRENT_GET, FIELDS)
+            .await?
             .torrents;
         Ok(torrents.into_iter().map(download).collect())
     }
@@ -364,6 +402,28 @@ mod tests {
                     body: b"<h1>409: Conflict</h1>".to_vec(),
                 }
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_only_the_destination_session_fields() {
+        let records = Recorded::new();
+        records.answer_body(Method::Post, RPC_PATH, SESSION_GET, 200, r#"{"result":"success","arguments":{"download-dir":"/finished","download-dir-free-space":4321}}"#);
+        let result = client(records, false).download_folder().await.unwrap();
+        assert_eq!(result.path.as_deref(), Some("/finished"));
+        assert_eq!(result.available_bytes, Some(4321));
+        for fields in [
+            json!([]),
+            json!(["rpc-username"]),
+            json!(["download-dir", "rpc-username"]),
+        ] {
+            let body =
+                Body::Json(json!({"method":SESSION_GET,"arguments":{"fields":fields}}).to_string());
+            assert!(
+                allow()
+                    .check_call(Method::Post, &format!("{BASE}{RPC_PATH}"), &body)
+                    .is_err()
+            );
         }
     }
 
@@ -514,10 +574,9 @@ mod tests {
         assert_eq!(state_word(9), "unknown");
     }
 
-    /// Only `torrent-get` passes: the same path with another method is refused, as is any
-    /// other path and every GET.
+    /// The RPC accepts listing calls and refuses changes.
     #[test]
-    fn the_rpc_passes_with_torrent_get_alone() {
+    fn the_rpc_refuses_unlisted_calls() {
         let a = allow();
         let rpc = format!("{BASE}{RPC_PATH}");
         let body =

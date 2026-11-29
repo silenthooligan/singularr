@@ -300,6 +300,18 @@ impl Nzbget {
     }
 }
 
+fn nzb_free_bytes(status: &Value) -> Option<u64> {
+    let hi = status["FreeDiskSpaceHi"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())?;
+    let lo = status["FreeDiskSpaceLo"].as_i64()?;
+    // Some RPC implementations serialize the low word as a signed 32-bit integer.
+    let lo = u32::try_from(lo)
+        .ok()
+        .or_else(|| i32::try_from(lo).ok().map(|n| n as u32))?;
+    Some((u64::from(hi) << 32) | u64::from(lo))
+}
+
 #[async_trait]
 impl DownloadClient for Nzbget {
     fn id(&self) -> &str {
@@ -312,6 +324,17 @@ impl DownloadClient for Nzbget {
 
     fn protocol(&self) -> Protocol {
         Protocol::Usenet
+    }
+
+    async fn download_folder(&self) -> Result<super::ReportedFolder, EngineError> {
+        // Status reports space on DestDir. Reading the entire configuration for its name
+        // would also retrieve unrelated credentials.
+        let status = self.call("status", json!([])).await?;
+        let available_bytes = nzb_free_bytes(&status);
+        Ok(super::ReportedFolder {
+            available_bytes,
+            ..Default::default()
+        })
     }
 
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
@@ -391,6 +414,23 @@ mod tests {
             );
         }
         recorded
+    }
+
+    #[tokio::test]
+    async fn status_provides_destinations_free_bytes_without_reading_configuration() {
+        let records = recorded();
+        let result = client(records.clone()).download_folder().await.unwrap();
+        assert_eq!(result.path, None);
+        assert_eq!(result.available_bytes, Some((7_u64 << 32) + 1_937_899_520));
+        assert_eq!(records.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            nzb_free_bytes(&json!({"FreeDiskSpaceHi":0,"FreeDiskSpaceLo":-1})),
+            Some(u64::from(u32::MAX))
+        );
+        assert_eq!(
+            nzb_free_bytes(&json!({"FreeDiskSpaceHi":-1,"FreeDiskSpaceLo":-1})),
+            None
+        );
     }
 
     #[tokio::test]

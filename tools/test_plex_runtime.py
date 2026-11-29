@@ -87,6 +87,24 @@ def exercise(phase):
 
     state = eventually("the owner connection API", connection)
     if phase == "ready":
+        for query in ("requiredBytes=0", "requiredBytes=-1", "path=/unassigned"):
+            assert api("/storage/preflight?" + query)[0] == 400
+        status, check = api("/storage/preflight?requiredBytes=128")
+        assert status == 200 and check["managementPath"] == "native"
+        assert check["requiredBytes"] == 128
+        by_path = {r["path"]: r for r in check["rows"] if r["observer"] == "Singularr"}
+        movies = by_path["/storage-fixture-movies"]
+        assert movies["visible"] is True and movies["writable"] is True
+        assert movies["availableBytes"] >= 128 and movies["status"] == "ready"
+        readonly = by_path["/usr"]
+        assert readonly["visible"] is True and readonly["writable"] is False
+        assert readonly["status"] == "blocked" and readonly["nextAction"]
+        missing = by_path["/storage-fixture-missing"]
+        assert missing["visible"] is False and missing["availableBytes"] is None
+        status, larger = api("/storage/preflight?requiredBytes=134217728")
+        assert status == 200 and larger["requiredBytes"] == 134217728
+        movie = next(r for r in larger["rows"] if r["path"] == "/storage-fixture-movies")
+        assert movie["status"] == "blocked" and movie["nextAction"]
         return
     if phase == "save":
         assert state["source"] == "none" and state["editable"]
@@ -155,6 +173,9 @@ def run(image):
             "exec", pg, "pg_isready", "-h", "127.0.0.1", "-U", "singularr", check=False))
         docker("volume", "create", volume)
         docker("run", "-d", "--network", label, "--network-alias", "workspace", "--name", app, "--read-only",
+               "--tmpfs", "/storage-fixture-movies:size=16m,mode=0770,uid=10001,gid=10001",
+               "-e", "SINGULARR_NATIVE_MOVIE_ROOT=/storage-fixture-movies",
+               "-e", "SINGULARR_NATIVE_SHOW_ROOT=/usr", "-e", "SINGULARR_NATIVE_DOWNLOAD_ROOT=/storage-fixture-missing",
                "--tmpfs", "/tmp", "-v", volume + ":/data", "-e", f"DATABASE_URL=postgres://singularr:{password}@db/singularr",
                "-e", "SINGULARR_TRUSTED_PROXY_IPS=" + peer, "-e", "SINGULARR_EDGE_TOKEN=" + edge,
                "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_SYNC_ENABLED=true",
@@ -164,6 +185,7 @@ def run(image):
             return docker("exec", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
 
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "ready")
+        assert not docker("exec", app, "ls", "-A", "/storage-fixture-movies").strip(), "Storage checks wrote to the import folder"
         docker("stop", "--time", "20", app)
         # Seed the rows a pre-0.3 deployment leaves when the owner removes its pinned
         # Plex connection during upgrade. Keep a separate disconnected manager as a sentinel.

@@ -1,6 +1,6 @@
 //! The Radarr and Sonarr adapters (API v3): read, and act where the owner allows it.
 //!
-//! Endpoints read, all GET: `/system/status`, `/tag`, `/qualityprofile`, `/movie`,
+//! Endpoints read, all GET: `/rootfolder`, `/remotepathmapping`, `/system/status`, `/tag`, `/qualityprofile`, `/movie`,
 //! `/moviefile?movieId=` (repeated), `/series`, `/episodefile?seriesId=`, `/queue`,
 //! `/history?eventType=1`, `/parse?title=`, for naming `/config/naming` and `/customformat`,
 //! and for the pages (asked on demand, kept a short
@@ -91,6 +91,25 @@ impl ArrClient {
         what: &'static str,
         path: &str,
     ) -> Result<T, EngineError> {
+        self.get_limited(what, path, usize::MAX).await
+    }
+
+    /// A storage check needs only configuration. Bound deserialization independently of the
+    /// network transport's general cap for larger endpoints such as the movie catalog.
+    async fn storage_list<T: DeserializeOwned>(
+        &self,
+        what: &'static str,
+        path: &str,
+    ) -> Result<Vec<T>, EngineError> {
+        self.get_limited(what, path, 1024 * 1024).await
+    }
+
+    async fn get_limited<T: DeserializeOwned>(
+        &self,
+        what: &'static str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<T, EngineError> {
         let url = format!("{}/api/v3{path}", self.base);
         let res = self
             .out
@@ -100,6 +119,13 @@ impl ArrClient {
             )
             .await?;
         crate::core::outbound::expect_ok(&url, &res)?;
+        if res.body.len() > max_bytes {
+            return Err(EngineError::Decode {
+                engine: self.engine.id.clone(),
+                what,
+                message: "the response exceeds the size allowed for this check".into(),
+            });
+        }
         serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
             engine: self.engine.id.clone(),
             what,
@@ -123,6 +149,26 @@ impl ArrClient {
     async fn profiles(&self) -> Result<HashMap<i64, String>, EngineError> {
         let raw: Vec<RawProfile> = self.get("quality profiles", "/qualityprofile").await?;
         Ok(raw.into_iter().map(|p| (p.id, p.name)).collect())
+    }
+
+    /// Root folders as seen by this manager, including its own accessibility check.
+    async fn storage_roots(&self) -> Result<Vec<super::ReportedFolder>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Root {
+            path: String,
+            accessible: Option<bool>,
+            free_space: Option<i64>,
+        }
+        let roots: Vec<Root> = self.storage_list("root folders", "/rootfolder").await?;
+        Ok(roots
+            .into_iter()
+            .map(|r| super::ReportedFolder {
+                path: Some(r.path),
+                accessible: r.accessible,
+                available_bytes: r.free_space.and_then(|v| v.try_into().ok()),
+            })
+            .collect())
     }
 
     /// Every item of the queue as the manager writes it, page by page.
@@ -2022,6 +2068,16 @@ impl Radarr {
 
 #[async_trait]
 impl LibraryEngine for Radarr {
+    async fn storage_roots(&self) -> Result<Vec<super::ReportedFolder>, EngineError> {
+        self.client.storage_roots().await
+    }
+
+    async fn download_path_mappings(&self) -> Result<Vec<super::DownloadPathMapping>, EngineError> {
+        self.client
+            .storage_list("download path mappings", "/remotepathmapping")
+            .await
+    }
+
     fn engine(&self) -> &EngineRef {
         &self.client.engine
     }
@@ -2244,6 +2300,16 @@ pub struct Sonarr(pub ArrClient);
 
 #[async_trait]
 impl LibraryEngine for Sonarr {
+    async fn storage_roots(&self) -> Result<Vec<super::ReportedFolder>, EngineError> {
+        self.0.storage_roots().await
+    }
+
+    async fn download_path_mappings(&self) -> Result<Vec<super::DownloadPathMapping>, EngineError> {
+        self.0
+            .storage_list("download path mappings", "/remotepathmapping")
+            .await
+    }
+
     fn engine(&self) -> &EngineRef {
         &self.0.engine
     }
@@ -2679,6 +2745,43 @@ mod tests {
             (scores[2].score, scores[2].scale, scores[2].votes),
             (83.0, 100, None)
         );
+    }
+
+    #[tokio::test]
+    async fn storage_reads_manager_roots_and_translations_without_treating_missing_fields_as_zero()
+    {
+        let (movies, records) = radarr();
+        records.answer(Method::Get, "/api/v3/rootfolder", 200, r#"[{"path":"/movie","accessible":true,"freeSpace":0},{"path":"/offline","accessible":false},{"path":"/old","freeSpace":-1}]"#);
+        let roots = movies.storage_roots().await.unwrap();
+        assert_eq!(
+            (roots[0].accessible, roots[0].available_bytes),
+            (Some(true), Some(0))
+        );
+        assert_eq!(
+            (roots[1].accessible, roots[1].available_bytes),
+            (Some(false), None)
+        );
+        assert_eq!(
+            (roots[2].accessible, roots[2].available_bytes),
+            (None, None)
+        );
+        let (shows, records) = sonarr();
+        records.answer(
+            Method::Get,
+            "/api/v3/remotepathmapping",
+            200,
+            r#"[{"host":"client-one","remotePath":"/done","localPath":"/incoming","id":8}]"#,
+        );
+        let mappings = shows.download_path_mappings().await.unwrap();
+        assert_eq!(
+            (
+                &mappings[0].host[..],
+                &mappings[0].remote_path[..],
+                &mappings[0].local_path[..]
+            ),
+            ("client-one", "/done", "/incoming")
+        );
+        assert_eq!(records.seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

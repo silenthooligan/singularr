@@ -229,6 +229,7 @@ pub const GATES: &[Gate] = &[
         Does::Act(&["send"]),
     ),
     // Library: the folder scans, the home movies, a job or an integration's read now.
+    gate_of("get", "/storage/preflight", LIBRARY, Does::Read),
     gate_of("post", "/music/scan", LIBRARY, Does::Change("scans")),
     gate_of("post", "/home-movies/scan", LIBRARY, Does::Change("scans")),
     gate_of(

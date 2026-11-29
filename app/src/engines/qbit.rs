@@ -1,7 +1,6 @@
 //! The qBittorrent adapter (Web API v2), read-only, behind [`DownloadClient`].
 //!
-//! Two endpoints: `POST /api/v2/auth/login` (a sign-in, the one call that is not a GET) and
-//! `GET /api/v2/torrents/info`.
+//! Reads torrents, the default save path, and the free space reported in the main-data snapshot.
 
 use super::access::Action;
 use super::arr::null_as_default;
@@ -17,13 +16,19 @@ use tokio::sync::Mutex;
 pub const ENGINE_ID: &str = "qbittorrent";
 pub const LOGIN_PATH: &str = "/api/v2/auth/login";
 pub const TORRENTS_PATH: &str = "/api/v2/torrents/info";
+const SAVE_PATH: &str = "/api/v2/app/defaultSavePath";
+const MAIN_DATA: &str = "/api/v2/sync/maindata";
 
 /// What Singularr can do to qBittorrent beyond reading it: nothing.
 pub const ACTIONS: &[Action] = &[];
 
 /// The calls qBittorrent is sent beyond GET: the sign-in. It only reads.
 pub fn calls() -> Calls {
-    Calls::default().read(Method::Post, LOGIN_PATH)
+    Calls::default()
+        .read(Method::Post, LOGIN_PATH)
+        .get(TORRENTS_PATH)
+        .get(SAVE_PATH)
+        .get(MAIN_DATA)
 }
 
 pub struct Qbit {
@@ -152,12 +157,31 @@ impl Qbit {
         }
     }
 
-    async fn list(&self, cookie: Option<&str>) -> Result<OutResponse, EngineError> {
-        let mut req = OutRequest::get(format!("{}{TORRENTS_PATH}", self.base));
+    async fn get(&self, path: &str, cookie: Option<&str>) -> Result<OutResponse, EngineError> {
+        let mut req = OutRequest::get(format!("{}{path}", self.base));
         if let Some(cookie) = cookie {
             req = req.header("Cookie", cookie);
         }
         Ok(self.out.send(req).await?)
+    }
+    async fn authenticated(&self, path: &str) -> Result<OutResponse, EngineError> {
+        let mut session = self.session.lock().await;
+        if session.is_none() {
+            *session = self.login().await?;
+        }
+        let mut res = self.get(path, session.as_deref()).await?;
+        if res.status == 403 {
+            // The session ended. Sign in once more and ask again.
+            *session = self.login().await?;
+            res = self.get(path, session.as_deref()).await?;
+        }
+        if res.status == 403 {
+            return Err(
+                self.login_error("it answers 403 after a sign-in; set QBIT_USER and QBIT_PASS")
+            );
+        }
+        expect_ok(&format!("{}{path}", self.base), &res)?;
+        Ok(res)
     }
 }
 
@@ -209,24 +233,43 @@ impl DownloadClient for Qbit {
         Protocol::Torrent
     }
 
+    async fn download_folder(&self) -> Result<super::ReportedFolder, EngineError> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            server_state: Disk,
+        }
+        #[derive(Deserialize)]
+        struct Disk {
+            free_space_on_disk: Option<i64>,
+        }
+
+        let reply = self.authenticated(SAVE_PATH).await?;
+        let path = std::str::from_utf8(&reply.body)
+            .ok()
+            .map(str::trim)
+            .map(str::to_owned);
+        // Deserialize only server_state. The torrent list and tracker records are discarded.
+        let available_bytes = match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.authenticated(MAIN_DATA),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => serde_json::from_slice::<Snapshot>(&reply.body)
+                .ok()
+                .and_then(|s| s.server_state.free_space_on_disk)
+                .and_then(|n| n.try_into().ok()),
+            _ => None,
+        };
+        Ok(super::ReportedFolder {
+            path,
+            available_bytes,
+            accessible: None,
+        })
+    }
+
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
-        let url = format!("{}{TORRENTS_PATH}", self.base);
-        let mut session = self.session.lock().await;
-        if session.is_none() {
-            *session = self.login().await?;
-        }
-        let mut res = self.list(session.as_deref()).await?;
-        if res.status == 403 {
-            // The session ended. Sign in once more and ask again.
-            *session = self.login().await?;
-            res = self.list(session.as_deref()).await?;
-        }
-        if res.status == 403 {
-            return Err(
-                self.login_error("it answers 403 after a sign-in; set QBIT_USER and QBIT_PASS")
-            );
-        }
-        expect_ok(&url, &res)?;
+        let res = self.authenticated(TORRENTS_PATH).await?;
         let raw: Vec<RawTorrent> =
             serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
                 engine: self.id.clone(),
@@ -258,6 +301,31 @@ mod tests {
             secret: with_login.then(|| "test-password".to_string()),
         };
         Qbit::new(&config, Outbound::with_transport(allow, recorded)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn default_save_path_keeps_known_zero_and_unavailable_space_distinct() {
+        for (response, expected) in [
+            (
+                r#"{"server_state":{"free_space_on_disk":0},"torrents":{"other":{"name":"ignored"}}}"#,
+                Some(0),
+            ),
+            (r#"{"server_state":{"free_space_on_disk":-1}}"#, None),
+        ] {
+            let records = Recorded::new();
+            records.answer(Method::Get, SAVE_PATH, 200, "/downloads");
+            records.answer(Method::Get, MAIN_DATA, 200, response);
+            let result = qbit(records.clone(), false)
+                .download_folder()
+                .await
+                .unwrap();
+            assert_eq!(result.path.as_deref(), Some("/downloads"));
+            assert_eq!(
+                (result.accessible, result.available_bytes),
+                (None, expected)
+            );
+            assert_eq!(records.seen.lock().unwrap().len(), 2);
+        }
     }
 
     #[tokio::test]
@@ -423,6 +491,7 @@ mod tests {
             "/api/v2/torrents/add",
             "/api/v2/app/shutdown",
         ] {
+            assert!(allow.check(Method::Get, &format!("{BASE}{path}")).is_err());
             assert!(
                 allow.check(Method::Post, &format!("{BASE}{path}")).is_err(),
                 "{path}"

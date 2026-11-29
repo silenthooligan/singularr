@@ -36,6 +36,53 @@ Open **Setup → Management** or **Settings → General → Library management**
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. The Connected path lists Prowlarr as configuration only. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
+### Check storage before an import
+
+Open **Setup → Libraries** or **Activity** to check folder visibility. On a Native installation, set the movie and show destinations you use and the source of completed downloads in `.env`. Each value is an absolute path as seen by the Singularr workspace container.
+
+```dotenv
+SINGULARR_NATIVE_MOVIE_ROOT=/library/movies
+SINGULARR_NATIVE_SHOW_ROOT=/library/shows
+SINGULARR_NATIVE_DOWNLOAD_ROOT=/downloads/complete
+```
+
+Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. The read-only container filesystem can still use writable library bind mounts. Give the container user (UID 10001 in the standard image) the required permissions on those host folders. Use a read-only download mount when Singularr only reads completed files.
+
+```yaml
+services:
+  singularr:
+    volumes:
+      - type: bind
+        source: /srv/media/movies
+        target: /library/movies
+        bind: { create_host_path: false }
+      - type: bind
+        source: /srv/media/shows
+        target: /library/shows
+        bind: { create_host_path: false }
+      - type: bind
+        source: /srv/downloads/complete
+        target: /downloads/complete
+        read_only: true
+        bind: { create_host_path: false }
+```
+
+Apply the selected files with `docker compose -f docker-compose.yml -f compose.storage.yml up -d`. A Connected installation can use the same check to see what each configured service reports in its own container. When a manager's remote path mapping identifies one configured download client by host, Singularr checks whether the remote prefix covers that client's default download folder. Jobs can use another folder. Shared hosts and unresolved aliases leave the association unknown. Compare the physical volumes on the host to confirm both services can reach a completed file. Music, home video, edition scans and Plex library locations are informational.
+
+Use the owner session or an API key with the **Library** read grant for `GET /api/v1/storage/preflight`. To check a specific import size in bytes, use `GET /api/v1/storage/preflight?requiredBytes=1073741824`. The response gives the library, folder purpose and observing service for each entry, plus the available evidence and any next action. Capacity is checked against the library destination. A successful check describes the folder at that instant and does not reserve space.
+
+A manager mapping row includes `mappingAssessment`. Automations can use these stable values. Other rows return `null`.
+
+| Value | Meaning |
+| --- | --- |
+| `coversDefault` | The manager's remote prefix equals or contains the client's default completed folder. |
+| `subfolder` | The prefix covers only a child of the default folder. Check the job's actual folder. |
+| `disjoint` | The paths lie on different branches. Check other mappings and job-specific destinations. |
+| `unresolvedClient` | The manager's download host could not be linked to a configured client. |
+| `ambiguousClient` | Multiple potential clients or completed folders share that host. |
+| `uncomparablePath` | A client was identified, but either path was unavailable, invalid or in a different path format. |
+
+
 ### Give someone access to Requests
 
 On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a fresh Native installation.
