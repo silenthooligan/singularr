@@ -915,6 +915,16 @@ async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
         p.hb.since = Some(Utc::now());
     }
     match p.plan.output.to {
+        To::CheckOnly => {
+            fail(
+                deps,
+                run,
+                &p.hb,
+                IMPORT,
+                "A check-only run has no output to import",
+            )
+            .await
+        }
         To::Manager => to_manager(deps, run, &mut p).await,
         To::InPlace | To::Folder => placed(deps, run, &mut p).await,
     }

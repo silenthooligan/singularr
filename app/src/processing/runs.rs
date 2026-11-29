@@ -327,6 +327,8 @@ pub struct Ask<'a> {
 /// How a start ended.
 #[derive(Debug, Clone)]
 pub enum Started {
+    /// A pending or newer application changed the graph after the plan was read.
+    GraphChanged,
     /// Stored queued.
     Queued(Box<Run>),
     /// An open run holds the source already: Singularr's (`run`) or a service's.
@@ -362,6 +364,12 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
                          "steps_hash": a.steps_hash});
     let mut tx = journal.begin(pool).await?;
+    if a.plan.output.to == singularr_core::flow::To::CheckOnly {
+        store::lock_flow(tx.conn(), a.flow_key).await?;
+        if !store::stock_graph_current(tx.conn(), a.flow_key, a.service, a.steps_hash).await? {
+            return Ok(Started::GraphChanged);
+        }
+    }
     let stored = store::insert_controller_run(
         tx.conn(),
         &NewControllerRun {
@@ -703,7 +711,11 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
                     return Err(format!("the source could not be read: {e}"));
                 }
             };
-            let toolkit = toolkit_current(&toolkit_folder());
+            let toolkit = if plan.output.to == singularr_core::flow::To::CheckOnly {
+                None
+            } else {
+                toolkit_current(&toolkit_folder())
+            };
             // The day of the stage: the prune empties `_discard/<day>` a week after.
             let recycle = recycle_of(&root.path, Utc::now());
             let created = run.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1247,6 +1259,19 @@ pub async fn retry(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryE
         return Err(Refused::NotNow("The file has an open run".to_string()).into());
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
+    if let Some(plan) = store::papers_in(tx.conn(), id).await?.and_then(|p| p.plan)
+        && plan["output"]["to"] == "check_only"
+    {
+        let key = run.flow_key.as_deref().unwrap_or_default();
+        let hash = plan[FRAME]["steps_hash"].as_str().unwrap_or_default();
+        store::lock_flow(tx.conn(), key).await?;
+        if !store::stock_graph_current(tx.conn(), key, &run.integration, hash).await? {
+            return Err(Refused::NotNow(
+                "The health flow changed. Review the flow and start a new run.".into(),
+            )
+            .into());
+        }
+    }
     let again = match store::requeue_run(tx.conn(), id, actor).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -1514,14 +1539,37 @@ pub async fn follow(
         Ok(FileAnswer::NotOffered) => return Ok(Moved::No),
         Err(e) => return Err(e.to_string()),
     };
+    let steps = store::steps_of(&deps.pool, &run.id).await.map_err(db)?;
+    // A native health check has one verify row and no toolkit Result step. Confirm its immutable
+    // stored plan before treating a native verdict as completion.
+    let stock = matches!(steps.as_slice(),[s] if s.kind=="verify")
+        && store::papers(&deps.pool, &run.id)
+            .await
+            .map_err(db)?
+            .and_then(|p| p.plan)
+            .is_some_and(|p| p["output"]["to"] == "check_only");
+    let record = record.filter(|f| !stock || (run.library.is_some() && f.library == run.library));
     let footprint = record.as_ref().and_then(|f| f.footprint.clone());
     let worker = worker_on(workers, path, footprint.as_deref());
-    let steps = store::steps_of(&deps.pool, &run.id).await.map_err(db)?;
-    let dir = PathBuf::from(folder);
-    let rows = steps.clone();
-    let (evidence, result) = tokio::task::spawn_blocking(move || evidence_of(&dir, &rows))
-        .await
-        .map_err(|e| e.to_string())?;
+    let (mut evidence, result) = if stock {
+        (vec![None; steps.len()], None)
+    } else {
+        let dir = PathBuf::from(folder);
+        let rows = steps.clone();
+        tokio::task::spawn_blocking(move || evidence_of(&dir, &rows))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let native = if stock && worker.is_none() && run.cancel_asked_at.is_none() {
+        stock_verdict(record.as_ref())
+    } else {
+        None
+    };
+    if let Some((ok, why)) = native {
+        evidence[0] = Some(
+            json!({"ok":ok,"reason":why,"ended":Utc::now(),"source":"tdarr","plugin":"runHealthCheck"}),
+        );
+    }
     // The job the steps that appeared now ran in: the newest report of the file.
     let fresh = steps
         .iter()
@@ -1561,20 +1609,24 @@ pub async fn follow(
             .await
             .map_err(db)?;
     }
-    let state_of_record = record.as_ref().and_then(|f| f.state);
+    let state_of_record = record.as_ref().filter(|_| !stock).and_then(|f| f.state);
     if record.is_some() || worker.is_some() {
         store::seen_in_tdarr(tx.conn(), &run.id).await.map_err(db)?;
     }
-    let moved = decide(
-        run,
-        worker.is_some(),
-        record.is_some(),
-        state_of_record,
-        result.as_ref(),
-        &now,
-        Utc::now(),
-        super::service::stuck_after(&deps.settings),
-    );
+    let moved = match native {
+        Some((true, why)) => Next::Close(super::model::CHECKED, Some(why.into())),
+        Some((false, why)) => Next::Fail(Some(0), TDARR, why.into()),
+        None => decide(
+            run,
+            worker.is_some(),
+            record.is_some(),
+            state_of_record,
+            result.as_ref(),
+            &now,
+            Utc::now(),
+            super::service::stuck_after(&deps.settings),
+        ),
+    };
     let mut outcome = Moved::No;
     match moved {
         Next::Stay => {}
@@ -1639,6 +1691,19 @@ pub async fn follow(
         close(deps, &after).await?;
     }
     Ok(outcome)
+}
+
+/// A completed transcode job plus the explicit native health outcome of the same queued file.
+fn stock_verdict(record: Option<&crate::engines::WorkerFile>) -> Option<(bool, &'static str)> {
+    let f = record?;
+    match (f.state?, f.health.as_deref()) {
+        ("failed", _) => Some((false, "Tdarr failed the health check")),
+        ("done" | "notRequired", Some("Success")) => Some((true, "Tdarr health check passed")),
+        ("done" | "notRequired", _) => {
+            Some((false, "Tdarr finished without a successful health check"))
+        }
+        _ => None,
+    }
 }
 
 /// Where a followed run goes next.
@@ -1833,6 +1898,21 @@ mod tests {
             path: path.to_string(),
             cache: String::new(),
             reserved: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_stock_job_needs_an_explicit_native_health_verdict_and_a_finished_transcode() {
+        for (state, health, want) in [
+            ("Queued", "Success", None),
+            ("Not required", "Success", Some(true)),
+            ("Not required", "Queued", Some(false)),
+            ("Transcode error", "Success", Some(false)),
+        ] {
+            let record = crate::engines::tdarr::file_record(
+                &json!({"_id":"test","TranscodeDecisionMaker":state,"HealthCheck":health}),
+            );
+            assert_eq!(stock_verdict(record.as_ref()).map(|x| x.0), want);
         }
     }
 

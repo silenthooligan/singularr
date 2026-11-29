@@ -764,6 +764,22 @@ impl ControllerActs {
                     if record.is_some() {
                         return Err(no("A record of the file is in Tdarr", RECORDED));
                     }
+                    if let Some(id) = text(act, "run")
+                        && let Some((key, root, hash)) = store::stock_target(&self.pool, id)
+                            .await
+                            .map_err(|e| no(&e.to_string(), "error"))?
+                    {
+                        let applied = store::last_apply(&self.pool, &key)
+                            .await
+                            .map_err(|e| no(&e.to_string(), "error"))?
+                            .filter(|a| a.integration == processor.id())
+                            .ok_or_else(|| no("The library was never applied", NO_LIBRARY))?;
+                        super::controller::check_stock_documents(
+                            processor, &key, &root, &hash, &applied,
+                        )
+                        .await
+                        .map_err(|e| no(&e, REFUSED))?;
+                    }
                     return Ok(Some(WorkerAct::Enqueue {
                         library,
                         paths: vec![path],

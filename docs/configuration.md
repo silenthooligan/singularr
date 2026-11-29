@@ -46,6 +46,35 @@ its database role can read its views. The call goes straight to the listen addre
 the environment (`HTTP_PROXY`, `ALL_PROXY`) does not carry it. The image holds no curl.
 `docker exec <container> /app/singularrd health` asks the same.
 
+## Check file health with stock Tdarr
+
+In **Processing → Flows**, choose **New flow → Stock Tdarr health check**. Quick scans the file with HandBrake. Thorough decodes FFmpeg's selected streams on the CPU. Both modes keep the original file and record a per-file verdict. The stock path currently supports one **Verify** step and the **Check only** destination. Conversions, file placement, and manager imports require a toolkit launcher.
+
+1. Connect Tdarr in Settings. Enable sync and at least one CPU transcode worker on a node. The native health plugin runs inside a transcode flow. Singularr verifies the installed Community `inputFile` and `runHealthCheck` plugins, their input choices, output port, and minimum server version. The tested combination is Tdarr 3.10.00 with both plugins at 1.0.0.
+2. Mount source media read-only at the same absolute paths in Singularr and the Tdarr node. Give Singularr a writable queue directory on the same filesystem as the media. Mount that queue at the same path in the Tdarr server and node. Set up the node's cache directory with write access. The queue holds links to source media.
+3. Set `SINGULARR_FLOWS` to a mounted directory. Add the two files below there. Set `SINGULARR_FLOWS_SOURCE=saved` for in-app edits. When using Docker Compose, add the environment and mount entries to the Singularr service in a Compose override, then run `docker compose up -d`.
+4. Save the flow and open its **Tdarr** tab. Review the plugin graph and the library changes before choosing **Apply**. Preview the plan from a title's file before starting. Grant Tdarr the configuration and queue actions requested in the workspace. Singularr checks the plugin contracts again for each file plan and start.
+5. A successful run shows **Tdarr check passed**. Open the run for its Verify step and Tdarr job reference. Tdarr uses the decoder's exit status. FFmpeg can recover from damaged packets and return success. A failed native job or a finished job without an explicit successful health result closes as failed.
+
+`_controller.toml`
+
+```toml
+library_template = "_library.json"
+
+[[root]]
+id = "media"
+path = "/media/queue"
+cache = "/media/transcode-cache"
+```
+
+`_library.json`
+
+```json
+{"containerFilter":"mkv,mp4","scannerThreadCount":1,"scanButtons":true,"priority":1,"exifToolScan":true,"mediaInfoScan":true}
+```
+
+To exercise both modes against the built image, run `python3 tools/test_stock_tdarr.py singularr:local` from the repository on a Linux Docker host. The check creates a temporary catalog, node and two synthetic files. It verifies both passing modes, a hard decoding failure, the job reports and the original file digests, then removes its containers and volumes.
+
 ## Sign-in
 
 | Setting | Default | Meaning |

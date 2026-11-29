@@ -356,6 +356,7 @@ pub fn output_settings(o: &Output, out: &mut Vec<Setting>) {
     let p = "output";
     push(out, p, "group", group_list(&o.group));
     let to = match o.to {
+        To::CheckOnly => "health check only".to_string(),
         To::Manager => "manager".to_string(),
         To::InPlace => "in place".to_string(),
         To::Folder => {

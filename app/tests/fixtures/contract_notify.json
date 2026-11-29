@@ -32,7 +32,8 @@
    "label": "Webhook",
    "fields": [
     {"key": "url", "label": "URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://example.com/hooks/singularr"},
-    {"key": "secret", "label": "Secret", "type": "secret", "required": false, "secret": true, "help": "Sent as a bearer token in the Authorization header"}
+    {"key": "secret", "label": "Bearer token", "type": "secret", "required": false, "secret": true, "help": "Sent as a bearer token in the Authorization header"},
+    {"key": "signingSecret", "label": "Signing secret", "type": "secret", "required": false, "secret": true, "help": "Use a separate random key of at least 32 bytes to sign each delivery with HMAC-SHA256"}
    ]
   },
   {

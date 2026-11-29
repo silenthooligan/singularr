@@ -499,6 +499,15 @@ pub async fn rules(pool: &PgPool) -> Result<Vec<RuleRow>, sqlx::Error> {
     .await
 }
 
+/// Read the current import policies in ID order and prevent edits until their receipts commit.
+pub async fn import_rules(conn: &mut PgConnection) -> Result<Vec<RuleRow>, sqlx::Error> {
+    sqlx::query_as::<_, RuleRow>(sqlx::AssertSqlSafe(format!(
+        "{RULE} WHERE run_on = 'import' AND removed_at IS NULL ORDER BY id FOR SHARE"
+    )))
+    .fetch_all(conn)
+    .await
+}
+
 /// One rule that is not removed.
 pub async fn rule(pool: &PgPool, id: i64) -> Result<Option<RuleRow>, sqlx::Error> {
     sqlx::query_as::<_, RuleRow>(sqlx::AssertSqlSafe(format!(
@@ -719,6 +728,37 @@ pub async fn sent_paths(pool: &PgPool, paths: &[String]) -> Result<Vec<String>, 
     .await
 }
 
+/// Prevent edits or removal of the selected rule until this batch commits.
+pub async fn lock_enabled_version(
+    conn: &mut PgConnection,
+    id: i64,
+    version: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM processing_rules WHERE id=$1 AND version=$2 AND enabled AND removed_at IS NULL FOR UPDATE"
+    ).bind(id).bind(version).fetch_optional(conn).await.map(|id| id.is_some())
+}
+
+/// Save a manual batch's progress together with its outcomes, while its starting marker is current.
+pub async fn advance_manual_batch(
+    conn: &mut PgConnection,
+    name: &str,
+    previous: Option<&serde_json::Value>,
+    next: &serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO markers (scope, name, value) VALUES ('processing', $1, $2)
+         ON CONFLICT (scope, name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+         WHERE markers.value = $3",
+    )
+    .bind(name)
+    .bind(next)
+    .bind(previous)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
 /// The marker of where the rules pass stands in the journal: `{"id": <the last event read>}`.
 pub const RULES_CURSOR: &str = "rules.cursor";
 
@@ -807,6 +847,20 @@ pub async fn claim_send(
     .await
 }
 
+/// Another open act already owns the send. Drop only this transaction's tentative claim.
+pub async fn release_unqueued_claim(
+    conn: &mut PgConnection,
+    claim: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM processing_rule_log WHERE id = $1 AND act_id IS NULL AND outcome='sending'",
+    )
+    .bind(claim)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
 /// A claim names the act of its send.
 pub async fn name_act(conn: &mut PgConnection, claim: i64, act: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE processing_rule_log SET act_id = $2 WHERE id = $1")
@@ -872,7 +926,7 @@ pub async fn claim_unclear(
 
 /// The claims and sends that hold these files: each file with the rule and the import of its row.
 pub async fn claims_of(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     paths: &[String],
 ) -> Result<Vec<(String, i64, Option<i64>)>, sqlx::Error> {
     if paths.is_empty() {
@@ -883,7 +937,7 @@ pub async fn claims_of(
          WHERE outcome IN ('sending', 'sent') AND path = ANY($1)",
     )
     .bind(paths.to_vec())
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
 }
 
@@ -899,32 +953,29 @@ pub async fn rules_cursor(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
     .map(Option::flatten)
 }
 
-/// Mark where the rules pass stands.
-pub async fn set_rules_cursor(pool: &PgPool, event: i64) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    move_rules_cursor(&mut conn, event).await
-}
-
-/// Move where the rules pass stands, never back.
-pub async fn move_rules_cursor(conn: &mut PgConnection, event: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO markers (scope, name, value)
-         VALUES ('singularr', $1, jsonb_build_object('id', $2::bigint))
-         ON CONFLICT (scope, name) DO UPDATE
-         SET value = jsonb_build_object(
-                 'id', GREATEST((markers.value->>'id')::bigint, $2::bigint)),
-             updated_at = now()",
-    )
-    .bind(RULES_CURSOR)
-    .bind(event)
-    .execute(conn)
-    .await?;
-    Ok(())
+/// Claim exactly the event interval this pass read. The caller's fenced transaction owns
+/// the cursor change, its receipts and its queued acts together.
+pub async fn advance_rules_cursor(
+    conn: &mut PgConnection,
+    previous: Option<i64>,
+    next: i64,
+) -> Result<bool, sqlx::Error> {
+    let changed = match previous {
+        None => sqlx::query(
+            "INSERT INTO markers (scope,name,value) VALUES ('singularr',$1,jsonb_build_object('id',$2::bigint))
+             ON CONFLICT (scope,name) DO NOTHING"
+        ).bind(RULES_CURSOR).bind(next).execute(conn).await?,
+        Some(after) => sqlx::query(
+            "UPDATE markers SET value=jsonb_build_object('id',$2::bigint),updated_at=now()
+             WHERE scope='singularr' AND name=$1 AND (value->>'id')::bigint=$3 AND $2 >= $3"
+        ).bind(RULES_CURSOR).bind(next).bind(after).execute(conn).await?,
+    };
+    Ok(changed.rows_affected() == 1)
 }
 
 /// The result paths of the runs in `state` of these titles, by title.
 pub async fn results_of_titles(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     titles: &[i64],
     state: &str,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
@@ -937,7 +988,7 @@ pub async fn results_of_titles(
     )
     .bind(titles.to_vec())
     .bind(state)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
 }
 
@@ -1159,6 +1210,65 @@ pub async fn last_applies(pool: &PgPool) -> Result<Vec<FlowApply>, sqlx::Error> 
     )))
     .fetch_all(pool)
     .await
+}
+
+/// Serialize applying a graph with admitting a new check-only run that relies on that graph.
+pub async fn lock_flow(conn: &mut PgConnection, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT key FROM processing_flows WHERE key=$1 FOR NO KEY UPDATE")
+        .bind(key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn open_stock_run(
+    conn: &mut PgConnection,
+    key: &str,
+    service: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM processing_runs WHERE controller AND flow_key=$1
+        AND integration=$2 AND state=ANY($3) AND plan #>> '{output,to}'='check_only')",
+    )
+    .bind(key)
+    .bind(service)
+    .bind(open_states())
+    .fetch_one(conn)
+    .await
+}
+
+/// The native graph pinned by a run. Other runs have their own toolkit evidence.
+pub async fn stock_target(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT flow_key, root, plan #>> '{frame,steps_hash}' FROM processing_runs
+        WHERE id=$1 AND controller AND plan #>> '{output,to}'='check_only'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A partially applied or pending change can already have altered the worker.
+pub async fn stock_graph_current(
+    conn: &mut PgConnection,
+    key: &str,
+    service: &str,
+    hash: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.state='applied' AND v.steps_hash=$3 FROM processing_flow_applies a
+        JOIN processing_flow_versions v ON (v.key,v.version)=(a.key,a.version)
+        WHERE a.key=$1 AND a.integration=$2 ORDER BY a.id DESC LIMIT 1",
+    )
+    .bind(key)
+    .bind(service)
+    .bind(hash)
+    .fetch_optional(conn)
+    .await
+    .map(|v| v.unwrap_or(false))
 }
 
 /// The last apply of a flow that went through.

@@ -402,6 +402,71 @@ pub struct SeasonRow<'a> {
     pub state: Option<&'a str>,
 }
 
+fn cast_section(members: &[crate::metadata::record::CastCredit]) -> String {
+    if members.is_empty() {
+        return String::new();
+    }
+    let group = |people: &[crate::metadata::record::CastCredit]| {
+        let rows: String = people.iter().map(|p| {
+            let image = image_url(p.photo.as_deref(), "w185").map(|url|
+                format!(r#"<img class="rq-cast-img" src="{}" width="48" height="60" alt="" loading="lazy">"#,esc(&url))).unwrap_or_default();
+            let role = if p.role.is_empty() { String::new() } else { format!("<small>{}</small>",esc(&p.role)) };
+            format!(r#"<li>{image}<span><strong>{}</strong>{role}</span></li>"#,esc(&p.name))
+        }).collect();
+        format!(r#"<ul class="rq-cast">{rows}</ul>"#)
+    };
+    let (lead, more) = members.split_at(members.len().min(6));
+    let rest = if more.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<details><summary>More cast ({})</summary>{}</details>"#,
+            more.len(),
+            group(more)
+        )
+    };
+    format!(
+        r#"<section class="rq-detail-section" id="cast"><h2>Cast</h2>{}{rest}</section>"#,
+        group(lead)
+    )
+}
+
+fn related_section(t: &TmdbTitle, selection: Option<&[&str]>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let key = (t.kind.as_str().to_string(), t.tmdb_id);
+    seen.insert(key);
+    let related: Vec<_> = t
+        .details
+        .recommended
+        .iter()
+        .chain(&t.details.similar)
+        .filter_map(|r| {
+            let (kind, id) = r.key()?;
+            if id <= 0 || !matches!(kind.as_str(), "movie" | "show") || !seen.insert((kind, id)) {
+                return None;
+            }
+            Some(Card {
+                kind: &r.kind,
+                tmdb_id: id,
+                title: &r.title,
+                year: r.year,
+                poster_path: r.poster.as_deref(),
+                state: r.state.as_deref(),
+                ratings: &r.rating_sources,
+            })
+        })
+        .take(12)
+        .collect();
+    if related.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<section class="rq-detail-section" id="related"><h2>Related titles</h2>{}</section>"#,
+            cards(&related, selection)
+        )
+    }
+}
+
 /// A title page: overview, state, and the Request button (with the season picker and the
 /// season gate's statement for a show).
 pub fn title(
@@ -420,7 +485,16 @@ pub fn title(
         facts.push(y.to_string());
     }
     if let Some(m) = t.runtime {
-        facts.push(format!("{} h {} min", m / 60, m % 60));
+        facts.push(if is_show {
+            format!("{m} min per episode")
+        } else if m < 60 {
+            format!("{m} min")
+        } else {
+            format!("{} h {:02} min", m / 60, m % 60)
+        });
+    }
+    if let Some(c) = &t.details.certification {
+        facts.push(format!("{c} ({})", t.details.region));
     }
     if !t.genres.is_empty() {
         facts.push(t.genres.join(", "));
@@ -443,6 +517,7 @@ pub fn title(
         let rows: String = seasons
             .iter()
             .map(|s| {
+                let browse = if matches!(s.state, None | Some("partial")) { "Choose an episode" } else { "View episodes" };
                 let name = s
                     .name
                     .map(str::to_string)
@@ -458,7 +533,7 @@ pub fn title(
                     format!(r#"<input type="checkbox" disabled id="season-{}">"#, s.number)
                 };
                 format!(
-                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}" aria-label="Choose an episode in season {}">Choose an episode</a></div>"#,
+                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}" aria-label="{browse} in season {}">{browse}</a></div>"#,
                     s.number,
                     esc(&name),
                     state_badge(s.state), title_href("show", t.tmdb_id), s.number, s.number
@@ -493,7 +568,7 @@ pub fn title(
                 (rows, "Request selected seasons")
             };
             format!(
-                r#"<form method="post" action="{action}"><fieldset class="rq-seasons"><legend>Seasons</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}</button></form>"#,
+                r#"<form method="post" action="{action}"><fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}</button></form>"#,
                 esc(&gate)
             )
         }
@@ -509,11 +584,88 @@ pub fn title(
         }
     };
     let ratings = rating_marks(ratings, false, None);
+    let art = image_url(t.poster_path.as_deref(), POSTER_SIZE)
+        .map(|url| {
+            format!(
+                r#"<img class="rq-title-poster" width="342" height="513" src="{}" alt="">"#,
+                esc(&url)
+            )
+        })
+        .unwrap_or_default();
+    let backdrop = image_url(t.backdrop_path.as_deref(), "w780")
+        .map(|url| {
+            format!(
+                r#"<img class="rq-title-backdrop" src="{}" alt="">"#,
+                esc(&url)
+            )
+        })
+        .unwrap_or_default();
+    let visual = if art.is_empty() {
+        ""
+    } else {
+        " rq-detail-hero--poster"
+    };
+    let cast = cast_section(&t.details.cast);
+    let related = related_section(t, shell.poster_sources.as_deref());
+    let seasons = if is_show {
+        format!(
+            r#"<section class="rq-detail-section" id="seasons"><h2>Seasons</h2>{request}</section>"#
+        )
+    } else {
+        String::new()
+    };
+    let action = if is_show && !t.seasons.is_empty() {
+        r##"<a class="rq-button" href="#seasons">Browse seasons</a>"##.to_string()
+    } else if is_show {
+        String::new()
+    } else {
+        request
+    };
+    let mut jumps = Vec::new();
+    if !cast.is_empty() {
+        jumps.push(r##"<a href="#cast">Cast</a>"##);
+    }
+    if !related.is_empty() {
+        jumps.push(r##"<a href="#related">Related titles</a>"##);
+    }
+    let jumps = if jumps.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<nav aria-label="Title sections" class="rq-section-links">{}</nav>"#,
+            jumps.join("")
+        )
+    };
+    let tagline = t
+        .details
+        .tagline
+        .as_deref()
+        .map(|v| format!(r#"<p class="rq-tagline">{}</p>"#, esc(v)))
+        .unwrap_or_default();
+    let mut extra = Vec::new();
+    if let Some(status) = &t.details.status {
+        extra.push(("Status", status.clone()));
+    }
+    if !t.details.networks.is_empty() {
+        extra.push(("Network", t.details.networks.join(", ")));
+    }
+    if !t.details.studios.is_empty() {
+        extra.push(("Studios", t.details.studios.join(", ")));
+    }
+    let extra = if extra.is_empty() {
+        String::new()
+    } else {
+        let rows: String = extra
+            .into_iter()
+            .map(|(label, value)| format!("<div><dt>{label}</dt><dd>{}</dd></div>", esc(&value)))
+            .collect();
+        format!(r#"<dl class="rq-title-facts">{rows}</dl>"#)
+    };
+    let kind_label = if is_show { "Show" } else { "Movie" };
     let main = format!(
-        r#"<article class="rq-title">{}<div><h1>{}{}</h1><p class="rq-facts">{facts}</p>{ratings}{overview}{note}{request}{TEST_RUN}</div></article>"#,
-        poster(t.poster_path.as_deref(), &t.title),
-        esc(&t.title),
-        state_badge(state)
+        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{}</p><h1>{}</h1><p class="rq-facts">{facts}</p></div><div class="rq-title-ratings">{ratings}</div><div class="rq-title-action">{action}{jumps}</div></header>{note}{TEST_RUN}{tagline}{overview}{extra}{seasons}{cast}{related}</article>"#,
+        state_badge(state),
+        esc(&t.title)
     );
     page(shell, &t.title, &main)
 }
@@ -527,8 +679,18 @@ pub fn episode_picker(
 ) -> String {
     let back = title_href("show", tmdb);
     let number = season.number;
+    let synopsis = season
+        .overview
+        .as_deref()
+        .map(|s| format!("<p>{}</p>", esc(s)))
+        .unwrap_or_default();
+    let aired = season
+        .air_date
+        .as_deref()
+        .map(|s| format!(r#"<p class="rq-facts">First aired {}</p>"#, esc(s)))
+        .unwrap_or_default();
     let mut main = format!(
-        r#"<a href="{back}">Back to show</a><h1>Season {number} episodes</h1><ul class="rq-list">"#
+        r#"<a href="{back}#seasons">Back to show</a><h1>Season {number} episodes</h1>{aired}{synopsis}<ul class="rq-list rq-episode-list">"#
     );
     for ep in &season.episodes {
         if ep.number < 1 {
@@ -546,9 +708,29 @@ pub fn episode_picker(
                 r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><button class="rq-button" name="episode" value="{n}" aria-label="Request S{number:02}E{n:02}">Request episode</button></form>"#
             ),
         };
-        main.push_str(&format!(
-            r#"<li><span><strong>S{number:02}E{n:02}</strong> {title}</span>{action}</li>"#
-        ));
+        let date = ep.air_date.as_deref().map(esc);
+        let runtime = ep.runtime.filter(|m| *m > 0).map(|m| format!("{m} min"));
+        let facts = [date, runtime]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let meta = if facts.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<small class="rq-episode-facts">{facts}</small>"#)
+        };
+        let summary = ep
+            .overview
+            .as_deref()
+            .map(|s| {
+                format!(
+                    r#"<details><summary>Episode overview</summary><p>{}</p></details>"#,
+                    esc(s)
+                )
+            })
+            .unwrap_or_default();
+        main.push_str(&format!(r#"<li><div><strong>S{number:02}E{n:02}</strong> {title}{meta}{summary}</div>{action}</li>"#));
     }
     main.push_str("</ul>");
     if season.episodes.is_empty() {
@@ -714,6 +896,7 @@ mod tests {
 
     fn a_title(kind: crate::catalog::model::TitleKind) -> TmdbTitle {
         TmdbTitle {
+            details: Default::default(),
             kind,
             tmdb_id: 42,
             vote_average: None,
@@ -912,6 +1095,110 @@ mod tests {
                 ("title.html", title_html),
             ] {
                 std::fs::write(dir.join(name), content).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rich_viewer_titles_show_only_supplied_public_metadata() {
+        use crate::catalog::model::TitleKind;
+        use crate::metadata::tmdb::viewer_record;
+        use serde_json::json;
+        let person = person(false);
+        let shell = Shell {
+            person: &person,
+            owner_url: None,
+            here: Here::Title,
+            poster_sources: None,
+        };
+        let show = json!({"id":42,"name":"Signal Coast","poster_path":"/poster.jpg","first_air_date":"2020-03-20",
+            "episode_run_time":[47],"genres":[{"name":"Mystery"}],"networks":[{"id":14,"name":"Northern Television"}],
+            "overview":"A radio engineer returns home.","seasons":[{"season_number":1,"episode_count":2,"name":"Season one"}],
+            "content_ratings":{"results":[{"iso_3166_1":"US","rating":"TV-PG"},{"iso_3166_1":"GB","rating":"12"}]},
+            "aggregate_credits":{"cast":[{"id":8,"name":"Arden Wells","roles":[{"character":"Robin","episode_count":4}]}]},
+            "recommendations":{"results":[{"id":7,"name":"Quiet Hours","first_air_date":"2023-01-01"},{"id":42,"name":"Signal Coast"}]},
+            "similar":{"results":[{"id":7,"name":"Quiet Hours"}]}});
+        let mut movie = json!({"id":10,"title":"Crossing North","release_date":"2022-03-01","runtime":101,
+            "credits":{"cast":[]},"release_dates":{"results":[{"iso_3166_1":"GB","release_dates":[{"type":3,"certification":"15"}]}]}});
+        movie["credits"]["cast"] = json!(
+            (1..=8)
+                .map(
+                    |n| json!({"id":n,"name":format!("Actor {n}"),"character":format!("Role {n}")})
+                )
+                .collect::<Vec<_>>()
+        );
+        assert!(viewer_record(TitleKind::Show, 100, &show, "GB").is_none());
+        let s = viewer_record(TitleKind::Show, 42, &show, "GB").unwrap();
+        let m = viewer_record(TitleKind::Movie, 10, &movie, "GB").unwrap();
+        let sparse = viewer_record(
+            TitleKind::Movie,
+            8,
+            &json!({"id":8,"title":"Untitled Project"}),
+            "GB",
+        )
+        .unwrap();
+        let rows = [SeasonRow {
+            number: 1,
+            name: Some("Season one"),
+            episodes: 2,
+            state: Some("available"),
+        }];
+        let show_html = title(&shell, &s, &[], Some("available"), &rows, None, None);
+        let movie_html = title(&shell, &m, &[], None, &[], None, None);
+        let sparse_html = title(&shell, &sparse, &[], None, &[], None, None);
+        for words in [
+            "47 min per episode",
+            "12 (GB)",
+            "Arden Wells",
+            "Robin",
+            "Northern Television",
+            "View episodes",
+            "Browse seasons",
+        ] {
+            assert!(show_html.contains(words), "{words}");
+        }
+        assert_eq!(show_html.matches(r#"href="/show/7""#).count(), 1);
+        assert!(!show_html.contains(r#"href="/show/42""#));
+        for words in [
+            "1 h 41 min",
+            "15 (GB)",
+            "Actor 8",
+            "Role 8",
+            "More cast (2)",
+        ] {
+            assert!(movie_html.contains(words), "{words}");
+        }
+        assert!(
+            !sparse_html.contains("rq-title-poster")
+                && !sparse_html.contains("Related titles")
+                && !sparse_html.contains(">Cast<")
+        );
+        let season = crate::metadata::records::season_record(
+            42,
+            &json!({"season_number":1,"overview":"A coastal signal changes.","episodes":[
+            {"episode_number":1,"name":"North","runtime":47,"air_date":"2020-03-20","overview":"An old receiver crackles."}]}),
+        );
+        let season_html = episode_picker(
+            &shell,
+            42,
+            &season,
+            &[(1, "available".into())].into_iter().collect(),
+            Some("available"),
+        );
+        assert!(
+            season_html.contains("An old receiver crackles.")
+                && season_html.contains("2020-03-20")
+                && !season_html.contains(">Request episode<")
+        );
+        if let Some(directory) = std::env::var_os("SINGULARR_REVIEW_HTML") {
+            let directory = std::path::PathBuf::from(directory);
+            for (name, html) in [
+                ("show.html", show_html),
+                ("movie.html", movie_html),
+                ("sparse.html", sparse_html),
+                ("season.html", season_html),
+            ] {
+                std::fs::write(directory.join(name), html).unwrap();
             }
         }
     }

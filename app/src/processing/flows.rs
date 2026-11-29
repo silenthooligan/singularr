@@ -466,13 +466,19 @@ pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
 pub fn written(flow: &Flow, folder: Option<&Folder>) -> Result<Compiled, String> {
     let folder = folder.ok_or("No flows folder")?;
     let controller = folder.controller.as_ref().ok_or("No controller file")?;
-    let launcher = controller
-        .launcher
-        .as_deref()
-        .ok_or("No toolkit launcher")?;
+    let stock = flow.output.to == singularr_core::flow::To::CheckOnly;
+    let launcher = match controller.launcher.as_deref() {
+        Some(path) => path,
+        None if stock => "",
+        None => return Err("No toolkit launcher. Stock Tdarr supports one Verify step with the Check only destination.".into()),
+    };
     let template = folder.template.as_ref().ok_or("No library template")?;
     let target = Target {
-        form: Form::Toolkit,
+        form: if stock {
+            Form::StockHealth
+        } else {
+            Form::Toolkit
+        },
         launcher,
         template,
         roots: &controller.roots,

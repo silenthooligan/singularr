@@ -788,7 +788,7 @@
         });
       }
       PANELS.webhooks = async slot => {
-        const d = (await get('notifications.json')) || { channels: [], events: [] };
+        const d = MQ.live ? await MQ.notify.load() : (await get('notifications.json')) || { channels: [], events: [] };
         const hooks = d.channels.filter(c => c.type === 'webhook');
         const evLabel = id => d.events.find(e => e.id === id)?.label || humanize(id);
         const origin = MQ.live ? location.origin : 'https://singularr.example.com';
@@ -801,14 +801,14 @@
           id: 'hooks', rows: hooks, toolbar: 'mini', title: 'Webhooks', pageSize: 0, sticky: false, extra: html`<a class="mq-btn mq-btn--sm" href="#tab=notifications">${icon('bell', 'mq-icon--sm')}Manage in Notifications</a>`,
           empty: { title: 'No webhooks', text: '', icon: 'link' },
           columns: [
-            { key: 'name', label: 'Webhook', always: true, m: 'main', width: '22%', render: h => html`<span class="mq-cell-two"><b>${h.name}</b><small>${h.signed ? 'Signed, HMAC-SHA256' : 'Not signed'}</small></span>` },
-            { key: 'target', label: 'Address', m: 'hide', render: h => html`<span class="mono st-addr st-ellipsis">${h.target}</span>` },
+            { key: 'name', label: 'Webhook', always: true, m: 'main', width: '22%', render: h => html`<span class="mq-cell-two"><b>${h.name}</b><small>${(MQ.live ? h.secrets?.signingSecret === true : h.signed) ? 'Signed, HMAC-SHA256' : 'Unsigned'}</small></span>` },
+            { key: 'target', label: 'Address', m: 'hide', render: h => html`<span class="mono st-addr st-ellipsis">${MQ.live ? h.destination : h.target}</span>` },
             { key: 'events', label: 'Events', m: 'sub', sort: false, td: 'c-wrap', render: h => html`<span class="mq-tags">${(h.events || []).map(e => html`<span class="mq-tag">${evLabel(e)}</span>`)}</span>` },
-            { key: 'lastSent', label: 'Last delivery', type: 'rel', m: 'side', cls: 'c-dim' },
+            { key: 'lastSent', label: 'Last delivery', type: 'rel', m: 'side', cls: 'c-dim', value: h => h.lastDelivery?.finishedAt || h.lastDelivery?.at || h.lastSent },
           ],
           onRow: () => { location.hash = 'tab=notifications'; },
         });
-        $('[data-hooks] .mq-tablebox', slot)?.insertAdjacentHTML('beforeend', String(html`<p class="st-fine mt-3">Headers: <code>Singularr-Delivery</code>, <code>Singularr-Signature: t=&lt;time&gt;,v1=&lt;HMAC-SHA256 of time, delivery ID and body&gt;</code></p>`));
+        $('[data-hooks] .mq-tablebox', slot)?.insertAdjacentHTML('beforeend', String(html`<p class="st-fine mt-3">Signed webhooks carry <code>Singularr-Delivery</code>, <code>Singularr-Timestamp</code> and <code>Singularr-Signature</code>. Verify the signature over <code>v1.&lt;delivery&gt;.&lt;timestamp&gt;.</code> followed by the raw request body.</p>`));
       };
 
       /* ------------------------------------------------------------ system */

@@ -112,3 +112,34 @@ p { margin: 0 0 var(--mq-3); }
 .rq-rating-prefs summary { cursor: pointer; width: fit-content; }
 .rq-rating-prefs fieldset { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-block: var(--mq-2); border: 0; padding: 0; }
 .rq-rating-prefs label { display: flex; align-items: center; gap: 4px; min-height: 36px; }
+
+/* The request and title stay together, including on phones without a poster. */
+.rq-detail { max-inline-size: 72rem; margin-inline: auto; }
+.rq-detail-hero { position: relative; isolation: isolate; display: grid; align-content: center; gap: 6px 20px; padding: clamp(12px, 2.5vw, 32px); margin-block-end: var(--mq-4); border: 1px solid var(--mq-line); border-radius: 12px; background: var(--mq-surface); overflow: hidden; }
+.rq-detail-hero--poster { grid-template-columns: clamp(68px, 18vw, 146px) minmax(0, 1fr); }
+.rq-title-backdrop { position: absolute; z-index: -1; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: .16; }
+.rq-title-poster { inline-size: 100%; height: auto; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; grid-row: 1 / 4; align-self: start; }
+.rq-title-heading, .rq-title-ratings, .rq-title-action { min-inline-size: 0; }
+.rq-detail h1 { font-size: clamp(1.6rem, 4vw, 3.2rem); line-height: 1.08; margin-block: 4px 8px; overflow-wrap: anywhere; }
+.rq-detail-hero .rq-facts, .rq-type { margin: 0; }
+.rq-type { font-size: var(--mq-fs-sm); color: var(--mq-text-2); }
+.rq-title-action, .rq-section-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.rq-title-action > p { margin: 0; }
+.rq-section-links a { padding-block: 8px; }
+.rq-tagline { color: var(--mq-text-2); font-style: italic; }
+.rq-title-facts { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-block: 12px; }
+.rq-title-facts dt, .rq-cast small, .rq-episode-facts { display: block; color: var(--mq-text-2); font-size: var(--mq-fs-sm); }
+.rq-title-facts dd { margin: 0; }
+.rq-detail-section { border-top: 1px solid var(--mq-line); margin-block: 22px; scroll-margin-top: 12px; }
+.rq-detail-section h2 { margin-block: 16px 10px; }
+.rq-cast { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 8px 16px; list-style: none; padding: 0; margin: 0; }
+.rq-cast li { display: flex; align-items: center; gap: 10px; min-inline-size: 0; overflow-wrap: anywhere; }
+.rq-cast-img { inline-size: 42px; height: 56px; border-radius: 5px; object-fit: cover; }
+.rq-detail section details, .rq-episode-list details { margin-block-start: 8px; }
+.rq-detail section summary, .rq-episode-list summary { cursor: pointer; color: var(--mq-text-2); padding-block: 4px; width: fit-content; }
+.rq-episode-list li { align-items: start; }
+@media (max-width: 580px) {
+  .rq-detail-hero--poster .rq-title-poster { grid-row: 1; }
+  .rq-detail-hero--poster .rq-title-action, .rq-detail-hero--poster .rq-title-ratings { grid-column: 1 / -1; }
+  .rq-title-heading { align-self: center; }
+}

@@ -7824,6 +7824,12 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     );
     recorded.answer(
         Method::Get,
+        "/movie/603?append_to_response=credits,release_dates,recommendations,similar",
+        200,
+        r#"{"id":603,"title":"The Matrix","release_date":"1999-03-31","overview":"A hacker learns the truth.","runtime":136,"credits":{"cast":[{"id":7,"name":"A Performer","character":"Neo"}]},"recommendations":{"results":[{"id":604,"title":"Another Movie"}]}}"#,
+    );
+    recorded.answer(
+        Method::Get,
         "https://api.themoviedb.org/3/movie/603",
         200,
         r#"{"id": 603, "title": "The Matrix", "release_date": "1999-03-31", "overview": "A hacker learns the truth.", "runtime": 136, "genres": [{"name": "Action"}], "poster_path": "/m.jpg"}"#,
@@ -7968,6 +7974,11 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     let (status, _, body) = send("GET", "/movie/603", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("A hacker learns the truth.") && body.contains(">Request this movie<"));
+    assert!(
+        body.contains("A Performer")
+            && body.contains("Neo")
+            && body.contains(r#"href="/movie/604""#)
+    );
     // 4K is refused, and so is a request from another site.
     let (status, _, _) = send(
         "POST",
@@ -12851,6 +12862,150 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
     t.drop_db().await;
 }
 
+#[tokio::test]
+async fn import_rules_use_the_committed_version_and_fence_every_cursor_change() {
+    use serde_json::json;
+    use singularr::core::journal::{Fence, event};
+    use singularr::processing::rules::{self, RuleBody, RuleConditions};
+
+    struct Lost;
+    #[async_trait::async_trait]
+    impl Fence for Lost {
+        async fn check(&self, _: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            Err(sqlx::Error::Protocol("test lease expired".into()))
+        }
+    }
+
+    let Some(t) = TestDb::new("import_fence").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let lost = journal.fenced(Arc::new(Lost));
+    let st = sending_bridge(&t, &journal, &Recorded::new()).await;
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = st.outbox();
+    let denied = || rules::import_pass(&t.pool, &lost, &st.engines, &policy, true, &outbox);
+    let pass = || rules::import_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox);
+    let cursor = || processing_store::rules_cursor(&t.pool);
+
+    assert!(denied().await.is_err());
+    assert_eq!(cursor().await.unwrap(), None);
+    pass().await.unwrap();
+    let first = cursor().await.unwrap();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let unrelated = tx
+        .append_one(event(
+            "setting_changed",
+            "setting",
+            "units",
+            "user:owner",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(denied().await.is_err());
+    assert_eq!(cursor().await.unwrap(), first);
+    pass().await.unwrap();
+    assert_eq!(cursor().await.unwrap(), Some(unrelated.id));
+
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM copies WHERE relative_path=$1")
+        .bind(KINGDOM_FILE)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let imported = tx
+        .append_one(event("copy_added", "copy", copy, "sync:radarr", json!({})))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        denied().await.is_err(),
+        "a no-rule cursor still needs its lease"
+    );
+    assert_eq!(cursor().await.unwrap(), Some(unrelated.id));
+
+    let mut conn = t.pool.acquire().await.unwrap();
+    let rule = processing_store::insert_rule(
+        &mut conn,
+        &RuleBody {
+            name: "Import protection".into(),
+            enabled: true,
+            when: "import".into(),
+            service: "hush".into(),
+            flow: "audio".into(),
+            conditions: RuleConditions {
+                file: serde_json::from_value(json!({"audio_codec":["Eac3"],"atmos":true})).unwrap(),
+                ..Default::default()
+            },
+        },
+        "user:owner",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    assert!(
+        denied().await.is_err(),
+        "an expired lease rolls back the send, claim, receipt and cursor"
+    );
+    assert_eq!(cursor().await.unwrap(), Some(unrelated.id));
+    let acts = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts").fetch_one(&t.pool);
+    assert_eq!(acts().await.unwrap(), 0);
+    assert!(
+        processing_store::rule_log(&t.pool, rule.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The scanner reaches an uncommitted edit. PostgreSQL must evaluate the committed
+    // version, and two callers reading the same import interval must write one receipt.
+    let mut edit = t.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *edit)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE processing_rules SET enabled=false,version=version+1 WHERE id=$1")
+        .bind(rule.id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    let finish_edit = async {
+        tokio::time::timeout(Duration::from_secs(10),async {
+            loop {
+                let blocked:bool=sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))"
+                ).bind(blocker).fetch_one(&t.pool).await.unwrap();
+                if blocked { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("import reader waits for the edited rule");
+        edit.commit().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(pass(), pass(), finish_edit);
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(
+        (a.imports + b.imports, a.logged + b.logged, a.sent + b.sent),
+        (1, 1, 0)
+    );
+    assert_eq!(cursor().await.unwrap(), Some(imported.id));
+    assert_eq!(acts().await.unwrap(), 0);
+    let log = processing_store::rule_log(&t.pool, rule.id, 10)
+        .await
+        .unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (
+            log[0].rule_version,
+            log[0].event_id,
+            log[0].outcome.as_str()
+        ),
+        (rule.version + 1, Some(imported.id), "shadow")
+    );
+    t.drop_db().await;
+}
+
 /// The processing rules never send one file twice across a restart: a pass read again after one
 /// that was cut short makes no second claim and no second act. A process that stops before the
 /// send leaves the act to the next one. That one sends it once. A job of a settled act sends
@@ -16678,6 +16833,12 @@ async fn processing_rules_watch_imports_and_send_once() {
     .await
     .unwrap();
     drop(conn);
+    let (count, sample) = rules::matching(&t.pool, &asked.conditions, &policy, 1)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(sample.len(), 1);
+    assert!(!sample[0].1.is_empty());
     let ran = rules::request_run(
         &t.pool,
         &journal,
@@ -16696,6 +16857,79 @@ async fn processing_rules_watch_imports_and_send_once() {
     pass().await.unwrap();
     assert_eq!(log(asked.id).await.len(), 2);
     assert_eq!(staged_calls(&recorded), 1);
+    // Files that remain held must not occupy the same first batch indefinitely.
+    sqlx::query(
+        "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
+             jsonb_build_object('id', nextval(pg_get_serial_sequence('copies', 'id')),
+                 'engine_file_id', -9000-n, 'relative_path', 'batch-' || n || '.mkv'))).*
+         FROM copies c CROSS JOIN generate_series(1, 53) n WHERE c.id = $1",
+    )
+    .bind(sample[0].0.copy)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let run_batch = || {
+        rules::request_run(
+            &t.pool,
+            &journal,
+            &st.engines,
+            &policy,
+            &asked,
+            false,
+            &outbox,
+            "user:owner",
+        )
+    };
+    let first = run_batch().await.unwrap();
+    assert_eq!((first.logged, first.sent, first.left), (50, 0, 5));
+    // A new copy after the sweep began belongs to the next sweep.
+    sqlx::query(
+        "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
+         jsonb_build_object('id', nextval(pg_get_serial_sequence('copies', 'id')),
+             'engine_file_id', -8000, 'relative_path', 'added-after-sweep.mkv'))).*
+         FROM copies c WHERE c.id = $1",
+    )
+    .bind(sample[0].0.copy)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let second = run_batch().await.unwrap();
+    assert_eq!(
+        (second.matched, second.logged, second.sent, second.left),
+        (first.matched, 5, 0, 0)
+    );
+    let covered: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT l.copy_id) FROM processing_rule_log l JOIN copies c ON c.id=l.copy_id
+         WHERE l.rule_id=$1 AND c.engine_file_id < -9000",
+    ).bind(asked.id).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(covered, 53);
+    // A preview selected before an edit or a pause cannot enqueue or record work.
+    sqlx::query("UPDATE processing_rules SET version=version+1 WHERE id=$1")
+        .bind(asked.id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let old = run_batch().await.unwrap_err();
+    assert!(matches!(old, rules::RequestRunError::Changed));
+    let previous = serde_json::json!({"generation":1});
+    let newer = serde_json::json!({"generation":2});
+    let mut tx = t.pool.begin().await.unwrap();
+    assert!(
+        processing_store::advance_manual_batch(&mut tx, "test-overlap", None, &previous)
+            .await
+            .unwrap()
+    );
+    assert!(
+        processing_store::advance_manual_batch(&mut tx, "test-overlap", Some(&previous), &newer)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !processing_store::advance_manual_batch(&mut tx, "test-overlap", Some(&previous), &newer)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
     t.drop_db().await;
 }
 

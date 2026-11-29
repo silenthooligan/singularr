@@ -19,7 +19,7 @@
     pruned: ['Cleared', 'mute'], superseded: ['Superseded', 'mute'],
     /* The processing controller's own: queued in Singularr, waiting in the worker, handing back, closed. */
     queued: ['Queued', 'info'], waiting: ['Waiting', 'proc'], handing_back: ['Importing', 'proc'],
-    placed: ['Completed', 'ok'], not_needed: ['Completed', 'mute'], cancelled: ['Canceled', 'mute'],
+    checked: ['Tdarr check passed', 'ok'], placed: ['Completed', 'ok'], not_needed: ['Completed', 'mute'], cancelled: ['Canceled', 'mute'],
   };
   const OPEN = ['staged', 'working', 'verifying', 'queued', 'waiting', 'handing_back'];
   const isOpen = r => OPEN.includes(r.state);

@@ -445,8 +445,13 @@ async fn title_page(
 ) -> Response {
     let (me, _) = signed_in!(state, headers);
     let rules = rules(state).await;
-    let shell = shell(&me, rules.as_ref(), Here::Title);
-    let t = match state.tmdb.details(kind, tmdb_id).await {
+    let mut shell = shell(&me, rules.as_ref(), Here::Title);
+    shell.poster_sources = poster_sources(headers);
+    let mut t = match state
+        .tmdb
+        .viewer_title(kind, tmdb_id, &state.config.watch_region)
+        .await
+    {
         Ok(Some(t)) => t,
         Ok(None) => {
             return html_response(
@@ -466,13 +471,38 @@ async fn title_page(
             );
         }
     };
-    let marks = states(state, &[tmdb_id]).await;
     let key = (kind.as_str().to_string(), tmdb_id);
+    let mut keys = vec![key.clone()];
+    keys.extend(
+        t.details
+            .recommended
+            .iter()
+            .chain(&t.details.similar)
+            .filter_map(|card| card.key()),
+    );
+    let ids: Vec<_> = keys.iter().map(|(_, id)| *id).collect();
+    let (marks, mut cached) = tokio::join!(states(state, &ids), cached_ratings(state, &keys));
     let title_state = marks.get(&key).cloned();
-    let mut readings = cached_ratings(state, std::slice::from_ref(&key))
-        .await
-        .remove(&key)
-        .unwrap_or_default();
+    for card in t
+        .details
+        .recommended
+        .iter_mut()
+        .chain(&mut t.details.similar)
+    {
+        if let Some(key) = card.key() {
+            card.state = marks.get(&key).cloned();
+            if let Some(stored) = cached.get(&key) {
+                let native = card
+                    .rating_sources
+                    .iter()
+                    .find(|r| r.source == "tmdb" && r.via == "tmdb")
+                    .cloned();
+                card.rating_sources.clone_from(stored);
+                RatingSource::prefer_tmdb(&mut card.rating_sources, native);
+            }
+        }
+    }
+    let mut readings = cached.remove(&key).unwrap_or_default();
     RatingSource::prefer_tmdb(
         &mut readings,
         RatingSource::tmdb(&key.0, tmdb_id, t.vote_average, t.vote_count),

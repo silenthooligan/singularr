@@ -770,6 +770,10 @@
     {
      "label": "Folder",
      "value": "folder"
+    },
+    {
+     "label": "Check only (stock Tdarr)",
+     "value": "check_only"
     }
    ],
    "key": "to",

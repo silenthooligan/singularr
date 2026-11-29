@@ -63,6 +63,8 @@ pub enum Shape {
     Topic,
     /// Text without spaces: a token, a key, a chat.
     Word,
+    /// A user-managed HMAC key, independent of the bearer credential.
+    SigningKey,
 }
 
 /// A value a field holds when nothing was given.
@@ -177,8 +179,15 @@ const WEBHOOK: &[Field] = &[
     Field::new("url", "URL", Input::Secret, Shape::Url)
         .required()
         .placeholder("https://example.com/hooks/singularr"),
-    Field::new("secret", "Secret", Input::Secret, Shape::Word)
+    Field::new("secret", "Bearer token", Input::Secret, Shape::Word)
         .help("Sent as a bearer token in the Authorization header"),
+    Field::new(
+        "signingSecret",
+        "Signing secret",
+        Input::Secret,
+        Shape::SigningKey,
+    )
+    .help("Use a separate random key of at least 32 bytes to sign each delivery with HMAC-SHA256"),
 ];
 
 const NTFY: &[Field] = &[
@@ -484,7 +493,7 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         // A run of the processing controller's that closed: its output in the library, or a run
         // that failed or was refused (an identity check that kept the library file).
         "processing_run_closed" => match text("state")? {
-            "imported" | "placed" => "processing.finished",
+            "imported" | "placed" | "checked" => "processing.finished",
             "failed" | "refused" => "processing.failed",
             _ => return None,
         },
@@ -918,6 +927,12 @@ fn read(field: &Field, value: &Value) -> Result<Value, String> {
                 Err("Letters, digits, - and _ only".to_string())
             }
         }
+        Shape::SigningKey => match value.as_str() {
+            Some(s) if (32..=512).contains(&s.len()) && s.trim() == s && plain(s) => Ok(json!(s)),
+            _ => Err(
+                "Use 32 to 512 bytes without surrounding whitespace or control characters".into(),
+            ),
+        },
         Shape::Word => {
             let text = as_text().unwrap_or_default();
             if text.len() > 512 || !plain(&text) || text.contains(char::is_whitespace) {
@@ -985,6 +1000,15 @@ pub fn check_settings(
                 errors.insert(format!("settings.{key}"), why);
             }
         }
+    }
+    if kind == ChannelType::Webhook
+        && let Some(key) = out.text("signingSecret")
+        && out.text("secret") == Some(key)
+    {
+        errors.insert(
+            "settings.signingSecret".into(),
+            "Use a signing secret distinct from the bearer token".into(),
+        );
     }
     if errors.is_empty() {
         Ok(out)

@@ -1286,6 +1286,8 @@ impl<'de> Deserialize<'de> for Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum To {
+    /// Verify the source with Tdarr and leave its contents unchanged.
+    CheckOnly,
     Manager,
     InPlace,
     Folder,
@@ -1294,6 +1296,7 @@ pub enum To {
 impl To {
     pub fn id(self) -> &'static str {
         match self {
+            To::CheckOnly => "check_only",
             To::Manager => "manager",
             To::InPlace => "in_place",
             To::Folder => "folder",
@@ -1567,7 +1570,9 @@ impl Flow {
                 .map_or(kinds.len(), |i| i + 1);
             kinds.insert(at, (StepKind::Join, None));
         }
-        kinds.push((StepKind::Result, None));
+        if self.output.to != To::CheckOnly {
+            kinds.push((StepKind::Result, None));
+        }
         if self.places() {
             kinds.push((StepKind::Place, None));
         }
@@ -1581,13 +1586,43 @@ impl Flow {
     /// What the flow's Tdarr graph depends on, hashed: the order and kinds of its steps, and
     /// `place` after them when the node places the output (the graph's `join` and `result` follow
     /// from the kinds). Eight hex digits (FNV-1a, a change marker and not a seal). A change of any
-    /// setting leaves it as it is, the verify step's health check too: the toolkit runs it.
+    /// toolkit setting leaves it as it is. A stock health mode is a compiled plugin input.
     pub fn steps_hash(&self) -> String {
+        if let Ok(health) = self.stock_health() {
+            return format!(
+                "{:08x}",
+                fnv1a(format!("stock-health-v1:{}", health.id()).as_bytes())
+            );
+        }
         let mut kinds: Vec<&str> = self.steps.iter().map(|s| s.kind().id()).collect();
         if self.places() {
             kinds.push(StepKind::Place.id());
         }
         format!("{:08x}", fnv1a(kinds.join(",").as_bytes()))
+    }
+
+    /// The verified Community flow supported by the stock compiler.
+    pub fn stock_health(&self) -> Result<Health, FlowError> {
+        if self.output.to != To::CheckOnly {
+            return Err(invalid_at(
+                "output.to",
+                "Stock Tdarr currently supports Check only. Conversions require a toolkit launcher.",
+            ));
+        }
+        let [Step::Verify(v)] = self.steps.as_slice() else {
+            return Err(invalid_at(
+                "steps",
+                "Check only takes one Verify step with a quick or thorough health check.",
+            ));
+        };
+        if v.tracks_agree.is_some() || v.video_coverage.is_some() || v.size.is_some() {
+            return Err(invalid_at(
+                "steps",
+                "The stock health check supports only the Health setting.",
+            ));
+        }
+        v.health
+            .ok_or_else(|| invalid_at("steps", "Choose a quick or thorough health check."))
     }
 
     /// The flow's verify step, when it has one.
@@ -1733,6 +1768,15 @@ impl Flow {
                     after.kind().id()
                 ),
             ));
+        }
+        if self.output.to == To::CheckOnly {
+            self.stock_health()?;
+            if self.output.name.is_some() || !self.output.group.is_empty() {
+                return Err(invalid_at(
+                    "output",
+                    "Check only keeps the original file and name.",
+                ));
+            }
         }
         check_output(&self.output).map_err(|e| e.at(Spot::field("output")))?;
         if self.replaces.len() > MOST_ITEMS {

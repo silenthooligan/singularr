@@ -186,7 +186,7 @@
     const audio = own.some(s => s.kind === 'audio');
     const out = [...own];
     if (video && audio) { let last = -1; out.forEach((s, i) => { if (!s.added && makes(s)) last = i; }); out.splice(last + 1, 0, added('join')); }
-    out.push(added('result'));
+    if (flow.output?.to !== 'check_only') out.push(added('result'));
     if (['in_place', 'folder'].includes(flow.output?.to)) out.push(added('place'));
     return out;
   }
@@ -306,7 +306,7 @@
     });
     view.onclick = e => {
       const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
-      if (b.hasAttribute('data-new')) newFlow(rows, ctx);
+      if (b.hasAttribute('data-new')) newFlow(rows, all.controller);
       else if (b.hasAttribute('data-more')) {
         MQ.menu(b, [
           pinned
@@ -348,24 +348,35 @@
   }
 
   /* New flow: a name, its key, and what it starts from: a video step, or a copy of a flow. */
-  function newFlow(rows, ctx) {
+  function newFlow(rows, controller) {
     const keys = new Set(rows.map(f => f.key));
     const dlg = MQ.dialog({ title: 'New flow', body: html`<div class="fl-form">
         <div class="mq-field"><label for="nf-name">Name</label><input class="mq-input" id="nf-name" maxlength="120" autofocus></div>
         <div class="mq-field"><label for="nf-key">Key</label><input class="mq-input mono" id="nf-key" maxlength="48" spellcheck="false"><small>Lowercase letters, digits and hyphens</small></div>
-        <div class="mq-field"><label for="nf-from">Start from</label><select class="mq-select" id="nf-from"><option value="">A video step</option>${rows.map(f => html`<option value="${f.key}">Copy of ${f.name}</option>`)}</select></div>
+        <div class="mq-field"><label for="nf-from">Start from</label><select class="mq-select" id="nf-from"><option value="">A video step</option><option value=":health">Stock Tdarr health check</option>${rows.map(f => html`<option value="${f.key}">Copy of ${f.name}</option>`)}</select></div>
         <p class="fl-err" role="alert"></p></div>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-make>Add flow</button>` });
     const name = $('#nf-name', dlg.el); const key = $('#nf-key', dlg.el); let typed = false;
+    const starter = $('#nf-from', dlg.el);
+    if (!controller?.launcher) starter.value = ':health';
+    const hint = document.createElement('small');
+    starter.after(hint);
+    const explain = () => {
+      hint.textContent = starter.value === ':health' ? 'Checks the original file. Quick scans with HandBrake. Thorough decodes with FFmpeg.' : '';
+    };
+    starter.addEventListener('change', explain);
+    explain();
     name.addEventListener('input', () => { if (!typed) key.value = slug(name.value); });
     key.addEventListener('input', () => { typed = true; });
     $('[data-make]', dlg.el).addEventListener('click', async () => {
       const err = $('.fl-err', dlg.el); const n = name.value.trim(); const k = key.value.trim();
       const why = !n ? 'Name required' : !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(k) ? 'Key: lowercase letters, digits and hyphens' : keys.has(k) || ['import', 'schema'].includes(k) ? 'Key already in use' : '';
       if (why) { err.textContent = why; return; }
-      const from = $('#nf-from', dlg.el).value;
+      const from = starter.value;
       let body;
-      if (from) {
+      if (from === ':health') {
+        body = { steps: [{ kind: 'verify', health: 'quick' }], output: { to: 'check_only' } };
+      } else if (from) {
         const f = await flowRecord(from, '', 'processing-flow.json');
         if (!f?.flow) { err.textContent = "Couldn't load flow"; return; }
         body = clone(f.flow); delete body.replaces; delete body.why;
@@ -512,7 +523,7 @@
     }
     const was = st.saved;
     st.f = r.data; st.saved = clone(r.data.flow); st.draft = clone(r.data.flow); st.problem = null;
-    const order = flow => (flow.steps || []).map(s => s.kind).join(',') + (['in_place', 'folder'].includes(flow.output?.to) ? ',place' : '');
+    const order = flow => (flow.steps || []).map(s => flow.output?.to === 'check_only' ? s.kind + ':' + (s.health || '') : s.kind).join(',') + (['in_place', 'folder'].includes(flow.output?.to) ? ',place' : '');
     MQ.toast(order(was) === order(st.saved) ? `Saved as version ${r.data.version}` : `Saved as version ${r.data.version}, Apply needed`, 'ok');
     paintHead(st);
     if (st.here() && st.tab === 'steps') steps($('#fl-part', st.view), st);
@@ -525,6 +536,7 @@
     const item = st.item;
     const problemAt = st.problem?.spot || {};
     const bad = id => (st.problem && ((problemAt.step && String(problemAt.step) === id) || (!problemAt.step && id === 'applies' && /^(applies|managers|roots)$/.test(problemAt.field || '')) || (!problemAt.step && id === 'output' && /^output/.test(problemAt.field || ''))));
+    const stock = flow.output?.to === 'check_only';
     const kinds = FORM.steps.filter(sf => !sf.most || flow.steps.filter(s => s.kind === sf.kind).length < sf.most);
     const row = (id, num, label, line, o = {}) => html`<li class="fl-item${id === item ? ' is-on' : ''}${o.fixed ? ' is-fixed' : ''}${bad(id) ? ' is-bad' : ''}">${o.fixed
       ? html`<span class="fl-num"></span><span class="fl-label">${label}</span><span class="fl-line"></span>`
@@ -543,7 +555,7 @@
     const unplaced = st.problem && !problemAt.step && !/^(applies|managers|roots|output)/.test(problemAt.field || '');
     host.innerHTML = String(html`${unplaced ? html`<div class="fl-unplaced">${MQ.callout("Couldn't save flow", st.problem.text, 'bad')}</div>` : ''}<div class="fl-editor">
       <aside class="mq-panel fl-list"><ol>${items}
-        ${st.editable ? html`<li class="fl-add"><button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-add${kinds.length ? '' : off('Not available')}>${icon('plus', 'mq-icon--sm')}Add step</button></li>` : ''}
+        ${st.editable && !stock ? html`<li class="fl-add"><button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-add${kinds.length ? '' : off('Not available')}>${icon('plus', 'mq-icon--sm')}Add step</button></li>` : ''}
         ${row('output', '', 'Output', groups ? words(groups, out.group) || words(FORM.output.find(f => f.key === 'to'), out.to) : '')}</ol></aside>
       <section class="fl-settings" id="fl-settings"></section></div>`);
     settings($('#fl-settings', host), st);
@@ -596,7 +608,10 @@
       host.innerHTML = String(html`<div class="mq-panel"><div class="mq-panel-head"><h3>Output</h3></div>
         <div class="mq-panel-body fl-body">${problem && /^output/.test(problem.spot?.field || '') && !problem.spot.step ? callout : ''}<div id="fl-out"></div></div></div>`);
       flow.output ||= { to: 'manager' };
-      const shown = FORM.output.filter(f => !f.with || f.with.values.some(v => same(v, flow.output[f.with.key])));
+      const shown = FORM.output.filter(f => {
+        if (flow.output.to === 'check_only' && f.key !== 'to' && blank(flow.output[f.key])) return false;
+        return !f.with || f.with.values.some(v => same(v, flow.output[f.with.key]));
+      });
       fieldTable($('#fl-out', host), st, shown, flow.output, [], { output: true, saved: st.saved.output || {}, spotField: f => (problem?.spot?.field === `output.${f.key}` ? problem : null) });
       return;
     }
@@ -611,7 +626,10 @@
       const obj = g.at ? (step[g.at] ||= {}) : step;
       const cols = shownColumns(step, g, st.added);
       const was = st.saved.steps?.[i]?.kind === step.kind ? st.saved.steps[i] : null;
-      fieldTable($(`[data-group="${gi}"]`, host), st, g.fields, obj, cols, {
+      const fields = flow.output?.to === 'check_only' && step.kind === 'verify'
+        ? g.fields.filter(f => f.key === 'health' || !blank(obj[f.key]))
+        : g.fields;
+      fieldTable($(`[data-group="${gi}"]`, host), st, fields, obj, cols, {
         label: g.label, group: g, step, saved: was ? (g.at ? was[g.at] || {} : was) : null,
         spotField: f => (spot && (spot.part || '') === (g.at || '') && spot.field === f.key ? spot : null),
         canAdd: g.columns && st.editable ? columnsOf().filter(c => !cols.includes(c)) : [],

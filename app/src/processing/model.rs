@@ -28,6 +28,7 @@ pub const QUEUED: &str = "queued";
 pub const WAITING: &str = "waiting";
 pub const HANDING_BACK: &str = "handing_back";
 pub const PLACED: &str = "placed";
+pub const CHECKED: &str = "checked";
 pub const NOT_NEEDED: &str = "not_needed";
 pub const FAILED: &str = "failed";
 pub const REFUSED: &str = "refused";
@@ -35,7 +36,8 @@ pub const CANCELLED: &str = "cancelled";
 /// The states a run is open in. Every other state is closed.
 pub const OPEN_STATES: [&str; 6] = [STAGED, VERIFYING, QUEUED, WAITING, WORKING, HANDING_BACK];
 /// The states a closed run can be in.
-pub const CLOSED_STATES: [&str; 8] = [
+pub const CLOSED_STATES: [&str; 9] = [
+    CHECKED,
     IMPORTED,
     FAILED,
     REFUSED,

@@ -3,6 +3,18 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## Unreleased
+
+- Home and Settings open management setup. Choose Singularr Native for the built-in library tools or Connected stack to configure existing services. Each path explains who performs acquisition, what works on a fresh installation, and which capabilities are planned.
+- The native viewer title page brings together certification, runtime, cast roles, related titles, ratings and episode availability. Missing artwork keeps the primary action near the top on phones.
+- The processing controller supports a stock Tdarr health-check flow. The result names the worker that reported it and preserves the original file.
+- Webhook channels support optional HMAC signing and stable delivery identifiers. An example external script verifies delivery signatures and handles retries.
+
+- Movie and show pages, library views, Discover and Requests can show ratings from native data sources, with distinct critic and audience scores. Source selection, rating filters and keyboard-accessible view switches are available in the workspace.
+- Processing rules show the files and evidence behind a preview. Manual batches retain progress past protected files, report what was queued, and link to the rule log.
+- Webhook retries retain their delivery identifier. A late acknowledgement cannot overwrite a newer attempt.
+- Tautulli playback history uses a standalone connector crate. A malformed entry on a full page no longer hides older plays.
+
 ## 0.2.1 (beta)
 
 - Search from the movie, show, season, episode or file you are viewing. Choose an automatic manager search or compare releases for that selection.

@@ -1918,6 +1918,15 @@ pub enum Acted {
 /// access is `act`.
 #[async_trait]
 pub trait Processor: Send + Sync {
+    /// Verify that the worker offers the installed Community plugins for a check-only flow.
+    async fn check_health_plugins(&self, _mode: &str) -> Result<(), EngineError> {
+        Err(EngineError::Decode {
+            engine: self.id().to_string(),
+            what: "flow plugins",
+            message: "This worker does not offer a stock health check catalog".into(),
+        })
+    }
+
     /// The integration id.
     fn id(&self) -> &str;
     /// The integration type: `hush`, `tdarr`.

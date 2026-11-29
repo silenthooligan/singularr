@@ -858,6 +858,7 @@ fn output() -> Vec<Field> {
                 choice(To::Manager, "Manager"),
                 choice(To::InPlace, "In place"),
                 choice(To::Folder, "Folder"),
+                choice(To::CheckOnly, "Check only (stock Tdarr)"),
             ],
         )),
         Field {

@@ -1,0 +1,87 @@
+{
+  "inputFile": [
+    [
+      {
+        "pluginName": "inputFile",
+        "sourceRepo": "Community",
+        "version": "1.0.0",
+        "isStartPlugin": true,
+        "requiresVersion": "2.11.01",
+        "inputs": [
+          {
+            "name": "fileAccessChecks",
+            "type": "boolean",
+            "defaultValue": "false",
+            "inputUI": {
+              "type": "switch"
+            }
+          },
+          {
+            "name": "pauseNodeIfAccessChecksFail",
+            "type": "boolean",
+            "defaultValue": "false",
+            "inputUI": {
+              "type": "switch"
+            }
+          }
+        ],
+        "outputs": [
+          {
+            "number": 1
+          }
+        ]
+      }
+    ],
+    "Community"
+  ],
+  "runHealthCheck": [
+    [
+      {
+        "pluginName": "runHealthCheck",
+        "sourceRepo": "Community",
+        "version": "1.0.0",
+        "isStartPlugin": false,
+        "requiresVersion": "2.11.01",
+        "inputs": [
+          {
+            "name": "type",
+            "type": "string",
+            "defaultValue": "quick",
+            "inputUI": {
+              "type": "dropdown",
+              "options": [
+                "quick",
+                "thorough"
+              ]
+            }
+          },
+          {
+            "name": "gpuAcceleration",
+            "type": "string",
+            "defaultValue": "auto",
+            "inputUI": {
+              "type": "dropdown",
+              "options": [
+                "auto",
+                "none",
+                "nvenc",
+                "qsv",
+                "vaapi",
+                "videotoolbox",
+                "rkmpp",
+                "dxva2",
+                "d3d11va"
+              ]
+            }
+          }
+        ],
+        "outputs": [
+          {
+            "number": 1
+          }
+        ]
+      }
+    ],
+    "Community"
+  ]
+}
