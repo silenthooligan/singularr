@@ -10,6 +10,7 @@ FIRST = 73000
 CALLS = Path("/tmp/publisher-calls")
 PAUSE = Path("/tmp/publisher-rate-limit")
 RECOVERED = Path("/tmp/publisher-recovered")
+PROVIDER_ERROR = Path("/tmp/publisher-error")
 JOB = "seerr:ratings"
 
 
@@ -27,6 +28,8 @@ def serve(handler):
             log.write(f"{kind} {tmdb}\n")
         if PAUSE.exists():
             status, body = 429, {}
+        elif tmdb == FIRST and kind == "movie" and PROVIDER_ERROR.exists():
+            body = {"rt": {"error": "Temporary publisher failure"}}
         elif tmdb == FIRST + 2 and kind == "movie" and not RECOVERED.exists():
             status, body = 503, {}
         else:
@@ -82,6 +85,8 @@ def client(action):
     if action == "recover":
         PAUSE.unlink()
         RECOVERED.touch()
+    if action == "error-response":
+        PROVIDER_ERROR.touch()
     prior = job(JOB)["runs"]
     if action != "initial":
         status, _ = api(f"/jobs/{JOB}/run", "POST")
@@ -94,10 +99,13 @@ def client(action):
     if action == "limit":
         assert len(used) == 1, used
         return
-    assert action in ("initial", "recover") and 1 <= len(used) <= 12, used
+    assert action in ("initial", "recover", "error-response") and 1 <= len(used) <= 12, used
     assert len(set(used)) == len(used), used
     if action == "recover":
         assert set(before).intersection(used) == {("movie", FIRST + 2)}, used
+        return
+    if action == "error-response":
+        assert set(before).intersection(used) == {("movie", FIRST)}, used
         return
     assert not set(before).intersection(used), used
     assert len(used) == 12 and any(tmdb >= 83000 for _, tmdb in used), used
@@ -153,6 +161,13 @@ def exercise(docker, sql, fixture):
     sql(f"UPDATE request_rating_sets SET retry_at=now() WHERE connector='seerr' AND kind='movie' AND tmdb_id={FIRST+2}")
     phase("recover")
     assert sql(f"SELECT observed_at IS NOT NULL AND jsonb_array_length(readings)=2 FROM request_rating_sets WHERE connector='seerr' AND kind='movie' AND tmdb_id={FIRST+2}") == "t"
+    original = f" FROM request_rating_sets WHERE connector='seerr' AND kind='movie' AND tmdb_id={FIRST}"
+    cached = "SELECT jsonb_build_array(readings,observed_at)::text" + original
+    before = sql(cached)
+    sql(open_window)
+    sql(f"UPDATE request_rating_sets SET retry_at=now() WHERE connector='seerr' AND kind='movie' AND tmdb_id={FIRST}")
+    phase("error-response")
+    assert sql(cached) == before and sql("SELECT retry_at BETWEEN now() AND now()+interval '6 minutes'" + original) == "t"
     print("Scheduled publisher scores passed typed tables, zero and missing scores, fair coverage, bounded retries and recovery.")
 
 
