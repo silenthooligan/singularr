@@ -1418,7 +1418,9 @@ mod tests {
             Some("https://thetvdb.com/dereferrer/series/81189")
         );
         let json = serde_json::to_value(&r).unwrap();
-        assert_eq!(json["seasons"][0]["airDate"], "2008-01-20");
+        assert_eq!(json["seasons"][0]["number"], 0);
+        assert_eq!(json["seasons"][0]["airDate"], "2009-02-17");
+        assert_eq!(json["seasons"][1]["airDate"], "2008-01-20");
         assert!(json["seasons"][0]["inLibrary"].is_array());
         assert_eq!(json["crew"][0]["dept"], "Directing");
     }
