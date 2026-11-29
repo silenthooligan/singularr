@@ -9,6 +9,7 @@
 use super::routes::ApiQuery;
 use super::state::AppState;
 use crate::catalog::store::{self as catalog_store, TitleRef};
+use crate::core::auth::Caller;
 use crate::core::error::AppError;
 use crate::core::model::Event;
 use crate::core::schema::ProblemDoc;
@@ -16,7 +17,7 @@ use crate::core::store as core_store;
 use crate::core::units;
 use axum::extract::State;
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,8 +39,8 @@ pub struct JournalQuery {
     /// (`request_added`).
     pub kind: Option<String>,
     /// Who made it, separated by commas: as the answer's actor writes it (`integration:radarr`,
-    /// `user:owner@example.org`, `key:dashboard`, `system:policy`) or as stored
-    /// (`sync:radarr`).
+    /// `user:owner@example.org`, `key:12` for the API key 12, `system:policy`) or as stored
+    /// (`sync:radarr`, `key:12:Home Assistant`).
     pub actor: Option<String>,
     /// Words in the summary's facts: titles, names, files, kinds.
     pub q: Option<String>,
@@ -368,10 +369,19 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
             id: who.to_string(),
             name: who.to_string(),
         },
-        Some(("key", name)) => JournalActor {
-            kind: "key".to_string(),
-            id: name.to_string(),
-            name: name.to_string(),
+        // A key names its id and its name (`key:12:Home Assistant`); one of before keys carried
+        // their id, its name alone.
+        Some(("key", rest)) => match crate::core::auth::key_of_actor(stored) {
+            Some((Some(id), name)) => JournalActor {
+                kind: "key".to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+            },
+            _ => JournalActor {
+                kind: "key".to_string(),
+                id: rest.to_string(),
+                name: rest.to_string(),
+            },
         },
         Some(("sync", id)) => JournalActor {
             kind: "integration".to_string(),
@@ -391,7 +401,16 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
     }
 }
 
-/// The stored actors an actor of the answer stands for, for the `actor` filter.
+/// The API key an actor of the answer names by its id: `key:12`.
+fn key_id_of(asked: &str) -> Option<i64> {
+    asked
+        .strip_prefix("key:")
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse().ok())
+}
+
+/// The stored actors an actor of the answer stands for, for the `actor` filter. A key by its id
+/// is the route's: its name is read from the keys.
 fn stored_actors(asked: &str) -> Vec<String> {
     match asked.split_once(':') {
         Some(("integration", id)) => vec![format!("sync:{id}")],
@@ -1060,14 +1079,32 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 }
             }
         }
-        "key_created" => {
-            let scopes = list(b, "scopes");
-            if scopes.is_empty() {
-                "Created".to_string()
-            } else {
-                format!("Created with scopes {}", and(&scopes))
+        "key_created" => match b.get("grants").and_then(Value::as_array) {
+            // A key made with grants: each area, narrowed or whole.
+            Some(grants) if grants.is_empty() => "Created read-only".to_string(),
+            Some(grants) => {
+                let words: Vec<String> = grants
+                    .iter()
+                    .filter_map(|g| {
+                        let area = g.get("area").and_then(Value::as_str)?;
+                        Some(if g.get("actions").is_some_and(|a| !a.is_null()) {
+                            format!("{area} (narrowed)")
+                        } else {
+                            area.to_string()
+                        })
+                    })
+                    .collect();
+                format!("Created with grants {}", and(&words))
             }
-        }
+            None => {
+                let scopes = list(b, "scopes");
+                if scopes.is_empty() {
+                    "Created".to_string()
+                } else {
+                    format!("Created with scopes {}", and(&scopes))
+                }
+            }
+        },
         "key_revoked" => "Revoked".to_string(),
         "request_added" => labeled(
             &format!(
@@ -1193,11 +1230,12 @@ fn seq(text: &str) -> Option<i64> {
 
 /// The journal, newest first, as the Journal page draws it: each event with its actor, its
 /// subject and a line in plain words. Paged with `before` (the answer's `next`); filtered by
-/// `kind`, `actor` and words (`q`).
+/// `kind`, `actor` and words (`q`). A key reads every event but the keys' own.
 #[utoipa::path(get, path = "/api/v1/journal", tag = "journal", params(JournalQuery),
     responses((status = 200, body = JournalPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn journal(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<JournalQuery>,
 ) -> Result<Json<JournalPage>, AppError> {
     let limit = q.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
@@ -1234,27 +1272,52 @@ async fn journal(
         }
         kinds.extend(stored.into_iter().map(str::to_string));
     }
-    let actors: Vec<String> = q
+    let asked_actors: Vec<&str> = q
         .actor
         .as_deref()
         .unwrap_or("")
         .split(',')
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .flat_map(stored_actors)
+        .collect();
+    // A key by its id stands for `key:<id>:<name>`; a key that does not exist for nothing.
+    let keys = if caller.owner_only("API keys").is_ok()
+        && asked_actors.iter().any(|a| key_id_of(a).is_some())
+    {
+        core_store::list_api_keys(&state.pool).await?
+    } else {
+        Vec::new()
+    };
+    let actors: Vec<String> = asked_actors
+        .iter()
+        .flat_map(|a| match key_id_of(a) {
+            Some(id) if matches!(&caller, Caller::Key { id: own, .. } if *own == id) => {
+                vec![caller.actor()]
+            }
+            Some(id) => vec![match keys.iter().find(|k| k.id == id) {
+                Some(k) => format!("key:{}:{}", k.id, k.name),
+                None => format!("key:{id}:"),
+            }],
+            None => stored_actors(a),
+        })
         .collect();
     let kinds: Vec<String> = kinds.into_iter().collect();
-    let rows = core_store::find_events(
+    let rows = core_store::find_events_hiding(
         &state.pool,
         &kinds,
         &actors,
         q.q.as_deref(),
         before,
         i64::from(limit) + 1,
+        Some(&caller),
     )
     .await?;
     let more = rows.len() > limit as usize;
-    let rows: Vec<Event> = rows.into_iter().take(limit as usize).collect();
+    let rows: Vec<Event> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|e| singularr_platform::api::project_event(&caller, e))
+        .collect();
     let next = if more {
         rows.last().map(|e| format!("e-{}", e.id))
     } else {

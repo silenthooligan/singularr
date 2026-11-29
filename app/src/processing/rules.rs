@@ -356,6 +356,7 @@ async fn apply(
     engines: &EngineSet,
     sync: bool,
     outbox: &Outbox,
+    actor: Option<&str>,
     matched: Vec<(&RuleRow, &RuleFile, String, Option<i64>)>,
     sent: &mut HashSet<String>,
 ) -> Result<Vec<NewLog>, String> {
@@ -415,7 +416,7 @@ async fn apply(
                     out.push(entry);
                     continue;
                 };
-                let act = sends::by_rule(RuleSend {
+                let mut act = sends::by_rule(RuleSend {
                     rule: rule.id,
                     copy: file.copy,
                     claim,
@@ -425,6 +426,15 @@ async fn apply(
                     flow: &rule.flow,
                     event,
                 });
+                // Scheduled rules retain a delegated key's authority through dispatch.
+                // A manual run records the person or key that requested this evaluation.
+                if let Some(principal) = actor.or_else(|| {
+                    rule.updated_by
+                        .starts_with("key:")
+                        .then_some(rule.updated_by.as_str())
+                }) {
+                    act.actor = principal.to_string();
+                }
                 match outbox.enqueue(&mut tx, act).await {
                     Ok(Enqueued::New(act) | Enqueued::Same(act)) => {
                         store::name_act(tx.conn(), claim, act.id)
@@ -537,7 +547,10 @@ pub async fn import_pass(
                 .is_none_or(|p| !own.contains(&(p.clone(), rule.id, *event)))
         });
         let mut sent: HashSet<String> = claims.iter().map(|(path, ..)| path.clone()).collect();
-        entries = apply(pool, journal, engines, sync, outbox, matched, &mut sent).await?;
+        entries = apply(
+            pool, journal, engines, sync, outbox, None, matched, &mut sent,
+        )
+        .await?;
     }
     passed.logged = entries.len();
     passed.sent = entries.iter().filter(|e| e.claimed).count();
@@ -582,6 +595,7 @@ pub struct RequestRun {
 /// Run a rule now for the files it matches: the ones not sent before, at most [`REQUEST_MAX`],
 /// each decided and logged like an import. The caller checks that the rule is on. The sends go to
 /// `outbox`.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_run(
     pool: &PgPool,
     journal: &Journal,
@@ -590,6 +604,7 @@ pub async fn request_run(
     rule: &RuleRow,
     sync: bool,
     outbox: &Outbox,
+    actor: &str,
 ) -> Result<RequestRun, String> {
     let db = |e: sqlx::Error| e.to_string();
     let found = matching(pool, &rule.conditions, policy).await.map_err(db)?;
@@ -608,16 +623,39 @@ pub async fn request_run(
         .take(REQUEST_MAX)
         .map(|(f, why)| (rule, f, why.clone(), None))
         .collect();
-    let entries = apply(pool, journal, engines, sync, outbox, taken, &mut sent).await?;
-    let mut tx = pool.begin().await.map_err(db)?;
-    store::insert_log(&mut tx, &entries).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
-    Ok(RequestRun {
+    let entries = apply(
+        pool,
+        journal,
+        engines,
+        sync,
+        outbox,
+        Some(actor),
+        taken,
+        &mut sent,
+    )
+    .await?;
+    let result = RequestRun {
         matched: found.len(),
         logged: entries.len(),
         sent: entries.iter().filter(|e| e.claimed).count(),
         left: fresh.len().saturating_sub(REQUEST_MAX),
-    })
+    };
+    let mut tx = journal.begin(pool).await.map_err(db)?;
+    store::insert_log(tx.conn(), &entries).await.map_err(db)?;
+    tx.append_one(crate::core::journal::event(
+        "processing_rule_ran",
+        "rule",
+        rule.id,
+        actor,
+        serde_json::json!({
+            "version": rule.version, "matched": result.matched, "logged": result.logged,
+            "sent": result.sent, "left": result.left
+        }),
+    ))
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(result)
 }
 
 #[cfg(test)]

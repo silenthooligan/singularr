@@ -1,9 +1,11 @@
 //! The `/api/v1` routes that ask a manager to search, grab, import or remove
 //! (`crate::acquire`).
 //!
-//! Every route is the owner's alone. The interactive search is a read and answers under read
-//! access too; every other route is an act of the outbox: 403 `singularr.not_allowed` while
-//! Singularr may only read the manager, before anything is asked of it. A second search of a
+//! Every route is the owner's, or a key's granted `acquire` (`api::gates`): the interactive
+//! search is a read of the area and answers under read access too; every other route is an act of
+//! the outbox, for a key whose grant covers the manager's action (`acquire` whole, or narrowed to
+//! it): 403 `singularr.forbidden` for a key without it, 403 `singularr.not_allowed` for everyone
+//! while Singularr may only read the manager, before anything is asked of it. A second search of a
 //! title while one is asked answers 409 `singularr.busy`. An act's key is the caller's
 //! `Idempotency-Key` header, else the request's hash and its 5 min bucket. A worker of the acts
 //! queue sends it once; the route waits for it as long as a slow manager takes at most. The
@@ -98,6 +100,7 @@ fn refused(e: AcquireError) -> Response {
         AcquireError::NotFound(m) => AppError::not_found(m).into_response(),
         AcquireError::BadRequest(m) => AppError::bad_request(m).into_response(),
         AcquireError::NotAllowed(m) => not_allowed(m),
+        AcquireError::Forbidden(m) => AppError::Forbidden(m).into_response(),
         AcquireError::Busy(m) => problem(StatusCode::CONFLICT, "singularr.busy", "Busy", m),
         AcquireError::NotOffered(m) => problem(
             StatusCode::CONFLICT,
@@ -116,13 +119,9 @@ fn refused(e: AcquireError) -> Response {
     }
 }
 
-/// Why an ask is not made: not the owner, or the integrations are not read. `None`: it may be.
-fn not_the_owner(state: &AppState, caller: &Caller) -> Option<Response> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Some(
-            AppError::Forbidden("Only the owner can ask the managers.".to_string()).into_response(),
-        );
-    }
+/// Why an ask is not made: the integrations are not read. `None`: it may be. Who asks is the
+/// gates' (`acquire`) and each act's (`Asker::may_act`).
+fn not_asked(state: &AppState) -> Option<Response> {
     if !state.config.sync.enabled {
         return Some(problem(
             StatusCode::CONFLICT,
@@ -134,12 +133,18 @@ fn not_the_owner(state: &AppState, caller: &Caller) -> Option<Response> {
     None
 }
 
-fn asker<'a>(state: &'a AppState, policy: &'a ActivePolicy, actor: &'a str) -> Asker<'a> {
+fn asker<'a>(
+    state: &'a AppState,
+    policy: &'a ActivePolicy,
+    caller: &'a Caller,
+    actor: &'a str,
+) -> Asker<'a> {
     Asker {
         pool: &state.pool,
         engines: &state.engines,
         config: &state.config,
         policy,
+        caller,
         actor,
     }
 }
@@ -485,12 +490,11 @@ async fn answer_one(state: &AppState, headers: &HeaderMap, actor: &str, ask: Ask
 /// The manager's interactive search for a title: every release its indexers offer for the
 /// movie, a season (`season`) or one episode (`season` and `episode`), each with Singularr's
 /// verdict in the title's quality profile beside the manager's, and the files held now. It
-/// asks every indexer and can take a minute; it is a read and answers under read access. The
-/// owner alone.
+/// asks every indexer and can take a minute; it is a read and answers under read access.
 #[utoipa::path(get, path = "/api/v1/titles/{id}/releases", tag = "acquire",
     params(("id" = String, Path, description = "The title's id: `movie-603`, `show-1396`, or its catalog number"), ReleasesQuery),
     responses((status = 200, body = ReleaseList), (status = 400, body = ProblemDoc),
-        (status = 403, description = "Not the owner", body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 403, description = "A key without the `acquire` grant", body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: a search of the title runs now", body = ProblemDoc),
         (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn title_releases(
@@ -499,12 +503,12 @@ async fn title_releases(
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ReleasesQuery>,
 ) -> Response {
-    if let Some(r) = not_the_owner(&state, &caller) {
+    if let Some(r) = not_asked(&state) {
         return r;
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    let ask = asker(&state, &policy, &actor);
+    let ask = asker(&state, &policy, &caller, &actor);
     answer(
         async {
             let t = ask.target(&id).await?;
@@ -518,7 +522,7 @@ async fn title_releases(
 /// indexer: an act of the outbox, sent once, confirmed when the manager's queue or its grab
 /// records show the grab. A second ask of the release while its act is open is that act. A grab
 /// of it confirmed within the last day answers with that act (`earlier`) and sends nothing:
-/// `again` asks for a new one. The owner alone, while the manager's `grab` has write access.
+/// `again` asks for a new one. While the manager's `grab` has write access.
 #[utoipa::path(post, path = "/api/v1/titles/{id}/grab", tag = "acquire",
     params(("id" = String, Path, description = "The title's id"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same grab. 1 to 255 visible ASCII characters")),
@@ -526,7 +530,7 @@ async fn title_releases(
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The manager has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = ActView),
         (status = 400, body = ProblemDoc),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the manager is read-only", body = ProblemDoc),
+        (status = 403, description = "`singularr.forbidden`: a key whose grants leave the manager's `grab` out; `singularr.not_allowed`: the manager is read-only", body = ProblemDoc),
         (status = 404, description = "Not in the last search", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: the manager said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
         (status = 502, body = ProblemDoc),
@@ -539,12 +543,12 @@ async fn title_grab(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<GrabRequest>,
 ) -> Response {
-    if let Some(r) = not_the_owner(&state, &caller) {
+    if let Some(r) = not_asked(&state) {
         return r;
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    let ask = asker(&state, &policy, &actor);
+    let ask = asker(&state, &policy, &caller, &actor);
     let t = match ask.target(&id).await {
         Ok(t) => t,
         Err(e) => return refused(e),
@@ -576,8 +580,8 @@ async fn title_grab(
 
 /// Ask the manager to search for the title: the movie; a whole show, one season (`season`) or
 /// episodes of a season (`season` and `episodes`). An act of the outbox, confirmed when its
-/// command completed, sent again when the manager no longer knows it. The owner alone, while the
-/// manager's `search` has write access.
+/// command completed, sent again when the manager no longer knows it. While the manager's
+/// `search` has write access.
 #[utoipa::path(post, path = "/api/v1/titles/{id}/search", tag = "acquire",
     params(("id" = String, Path, description = "The title's id"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same search")),
@@ -597,12 +601,12 @@ async fn title_search(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<SearchRequest>,
 ) -> Response {
-    if let Some(r) = not_the_owner(&state, &caller) {
+    if let Some(r) = not_asked(&state) {
         return r;
     }
     let policy = state.policy.current();
     let actor = caller.actor();
-    let ask = asker(&state, &policy, &actor);
+    let ask = asker(&state, &policy, &caller, &actor);
     let t = match ask.target(&id).await {
         Ok(t) => t,
         Err(e) => return refused(e),
@@ -630,8 +634,8 @@ async fn title_search(
 
 /// Import a download its manager refused, as it is: the files its manual import offers, in the
 /// import mode its download client allows. An act of the outbox, confirmed when its command
-/// completed and the title holds the file. The owner alone, while `import` has write access on
-/// the manager that owns the download.
+/// completed and the title holds the file. While `import` has write access on the manager that
+/// owns the download.
 #[utoipa::path(post, path = "/api/v1/activity/queue/{id}/import", tag = "acquire",
     params(("id" = String, Path, description = "The queue row's id: `q-<hash>`"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same import")),
@@ -648,7 +652,7 @@ async fn queue_import(
     headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> Response {
-    if let Some(r) = not_the_owner(&state, &caller) {
+    if let Some(r) = not_asked(&state) {
         return r;
     }
     let policy = state.policy.current();
@@ -665,7 +669,7 @@ async fn queue_import(
     {
         return r;
     }
-    let ask = asker(&state, &policy, &actor);
+    let ask = asker(&state, &policy, &caller, &actor);
     match ask.import(hash_of(&id)).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
@@ -674,8 +678,8 @@ async fn queue_import(
 
 /// Take a download out of its manager's queue and the download client; with `blocklist=true`
 /// its release is not grabbed again. An act of the outbox, confirmed when the queue no longer
-/// lists the entry, sent again while it does. The owner alone, while `remove` has write access
-/// on the manager that owns the download.
+/// lists the entry, sent again while it does. While `remove` has write access on the manager that
+/// owns the download.
 #[utoipa::path(delete, path = "/api/v1/activity/queue/{id}", tag = "acquire",
     params(("id" = String, Path, description = "The queue row's id: `q-<hash>`"), RemoveQuery,
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same removal")),
@@ -692,7 +696,7 @@ async fn queue_remove(
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<RemoveQuery>,
 ) -> Response {
-    if let Some(r) = not_the_owner(&state, &caller) {
+    if let Some(r) = not_asked(&state) {
         return r;
     }
     let policy = state.policy.current();
@@ -710,7 +714,7 @@ async fn queue_remove(
     {
         return r;
     }
-    let ask = asker(&state, &policy, &actor);
+    let ask = asker(&state, &policy, &caller, &actor);
     match ask.remove(hash_of(&id), blocklist).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
@@ -718,9 +722,9 @@ async fn queue_remove(
 }
 
 /// Search for titles of the wanted list: movies, and single episodes of shows (`season` and
-/// `episode`), at most 50, one act per manager, enqueued together. The owner alone, while
-/// `search` has write access on every manager named. Nothing is asked while one of them is
-/// read-only.
+/// `episode`), at most 50, one act per manager, enqueued together. While `search` has write
+/// access on every manager named, and for a key whose grant covers each of them. Nothing is asked
+/// while one of them is read-only.
 #[utoipa::path(post, path = "/api/v1/search", tag = "acquire",
     params(("Idempotency-Key" = Option<String>, Header, description = "The acts' key: each manager's act takes it with the manager's id")),
     request_body = SearchManyRequest,
@@ -738,7 +742,7 @@ async fn search_many(
     headers: HeaderMap,
     ApiJson(body): ApiJson<SearchManyRequest>,
 ) -> Response {
-    if let Some(r) = not_the_owner(&state, &caller) {
+    if let Some(r) = not_asked(&state) {
         return r;
     }
     let policy = state.policy.current();
@@ -793,7 +797,10 @@ async fn search_many(
             Err(r) => *r,
         };
     }
-    match asker(&state, &policy, &actor).search_many(&items).await {
+    match asker(&state, &policy, &caller, &actor)
+        .search_many(&items)
+        .await
+    {
         Ok((asks, _hold)) => match settle(&state, &headers, &actor, asks).await {
             Ok(Settled::Taken(sent)) => Json(SearchManyAnswer {
                 sent,

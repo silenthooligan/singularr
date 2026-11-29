@@ -1,13 +1,14 @@
 //! The app's records beside the platform's: the folder scans and the kinds of event the
-//! journal holds. The platform's (pages, scopes, journal events, API keys) keep their paths here.
+//! journal holds. The platform's (pages, grants, journal events, API keys) keep their paths here.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "ssr")]
 pub use singularr_platform::model::{
-    ApiKeyInfo, CreatedApiKey, DEFAULT_PER_PAGE, Event, EventQuery, Listing, MAX_PER_PAGE,
-    NewApiKey, Page, Paging, Scope, Whoami,
+    ApiKeyInfo, Area, CreatedApiKey, DEFAULT_PER_PAGE, Event, EventQuery, Grant, Grantable,
+    GrantableAction, GrantableArea, GrantableIntegration, Listing, MAX_PER_PAGE, Need, NewApiKey,
+    Page, Paging, SAVE_SETTINGS, SINGULARR, Whoami,
 };
 
 /// The kinds of event the journal holds, for filters and for stream listeners.

@@ -16,7 +16,7 @@ use singularr::api::state::{AppState, Inner};
 use singularr::core::auth::{self, Caller};
 use singularr::core::config::Config;
 use singularr::core::journal::Journal;
-use singularr::core::model::{EventQuery, NewApiKey, Paging, Scope};
+use singularr::core::model::{EventQuery, NewApiKey, Paging};
 use singularr::core::outbound::recorded::Recorded;
 use singularr::core::outbound::{Allowlist, Outbound};
 use singularr::core::{db, store as core_store};
@@ -644,8 +644,9 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
         &owner,
         &NewApiKey {
             name: "reader".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();

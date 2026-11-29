@@ -220,6 +220,29 @@ pub struct TraceLine {
     pub why: String,
 }
 
+/// What a file is, one name per fact (`singularr_core::media`), from the media info its manager
+/// reports. A fact the manager's probe does not give is null.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FileMedia {
+    /// The main video's codec: `H.264`, `HEVC`, `AV1`, `VC-1`, `MPEG-2`, `MPEG-4 Part 2`, `VP9`,
+    /// or the manager's own word for another.
+    pub video: Option<String>,
+    pub bit_depth: Option<u8>,
+    /// `SDR`, `HDR10`, `HDR10+`, `HLG`, `PQ`, `HDR`, or Dolby Vision with the layer it plays as
+    /// without it: `DV`, `DV HDR10`, `DV HDR10+`, `DV HLG`, `DV SDR`.
+    pub range: Option<String>,
+    /// The main audio track's codec with its object format: `TrueHD Atmos`, `EAC3 Atmos`,
+    /// `DTS:X`, `DTS-HD MA`, `AAC`.
+    pub audio: Option<String>,
+    /// The main audio track's layout (`5.1`, `2.0`, `7.1`), or a count without one (`8 ch`).
+    pub channels: Option<String>,
+    /// The audio tracks' languages as the manager names them, each once.
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
 /// One file of a movie in the library.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
@@ -254,6 +277,9 @@ pub struct LibraryFile {
     /// open run has it as its source. Null for a file no run names.
     #[serde(default)]
     pub processing: Option<FileProcessing>,
+    /// What the file is, one name per fact.
+    #[serde(default)]
+    pub media: FileMedia,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -606,6 +632,9 @@ pub struct EpisodeFile {
     /// names.
     #[serde(default)]
     pub processing: Option<FileProcessing>,
+    /// What the file is, one name per fact, as on a movie's file.
+    #[serde(default)]
+    pub media: FileMedia,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -10,7 +10,7 @@
                sentence(run), drawer(run, opts), send(title, file), columns(kind), normalize(run) } */
 (() => {
   'use strict';
-  const { html, raw, icon, fmt, $ } = MQ;
+  const { html, raw, icon, fmt, $, $$ } = MQ;
 
   /* A run's state in words, with its tone. */
   const STATES = {
@@ -271,48 +271,82 @@
     return { ok: false, status, data: { code: act.errorClass === 'already_staged' ? 'singularr.already_staged' : '', act: act.id, detail: words || `Could not reach ${service}.` } };
   }
 
-  /** The hand-off of one file to a processing service: the flows the service runs, what each has done to
-      files so far, and the tag that starts a flow. Sending is a change in another service: without write
-      access the Send button is a control that cannot act. */
+  /* The demo's answers for the dialog, by title and file name (data/processing-options.json): the options of the
+     worker the processing controller writes to, and the plans of its flows. */
+  let samples;
+  const sampleOf = (title, file) => (samples ||= MQ.maybe('processing-options.json')).then(all => all?.[`${title?.id}|${file?.fileName}`] || null);
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+  /** The hand-off of one file to processing: Singularr's own flows applied to the worker and the flows of the
+      bridge, a group each, named by what runs it; for each flow whether it fits this file and, when it does not, why;
+      for a flow of Singularr's, what its plan says. Sending is a change in another service: without write access
+      the Send button is a control that cannot act. */
   async function send(title, file) {
     const s = await summary();
     if (!s) { MQ.toast("Couldn't load processing", 'bad'); return; }
     const svc = id => (s.services || []).find(x => x.id === id);
-    /* What the server says about sending THIS file: per flow whether it fits, what the service would do with it,
-       which library and flow of the worker it lands in, and whether Singularr may send at all. An older server has
-       no such route: the dialog then shows the flows and says how one is started today. */
-    const opt = MQ.live && title?.id && file?.fileName ? await MQ.api(`/processing/options?title=${encodeURIComponent(title.id)}&file=${encodeURIComponent(file.fileName)}`) : null;
+    /* What the server says about sending THIS file. The bridge: per flow whether it fits, what the service would do
+       with it, which library and flow of the worker it lands in, and whether Singularr may send at all. The worker the
+       processing controller writes to: Singularr's flows in force, each with the plan's verdict for the file and
+       whether a run of it would start now (another worker answers with none). An older server has no such route: the
+       dialog then shows the bridge's flows and says how one is started today. The demo reads its samples. */
+    const asks = MQ.live && title?.id && file?.fileName;
+    const q = asks ? `/processing/options?title=${encodeURIComponent(title.id)}&file=${encodeURIComponent(file.fileName)}` : '';
+    const workers = (s.services || []).filter(x => x.role === 'worker');
+    const sample = MQ.live ? null : await sampleOf(title, file);
+    const [opt, ...theirs] = asks
+      ? await Promise.all([MQ.api(q), ...workers.map(w => MQ.api(`${q}&service=${encodeURIComponent(w.id)}`))])
+      : [null, sample?.options || null];
     const options = Array.isArray(opt?.options) ? opt.options : null;
     const mine = (title?.processing?.runs || []).filter(r => r.source?.file === file?.fileName || r.result?.file === file?.fileName);
-    /* Why a flow does not fit this file, from what the service says the flow needs; '' when it fits. */
-    const unfit = f => {
+    /* What the file is, in the names of every table (`media`); an answer without them gives its words. */
+    const media = file?.media && (file.media.video || file.media.audio || file.media.range) ? file.media : { video: file?.codec, bitDepth: file?.bitDepth, range: file?.hdr, audio: file?.audio };
+    /* Why a flow of the bridge does not fit this file, from what the service says the flow needs; '' when it fits. */
+    const bridgeUnfit = f => {
       if (options) return f.fits === false ? f.unfit || 'Not for this file' : '';
       const n = f.needs; if (!n || !file) return '';
       if (n.minResolution && file.resolution && file.resolution < n.minResolution) return `Needs ${n.minResolution >= 2160 ? '4K' : n.minResolution + 'p'}, file is ${file.resolution}p`;
       if (n.notCodec?.length && file.codec && n.notCodec.includes(file.codec)) return `Already ${file.codec}`;
       return '';
     };
-    /* The flows this installation uses come first, by how often they ran; then the ones it has not run; the ones
-       that do not fit this file stand last. The first is the one picked. */
-    const rank = f => (unfit(f) ? 2 : f.runs ? 0 : 1);
+    /* A flow of Singularr's fits by its plan's verdict. */
+    const unfit = f => (f.ctl ? (f.fits === false ? f.unfit || 'Not for this file' : '') : bridgeUnfit(f));
+    /* The bridge's flows this installation uses come first, by how often they ran; then the ones it has not run; the
+       ones that do not fit this file stand last. */
+    const rank = f => (bridgeUnfit(f) ? 2 : f.runs ? 0 : 1);
     const tagOf = id => (s.flows || []).find(x => x.id === id || (x.modes || []).includes(id))?.tag;
-    const flows = options
-      ? options.map(o => ({ ...o, id: o.flow, service: opt.service?.id, tag: tagOf(o.flow) }))
-      : (s.flows || []).slice().sort((a, b) => rank(a) - rank(b) || (b.runs || 0) - (a.runs || 0));
-    /* Why the service would not take the file now, although the flow fits it; '' when it would. */
+    const svcName = opt?.service?.name || MQ.join((s.services || []).filter(x => x.role === 'bridge').map(x => x.name), ' and ') || 'Processing service';
+    /* The groups: Singularr's flows on each worker that has some, then the bridge's. */
+    const groups = theirs.filter(o => Array.isArray(o?.options) && o.options.length).map(o => ({
+      name: o.service?.name || svc(o.service?.id)?.name || 'Worker',
+      flows: o.options.map(f => ({ ...f, id: f.flow, service: o.service?.id, ctl: true, answer: o })),
+    }));
+    const bridge = options
+      ? options.map(o => ({ ...o, id: o.flow, service: opt.service?.id, tag: tagOf(o.flow), answer: opt }))
+      : (s.flows || []).filter(f => svc(f.service)?.role !== 'worker').map(f => ({ ...f, answer: null })).sort((a, b) => rank(a) - rank(b) || (b.runs || 0) - (a.runs || 0));
+    if (bridge.length) groups.push({ name: String(svcName) || 'Processing service', flows: bridge });
+    const entries = groups.flatMap(g => g.flows);
+    entries.forEach((f, i) => { f.key = String(i); });
+    /* Why the service would not take the file now, although the flow fits it; '' when it would. A flow of Singularr's
+       says why itself (an open run of the file, Apply, a queue root, write access). */
     const REFUSAL = { already_staged: 'Already queued', outside_roots: 'Outside service folders', no_mode: 'No queue for this flow', not_found: 'File not found' };
     /* A queue that no library of the worker watches is a dead end: the service would stage the file and nothing
        would ever pick it up. Known only when a worker's libraries are read. */
     const watched = (s.services || []).some(x => x.role === 'worker' && (x.libraries || []).length);
     const held = f => {
-      if (!options || unfit(f)) return '';
+      if (unfit(f)) return '';
+      if (f.ctl) return f.wouldSend === false ? REFUSAL[f.reason] || f.why || 'Not accepted' : '';
+      if (!options) return '';
       if (f.wouldSend === false) return REFUSAL[f.reason] || 'Not accepted';
       if (watched && f.queue && !f.worker) return 'No worker library for this flow';
       return '';
     };
     const open = f => !unfit(f) && !held(f);
-    let picked = (flows.find(open) || flows[0])?.id || null;
-    const canSend = !!opt?.canSend;
+    /* The first flow picked: a flow of Singularr's a run of would start, else the bridge's as before. */
+    const ownFirst = entries.find(f => f.ctl && open(f));
+    const bridgeFirst = entries.find(f => !f.ctl && open(f)) || entries.find(f => !f.ctl);
+    let picked = (ownFirst || bridgeFirst || entries[0])?.key ?? null;
+    const pick = () => entries.find(f => f.key === picked);
     /* Where the file goes in the worker: its library, the flow that library runs, and that flow's steps. */
     const landing = f => {
       const w = f.worker; if (!w || (!w.library && !w.flow)) return '';
@@ -327,41 +361,164 @@
       f.lastRun ? `last ${fmt.rel(f.lastRun)}` : '',
     ], ' · '));
     const how = f => (f?.tag ? html`Starts on tag <code>${f.tag}</code>` : '');
-    const svcName = opt?.service?.name || MQ.join((s.services || []).filter(x => x.role === 'bridge').map(x => x.name), ' and ') || 'Processing service';
+    /* The plan of a flow of Singularr's for this file, asked when the flow is picked and again when a setting changes:
+       each check with the file's value and its verdict, the steps, the output's name and release group. Dual audio
+       is a setting a person may choose for a run, where the flow's audio step sets the languages it keeps. */
+    const duals = new Set();
+    const dualOf = f => f.answer?.dualAudio;
+    const settingsOf = f => (duals.has(f.key) && dualOf(f)?.length ? { audio: { languages: { original_and: dualOf(f) } } } : null);
+    const offersDual = f => f.audio?.languages != null && dualOf(f)?.length && !same(f.audio.languages, { original_and: dualOf(f) });
+    const plans = new Map();
+    const planOf = f => {
+      const settings = settingsOf(f);
+      const k = `${f.key}|${JSON.stringify(settings)}`;
+      if (!plans.has(k)) {
+        const body = { title: title.id, file: file.fileName, flow: f.flow, service: f.service, ...(settings ? { settings } : {}) };
+        plans.set(k, MQ.live
+          ? MQ.send('POST', '/processing/plans', body).then(r => (r.ok && r.data ? r.data : { failed: true, detail: r.data?.detail || '' }))
+          : Promise.resolve(sample?.plans?.[f.flow] || null));
+      }
+      return plans.get(k);
+    };
+    let planned = null;
+    /* The plan in the row of its flow, one grid: each check with the file's value and its verdict, the steps, the
+       output's name and release group with the scores behind them (as a run's drawer shows them), dual audio. */
+    const planBlock = (f, p) => {
+      if (!p) return '';
+      if (p.failed) return MQ.callout("Couldn't load plan", p.detail, 'bad', html`<button type="button" class="mq-btn mq-btn--sm" data-replan>Retry</button>`);
+      const plan = p.plan || {}; const o = plan.output || {}; const n = o.naming;
+      /* The import of the output, when its manager may only be read: the run waits for it at the hand-back. */
+      const manager = (MQ.workspace?.integrations || []).find(i => i.id === p.title?.manager?.integration);
+      const importRead = o.to === 'manager' && (manager?.actions || []).some(a => a.id === 'import-file' && a.access !== 'act');
+      return html`${MQ.kv([
+        ...(plan.checks || []).map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]),
+        ['Steps', (plan.steps || []).map(x => fmt.cap(String(x.kind).replace(/_/g, ' '))).join(' › ')],
+        ['Name', o.name ? html`<code>${o.name}</code>` : ''],
+        ['Release group', o.group ? html`${o.group}${n?.why ? html` <span class="muted">${n.why}</span>` : ''}` : ''],
+        ['Source score', n?.source?.score != null ? html`${n.source.score}${n.source.group ? html` <span class="muted">${n.source.group}</span>` : ''}` : ''],
+        offersDual(f) ? ['Dual audio', html`<label class="mq-proc-dual"><input type="checkbox" class="mq-check" data-dual${raw(duals.has(f.key) ? ' checked' : '')}><span>Original and ${fmt.langs(dualOf(f), 9)}</span></label>`] : null,
+        importRead ? ['Import', html`<span class="mq-proc-unfit">Needs write access to ${manager.name}</span>`] : null,
+      ])}${n?.tried?.length ? html`<details class="mq-proc-steps"><summary>Scores</summary>${MQ.kv(n.tried.map(t => [t.group || 'None', html`${t.score ?? ''} <span class="muted">${TRIED[t.verdict] || t.verdict}</span>`]))}</details>` : ''}${p.canRun === false && p.why ? html`<div class="mq-proc-planwhy">${MQ.callout(p.why, '', 'warn')}</div>` : ''}`;
+    };
     /* Three cases for the foot: Singularr may send; it may only read (the server says what is missing); or the server
-       is older and nothing can be sent from here. */
-    const footNote = canSend
-      ? html`${icon('bolt', 'mq-icon--sm')}<span>Replaces the file when processing completes</span>`
-      : opt
-        ? html`${icon('lock', 'mq-icon--sm')}<span>${opt.why || 'Read-only'}${opt.service?.id && opt.service.access !== 'act' ? html` <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', open: opt.service.id })}">Integration settings</a>` : ''}</span>`
-        : html`${icon('eye', 'mq-icon--sm')}<span>Read-only</span>`;
+       is older, or the page is the demo, and nothing can be sent from here. */
+    const mayGo = f => MQ.live && !!f?.answer?.canSend;
+    const footNote = f => {
+      const a = f?.answer;
+      if (mayGo(f)) return html`${icon('bolt', 'mq-icon--sm')}<span>${f.ctl && planned?.plan?.output?.to === 'folder' ? 'Places the output in a folder' : 'Replaces the file when processing completes'}</span>`;
+      if (a && (MQ.live || a.why)) return html`${icon('lock', 'mq-icon--sm')}<span>${a.why || 'Read-only'}${a.service?.id && a.service.access !== 'act' ? html` <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', open: a.service.id })}">Integration settings</a>` : ''}</span>`;
+      return html`${icon('eye', 'mq-icon--sm')}<span>Read-only</span>`;
+    };
+    /* What Send needs, as its tooltip says while it cannot act; '' when it can. */
+    const offTip = f => {
+      if (!MQ.live) return MQ.needTip('processing');
+      if (!f) return 'Select a flow';
+      const a = f.answer;
+      if (!a?.canSend) return a?.service && a.service.access !== 'act' ? `Needs write access to ${a.service.name}` : a?.why || MQ.needTip('processing');
+      if (!open(f)) return unfit(f) || held(f);
+      if (f.ctl && planned && !planned.failed && planned.canRun === false) return planned.why || 'Not available';
+      return '';
+    };
+    const row = f => {
+      const no = unfit(f) || held(f);
+      const line = f.ctl ? (f.steps || []).join(' › ') : f.about;
+      return html`<label class="mq-proc-flow"${raw(no ? ' data-unfit="1"' : '')}><input type="radio" class="mq-radio" name="proc-flow" value="${f.key}"${raw(f.key === picked ? ' checked' : '')}${raw(no ? ' disabled' : '')}>
+          <span><b>${f.label || f.id}</b>${line ? html`<small>${line}</small>` : ''}${unfit(f) ? html`<small class="mq-proc-unfit">${fmt.cap(unfit(f))}</small>` : html`<small class="mq-proc-stats">${stats(f)}</small>${held(f) ? html`<small class="mq-proc-unfit">${held(f)}${f.openRun ? html` <button type="button" class="mq-link" data-openrun="${f.openRun}">View run</button>` : ''}</small>` : ''}${landing(f)}`}${f.ctl ? html`<div class="mq-proc-plan" data-plan="${f.key}"></div>` : ''}</span></label>`;
+    };
+    /* In each group the flows that cannot be picked fold under one line at its end, their reasons inside: the dialog
+       shows the flows that can run. The flow picked stays in view, a group of none that can run shows the line alone. */
+    const folds = f => !!(unfit(f) || held(f)) && f.key !== picked;
+    const group = (g, i) => {
+      const folded = g.flows.filter(folds);
+      return html`<section class="mq-proc-group" aria-labelledby="proc-g${i}"><h4 id="proc-g${i}">${g.name}</h4><div class="mq-proc-flows">${g.flows.filter(f => !folds(f)).map(row)}${folded.length ? html`<details class="mq-proc-more"><summary>${MQ.plural(folded.length, 'more flow')}</summary>${folded.map(row)}</details>` : ''}</div></section>`;
+    };
     const dlg = MQ.dialog({
       title: 'Send to processing', wide: true,
-      body: html`<div id="proc-error"></div>
-        <div class="mq-proc-this"><span>File</span><div><code>${file?.fileName || title?.title || ''}</code><small>${MQ.join([MQ.quality(file), [file?.codec, file?.bitDepth ? `${file.bitDepth}-bit` : ''].filter(Boolean).join(' '), file?.audio, fmt.size(file?.size)], ' · ')}</small></div></div>
+      body: html`<div class="mq-proc-error" id="proc-error"></div>
+        <div class="mq-proc-this"><span>File</span><div><code>${file?.fileName || title?.title || ''}</code><small>${MQ.join([MQ.quality(file), MQ.media.video(media), MQ.media.audio(media), fmt.size(file?.size)], ' · ')}</small></div></div>
         ${mine.length ? html`<div class="mq-proc-prior">${icon('clock', 'mq-icon--sm')}<span>${sentence(mine[0])}</span></div>` : ''}
-        <h4>Flow</h4>
-        ${flows.length ? html`<div class="mq-proc-flows" role="radiogroup" aria-label="Flow">${flows.map(f => { const no = unfit(f) || held(f); return html`<label class="mq-proc-flow"${raw(no ? ' data-unfit="1"' : '')}><input type="radio" class="mq-radio" name="proc-flow" value="${f.id}"${raw(f.id === picked ? ' checked' : '')}${raw(no ? ' disabled' : '')}>
-          <span><b>${f.label || f.id}</b>${f.about ? html`<small>${f.about}</small>` : ''}${unfit(f) ? html`<small class="mq-proc-unfit">${fmt.cap(unfit(f))}</small>` : html`<small class="mq-proc-stats">${stats(f)}</small>${held(f) ? html`<small class="mq-proc-unfit">${held(f)}${f.openRun ? html` <button type="button" class="mq-link" data-openrun="${f.openRun}">View run</button>` : ''}</small>` : ''}${landing(f)}`}</span>
-          <span class="mq-proc-svc">${svc(f.service)?.name || f.service || ''}</span></label>`; })}</div>` : MQ.empty('No flows', '', 'refresh')}
-        <p class="mq-proc-how" id="proc-how">${how(flows.find(f => f.id === picked))}</p>`,
-      foot: html`<span class="mq-proc-foot">${footNote}</span><span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button><button type="button" class="mq-btn mq-btn--primary" data-send${canSend ? '' : MQ.off('processing')}>${icon('refresh', 'mq-icon--sm')}Send</button>`,
+        ${entries.length ? html`<div class="mq-proc-groups" role="radiogroup" aria-label="Flow">${groups.map(group)}</div>` : html`<h4>Flow</h4>${MQ.empty('No flows', '', 'refresh')}`}
+        <p class="mq-proc-how" id="proc-how">${how(pick())}</p>`,
+      foot: html`<span class="mq-proc-foot">${footNote(pick())}</span><span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button><button type="button" class="mq-btn mq-btn--primary" data-send>${icon('refresh', 'mq-icon--sm')}Send</button>`,
     });
+    /* The foot and Send follow the flow picked and its plan. */
+    const foot = () => {
+      const f = pick();
+      $('.mq-proc-foot', dlg.el).innerHTML = String(footNote(f));
+      const b = $('[data-send]', dlg.el); const tip = offTip(f);
+      if (tip) { b.setAttribute('aria-disabled', 'true'); b.dataset.tip = tip; } else { b.removeAttribute('aria-disabled'); delete b.dataset.tip; }
+    };
+    /* A word about the send stands at the top of the dialog, brought into view. */
+    const say = markup => {
+      const el = $('#proc-error', dlg.el); el.innerHTML = String(markup);
+      if (el.innerHTML) el.scrollIntoView({ block: 'nearest' });
+    };
+    /* A plan asked last is the one drawn: an answer that comes after another pick or another setting is dropped. */
+    let asked = 0;
+    const paintPlan = async () => {
+      const f = pick(); const n = ++asked;
+      planned = null;
+      $$('[data-plan]', dlg.el).forEach(x => { x.innerHTML = ''; });
+      const slot = f?.ctl && open(f) ? $(`[data-plan="${f.key}"]`, dlg.el) : null;
+      if (!slot) { foot(); return; }
+      slot.innerHTML = String(html`<small class="mq-proc-stats">Planning</small>`);
+      foot();
+      const p = await planOf(f);
+      if (n !== asked || !dlg.el.isConnected) return;
+      planned = p;
+      slot.innerHTML = String(planBlock(f, p));
+      foot();
+    };
+    foot();
+    paintPlan();
+    /* The flow picked stands in view: the bridge's, below the flows of Singularr's that cannot be picked. */
+    $('.mq-proc-flow:has(input:checked)', dlg.el)?.scrollIntoView({ block: 'nearest' });
     dlg.el.addEventListener('change', e => {
-      if (e.target.name !== 'proc-flow') return;
-      picked = e.target.value;
-      $('#proc-how', dlg.el).innerHTML = String(how(flows.find(f => f.id === picked)));
+      if (e.target.name === 'proc-flow') {
+        picked = e.target.value;
+        say('');
+        $('#proc-how', dlg.el).innerHTML = String(how(pick()));
+        paintPlan();
+        return;
+      }
+      if (e.target.matches('[data-dual]')) {
+        const f = pick(); if (!f) return;
+        if (e.target.checked) duals.add(f.key); else duals.delete(f.key);
+        paintPlan();
+      }
     });
     dlg.el.addEventListener('click', async e => {
+      if (e.target.closest('[data-replan]')) { plans.clear(); paintPlan(); return; }
       const o = e.target.closest('[data-openrun]'); if (!o) return;
       e.preventDefault();
       const run = await MQ.api('/processing/runs/' + encodeURIComponent(o.dataset.openrun));
       if (run) { dlg.close(); drawer(run); }
     });
+    /* A run of Singularr's own: the controller's start route plans again and queues the run, or says why not. The
+       toast and the run's drawer name the run once it is queued. */
+    async function start(f, btn) {
+      const label = btn.innerHTML;
+      btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
+      const settings = settingsOf(f);
+      const r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.flow, service: f.service, ...(settings ? { settings } : {}) });
+      if (r.ok) {
+        cached = null;
+        dlg.close();
+        MQ.toast(`Queued for ${f.label || f.flow}`, 'ok');
+        const id = r.data?.run?.id;
+        const run = id ? await MQ.api('/processing/runs/' + encodeURIComponent(id)) : null;
+        /* The page shows the file's new state when it is read again: after the run's drawer, or at once. */
+        if (run) drawer(run, { onClose: () => location.reload() }); else setTimeout(() => location.reload(), 1200);
+        return;
+      }
+      btn.innerHTML = label; btn.disabled = false;
+      const run = typeof r.data?.run === 'string' ? r.data.run : null;
+      say(MQ.callout(r.data?.title || "Couldn't send", r.data?.detail || '', 'bad', run ? html`<button type="button" class="mq-btn mq-btn--sm" data-openrun="${run}">View run</button>` : ''));
+    }
     $('[data-send]', dlg.el).addEventListener('click', async e => {
-      const f = flows.find(x => x.id === picked);
-      if (!canSend) return;
-      if (!f || !open(f)) { MQ.toast('Select a flow', 'warn'); return; }
+      const f = pick();
+      if (!f || offTip(f)) return;
+      if (f.ctl) { start(f, e.currentTarget); return; }
       const btn = e.currentTarget; const label = btn.innerHTML;
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
       let r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.id, service: opt.service?.id });
@@ -369,11 +526,11 @@
          route answers at rest. A closed dialog follows it no more. */
       if (r.status === 202) {
         cached = null;
-        $('#proc-error', dlg.el).innerHTML = String(MQ.callout('Sending', '', 'info'));
+        say(MQ.callout('Sending', '', 'info'));
         /* A sent act is read three more times for the read that stores its run. */
         const act = await MQ.follow(r.data?.id, () => dlg.el.isConnected, { settle: 3 });
         if (!act) return;
-        $('#proc-error', dlg.el).innerHTML = '';
+        say('');
         r = await answerOf(act, svcName);
       }
       if (r.ok) {
@@ -390,13 +547,13 @@
          owner may mark it not sent. That frees the file for a new send. */
       if (code === 'singularr.unconfirmed') {
         const act = r.data?.act;
-        $('#proc-error', dlg.el).innerHTML = String(html`${MQ.callout('Unconfirmed', r.data?.detail || '', 'warn')}${act ? html`<button type="button" class="mq-btn mq-btn--sm" data-notsent="${act}">Mark not sent</button>` : ''}`);
-        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { $('#proc-error', dlg.el).innerHTML = ''; btn.disabled = false; }, 'Rules can send this file again.'));
+        say(html`${MQ.callout('Unconfirmed', r.data?.detail || '', 'warn')}${act ? html`<button type="button" class="mq-btn mq-btn--sm" data-notsent="${act}">Mark not sent</button>` : ''}`);
+        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { say(''); btn.disabled = false; }, 'Rules can send this file again.'));
         return;
       }
       btn.disabled = false;
       const what = r.status === 403 ? 'Needs write access' : code === 'singularr.already_staged' ? 'Already queued' : r.status === 422 ? `${svcName} refused the file` : "Couldn't send";
-      $('#proc-error', dlg.el).innerHTML = String(MQ.callout(what, r.data?.detail || '', 'bad'));
+      say(MQ.callout(what, r.data?.detail || '', 'bad'));
     });
     return dlg;
   }

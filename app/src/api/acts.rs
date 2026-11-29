@@ -1,7 +1,10 @@
 //! The `/api/v1/acts` routes: one act of the outbox as it stands. The owner cancels a pending act
 //! before a worker takes it. The owner marks an unknown act not sent: its file is free for the
-//! rules and for a new send. Each route is the owner's alone. The acts that need the owner's look
-//! are items of the attention list ([`attention`]).
+//! rules and for a new send. A key may do each of these when its grants cover the act: its area
+//! (`acquire` for a manager's search, grab, import or removal, `processing` for every other act),
+//! whole or narrowed to the act's own integration and action; it reads an act of an area it holds.
+//! The acts that need a look are items of the attention list ([`attention`]), a key's as the
+//! owner's.
 //!
 //! An act asked for through the API takes the caller's `Idempotency-Key` header as its key
 //! (`api:<actor>:<key>`): the key is the same act for as long as the act's row is kept. The key
@@ -15,6 +18,7 @@ use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::http::Problem;
+use crate::core::model::Need;
 use crate::core::outbox::{self, Act, Outbox};
 use crate::core::schema::ProblemDoc;
 use axum::extract::State;
@@ -130,7 +134,8 @@ pub struct ActView {
     pub action: String,
     /// `pending`, `sending`, `sent`, `unknown`, `confirmed`, `failed` or `cancelled`.
     pub state: String,
-    /// Who asked: `user:<address>`, `rule:<id>`.
+    /// Who asked: `user:<address>`, `key:<id>:<name>`, `rule:<id>`.
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub actor: String,
     pub subject: Option<ActSubject>,
     /// What is sent, secrets left out.
@@ -175,7 +180,16 @@ impl ActView {
                 _ => None,
             },
             request: a.request.clone(),
-            result: a.result.clone(),
+            result: a.result.clone().map(|mut result| {
+                if let Some(by) = result.pointer_mut("/confirmed/by")
+                    && let Some(actor) = by.as_str()
+                {
+                    *by = serde_json::Value::String(
+                        singularr_platform::auth::response_actor(actor).to_string(),
+                    );
+                }
+                result
+            }),
             error: a.error.clone(),
             error_class: a.error_class.clone(),
             attempts: a.attempts,
@@ -259,20 +273,19 @@ fn item(outbox: &Outbox, act: &Act, integration: &str) -> Attention {
     }
 }
 
-fn owner_only(caller: &Caller) -> AppResult<()> {
-    if matches!(caller, Caller::Owner { .. }) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(
-            "Only the owner can read or settle acts.".to_string(),
-        ))
-    }
-}
-
 async fn found(state: &AppState, id: i64) -> AppResult<Act> {
     outbox::act(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no act {id}.")))
+}
+
+/// An act a caller may settle: the owner's, or a key's whose grants cover its area, integration
+/// and action.
+async fn settled_by(state: &AppState, caller: &Caller, id: i64) -> AppResult<Act> {
+    let act = found(state, id).await?;
+    let area = super::gates::area_of_act(&act.kind, &act.action);
+    caller.may(Need::act(area, &act.integration, &act.action))?;
+    Ok(act)
 }
 
 /// An act that is not in the state a hand on it needs.
@@ -283,7 +296,7 @@ fn not_now(act: &Act, title: &str) -> Response {
 }
 
 /// One act as it stands: what was asked, of which integration, its state, what the service
-/// answered and what a read found. The owner alone.
+/// answered and what a read found.
 #[utoipa::path(get, path = "/api/v1/acts/{id}", tag = "acts",
     params(("id" = i64, Path, description = "The act's id")),
     responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
@@ -293,11 +306,15 @@ async fn acts_one(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Json<ActView>> {
-    owner_only(&caller)?;
-    Ok(Json(ActView::of(&found(&state, id).await?)))
+    let act = found(&state, id).await?;
+    caller.may(Need::read(super::gates::area_of_act(
+        &act.kind,
+        &act.action,
+    )))?;
+    Ok(Json(ActView::of(&act)))
 }
 
-/// Cancel a pending act before a worker takes it. Nothing is sent. The owner alone.
+/// Cancel a pending act before a worker takes it. Nothing is sent.
 #[utoipa::path(post, path = "/api/v1/acts/{id}/cancel", tag = "acts",
     params(("id" = i64, Path, description = "The act's id")),
     responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
@@ -309,8 +326,7 @@ async fn acts_cancel(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
-    let act = found(&state, id).await?;
+    let act = settled_by(&state, &caller, id).await?;
     match state.outbox().cancel(id, &caller.actor()).await? {
         Some(cancelled) => Ok(Json(ActView::of(&cancelled)).into_response()),
         None => Ok(not_now(&act, "Not pending")),
@@ -319,7 +335,7 @@ async fn acts_cancel(
 
 /// Settle an unknown act as done: the owner's word that the service took it. It is confirmed by
 /// hand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a
-/// rule's claim is sent, a grab is journaled. The owner alone.
+/// rule's claim is sent, a grab is journaled.
 #[utoipa::path(post, path = "/api/v1/acts/{id}/done", tag = "acts",
     params(("id" = i64, Path, description = "The act's id")),
     responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
@@ -331,8 +347,16 @@ async fn acts_done(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
-    let act = found(&state, id).await?;
+    let act = settled_by(&state, &caller, id).await?;
+    // A manual success can release additional acts under the original principal.
+    // Another principal can vouch for an external workflow only as its owner.
+    if act.actor != caller.actor()
+        && (act.kind == crate::processing::controller_acts::KIND
+            || (act.kind == crate::processing::handback::KIND
+                && act.action == crate::engines::arr::IMPORT_FILE))
+    {
+        caller.owner_only("Confirming another caller's processing workflow")?;
+    }
     match state.outbox().done_by_hand(id, &caller.actor()).await? {
         Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
         None => {
@@ -352,7 +376,7 @@ fn unsettled_title(act: &Act) -> &'static str {
 }
 
 /// Settle an unknown act as not sent: the owner's word that the service did not take it. It
-/// fails. Its file is free for the rules and for a new send. The owner alone.
+/// fails. Its file is free for the rules and for a new send.
 #[utoipa::path(post, path = "/api/v1/acts/{id}/not-sent", tag = "acts",
     params(("id" = i64, Path, description = "The act's id")),
     responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
@@ -364,8 +388,7 @@ async fn acts_not_sent(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
-    let act = found(&state, id).await?;
+    let act = settled_by(&state, &caller, id).await?;
     match state.outbox().not_sent(id, &caller.actor()).await? {
         Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
         None => {

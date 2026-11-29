@@ -1,5 +1,5 @@
 //! The platform's routes under `/api/v1`: the health of the program, who is calling, the journal
-//! (its history and its live stream) and the API keys.
+//! (its history and its live stream) and the API keys with their grants.
 //!
 //! - [`public`] holds `/health`: it needs no sign-in. [`router`] holds the rest. It applies no
 //!   guard itself: the app layers [`require_read`] over it. Every handler of it takes the caller
@@ -8,7 +8,8 @@
 //! - Their state is [`PlatformState`]: the pool, the journal, the owners and the [`Report`] the
 //!   health route shows. The app's state gives it (`FromRef`).
 //! - [`require_read`] identifies the caller once for every protected route and leaves it in the
-//!   request. [`require_admin`] is the keys' check: the owner, or a key that holds `admin`.
+//!   request. The keys' routes are the owner's alone: a key never makes, widens or revokes a key
+//!   ([`Caller::owner_only`]).
 
 use crate::auth::{self, Caller};
 use crate::error::AppError;
@@ -16,8 +17,8 @@ use crate::http::{ApiJson, ApiPath, ApiQuery, ProblemDoc};
 use crate::identity::Allowlist;
 use crate::journal::Journal;
 use crate::model::{
-    ApiKeyInfo, CreatedApiKey, Event, EventQuery, Health, Listing, NewApiKey, Page, Paging, Scope,
-    Whoami,
+    ApiKeyInfo, CreatedApiKey, Event, EventQuery, Grantable, GrantableArea, Health, Listing,
+    NewApiKey, Page, Paging, Whoami,
 };
 use crate::store;
 use async_trait::async_trait;
@@ -46,6 +47,13 @@ pub trait Report: Send + Sync + 'static {
     /// and the policy in force. The answer is public: anyone who reaches the route reads it. The
     /// route clears each integration's `last_error` before it answers.
     async fn health(&self) -> Health;
+
+    /// What a key can be granted, area by area, with what each grant can be narrowed to:
+    /// Singularr's own changes and the actions of the configured integrations. A new key is held
+    /// to it. None by default: a grant is then of whole areas only.
+    fn grantable(&self) -> Vec<GrantableArea> {
+        Vec::new()
+    }
 }
 
 /// What the platform's routes reach: the pool, the journal, the owners and the domain's
@@ -59,9 +67,9 @@ pub struct PlatformState {
     pub report: Arc<dyn Report>,
 }
 
-/// Every route below this layer needs a caller with the `read` scope: the owner's browser
-/// session through the edge, or an API key. The caller is left in the request for handlers
-/// that need more than `read`.
+/// Every route below this layer needs a caller: the owner's browser session through the edge,
+/// or an API key that reads. The caller is left in the request for the routes that need more
+/// than a read.
 pub async fn require_read(
     State(state): State<PlatformState>,
     mut req: Request,
@@ -71,19 +79,8 @@ pub async fn require_read(
         Ok(caller) => caller,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = caller.require(Scope::Read) {
-        return e.into_response();
-    }
-    req.extensions_mut().insert(caller);
-    next.run(req).await
-}
-
-/// Key management is for the owner, or a key that holds `admin`.
-pub fn require_admin(caller: &Caller) -> Result<(), AppError> {
-    match caller {
-        Caller::Owner { .. } => Ok(()),
-        key => key.require(Scope::Admin),
-    }
+    req.extensions_mut().insert(caller.clone());
+    auth::RESPONSE_CALLER.scope(caller, next.run(req)).await
 }
 
 /// One page of the journal, as `GET /api/v1/events` answers it.
@@ -91,6 +88,15 @@ pub async fn events_page(pool: &PgPool, q: &EventQuery) -> Result<Page<Event>, A
     let paging = Paging::new(q.page, q.per_page);
     let (items, total) = store::list_events(pool, q, paging).await?;
     Ok(Page::new(items, paging, total))
+}
+
+/// The kinds of subject whose events a caller does not read: the keys' (`key_created`,
+/// `key_revoked`) for a key. The keys are the owner's alone, their events too.
+pub fn hidden_for(caller: &Caller) -> &'static [&'static str] {
+    match caller {
+        Caller::Key { .. } => &["key"],
+        Caller::Owner { .. } => &[],
+    }
 }
 
 // Handlers ---------------------------------------------------------------------------------------
@@ -107,22 +113,32 @@ async fn health(State(state): State<PlatformState>) -> Json<Health> {
     Json(health)
 }
 
-/// Who the caller is and which scopes they hold.
+/// Who the caller is and what they may do beyond reading: a key's grants; the owner holds `all`.
 #[utoipa::path(get, path = "/api/v1/whoami", tag = "system",
     responses((status = 200, body = Whoami), (status = 401, body = ProblemDoc)))]
 async fn whoami(caller: Caller) -> Json<Whoami> {
     Json(caller.whoami())
 }
 
-/// The journal: every change, newest first, filterable.
+/// The journal: every change, newest first, filterable. A key reads every event but the keys'
+/// own.
 #[utoipa::path(get, path = "/api/v1/events", tag = "journal", params(EventQuery),
     responses((status = 200, body = Page<Event>), (status = 401, body = ProblemDoc)))]
 async fn events(
-    _caller: Caller,
+    caller: Caller,
     State(state): State<PlatformState>,
     ApiQuery(q): ApiQuery<EventQuery>,
 ) -> ApiResult<Page<Event>> {
-    Ok(Json(events_page(&state.pool, &q).await?))
+    let paging = Paging::new(q.page, q.per_page);
+    let (items, total) = store::list_events_hiding(&state.pool, &q, paging, Some(&caller)).await?;
+    Ok(Json(Page::new(
+        items
+            .into_iter()
+            .map(|e| project_event(&caller, e))
+            .collect(),
+        paging,
+        total,
+    )))
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -131,6 +147,22 @@ struct StreamQuery {
     /// Replay events after this id before going live. The `Last-Event-ID` header does the
     /// same and wins when both are sent.
     after: Option<i64>,
+}
+
+async fn stream_key_active(pool: &PgPool, key_id: Option<i64>) -> bool {
+    match key_id {
+        None => true,
+        Some(id) => store::api_key(pool, id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.revoked_at.is_none() && row.reads() && row.grants().is_some()),
+    }
+}
+
+pub fn project_event(caller: &Caller, mut e: Event) -> Event {
+    e.actor = auth::visible_actor(caller, &e.actor).to_string();
+    e
 }
 
 fn frame(e: &Event) -> SseEvent {
@@ -142,16 +174,22 @@ fn frame(e: &Event) -> SseEvent {
 
 /// The journal as it happens (Server-Sent Events). Each event carries its journal id as
 /// the SSE id, its kind as the SSE event name and the journal entry as JSON data. A client
-/// that reconnects with `Last-Event-ID` gets everything it missed first.
+/// that reconnects with `Last-Event-ID` gets everything it missed first. A key reads every
+/// event but the keys' own.
 #[utoipa::path(get, path = "/api/v1/events/stream", tag = "journal", params(StreamQuery,
         ("Last-Event-ID" = Option<i64>, Header, description = "The id of the last event the client saw")),
     responses((status = 200, description = "An event stream", content_type = "text/event-stream", body = String), (status = 401, body = ProblemDoc)))]
 async fn events_stream(
-    _caller: Caller,
+    caller: Caller,
     State(state): State<PlatformState>,
     headers: HeaderMap,
     ApiQuery(q): ApiQuery<StreamQuery>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let hidden = hidden_for(&caller);
+    let key_id = match &caller {
+        Caller::Owner { .. } => None,
+        Caller::Key { id, .. } => Some(*id),
+    };
     let resume = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -172,12 +210,16 @@ async fn events_stream(
             if catch_up {
                 // Read what is in the table after the last event sent, page by page.
                 loop {
+                    if !stream_key_active(&pool, key_id).await { return; }
                     match store::events_after(&pool, sent, 500).await {
                         Ok(batch) if batch.is_empty() => break,
                         Ok(batch) => {
-                            for e in &batch {
+                            for e in batch {
                                 sent = e.id;
-                                yield Ok(frame(e));
+                                if !hidden.contains(&e.subject_type.as_str()) {
+                                    if !stream_key_active(&pool, key_id).await { return; }
+                                    yield Ok(frame(&project_event(&caller, e)));
+                                }
                             }
                         }
                         Err(_) => {
@@ -190,8 +232,11 @@ async fn events_stream(
             }
             match live.recv().await {
                 Ok(e) if e.id > sent => {
+                    if !stream_key_active(&pool, key_id).await { return; }
                     sent = e.id;
-                    yield Ok(frame(&e));
+                    if !hidden.contains(&e.subject_type.as_str()) {
+                        yield Ok(frame(&project_event(&caller, (*e).clone())));
+                    }
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(missed)) => {
@@ -212,39 +257,54 @@ async fn events_stream(
     )
 }
 
-/// API keys, newest first. Secrets are never listed.
+/// API keys with their grants and last use, newest first. Secrets are never listed.
 #[utoipa::path(get, path = "/api/v1/keys", tag = "keys",
-    responses((status = 200, body = Listing<ApiKeyInfo>), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = Listing<ApiKeyInfo>), (status = 403, description = "A key: the keys are the owner's alone", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_list(
     caller: Caller,
     State(state): State<PlatformState>,
 ) -> ApiResult<Listing<ApiKeyInfo>> {
-    require_admin(&caller)?;
+    caller.owner_only("API keys")?;
     Ok(Json(Listing::new(auth::list_keys(&state.pool).await?)))
 }
 
-/// Create an API key. The secret is in this answer and nowhere else.
+/// Create an API key with its grants: areas (`acquire`, `processing`, `library`, `settings`,
+/// `stats`, or `all`), each whole or narrowed to listed actions of its integrations and of
+/// Singularr itself (`GET /api/v1/keys/grants`). The key reads whatever its grants. The secret
+/// is in this answer and nowhere else.
 #[utoipa::path(post, path = "/api/v1/keys", tag = "keys", request_body = NewApiKey,
-    responses((status = 201, body = CreatedApiKey), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 201, body = CreatedApiKey), (status = 400, description = "A name or a grant is wrong: an area, an integration or an action it does not offer", body = ProblemDoc), (status = 403, description = "A key: the keys are the owner's alone", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_create(
     caller: Caller,
     State(state): State<PlatformState>,
     ApiJson(new): ApiJson<NewApiKey>,
 ) -> Result<(StatusCode, Json<CreatedApiKey>), AppError> {
-    require_admin(&caller)?;
-    let created = auth::create_key(&state.pool, &state.journal, &caller, &new).await?;
+    caller.owner_only("API keys")?;
+    let grantable = state.report.grantable();
+    let created = auth::create_key(&state.pool, &state.journal, &caller, &new, &grantable).await?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// What a key can be granted: every area, with what a grant of it can be narrowed to (Singularr's
+/// own changes and the actions of each configured integration in the area).
+#[utoipa::path(get, path = "/api/v1/keys/grants", tag = "keys",
+    responses((status = 200, body = Grantable), (status = 403, description = "A key: the keys are the owner's alone", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn keys_grants(caller: Caller, State(state): State<PlatformState>) -> ApiResult<Grantable> {
+    caller.owner_only("API keys")?;
+    Ok(Json(Grantable {
+        areas: state.report.grantable(),
+    }))
 }
 
 /// Revoke an API key. It stops working at once.
 #[utoipa::path(delete, path = "/api/v1/keys/{id}", tag = "keys", params(("id" = i64, Path, description = "The key's id")),
-    responses((status = 200, body = ApiKeyInfo), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = ApiKeyInfo), (status = 404, body = ProblemDoc), (status = 403, description = "A key: the keys are the owner's alone", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_revoke(
     caller: Caller,
     State(state): State<PlatformState>,
     ApiPath(id): ApiPath<i64>,
 ) -> ApiResult<ApiKeyInfo> {
-    require_admin(&caller)?;
+    caller.owner_only("API keys")?;
     Ok(Json(
         auth::revoke_key(&state.pool, &state.journal, &caller, id).await?,
     ))
@@ -272,6 +332,7 @@ where
         .route("/events", get(events))
         .route("/events/stream", get(events_stream))
         .route("/keys", get(keys_list).post(keys_create))
+        .route("/keys/grants", get(keys_grants))
         .route("/keys/{id}", delete(keys_revoke))
 }
 
@@ -283,6 +344,7 @@ where
     events_stream,
     keys_list,
     keys_create,
+    keys_grants,
     keys_revoke
 ))]
 struct PlatformDoc;
@@ -447,26 +509,47 @@ mod tests {
         assert!(health["engines"][0]["last_error"].is_null(), "{health}");
     }
 
-    #[test]
-    fn key_management_needs_the_owner_or_admin() {
-        let owner = Caller::Owner {
-            email: "o@example.com".into(),
-        };
-        let admin = Caller::Key {
+    /// The keys' routes refuse every key, one granted every area too, before the database is
+    /// asked; the owner gets past the check.
+    #[tokio::test]
+    async fn key_management_is_the_owner_s_alone() {
+        use crate::model::{Area, Grant};
+        let everything = Caller::Key {
             id: 1,
-            name: "a".into(),
-            scopes: vec![Scope::Admin],
+            name: "everything".into(),
+            grants: vec![Grant::whole(Area::All)],
         };
-        let reader = Caller::Key {
-            id: 2,
-            name: "r".into(),
-            scopes: vec![Scope::Read, Scope::Settings],
+        let app = Router::new().nest("/api/v1", router()).with_state(state());
+        for (method, path, body) in [
+            ("GET", "/api/v1/keys", None),
+            ("GET", "/api/v1/keys/grants", None),
+            (
+                "POST",
+                "/api/v1/keys",
+                Some(r#"{"name": "wider", "grants": [{"area": "all"}]}"#),
+            ),
+            ("DELETE", "/api/v1/keys/1", None),
+        ] {
+            let mut req = axum::http::Request::builder().method(method).uri(path);
+            if body.is_some() {
+                req = req.header("content-type", "application/json");
+            }
+            let mut req = req
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap();
+            req.extensions_mut().insert(everything.clone());
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        let owner = Caller::Owner {
+            email: "owner@example.com".into(),
         };
-        assert!(require_admin(&owner).is_ok());
-        assert!(require_admin(&admin).is_ok());
-        assert!(matches!(
-            require_admin(&reader),
-            Err(AppError::Forbidden(_))
-        ));
+        let mut req = axum::http::Request::builder()
+            .uri("/api/v1/keys/grants")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(owner);
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 }

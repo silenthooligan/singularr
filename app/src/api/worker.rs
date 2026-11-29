@@ -5,8 +5,9 @@
 //! adapter lists (`Processor::act`): a node's worker limits, pausing and resuming a node,
 //! cancelling what a worker is on, putting a file back in the queue, scanning a library,
 //! switching a library's folder watching and the flow a library runs. Every route is the
-//! owner's alone. It answers 403 `singularr.not_allowed` while Singularr may only read the
-//! integration, before anything is asked of the service. The route waits 30 s for its act and
+//! owner's, or a key's whose `processing` grant covers the worker's action (`api::gates`): 403
+//! `singularr.forbidden` for a key without it. It answers 403 `singularr.not_allowed` to everyone
+//! while Singularr may only read the integration, before anything is asked of the service. The route waits 30 s for its act and
 //! answers with what the worker took, the act's id added (`act_id`): 202 with the act after the
 //! wait, 504 without a clear answer. The act's key is the caller's `Idempotency-Key`, looked up
 //! before the worker is read. Without one a cancel and a requeue take the request's hash and its
@@ -26,6 +27,7 @@ use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
+use crate::core::model::{Area, Need};
 use crate::core::outbox::{self, Act, EnqueueError, Enqueued};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::read_only_words;
@@ -136,21 +138,16 @@ impl From<AppError> for Stop {
     }
 }
 
-/// The worker service an act is for, with its name, once it may be asked: the caller is the
-/// owner, the integration is a configured worker, the act's action has write access, and the
-/// integrations are read. Nothing is asked of the service before all of these hold.
+/// The worker service an act is for, with its name, once it may be asked: the integration is a
+/// configured worker, the caller is the owner or a key whose `processing` grant covers the
+/// action, the act's action has write access, and the integrations are read. Nothing is asked of
+/// the service before all of these hold.
 fn acting(
     state: &AppState,
     caller: &Caller,
     service: &str,
     action: &str,
 ) -> Result<(Arc<dyn Processor>, String), Stop> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Err(Stop::from(
-            AppError::Forbidden("Only the owner can change the worker.".to_string())
-                .into_response(),
-        ));
-    }
     let Some(processor) = state
         .engines
         .processor(service)
@@ -161,6 +158,7 @@ fn acting(
             AppError::not_found(format!("There is no worker service `{service}`.")).into_response(),
         ));
     };
+    caller.may(Need::act(Area::Processing, processor.id(), action))?;
     let name = state
         .config
         .integration(service)
@@ -520,7 +518,7 @@ fn either(result: Result<Response, Stop>) -> Response {
 
 /// Set how many workers of one kind a node runs: `{"kind": "transcodeGpu", "to": 3}`. The
 /// worker takes a limit one step at a time: a change of three is three calls, one act. The
-/// steps go from the node's limit when the act is sent. The owner alone, while the worker's
+/// steps go from the node's limit when the act is sent. While the worker's
 /// `limits` has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/nodes/{node}/limits", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id"),
@@ -529,7 +527,7 @@ fn either(result: Result<Response, Stop>) -> Response {
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The worker has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = ActView),
         (status = 400, description = "A bad body or an `Idempotency-Key` that is no key", body = ProblemDoc),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker is read-only", body = ProblemDoc),
+        (status = 403, description = "A key whose grants leave the worker's `limits` out; or `singularr.not_allowed`: the worker is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: another change of the node's limit is on its way", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: the worker said no; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
@@ -576,7 +574,7 @@ async fn worker_limits(
     )
 }
 
-/// Pause a node (`{"paused": true}`) or resume it. The owner alone, while the worker's `pause`
+/// Pause a node (`{"paused": true}`) or resume it. While the worker's `pause`
 /// has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/nodes/{node}/pause", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("node" = String, Path, description = "The node's id"),
@@ -616,7 +614,7 @@ async fn worker_pause(
     )
 }
 
-/// Cancel what one worker of a node is on. The owner alone, while the worker's `cancel` has
+/// Cancel what one worker of a node is on. While the worker's `cancel` has
 /// write access. The body may name the job the caller saw the worker on (`workers[].job`): a
 /// worker on another job by then is left alone (409, the worker moved on). Without it the job is
 /// the one the route reads. The body may be left out.
@@ -719,7 +717,7 @@ async fn worker_cancel(
 
 /// Put one file back in the worker's transcode queue: by its path in the worker (it lies in the
 /// folder of one of the worker's libraries), or by a run, whose file waits at its queue path.
-/// The owner alone, while the worker's `requeue` has write access. A file of one of Singularr's
+/// While the worker's `requeue` has write access. A file of one of Singularr's
 /// libraries (`singularr-`) is refused: the controller alone hands them files.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/requeue", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"),
@@ -798,7 +796,7 @@ async fn worker_requeue(
     )
 }
 
-/// Look for new files in a library's folder. The owner alone, while the worker's `scan` has
+/// Look for new files in a library's folder. While the worker's `scan` has
 /// write access. Each request is a scan of its own: a caller's second scan is a second request.
 /// Singularr itself never repeats one: an unclear scan waits for the owner. One of Singularr's
 /// libraries (`singularr-`) is refused: the controller alone hands them files.
@@ -838,7 +836,7 @@ async fn worker_scan(
     )
 }
 
-/// Watch a library's folder for new files (`{"on": true}`), or stop. The owner alone, while
+/// Watch a library's folder for new files (`{"on": true}`), or stop. While
 /// the worker's `watch` has write access.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/watch", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),
@@ -884,8 +882,8 @@ async fn worker_watch(
     )
 }
 
-/// Run one of the worker's flows in a library: `{"flow": "<flow id>"}`. The owner alone,
-/// while the worker's `flow` has write access. Neither one of Singularr's libraries nor one of
+/// Run one of the worker's flows in a library: `{"flow": "<flow id>"}`. While the worker's
+/// `flow` has write access. Neither one of Singularr's libraries nor one of
 /// its flows (`singularr-`): Apply writes those, each for the other.
 #[utoipa::path(post, path = "/api/v1/processing/workers/{service}/libraries/{library}/flow", tag = "processing",
     params(("service" = String, Path, description = "The worker's integration id"), ("library" = String, Path, description = "The library's id in the worker"),

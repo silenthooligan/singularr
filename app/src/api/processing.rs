@@ -8,15 +8,19 @@
 //! stuck. Where the file of an open run stands in a worker's own records is asked with it, and
 //! says why a stuck run is stuck. A worker's libraries, flows and totals are what its pass
 //! last read, never asked for a page. With the sync switched off no service is asked and the
-//! routes answer with what is stored. Every route needs a caller with `read`.
+//! routes answer with what is stored. Every route needs a caller.
 //!
 //! One route changes something outside Singularr: `POST /processing/runs` hands one file to one
-//! flow of a service. It is the owner's alone, it is refused for a title whose manager entry
+//! flow of a service. It is the owner's, or a key's whose `processing` grant covers the service's
+//! `send` (`api::gates`); it is refused for a title whose manager entry
 //! carries the tag the service's adapter names as protecting, and it is refused while the
 //! access of its action `send` is `read` (here, with a sentence, and again on the way out, by
 //! `core::outbound`). `GET /processing/options` says beforehand what a hand-off would do,
 //! and changes nothing. A client names a file by its title and its name: where the file lies
-//! is worked out here, from the title's own files.
+//! is worked out here, from the title's own files. The worker the processing controller writes
+//! to is asked the same way: its options are the controller's flows in force, each with the
+//! plan's verdict for the file (`processing_runs::options`), and a send to it starts a run of
+//! the controller's (`processing_runs::start`).
 //!
 //! The title record and a season's episodes read the same runs through this module
 //! (`title_processing`, `FileMarks`): a title's own runs, and which of its files a run made or
@@ -29,6 +33,7 @@ use super::state::AppState;
 use crate::catalog::store::{self as catalog_store, TitleFile, TitleRef};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
+use crate::core::model::{Area, Need};
 use crate::core::outbound::Access;
 use crate::core::outbox::{self, Act, EnqueueError};
 use crate::core::schema::ProblemDoc;
@@ -165,7 +170,8 @@ pub struct QueuedFileView {
     /// The worker library it is in, named from the worker's own list.
     pub library: Option<RunLibrary>,
     pub size: Option<i64>,
-    /// The video codec and resolution, in the worker's own words.
+    /// The video codec in the names of every page (`HEVC`, `singularr_core::media`), and the
+    /// resolution in the worker's own words.
     pub codec: Option<String>,
     pub resolution: Option<String>,
     /// Moved to the front of the queue.
@@ -616,7 +622,7 @@ pub(super) fn queue_view(q: &WorkerQueue, setup: Option<&WorkerSetup>) -> Worker
                 path: f.path.clone(),
                 library: f.library.as_deref().map(library),
                 size: f.size,
-                codec: f.codec.clone(),
+                codec: f.codec.as_deref().and_then(labels::probe_codec),
                 resolution: f.resolution.clone(),
                 bumped: f.bumped,
                 hold_until: f.hold_until,
@@ -1040,7 +1046,8 @@ pub struct OptionsQuery {
     /// the server finds where the file lies.
     pub file: Option<String>,
     /// The integration id of the service to send through. Left out: the installation's
-    /// bridge.
+    /// bridge. The worker the processing controller writes to answers with the controller's
+    /// flows in force.
     pub service: Option<String>,
 }
 
@@ -1094,11 +1101,18 @@ pub struct FlowOption {
     /// What the service would run for this file under the flow, by its own id of it. Null
     /// when the service does not say.
     pub mode: Option<String>,
-    /// Whether the service would take the file for this flow. Null when it does not say.
+    /// Whether the service would take the file for this flow. Null when it does not say. For
+    /// a flow of the controller: a run of it would start now (it fits, and nothing `why` names
+    /// holds it).
     pub would_send: Option<bool>,
     /// Why it would not, in the service's word: `already_staged`, `outside_roots`, `no_mode`,
-    /// `not_found`.
+    /// `not_found`. A flow of the controller's: `already_staged` (an open run has the file, in
+    /// any flow of any service), `not_recorded`, `not_applied`, `no_root`, `not_readable`,
+    /// `read_only` (Tdarr's `enqueue` is read-only: a run would stop at staged).
     pub reason: Option<String>,
+    /// A flow of the controller's: `reason` in a few words (`Needs Apply`, `Needs write access
+    /// to Tdarr`). Null when a run would start, and for a bridge's flow.
+    pub why: Option<String>,
     /// The open run that has the file. Null also for a file that lies in a queue with no run
     /// that is open: there is none to show then.
     pub open_run: Option<String>,
@@ -1111,6 +1125,24 @@ pub struct FlowOption {
     pub saved_percent: Option<f64>,
     pub median_seconds: Option<i64>,
     pub last_run: Option<DateTime<Utc>>,
+    /// A flow of the controller's: its version in force. Null for a bridge's flow, and while a
+    /// pinned file changed since a start recorded it.
+    pub version: Option<i32>,
+    /// A flow of the controller's: its steps by name, in their order. Empty for a bridge's flow.
+    pub steps: Vec<String>,
+    /// A flow of the controller's: its audio step as the plan resolved it for this file, whose
+    /// settings a run may change (dual audio). Null without an audio step, and for a bridge's
+    /// flow, which takes no settings.
+    pub audio: Option<OptionAudio>,
+}
+
+/// A controller flow's audio step for one file, as the plan resolved it.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct OptionAudio {
+    /// The languages it keeps: `original`, or `{"original_and": ["eng"]}`, as a run's
+    /// `settings.audio.languages` takes them. Null: the step sets none.
+    #[schema(value_type = Option<Object>)]
+    pub languages: Option<Value>,
 }
 
 /// `GET /api/v1/processing/options`.
@@ -1128,8 +1160,13 @@ pub struct SendOptions {
     /// What is missing when it cannot, in one sentence.
     pub why: Option<String>,
     /// The flows that fit the file and have runs first (most runs first), then the ones that
-    /// fit, then the ones that do not.
+    /// fit, then the ones that do not. The controller's: the ones a run of would start first.
     pub options: Vec<FlowOption>,
+    /// For the controller's worker: the languages dual audio keeps beside the original, by ISO
+    /// 639-2 code: the installation's language (`["eng"]`), which a run asks for with `settings`
+    /// `{"audio": {"languages": {"original_and": [...]}}}`. Null for a bridge, whose flows take
+    /// no settings, and for a language without a code.
+    pub dual_audio: Option<Vec<String>>,
 }
 
 /// `POST /api/v1/processing/runs`: one file of a title, and the flow to send it to.
@@ -1359,6 +1396,13 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     let file = word(&q.file).ok_or_else(|| {
         AppError::bad_request("`file` is missing: the name of one of the title's files.")
     })?;
+    // The worker the processing controller writes to: the controller's flows in force.
+    if let Some(worker) = word(&q.service)
+        .and_then(|id| state.engines.processor(&id).cloned())
+        .filter(|p| p.kind() == crate::processing::controller::WORKER)
+    {
+        return super::processing_runs::options(state, &title, &file, &worker).await;
+    }
     let (processor, name) = sender(state, word(&q.service).as_deref())?;
     let (title_ref, held, path) = title_file(state, &title, &file).await?;
     let service = processor.id().to_string();
@@ -1441,6 +1485,10 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
                     .and_then(|s| s.median_seconds)
                     .map(|m| m.round() as i64),
                 last_run: stat.and_then(|s| s.last_run),
+                why: None,
+                version: None,
+                steps: Vec::new(),
+                audio: None,
                 flow: flow.id,
                 label: flow.label,
                 about: flow.about,
@@ -1480,6 +1528,7 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
         can_send: why.is_none(),
         why,
         options,
+        dual_audio: None,
     })
 }
 
@@ -1612,11 +1661,6 @@ async fn send(
     headers: &HeaderMap,
     body: &SendRequest,
 ) -> AppResult<Response> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Err(AppError::Forbidden(
-            "Only the owner can send files.".to_string(),
-        ));
-    }
     let asked = body
         .service
         .as_deref()
@@ -1635,6 +1679,8 @@ async fn send(
         ));
     }
     let (processor, name) = sender(state, asked)?;
+    // A key sends to a bridge whose `send` its `processing` grant covers.
+    caller.may(Need::act(Area::Processing, processor.id(), sends::ACTION))?;
     // A key that names a send already is that send as it stands, however the files moved on.
     let actor = caller.actor();
     let identity = serde_json::json!({
@@ -2028,6 +2074,8 @@ async fn processing_report(
 /// sent: whether each flow fits the file, what the service says it would do with it (asked
 /// now, with a GET that changes nothing), the worker library and flow the file would go to,
 /// and the flow's runs so far. `canSend` and `why` say whether Singularr would send at all.
+/// With the controller's worker as `service`: every flow in force with the plan's verdict for
+/// the file (one probe, no manager asked) and whether a run of it would start now.
 #[utoipa::path(get, path = "/api/v1/processing/options", tag = "processing", params(OptionsQuery),
     responses((status = 200, body = SendOptions), (status = 400, body = ProblemDoc), (status = 404, description = "No such title, no such file of it, or no service that takes a file", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_options(
@@ -2038,7 +2086,7 @@ async fn processing_options(
 }
 
 /// Send one file of a title to a flow: `{"title": "movie-603", "file": "<its name>", "flow":
-/// "hevc"}`. The owner alone may, while the service's `send` has write access. The send is an act
+/// "hevc"}`. While the service's `send` has write access. The send is an act
 /// of the outbox, sent once, its key the caller's `Idempotency-Key` header (else the request's
 /// hash and its 5 min bucket). The run is stored before the answer when the service names its
 /// job. Each confirmed send is a `processing_sent` event. Every answer names its act.
@@ -2047,7 +2095,7 @@ async fn processing_options(
     responses((status = 201, body = SendAnswer),
         (status = 202, description = "The service has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = super::acts::ActView),
         (status = 400, body = ProblemDoc),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),
+        (status = 403, description = "`singularr.forbidden`: a key whose grants leave the service's `send` (a run of the processing controller: `runs`) out; `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),
         (status = 404, description = "No such title or file", body = ProblemDoc),
         (status = 409, description = "`singularr.already_staged`: the service has the file already; `singularr.not_offered`: it takes no file on demand", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: the service refused, in its own words; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
@@ -2438,6 +2486,10 @@ mod tests {
             saved_percent: None,
             median_seconds: None,
             last_run: None,
+            why: None,
+            version: None,
+            steps: Vec::new(),
+            audio: None,
         };
         let json = serde_json::to_value(&option).unwrap();
         let mut keys: Vec<&str> = json
@@ -2451,6 +2503,7 @@ mod tests {
             keys,
             vec![
                 "about",
+                "audio",
                 "fits",
                 "flow",
                 "label",
@@ -2462,7 +2515,10 @@ mod tests {
                 "reason",
                 "runs",
                 "savedPercent",
+                "steps",
                 "unfit",
+                "version",
+                "why",
                 "worker",
                 "wouldSend"
             ]

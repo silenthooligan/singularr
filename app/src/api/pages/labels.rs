@@ -3,9 +3,12 @@
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::Deserialize;
+use serde_json::{Value, json};
+use singularr_core::media::{self, Audio, Channels, Range, Video};
 use singularr_core::{
     AudioCodec, HdrFormat, ParsedRelease, Quality, Resolution, Source, VideoCodec,
 };
+use std::collections::BTreeMap;
 
 // What a file is ---------------------------------------------------------------------------------
 
@@ -54,6 +57,7 @@ pub fn source_of_quality(name: &str) -> Option<&'static str> {
     Quality::from_label(name).map(|q| source(q.source))
 }
 
+/// A release name's codec in the names of `singularr_core::media`, the names of every page.
 pub fn codec(c: VideoCodec) -> &'static str {
     match c {
         VideoCodec::H264 => "H.264",
@@ -61,30 +65,14 @@ pub fn codec(c: VideoCodec) -> &'static str {
         VideoCodec::Av1 => "AV1",
         VideoCodec::Vc1 => "VC-1",
         VideoCodec::Mpeg2 => "MPEG-2",
-        VideoCodec::Xvid => "MPEG-4",
+        VideoCodec::Xvid => "MPEG-4 Part 2",
         VideoCodec::Vp9 => "VP9",
     }
 }
 
-/// A probe's codec name in the same words: `x265` is `HEVC`.
+/// A probe's codec name in the same words: `x265` is `HEVC` (`singularr_core::media`).
 pub fn probe_codec(name: &str) -> Option<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return None;
-    }
-    Some(
-        match n.to_ascii_lowercase().replace('.', "").as_str() {
-            "x265" | "h265" | "hevc" => "HEVC",
-            "x264" | "h264" | "avc" => "H.264",
-            "av1" => "AV1",
-            "xvid" | "divx" | "mpeg4" => "MPEG-4",
-            "vc1" | "vc-1" => "VC-1",
-            "mpeg2" | "mpeg2video" => "MPEG-2",
-            "vp9" => "VP9",
-            _ => n,
-        }
-        .to_string(),
-    )
+    Video::read(name).map(|v| v.name().to_string())
 }
 
 /// `DV HDR10`, `HDR10+`. None for SDR.
@@ -103,10 +91,11 @@ pub fn hdr(list: &[HdrFormat]) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
-/// A probe's dynamic range (`DV HDR10Plus`) in the same words (`DV HDR10+`).
+/// A probe's dynamic range (`DV HDR10Plus`) in the same words (`DV HDR10+`). None for SDR.
 pub fn probe_hdr(text: &str) -> Option<String> {
-    let t = text.replace("HDR10Plus", "HDR10+").trim().to_string();
-    (!t.is_empty()).then_some(t)
+    Range::read("", text, false)
+        .filter(Range::is_hdr)
+        .map(|r| r.name())
 }
 
 pub fn audio_codec(a: AudioCodec) -> &'static str {
@@ -126,34 +115,54 @@ pub fn audio_codec(a: AudioCodec) -> &'static str {
     }
 }
 
-/// Channels the way a layout is written everywhere: `5.1`, `7.1`, and `2.0` for stereo
+/// Channels the way a layout is written everywhere: `5.1`, `7.1`, `5.0`, and `2.0` for stereo
 /// whether the probe says `2` or `2.0`. A whole number over two is a count the probe gave
-/// without a layout (`8`), and stays a count (`8 ch`): which of them is the low channel is
-/// not known, so no layout is made up for it.
+/// without a layout (`8`), and stays a count (`8 ch`) (`singularr_core::media::Channels`).
 fn channels(text: &str) -> Option<String> {
-    let n: f64 = text.trim().parse().ok()?;
-    if !n.is_finite() || n <= 0.0 {
-        return None;
-    }
-    Some(if n.fract() != 0.0 {
-        format!("{n}")
-    } else if n <= 2.0 {
-        format!("{n:.1}")
-    } else {
-        format!("{n:.0} ch")
-    })
+    Channels::read(text).map(|c| c.name())
 }
 
 /// `EAC3 Atmos 5.1`, from the probe's codec and channels.
 pub fn probe_audio(codec: &str, chans: Option<&str>) -> Option<String> {
-    let c = codec.trim();
-    if c.is_empty() {
-        return None;
-    }
+    let c = Audio::read(codec)?.name();
     Some(match chans.and_then(channels) {
         Some(ch) => format!("{c} {ch}"),
-        None => c.to_string(),
+        None => c,
     })
+}
+
+/// A title's files as the library tables give them: each set of names its files have, with how
+/// many files have it, the most files first and the first file first among equals. `infos` is
+/// `[{info, files}]`, each a manager's media info and its count, in that order.
+pub fn media_profiles(infos: Option<&Value>) -> Vec<Value> {
+    let mut out: Vec<(media::Names, i64)> = Vec::new();
+    for p in infos.and_then(Value::as_array).into_iter().flatten() {
+        let names = media::read(&p["info"]).names();
+        if names == media::Names::default() {
+            continue;
+        }
+        let files = p["files"].as_i64().unwrap_or(1);
+        match out.iter_mut().find(|(n, _)| *n == names) {
+            Some((_, n)) => *n += files,
+            None => out.push((names, files)),
+        }
+    }
+    out.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    out.into_iter()
+        .map(|(names, files)| {
+            let mut v = json!(names);
+            v["files"] = json!(files);
+            v
+        })
+        .collect()
+}
+
+/// The words a search finds each name by, beside the name's own (`singularr_core::media::words`).
+pub fn media_words() -> BTreeMap<String, Vec<String>> {
+    media::words()
+        .into_iter()
+        .map(|(name, words)| (name, words.iter().map(|w| w.to_string()).collect()))
+        .collect()
 }
 
 /// `EAC3 Atmos 5.1`, from a release name's reading.
@@ -494,6 +503,33 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn a_title_s_files_are_its_sets_of_names_the_most_files_first() {
+        let infos = json!([
+            {"info": {"videoCodec": "x265", "videoBitDepth": 10, "audioCodec": "EAC3", "audioChannels": 5.1}, "files": 3},
+            {"info": {"videoCodec": "h264", "videoBitDepth": 8, "audioCodec": "AAC", "audioChannels": 2}, "files": 1},
+            {"info": {"videoCodec": "HEVC", "videoBitDepth": 10, "audioCodec": "EAC3", "audioChannels": 5.1}, "files": 2},
+            {"info": {}, "files": 4}
+        ]);
+        let p = media_profiles(Some(&infos));
+        assert_eq!(
+            p.len(),
+            2,
+            "x265 and HEVC are one codec; a file with no media info is none"
+        );
+        assert_eq!(
+            p[0],
+            json!({"video": "HEVC", "bitDepth": 10, "range": "SDR", "audio": "EAC3", "channels": "5.1", "files": 5})
+        );
+        assert_eq!(p[1]["video"], "H.264");
+        assert_eq!(p[1]["channels"], "2.0");
+        assert!(media_profiles(None).is_empty());
+        let one = media::read(&json!({"videoCodec": "XviD", "audioCodec": "TrueHD Atmos"})).names();
+        assert_eq!(one.video.as_deref(), Some("MPEG-4 Part 2"));
+        assert_eq!(one.audio.as_deref(), Some("TrueHD Atmos"));
+        assert_eq!(media_words()["H.264"], vec!["h264", "x264", "avc"]);
+    }
+
+    #[test]
     fn a_file_reads_in_the_words_of_the_client() {
         assert_eq!(
             quality_text(Some(Resolution::R1080), Some(Source::WebDl)).as_deref(),
@@ -520,6 +556,15 @@ mod tests {
             Some("EAC3 Atmos 8 ch")
         );
         assert_eq!(probe_audio("AAC", Some("0")).as_deref(), Some("AAC"));
+        assert_eq!(probe_audio("AAC", Some("5.0")).as_deref(), Some("AAC 5.0"));
+        assert_eq!(
+            probe_audio("DTS-X", Some("7.1")).as_deref(),
+            Some("DTS:X 7.1")
+        );
+        assert_eq!(probe_audio(" ", Some("2")), None);
+        assert_eq!(probe_codec("XviD").as_deref(), Some("MPEG-4 Part 2"));
+        assert_eq!(probe_hdr("HDR10").as_deref(), Some("HDR10"));
+        assert_eq!(probe_hdr("SDR"), None);
         assert_eq!(
             hdr(&[HdrFormat::DolbyVision, HdrFormat::Hdr10]).as_deref(),
             Some("DV HDR10")

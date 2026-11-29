@@ -85,7 +85,7 @@ pub struct FieldView {
     /// `instance`, or `user` for a value each person sets for themselves.
     pub scope: String,
     pub help: String,
-    /// The value is not shown to this caller (it needs the `settings` scope).
+    /// The value is not shown to this caller (it needs the `settings` grant).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub withheld: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

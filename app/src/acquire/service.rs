@@ -12,8 +12,9 @@ use super::model::{
 use super::verdict::{Held, Judge, counts};
 use crate::catalog::model::{CopyQuery, TitleKind};
 use crate::catalog::store::{self as catalog_store, CopyRow};
+use crate::core::auth::Caller;
 use crate::core::config::Config;
-use crate::core::model::Paging;
+use crate::core::model::{Area, Need, Paging};
 use crate::core::outbox::NewAct;
 use crate::engines::access::read_only_words;
 use crate::engines::arr::{self, SEARCH_MAX};
@@ -43,6 +44,9 @@ pub enum AcquireError {
     /// The manager's access is `read`: nothing was sent.
     #[error("{0}")]
     NotAllowed(String),
+    /// The caller is a key whose grants leave the act out: nothing was asked.
+    #[error("{0}")]
+    Forbidden(String),
     /// Another search of the title runs now.
     #[error("{0}")]
     Busy(String),
@@ -174,7 +178,9 @@ pub struct Asker<'a> {
     pub engines: &'a EngineSet,
     pub config: &'a Config,
     pub policy: &'a ActivePolicy,
-    /// Who asks, as the journal names actors: `user:<address>`.
+    /// Who asks: the owner, or a key whose grants cover each act it asks.
+    pub caller: &'a Caller,
+    /// Who asks, as the journal names actors: `user:<address>`, `key:<id>:<name>`.
     pub actor: &'a str,
 }
 
@@ -192,8 +198,12 @@ impl<'a> Asker<'a> {
             .ok_or_else(|| NotFound(format!("{} is not configured.", self.name(id))))
     }
 
-    /// Nothing is asked of a manager while the act's action is read.
+    /// Nothing is asked of a manager for a key whose grants leave the act out (`acquire`, whole or
+    /// narrowed to the manager's action), nor by anyone while the act's action is read.
     fn may_act(&self, id: &str, action: &str) -> Result<(), AcquireError> {
+        if let Err(e) = self.caller.may(Need::act(Area::Acquire, id, action)) {
+            return Err(AcquireError::Forbidden(e.to_string()));
+        }
         if self.engines.access.allows(id, action) {
             Ok(())
         } else {

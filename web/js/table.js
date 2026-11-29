@@ -1,6 +1,6 @@
-/* Singularr web client, the one table. MQ.table(host, config) draws a toolbar (views, search, filter chips,
-   count, columns, density, the API request), the table, paging and the bulk bar, and keeps its
-   state in the address so a view can be linked.
+/* Singularr web client, the one table. MQ.table(host, config) draws a toolbar (views, search, the Filter
+   button and its panel, count, columns, density, the API request), the chosen filters, the table, paging and
+   the bulk bar, and keeps its state in the address so a view can be linked.
 
    config:
      id         a short name; prefixes the address keys when a page holds several tables ('' for one)
@@ -12,10 +12,14 @@
                    right, 'sub' goes on a line below, the rest is left out. Without m, a column keyed stage, state, status or
                    event is 'side' and a progress column is 'sub'
                 type: text | num | size | date | rel | state | progress  (sets the default render and alignment)
-     facets     [{ key, label, value(row) -> string | string[], labels: {value: label}, order: [values] }]
+     facets     [{ key, label, value(row) -> string | string[], labels: {value: label}, order: [values], sort: 'count' }]
+                the Filter panel: a block per facet, each value with the count of rows it would leave; a row
+                matches a facet when any of its values is chosen
      views      [{ id, label, filter(row), tone, sort: {key, dir} }]   saved views, shown as tabs with counts; the first is the
                 default; a view's own sort applies until a column head is pressed
      search     row -> text to search (default: the text of the text columns); searchPlaceholder
+     terms      a Set of words (lower case) a search finds at the start of a word only, where any other word is found
+                anywhere: the names of codecs and their other words, so dv finds Dolby Vision and not adventure
      sort       { key, dir: 'asc' | 'desc' }  the default order
      pageSize   rows per page (default 50; 0 shows all and hides paging)
      selectable true to add checkboxes; bulk: [{ label, icon, tone, primary, onClick(rows), needs, kind, action }]
@@ -48,6 +52,52 @@
   let active = null; // the table the keyboard works on
   const clearBtn = html`<button type="button" class="mq-btn mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>`;
 
+  /* ---- facets, shared with the lists a page draws itself (the episodes of a show) */
+  /* The chosen values of a facet are one address value, joined with |. A value may hold any character: its own |
+     and % are written %7C and %25. A value's label is looked up among the facet's own labels alone. */
+  const pack = list => list.map(v => String(v).replaceAll('%', '%25').replaceAll('|', '%7C')).join('|');
+  const unpack = text => text.split('|').map(v => v.replaceAll('%7C', '|').replaceAll('%25', '%'));
+  const labelOf = (fc, v) => (fc.labels && Object.hasOwn(fc.labels, v) ? fc.labels[v] : v);
+  const facetVals = (fc, r) => { const v = fc.value ? fc.value(r) : r[fc.key]; return v == null || v === '' ? [] : Array.isArray(v) ? v : [String(v)]; };
+  /* Whether a row passes every chosen facet but `skip`. */
+  const passes = (facets, chosen, r, skip) => facets.every(fc => fc.key === skip || !chosen[fc.key] || facetVals(fc, r).some(v => chosen[fc.key].includes(v)));
+  const SHOWN = 8;
+  /* Whether a word is in a text at the start of a word of it. */
+  const atStart = (t, w) => { for (let i = t.indexOf(w); i >= 0; i = t.indexOf(w, i + 1)) if (!i || !/[\p{L}\p{N}]/u.test(t[i - 1])) return true; return false; };
+  /* The Filter panel: a block per facet with its values, each with the count of rows it would leave given the other
+     facets' choices; the chosen values first among their facet's own order. A facet with more values shows the first
+     eight and "N more". `rows` are the rows before the facets (after a view and the words); `more` the keys of the
+     facets showing all of them. */
+  function panelOf(facets, rows, chosen, more) {
+    const blocks = facets.map(fc => {
+      const counts = new Map();
+      for (const r of rows) if (passes(facets, chosen, r, fc.key)) for (const v of new Set(facetVals(fc, r))) counts.set(v, (counts.get(v) || 0) + 1);
+      const picked = chosen[fc.key] || [];
+      for (const v of picked) if (!counts.has(v)) counts.set(v, 0);
+      if (!counts.size) return '';
+      const order = fc.order ? [...counts.keys()].sort((a, b) => (fc.order.indexOf(a) + 1 || 999) - (fc.order.indexOf(b) + 1 || 999) || cmp(a, b))
+        : [...counts.keys()].sort((a, b) => (fc.sort === 'count' ? counts.get(b) - counts.get(a) : 0) || cmp(labelOf(fc, a), labelOf(fc, b)));
+      const all = more.has(fc.key);
+      const shown = all ? order : order.filter((v, i) => i < SHOWN || picked.includes(v));
+      const rest = order.length - shown.length;
+      return html`<fieldset class="mq-fgroup" data-fgroup="${fc.key}"><legend>${fc.label}</legend>
+        ${shown.map(v => html`<label class="mq-fopt"><input type="checkbox" class="mq-check" data-opt="${fc.key}" data-v="${v}"${raw(picked.includes(v) ? ' checked' : '')}><span>${labelOf(fc, v)}</span><small>${fmt.num(counts.get(v))}</small></label>`)}
+        ${rest > 0 ? html`<button type="button" class="mq-link mq-fmore" data-more="${fc.key}">${fmt.num(rest)} more</button>` : all && order.length > SHOWN ? html`<button type="button" class="mq-link mq-fmore" data-more="${fc.key}">Fewer</button>` : ''}</fieldset>`;
+    }).filter(b => b !== '');
+    return blocks.length ? html`<div class="mq-fpanel-grid">${blocks}</div>` : html`<div class="mq-search-empty">No values</div>`;
+  }
+  /* The chosen values, each a chip that drops it. */
+  const chipsOf = (facets, chosen) => facets.flatMap(fc => (chosen[fc.key] || []).map(v => html`<button class="mq-chip" data-drop="${fc.key}" data-v="${v}" data-active="1">${fc.label}: <b>${labelOf(fc, v)}</b>${icon('x')}</button>`));
+  /* The Filter button: how many values are chosen, and whether the panel is open. */
+  const filterBtn = (n, open, sm) => html`<button type="button" class="mq-btn${sm ? ' mq-btn--sm' : ''} mq-fbtn" data-filters aria-expanded="${open}" data-active="${n ? 1 : 0}">${icon('filter', 'mq-icon--sm')}Filter${n ? html`<b>${fmt.num(n)}</b>` : ''}</button>`;
+  /* A checkbox of the panel that had the focus gets it back after the panel is drawn again. */
+  const keepFocus = (box, draw) => {
+    const a = document.activeElement;
+    const was = a && box.contains(a) && a.matches('[data-opt], [data-more]') ? (a.dataset.opt ? `[data-opt="${CSS.escape(a.dataset.opt)}"][data-v="${CSS.escape(a.dataset.v)}"]` : `[data-more="${CSS.escape(a.dataset.more)}"]`) : null;
+    draw();
+    if (was) $(was, box)?.focus();
+  };
+
   MQ.table = (host, cfg) => {
     const id = cfg.id || '';
     const key = k => (id ? `${id}.${k}` : k);
@@ -69,6 +119,9 @@
     const selected = new Set();
     let cursor = -1;
     let shown = [];
+    /* The Filter panel: open or closed, and the facets showing all their values (this page's, not the address's). */
+    let panelOpen = false;
+    const more = new Set();
 
     const el = MQ.el(html`<div class="mq-tablebox" data-table="${id}">
       ${cfg.heading ? raw(String(cfg.heading)) : ''}
@@ -77,7 +130,7 @@
           <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-columns aria-label="Columns" data-tip="Columns">${icon('columns', 'mq-icon--sm')}</button>
           <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-density aria-label="Row height" data-tip="Row height">${icon('density', 'mq-icon--sm')}</button>
           ${cfg.api ? html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-api aria-label="API request" data-tip="API request">${icon('api', 'mq-icon--sm')}</button>` : ''}</div></div>` : html`<div class="mq-toolbar">
-        <div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" placeholder="${cfg.searchPlaceholder || 'Filter'}" aria-label="Filter" data-q></div>
+        <div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" placeholder="${cfg.searchPlaceholder || 'Filter'}" aria-label="Search" data-q></div>
         <span data-facets class="mq-row" style="gap:6px"></span>
         <div class="mq-toolbar-end"><span class="mq-toolbar-count" data-count></span>${cfg.extra ? raw(String(cfg.extra)) : ''}
           ${cfg.grid ? html`<label class="mq-inline" data-sortbox><span class="sr">Sort by</span><select class="mq-select" data-sortsel aria-label="Sort by"></select><button class="mq-btn mq-btn--ghost mq-btn--icon" data-sortdir aria-label="Reverse order" data-tip="Reverse order">${icon('sort')}</button></label>
@@ -85,7 +138,7 @@
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-columns aria-label="Columns" data-tip="Columns">${icon('columns')}</button>
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-density aria-label="Row height" data-tip="Row height">${icon('density')}</button>
           ${cfg.api ? html`<button class="mq-btn mq-btn--ghost mq-btn--icon" data-api aria-label="API request" data-tip="API request">${icon('api')}</button>` : ''}
-        </div></div><div class="mq-active-filters" data-chosen hidden></div>`}
+        </div></div><div class="mq-filterpanel" data-panel role="group" aria-label="Filters" hidden></div><div class="mq-active-filters" data-chosen hidden></div>`}
       <div class="mq-grid" data-grid hidden></div>
       <div class="mq-tablewrap"><table class="mq-table${cfg.sticky === 'tabs' ? ' mq-table--sticky-tabs' : ''}${cfg.sticky === false ? ' mq-table--nosticky' : ''}"><thead></thead><tbody></tbody></table><div class="mq-tablefoot" data-foot hidden></div></div>
       <div class="mq-bulk" data-bulk hidden></div></div>`);
@@ -105,25 +158,20 @@
         f, page: Math.max(1, parseInt(h[key('page')] || '1', 10) || 1), size: store('size') || cfg.pageSize || (cfg.pageSize === 0 ? 0 : 50),
       };
     };
-    /* The chosen values of a facet are one address value, joined with |. A value may hold any character: its own |
-       and % are written %7C and %25. A value's label is looked up among the facet's own labels alone. */
-    const pack = list => list.map(v => String(v).replaceAll('%', '%25').replaceAll('|', '%7C')).join('|');
-    const unpack = text => text.split('|').map(v => v.replaceAll('%7C', '|').replaceAll('%25', '%'));
-    const labelOf = (fc, v) => (fc.labels && Object.hasOwn(fc.labels, v) ? fc.labels[v] : v);
     const set = patch => MQ.hash.set(Object.fromEntries(Object.entries(patch).map(([k, v]) => [key(k), v])));
     const textOf = cfg.search || (r => cols.filter(c => !c.type || c.type === 'text').map(c => { const v = val(c, r); return Array.isArray(v) ? v.join(' ') : v ?? ''; }).join(' '));
-    const facetVals = (fc, r) => { const v = fc.value ? fc.value(r) : r[fc.key]; return v == null || v === '' ? [] : Array.isArray(v) ? v : [String(v)]; };
 
-    function filtered(s, skipFacet) {
+    /* The rows a view and the words leave, before the facets: the Filter panel counts over them. */
+    function base(s) {
       const words = s.q.toLowerCase().split(/\s+/).filter(Boolean);
       const view = views.find(v => v.id === s.view);
       return rows.filter(r => {
         if (view?.filter && !view.filter(r)) return false;
-        for (const fc of facets) { if (fc.key === skipFacet) continue; const want = s.f[fc.key]; if (want && !facetVals(fc, r).some(v => want.includes(v))) return false; }
-        if (words.length) { const t = textOf(r).toLowerCase(); if (!words.every(w => t.includes(w))) return false; }
+        if (words.length) { const t = textOf(r).toLowerCase(); if (!words.every(w => (cfg.terms?.has(w) ? atStart(t, w) : t.includes(w)))) return false; }
         return true;
       });
     }
+    const filtered = s => base(s).filter(r => passes(facets, s.f, r));
 
     function draw() {
       if (cfg.grid) mode = modeIn(MQ.hash.get(key('mode'))) || mode;
@@ -141,14 +189,21 @@
       const vn = $('[data-views]', el);
       if (vn) vn.innerHTML = String(MQ.join(views.map(v => { const n = rows.filter(r => !v.filter || v.filter(r)).length; return html`<a class="mq-tab" role="tab" href="#" data-view="${v.id}" aria-selected="${v.id === s.view}">${v.label}<span class="mq-tab-count"${raw(v.tone && n ? ` data-tone="${v.tone}"` : '')}>${fmt.num(n)}</span></a>`; })));
 
-      /* facet chips and the active filters */
+      /* the Filter button, its panel and the chosen values */
       const fn = $('[data-facets]', el);
       /* Anything that narrows the list (words, a filter, a view other than the first) can be cleared in one press. */
       const narrowed = !!(s.q || Object.keys(s.f).length || (s.view && s.view !== (views[0] || {}).id));
-      if (fn) fn.innerHTML = String(html`${MQ.join(facets.map(fc => html`<button class="mq-chip" data-facet="${fc.key}" data-active="${s.f[fc.key] ? 1 : 0}">${fc.label}${s.f[fc.key] ? html`<b>${s.f[fc.key].length}</b>` : ''}${icon('down')}</button>`))}${narrowed ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}`);
+      const picked = Object.values(s.f).reduce((n, l) => n + l.length, 0);
+      if (fn) fn.innerHTML = String(html`${facets.length ? filterBtn(picked, panelOpen) : ''}${narrowed ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}`);
+      const pn = $('[data-panel]', el);
+      if (pn) {
+        pn.hidden = !(panelOpen && facets.length);
+        if (!pn.hidden) keepFocus(pn, () => { pn.innerHTML = String(panelOf(facets, base(s), s.f, more)); });
+        else pn.innerHTML = '';
+      }
       const an = $('[data-chosen]', el);
       if (an) {
-        const chips = facets.flatMap(fc => (s.f[fc.key] || []).map(v => html`<button class="mq-chip" data-drop="${fc.key}" data-v="${v}" data-active="1">${fc.label}: <b>${labelOf(fc, v)}</b>${icon('x')}</button>`));
+        const chips = chipsOf(facets, s.f);
         an.hidden = !chips.length;
         an.innerHTML = chips.length ? String(html`${chips}`) : '';
       }
@@ -217,7 +272,9 @@
       const t = e.target;
       const view = t.closest('[data-view]'); if (view) { e.preventDefault(); set({ view: view.dataset.view === views[0]?.id ? null : view.dataset.view, sort: null, page: null }); return; }
       const sort = t.closest('[data-sort]'); if (sort) { const s = st(); const k = sort.dataset.sort; const c = cols.find(x => x.key === k); const first = ['num', 'size', 'date', 'rel', 'progress'].includes(c?.type) ? 'desc' : 'asc'; const dir = s.sort?.key === k ? (s.sort.dir === 'asc' ? 'desc' : 'asc') : first; set({ sort: `${k}:${dir}`, page: null }); return; }
-      const fb = t.closest('[data-facet]'); if (fb) { facetMenu(fb); return; }
+      if (t.closest('[data-filters]')) { panelOpen = !panelOpen; draw(); if (panelOpen) $('[data-panel] [data-opt]', el)?.focus(); return; }
+      const mo = t.closest('[data-more]'); if (mo) { more.has(mo.dataset.more) ? more.delete(mo.dataset.more) : more.add(mo.dataset.more); draw(); return; }
+      if (t.closest('[data-panel]')) return;
       const drop = t.closest('[data-drop]'); if (drop) { const s = st(); const left = (s.f[drop.dataset.drop] || []).filter(v => v !== drop.dataset.v); set({ ['f.' + drop.dataset.drop]: pack(left) || null, page: null }); return; }
       if (t.closest('[data-clear]')) { if (q) q.value = ''; set({ ...Object.fromEntries(facets.map(f => ['f.' + f.key, null])), q: null, view: null, page: null }); return; }
       const pg = t.closest('[data-page]'); if (pg && !pg.disabled) { set({ page: pg.dataset.page === '1' ? null : pg.dataset.page }); el.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
@@ -233,24 +290,18 @@
       const tr = t.closest('tbody tr[data-i]');
       if (tr && !t.closest('a, button, input, select, label')) open(tr);
     });
-    el.addEventListener('change', e => { if (e.target.matches('[data-sortsel]')) { const c = cols.find(x => x.key === e.target.value); set({ sort: `${c.key}:${['num', 'size', 'date', 'rel', 'progress'].includes(c.type) ? 'desc' : 'asc'}`, page: null }); return; } if (e.target.matches('[data-size]')) { keep('size', Number(e.target.value)); set({ page: null }); draw(); } });
+    el.addEventListener('change', e => {
+      const opt = e.target.closest('[data-opt]');
+      if (opt) { const k = opt.dataset.opt; const cur = new Set(st().f[k] || []); opt.checked ? cur.add(opt.dataset.v) : cur.delete(opt.dataset.v); set({ ['f.' + k]: pack([...cur]) || null, page: null }); return; }
+      if (e.target.matches('[data-sortsel]')) { const c = cols.find(x => x.key === e.target.value); set({ sort: `${c.key}:${['num', 'size', 'date', 'rel', 'progress'].includes(c.type) ? 'desc' : 'asc'}`, page: null }); return; } if (e.target.matches('[data-size]')) { keep('size', Number(e.target.value)); set({ page: null }); draw(); } });
     q?.addEventListener('input', () => set({ q: q.value.trim() || null, page: null }));
     el.addEventListener('pointerenter', () => { active = ctl; });
+    /* Escape in the Filter panel closes it, and the Filter button has the focus again. */
+    el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('[data-panel]')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
     function open(tr) {
       const r = shown[tr.dataset.i]; if (!r) return;
       if (tr.dataset.href) { location.href = tr.dataset.href; return; }
       if (cfg.onRow) { $$('tr[data-open]', table).forEach(x => x.removeAttribute('data-open')); tr.dataset.open = '1'; cfg.onRow(r, tr); }
-    }
-    function facetMenu(btn) {
-      const fc = facets.find(f => f.key === btn.dataset.facet);
-      const build = () => {
-        const s = st(); const counts = new Map();
-        for (const r of filtered(s, fc.key)) for (const v of facetVals(fc, r)) counts.set(v, (counts.get(v) || 0) + 1);
-        const order = fc.order ? [...counts.keys()].sort((a, b) => (fc.order.indexOf(a) + 1 || 999) - (fc.order.indexOf(b) + 1 || 999)) : [...counts.keys()].sort((a, b) => (fc.sort === 'count' ? counts.get(b) - counts.get(a) : cmp(a, b)));
-        return order.map(v => ({ label: labelOf(fc, v), hint: fmt.num(counts.get(v)), checked: (s.f[fc.key] || []).includes(v), keepOpen: true, onClick() { const cur = new Set(st().f[fc.key] || []); cur.has(v) ? cur.delete(v) : cur.add(v); set({ ['f.' + fc.key]: pack([...cur]) || null, page: null }); const m = btn._menu; m?.(); const again = $(`[data-facet="${fc.key}"]`, el); if (again) facetMenu(again); } }));
-      };
-      const items = build();
-      MQ.menu(btn, items.length ? items : html`<div class="mq-search-empty">No values</div>`);
     }
     function columnMenu(btn) {
       MQ.menu(btn, [{ heading: 'Columns' }, ...cols.filter(c => c.label && !c.always).map(c => ({ label: c.label, checked: !hidden.has(c.key), keepOpen: true, onClick() { hidden.has(c.key) ? hidden.delete(c.key) : hidden.add(c.key); keep('hidden', [...hidden]); draw(); btn._menu?.(); columnMenu($('button[data-columns]', el)); } })), '-', { label: 'Reset', icon: 'refresh', onClick() { hidden = new Set(cols.filter(c => c.optional).map(c => c.key)); keep('hidden', [...hidden]); draw(); } }], { align: 'end' });
@@ -298,6 +349,11 @@
     return ctl;
   };
   MQ.table.unmark = () => $$('tr[data-open]').forEach(x => x.removeAttribute('data-open'));
+  /** The Filter panel's parts for a list a page draws itself (the episodes of a show): the facets' address values
+      (pack, unpack), whether a row passes the chosen facets (passes(facets, chosen, row)), the panel
+      (panel(facets, rows, chosen, more)), the chips of the chosen values (chips(facets, chosen)), the Filter
+      button (button(count, open, small)) and keepFocus(panelBox, draw). The page keeps the state and draws. */
+  MQ.table.filters = { pack, unpack, passes, panel: panelOf, chips: chipsOf, button: filterBtn, keepFocus };
   document.addEventListener('keydown', e => {
     if (!active || e.ctrlKey || e.metaKey || e.altKey) return;
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.querySelector('.mq-drawer, .mq-dialog, .mq-menu')) return;

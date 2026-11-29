@@ -23,7 +23,7 @@ use singularr::core::config::{ArrConfig, ArrKind, ClientKind, Config, DownloadCl
 use singularr::core::config::{PortalRoleConfig, SeerrConfig};
 use singularr::core::error::AppError;
 use singularr::core::journal::Journal;
-use singularr::core::model::{EventQuery, NewApiKey, Paging, Scope};
+use singularr::core::model::{Area, EventQuery, Grant, NewApiKey, Paging, SINGULARR};
 use singularr::core::outbound::recorded::Recorded;
 use singularr::core::outbound::{Allowlist, Body as Sent, Method, Outbound};
 use singularr::core::runtime;
@@ -131,6 +131,15 @@ impl TestDb {
         .execute(&self.admin)
         .await;
     }
+}
+
+/// Every area but these, whole: a key that may do everything else.
+fn all_but(areas: &[Area]) -> Vec<Grant> {
+    Area::EACH
+        .into_iter()
+        .filter(|a| !areas.contains(a))
+        .map(Grant::whole)
+        .collect()
 }
 
 fn uuid_like() -> String {
@@ -2491,8 +2500,9 @@ async fn an_integration_is_down_while_any_pass_of_it_fails() {
         &owner,
         &NewApiKey {
             name: "reader".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -3931,9 +3941,18 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
             outbox.clone(),
         );
         async move {
-            let ran = rules::request_run(&pool, &journal, &engines, &policy, &asked, true, &outbox)
-                .await
-                .unwrap();
+            let ran = rules::request_run(
+                &pool,
+                &journal,
+                &engines,
+                &policy,
+                &asked,
+                true,
+                &outbox,
+                "user:owner",
+            )
+            .await
+            .unwrap();
             acts_rest(&pool).await;
             ran
         }
@@ -4714,20 +4733,34 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         &owner,
         &NewApiKey {
             name: "reader".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();
+    // A key made before grants with `settings` alone, as migration 0036 left it: it reads nothing.
     let writer = auth::create_key(
         &t.pool,
         &journal,
         &owner,
         &NewApiKey {
             name: "settings-only".into(),
-            scopes: vec![Scope::Settings],
+            grants: Vec::new(),
         },
+        &[],
     )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE api_keys SET scopes = ARRAY['settings'],
+             grants = jsonb_build_array(jsonb_build_object('area', 'settings', 'actions',
+                 jsonb_build_object($2::text, jsonb_build_array('settings'))))
+         WHERE id = $1",
+    )
+    .bind(writer.key.id)
+    .bind(SINGULARR)
+    .execute(&t.pool)
     .await
     .unwrap();
     let read = format!("Bearer {}", reader.secret);
@@ -4764,7 +4797,7 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     );
     let (status, _, _) = call(&app, "GET", "/api/v1/integrations", &[], None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // A key without `admin` revokes no key, its own neither.
+    // A key revokes no key, its own neither.
     let (status, _, refused) = call(
         &app,
         "DELETE",
@@ -4818,7 +4851,8 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // A key without `read` is known but not allowed; a signed-in stranger likewise.
+    // A key made before grants without `read` is known but not allowed; a signed-in stranger
+    // likewise.
     let (status, _, problem) = call(
         &app,
         "GET",
@@ -4929,8 +4963,14 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         None,
     )
     .await;
-    assert_eq!(about_key["total"], 1);
-    assert_eq!(about_key["items"][0]["kind"], "key_created");
+    assert_eq!(about_key["total"], 0);
+    let owner_record = get_ok(
+        &app,
+        &format!("/api/v1/events?subject=key:{}", reader.key.id),
+    )
+    .await;
+    assert_eq!(owner_record["total"], 1);
+    assert_eq!(owner_record["items"][0]["kind"], "key_created");
     let (status, _, _) = call(&app, "GET", "/api/v1/titles?sort=rating", &auth_read, None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
@@ -5038,7 +5078,8 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         (StatusCode::BAD_GATEWAY, Some("singularr.upstream"))
     );
 
-    // Key management: not for a read key; the owner creates and revokes.
+    // Key management: the owner's alone. A key makes no key, a key granted every area neither,
+    // and lists none; the owner creates and revokes.
     let (status, _, _) = call(&app, "GET", "/api/v1/keys", &auth_read, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = call(
@@ -5046,12 +5087,13 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         "POST",
         "/api/v1/keys",
         &auth_read,
-        Some("{\"name\":\"x\",\"scopes\":[\"admin\"]}"),
+        Some("{\"name\":\"x\",\"grants\":[{\"area\":\"all\"}]}"),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
-    let (status, _, created) = call(
+    // The shape of before grants is refused with a reason.
+    let (status, _, old_shape) = call(
         &app,
         "POST",
         "/api/v1/keys",
@@ -5059,23 +5101,64 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         Some("{\"name\":\"ci\",\"scopes\":[\"read\",\"admin\"]}"),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let secret = created["secret"].as_str().unwrap().to_string();
-    let admin = format!("Bearer {secret}");
-    let (status, _, keys) = call(
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{old_shape}");
+    let (status, _, created) = call(
         &app,
-        "GET",
+        "POST",
         "/api/v1/keys",
-        &[("authorization", &admin)],
-        None,
+        &session,
+        Some("{\"name\":\"ci\",\"grants\":[{\"area\":\"all\"}]}"),
     )
     .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["key"]["grants"],
+        serde_json::json!([{"area": "all"}])
+    );
+    let secret = created["secret"].as_str().unwrap().to_string();
+    let admin = format!("Bearer {secret}");
+    for (method, path, body) in [
+        ("GET", "/api/v1/keys".to_string(), None),
+        ("GET", "/api/v1/keys/grants".to_string(), None),
+        (
+            "POST",
+            "/api/v1/keys".to_string(),
+            Some("{\"name\":\"wider\",\"grants\":[{\"area\":\"all\"}]}"),
+        ),
+        ("DELETE", format!("/api/v1/keys/{}", reader.key.id), None),
+    ] {
+        let (status, _, refused) =
+            call(&app, method, &path, &[("authorization", &admin)], body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+        assert_eq!(refused["code"], "singularr.forbidden", "{method} {path}");
+    }
+    let (status, _, keys) = call(&app, "GET", "/api/v1/keys", &session, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(keys["items"].as_array().unwrap().len(), 3);
     assert_eq!(keys["total"], 3);
     assert!(
         !keys.to_string().contains(&secret),
         "the list never shows a secret"
+    );
+    // The key made before grants without `read` is listed as one that cannot read.
+    let listed = keys["items"].as_array().unwrap();
+    let legacy = listed.iter().find(|k| k["id"] == writer.key.id).unwrap();
+    assert_eq!(legacy["reads"], false);
+    assert_eq!(
+        legacy["grants"],
+        serde_json::json!([{"area": "settings", "actions": {"singularr": ["settings"]}}])
+    );
+    let (status, _, grantable) = call(&app, "GET", "/api/v1/keys/grants", &session, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let areas: Vec<&str> = grantable["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["area"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        areas,
+        ["acquire", "processing", "library", "settings", "stats"]
     );
     let id = created["key"]["id"].as_i64().unwrap();
     let (status, _, _) = call(
@@ -5090,7 +5173,7 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     let (status, _, _) = call(
         &app,
         "GET",
-        "/api/v1/keys",
+        "/api/v1/titles",
         &[("authorization", &admin)],
         None,
     )
@@ -5106,7 +5189,7 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         &app,
         "GET",
         "/api/v1/events?kind=key_created,key_revoked&order=asc",
-        &auth_read,
+        &session,
         None,
     )
     .await;
@@ -5909,8 +5992,9 @@ async fn the_music_folder_becomes_artists_albums_and_tracks() {
         &owner,
         &NewApiKey {
             name: "reader".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -6127,8 +6211,9 @@ async fn home_movies_are_read_annotated_and_kept_through_a_rename() {
         &owner,
         &NewApiKey {
             name: "reader".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -6138,8 +6223,9 @@ async fn home_movies_are_read_annotated_and_kept_through_a_rename() {
         &owner,
         &NewApiKey {
             name: "librarian".into(),
-            scopes: vec![Scope::Read, Scope::Library],
+            grants: vec![Grant::whole(Area::Library)],
         },
+        &[],
     )
     .await
     .unwrap();
@@ -6638,8 +6724,9 @@ async fn editions_come_from_the_record_the_name_and_the_folders() {
         },
         &NewApiKey {
             name: "editions".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -8162,6 +8249,13 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
         ),
         "{file}"
     );
+    // And what it is, one name per fact: the manager's x265 is HEVC.
+    assert_eq!(
+        file["media"],
+        serde_json::json!({"video": "HEVC", "bitDepth": 10, "range": "DV HDR10",
+                           "audio": "EAC3 Atmos", "channels": "5.1", "languages": ["eng"]}),
+        "{file}"
+    );
     assert!(file.get("cutoffMet").is_some() && file["trace"].is_array());
     assert!(
         file["resolution"].is_number() || file["resolution"].is_null(),
@@ -9174,6 +9268,16 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     assert_eq!(lane["codec"], "HEVC");
     assert_eq!(lane["hdr"], "DV HDR10");
     assert_eq!(lane["audio"], "EAC3 Atmos 5.1");
+    // What its file is, one name per fact: the manager's x265 is HEVC.
+    assert_eq!(
+        lane["media"],
+        serde_json::json!([{"video": "HEVC", "bitDepth": 10, "range": "DV HDR10",
+                            "audio": "EAC3 Atmos", "channels": "5.1", "files": 1}])
+    );
+    assert_eq!(
+        table["words"]["H.264"],
+        serde_json::json!(["h264", "x264", "avc"])
+    );
     assert_eq!(lane["library"], "Movies");
     assert_eq!(lane["files"], 1);
     assert_eq!(lane["poster"], "/poster1.jpg");
@@ -9212,6 +9316,12 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     );
     assert_eq!(show["state"], "partial");
     assert_eq!(show["library"], "Shows");
+    // Its two episode files are one set of names.
+    assert_eq!(
+        show["media"],
+        serde_json::json!([{"video": "HEVC", "bitDepth": 10, "range": "SDR", "audio": "EAC3",
+                            "channels": "5.1", "files": 2}])
+    );
 
     // Activity: three addresses, merged here into the record the sample holds.
     let activity = serde_json::json!({
@@ -10851,6 +10961,8 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         json!({"state": "processed", "run": "hush:20261123T145500Z-57ec91da"})
     );
     assert!(season["episodes"][1]["file"].is_null());
+    // What the episode's file is, as on a movie's file.
+    assert!(first["file"]["media"]["languages"].is_array(), "{first}");
     // A title nothing was run on: the block is there, and it is empty.
     let untouched = get_ok(&app, "/api/v1/metadata/titles/movie/603").await;
     assert!(untouched["library"].is_null());
@@ -11455,7 +11567,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let one = get_ok(&app, "/api/v1/integrations/radarr").await;
     assert!(field(&one, "integrations.radarr.access").is_some());
 
-    // Only the owner changes it: a key does not, whatever its scopes.
+    // A key granted every area but `settings` does not change it.
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
@@ -11465,8 +11577,9 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         &owner,
         &NewApiKey {
             name: "admin".into(),
-            scopes: vec![Scope::Admin],
+            grants: all_but(&[Area::Settings]),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -12028,7 +12141,8 @@ async fn two_posts_with_one_key_send_once() {
     // A key that is no key.
     let (status, _, bad) = call(&app, "POST", runs, &keyed("two words"), Some(&damsel)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
-    // An act is the owner's to read.
+    // An act is read by the owner and the keys that hold its area: a key granted every area
+    // but `processing` reads no send.
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
@@ -12038,8 +12152,9 @@ async fn two_posts_with_one_key_send_once() {
         &owner,
         &NewApiKey {
             name: "admin".into(),
-            scopes: vec![Scope::Admin],
+            grants: all_but(&[Area::Processing]),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -13294,7 +13409,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
     assert_eq!(staged_calls(&recorded), 0);
-    // Only the owner sends: a key does not, whatever its scopes, and nobody does unsigned.
+    // A key granted every area but `processing` does not send, and nobody does unsigned.
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
@@ -13304,8 +13419,9 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         &owner,
         &NewApiKey {
             name: "admin".into(),
-            scopes: vec![Scope::Admin],
+            grants: all_but(&[Area::Processing]),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -14752,7 +14868,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     }
     assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
 
-    // Write access. A key, whatever its scopes, changes nothing: only the owner does.
+    // Write access. A key granted every area but `processing` changes nothing.
     st.engines
         .access
         .set(
@@ -14773,8 +14889,9 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         &owner,
         &NewApiKey {
             name: "everything".into(),
-            scopes: vec![Scope::Admin],
+            grants: all_but(&[Area::Processing]),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -16177,6 +16294,7 @@ async fn processing_rules_watch_imports_and_send_once() {
         &asked,
         true,
         &outbox,
+        "user:owner",
     )
     .await
     .unwrap();
@@ -16312,14 +16430,31 @@ async fn the_worker_page_and_the_rules_routes_answer() {
         &owner,
         &NewApiKey {
             name: "everything".into(),
-            scopes: vec![Scope::Admin],
+            grants: all_but(&[Area::Processing]),
         },
+        &[],
     )
     .await
     .unwrap();
     let bearer = format!("Bearer {}", key.secret);
     let with_key: [(&str, &str); 1] = [("authorization", bearer.as_str())];
     let (status, _, _) = call(&app, "POST", rules_at, &with_key, Some(&body(json!({})))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (rule_key, _) = granted(
+        &st,
+        "Rule editor",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["rules"])])],
+    )
+    .await;
+    let editor = [("authorization", rule_key.as_str())];
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        rules_at,
+        &editor,
+        Some(&body(json!({"enabled":true}))),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, added) = call(&app, "POST", rules_at, &session, Some(&body(json!({})))).await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
@@ -16722,7 +16857,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     }
     assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
 
-    // A key, whatever its scopes, asks nothing: only the owner does, the search included.
+    // A key granted every area but `acquire` asks nothing, the search included.
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
@@ -16732,8 +16867,9 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         &owner,
         &NewApiKey {
             name: "everything".into(),
-            scopes: vec![Scope::Admin],
+            grants: all_but(&[Area::Acquire]),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -19339,5 +19475,763 @@ async fn a_cancel_names_its_job_and_a_limit_its_start() {
         (&replay["act_id"], &replay["steps"]),
         (&json!(limit), &json!(2))
     );
+    t.drop_db().await;
+}
+
+// Keys that act: grants, the gate of every route, the record ------------------------------------
+
+/// A key made by the owner with these grants, held to what this installation offers; its
+/// `Authorization` header and its id.
+async fn granted(st: &AppState, name: &str, grants: Vec<Grant>) -> (String, i64) {
+    let owner = Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let offered = singularr::api::gates::grantable(st);
+    let made = auth::create_key(
+        &st.pool,
+        &st.journal,
+        &owner,
+        &NewApiKey {
+            name: name.into(),
+            grants,
+        },
+        &offered,
+    )
+    .await
+    .unwrap();
+    (format!("Bearer {}", made.secret), made.key.id)
+}
+
+/// The actors of the events of one kind, oldest first.
+async fn actors_of(pool: &PgPool, kind: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT actor FROM events WHERE kind = $1 ORDER BY id")
+        .bind(kind)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// A key granted processing pauses and resumes a node of Tdarr: each change is an act of the
+/// outbox with the key as its actor (its id and its name), and the worker's change is journaled
+/// with it. A key narrowed to Tdarr's `pause` does it too; one narrowed to `limits`, one granted
+/// acquire alone and one that reads are refused with 403 `singularr.forbidden`, nothing sent. At
+/// read access the pause is refused for the owner and every key alike.
+#[tokio::test]
+async fn a_key_granted_processing_pauses_and_resumes_a_node() {
+    let Some(t) = TestDb::new("key_pause").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = tdarr_worker(&t, &journal, &recorded).await;
+    let app = routes::router(st.clone());
+    let (processing, processing_id) =
+        granted(&st, "Home Assistant", vec![Grant::whole(Area::Processing)]).await;
+    let (pauser, pauser_id) = granted(
+        &st,
+        "Pauser",
+        vec![Grant::only(Area::Processing, &[("tdarr", &["pause"])])],
+    )
+    .await;
+    let (limits, _) = granted(
+        &st,
+        "Limits",
+        vec![Grant::only(Area::Processing, &[("tdarr", &["limits"])])],
+    )
+    .await;
+    let (acquirer, _) = granted(&st, "Grabber", vec![Grant::whole(Area::Acquire)]).await;
+    let (reader, _) = granted(&st, "Reader", Vec::new()).await;
+    let pause = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/pause";
+    let paused = json!({"paused": true}).to_string();
+    let resumed = json!({"paused": false}).to_string();
+
+    // Refused before anything is asked of Tdarr.
+    let before = tdarr_changes(&recorded, "/api/v2/update-node");
+    for bearer in [&limits, &acquirer, &reader] {
+        let headers = [("authorization", bearer.as_str())];
+        let (status, _, refused) = call(&app, "POST", pause, &headers, Some(&paused)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "singularr.forbidden", "{refused}");
+    }
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), before);
+
+    // A pause by the key granted processing, a resume by the key narrowed to it.
+    let acts_running = acts_runtime(&st);
+    let headers = [("authorization", processing.as_str())];
+    let (status, _, first) = call(&app, "POST", pause, &headers, Some(&paused)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        (&first["act"], &first["service"]),
+        (&json!("pause"), &json!("tdarr"))
+    );
+    let headers = [("authorization", pauser.as_str())];
+    let (status, _, second) = call(&app, "POST", pause, &headers, Some(&resumed)).await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), before + 2);
+    let act = |id: &serde_json::Value| {
+        let pool = t.pool.clone();
+        let id = id.as_i64().unwrap();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let by_processing = format!("key:{processing_id}:Home Assistant");
+    let by_pauser = format!("key:{pauser_id}:Pauser");
+    assert_eq!(act(&first["act_id"]).await.actor, by_processing);
+    assert_eq!(act(&second["act_id"]).await.actor, by_pauser);
+    assert_eq!(
+        actors_of(&t.pool, "processing_worker_changed").await,
+        vec![by_processing.clone(), by_pauser.clone()]
+    );
+    // The journal names the key as its actor, by its id and its name.
+    let changed = get_ok(&app, "/api/v1/journal?kind=processing.worker").await;
+    let named: Vec<(String, String)> = changed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["actor"]["kind"].as_str().unwrap().to_string(),
+                e["actor"]["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            ("key".to_string(), "Pauser".to_string()),
+            ("key".to_string(), "Home Assistant".to_string())
+        ]
+    );
+    let by_id = get_ok(
+        &app,
+        &format!("/api/v1/journal?kind=processing.worker&actor=key:{processing_id}"),
+    )
+    .await;
+    assert_eq!(by_id["events"].as_array().unwrap().len(), 1, "{by_id}");
+    // A key granted processing reads the act it made; one without it reads none.
+    let one = format!("/api/v1/acts/{}", first["act_id"]);
+    let (status, _, read) = call(
+        &app,
+        "GET",
+        &one,
+        &[("authorization", processing.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, read["actor"].as_str()),
+        (StatusCode::OK, Some(by_processing.as_str()))
+    );
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &one,
+        &[("authorization", acquirer.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // At read access the pause is refused for the owner and every key alike.
+    st.engines
+        .access
+        .set_actions(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "tdarr",
+            &[("pause".to_string(), Access::Read)],
+        )
+        .await
+        .unwrap();
+    let sent = tdarr_changes(&recorded, "/api/v2/update-node");
+    for headers in [
+        vec![("x-auth-request-email", "owner@example.com")],
+        vec![("authorization", processing.as_str())],
+        vec![("authorization", pauser.as_str())],
+    ] {
+        let (status, _, refused) = call(&app, "POST", pause, &headers, Some(&paused)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "singularr.not_allowed", "{refused}");
+    }
+    assert_eq!(tdarr_changes(&recorded, "/api/v2/update-node"), sent);
+    t.drop_db().await;
+}
+
+/// A key granted acquire imports a download its manager refused and removes another: each an act
+/// of the outbox with the key as its actor. A key narrowed to Radarr's `remove` removes and does
+/// not import; one granted processing alone does neither. At read access the import is refused
+/// for the owner and every key alike.
+#[tokio::test]
+async fn a_key_granted_acquire_imports_and_removes_a_download() {
+    let Some(t) = TestDb::new("key_acquire").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = acting_managers(&t, &journal, &recorded, &acting_outbound(recorded.clone())).await;
+    refused_in_queue(&t, &journal, &recorded).await;
+    let radarr = |path: &str| format!("{RADARR}/api/v3{path}");
+    recorded.answer(
+        Method::Get,
+        &radarr("/manualimport"),
+        200,
+        &fixture("radarr_manualimport.json"),
+    );
+    recorded.answer_body(
+        Method::Post,
+        &radarr("/command"),
+        "ManualImport",
+        201,
+        r#"{"id": 900, "status": "queued"}"#,
+    );
+    let app = routes::router(st.clone());
+    let (acquire, acquire_id) = granted(&st, "Assistant", vec![Grant::whole(Area::Acquire)]).await;
+    let (remover, remover_id) = granted(
+        &st,
+        "Remover",
+        vec![Grant::only(Area::Acquire, &[("radarr", &["remove"])])],
+    )
+    .await;
+    let (processing, _) = granted(&st, "Processing", vec![Grant::whole(Area::Processing)]).await;
+    let hash = REFUSED_HASH.to_ascii_lowercase();
+    let import = format!("/api/v1/activity/queue/q-{hash}/import");
+    let remove = format!("/api/v1/activity/queue/q-{hash}?blocklist=false");
+    let acts_count = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Refused before anything is asked: no act is made.
+    for (bearer, path, method) in [
+        (&processing, &import, "POST"),
+        (&processing, &remove, "DELETE"),
+        (&remover, &import, "POST"),
+    ] {
+        let (status, _, refused) = call(
+            &app,
+            method,
+            path,
+            &[("authorization", bearer.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+        assert_eq!(refused["code"], "singularr.forbidden", "{refused}");
+    }
+    assert_eq!(acts_count().await, 0);
+
+    let acts_running = acts_runtime(&st);
+    let (status, _, imported) = call(
+        &app,
+        "POST",
+        &import,
+        &[("authorization", acquire.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(
+        (&imported["act"], &imported["command"]),
+        (&json!("import"), &json!(900))
+    );
+    let (status, _, removed) = call(
+        &app,
+        "DELETE",
+        &remove,
+        &[("authorization", remover.as_str())],
+        None,
+    )
+    .await;
+    acts_running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["act"], "remove");
+    let actor_of = |id: &serde_json::Value| {
+        let pool = t.pool.clone();
+        let id = id.as_i64().unwrap();
+        async move {
+            singularr::core::outbox::act(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .actor
+        }
+    };
+    assert_eq!(
+        actor_of(&imported["act_id"]).await,
+        format!("key:{acquire_id}:Assistant")
+    );
+    assert_eq!(
+        actor_of(&removed["act_id"]).await,
+        format!("key:{remover_id}:Remover")
+    );
+    assert!(
+        actors_of(&t.pool, "act_requested")
+            .await
+            .contains(&format!("key:{remover_id}:Remover"))
+    );
+    let sent = acts_sent(&recorded);
+    assert!(
+        sent.iter().any(|(m, at, body)| *m == Method::Post
+            && at == "/api/v3/command"
+            && body.as_ref().is_some_and(|b| b["name"] == "ManualImport")),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .any(|(m, at, _)| *m == Method::Delete && at.starts_with("/api/v3/queue/")),
+        "{sent:?}"
+    );
+
+    // At read access the import is refused for the owner and every key alike.
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "radarr",
+            Access::Read,
+        )
+        .await
+        .unwrap();
+    let before = recorded.calls_sent().len();
+    for headers in [
+        vec![("x-auth-request-email", "owner@example.com")],
+        vec![("authorization", acquire.as_str())],
+    ] {
+        let (status, _, refused) = call(&app, "POST", &import, &headers, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "singularr.not_allowed", "{refused}");
+    }
+    assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
+    t.drop_db().await;
+}
+
+/// Every route that is not a plain read, through the router with a database: the owner passes
+/// the gate, a key granted the route's area passes it, a key granted every other area is refused
+/// 403 `singularr.forbidden`; for Singularr's own change, a key whose grant of the area names
+/// another change is refused, one that names this change passes. The keys' routes refuse a key
+/// granted every area. (Past the gate a route answers what its request is worth: a 400, a 404, a
+/// 409; never the gate's 403.)
+#[tokio::test]
+async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
+    let Some(t) = TestDb::new("key_gates").await else {
+        return;
+    };
+    use singularr::api::gates::{CHANGES, Does, GATES, OWNER_ONLY};
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone());
+    let app = routes::router(st.clone());
+    let refused_by_gate = |status: StatusCode, problem: &serde_json::Value| {
+        status == StatusCode::FORBIDDEN && problem["code"] == "singularr.forbidden"
+    };
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (everything, _) = granted(&st, "everything", vec![Grant::whole(Area::All)]).await;
+    let mut walked = 0;
+    for g in GATES {
+        let path = filled(&format!("/api/v1{}", g.path));
+        let method = g.method.to_ascii_uppercase();
+        let body = (!matches!(g.method, "get" | "delete")).then_some("{}");
+        let (without, _) = granted(&st, "without", all_but(g.areas)).await;
+        let (with, _) = granted(&st, "with", vec![Grant::whole(g.areas[0])]).await;
+        let (status, _, problem) = call(
+            &app,
+            &method,
+            &path,
+            &[("authorization", without.as_str())],
+            body,
+        )
+        .await;
+        assert!(
+            refused_by_gate(status, &problem),
+            "{method} {path}: {status} {problem}"
+        );
+        for (who, headers) in [
+            ("the owner", owner.to_vec()),
+            (
+                "a key granted the area",
+                vec![("authorization", with.as_str())],
+            ),
+            (
+                "a key granted every area",
+                vec![("authorization", everything.as_str())],
+            ),
+        ] {
+            let (status, _, problem) = call(&app, &method, &path, &headers, body).await;
+            assert!(
+                !refused_by_gate(status, &problem),
+                "{method} {path} refused {who}: {problem}"
+            );
+        }
+        if let Does::Change(change) = g.does {
+            let other = CHANGES
+                .iter()
+                .find(|(a, id, _)| *a == g.areas[0] && *id != change)
+                .map(|(_, id, _)| *id)
+                .unwrap();
+            let (narrowed, _) = granted(
+                &st,
+                "narrowed",
+                vec![Grant::only(g.areas[0], &[(SINGULARR, &[other])])],
+            )
+            .await;
+            let (status, _, problem) = call(
+                &app,
+                &method,
+                &path,
+                &[("authorization", narrowed.as_str())],
+                body,
+            )
+            .await;
+            assert!(
+                refused_by_gate(status, &problem),
+                "{method} {path}: {problem}"
+            );
+            let (named, _) = granted(
+                &st,
+                "named",
+                vec![Grant::only(g.areas[0], &[(SINGULARR, &[change])])],
+            )
+            .await;
+            let (status, _, problem) = call(
+                &app,
+                &method,
+                &path,
+                &[("authorization", named.as_str())],
+                body,
+            )
+            .await;
+            assert!(
+                !refused_by_gate(status, &problem),
+                "{method} {path}: {problem}"
+            );
+        }
+        walked += 1;
+    }
+    assert_eq!(walked, GATES.len());
+    for (method, path) in OWNER_ONLY {
+        let path = filled(&format!("/api/v1{path}"));
+        let method = method.to_ascii_uppercase();
+        let body =
+            (method == "POST").then_some(r#"{"name": "wider", "grants": [{"area": "all"}]}"#);
+        let (status, _, problem) = call(
+            &app,
+            &method,
+            &path,
+            &[("authorization", everything.as_str())],
+            body,
+        )
+        .await;
+        assert!(
+            refused_by_gate(status, &problem),
+            "{method} {path}: {problem}"
+        );
+        let (status, _, problem) = call(&app, &method, &path, &owner, body).await;
+        assert!(
+            !refused_by_gate(status, &problem),
+            "{method} {path}: {problem}"
+        );
+    }
+    t.drop_db().await;
+}
+
+/// Migration 0036 gives each stored key exactly what it could do: `library` the library area,
+/// `settings` the installation's settings and the owners' addresses, `admin` both (not the keys
+/// any more), `acquire` nothing, `read` the reads. A key without `read` stays refused.
+#[tokio::test]
+async fn the_grants_migration_keeps_what_each_key_could_do() {
+    let Some(t) = TestDb::bare("m0036").await else {
+        return;
+    };
+    use singularr::core::model::{Need, SAVE_SETTINGS};
+    db::MIGRATOR
+        .run_to(35, &t.pool)
+        .await
+        .expect("the migrations before 0036 apply");
+    let stored: [(&str, &[&str]); 7] = [
+        ("reader", &["read"]),
+        ("librarian", &["read", "library"]),
+        ("setup", &["read", "settings"]),
+        ("admin", &["read", "admin"]),
+        ("only-admin", &["admin"]),
+        ("grabber", &["read", "acquire"]),
+        ("no-read", &["settings"]),
+    ];
+    let mut secrets = BTreeMap::new();
+    for (n, (name, scopes)) in stored.iter().enumerate() {
+        let secret = format!("mq_{n:08}{}", "0123456789abcdef".repeat(3));
+        let prefix = auth::key_prefix(&secret).unwrap().to_string();
+        sqlx::query(
+            "INSERT INTO api_keys (name, prefix, sha256, scopes, created_by)
+             VALUES ($1, $2, $3, $4, 'user:owner@example.com')",
+        )
+        .bind(name)
+        .bind(&prefix)
+        .bind(auth::sha256_hex(&secret))
+        .bind(scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        secrets.insert(*name, secret);
+    }
+    db::migrate(&t.pool).await.expect("0036 applies");
+    let grants: BTreeMap<String, serde_json::Value> =
+        sqlx::query_as::<_, (String, serde_json::Value)>("SELECT name, grants FROM api_keys")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    let settings = serde_json::json!({"area": "settings", "actions": {"singularr": ["settings"]}});
+    let library = serde_json::json!({"area": "library"});
+    assert_eq!(grants["reader"], serde_json::json!([]));
+    assert_eq!(grants["librarian"], serde_json::json!([library]));
+    assert_eq!(grants["setup"], serde_json::json!([settings]));
+    assert_eq!(grants["admin"], serde_json::json!([library, settings]));
+    assert_eq!(grants["grabber"], serde_json::json!([]));
+    assert_eq!(grants["no-read"], serde_json::json!([settings]));
+    let owners = singularr::core::identity::Allowlist::parse("owner@example.com");
+    let caller = |name: &str| {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            "authorization",
+            format!("Bearer {}", secrets[name]).parse().unwrap(),
+        );
+        let pool = t.pool.clone();
+        let owners = owners.clone();
+        async move { auth::identify(&h, &pool, &owners).await }
+    };
+    let scans = Need::change(Area::Library, "scans");
+    let access = Need::change(Area::Settings, "access");
+    let grab = Need::act(Area::Acquire, "radarr", "grab");
+    let reader = caller("reader").await.unwrap();
+    assert!(!reader.allows(scans) && !reader.allows(SAVE_SETTINGS));
+    let librarian = caller("librarian").await.unwrap();
+    assert!(librarian.allows(scans) && !librarian.allows(SAVE_SETTINGS));
+    let setup = caller("setup").await.unwrap();
+    assert!(setup.allows(SAVE_SETTINGS) && setup.allows(Need::read(Area::Settings)));
+    assert!(!setup.allows(access) && !setup.allows(scans));
+    let admin = caller("admin").await.unwrap();
+    let only_admin = caller("only-admin").await.unwrap();
+    assert!(only_admin.may(SAVE_SETTINGS).is_ok());
+    assert_eq!(grants["only-admin"], grants["admin"]);
+    assert!(admin.allows(scans) && admin.allows(SAVE_SETTINGS) && !admin.allows(access));
+    assert!(admin.owner_only("API keys").is_err());
+    let grabber = caller("grabber").await.unwrap();
+    assert!(!grabber.allows(grab) && !grabber.allows(Need::read(Area::Acquire)));
+    assert!(matches!(
+        caller("no-read").await,
+        Err(AppError::Forbidden(_))
+    ));
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn readers_get_a_private_journal_and_invalid_grants_remain_revocable() {
+    let Some(t) = TestDb::new("private_grants").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone());
+    let app = routes::router(st.clone());
+    let (reader, _) = granted(&st, "Reading key", vec![]).await;
+    let (other, id) = granted(&st, "Other program", vec![]).await;
+    let stats = granted(&st, "Stats reader", vec![Grant::whole(Area::Stats)])
+        .await
+        .0;
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    tx.append_one(singularr::core::journal::event(
+        "test_activity",
+        "library",
+        1,
+        "user:owner@example.com",
+        serde_json::json!({}),
+    ))
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    for url in ["/api/v1/people", "/api/v1/events", "/api/v1/journal"] {
+        let (status, _, value) = call(&app, "GET", url, &[("authorization", &reader)], None).await;
+        assert_eq!(status, StatusCode::OK, "{url}: {value}");
+        assert!(!value.to_string().contains("Other program"), "{url}");
+        assert!(!value.to_string().contains("owner@example.com"), "{url}");
+    }
+    for url in [
+        "/api/v1/events?actor=user%3Aowner%40example.com",
+        "/api/v1/journal?q=owner%40example.com",
+    ] {
+        let (status, _, value) = call(&app, "GET", url, &[("authorization", &reader)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!value.to_string().contains("test_activity"), "{url}");
+    }
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        "/api/v1/stats/plays?sort=address",
+        &[("authorization", &stats)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE api_keys SET grants = $2 WHERE id = $1")
+        .bind(id)
+        .bind(serde_json::json!([{"area":"future_area"}]))
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let keys = auth::list_keys(&t.pool).await.unwrap();
+    assert!(keys.iter().any(|key| key.id == id && !key.grants_valid));
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        "/api/v1/whoami",
+        &[("authorization", &other)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let owner = Caller::Owner {
+        email: "owner@example.com".to_string(),
+    };
+    assert!(
+        auth::revoke_key(&t.pool, &journal, &owner, id)
+            .await
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn both_kinds_of_retry_store_the_new_principal() {
+    let Some(t) = TestDb::new("retry_principal").await else {
+        return;
+    };
+    let mut conn = t.pool.acquire().await.unwrap();
+    for (id, handback) in [("queue", false), ("handback", true)] {
+        sqlx::query("INSERT INTO processing_runs (id,integration,job_id,flow,trigger_text,state,created_at,raw,requested_by,controller,flow_key,flow_version,class)
+            VALUES ($1,'worker',$1,'flow','manual','failed',now(),'{}','user:original',true,'flow',1,'hand')")
+            .bind(id).execute(&mut *conn).await.unwrap();
+        let retry = if handback {
+            singularr::processing::store::hand_back_again(&mut conn, id, "key:7:retry").await
+        } else {
+            singularr::processing::store::requeue_run(&mut conn, id, "key:7:retry").await
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry.requested_by.as_deref(), Some("key:7:retry"));
+        assert_eq!(
+            singularr::processing::store::one(&t.pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .requested_by,
+            retry.requested_by
+        );
+    }
+    drop(conn);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn revoking_a_reader_ends_its_open_event_stream() {
+    use futures::StreamExt;
+    let Some(t) = TestDb::new("stream_revoke").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone());
+    let (token, id) = granted(&st, "Events", vec![]).await;
+    let response = routes::router(st)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events/stream")
+                .header("authorization", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut frames = response.into_body().into_data_stream();
+    let connected = frames.next().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&connected)
+            .unwrap()
+            .contains("connected")
+    );
+    auth::revoke_key(
+        &t.pool,
+        &journal,
+        &Caller::Owner {
+            email: "owner@example.com".into(),
+        },
+        id,
+    )
+    .await
+    .unwrap();
+    let final_frame = tokio::time::timeout(std::time::Duration::from_secs(3), frames.next())
+        .await
+        .expect("revocation ends the stream");
+    assert!(final_frame.is_none());
+    drop(frames);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn delegated_replacement_rechecks_the_removal_grant_in_storage() {
+    use singularr::core::{model::Need, outbox::Outbox};
+    let Some(t) = TestDb::new("replace_grants").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let worker = tdarr_worker(&t, &journal, &Recorded::new()).await;
+    let (_, id) = granted(
+        &worker,
+        "Writer",
+        vec![Grant::only(
+            Area::Processing,
+            &[("tdarr", &["flow-write", "library-write"])],
+        )],
+    )
+    .await;
+    let actor = format!("key:{id}:Writer");
+    for (write, remove) in [
+        ("flow-write", "flow-remove"),
+        ("library-write", "library-remove"),
+    ] {
+        assert!(
+            Outbox::key_hold(&t.pool, &actor, Need::act(Area::Processing, "tdarr", write))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Outbox::key_hold(
+                &t.pool,
+                &actor,
+                Need::act(Area::Processing, "tdarr", remove)
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
     t.drop_db().await;
 }

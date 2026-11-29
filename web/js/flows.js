@@ -21,6 +21,12 @@
   const { html, raw, icon, fmt, $, $$ } = MQ;
 
   /* ------------------------------------------------------------ plain data */
+  /** Who saved or applied: a person by address, an API key by its name (`key:<id>:<name>`), a file by its name. */
+  const byWho = a => {
+    const t = String(a || '');
+    const key = /^key:(?:\d+:)?(.+)$/.exec(t);
+    return key ? `${key[1]} (API key)` : t.replace(/^(user|file):/, '');
+  };
   const clone = v => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
   const canon = v => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v);
   const same = (a, b) => JSON.stringify(canon(a ?? null)) === JSON.stringify(canon(b ?? null));
@@ -988,7 +994,7 @@
     const degraded = t.state === 'degraded';
     const needed = t.apply?.needed && t.state !== 'unknown';
     const why = !t.applied ? 'Never applied' : t.apply?.hash && t.apply.hash !== t.applied.hash ? `Changed since version ${t.appliedVersion}` : 'Changed in Tdarr';
-    const by = a => String(a || '').replace(/^(user|file):/, '');
+    const by = byWho;
     const lastFailed = t.failed ? html`<span class="mq-cell-two"><span>${MQ.stateDot('failed', `Failed: ${t.failed.reason}`)}</span><small>${MQ.join([t.failed.label, fmt.rel(t.failed.at)], ' · ')}</small></span>` : '';
     host.innerHTML = String(html`<div class="fl-tdarr">
       <section class="mq-panel"><div class="mq-panel-head"><h3>${wname}</h3>${tdarrState(t.state)}<span class="mq-spacer"></span>
@@ -1056,7 +1062,7 @@
     const versions = v?.versions || [];
     if (!versions.length) { host.innerHTML = String(MQ.empty(v ? 'No versions' : MQ.live ? "Couldn't load versions" : 'Not available', '', 'clock')); return; }
     const current = st.saved;
-    const by = a => String(a || '').replace(/^(user|file):/, '');
+    const by = byWho;
     host.innerHTML = String(html`<div id="fl-versions"></div>`);
     MQ.table($('#fl-versions', host), {
       id: 'fl-versions', rows: versions, toolbar: false, pageSize: 25, rowId: x => String(x.version), sort: { key: 'version', dir: 'desc' }, empty: { title: 'No versions' },
@@ -1075,7 +1081,7 @@
     const canRestore = MQ.live && st.editable && v.version !== st.f.version;
     const d = MQ.drawer({
       title: `${st.f.name}, version ${v.version}`, label: st.f.name, wide: true,
-      sub: MQ.join([fmt.datetime(v.at), String(v.author || '').replace(/^(user|file):/, '')], ' · '),
+      sub: MQ.join([fmt.datetime(v.at), byWho(v.author)], ' · '),
       body: html`${v.version === st.f.version ? html`<p class="muted">The current version</p>` : list.length ? html`<table class="fl-diff"><thead><tr><th>Where</th><th>Setting</th><th>Version ${v.version}</th><th>Current</th></tr></thead><tbody>${list.map(c => html`<tr><td>${c.where}</td><td>${c.setting}${c.column ? html` <span class="muted">${c.column}</span>` : ''}</td><td>${c.from || html`<span class="faint">Not set</span>`}</td><td>${c.to || html`<span class="faint">Not set</span>`}</td></tr>`)}</tbody></table>` : html`<p class="muted">No differences</p>`}
         <details class="fl-json"><summary>Show JSON</summary><pre class="mq-code">${JSON.stringify(v.flow, null, 2)}</pre></details>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-restore${canRestore ? '' : off(v.version === st.f.version ? 'The current version' : !MQ.live ? 'Not available' : st.pinned ? 'Pinned by the flows folder' : 'Read-only')}>Restore as new version</button>`,

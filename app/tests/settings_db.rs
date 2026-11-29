@@ -15,7 +15,7 @@ use singularr::api::state::{AppState, Inner};
 use singularr::core::auth::{self, Caller};
 use singularr::core::config::Config;
 use singularr::core::journal::Journal;
-use singularr::core::model::{EventQuery, NewApiKey, Paging, Scope};
+use singularr::core::model::{Area, EventQuery, Grant, NewApiKey, Paging};
 use singularr::core::outbound::recorded::Recorded;
 use singularr::core::outbound::{Allowlist, Outbound};
 use singularr::core::{db, store as core_store};
@@ -171,7 +171,7 @@ fn field<'a>(view: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{key} is not in the answer"))
 }
 
-async fn key(pool: &PgPool, journal: &Journal, name: &str, scopes: Vec<Scope>) -> String {
+async fn key(pool: &PgPool, journal: &Journal, name: &str, grants: Vec<Grant>) -> String {
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
@@ -181,8 +181,9 @@ async fn key(pool: &PgPool, journal: &Journal, name: &str, scopes: Vec<Scope>) -
         &owner,
         &NewApiKey {
             name: name.into(),
-            scopes,
+            grants,
         },
+        &[],
     )
     .await
     .unwrap();
@@ -351,9 +352,9 @@ async fn settings_have_sources_checks_own_values_and_a_journal() {
         "unknown fields are refused"
     );
 
-    // A reader key may read and not save; a key with `settings` may save the installation's
+    // A reader key may read and not save; a key granted `settings` may save the installation's
     // values but has no own values.
-    let reader = key(&t.pool, &journal, "dashboard", vec![Scope::Read]).await;
+    let reader = key(&t.pool, &journal, "dashboard", Vec::new()).await;
     let (status, view) = call(
         &app,
         "GET",
@@ -378,7 +379,7 @@ async fn settings_have_sources_checks_own_values_and_a_journal() {
         &t.pool,
         &journal,
         "setup",
-        vec![Scope::Read, Scope::Settings],
+        vec![Grant::whole(Area::Settings)],
     )
     .await;
     let (status, _) = call(
@@ -400,7 +401,11 @@ async fn settings_have_sources_checks_own_values_and_a_journal() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (events, _) = changed(t.pool.clone()).await;
-    assert!(events.iter().any(|e| e.actor == "key:setup"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.actor.starts_with("key:") && e.actor.ends_with(":setup"))
+    );
 
     // A person's own values: theirs alone, the installation's value the default for everyone.
     let (status, _) = call(
@@ -592,7 +597,7 @@ async fn the_journal_page_reads_events_in_words_paged_and_filtered() {
     let journal = Journal::new();
     let state = state(&t.pool, journal.clone(), &[]);
     let app = routes::router(state);
-    let reader = key(&t.pool, &journal, "dashboard", vec![Scope::Read]).await;
+    let reader = key(&t.pool, &journal, "dashboard", Vec::new()).await;
     for name in ["Home Theater", "Den"] {
         let (status, _) = call(
             &app,
@@ -633,7 +638,7 @@ async fn the_journal_page_reads_events_in_words_paged_and_filtered() {
     let older = older["events"].as_array().unwrap();
     assert_eq!(older.len(), 1);
     assert_eq!(older[0]["kind"], "key.created");
-    assert_eq!(older[0]["summary"], "Created with scopes read");
+    assert_eq!(older[0]["summary"], "Created read-only");
 
     // Filters: the page's words or the stored kinds, the actor, words.
     let count = |path: String| {
@@ -650,17 +655,18 @@ async fn the_journal_page_reads_events_in_words_paged_and_filtered() {
         count("/api/v1/journal?kind=setting.changed".into()).await,
         2
     );
-    assert_eq!(count("/api/v1/journal?kind=key_created".into()).await, 1);
+    assert_eq!(count("/api/v1/journal?kind=key_created".into()).await, 0);
     assert_eq!(
         count("/api/v1/journal?kind=key.created,setting.changed".into()).await,
-        3
+        2
     );
     assert_eq!(count("/api/v1/journal?q=theater".into()).await, 2);
     assert_eq!(count("/api/v1/journal?q=nothing-like-this".into()).await, 0);
     assert_eq!(
         count("/api/v1/journal?actor=user:owner@example.com".into()).await,
-        3
+        0
     );
+    assert_eq!(count("/api/v1/journal?actor=user:Owner".into()).await, 2);
     assert_eq!(
         count("/api/v1/journal?actor=integration:radarr".into()).await,
         0
@@ -696,7 +702,7 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
         ],
     );
     let app = routes::router(state);
-    let reader = key(&t.pool, &journal, "dashboard", vec![Scope::Read]).await;
+    let reader = key(&t.pool, &journal, "dashboard", Vec::new()).await;
 
     let (status, list) = call(&app, "GET", "/api/v1/integrations", &[OWNER], None).await;
     assert_eq!(status, StatusCode::OK, "{list}");

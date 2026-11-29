@@ -3,15 +3,17 @@
 //! compiler writes for Tdarr beside what Tdarr holds, and the parity with the worker flows a
 //! flow replaces.
 //!
-//! Reading needs a caller with `read`. Saving a flow and importing are the owner's alone, each a
-//! new version with a `processing_flow_saved` event. While the flows folder is the source
+//! Reading needs a caller. Saving a flow and importing are the owner's, or a key's whose
+//! `processing` grant covers Singularr's `flows` (`api::gates`), each a new version with a
+//! `processing_flow_saved` event naming its author. While the flows folder is the source
 //! (`system.flowsSource`), the flows are read-only: Import reads the folder's files in as the
 //! next versions and makes the saved flows the source. A save the checks refuse says where the
 //! problem lies (`spot`: the step, its part, the override's column and the field), and the
 //! form of every flow (`/processing/flows/schema`, made from the model) names those fields.
 //!
-//! Apply and Restore are the owner's alone and write Tdarr through the processing controller's
-//! acts (`processing::controller`), each while its action has write access and the sync runs:
+//! Apply and Restore write Tdarr through the processing controller's acts
+//! (`processing::controller`), for the owner and a key whose `processing` grant covers each of
+//! the worker's actions they need, each while its action has write access and the sync runs:
 //! Apply the documents the flow's version compiles to, Restore the documents last applied. The
 //! route waits 30 s for the acts and answers with what Tdarr holds after, read again: 202 with
 //! the apply while its acts are on their way. The flow in Tdarr says its state there (Missing,
@@ -22,7 +24,8 @@
 //! turned off at once and its documents are removed once no open run names them.
 //!
 //! The folder is read on a blocking thread and again only when one of its files changed. Its
-//! problems name files, never paths; the parser's text in them is the owner's alone.
+//! problems name files, never paths; the parser's text in them is for the owner and the keys
+//! that hold `processing`.
 
 use super::pages::model::Attention;
 use super::processing::{SYNC_OFF, problem, titled};
@@ -31,6 +34,7 @@ use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
+use crate::core::model::{Area, Need};
 use crate::core::outbox::{self, Act};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::read_only_words;
@@ -64,7 +68,7 @@ use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 
 /// What a write needs, as its disabled button says.
-fn needs_access(name: &str) -> String {
+pub(super) fn needs_access(name: &str) -> String {
     format!("Needs write access to {name}")
 }
 
@@ -304,6 +308,7 @@ pub struct FlowSummary {
     /// from Tdarr), `available` (as applied), `degraded` (changed in Tdarr), `unknown` (not read).
     pub tdarr: InTdarr,
     pub updated_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_optional_actor")]
     pub updated_by: Option<String>,
 }
 
@@ -320,7 +325,8 @@ pub struct SourceView {
     pub setting_source: String,
     /// The variable that fixes the source, when one does; it cannot be changed here then.
     pub setting_env: Option<String>,
-    /// The folder's files that are not in force, by name. `detail` is the owner's alone.
+    /// The folder's files that are not in force, by name. `detail` is for the owner and the keys
+    /// that hold `processing`.
     pub problems: Vec<FolderProblem>,
 }
 
@@ -361,7 +367,8 @@ pub struct FlowDetail {
     pub flow: Value,
     pub cards: Vec<StepView>,
     pub output: Vec<SettingView>,
-    /// The flow can be saved here: the saved flows are the source and the caller is the owner.
+    /// The flow can be saved here: the saved flows are the source and the caller may change
+    /// processing flows.
     pub editable: bool,
 }
 
@@ -372,6 +379,7 @@ pub struct VersionView {
     pub version: i32,
     pub at: DateTime<Utc>,
     /// `user:<email>`, or `file:<name>` for a version read from the flows folder.
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub author: String,
     pub steps_hash: String,
     #[schema(value_type = Object)]
@@ -439,6 +447,7 @@ pub struct AppliedView {
     /// The hash of what it wrote.
     pub hash: String,
     pub at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub by: String,
     /// Its acts (`GET /api/v1/acts/{id}`), the flow's write first.
     pub acts: Vec<i64>,
@@ -472,6 +481,7 @@ pub struct FailedView {
     pub kind: String,
     /// When it failed.
     pub at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub by: String,
     /// The act that failed (`GET /api/v1/acts/{id}`). `None`: another change of one of its
     /// libraries held it back.
@@ -622,7 +632,7 @@ async fn folder_of(state: &AppState, fresh: bool) -> Option<Arc<Folder>> {
 }
 
 fn source_view(state: &AppState, caller: &Caller, folder: Option<&Folder>) -> SourceView {
-    let owner = matches!(caller, Caller::Owner { .. });
+    let may_see = caller.allows(Need::read(Area::Processing));
     let field = state.settings.field(flows::SOURCE, caller);
     SourceView {
         kind: flows::origin(&state.settings).as_str().to_string(),
@@ -637,7 +647,7 @@ fn source_view(state: &AppState, caller: &Caller, folder: Option<&Folder>) -> So
                 f.problems
                     .iter()
                     .map(|p| FolderProblem {
-                        detail: p.detail.clone().filter(|_| owner),
+                        detail: p.detail.clone().filter(|_| may_see),
                         ..p.clone()
                     })
                     .collect()
@@ -815,16 +825,6 @@ async fn one(state: &AppState, key: &str, folder: Option<&Folder>) -> AppResult<
         .ok_or_else(|| AppError::not_found(format!("There is no flow `{key}`.")))
 }
 
-fn owner_only(caller: &Caller) -> AppResult<()> {
-    if matches!(caller, Caller::Owner { .. }) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(
-            "Only the owner may change processing flows.".to_string(),
-        ))
-    }
-}
-
 /// The problem a change meets while the flows folder is the source: it names the folder.
 fn pinned(state: &AppState) -> Response {
     let detail = match (
@@ -961,8 +961,8 @@ async fn flows_one(
 ) -> AppResult<Json<FlowDetail>> {
     let folder = folder_of(&state, false).await;
     let f = one(&state, &key, folder.as_deref()).await?;
-    let editable =
-        flows::origin(&state.settings) == Origin::Saved && matches!(caller, Caller::Owner { .. });
+    let editable = flows::origin(&state.settings) == Origin::Saved
+        && caller.allows(Need::change(Area::Processing, "flows"));
     let tdarr = list_state(&state, &key, folder.as_deref()).await?;
     let runs = run_counts(&state).await?.remove(&key).unwrap_or_default();
     Ok(Json(detail(&f, folder.as_deref(), tdarr, runs, editable)))
@@ -978,8 +978,8 @@ async fn flows_schema() -> Json<Schema> {
     Json(schema::schema())
 }
 
-/// Save a flow: its next version, or version 1 for a new key. The owner alone, while the saved
-/// flows are the source. The flow is held to the checks at save with what the installation
+/// Save a flow: its next version, or version 1 for a new key. While the saved flows are the
+/// source. The flow is held to the checks at save with what the installation
 /// offers (the toolkit, its queue roots).
 #[utoipa::path(put, path = "/api/v1/processing/flows/{key}", tag = "processing", request_body = Object,
     params(("key" = String, Path, description = "The flow's key")),
@@ -995,7 +995,6 @@ async fn flows_save(
     ApiPath(key): ApiPath<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
     if flows::origin(&state.settings) == Origin::File {
         return Ok(pinned(&state));
     }
@@ -1079,7 +1078,7 @@ async fn flows_export(
 
 /// Import a flow file as the next version of its flow, or with no file every file of the flows
 /// folder, which then makes the saved flows the source (unless the environment fixes it). The
-/// owner alone. Each flow is held to the checks at save; one that does not pass saves nothing.
+/// Each flow is held to the checks at save; one that does not pass saves nothing.
 /// The folder's flows are saved in one transaction, all or none; the switch of the source
 /// follows, and an Import again after it failed saves the flows again and switches.
 #[utoipa::path(post, path = "/api/v1/processing/flows/import", tag = "processing", request_body = ImportRequest,
@@ -1092,7 +1091,6 @@ async fn flows_import(
     Extension(caller): Extension<Caller>,
     ApiJson(req): ApiJson<ImportRequest>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
     let folder = folder_of(&state, true).await;
     let actor = caller.actor();
     let origin = flows::origin(&state.settings);
@@ -1211,6 +1209,7 @@ async fn held_now(
     responses((status = 200, body = TdarrCard), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn flows_tdarr(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(key): ApiPath<String>,
 ) -> AppResult<Json<TdarrCard>> {
     let folder = folder_of(&state, false).await;
@@ -1262,10 +1261,17 @@ async fn flows_tdarr(
             if removes {
                 actions.push(LIBRARY_REMOVE);
             }
-            let held_back = cannot_write(&state, p.id(), &named.name, &actions);
+            let missing_grant = REPLACE_NEEDS
+                .iter()
+                .find_map(|act| caller.may(Need::act(Area::Processing, p.id(), act)).err())
+                .map(|e| e.to_string());
+            let held_back = missing_grant
+                .clone()
+                .or_else(|| cannot_write(&state, p.id(), &named.name, &actions));
             // A restore whose update Tdarr does not take as written falls back to a replace: it
             // needs the removals as well as the writes.
-            let restore_held = cannot_write(&state, p.id(), &named.name, &RESTORE_NEEDS);
+            let restore_held =
+                missing_grant.or_else(|| cannot_write(&state, p.id(), &named.name, &REPLACE_NEEDS));
             let waiting = pending
                 .as_ref()
                 .map(|_| "Waiting for the last apply".to_string());
@@ -1343,19 +1349,13 @@ async fn flows_tdarr(
     }))
 }
 
-/// The problem of a write that cannot start: the owner alone, a worker, its access, the sync.
-/// The worker and its name when it can.
+/// The problem of a write that cannot start: a worker, a key whose `processing` grant leaves
+/// one of the worker's actions out, its access, the sync. The worker and its name when it can.
 fn writer(
     state: &AppState,
     caller: &Caller,
     actions: &[&str],
 ) -> Result<(Arc<dyn Processor>, String), Box<Response>> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Err(Box::new(
-            AppError::Forbidden("Only the owner may change processing flows.".to_string())
-                .into_response(),
-        ));
-    }
     let Some((processor, named)) = tdarr(state) else {
         return Err(Box::new(problem(
             StatusCode::CONFLICT,
@@ -1364,6 +1364,11 @@ fn writer(
             "Needs a Tdarr integration.",
         )));
     };
+    for action in actions {
+        if let Err(e) = caller.may(Need::act(Area::Processing, processor.id(), action)) {
+            return Err(Box::new(e.into_response()));
+        }
+    }
     let access = state.engines.access.of(processor.id());
     if let Some(action) = actions.iter().find(|a| !access.allows(a)) {
         return Err(Box::new(super::processing::not_allowed(read_only_words(
@@ -1467,9 +1472,9 @@ fn failed(name: &str, act: &Act) -> Response {
 }
 
 /// Write the flow's version to Tdarr: the Tdarr flow and a library per queue root the compiler
-/// writes now, and the removal of a library of a root the flow no longer serves. The owner alone,
-/// while the worker's `flow-write` and `library-write` (and `library-remove` for a removal) have
-/// write access and the sync runs. With `hash`, nothing is written once the flow writes another
+/// writes now, and the removal of a library of a root the flow no longer serves. While the
+/// worker's `flow-write` and `library-write` (and `library-remove` for a removal) have write
+/// access and the sync runs. With `hash`, nothing is written once the flow writes another
 /// document than the caller was shown. Each document is an act: a read confirms that Tdarr holds
 /// it as written, and Tdarr is read again at the end. A document Tdarr's update leaves otherwise
 /// than written is replaced while its removal has write access; else its act fails with that
@@ -1479,7 +1484,7 @@ fn failed(name: &str, act: &Act) -> Response {
     responses((status = 200, body = ApplyAnswer),
         (status = 202, description = "Its acts are on their way after 30 s", body = ApplyAnswer),
         (status = 400, body = ProblemDoc),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker's action is read-only", body = ProblemDoc),
+        (status = 403, description = "A key whose grants leave one of the worker's actions out; or `singularr.not_allowed`: the worker's action is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: a change of one of its documents is on its way; `singularr.conflict`: the flow changed, writes nothing yet, the sync is off, or an act did not go through", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: Tdarr said no", body = ProblemDoc),
@@ -1491,13 +1496,18 @@ async fn flows_apply(
     ApiPath(key): ApiPath<String>,
     ApiJson(req): ApiJson<ApplyRequest>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
     let folder = folder_of(&state, false).await;
     let f = one(&state, &key, folder.as_deref()).await?;
     let (processor, name) = match writer(&state, &caller, &[FLOW_WRITE, LIBRARY_WRITE]) {
         Ok(w) => w,
         Err(r) => return Ok(*r),
     };
+    // The integration can apply new documents without removal access. A delegated
+    // principal must cover replacement before any work is queued; actual external
+    // removals are rechecked at the point of use.
+    for action in [FLOW_REMOVE, LIBRARY_REMOVE] {
+        caller.may(Need::act(Area::Processing, processor.id(), action))?;
+    }
     let compiled = match flows::written(&f.flow, folder.as_deref()) {
         Ok(c) => c,
         Err(why) => {
@@ -1574,10 +1584,10 @@ async fn flows_apply(
 
 /// What Restore needs at write access: the writes, and the removals of the replace a write falls
 /// back to when Tdarr's update leaves the document otherwise than written.
-const RESTORE_NEEDS: [&str; 4] = [FLOW_WRITE, LIBRARY_WRITE, FLOW_REMOVE, LIBRARY_REMOVE];
+const REPLACE_NEEDS: [&str; 4] = [FLOW_WRITE, LIBRARY_WRITE, FLOW_REMOVE, LIBRARY_REMOVE];
 
 /// Write the documents last applied to Tdarr again: the flow changed in Tdarr is as applied after.
-/// The owner alone, while the worker's `flow-write`, `library-write`, `flow-remove` and
+/// While the worker's `flow-write`, `library-write`, `flow-remove` and
 /// `library-remove` have write access and the sync runs: a document Tdarr's update leaves
 /// otherwise than written is replaced, removed and inserted whole. A flow never applied has
 /// nothing to restore.
@@ -1585,7 +1595,7 @@ const RESTORE_NEEDS: [&str; 4] = [FLOW_WRITE, LIBRARY_WRITE, FLOW_REMOVE, LIBRAR
     params(("key" = String, Path, description = "The flow's key")),
     responses((status = 200, body = ApplyAnswer),
         (status = 202, description = "Its acts are on their way after 30 s", body = ApplyAnswer),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the worker's action is read-only", body = ProblemDoc),
+        (status = 403, description = "A key whose grants leave one of the worker's actions out; or `singularr.not_allowed`: the worker's action is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: a change of one of its documents is on its way; `singularr.conflict`: never applied, the sync is off, or an act did not go through", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: Tdarr said no", body = ProblemDoc),
@@ -1596,10 +1606,9 @@ async fn flows_restore(
     Extension(caller): Extension<Caller>,
     ApiPath(key): ApiPath<String>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
     let folder = folder_of(&state, false).await;
     one(&state, &key, folder.as_deref()).await?;
-    let (processor, name) = match writer(&state, &caller, &RESTORE_NEEDS) {
+    let (processor, name) = match writer(&state, &caller, &REPLACE_NEEDS) {
         Ok(w) => w,
         Err(r) => return Ok(*r),
     };
@@ -1640,13 +1649,14 @@ async fn flows_restore(
 /// key brings it back. In Tdarr each of its libraries' processing is turned off at once
 /// (`processLibrary` false), each library is removed once no open run lies in its folders, and the
 /// flow once no library of it is left; the route carries this as far as it goes within 30 s, and
-/// the setup pass carries on with what is left. The owner alone, while the saved flows are the
-/// source. A flow ever applied needs the worker's `library-write`, `library-remove` and
-/// `flow-remove` with write access, the sync, and Tdarr read: else nothing is removed.
+/// the setup pass carries on with what is left. While the saved flows are the source. A flow
+/// ever applied needs the worker's `library-write`, `library-remove` and `flow-remove` with write
+/// access (and a key a grant that covers them), the sync, and Tdarr read: else nothing is
+/// removed.
 #[utoipa::path(delete, path = "/api/v1/processing/flows/{key}", tag = "processing",
     params(("key" = String, Path, description = "The flow's key")),
     responses((status = 200, body = RemoveAnswer),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: one of the worker's actions is read-only", body = ProblemDoc),
+        (status = 403, description = "A key whose grants leave one of the worker's actions out; or `singularr.not_allowed`: one of the worker's actions is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.flows_folder`: the flows folder is in force; `singularr.busy`: an apply of it is on its way; `singularr.conflict`: the sync is off", body = ProblemDoc),
         (status = 502, body = ProblemDoc),
@@ -1656,7 +1666,6 @@ async fn flows_remove(
     Extension(caller): Extension<Caller>,
     ApiPath(key): ApiPath<String>,
 ) -> AppResult<Response> {
-    owner_only(&caller)?;
     if flows::origin(&state.settings) == Origin::File {
         return Ok(pinned(&state));
     }
