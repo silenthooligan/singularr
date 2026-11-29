@@ -90,12 +90,12 @@
           const native = picked === 'native';
           const capabilities = native ? [
             ['Movies and shows', 'See Plex library sections and playback history. Optionally import older plays from Tautulli. Search title metadata with a TMDB connection. Native monitoring and import are planned.'],
-            ['Requests', 'Viewer sign-in currently needs a Plex account synced through Seerr. Independent viewer sign-in and native fulfillment are planned.'],
+            ['Requests', 'Grant viewers access in Requests. They sign in with Plex and can request a movie, a season or one episode. Check your Plex library for episodes you already have.'],
             ['Music', 'Scan a mounted music folder for artists, albums and tracks. Music acquisition is planned.'],
             ['Library automation', 'Quality scoring and rule previews are built in. Native search, import, subtitle acquisition, cleanup and retention are planned.']
           ] : [
             ['Movies and shows', 'Review releases, compare files and see the actions allowed for each manager.'],
-            ['Requests', 'Inspect Seerr requests alongside the Plex request portal. Requests entered in the portal currently record intent.'],
+            ['Requests', 'Keep your Seerr viewers and requests. Manage portal access in Requests, import a completed Sonarr episode and confirm it in Plex.'],
             ['Downloads and processing', 'See client queues and run configured Tdarr flows. Each service reports its own progress.'],
             ['Playback history', 'Use built-in Plex statistics and optionally import earlier plays from Tautulli.'],
             ['Other managers', 'Lidarr, Bazarr, Cleanuparr and Maintainerr have no connector in this build.']

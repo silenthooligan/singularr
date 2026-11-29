@@ -36,7 +36,15 @@ Open **Setup → Management** or **Settings → General → Library management**
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. The Connected path lists Prowlarr as configuration only. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
-Viewer sign-in currently uses Plex accounts synced through Seerr. Fresh Native installations can use the owner workspace. Independent viewer admission is tracked in [Plex viewer access](https://github.com/silenthooligan/singularr/issues/67).
+### Give someone access to Requests
+
+On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal.
+
+Connected installations continue to admit Plex accounts synced from Seerr. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
+
+The workspace owner can list access with `GET /api/v1/requests/viewers` and update one Plex account with `PUT /api/v1/requests/viewers/{plex_account_id}`. Send `{"allowed":true,"displayName":"Movie fan"}` to grant access or `{"allowed":false}` to revoke it. The display name is optional. These routes require the owner session.
+
+### Handle an episode request
 
 A viewer can choose an individual episode from its season page and track it in **My Requests**. With a connected Sonarr, open **Requests → Shows**, review the episode, and select a completed download. Sonarr needs import permission and a matching TVDB episode identifier. Singularr checks the file, its source download and its native episode identity before reporting the import. **Check Plex availability** verifies the episode in the connected library, including when the server uses a different episode order. Owners can use the same Plex check for media they already hold.
 
