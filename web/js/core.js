@@ -537,12 +537,57 @@
   const closers = [];
   const closeTop = () => { const c = closers.pop(); if (c) c(); return !!c; };
   doc.addEventListener('keydown', e => { if (e.key === 'Escape' && closeTop()) e.stopPropagation(); });
+  const modalLayers = [];
+  const modalMenus = new WeakMap();
+  const inertByModal = new Set();
+  function refreshModal() {
+    for (const el of inertByModal) el.inert = false;
+    inertByModal.clear();
+    const layer = modalLayers.at(-1);
+    if (!layer) return;
+    for (const el of doc.body.children) {
+      if (el === layer.node || el === layer.scrim || modalMenus.get(el) === layer.node || el.inert) continue;
+      el.inert = true;
+      inertByModal.add(el);
+    }
+  }
+  doc.addEventListener('keydown', e => {
+    const layer = modalLayers.at(-1);
+    if (!layer || e.key !== 'Tab') return;
+    const roots = [layer.node, ...Array.from(doc.body.children).filter(el => modalMenus.get(el) === layer.node)];
+    const selector = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]';
+    const stops = roots.flatMap(root => Array.from(root.querySelectorAll(selector)))
+      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') && el.getClientRects().length);
+    const index = stops.indexOf(doc.activeElement);
+    if (index < 0 || (e.shiftKey ? index === 0 : index === stops.length - 1)) {
+      e.preventDefault();
+      (stops[e.shiftKey ? stops.length - 1 : 0] || layer.node).focus();
+    }
+  });
   function overlay(node, { scrim = true, onClose } = {}) {
     const s = scrim ? MQ.el('<div class="mq-scrim"></div>') : null;
     if (s) doc.body.append(s);
     doc.body.append(node);
     const prev = doc.activeElement;
-    const close = () => { const i = closers.indexOf(close); if (i >= 0) closers.splice(i, 1); node.remove(); s?.remove(); onClose?.(); prev?.focus?.(); };
+    const layer = { node, scrim: s };
+    modalLayers.push(layer);
+    node.tabIndex = -1;
+    refreshModal();
+    const close = () => {
+      const index = modalLayers.indexOf(layer);
+      if (index < 0) return;
+      const wasTop = index === modalLayers.length - 1;
+      modalLayers.splice(index, 1);
+      const i = closers.indexOf(close);
+      if (i >= 0) closers.splice(i, 1);
+      for (const el of Array.from(doc.body.children)) {
+        if (modalMenus.get(el) === node) el.closeMenu();
+      }
+      node.remove(); s?.remove();
+      refreshModal();
+      onClose?.();
+      if (wasTop) (prev?.isConnected && !prev.closest('[inert]') ? prev : modalLayers.at(-1)?.node)?.focus();
+    };
     s?.addEventListener('click', close);
     node.addEventListener('click', e => { if (e.target.closest('[data-close]')) close(); });
     closers.push(close);
@@ -585,6 +630,10 @@
       if (it?.onClick) it.onClick(e);
       if (!opts.keepOpen && !it?.keepOpen) close();
     });
+    el.closeMenu = close;
+    const layer = modalLayers.at(-1);
+    if (layer && (layer.node.contains(anchor) || modalMenus.get(anchor.closest('.mq-menu')) === layer.node)) modalMenus.set(el, layer.node);
+    refreshModal();
     closers.push(close); anchor._menu = close; anchor.setAttribute('aria-expanded', 'true');
     return { el, close };
   };

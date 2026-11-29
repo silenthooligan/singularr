@@ -1362,8 +1362,19 @@ impl Config {
             sign_out_url: set(env, "SINGULARR_SIGN_OUT_URL"),
         };
 
+        let prefix = env
+            .get("SINGULARR_SEARCH_PREFIX")
+            .unwrap_or_else(|| "singularr_".to_string());
+        let valid_prefix = !prefix.is_empty()
+            && prefix.len() <= 64
+            && prefix
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+        if !valid_prefix {
+            warnings.push("SINGULARR_SEARCH_PREFIX must be 1 to 64 letters, digits, hyphens or underscores. Built-in search is in use.".to_string());
+        }
         let search = SearchConfig {
-            url: set(env, "SINGULARR_SEARCH_URL").and_then(|u| {
+            url: set(env, "SINGULARR_SEARCH_URL").filter(|_| valid_prefix).and_then(|u| {
                 if u.starts_with("http://") || u.starts_with("https://") {
                     Some(base_url(&u))
                 } else {
@@ -1374,23 +1385,7 @@ impl Config {
                 }
             }),
             key: set(env, "SINGULARR_SEARCH_KEY"),
-            prefix: match set(env, "SINGULARR_SEARCH_PREFIX") {
-                None => "singularr_".to_string(),
-                Some(p)
-                    if p.len() <= 64
-                        && p
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
-                {
-                    p
-                }
-                Some(p) => {
-                    warnings.push(format!(
-                        "SINGULARR_SEARCH_PREFIX={p:?} may hold only letters, digits, - and _; using singularr_"
-                    ));
-                    "singularr_".to_string()
-                }
-            },
+            prefix,
             interval: seconds(env, "SINGULARR_SEARCH_INDEX_SECS", 900, 60, &mut warnings),
         };
         let geoip = GeoIpConfig {
@@ -1893,6 +1888,24 @@ mod tests {
     /// `core` knows no engine: the parsing reads every fact of a type from the table it is
     /// handed. The code above the tests, its comments left out, names no engine and calls no
     /// manifest, as a method or by its path.
+    #[test]
+    fn external_search_requires_a_valid_installation_prefix() {
+        let mut vars = BTreeMap::from([
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("SINGULARR_SEARCH_URL", "http://search.example.test"),
+        ]);
+        for prefix in ["", "tenant/shared", " tenant"] {
+            vars.insert("SINGULARR_SEARCH_PREFIX", prefix);
+            assert!(Config::from(&vars).unwrap().search.url.is_none());
+        }
+        for prefix in ["first_", "second-"] {
+            vars.insert("SINGULARR_SEARCH_PREFIX", prefix);
+            let search = Config::from(&vars).unwrap().search;
+            assert!(search.url.is_some());
+            assert_eq!(search.prefix, prefix);
+        }
+    }
+
     #[test]
     fn the_parsing_reads_the_manifests_from_the_table_it_is_handed() {
         let code: Vec<&str> = include_str!("config.rs")
