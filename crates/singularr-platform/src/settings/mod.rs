@@ -16,7 +16,7 @@ pub mod store;
 
 use crate::auth::Caller;
 use crate::config::{Env, PLACEHOLDER};
-use crate::journal::{Journal, event};
+use crate::journal::{Journal, JournalTx, event};
 use crate::model::{Area, Need, SAVE_SETTINGS};
 use chrono::{DateTime, Utc};
 use model::{
@@ -180,15 +180,20 @@ pub enum PatchError {
 }
 
 /// One value that changes in a save.
-struct Change<C: 'static> {
+struct PlannedValue<C: 'static> {
     field: &'static Field<C>,
-    /// Where it is stored: `instance` or `user:<who>`.
     scope: String,
-    /// The caller's own value.
     own: bool,
     new: Option<Value>,
-    from: Value,
-    to: Value,
+}
+
+/// A validated settings edit. The normal settings writer and compound operations share
+/// its validation, database writes, journal events and post-commit cache publication.
+pub struct PreparedPatch<'a, C: Described> {
+    settings: &'a Settings<C>,
+    values: Vec<PlannedValue<C>>,
+    actor: String,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
 }
 
 /// The settings of this process: the configuration it started with, what the environment and
@@ -250,14 +255,46 @@ impl<C: Described> Settings<C> {
     /// Read the saved values from the database. Values of keys the registry no longer holds,
     /// or can no longer save, stay stored and are not used.
     pub async fn reload(&self, pool: &PgPool) -> Result<usize, sqlx::Error> {
-        let rows = store::all(pool).await?;
-        let saved: BTreeMap<(String, String), Value> = rows
+        self.refresh_scopes(pool, None).await
+    }
+
+    /// A live API read observes commits from other servers and then resolves the caller's
+    /// effective values with the usual environment, file and integration precedence.
+    pub async fn fresh_view(
+        &self,
+        pool: &PgPool,
+        caller: &Caller,
+    ) -> Result<SettingsView, sqlx::Error> {
+        let mut scopes = vec![INSTANCE.to_string()];
+        if let Some(who) = person(caller) {
+            scopes.push(user_scope(&who));
+        }
+        self.refresh_scopes(pool, Some(&scopes)).await?;
+        Ok(self.view(caller))
+    }
+
+    async fn refresh_scopes(
+        &self,
+        pool: &PgPool,
+        scopes: Option<&[String]>,
+    ) -> Result<usize, sqlx::Error> {
+        let _guard = self.save_lock.lock().await;
+        let rows = store::for_scopes(pool, scopes).await?;
+        let saved: BTreeMap<_, _> = rows
             .into_iter()
             .filter(|r| registry::field::<C>(&r.key).is_some_and(|f| f.saves))
             .map(|r| ((r.scope, r.key), r.value))
             .collect();
         let n = saved.len();
-        *self.saved.write().unwrap_or_else(PoisonError::into_inner) = saved;
+        {
+            let mut cache = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(scopes) = scopes {
+                cache.retain(|(scope, _), _| !scopes.contains(scope));
+                cache.extend(saved);
+            } else {
+                *cache = saved;
+            }
+        }
         self.apply_locale();
         Ok(n)
     }
@@ -585,6 +622,17 @@ impl<C: Described> Settings<C> {
         caller: &Caller,
         patch: &SettingsPatch,
     ) -> Result<SettingsSaved, PatchError> {
+        let prepared = self.prepare_patch(caller, patch).await?;
+        prepared.commit(journal.begin(pool).await?).await
+    }
+
+    /// Prepare before opening the journal transaction so settings writers always take locks
+    /// in the same order. Dropping a prepared edit changes neither the database nor the cache.
+    pub async fn prepare_patch<'a>(
+        &'a self,
+        caller: &Caller,
+        patch: &SettingsPatch,
+    ) -> Result<PreparedPatch<'a, C>, PatchError> {
         let asked = match patch.scope.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(INSTANCE) => Some(false),
@@ -647,87 +695,90 @@ impl<C: Described> Settings<C> {
             }
         }
 
-        let _one_at_a_time = self.save_lock.lock().await;
         let own_scope = who.as_deref().map(user_scope);
-        let mut changes = Vec::new();
-        let mut unchanged = Vec::new();
-        for (f, own, new) in planned {
-            let scope = match (own, &own_scope) {
-                (true, Some(mine)) => mine.clone(),
-                _ => INSTANCE.to_string(),
-            };
-            if self.saved_value(&scope, f.key) == new {
-                unchanged.push(f.key.to_string());
-                continue;
-            }
-            let from = if own {
-                self.value_for(caller, f.key)
-            } else {
-                self.instance(f).value
-            };
-            // Without a saved value a person's own falls back to the installation's, and the
-            // installation's (nothing fixes it here) to the default.
-            let to = match &new {
-                Some(v) => v.clone(),
-                None if own => self.instance(f).value,
-                None => self.fallback(f.default),
-            };
-            changes.push(Change {
-                field: f,
-                scope,
+        let values = planned
+            .into_iter()
+            .map(|(field, own, new)| PlannedValue {
+                field,
                 own,
                 new,
-                from,
-                to,
-            });
-        }
-        if !changes.is_empty() {
-            let actor = caller.actor();
-            let mut tx = journal.begin(pool).await?;
-            let mut events = Vec::new();
-            for c in &changes {
-                match &c.new {
-                    Some(v) => store::put(tx.conn(), &c.scope, c.field.key, v, &actor).await?,
-                    None => store::remove(tx.conn(), &c.scope, c.field.key).await?,
-                }
-                events.push(event(
-                    "setting_changed",
-                    "setting",
-                    c.field.key,
-                    &actor,
-                    json!({
-                        "key": c.field.key,
-                        "label": c.field.label,
-                        "scope": if c.own { "user" } else { INSTANCE },
-                        "from": c.from,
-                        "to": c.to,
-                        "reset": c.new.is_none(),
-                        "restart": c.field.restart,
-                    }),
-                ));
+                scope: if own {
+                    own_scope.clone().unwrap_or_else(|| INSTANCE.into())
+                } else {
+                    INSTANCE.into()
+                },
+            })
+            .collect();
+        Ok(PreparedPatch {
+            settings: self,
+            values,
+            actor: caller.actor(),
+            _guard: self.save_lock.lock().await,
+        })
+    }
+}
+
+impl<C: Described> PreparedPatch<'_, C> {
+    /// Save the planned values and the caller's work as one commit, then update the in-process
+    /// values. The caller may have already compared and locked its own row in this transaction.
+    pub async fn commit(self, mut tx: JournalTx) -> Result<SettingsSaved, PatchError> {
+        let mut saved = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut restart = false;
+        let mut events = Vec::new();
+        // Values originate in a BTreeMap. Even on separate servers, overlapping patches lock
+        // individual settings in a consistent order, including settings with no saved row yet.
+        for c in &self.values {
+            let previous = store::locked_value(tx.conn(), &c.scope, c.field.key).await?;
+            if previous == c.new {
+                unchanged.push(c.field.key.to_string());
+                continue;
             }
+            let fallback = if c.own {
+                self.settings.instance(c.field).value
+            } else {
+                self.settings.fallback(c.field.default)
+            };
+            let from = previous.unwrap_or_else(|| fallback.clone());
+            let to = c.new.clone().unwrap_or(fallback);
+            match &c.new {
+                Some(v) => store::put(tx.conn(), &c.scope, c.field.key, v, &self.actor).await?,
+                None => store::remove(tx.conn(), &c.scope, c.field.key).await?,
+            }
+            events.push(event("setting_changed","setting",c.field.key,&self.actor,json!({
+                "key":c.field.key,"label":c.field.label,"scope":if c.own {"user"} else {INSTANCE},
+                "from":from,"to":to,"reset":c.new.is_none(),"restart":c.field.restart
+            })));
+            restart |= c.field.restart;
+            saved.push(c.field.key.to_string());
+        }
+        if !events.is_empty() {
             tx.append(events).await?;
-            tx.commit().await?;
-            {
-                let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
-                for c in &changes {
-                    let key = (c.scope.clone(), c.field.key.to_string());
-                    match &c.new {
-                        Some(v) => {
-                            saved.insert(key, v.clone());
-                        }
-                        None => {
-                            saved.remove(&key);
-                        }
+        }
+        tx.commit().await?;
+        {
+            let mut cache = self
+                .settings
+                .saved
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for c in self.values {
+                let key = (c.scope, c.field.key.to_string());
+                match c.new {
+                    Some(v) => {
+                        cache.insert(key, v);
+                    }
+                    None => {
+                        cache.remove(&key);
                     }
                 }
             }
-            self.apply_locale();
         }
+        self.settings.apply_locale();
         Ok(SettingsSaved {
-            restart: changes.iter().any(|c| c.field.restart),
-            saved: changes.iter().map(|c| c.field.key.to_string()).collect(),
+            saved,
             unchanged,
+            restart,
         })
     }
 }

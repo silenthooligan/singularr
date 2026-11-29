@@ -331,6 +331,329 @@ async fn migrations_apply_and_the_database_reports_ready() {
     t.drop_db().await;
 }
 
+#[tokio::test]
+async fn an_existing_installation_upgrades_to_completed_setup() {
+    let Some(t) = TestDb::bare("setup_upgrade").await else {
+        return;
+    };
+    // Apply the exact pre-setup migrations to an otherwise empty installation. Neither
+    // connector rows nor recent owner activity are needed to recognize its database.
+    let prior = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            db::MIGRATOR
+                .iter()
+                .filter(|m| (1..=38).contains(&m.version))
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    prior.run(&t.pool).await.unwrap();
+    let pending = db::pending_migrations(&t.pool).await.unwrap();
+    assert!(pending.iter().any(|m| m.starts_with("0 setup lifecycle")));
+    db::migrate(&t.pool).await.unwrap();
+    db::migrate(&t.pool).await.unwrap();
+    let app = routes::router(state_on(&t.pool, Journal::new(), &[], Recorded::new()));
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, body) = call(&app, "GET", "/api/v1/setup", &owner, None).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, serde_json::json!({"step":"complete"}))
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn owner_setup_survives_restarts_and_competing_tabs() {
+    use serde_json::json;
+    let Some(t) = TestDb::new("setup_api").await else {
+        return;
+    };
+    let config = [("RADARR_API_KEY", "fixture"), ("SONARR_API_KEY", "fixture")];
+    let app_state = || state_on(&t.pool, Journal::new(), &config, Recorded::new());
+    let state = app_state();
+    let (key, _) = granted(&state, "Setup test", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(state);
+    let other = routes::router(app_state());
+    let route = "/api/v1/setup";
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let bearer = [("authorization", key.as_str())];
+    let body = |step: &str| json!({"step":step});
+    let transition = |from: &str, step: &str| json!({"from":from,"step":step}).to_string();
+    let a = transition("path", "server");
+    let b = transition("path", "integrations");
+    for (method, payload) in [("GET", None), ("PATCH", Some(a.as_str()))] {
+        assert_eq!(
+            call(&app, method, route, &[], payload).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, method, route, &bearer, payload).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (_, _, first) = call(&app, "GET", route, &owner, None).await;
+    assert_eq!(first, body("path"));
+    for invalid in [
+        json!({"step":"review"}),
+        json!({"from":"path","step":"server","managementPath":null}),
+        json!({"from":"path","step":"unknown"}),
+        json!({"from":"path","step":"people","reset":true}),
+    ] {
+        assert_eq!(
+            call(&app, "PATCH", route, &owner, Some(&invalid.to_string()))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // Independent journals model separate server processes sharing the same PostgreSQL row.
+    let (a_reply, b_reply) = tokio::join!(
+        call(&app, "PATCH", route, &owner, Some(&a)),
+        call(&other, "PATCH", route, &owner, Some(&b))
+    );
+    let (success, conflict, winner, retry) = if a_reply.0 == StatusCode::OK {
+        (a_reply, b_reply, "server", a)
+    } else {
+        (b_reply, a_reply, "integrations", b)
+    };
+    assert_eq!((success.0, success.2), (StatusCode::OK, body(winner)));
+    assert_eq!(
+        (conflict.0, conflict.2),
+        (StatusCode::CONFLICT, body(winner))
+    );
+    assert_eq!(
+        call(&app, "PATCH", route, &owner, Some(&retry)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        actors_of(&t.pool, "setup_step_changed").await,
+        ["user:owner@example.com"]
+    );
+    db::migrate(&t.pool).await.unwrap();
+    let restarted = routes::router(app_state());
+    assert_eq!(
+        call(&restarted, "GET", route, &owner, None).await.2,
+        body(winner)
+    );
+    for (from, step) in [
+        (winner, "libraries"),
+        ("libraries", "path"),
+        ("path", "people"),
+        ("people", "review"),
+        ("review", "complete"),
+    ] {
+        let (status, _, got) = call(
+            &restarted,
+            "PATCH",
+            route,
+            &owner,
+            Some(&transition(from, step)),
+        )
+        .await;
+        assert_eq!((status, got), (StatusCode::OK, body(step)));
+    }
+    for (from, step) in [("complete", "path"), ("review", "server")] {
+        let (status, _, got) =
+            call(&app, "PATCH", route, &owner, Some(&transition(from, step))).await;
+        assert_eq!((status, got), (StatusCode::CONFLICT, body("complete")));
+    }
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            route,
+            &owner,
+            Some(&transition("review", "complete"))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(actors_of(&t.pool, "setup_step_changed").await.len(), 6);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn setup_management_path_and_its_step_are_one_transaction() {
+    use serde_json::{Value, json};
+    let Some(t) = TestDb::new("setup_choice").await else {
+        return;
+    };
+    const KEY: &str = "general.managementPath";
+    let make = |extra: &[(&str, &str)]| state_on(&t.pool, Journal::new(), extra, Recorded::new());
+    let one = make(&[]);
+    let two = make(&[]);
+    let app = routes::router(one.clone());
+    let other = routes::router(two.clone());
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let path = "/api/v1/setup";
+    let native = r#"{"from":"path","step":"server","managementPath":"native"}"#;
+    let connected = r#"{"from":"path","step":"server","managementPath":"connected"}"#;
+    let skip = r#"{"from":"path","step":"server"}"#;
+    let back = r#"{"from":"server","step":"path"}"#;
+    let current = || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT value FROM settings WHERE scope='instance' AND key='general.managementPath'",
+        )
+        .fetch_optional(&t.pool)
+    };
+    let events = || {
+        sqlx::query_scalar::<_,i64>("SELECT count(*) FROM events WHERE kind='setting_changed' AND subject_id='general.managementPath'").fetch_one(&t.pool)
+    };
+
+    for (router, payload) in [
+        (
+            &app,
+            r#"{"from":"path","step":"server","managementPath":"invalid"}"#,
+        ),
+        (
+            &app,
+            r#"{"from":"path","step":"path","managementPath":"native"}"#,
+        ),
+        (
+            &app,
+            r#"{"from":"review","step":"complete","managementPath":"native"}"#,
+        ),
+    ] {
+        let (s, _, v) = call(router, "PATCH", path, &owner, Some(payload)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["errors"][KEY].is_string());
+    }
+    for settings in [
+        vec![("SINGULARR_MANAGEMENT_PATH", "connected")],
+        vec![("RADARR_API_KEY", "fixture")],
+    ] {
+        let pinned = routes::router(make(&settings));
+        let (s, _, v) = call(&pinned, "PATCH", path, &owner, Some(native)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["errors"][KEY].is_string());
+    }
+    assert_eq!(current().await.unwrap(), None);
+    assert_eq!(
+        call(&app, "GET", path, &owner, None).await.2,
+        json!({"step":"path"})
+    );
+
+    // Fail after setup and setting writes but before their common commit.
+    sqlx::raw_sql("CREATE FUNCTION test_setup_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                     IF NEW.kind='setting_changed' THEN RAISE EXCEPTION 'fixture failure'; END IF; RETURN NEW;
+                   END $$; CREATE TRIGGER test_setup_failure BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION test_setup_failure();")
+        .execute(&t.pool).await.unwrap();
+    let before = one.settings.value(KEY);
+    assert_eq!(
+        call(&app, "PATCH", path, &owner, Some(connected)).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(current().await.unwrap(), None);
+    assert_eq!(one.settings.value(KEY), before);
+    assert!(actors_of(&t.pool, "setup_step_changed").await.is_empty());
+    assert_eq!(
+        call(&app, "GET", path, &owner, None).await.2,
+        json!({"step":"path"})
+    );
+    sqlx::query("DROP TRIGGER test_setup_failure ON events")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+
+    let (a, b) = tokio::join!(
+        call(&app, "PATCH", path, &owner, Some(native)),
+        call(&other, "PATCH", path, &owner, Some(connected))
+    );
+    let (won, lost, winner, accepted, declined, cache) = if a.0 == StatusCode::OK {
+        (a, b, "native", native, connected, &one.settings)
+    } else {
+        (b, a, "connected", connected, native, &two.settings)
+    };
+    assert_eq!((won.0, won.2), (StatusCode::OK, json!({"step":"server"})));
+    assert_eq!(
+        (lost.0, lost.2),
+        (StatusCode::CONFLICT, json!({"step":"server"}))
+    );
+    assert_eq!(current().await.unwrap(), Some(json!(winner)));
+    assert_eq!(cache.value(KEY), json!(winner));
+    let losing = if winner == "native" { &other } else { &app };
+    let pinned = routes::router(make(&[("SINGULARR_MANAGEMENT_PATH", "connected")]));
+    for (router, expected, source) in [
+        (losing, winner, "saved"),
+        (&pinned, "connected", "environment"),
+    ] {
+        let (status, _, data) = call(router, "GET", "/api/v1/settings", &owner, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let view: singularr::settings::model::SettingsView = serde_json::from_value(data).unwrap();
+        let field = view
+            .sections
+            .iter()
+            .flat_map(|s| &s.groups)
+            .flat_map(|g| &g.fields)
+            .find(|f| f.key == KEY)
+            .unwrap();
+        assert_eq!(
+            (field.value.as_ref(), field.source.as_str()),
+            (Some(&json!(expected)), source)
+        );
+    }
+    assert_eq!(events().await.unwrap(), 1);
+    for (payload, status) in [
+        (accepted, StatusCode::OK),
+        (declined, StatusCode::CONFLICT),
+        (skip, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            call(&other, "PATCH", path, &owner, Some(payload)).await.0,
+            status
+        );
+    }
+    assert_eq!(events().await.unwrap(), 1);
+    assert_eq!(actors_of(&t.pool, "setup_step_changed").await.len(), 1);
+    assert_eq!(
+        call(&other, "PATCH", path, &owner, Some(back)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "PATCH", path, &owner, Some(skip)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "PATCH", path, &owner, Some(skip)).await.0,
+        StatusCode::OK
+    );
+    // The last step was accepted without a choice. Even an explicit request matching the
+    // effective value is a different request. It cannot rewrite either row or publish a cache.
+    assert_eq!(
+        call(&other, "PATCH", path, &owner, Some(accepted)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(events().await.unwrap(), 1);
+    assert_eq!(current().await.unwrap(), Some(json!(winner)));
+    assert_eq!(
+        call(&app, "PATCH", path, &owner, Some(back)).await.0,
+        StatusCode::OK
+    );
+    let (keep, change) = tokio::join!(
+        call(&app, "PATCH", path, &owner, Some(skip)),
+        call(&other, "PATCH", path, &owner, Some(declined))
+    );
+    let (new_value, new_events) = if keep.0 == StatusCode::OK {
+        assert_eq!(change.0, StatusCode::CONFLICT);
+        (winner, 1)
+    } else {
+        assert_eq!((keep.0, change.0), (StatusCode::CONFLICT, StatusCode::OK));
+        (
+            if winner == "native" {
+                "connected"
+            } else {
+                "native"
+            },
+            2,
+        )
+    };
+    assert_eq!(current().await.unwrap(), Some(json!(new_value)));
+    assert_eq!(events().await.unwrap(), new_events);
+    t.drop_db().await;
+}
+
 /// A database that took a higher migration before a lower one was written (0010 before 0009)
 /// takes the lower one at the next start.
 #[tokio::test]
@@ -7104,6 +7427,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     // requesters, the accounts, the sessions, the intents, music or home movies, nor the plays
     // with the players' addresses.
     for table in [
+        "setup_state",
         "copies",
         "titles",
         "api_keys",

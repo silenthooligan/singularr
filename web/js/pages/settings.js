@@ -287,6 +287,7 @@
         const sched = { id: `int-${id}-schedule`, label: 'Sync schedule', fields: fields.filter(f => f.part === 'schedule') };
         const readOnly = i.access ? i.access !== 'act' : (ws.mode || 'observe') === 'observe';
         const writes = i.writes || [];
+        const checkAvailability = i.configured === false ? raw(' disabled title="Complete the connection settings first"') : MQ.live ? '' : MQ.off();
         const dr = MQ.drawer({
           title: i.name, sub: String(subOf(i)), wide: true, cls: 'st-drawer',
           art: mono(i.typeLabel || i.type, i.group),
@@ -302,7 +303,7 @@
             </div>
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${MQ.live ? '' : MQ.off()}>${icon('bolt', 'mq-icon--sm')}Test</button><button type="button" class="mq-btn" data-sync="${i.id}"${MQ.live ? '' : MQ.off()}>${icon('refresh', 'mq-icon--sm')}Sync now</button><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button><button type="button" class="mq-btn" data-sync="${i.id}"${checkAvailability}>${icon('refresh', 'mq-icon--sm')}Sync now</button><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
         });
         if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
@@ -382,9 +383,10 @@
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
           body: html`${pinnedNote}<div class="st-catalog">${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
-            const full = t.max && d.integrations.filter(i => i.type === t.type).length >= t.max;
+            const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
+            const full = t.max && count >= t.max;
             const off = t.available === false || full;
-            return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : d.integrations.some(i => i.type === t.type) ? html`<span class="st-cat-n">${d.integrations.filter(i => i.type === t.type).length} added</span>` : ''}</button>`;
+            return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
           })}</div>`)}</div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
@@ -396,6 +398,8 @@
         let id = t.type; for (let n = 2; taken.has(id); n++) id = `${t.type}-${n}`;
         if (d.editable === false) {
           const providerKey = { tmdb: 'SINGULARR_TMDB_TOKEN', tvdb: 'SINGULARR_TVDB_KEY' }[t.type];
+          const partial = t.max === 1 && d.integrations.find(i => i.type === t.type && i.configured === false);
+          if (partial && !providerKey) return openIntegration(partial.id);
           let instructions, config;
           if (providerKey) {
             instructions = html`Set this variable in the application environment. With Compose, update <code>.env</code> and recreate the workspace using the same Compose files as your installation.`;

@@ -31,7 +31,7 @@ pub const MANIFEST: Manifest = Manifest {
     name: "Tautulli",
     label: "Tautulli",
     kinds: &[Kind::PlayHistory],
-    group: Group::Server,
+    group: Group::Playback,
     role: "plays",
     description: "Play history with durations, devices and delivery",
     reads: &[

@@ -5,6 +5,14 @@ Singularr reads its settings from the environment. With Docker Compose they are 
 warning. Settings that have a place on the Settings page are saved there when the environment leaves
 them unset.
 
+## First visit
+
+On the development build, sign in through your workspace proxy as the configured owner and open Home. A fresh workspace opens Setup even when Plex or other services are already configured. Return to Home from another browser or device to resume the saved step. Existing installations keep their usual start page. Viewers use the Requests portal.
+
+Work through Management, Media server, Integrations, Libraries and People, then review the result. Optional services can wait. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
+
+The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"integrations"}`. When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"connected"}`. Omit `managementPath` to keep the active choice. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
+
 ## Management path
 
 Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. Choose **Connected stack** to set up existing services. The choice is stored for the workspace. Changing the setup path does not install software or grant write access.
@@ -13,6 +21,8 @@ Open **Setup → Management** or **Settings → General → Library management**
 |---|---|
 | Singularr Native | Connect Plex. Add TMDB for discovery, or optional download clients and a Tdarr worker. Leave the Radarr, Sonarr, Seerr and Prowlarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
 | Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
+
+Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. The Connected path lists Prowlarr as configuration only. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
 For viewer requests, this build admits Plex accounts previously synced through Seerr. A fresh native install can use the owner workspace. Independent viewer access and automatic fulfillment are planned.
 
@@ -24,7 +34,7 @@ A management service with its required address and credentials selects **Connect
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `POSTGRES_PASSWORD` | required | Password for the database created by Compose. Singularr connects to the `db` service and applies migrations at startup. |
+| `POSTGRES_PASSWORD` | required | Password for the database created by Compose. Generate it with `openssl rand -hex 32` to get a value that can be inserted directly into the connection URL. Singularr connects to the `db` service and applies migrations at startup. |
 | `SINGULARR_DB_MAX_CONNECTIONS` | 10 | pool size. The job runtime keeps a pool of its own beside it: 15 connections at most (its listener, its tick, its reaper and two for each of its six workers) |
 | `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
 | `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |

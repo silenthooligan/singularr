@@ -1,4 +1,7 @@
 """Check both setup paths against the workspace HTTP API contract in Chromium."""
+from copy import deepcopy
+import os
+import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +12,18 @@ from playwright.sync_api import expect, sync_playwright
 
 
 class QuietFiles(SimpleHTTPRequestHandler):
+    def translate_path(self, path):
+        local = Path(super().translate_path(path))
+        if not local.suffix and local.with_suffix(".html").is_file():
+            return str(local.with_suffix(".html"))
+        return str(local)
+
+    def copyfile(self, source, outputfile):
+        try:
+            super().copyfile(source, outputfile)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
+
     def log_message(self, *args):
         pass
 
@@ -22,10 +37,14 @@ def check(browser, base, width, locked):
     types = [
         {"type": "radarr", "label": "Radarr", "group": "manager"},
         {"type": "tdarr", "label": "Tdarr", "group": "worker"},
+        {"type": "tautulli", "label": "Tautulli", "group": "playback"},
+        {"type": "prowlarr", "label": "Prowlarr", "group": "indexers", "available": False},
     ]
 
     def api(route):
         path = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if path == "setup":
+            return route.fulfill(status=404,json={})
         if route.request.method == "PATCH":
             assert path == "settings" and not locked
             payload = route.request.post_data_json["values"]
@@ -38,11 +57,12 @@ def check(browser, base, width, locked):
             return
         field = {"key": "general.managementPath", "type": "select", "value": state["value"],
                  "source": "integration" if locked else "default", "editable": not locked}
-        replies = {"whoami": {"owner": True}, "workspace": {"name": "Test", "libraries": []},
+        replies = {"whoami": {"kind": "owner"}, "workspace": {"name": "Test", "libraries": []},
                    "settings": {"sections": [{"id": "general", "groups": [{"id": "management", "fields": [field]}]}]},
                    "integrations": {"integrations": [{"id": "movies", "name": "Movies service", "type": "radarr", "configured": True}] if locked else [],
                                     "types": types, "editable": False,
-                                    "groups": [{"id": "manager", "label": "Managers"}, {"id": "worker", "label": "Workers"}]}}
+                                    "groups": [{"id": "manager", "label": "Managers"}, {"id": "worker", "label": "Workers"}, {"id":"playback","label":"Playback"}, {"id":"indexers","label":"Indexers"}]}}
+        replies.update(libraries={"libraries":[]}, people={"people":[],"roles":[]}, rules={"profiles":[]})
         route.fulfill(json=replies.get(path, {}))
 
     page.route("**/api/v1/**", api)
@@ -72,7 +92,15 @@ def check(browser, base, width, locked):
     heading = page.get_by_role("heading", name="Connect the media server")
     expect(heading).to_be_focused()
     page.get_by_role("link", name="Integrations", exact=True).click()
-    expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings#tab=integrations&configure=radarr")
+    expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
+    expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
+    expect(page.get_by_text("Configuration only", exact=False)).to_contain_text("Prowlarr")
+    info = page.get_by_text("Indexer helpers", exact=True)
+    info.click()
+    group = info.locator("..")
+    expect(group).to_contain_text("Byparr")
+    expect(group).to_contain_text("FlareSolverr")
+    expect(group.get_by_role("link")).to_have_count(0)
     if not locked:
         page.goto(base + "/setup.html")
         expect(connected).to_be_checked()
@@ -81,8 +109,257 @@ def check(browser, base, width, locked):
         page.get_by_role("link", name="Integrations", exact=True).click()
         expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_count(0)
         expect(page.get_by_role("link", name="Tdarr", exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
+        expect(page.get_by_text("Indexer helpers", exact=True)).to_have_count(0)
+        expect(page.get_by_text("Prowlarr", exact=True)).to_have_count(0)
     assert not errors, errors
     page.close()
+
+
+def onboarding(browser, base, width):
+    sections = [
+        {"id":"general", "label":"General", "groups":[]},
+        {"id":"integrations","label":"Integrations","groups":[],"panels":["integrations"]},
+        {"id":"people","label":"People","groups":[]},
+    ]
+    groups = [{"id":"server","label":"Media servers"},{"id":"metadata","label":"Metadata"}]
+    types = [
+        {"type":"plex","label":"Plex","group":"server","max":1,"available":True,"fields":[
+            {"key":"address","type":"url","placeholder":"http://plex:32400"},
+            {"key":"token","type":"secret"}]},
+        {"type":"tmdb","label":"TMDB","group":"metadata","max":1,"available":True,"fields":[]},
+        {"type":"tvdb","label":"TVDB","group":"metadata","max":1,"available":True,"fields":[]},
+    ]
+    state = {"step": "path", "kind": "owner", "fail": False, "legacy": False, "plex": False, "path":"native","probe":False}
+    reads, writes, errors = [], [], []
+    ctx = browser.new_context(viewport={"width": width, "height": 890}, reduced_motion="reduce")
+    def api(route):
+        req = route.request
+        name = urlsplit(req.url).path.removeprefix("/api/v1/")
+        reads.append((req.method, name))
+        if name == "whoami":
+            if state["kind"] == "signed-out": return route.fulfill(status=401,json={})
+            return route.fulfill(json={"kind": state["kind"], "name": "Taylor", "grants": []})
+        if name == "setup":
+            if state["legacy"]: return route.fulfill(status=404, json={})
+            if state.get("fail_read"): return route.fulfill(status=500, json={})
+            if req.method == "PATCH":
+                body = req.post_data_json
+                writes.append(body)
+                if state["fail"]:
+                    state["fail"] = False
+                    return route.fulfill(status=503, json={})
+                if state.pop("pinned",False):
+                    return route.fulfill(status=422,json={"errors":{"general.managementPath":"This deployment fixes the path"}})
+                if body == state.get("previous") and body["step"] == state["step"]:
+                    return route.fulfill(json={"step":state["step"]})
+                if body["from"] != state["step"] or state["step"] == "complete":
+                    return route.fulfill(status=409,json={"step":state["step"]})
+                state["previous"] = body
+                state["step"] = body["step"]
+                if "managementPath" in body: state["path"] = body["managementPath"]
+            return route.fulfill(json={"step": state["step"]})
+        if name == "workspace":
+            return route.fulfill(json={"name":"Studio","user":{"role":"owner","name":"Taylor"},
+                                       "libraries":[],"integrations":[],"server":{}})
+        if name == "settings":
+            data = {"sections":deepcopy(sections)}
+            data["sections"][0]["groups"].append({"id":"management","fields":[
+                {"key":"general.managementPath","value":state["path"],"type":"select","editable":True}]})
+            people = next(s for s in data["sections"] if s["id"] == "people")
+            people["groups"] = [{"id":"defaults","label":"Defaults","fields":[
+                {"key":"people.note","label":"Local edit","type":"text","value":"", "editable":True}]}]
+            return route.fulfill(json=data)
+        if name == "integrations":
+            if state.get("fail_integrations"): return route.fulfill(status=503,json={})
+            data = {"groups":groups, "types":types}
+            data["editable"] = False
+            data["integrations"] = [{"id":"studio-plex","source":"environment","type":"plex","name":"Studio Plex","state":"ok" if state["plex"] else "warn",
+                                      "configured":state["plex"],"group":"server"},
+                                    {"id":"tmdb","type":"tmdb","name":"TMDB","state":"warn",
+                                     "configured":False,"group":"metadata"},
+                                    {"id":"tvdb","type":"tvdb","name":"TVDB","state":"warn",
+                                     "configured":False,"group":"metadata"}]
+            return route.fulfill(json=data)
+        if name == "integrations/studio-plex/test": return route.fulfill(json={"ok":state["probe"],"ms":8})
+        if name == "integrations/studio-plex":
+            return route.fulfill(json={"id":"studio-plex","settings":[
+                {"key":"integrations.studio-plex.address","label":"Server address","type":"url","value":"http://plex:32400",
+                 "env":"PLEX_URL", "source":"environment","editable":False, "part":"connection"},
+                {"key":"integrations.studio-plex.token","label":"Token","type":"secret","set":False,
+                 "env":"PLEX_TOKEN","source":"environment","editable":False,"part":"connection"}]})
+        if name == "rules": return route.fulfill(json={"profiles":[]})
+        if name == "people": return route.fulfill(json={"people":[], "roles":[]})
+        if name in ("libraries","people"):
+            return route.fulfill(json={name:[]})
+        return route.fulfill(json={})
+
+    ctx.route("**/api/v1/**",api)
+    ctx.set_default_timeout(8000)
+    page = ctx.new_page()
+    page.on("pageerror",lambda err: errors.append(str(err)))
+    page.add_init_script("""localStorage.setItem('mq:start','activity');
+                          localStorage.setItem('mq:ws',JSON.stringify({name:'Old',libraries:[]}));""")
+    page.goto(base + '/')
+    expect(page).to_have_url(re.compile(r"/setup#step=path$"))
+    expect(page.get_by_role("heading",name="Choose your management path")).to_be_visible()
+    stale_choice=ctx.new_page()
+    stale_choice.goto(base+"/setup")
+    expect(stale_choice.get_by_role("heading",name="Choose your management path")).to_be_visible()
+    page.bring_to_front()
+    page.get_by_role("radio",name="Connected stack",exact=False).check()
+    state["fail"] = True
+    page.get_by_role("button",name="Continue").click()
+    expect(page.get_by_role("status")).to_contain_text("Could not save")
+    assert state["step"] == "path"
+    expect(page.get_by_role("radio",name="Connected stack",exact=False)).to_be_checked()
+    assert writes[-1] == {"from":"path","step":"server","managementPath":"connected"}
+    assert ("PATCH", "settings") not in reads
+    state["pinned"] = True
+    page.get_by_role("button",name="Continue").click()
+    expect(page.get_by_role("alert")).to_have_text("This deployment fixes the path")
+    expect(page.get_by_role("radio",name="Connected stack",exact=False)).to_be_checked()
+    assert state["step"] == "path" and ("PATCH","settings") not in reads
+    page.get_by_role("button",name="Continue").click()
+    expect(page.get_by_role("heading",name="Connect the media server")).to_be_focused()
+    stale_choice.bring_to_front()
+    stale_choice.get_by_role("button",name="Continue").click()
+    expect(stale_choice.get_by_role("status")).to_contain_text("another tab")
+    assert state["path"] == "connected"
+    stale_choice.close()
+    expect(page.locator("#su-body input")).to_have_count(0)
+    expect(page.get_by_role("button",name="Test",exact=True)).to_have_count(0)
+    expect(page.get_by_text("PLEX_TOKEN",exact=True)).to_be_visible()
+    instructions=page.get_by_role("link",name="Plex connection instructions")
+    expect(instructions).to_have_attribute("href","/settings?from=setup&step=server#tab=integrations&open=studio-plex")
+    instructions.click()
+    expect(page.get_by_role("dialog")).to_contain_text("Studio Plex")
+    page.get_by_role("dialog").get_by_role("button",name="Close",exact=True).last.click()
+    page.get_by_role("button",name="Add integration",exact=True).first.click()
+    catalog = page.get_by_role("dialog")
+    metadata = catalog.locator("button[data-type='tmdb']")
+    expect(metadata).to_be_enabled()
+    metadata.click()
+    expect(page.get_by_role("dialog")).to_contain_text("SINGULARR_TMDB_TOKEN")
+    page.get_by_role("dialog").get_by_role("button",name="Close",exact=True).last.click()
+    state["plex"] = True
+    page.get_by_role("link",name="Return to setup").click()
+    expect(page.get_by_text("Studio Plex",exact=True)).to_be_visible()
+    assert state["step"] == "server"
+    page.reload()
+    expect(page.get_by_role("heading",name="Connect the media server")).to_be_visible()
+
+    second = ctx.new_page()
+    second.goto(base + "/setup")
+    expect(second.get_by_role("heading",name="Connect the media server")).to_be_visible()
+    page.bring_to_front()
+    page.get_by_role("button",name="Test",exact=True).click()
+    expect(page.get_by_text("Test failed",exact=True)).to_be_visible()
+    page.reload()
+    expect(page.get_by_role("heading",name="Connect the media server")).to_be_visible()
+    page.get_by_role("button",name="Continue").click()
+    expect(page.get_by_role("heading",name="Add integrations")).to_be_visible()
+    second.bring_to_front()
+    second.get_by_role("link",name="People",exact=True).click()
+    expect(second.get_by_role("status")).to_contain_text("another tab")
+    expect(second.get_by_role("heading",name="Add integrations")).to_be_visible()
+    second.close()
+    page.bring_to_front()
+
+    # A dirty field remains when leaving is cancelled. Confirm discards only the local edit.
+    page.get_by_role("link",name="People",exact=True).click()
+    textfield = page.locator("#su-body [data-key='people.note'] input")
+    textfield.fill("Keep this draft")
+    page.get_by_role("link",name="Review",exact=True).click()
+    chooser = page.get_by_role("dialog")
+    expect(chooser).to_contain_text("Leave without saving")
+    chooser.get_by_role("button",name="Cancel").click()
+    expect(textfield).to_have_value("Keep this draft")
+    page.get_by_role("link",name="Review",exact=True).click()
+    state["fail_integrations"] = True
+    page.get_by_role("dialog").get_by_role("button",name="Discard changes").click()
+    expect(page.get_by_role("alert")).to_contain_text("Could not verify current connections")
+    expect(page.get_by_role("button",name="Finish setup")).to_be_disabled()
+    assert state["step"] == "review"
+    state["fail_integrations"] = False
+    state["path"] = "native"  # A settings edit from another process during this visit.
+    page.get_by_role("button",name="Retry review").click()
+    expect(page.locator(".su-summary dt",has_text="Management path").locator("..").locator("dd")).to_have_text("Singularr Native")
+    expect(page.get_by_role("heading",name="Review your setup")).to_be_visible()
+    expect(page.get_by_text("Plex failed the connection test",exact=True)).to_be_visible()
+    state["probe"] = True
+    page.get_by_role("link",name="Media server",exact=True).click()
+    page.get_by_role("button",name="Test",exact=True).click()
+    expect(page.get_by_text("Test passed",exact=True)).to_be_visible()
+    page.get_by_role("link",name="Review",exact=True).click()
+    expect(page.get_by_text("Plex passed the connection test",exact=True)).to_be_visible()
+    page.get_by_role("button",name="Finish setup").click()
+    expect(page).to_have_url(re.compile(r"/$"))
+    expect(page.locator("body")).to_have_attribute("data-ready","1")
+    assert state["step"] == "complete"
+    before = len(writes)
+    page.goto(base+"/setup#step=server")
+    expect(page.get_by_role("heading",name="Connect the media server")).to_be_visible()
+    page.get_by_role("link",name="Review",exact=True).click()
+    page.get_by_role("button",name="Finish setup").click()
+    expect(page).to_have_url(re.compile(r"/$"))
+    expect(page.locator("body")).to_have_attribute("data-ready","1")
+    assert len(writes) == before
+
+    state.update(step="server", plex=False)
+    page.goto(base+"/setup")
+    page.get_by_role("link",name="Review",exact=True).click()
+    expect(page.get_by_text("Plex connection still needed",exact=True)).to_be_visible()
+    expect(page.get_by_text("No libraries discovered",exact=True)).to_be_visible()
+    expect(page.get_by_text("0 configured integrations",exact=True)).to_be_visible()
+    page.get_by_role("button",name="Skip setup",exact=True).click()
+    chooser = page.get_by_role("dialog")
+    chooser.get_by_role("button",name="Cancel").click()
+    assert state["step"] == "review"
+    page.get_by_role("button",name="Skip setup",exact=True).click()
+    page.get_by_role("dialog").get_by_role("button",name="Skip setup",exact=True).click()
+    expect(page).to_have_url(re.compile(r"/$"))
+    expect(page.locator("body")).to_have_attribute("data-ready","1")
+    assert state["step"] == "complete"
+    ctx.close()
+
+    for kind, address, legacy, expect_read in [
+        ("signed-out","/",False,False), ("key","/",False,False), ("viewer","/",False,False), ("owner","/?view=home",False,False),
+        ("owner","/#recent",False,False), ("owner","/activity",False,False), ("owner","/",True,True),
+        ("owner","/",False,True),
+    ]:
+        state.update(kind=kind,legacy=legacy,step="complete" if not legacy else "server")
+        c = browser.new_context(); c.route("**/api/v1/**",api); tab=c.new_page()
+        before=len(reads);tab.goto(base+address);expect(tab.locator("body")).to_have_attribute("data-ready","1")
+        assert "/setup" not in tab.url and (("GET","setup") in reads[before:]) == expect_read, (kind, address, tab.url, reads[before:])
+        c.close()
+    for kind in ("owner","key"):
+        state.update(kind=kind,legacy=False,step="complete")
+        c = browser.new_context(); c.route("**/api/v1/**",api); tab=c.new_page()
+        tab.add_init_script("localStorage.setItem('mq:start','activity')")
+        before=len(reads); tab.goto(base+"/")
+        expect(tab).to_have_url(re.compile(r"/activity$"))
+        assert (("GET","setup") in reads[before:]) == (kind=="owner")
+        c.close()
+    c = browser.new_context()
+    demo_reads = []
+    def sample_api(route):
+        demo_reads.append(urlsplit(route.request.url).path)
+        route.fulfill(status=404)
+    c.route("**/api/v1/**",sample_api)
+    c.route("**/data/workspace.json",lambda r:r.fulfill(json={"name":"Sample","user":{},"libraries":[],"integrations":[]}))
+    tab=c.new_page();tab.goto(base+"/");expect(tab.locator("body")).to_have_attribute("data-source","sample")
+    assert "/api/v1/setup" not in demo_reads and "/setup" not in tab.url
+    c.close()
+    state.update(kind="owner",legacy=False,fail_read=True)
+    c = browser.new_context(); c.route("**/api/v1/**",api); tab=c.new_page()
+    tab.goto(base+"/");expect(tab.get_by_role("link",name="Open Home")).to_be_visible()
+    state["fail_read"] = False
+    tab.get_by_role("button",name="Retry").click()
+    expect(tab.locator("body")).to_have_attribute("data-ready","1")
+    expect(tab.get_by_role("link",name="Open Home")).to_have_count(0)
+    c.close()
+    assert not errors, errors
 
 
 def run(browser):
@@ -91,15 +368,17 @@ def run(browser):
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             for width in (390, 1440):
+                onboarding(browser, f"http://127.0.0.1:{server.server_port}", width)
                 for locked in (False, True):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width, locked)
+                print(f"{width}px setup entry, progress, recovery, and capability controls passed",flush=True)
         finally:
             server.shutdown()
 
 
 if __name__ == "__main__":
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
         run(browser)
         browser.close()
     print("Management paths verified on phone and desktop")

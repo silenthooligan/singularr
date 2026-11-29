@@ -1,5 +1,8 @@
 <p align="center">
-  <img alt="Singularr: self-hosted media library management for any media server and download client. Beta 0.1, work in progress." src="./brand/Campaign/Singularr%20launch%20card.png">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./brand/Compact/Singularr%20-%20dark.svg">
+    <img alt="Singularr" width="440" src="./brand/Compact/Singularr%20-%20light.svg">
+  </picture>
 </p>
 
 <p align="center">
@@ -18,7 +21,7 @@
 <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributions-welcome-5B3D92" alt="Contributions welcome"></a>
 </p>
 
-Singularr is a self-hosted media manager for Plex. Open **Setup → Management** to choose how you want to run your library. Both paths use the same package, workspace, API and optional viewer portal.
+Singularr is a self-hosted media manager for Plex. On the development build, an owner opening Home on a fresh installation gets a guided setup. Choose how you want to run your library, connect Plex and add the services you use. You can return to the same step from another device. Both paths use the same package, workspace, API and optional viewer portal.
 
 | | Singularr Native | Connected stack |
 |---|---|---|
@@ -118,9 +121,7 @@ records the decision. The workspace links to the configured Requests portal, whe
 
 ## Install
 
-Requirements: Docker with Compose, Plex Media Server, a download client
-(qBittorrent, Transmission, Deluge, SABnzbd or NZBGet), Radarr or Sonarr (until native search and import), and a reverse proxy that signs people in
-(oauth2-proxy, Authelia, Authentik or similar). Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
+Start with Docker Compose, a sign-in proxy such as oauth2-proxy, Authelia or Authentik, and a Plex server for library and playback data. Connected installations can add a movie or show manager and a download client for acquisition. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
 ```bash
 git clone https://github.com/silenthooligan/singularr.git
