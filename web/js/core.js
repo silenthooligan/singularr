@@ -615,7 +615,12 @@
     const s = scrim ? MQ.el('<div class="mq-scrim"></div>') : null;
     if (s) doc.body.append(s);
     doc.body.append(node);
-    const prev = doc.activeElement;
+    // Choosing a menu command removes that menu. Its surviving opener is the return
+    // target when the selected command (or a whole parent submenu) has disappeared.
+    const triggers = [];
+    for (let target = doc.activeElement; target; target = menuOpeners.get(target.closest('.mq-menu'))) {
+      triggers.push(target);
+    }
     const layer = { node, scrim: s };
     modalLayers.push(layer);
     node.tabIndex = -1;
@@ -633,7 +638,10 @@
       node.remove(); s?.remove();
       refreshModal();
       onClose?.();
-      if (wasTop) (prev?.isConnected && !prev.closest('[inert]') ? prev : modalLayers.at(-1)?.node)?.focus();
+      if (wasTop) {
+        const opener = triggers.find(el => el.isConnected && !el.closest('[inert]') && !el.matches(':disabled') && el.getClientRects().length);
+        (opener || modalLayers.at(-1)?.node)?.focus({ preventScroll: true });
+      }
     };
     s?.addEventListener('click', close);
     node.addEventListener('click', e => { if (e.target.closest('[data-close]')) close(); });
