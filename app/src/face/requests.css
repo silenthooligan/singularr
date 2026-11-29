@@ -124,6 +124,11 @@ p { margin: 0 0 var(--mq-3); }
 .rq-detail-hero .rq-facts, .rq-type { margin: 0; }
 .rq-type { font-size: var(--mq-fs-sm); color: var(--mq-text-2); }
 .rq-title-action, .rq-section-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.rq-title-ratings .rq-rating { display: grid; grid-template-columns: auto 1fr; gap: 0 8px; align-content: center; align-items: center; min-height: 44px; padding: 4px 9px; border: 1px solid var(--mq-line); border-radius: 6px; background: var(--mq-surface); text-decoration: none; }
+.rq-title-ratings .rq-rating .rq-publisher-mark { grid-column: 1; grid-row: 1 / span 3; inline-size: 29px; block-size: 29px; }
+.rq-title-ratings .rq-rating > :not(svg) { grid-column: 2; }
+.rq-title-ratings .rq-source, .rq-title-ratings small { font-size: var(--mq-fs-xs); }
+.rq-title-ratings a.rq-rating:hover .rq-source { text-decoration: underline; }
 .rq-title-action > p { margin: 0; }
 .rq-section-links a { padding-block: 8px; }
 .rq-tagline { color: var(--mq-text-2); font-style: italic; }

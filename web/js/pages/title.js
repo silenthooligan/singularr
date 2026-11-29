@@ -215,10 +215,12 @@
         ['Runtime', fmt.dur(t.runtime)], ['Original title', t.originalTitle && t.originalTitle !== t.title ? t.originalTitle : ''],
         ['Language', fmt.lang(t.language)], ['Country', (t.countries || []).map(fmt.country).join(', ')], ['Studios', names(t.studios)],
         ['Budget', fmt.money(t.budget)], ['Revenue', fmt.money(t.revenue)]];
+    const ratings = MQ.ratingDetails(t);
     const L = t.links || {};
     const outside = [['TMDB', L.tmdb], ['IMDb', L.imdb], ['TVDB', L.tvdb], ['Trakt', L.trakt], ['Letterboxd', L.letterboxd], ['Website', L.homepage]].filter(x => x[1]);
     return html`<section class="mq-panel"><div class="mq-panel-head"><h3>Details</h3></div>
       ${MQ.facts(facts)}
+      ${ratings ? html`<div class="mq-title-rating-details"><h4>Publisher ratings</h4>${ratings}</div>` : ''}
       ${t.watch?.length ? html`<div class="mq-facts"><div style="border-block-start:1px solid var(--line)"><dt>Streaming on</dt><dd><span class="mq-logos">${t.watch.slice(0, 8).map(w => html`<img src="${MQ.img(w.logo, 'w92')}" alt="${w.name}" data-tip="${w.name}" loading="lazy">`)}</span></dd></div></div>` : ''}
       ${outside.length ? html`<div class="mq-extlinks">${outside.map(([k, u]) => html`<a class="mq-tag" href="${u}" target="_blank" rel="noopener noreferrer">${k}</a>`)}</div>` : ''}</section>`;
   }

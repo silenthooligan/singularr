@@ -78,6 +78,7 @@ jobs:
           python tools/test_key_dialog.py
           python tools/test_management_paths.py
           python tools/test_plex_connection.py
+          python tools/test_rating_marks.py
           python tools/test_episode_experience.py
           python tools/test_viewer_access_ui.py
 
