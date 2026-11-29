@@ -11,7 +11,7 @@ use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
-use crate::core::model::{Page, ScanReport, Scope};
+use crate::core::model::{Page, ScanReport};
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::engines::service::statuses;
@@ -108,14 +108,13 @@ async fn music_cover(
         .into_response())
 }
 
-/// Scan the music folder now. Needs the `library` scope. Answers when the scan is done.
+/// Scan the music folder now. Answers when the scan is done.
 #[utoipa::path(post, path = "/api/v1/music/scan", tag = "music",
     responses((status = 200, body = ScanReport), (status = 403, body = ProblemDoc), (status = 502, description = "The folder could not be read", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn music_scan(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> ApiResult<ScanReport> {
-    caller.require(Scope::Library)?;
     Ok(Json(music::scan_now(&state.pool, &caller.actor()).await?))
 }
 
@@ -149,7 +148,7 @@ async fn home_movie(State(state): State<AppState>, ApiPath(id): ApiPath<i64>) ->
 
 /// Annotate a tape: title, years, uncertain, chapters, people, places, private, notes. A
 /// field left out keeps its value, `null` goes back to what the file name says. Any patch, an
-/// empty one too, takes the tape out of the inbox. Needs the `library` scope. Writes only to
+/// empty one too, takes the tape out of the inbox. Writes only to
 /// Singularr's own tables.
 #[utoipa::path(patch, path = "/api/v1/home-movies/{id}", tag = "home_movies", request_body = TapePatch,
     params(("id" = i64, Path, description = "The tape's id")),
@@ -160,20 +159,18 @@ async fn home_movie_patch(
     ApiPath(id): ApiPath<i64>,
     ApiJson(patch): ApiJson<TapePatch>,
 ) -> ApiResult<Tape> {
-    caller.require(Scope::Library)?;
     Ok(Json(
         homemovies::patch(&state.pool, &state.journal, &caller.actor(), id, &patch).await?,
     ))
 }
 
-/// Scan the home movies folder now. Needs the `library` scope. Answers when the scan is done.
+/// Scan the home movies folder now. Answers when the scan is done.
 #[utoipa::path(post, path = "/api/v1/home-movies/scan", tag = "home_movies",
     responses((status = 200, body = ScanReport), (status = 403, body = ProblemDoc), (status = 502, description = "The folder could not be read", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn home_movies_scan(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> ApiResult<ScanReport> {
-    caller.require(Scope::Library)?;
     Ok(Json(
         homemovies::scan(
             &state.pool,

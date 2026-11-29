@@ -887,6 +887,17 @@ impl Deliver for ControllerActs {
                 },
             ),
         };
+        // Replacement is a second external write, including for acts queued by an older build.
+        let need = crate::core::model::Need::act(
+            crate::core::model::Area::Processing,
+            &act.integration,
+            removal,
+        );
+        match Outbox::key_hold(&self.pool, &act.actor, need).await {
+            Ok(None) => {}
+            Ok(Some(held)) => return sent(held.error, &held.class),
+            Err(_) => return sent("Could not verify the removal grant".to_string(), "error"),
+        }
         if let Err(stop) = self.call(processor, &remove).await {
             return match stop {
                 Delivered::No { error, class, .. } => sent(error, &class),

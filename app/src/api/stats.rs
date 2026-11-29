@@ -21,9 +21,9 @@
 //! workspace's time zone.
 //!
 //! Who watched what, and from where, is the people's own business: every route here is the
-//! owner's alone. A location is made on this machine from the address (`core::geoip`). The
-//! title record carries a title's counts for every caller and its newest plays for the owner
-//! ([`title_plays`]).
+//! owner's, or a key's the owner granted `stats` (`api::gates`). A location is made on this
+//! machine from the address (`core::geoip`). The title record carries a title's counts for every
+//! caller and its newest plays for the owner and those keys ([`title_plays`]).
 
 use super::pages::cards::Cards;
 use super::pages::model::{EpisodeLine, TitleCard};
@@ -33,6 +33,7 @@ use crate::catalog::store as catalog_store;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::geoip::{self, Place};
+use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use crate::engines::Delivery;
 use crate::metadata::record::{EpisodeRef, PlayPerson, TitlePlay, TitlePlays};
@@ -42,7 +43,7 @@ use crate::plays::store::{
 };
 use axum::extract::State;
 use axum::routing::get;
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,16 +65,6 @@ const TITLE_RECENT: i64 = 10;
 const ADDRESSES: i64 = 50;
 /// A range of every day longer than this is drawn by month.
 const DAYS_BY_DAY: i64 = 400;
-
-/// Who may read play statistics: the owner.
-fn owner_only(caller: &Caller) -> AppResult<()> {
-    match caller {
-        Caller::Owner { .. } => Ok(()),
-        Caller::Key { .. } => Err(AppError::Forbidden(
-            "Play statistics are the owner's: a key cannot read them.".to_string(),
-        )),
-    }
-}
 
 /// The days of a range: `7`, `30`, `90`, `365` or `all`; any whole number of days up to ten
 /// years is taken too. Default 30. `None`: every day.
@@ -247,7 +238,7 @@ pub struct PlayServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceView {
-    /// `Local network`, `Paris, Île-de-France, France`. Null when the database does not know
+    /// `Local network`, `Paris, ÃŽle-de-France, France`. Null when the database does not know
     /// the address, or there is no database.
     pub label: Option<String>,
     /// On a private, loopback or link-local network: no lookup is made.
@@ -728,22 +719,50 @@ fn place_view(p: Place) -> PlaceView {
 
 /// Whether the players' addresses are kept. Off, no answer carries an address or a location,
 /// whatever a play still holds.
-fn addresses_kept(state: &AppState) -> bool {
-    crate::plays::service::keep_addresses(&state.settings)
+struct StatsAccess<'a> {
+    state: &'a AppState,
+    addresses: bool,
+}
+
+impl std::ops::Deref for StatsAccess<'_> {
+    type Target = AppState;
+
+    fn deref(&self) -> &AppState {
+        self.state
+    }
+}
+
+impl<'a> StatsAccess<'a> {
+    fn for_query(state: &'a AppState, caller: &Caller, query: &StatsQuery) -> AppResult<Self> {
+        let owner = caller
+            .owner_only("Viewer network addresses and locations")
+            .is_ok();
+        if !owner
+            && (query.address.is_some()
+                || query.sort.as_deref().and_then(|s| SortKey::of(s.trim()))
+                    == Some(SortKey::Address))
+        {
+            return Err(AppError::Forbidden(
+                "Viewer network addresses and locations are available to the owner.".to_string(),
+            ));
+        }
+        Ok(Self {
+            state,
+            addresses: owner && crate::plays::service::keep_addresses(&state.settings),
+        })
+    }
 }
 
 /// An address an answer may carry: none while the setting keeps no address.
-fn shown(state: &AppState, address: Option<&str>) -> Option<String> {
-    address
-        .filter(|_| addresses_kept(state))
-        .map(str::to_string)
+fn shown(state: &StatsAccess<'_>, address: Option<&str>) -> Option<String> {
+    address.filter(|_| state.addresses).map(str::to_string)
 }
 
 /// Where an address is, from the location database in use. None while the setting keeps no
 /// address.
-fn locate(state: &AppState, address: Option<&str>) -> Option<PlaceView> {
+fn locate(state: &StatsAccess<'_>, address: Option<&str>) -> Option<PlaceView> {
     address
-        .filter(|_| addresses_kept(state))
+        .filter(|_| state.addresses)
         .and_then(|a| state.engines.geoip.locate(a))
         .map(place_view)
 }
@@ -763,7 +782,7 @@ fn server_of(state: &AppState, id: &str, kind: Option<&str>) -> PlayServer {
     }
 }
 
-fn person(state: &AppState, p: &PersonCount) -> StatsPerson {
+fn person(state: &StatsAccess<'_>, p: &PersonCount) -> StatsPerson {
     StatsPerson {
         id: p.account_id,
         name: p.name.clone(),
@@ -772,11 +791,7 @@ fn person(state: &AppState, p: &PersonCount) -> StatsPerson {
         first: p.first,
         last_seen: p.last,
         devices: p.devices,
-        addresses: if addresses_kept(state) {
-            p.addresses
-        } else {
-            0
-        },
+        addresses: if state.addresses { p.addresses } else { 0 },
         last_location: locate(state, p.last_address.as_deref()),
         last_address: shown(state, p.last_address.as_deref()),
         last_player: p.last_player.clone(),
@@ -817,7 +832,7 @@ fn label_stat(l: &LabelCount) -> LabelStat {
     }
 }
 
-fn shares(t: &Totals) -> (DeliveryShare, NetworkShare) {
+fn shares(t: &Totals, show_network: bool) -> (DeliveryShare, NetworkShare) {
     (
         DeliveryShare {
             direct_play: t.direct_play,
@@ -826,9 +841,13 @@ fn shares(t: &Totals) -> (DeliveryShare, NetworkShare) {
             other: (t.plays - t.direct_play - t.direct_stream - t.transcode).max(0),
         },
         NetworkShare {
-            home: t.home,
-            outside: t.outside,
-            other: (t.plays - t.home - t.outside).max(0),
+            home: if show_network { t.home } else { 0 },
+            outside: if show_network { t.outside } else { 0 },
+            other: if show_network {
+                (t.plays - t.home - t.outside).max(0)
+            } else {
+                t.plays
+            },
         },
     )
 }
@@ -918,7 +937,7 @@ fn network(local: Option<bool>) -> Option<String> {
     local.map(|l| if l { "home" } else { "outside" }.to_string())
 }
 
-fn play_view(state: &AppState, cards: &Cards, p: &Play) -> PlayView {
+fn play_view(state: &StatsAccess<'_>, cards: &Cards, p: &Play) -> PlayView {
     let r = &p.record;
     let episode = r.kind == "episode";
     PlayView {
@@ -959,7 +978,11 @@ fn play_view(state: &AppState, cards: &Cards, p: &Play) -> PlayView {
         product: r.product.clone(),
         product_version: r.product_version.clone(),
         device_id: r.device_id.clone(),
-        network: network(r.local),
+        network: if state.addresses {
+            network(r.local)
+        } else {
+            None
+        },
         location: locate(state, r.address.as_deref()),
         address: shown(state, r.address.as_deref()),
         secure: r.secure,
@@ -976,7 +999,7 @@ fn play_view(state: &AppState, cards: &Cards, p: &Play) -> PlayView {
     }
 }
 
-async fn plays_views(state: &AppState, plays: &[Play]) -> AppResult<Vec<PlayView>> {
+async fn plays_views(state: &StatsAccess<'_>, plays: &[Play]) -> AppResult<Vec<PlayView>> {
     let ids: Vec<i64> = plays.iter().filter_map(|p| p.record.title_id).collect();
     let cards = Cards::of_titles(&state.pool, &ids).await?;
     Ok(plays.iter().map(|p| play_view(state, &cards, p)).collect())
@@ -1160,7 +1183,7 @@ fn slots(grid: &[Vec<(i64, i64)>]) -> (Vec<Slot>, Vec<Slot>) {
     (by_hour, by_day)
 }
 
-pub async fn overview_of(state: &AppState, q: &StatsQuery) -> AppResult<Overview> {
+async fn overview_of(state: &StatsAccess<'_>, q: &StatsQuery) -> AppResult<Overview> {
     let (mut range, f) = filter_of(state, q, Some(30)).await?;
     let pool = &state.pool;
     let zone = range.time_zone.clone();
@@ -1181,7 +1204,7 @@ pub async fn overview_of(state: &AppState, q: &StatsQuery) -> AppResult<Overview
         .iter()
         .map(|row| row.iter().map(|c| c.0).collect())
         .collect();
-    let (delivery, network) = shares(&totals);
+    let (delivery, network) = shares(&totals, state.addresses);
     let first = first_day(&range, &day_rows);
     let [movies, shows, music]: [Vec<TitleCount>; 3] = lists
         .try_into()
@@ -1230,7 +1253,7 @@ pub async fn overview_of(state: &AppState, q: &StatsQuery) -> AppResult<Overview
     })
 }
 
-pub async fn plays_of(state: &AppState, q: &StatsQuery) -> AppResult<PlaysPage> {
+async fn plays_of(state: &StatsAccess<'_>, q: &StatsQuery) -> AppResult<PlaysPage> {
     let (_, f) = filter_of(state, q, None).await?;
     let limit = q.limit.unwrap_or(PAGE).clamp(1, PAGE_MAX);
     let sort = match q.sort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1304,7 +1327,7 @@ struct Placed {
 /// placed, ordered here, and the page's plays read by their ids. Plays without a place come
 /// after those with one. Plays without an address come last, in either direction.
 async fn by_place(
-    state: &AppState,
+    state: &StatsAccess<'_>,
     f: &Filter,
     page: i64,
     limit: i64,
@@ -1352,7 +1375,7 @@ async fn by_place(
     })
 }
 
-pub async fn people_of(state: &AppState, q: &StatsQuery) -> AppResult<PeoplePage> {
+async fn people_of(state: &StatsAccess<'_>, q: &StatsQuery) -> AppResult<PeoplePage> {
     let (range, f) = filter_of(state, q, Some(30)).await?;
     Ok(PeoplePage {
         people: store::people(&state.pool, &f, 1000)
@@ -1364,7 +1387,7 @@ pub async fn people_of(state: &AppState, q: &StatsQuery) -> AppResult<PeoplePage
     })
 }
 
-fn address_view(state: &AppState, a: &AddressCount) -> AddressView {
+fn address_view(state: &StatsAccess<'_>, a: &AddressCount) -> AddressView {
     AddressView {
         location: locate(state, Some(&a.address)),
         address: a.address.clone(),
@@ -1375,7 +1398,7 @@ fn address_view(state: &AppState, a: &AddressCount) -> AddressView {
     }
 }
 
-pub async fn person_of(state: &AppState, id: i64, q: &StatsQuery) -> AppResult<PersonStats> {
+async fn person_of(state: &StatsAccess<'_>, id: i64, q: &StatsQuery) -> AppResult<PersonStats> {
     let pool = &state.pool;
     let ever = Filter {
         account: Some(id),
@@ -1399,7 +1422,7 @@ pub async fn person_of(state: &AppState, id: i64, q: &StatsQuery) -> AppResult<P
     let ids: Vec<i64> = top.iter().filter_map(|t| t.title_id).collect();
     let cards = Cards::of_titles(pool, &ids).await?;
     let (recent, _, _) = store::page(pool, &f, None, RECENT).await?;
-    let (delivery, network) = shares(&totals);
+    let (delivery, network) = shares(&totals, state.addresses);
     let week = week(state, &f, &range.time_zone).await?;
     let (by_hour, by_day) = slots(&week);
     let first = first_day(&range, &day_rows);
@@ -1428,7 +1451,7 @@ pub async fn person_of(state: &AppState, id: i64, q: &StatsQuery) -> AppResult<P
             .iter()
             .map(top_app)
             .collect(),
-        addresses: if addresses_kept(state) {
+        addresses: if state.addresses {
             store::addresses(pool, &f, ADDRESSES)
                 .await?
                 .iter()
@@ -1518,7 +1541,7 @@ pub async fn players_of(state: &AppState, q: &StatsQuery) -> AppResult<PlayersPa
     })
 }
 
-pub async fn graphs_of(state: &AppState, q: &StatsQuery) -> AppResult<Graphs> {
+async fn graphs_of(state: &StatsAccess<'_>, q: &StatsQuery) -> AppResult<Graphs> {
     let (mut range, f) = filter_of(state, q, Some(30)).await?;
     let pool = &state.pool;
     let zone = range.time_zone.clone();
@@ -1526,7 +1549,7 @@ pub async fn graphs_of(state: &AppState, q: &StatsQuery) -> AppResult<Graphs> {
     range.first = totals.first;
     let day_rows = store::days(pool, &f, &zone).await?;
     let (by_hour, by_day) = slots(&week(state, &f, &zone).await?);
-    let (delivery, _) = shares(&totals);
+    let (delivery, _) = shares(&totals, state.addresses);
     let first = first_day(&range, &day_rows);
     Ok(Graphs {
         series: series(&day_rows, first, last_day(&range)),
@@ -1635,7 +1658,7 @@ pub async fn options_of(state: &AppState) -> AppResult<StatsOptions> {
 }
 
 /// A title's plays for its record: null when the installation reads no media server and no
-/// play history; the newest plays for the owner alone.
+/// play history; the newest plays for the owner and the keys granted `stats`.
 pub async fn title_plays(
     state: &AppState,
     caller: &Caller,
@@ -1654,7 +1677,7 @@ pub async fn title_plays(
         }));
     };
     let totals = store::title_totals(&state.pool, id).await?;
-    let recent = if matches!(caller, Caller::Owner { .. }) && totals.plays > 0 {
+    let recent = if caller.allows(Need::read(Area::Stats)) && totals.plays > 0 {
         let f = Filter {
             title_id: Some(id),
             ..Filter::default()
@@ -1700,110 +1723,106 @@ pub async fn title_plays(
 
 /// The Statistics page's head: totals, plays and hours per day by delivery, plays by hour and
 /// weekday, the most played titles, people, platforms and players, the shares of delivery and
-/// network, and the most streams at one time. The owner's alone.
+/// network, and the most streams at one time.
 #[utoipa::path(get, path = "/api/v1/stats/overview", tag = "stats", params(StatsQuery),
     responses((status = 200, body = Overview), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn overview(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<Overview> {
-    owner_only(&caller)?;
-    Ok(Json(overview_of(&state, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(overview_of(&access, &q).await?))
 }
 
 /// Every play: who, what, when, where (the address and its location) and how, on which media
 /// server and player. Newest first and paged with `before`, or in the order of `sort` and
-/// paged with `page`. The owner's alone.
+/// paged with `page`.
 #[utoipa::path(get, path = "/api/v1/stats/plays", tag = "stats", params(StatsQuery),
     responses((status = 200, body = PlaysPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn plays(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PlaysPage> {
-    owner_only(&caller)?;
-    Ok(Json(plays_of(&state, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(plays_of(&access, &q).await?))
 }
 
 /// The people who played, the most active first, each with their newest address, location,
-/// player and title. The owner's alone.
+/// player and title.
 #[utoipa::path(get, path = "/api/v1/stats/people", tag = "stats", params(StatsQuery),
     responses((status = 200, body = PeoplePage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn people(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PeoplePage> {
-    owner_only(&caller)?;
-    Ok(Json(people_of(&state, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(people_of(&access, &q).await?))
 }
 
 /// One person: their plays per day, hours and weekdays, what they play most, their players,
 /// platforms and apps, the addresses they played from with their locations, how their plays
-/// were delivered, and their newest plays. The owner's alone.
+/// were delivered, and their newest plays.
 #[utoipa::path(get, path = "/api/v1/stats/people/{id}", tag = "stats",
     params(("id" = i64, Path, description = "The media server's account id"), StatsQuery),
     responses((status = 200, body = PersonStats), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn person_detail(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PersonStats> {
-    owner_only(&caller)?;
-    Ok(Json(person_of(&state, id, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(person_of(&access, id, &q).await?))
 }
 
 /// The plays of each library: plays, people, hours and the last title played. The media
-/// servers' libraries without plays are listed at zero. The owner's alone.
+/// servers' libraries without plays are listed at zero.
 #[utoipa::path(get, path = "/api/v1/stats/libraries", tag = "stats", params(StatsQuery),
     responses((status = 200, body = LibrariesPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn libraries(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<LibrariesPage> {
-    owner_only(&caller)?;
-    Ok(Json(libraries_of(&state, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(libraries_of(&access, &q).await?))
 }
 
 /// The player apps (with their newest versions), platforms and players by their plays,
-/// people and hours. The owner's alone.
+/// people and hours.
 #[utoipa::path(get, path = "/api/v1/stats/players", tag = "stats", params(StatsQuery),
     responses((status = 200, body = PlayersPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn players(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PlayersPage> {
-    owner_only(&caller)?;
-    Ok(Json(players_of(&state, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(players_of(&access, &q).await?))
 }
 
 /// The graphs: plays and hours by day, hour and weekday; by delivery; by the file's and the
 /// stream's resolution; by platform, person and media server; the most streams at once each
-/// day; why the servers transcoded. The owner's alone.
+/// day; why the servers transcoded.
 #[utoipa::path(get, path = "/api/v1/stats/graphs", tag = "stats", params(StatsQuery),
     responses((status = 200, body = Graphs), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn graphs(
+    caller: Caller,
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<Graphs> {
-    owner_only(&caller)?;
-    Ok(Json(graphs_of(&state, &q).await?))
+    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    Ok(Json(graphs_of(&access, &q).await?))
 }
 
 /// What the history's filters choose from (media servers, people, players, apps, platforms),
-/// and the location database in use with its credit. The owner's alone.
+/// and the location database in use with its credit.
 #[utoipa::path(get, path = "/api/v1/stats/options", tag = "stats",
     responses((status = 200, body = StatsOptions), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
-async fn options(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> ApiResult<StatsOptions> {
-    owner_only(&caller)?;
+async fn options(State(state): State<AppState>) -> ApiResult<StatsOptions> {
     Ok(Json(options_of(&state).await?))
 }
 
@@ -1822,7 +1841,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(overview, plays, people, person_detail, libraries, players, graphs, options),
-    tags((name = "stats", description = "Play statistics: who played what, when, where and how. The owner's alone"))
+    tags((name = "stats", description = "Play statistics: who played what, when, where and how. The owner's, or a key's granted `stats`"))
 )]
 struct StatsDoc;
 
@@ -1895,18 +1914,6 @@ mod tests {
         assert_eq!(hours(5400), 1.5);
         assert_eq!(SortKey::of("ip"), Some(SortKey::Address));
         assert_eq!(SortKey::of("sideways"), None);
-        let key = Caller::Key {
-            id: 1,
-            name: "k".into(),
-            scopes: vec![crate::core::model::Scope::Admin],
-        };
-        assert!(matches!(owner_only(&key), Err(AppError::Forbidden(_))));
-        assert!(
-            owner_only(&Caller::Owner {
-                email: "o@example.com".into()
-            })
-            .is_ok()
-        );
     }
 
     #[test]

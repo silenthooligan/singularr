@@ -287,6 +287,7 @@
     [/^libraries\.json$/, '/libraries', j => Array.isArray(j.libraries)],
     [/^people\.json$/, '/people', j => Array.isArray(j.people) && Array.isArray(j.roles)],
     [/^keys\.json$/, '/keys', j => Array.isArray(j.items)],
+    [/^key-grants\.json$/, '/keys/grants', j => Array.isArray(j.areas)],
     [/^jobs\.json$/, '/jobs', j => Array.isArray(j.jobs)],
     [/^system\.json$/, '/system', j => Array.isArray(j.services)],
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],

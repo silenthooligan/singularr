@@ -233,8 +233,9 @@ impl Modify for KeyScheme {
                     .scheme(HttpAuthScheme::Bearer)
                     .bearer_format("mq_<key>")
                     .description(Some(
-                        "An API key created at /api, sent as `Authorization: Bearer mq_...`. \
-                         A browser session through the edge needs no key.",
+                        "An API key made by the owner in Settings, API, sent as \
+                         `Authorization: Bearer mq_...`. A key reads; its grants say what more it \
+                         may do. A browser session through the edge needs no key.",
                     ))
                     .build(),
             ),
@@ -246,7 +247,7 @@ impl Modify for KeyScheme {
 #[openapi(
     info(
         title = "Singularr API",
-        description = "Singularr, a media manager for a media server (Plex, Jellyfin or Emby). It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`), and the one act so far is sending a file to a processing flow. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200)."
+        description = "Singularr, a media manager for a media server (Plex, Jellyfin or Emby). It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`): an action at read is sent by nobody. A key reads; what more it may do is its grants, chosen when the owner makes it: areas (`acquire`, `processing`, `library`, `settings`, `stats`, or `all`), each whole or narrowed to listed actions. Each operation's description names its grant. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200)."
     ),
     paths(
         overview, titles, title, title_copies, title_editions,
@@ -273,13 +274,13 @@ impl Modify for KeyScheme {
         (name = "policy", description = "The rules in force, and simulation of a proposed policy"),
         (name = "metadata", description = "Rich title, season, person and collection records, browse lists and search, from TMDB through the cache; the metadata providers compared"),
         (name = "journal", description = "Every change, as history and as a live stream"),
-        (name = "keys", description = "API keys")
+        (name = "keys", description = "API keys and their grants: the owner's alone")
     )
 )]
 struct ApiDoc;
 
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    ApiDoc::openapi()
+    let mut doc = ApiDoc::openapi()
         .merge_from(singularr_platform::api::openapi())
         .merge_from(super::sections::openapi())
         .merge_from(super::metadata::openapi())
@@ -300,7 +301,10 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
         .merge_from(super::acts::openapi())
-        .merge_from(super::guides::openapi())
+        .merge_from(super::guides::openapi());
+    // Each operation says which grant it needs.
+    super::gates::annotate(&mut doc);
+    doc
 }
 
 /// The reference page. One self-contained document: it draws `/api/v1/openapi.json` with
@@ -352,6 +356,8 @@ pub fn router(state: AppState) -> Router {
         .merge(super::acts::router())
         .merge(super::guides::router())
         .fallback(|| async { AppError::not_found("Unknown route.") })
+        // What a key needs beyond reading, after the read check identified the caller.
+        .layer(axum::middleware::from_fn(super::gates::gate))
         .layer(axum::middleware::from_fn_with_state(
             PlatformState::from_ref(&state),
             singularr_platform::api::require_read,
@@ -621,6 +627,123 @@ mod tests {
         }
     }
 
+    /// Every route that is not a plain read declares its area: it is in the gates' table, or it
+    /// reads with a POST, or it is one of the owner's alone (the keys). Each of those is a route.
+    /// A route the routers declare and the table leaves out stops this test: no route stays out
+    /// of a granted key's reach by mistake, and none is open to every key by mistake.
+    #[test]
+    fn every_route_that_is_not_a_plain_read_declares_its_grant() {
+        use super::super::gates::{GATES, OWNER_ONLY, PLAIN};
+        let mut files = Vec::new();
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let platform = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/singularr-platform/src/api");
+        for entry in std::fs::read_dir(&platform).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+        let mut routed = BTreeSet::new();
+        for file in &files {
+            routes_in(&std::fs::read_to_string(file).unwrap(), &mut routed);
+        }
+        let declared: BTreeSet<(String, &str)> = GATES
+            .iter()
+            .map(|g| (shape(&format!("/api/v1{}", g.path)), g.method))
+            .chain(
+                PLAIN
+                    .iter()
+                    .chain(OWNER_ONLY)
+                    .map(|(m, p)| (shape(&format!("/api/v1{p}")), *m)),
+            )
+            .collect();
+        let undeclared: Vec<&(String, &str)> = routed
+            .iter()
+            .filter(|(path, method)| {
+                *method != "get"
+                    && path.starts_with("/api/v1/")
+                    && !declared.contains(&(path.clone(), *method))
+            })
+            .collect();
+        assert!(
+            undeclared.is_empty(),
+            "routes that are not plain reads and name no grant (add each to `api::gates`): {undeclared:?}"
+        );
+        let unrouted: Vec<&(String, &str)> =
+            declared.iter().filter(|d| !routed.contains(*d)).collect();
+        assert!(
+            unrouted.is_empty(),
+            "the gates' table names routes no router declares: {unrouted:?}"
+        );
+        // A table entry's path is the router's own spelling: the check finds it by that.
+        for g in GATES {
+            assert!(
+                routed.contains(&(shape(&format!("/api/v1{}", g.path)), g.method)),
+                "{} {}",
+                g.method,
+                g.path
+            );
+        }
+        // No handler keeps an owner's check of its own: the table is the one check, and the keys'
+        // routes are the platform's (`Caller::owner_only`).
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            let body = text.split("#[cfg(test)]").next().unwrap_or_default();
+            for needle in [
+                "matches!(caller, Caller::Owner",
+                "fn owner_only(",
+                "fn not_the_owner(",
+            ] {
+                assert!(
+                    !body.contains(needle),
+                    "{} keeps an owner's check (`{needle}`): name its area in `api::gates`",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    /// Every operation of the document names its grant at the end of its description.
+    #[test]
+    fn every_operation_names_its_grant() {
+        let doc = serde_json::to_value(openapi()).unwrap();
+        let mut named = 0;
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            for method in METHODS {
+                let Some(op) = item.get(method) else {
+                    continue;
+                };
+                let description = op["description"].as_str().unwrap_or_default();
+                assert!(
+                    description.contains("**Grant:**"),
+                    "{method} {path}: {description}"
+                );
+                named += 1;
+            }
+        }
+        assert!(named > 150, "{named} operations");
+        let pause =
+            &doc["paths"]["/api/v1/processing/workers/{service}/nodes/{node}/pause"]["post"];
+        assert!(
+            pause["description"]
+                .as_str()
+                .unwrap()
+                .ends_with("narrowed to the integration's `pause`."),
+            "{pause}"
+        );
+    }
+
     #[test]
     fn the_openapi_document_lists_every_stage_one_route() {
         let doc = serde_json::to_value(openapi()).unwrap();
@@ -648,6 +771,7 @@ mod tests {
             ("/api/v1/events/stream", "get"),
             ("/api/v1/keys", "get"),
             ("/api/v1/keys", "post"),
+            ("/api/v1/keys/grants", "get"),
             ("/api/v1/keys/{id}", "delete"),
             ("/api/v1/openapi.json", "get"),
         ] {

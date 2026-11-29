@@ -851,6 +851,62 @@ fn a_title_gone_from_the_catalog_keeps_its_page_id() {
     assert_eq!(j.summary, "Removed by Radarr HD");
 }
 
+/// A key is an actor by its id and its name; a key of before keys carried their id, by its name
+/// alone. A key made with grants says them.
+#[test]
+fn a_key_is_named_by_its_id_and_its_name() {
+    let by_key = ev(
+        "key_revoked",
+        "key",
+        "3",
+        "key:12:Home Assistant",
+        json!({}),
+    );
+    let j = journal_event(&by_key, &names());
+    assert_eq!(
+        (
+            j.actor.kind.as_str(),
+            j.actor.id.as_str(),
+            j.actor.name.as_str()
+        ),
+        ("key", "12", "Home Assistant")
+    );
+    let before = ev("key_revoked", "key", "3", "key:dashboard", json!({}));
+    let j = journal_event(&before, &names());
+    assert_eq!(
+        (
+            j.actor.kind.as_str(),
+            j.actor.id.as_str(),
+            j.actor.name.as_str()
+        ),
+        ("key", "dashboard", "dashboard")
+    );
+    assert_eq!(key_id_of("key:12"), Some(12));
+    assert_eq!(key_id_of("key:dashboard"), None);
+    assert_eq!(key_id_of("user:owner@example.org"), None);
+    let made = ev(
+        "key_created",
+        "key",
+        "12",
+        "user:owner@example.org",
+        json!({"name": "Home Assistant", "prefix": "mq_1", "grants": [
+            {"area": "processing", "actions": {"tdarr": ["pause"]}}, {"area": "stats"}
+        ]}),
+    );
+    assert_eq!(
+        journal_event(&made, &names()).summary,
+        "Created with grants processing (narrowed) and stats"
+    );
+    let plain = ev(
+        "key_created",
+        "key",
+        "13",
+        "user:owner@example.org",
+        json!({"name": "Dashboard", "prefix": "mq_2", "grants": []}),
+    );
+    assert_eq!(journal_event(&plain, &names()).summary, "Created read-only");
+}
+
 #[test]
 fn filters_read_both_the_page_s_words_and_the_stored_ones() {
     assert_eq!(seq("e-123"), Some(123));

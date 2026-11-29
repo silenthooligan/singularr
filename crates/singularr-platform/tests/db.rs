@@ -17,7 +17,10 @@ use singularr_platform::db;
 use singularr_platform::identity::Allowlist;
 use singularr_platform::journal::{Journal, event};
 use singularr_platform::markers;
-use singularr_platform::model::{EventQuery, NewApiKey, Paging, Scope};
+use singularr_platform::model::{
+    Area, EventQuery, Grant, GrantableAction, GrantableArea, GrantableIntegration, NewApiKey,
+    Paging,
+};
 use singularr_platform::outbound::{Access, Allowlist as Hosts};
 use singularr_platform::runtime::{
     self, Asked, Cx, Done, Failed, Handler, Lease, Retry, RunNow, Runtime, Schedule, Source, Timing,
@@ -256,19 +259,40 @@ async fn keys_are_hashed_scoped_and_revocable() {
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
+    // What a grant of processing can be narrowed to here: Tdarr's pause.
+    let offered = vec![GrantableArea {
+        area: Area::Processing,
+        label: "Processing".into(),
+        detail: String::new(),
+        integrations: vec![GrantableIntegration {
+            id: "tdarr".into(),
+            name: "Tdarr".into(),
+            actions: vec![GrantableAction {
+                id: "pause".into(),
+                label: "Pause and resume nodes".into(),
+            }],
+        }],
+    }];
+    let pauser = Grant::only(Area::Processing, &[("tdarr", &["pause", "pause"])]);
     let created = auth::create_key(
         &t.pool,
         &journal,
         &owner,
         &NewApiKey {
             name: "reader".into(),
-            scopes: vec![Scope::Read, Scope::Read],
+            grants: vec![pauser, Grant::whole(Area::Stats)],
         },
+        &offered,
     )
     .await
     .unwrap();
     assert!(created.secret.starts_with("mq_"));
-    assert_eq!(created.key.scopes, vec![Scope::Read]);
+    let stored_grants = vec![
+        Grant::only(Area::Processing, &[("tdarr", &["pause"])]),
+        Grant::whole(Area::Stats),
+    ];
+    assert_eq!(created.key.grants, stored_grants);
+    assert!(created.key.reads);
     let stored: (String, String) =
         sqlx::query_as("SELECT prefix, sha256 FROM api_keys WHERE id = $1")
             .bind(created.key.id)
@@ -285,25 +309,47 @@ async fn keys_are_hashed_scoped_and_revocable() {
             &owner,
             &NewApiKey {
                 name: " ".into(),
-                scopes: vec![Scope::Read]
-            }
+                grants: Vec::new()
+            },
+            &offered,
         )
         .await
         .is_err()
     );
-    assert!(
-        auth::create_key(
-            &t.pool,
-            &journal,
-            &owner,
-            &NewApiKey {
-                name: "x".into(),
-                scopes: vec![]
-            }
-        )
-        .await
-        .is_err()
-    );
+    // A grant names only what its area offers: no other integration, no other action.
+    for wrong in [
+        Grant::only(Area::Processing, &[("tdarr", &["limits"])]),
+        Grant::only(Area::Acquire, &[("radarr", &["grab"])]),
+    ] {
+        assert!(
+            auth::create_key(
+                &t.pool,
+                &journal,
+                &owner,
+                &NewApiKey {
+                    name: "x".into(),
+                    grants: vec![wrong]
+                },
+                &offered,
+            )
+            .await
+            .is_err()
+        );
+    }
+    // A key without grants reads.
+    let plain = auth::create_key(
+        &t.pool,
+        &journal,
+        &owner,
+        &NewApiKey {
+            name: "plain".into(),
+            grants: Vec::new(),
+        },
+        &offered,
+    )
+    .await
+    .unwrap();
+    assert!(plain.key.grants.is_empty() && plain.key.reads);
 
     let bearer = |secret: &str| {
         let mut h = axum::http::HeaderMap::new();
@@ -318,11 +364,55 @@ async fn keys_are_hashed_scoped_and_revocable() {
         Caller::Key {
             id: created.key.id,
             name: "reader".into(),
-            scopes: vec![Scope::Read]
+            grants: stored_grants.clone(),
         }
     );
+    // A key never makes, widens or revokes a key, its own grants whatever.
     assert!(
-        auth::list_keys(&t.pool).await.unwrap()[0]
+        auth::create_key(
+            &t.pool,
+            &journal,
+            &caller,
+            &NewApiKey {
+                name: "wider".into(),
+                grants: vec![Grant::whole(Area::All)]
+            },
+            &offered,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        auth::revoke_key(&t.pool, &journal, &caller, plain.key.id)
+            .await
+            .is_err()
+    );
+    // A key made before grants without `read` is refused every route, as it was.
+    sqlx::query("UPDATE api_keys SET scopes = ARRAY['settings'] WHERE id = $1")
+        .bind(plain.key.id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth::identify(&bearer(&plain.secret), &t.pool, &owners).await,
+        Err(singularr_platform::error::AppError::Forbidden(_))
+    ));
+    assert!(
+        !auth::list_keys(&t.pool)
+            .await
+            .unwrap()
+            .iter()
+            .find(|k| k.id == plain.key.id)
+            .unwrap()
+            .reads
+    );
+    assert!(
+        auth::list_keys(&t.pool)
+            .await
+            .unwrap()
+            .iter()
+            .find(|k| k.id == created.key.id)
+            .unwrap()
             .last_used
             .is_some(),
         "use is recorded"
@@ -363,7 +453,10 @@ async fn keys_are_hashed_scoped_and_revocable() {
             .await
             .is_err()
     );
-    assert_eq!(kinds(&t.pool, 0).await, vec!["key_created", "key_revoked"]);
+    assert_eq!(
+        kinds(&t.pool, 0).await,
+        vec!["key_created", "key_created", "key_revoked"]
+    );
     let events = store::events_after(&t.pool, 0, 10).await.unwrap();
     assert!(
         !events[0].body.to_string().contains(&created.secret),
@@ -3196,7 +3289,7 @@ async fn the_platform_s_routes_answer_on_their_own() {
         "POST",
         "/api/v1/keys",
         true,
-        Some(json!({"name": "reader", "scopes": ["read"]})),
+        Some(json!({"name": "reader"})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");

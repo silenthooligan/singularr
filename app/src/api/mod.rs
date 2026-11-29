@@ -1,4 +1,5 @@
-//! The API: `/api/v1` routes, the OpenAPI document, the event stream and API keys.
+//! The API: `/api/v1` routes, the OpenAPI document, the event stream, API keys and what each key
+//! may do (`gates`).
 //! Long answers leave compressed (`compress`).
 
 pub mod model;
@@ -11,6 +12,8 @@ pub mod acts;
 pub mod compress;
 #[cfg(feature = "ssr")]
 pub mod config;
+#[cfg(feature = "ssr")]
+pub mod gates;
 #[cfg(feature = "ssr")]
 pub mod guides;
 #[cfg(feature = "ssr")]

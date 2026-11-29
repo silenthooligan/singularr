@@ -8,10 +8,11 @@
 //! stuck. Where the file of an open run stands in a worker's own records is asked with it, and
 //! says why a stuck run is stuck. A worker's libraries, flows and totals are what its pass
 //! last read, never asked for a page. With the sync switched off no service is asked and the
-//! routes answer with what is stored. Every route needs a caller with `read`.
+//! routes answer with what is stored. Every route needs a caller.
 //!
 //! One route changes something outside Singularr: `POST /processing/runs` hands one file to one
-//! flow of a service. It is the owner's alone, it is refused for a title whose manager entry
+//! flow of a service. It is the owner's, or a key's whose `processing` grant covers the service's
+//! `send` (`api::gates`); it is refused for a title whose manager entry
 //! carries the tag the service's adapter names as protecting, and it is refused while the
 //! access of its action `send` is `read` (here, with a sentence, and again on the way out, by
 //! `core::outbound`). `GET /processing/options` says beforehand what a hand-off would do,
@@ -32,6 +33,7 @@ use super::state::AppState;
 use crate::catalog::store::{self as catalog_store, TitleFile, TitleRef};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
+use crate::core::model::{Area, Need};
 use crate::core::outbound::Access;
 use crate::core::outbox::{self, Act, EnqueueError};
 use crate::core::schema::ProblemDoc;
@@ -1659,11 +1661,6 @@ async fn send(
     headers: &HeaderMap,
     body: &SendRequest,
 ) -> AppResult<Response> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Err(AppError::Forbidden(
-            "Only the owner can send files.".to_string(),
-        ));
-    }
     let asked = body
         .service
         .as_deref()
@@ -1682,6 +1679,8 @@ async fn send(
         ));
     }
     let (processor, name) = sender(state, asked)?;
+    // A key sends to a bridge whose `send` its `processing` grant covers.
+    caller.may(Need::act(Area::Processing, processor.id(), sends::ACTION))?;
     // A key that names a send already is that send as it stands, however the files moved on.
     let actor = caller.actor();
     let identity = serde_json::json!({
@@ -2087,7 +2086,7 @@ async fn processing_options(
 }
 
 /// Send one file of a title to a flow: `{"title": "movie-603", "file": "<its name>", "flow":
-/// "hevc"}`. The owner alone may, while the service's `send` has write access. The send is an act
+/// "hevc"}`. While the service's `send` has write access. The send is an act
 /// of the outbox, sent once, its key the caller's `Idempotency-Key` header (else the request's
 /// hash and its 5 min bucket). The run is stored before the answer when the service names its
 /// job. Each confirmed send is a `processing_sent` event. Every answer names its act.
@@ -2096,7 +2095,7 @@ async fn processing_options(
     responses((status = 201, body = SendAnswer),
         (status = 202, description = "The service has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = super::acts::ActView),
         (status = 400, body = ProblemDoc),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),
+        (status = 403, description = "`singularr.forbidden`: a key whose grants leave the service's `send` (a run of the processing controller: `runs`) out; `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),
         (status = 404, description = "No such title or file", body = ProblemDoc),
         (status = 409, description = "`singularr.already_staged`: the service has the file already; `singularr.not_offered`: it takes no file on demand", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: the service refused, in its own words; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),

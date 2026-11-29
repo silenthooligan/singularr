@@ -16,7 +16,7 @@ use singularr::api::state::{AppState, Inner};
 use singularr::core::auth::{self, Caller};
 use singularr::core::config::Config;
 use singularr::core::journal::Journal;
-use singularr::core::model::{NewApiKey, Scope};
+use singularr::core::model::{Area, Grant, NewApiKey};
 use singularr::core::outbound::recorded::Recorded;
 use singularr::core::outbound::{Method, Outbound};
 use singularr::core::runtime::{self, RunNow, Running, Runtime, Schedule, Timing};
@@ -1127,8 +1127,8 @@ async fn statistics_are_the_owner_s_and_a_title_carries_its_plays() {
     );
     let deps = make_deps(&t.pool, &recorded);
     let app = app(&t.pool, &deps.journal, &recorded);
-    // A key, even one that may do everything else, reads no statistics; nobody reads them
-    // without a sign-in.
+    // A key granted every area but `stats` reads no statistics; nobody reads them without a
+    // sign-in. A key granted `stats` reads them.
     let created = auth::create_key(
         &t.pool,
         &deps.journal,
@@ -1137,8 +1137,13 @@ async fn statistics_are_the_owner_s_and_a_title_carries_its_plays() {
         },
         &NewApiKey {
             name: "script".into(),
-            scopes: vec![Scope::Admin],
+            grants: Area::EACH
+                .into_iter()
+                .filter(|a| *a != Area::Stats)
+                .map(Grant::whole)
+                .collect(),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -1598,6 +1603,44 @@ async fn the_history_sorts_and_filters_and_each_address_is_placed() {
     assert_eq!(
         who["lastServer"],
         json!({"id": "plex", "kind": "plex", "name": "Plex"})
+    );
+    let stats_key = auth::create_key(
+        &t.pool,
+        &deps.journal,
+        &Caller::Owner {
+            email: "owner@example.com".into(),
+        },
+        &NewApiKey {
+            name: "Aggregate reader".into(),
+            grants: vec![Grant::whole(Area::Stats)],
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    let bearer = format!("Bearer {}", stats_key.secret);
+    let (status, private) = get(
+        &app,
+        "/api/v1/stats/people/2?days=all",
+        &[("authorization", bearer.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(private["person"]["addresses"], 0);
+    assert!(private["addresses"].as_array().unwrap().is_empty());
+    assert_eq!(
+        (
+            private["network"]["home"].as_i64(),
+            private["network"]["outside"].as_i64()
+        ),
+        (Some(0), Some(0))
+    );
+    let recent = private["recent"].as_array().unwrap();
+    assert!(!recent.is_empty());
+    assert!(
+        recent
+            .iter()
+            .all(|p| p["address"].is_null() && p["location"].is_null() && p["network"].is_null())
     );
     let places: Vec<(Value, Value, Value)> = friend["addresses"]
         .as_array()

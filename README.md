@@ -164,7 +164,7 @@ owner's address in `X-Auth-Request-Email`. Singularr accepts that header only wh
 - the address is in `SINGULARR_OWNER_EMAILS`.
 
 Singularr trusts no identity header while `SINGULARR_TRUSTED_PROXY_IPS` is empty. Programs use API keys
-from Settings, API. Each key has its own scopes.
+from Settings, API. A key reads; its grants say what more it may do (an area whole, or listed actions of it), and a key never makes another.
 
 ## Security
 

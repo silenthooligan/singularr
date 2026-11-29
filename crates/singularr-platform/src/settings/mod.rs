@@ -17,7 +17,7 @@ pub mod store;
 use crate::auth::Caller;
 use crate::config::{Env, PLACEHOLDER};
 use crate::journal::{Journal, event};
-use crate::model::Scope;
+use crate::model::{Area, Need, SAVE_SETTINGS};
 use chrono::{DateTime, Utc};
 use model::{
     FieldView, GroupView, InstanceValue, OptionView, SectionView, SettingsPatch, SettingsSaved,
@@ -44,6 +44,13 @@ pub trait Described: Clone + Send + Sync + 'static {
     fn sections() -> &'static [registry::Section<Self>];
     /// The instance file, when the configuration was read with one.
     fn instance_path(&self) -> Option<&str>;
+
+    /// What saving a field's installation value needs: Singularr's `settings`, unless the
+    /// configuration names another change for the field (the queue's, a source's) or keeps it
+    /// for the owner alone.
+    fn need_of(_key: &str) -> FieldNeed {
+        FieldNeed::Grant(SAVE_SETTINGS)
+    }
 }
 
 /// The language and the region the metadata providers are asked in. The metadata service holds
@@ -90,6 +97,33 @@ impl Locale {
 impl Default for Locale {
     fn default() -> Self {
         Locale::new("en-US", "US")
+    }
+}
+
+/// What saving one of the installation's values needs, by its field: a grant (Singularr's
+/// `settings`, unless the configuration names another change for the field), or the owner alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldNeed {
+    Grant(Need<'static>),
+    Owner,
+}
+
+impl FieldNeed {
+    /// Whether this caller may save the value.
+    pub fn allows(self, caller: &Caller) -> bool {
+        match self {
+            FieldNeed::Grant(need) => caller.allows(need),
+            FieldNeed::Owner => matches!(caller, Caller::Owner { .. }),
+        }
+    }
+
+    /// [`FieldNeed::allows`] with why not, in a sentence.
+    pub fn check(self, caller: &Caller, label: &str) -> Result<(), String> {
+        match self {
+            FieldNeed::Grant(need) => caller.may(need).map_err(|e| e.to_string()),
+            FieldNeed::Owner if self.allows(caller) => Ok(()),
+            FieldNeed::Owner => Err(format!("{label} is the owner's alone.")),
+        }
     }
 }
 
@@ -397,10 +431,12 @@ impl<C: Described> Settings<C> {
     }
 
     /// The whole schema with the values a caller sees. The values of private fields are
-    /// withheld from callers without the `settings` scope; secrets are never sent.
+    /// withheld from a key without the `settings` grant; secrets are never sent. The
+    /// installation's values are editable for the owner and a key whose grant covers Singularr's
+    /// `settings`.
     pub fn view(&self, caller: &Caller) -> SettingsView {
         let who = person(caller);
-        let may_save = caller.has(Scope::Settings);
+        let see = caller.allows(Need::read(Area::Settings));
         SettingsView {
             sections: C::sections()
                 .iter()
@@ -419,7 +455,10 @@ impl<C: Described> Settings<C> {
                             fields: g
                                 .fields
                                 .iter()
-                                .map(|f| self.field_view(f, who.as_deref(), may_save))
+                                .map(|f| {
+                                    let save = C::need_of(f.key).allows(caller);
+                                    self.field_view(f, who.as_deref(), see, save)
+                                })
                                 .collect(),
                         })
                         .collect(),
@@ -428,9 +467,11 @@ impl<C: Described> Settings<C> {
         }
     }
 
-    fn field_view(&self, f: &Field<C>, who: Option<&str>, may_save: bool) -> FieldView {
+    /// One field as a caller is shown it: `see` the value of a private field, `save` the
+    /// installation's value.
+    fn field_view(&self, f: &Field<C>, who: Option<&str>, see: bool, save: bool) -> FieldView {
         let base = self.instance(f);
-        let instance_editable = f.saves && !base.fixed && may_save;
+        let instance_editable = f.saves && !base.fixed && save;
         let (value, source, editable, instance) = if f.user {
             let inst = InstanceValue {
                 value: base.value.clone(),
@@ -445,7 +486,7 @@ impl<C: Described> Settings<C> {
         } else {
             (base.value.clone(), base.source, instance_editable, None)
         };
-        let withheld = f.private && !may_save;
+        let withheld = f.private && !see;
         let (min, max, step, unit) = match f.kind {
             Kind::Number { min, max, unit } => (Some(min), Some(max), Some(1), unit),
             Kind::Duration { min } => (Some(min as i64), None, Some(1), None),
@@ -491,7 +532,12 @@ impl<C: Described> Settings<C> {
     /// One field as a caller sees it, for a panel that shows it: `field("jobs.titles", &caller)`.
     pub fn field(&self, key: &str, caller: &Caller) -> Option<FieldView> {
         let f = registry::field::<C>(key)?;
-        Some(self.field_view(f, person(caller).as_deref(), caller.has(Scope::Settings)))
+        Some(self.field_view(
+            f,
+            person(caller).as_deref(),
+            caller.allows(Need::read(Area::Settings)),
+            C::need_of(f.key).allows(caller),
+        ))
     }
 
     /// Why a field cannot be saved by anyone.
@@ -513,7 +559,9 @@ impl<C: Described> Settings<C> {
     /// caller's own when the caller is a person, and the installation's otherwise; every other
     /// field is the installation's. `scope: user` asks for the caller's own values only,
     /// `scope: instance` for the installation's (a person's field then sets the default for
-    /// everyone). The installation's values need the `settings` scope.
+    /// everyone). Each of the installation's values needs what its field needs ([`Described::
+    /// need_of`]): Singularr's `settings`, the queue's change for the queue's limits and pauses, a
+    /// source's change for its switch, the owner for a field the owner alone sets.
     pub async fn patch(
         &self,
         pool: &PgPool,
@@ -577,10 +625,10 @@ impl<C: Described> Settings<C> {
         if !errors.is_empty() {
             return Err(PatchError::Refused(errors));
         }
-        if planned.iter().any(|(_, own, _)| !own) && !caller.has(Scope::Settings) {
-            return Err(PatchError::Forbidden(
-                "Saving these settings needs the `settings` scope.".to_string(),
-            ));
+        for (f, own, _) in &planned {
+            if !own && let Err(why) = C::need_of(f.key).check(caller, f.label) {
+                return Err(PatchError::Forbidden(why));
+            }
         }
 
         let _one_at_a_time = self.save_lock.lock().await;

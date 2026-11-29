@@ -164,6 +164,10 @@ impl singularr_platform::api::Report for AppState {
     async fn health(&self) -> Health {
         AppState::health(self).await
     }
+
+    fn grantable(&self) -> Vec<crate::core::model::GrantableArea> {
+        super::gates::grantable(self)
+    }
 }
 
 /// What the start removed of the integrations the configuration no longer lists, and the rows

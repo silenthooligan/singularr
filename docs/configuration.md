@@ -41,8 +41,12 @@ the environment (`HTTP_PROXY`, `ALL_PROXY`) does not carry it. The image holds n
 
 The proxy signs the person in and passes the address in `X-Auth-Request-Email`. That is
 oauth2-proxy's header. Authelia, Authentik and Caddy's `forward_auth` can set it too. Programs use API
-keys from Settings, API, sent as `Authorization: Bearer <key>`. The scopes are `read`, `library`,
-`acquire`, `settings` and `admin`.
+keys from Settings, API, sent as `Authorization: Bearer <key>`. A key reads. Its grants, chosen when
+the owner makes it, say what more it may do: the areas `acquire`, `processing`, `library`, `settings`
+and `stats`, or `all`, each whole or narrowed to listed actions of its integrations. Each operation
+of the API reference names the grant it needs. A key never makes, widens or revokes a key. A key
+made before 0.2.0 keeps what it could do: its `library` scope is the `library` grant, its `settings`
+scope the saving of settings.
 
 ## Integrations
 

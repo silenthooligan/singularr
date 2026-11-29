@@ -927,8 +927,9 @@ async fn the_routes_are_the_owner_s_and_never_show_a_secret() {
         &owner_caller,
         &singularr::core::model::NewApiKey {
             name: "reader".into(),
-            scopes: vec![singularr::core::model::Scope::Read],
+            grants: Vec::new(),
         },
+        &[],
     )
     .await
     .unwrap();

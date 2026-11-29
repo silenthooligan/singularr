@@ -2,9 +2,10 @@
 //! groups, the channels and what was sent to them; adding, changing, removing and testing a
 //! channel. `routes::router` merges them with one line.
 //!
-//! Every route needs a caller with `read` (the layer in `routes::router`); whatever changes or
-//! sends is the owner's alone. A secret (a webhook address, a token, a password) is
-//! write-only: an answer says whether it is set, never what it is.
+//! Every route needs a caller (the layer in `routes::router`); whatever changes or sends is the
+//! owner's, or a key's whose `settings` grant covers Singularr's `notifications` (`api::gates`). A
+//! secret (a webhook address, a token, a password) is write-only: an answer says whether it is
+//! set, never what it is.
 //!
 //! The dispatcher in `notify` is handed a [`Describer`] from here: it turns journal events into
 //! notices with the journal route's words and the title cards.
@@ -157,8 +158,10 @@ pub struct ChannelView {
     pub state: String,
     pub last_delivery: Option<DeliveryView>,
     pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub created_by: String,
     pub updated_at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub updated_by: String,
 }
 
@@ -368,16 +371,6 @@ async fn one(state: &AppState, row: &ChannelRow) -> AppResult<ChannelView> {
 
 // Routes -----------------------------------------------------------------------------------------
 
-/// Anything that changes or sends is the owner's.
-fn owner_only(caller: &Caller) -> Result<(), AppError> {
-    match caller {
-        Caller::Owner { .. } => Ok(()),
-        _ => Err(AppError::Forbidden(
-            "Only the owner can change or test notification channels.".to_string(),
-        )),
-    }
-}
-
 /// A change that was not made, as its answer.
 fn refused(e: ChangeError) -> Result<Response, AppError> {
     match e {
@@ -427,7 +420,6 @@ async fn create(
     Extension(caller): Extension<Caller>,
     ApiJson(input): ApiJson<ChannelInput>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller)?;
     match state.notify.create(&input, &caller.actor()).await {
         Ok(row) => Ok((StatusCode::CREATED, Json(one(&state, &row).await?)).into_response()),
         Err(e) => refused(e),
@@ -447,7 +439,6 @@ async fn change(
     ApiPath(id): ApiPath<i64>,
     ApiJson(patch): ApiJson<ChannelPatch>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller)?;
     match state.notify.change(id, &patch, &caller.actor()).await {
         Ok(row) => Ok(Json(one(&state, &row).await?).into_response()),
         Err(e) => refused(e),
@@ -463,7 +454,6 @@ async fn remove(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller)?;
     match state.notify.remove(id, &caller.actor()).await {
         Ok(row) => {
             let names = HashMap::from([(row.id, row.name.clone())]);
@@ -480,10 +470,8 @@ async fn remove(
     responses((status = 200, body = TestOutcome), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn test_saved(
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller)?;
     match state.notify.test_saved(id).await {
         Ok(outcome) => Ok(Json(outcome).into_response()),
         Err(e) => refused(e),
@@ -497,10 +485,8 @@ async fn test_saved(
         (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn test_unsaved(
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiJson(input): ApiJson<TestInput>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller)?;
     match state.notify.test_unsaved(&input).await {
         Ok(outcome) => Ok(Json(outcome).into_response()),
         Err(e) => refused(e),

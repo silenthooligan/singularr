@@ -8,10 +8,12 @@
 //!   in force with the plan's verdict for the file and whether a run of it would start now, for
 //!   the Send to processing dialog (part P6, Process through the controller).
 //! - `POST /processing/runs` with the controller's worker as `service` starts a run of a flow
-//!   applied to it: the owner's alone. The plan is made again there, and a file it does not run
+//!   applied to it: the owner's, or a key's whose `processing` grant covers Singularr's `runs`.
+//!   The plan is made again there, and a file it does not run
 //!   (the flow does not apply, a check skips or stops it, the file is not readable) starts none.
 //! - `GET /processing/queue` shows the queue by class with its limits and pauses; `PATCH` changes
-//!   them (they are settings: the owner's, with the `settings` scope).
+//!   them (settings of the installation: the owner's, or a key's whose `processing` grant covers
+//!   Singularr's `queue`).
 //! - `POST /processing/runs/{id}/retry` and `/cancel` (the owner's) retry a failed run and cancel
 //!   an open one before its hand-back.
 //! - A run's detail (`GET /processing/runs/{id}`) carries its plan, its steps with their evidence
@@ -27,6 +29,7 @@ use super::state::AppState;
 use crate::catalog::store as catalog_store;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
+use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use crate::engines::Processor;
 use crate::processing::controller::{Documents, WORKER};
@@ -1061,14 +1064,6 @@ fn problem_with(
         .into_response()
 }
 
-fn owner_only(caller: &Caller, what: &str) -> AppResult<()> {
-    if matches!(caller, Caller::Owner { .. }) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(format!("Only the owner can {what}.")))
-    }
-}
-
 fn deps(state: &AppState) -> RunsDeps {
     RunsDeps {
         pool: state.pool.clone(),
@@ -1080,15 +1075,37 @@ fn deps(state: &AppState) -> RunsDeps {
     }
 }
 
+/// Before creating work, check the external changes implied by the resolved output.
+fn handback_grants(caller: &Caller, plan: &Plan, manager: Option<&Value>) -> AppResult<()> {
+    if plan.output.to != singularr_core::flow::To::Manager {
+        return Ok(());
+    }
+    let manager = manager.ok_or_else(|| AppError::bad_request("The plan has no manager."))?;
+    let id = manager["integration"]
+        .as_str()
+        .ok_or_else(|| AppError::bad_request("The plan has no manager integration."))?;
+    caller.may(Need::act(
+        Area::Processing,
+        id,
+        crate::engines::arr::IMPORT_FILE,
+    ))?;
+    if manager["type"] == "radarr" && !plan.output.after.is_empty() {
+        caller.may(Need::act(Area::Processing, id, crate::engines::arr::EDIT))?;
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/processing/runs` for the controller's worker: a run of an applied flow, queued
-/// in the `hand` class.
+/// in the `hand` class. The owner's, or a key's whose `processing` grant covers Singularr's
+/// `runs`: the acts the run makes (the hand-off to Tdarr, the hand-back to the manager) are the
+/// run's, each held to its integration's access.
 pub(super) async fn start(
     state: &AppState,
     caller: &Caller,
     body: &SendRequest,
     processor: Arc<dyn Processor>,
 ) -> AppResult<Response> {
-    owner_only(caller, "start runs")?;
+    caller.may(Need::change(Area::Processing, "runs"))?;
     if !state.config.sync.enabled {
         return Ok(problem(
             StatusCode::CONFLICT,
@@ -1122,6 +1139,12 @@ pub(super) async fn start(
             "a plan that runs lacks its parts".to_string(),
         ));
     };
+    caller.may(Need::act(
+        Area::Processing,
+        processor.id(),
+        crate::processing::controller_acts::ENQUEUE,
+    ))?;
+    handback_grants(caller, plan, p.manager.as_ref())?;
     let actor = caller.actor();
     let chosen_value = serde_json::to_value(&chosen).unwrap_or(Value::Null);
     let started = runs::start(
@@ -1315,7 +1338,7 @@ pub struct QueuePaused {
 }
 
 /// Change the queue's limits and pauses: settings of the installation, each a `setting_changed`
-/// event. The owner's, with the `settings` scope.
+/// event.
 #[utoipa::path(patch, path = "/api/v1/processing/queue", tag = "processing", request_body = QueuePatch,
     responses((status = 200, body = QueueView), (status = 400, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -1324,7 +1347,6 @@ async fn processing_queue_patch(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<QueuePatch>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller, "change the queue")?;
     let mut values = BTreeMap::new();
     if let Some(l) = &body.limits {
         for (key, v) in [
@@ -1403,11 +1425,10 @@ fn refused(e: RetryError) -> Result<Response, AppError> {
 
 /// Retry a run that failed: it is queued again in its class, and once the queue admits it Tdarr's
 /// record of its file is removed and the run handed over again (the toolkit skips the steps done).
-/// The owner's.
 #[utoipa::path(post, path = "/api/v1/processing/runs/{id}/retry", tag = "processing",
     params(("id" = String, Path, description = "The run's id")),
     responses((status = 200, body = ControllerRunView),
-        (status = 403, description = "Not the owner, or `singularr.not_allowed`: Tdarr's record removal is read-only", body = ProblemDoc),
+        (status = 403, description = "A key without the grant, or `singularr.not_allowed`: Tdarr's record removal is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "The run did not fail, or its file has an open run", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn processing_retry(
@@ -1415,7 +1436,31 @@ async fn processing_retry(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller, "retry runs")?;
+    if matches!(&caller, Caller::Key { .. }) {
+        let run = store::one(&state.pool, &id)
+            .await?
+            .filter(|run| run.controller)
+            .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+        if !run
+            .failure
+            .as_deref()
+            .is_some_and(|f| crate::processing::handback::RETRIED.contains(&f))
+        {
+            for action in [
+                crate::processing::controller_acts::RECORD_REMOVE,
+                crate::processing::controller_acts::ENQUEUE,
+            ] {
+                caller.may(Need::act(Area::Processing, &run.integration, action))?;
+            }
+        }
+        let stored = store::papers(&state.pool, &id)
+            .await?
+            .and_then(|p| p.plan)
+            .ok_or_else(|| AppError::bad_request("The run has no saved plan."))?;
+        let plan: Plan = serde_json::from_value(stored.clone())
+            .map_err(|_| AppError::bad_request("The saved run plan cannot be read."))?;
+        handback_grants(&caller, &plan, stored[runs::FRAME].get("manager"))?;
+    }
     match runs::retry(&deps(&state), &id, &caller.actor()).await {
         Ok(run) => Ok(Json(ControllerRunView::of(&run)).into_response()),
         Err(e) => refused(e),
@@ -1424,11 +1469,11 @@ async fn processing_retry(
 
 /// Cancel an open run, a run handing back included. An act of the run on its way settles first,
 /// and the run closes canceled then. A worker on it: Tdarr's `cancel` act, and the run closes
-/// canceled once the worker left it. Else canceled and closed now. The owner's.
+/// canceled once the worker left it. Else canceled and closed now.
 #[utoipa::path(post, path = "/api/v1/processing/runs/{id}/cancel", tag = "processing",
     params(("id" = String, Path, description = "The run's id")),
     responses((status = 200, body = ControllerRunView),
-        (status = 403, description = "Not the owner, or `singularr.not_allowed`: Tdarr's cancel is read-only", body = ProblemDoc),
+        (status = 403, description = "A key without the grant, or `singularr.not_allowed`: Tdarr's cancel is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "The run is closed", body = ProblemDoc),
         (status = 502, description = "The worker did not answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
@@ -1437,10 +1482,14 @@ async fn processing_cancel(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, AppError> {
-    owner_only(&caller, "cancel runs")?;
     let run = store::one(&state.pool, &id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    caller.may(Need::act(
+        Area::Processing,
+        &run.integration,
+        crate::processing::worker_acts::CANCEL,
+    ))?;
     let processor = controller_worker(&state, Some(&run.integration))?;
     match runs::cancel(&deps(&state), &processor, &id, &caller.actor()).await {
         Ok(run) => Ok(Json(ControllerRunView::of(&run)).into_response()),
@@ -1474,4 +1523,29 @@ struct RunsDoc;
 /// These routes' part of the OpenAPI document.
 pub fn openapi() -> utoipa::openapi::OpenApi {
     RunsDoc::openapi()
+}
+
+#[cfg(test)]
+mod grants_tests {
+    use super::*;
+    use crate::core::model::Grant;
+
+    #[test]
+    fn a_manager_output_checks_the_import_and_optional_profile_change() {
+        let plan: Plan =
+            serde_json::from_value(json!({"fits":true,"outcome":"run","checks":[],"steps":[],
+            "output":{"to":"manager","after":[{"profile":"Archive"}]}}))
+            .unwrap();
+        let caller = |actions: &[&str]| Caller::Key {
+            id: 1,
+            name: "Worker".into(),
+            grants: vec![Grant::only(Area::Processing, &[("movies", actions)])],
+        };
+        let manager = json!({"integration":"movies","type":"radarr"});
+        assert!(handback_grants(&caller(&["enqueue"]), &plan, Some(&manager)).is_err());
+        assert!(handback_grants(&caller(&["import-file"]), &plan, Some(&manager)).is_err());
+        assert!(handback_grants(&caller(&["import-file", "edit"]), &plan, Some(&manager)).is_ok());
+        assert_eq!(runs::requester(Some("hand"), Some("key:1:private")), "key");
+        assert_eq!(runs::requester(Some("hand"), Some("user:private")), "owner");
+    }
 }

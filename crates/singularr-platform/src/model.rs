@@ -1,8 +1,9 @@
-//! Types shared by every layer and by the browser: pages, scopes, journal events, API keys, the
+//! Types shared by every layer and by the browser: pages, grants, journal events, API keys, the
 //! health of the program and of each integration.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The largest page a list route returns.
 pub const MAX_PER_PAGE: u32 = 200;
@@ -77,7 +78,8 @@ impl Paging {
     }
 }
 
-/// What an API key may do. Stage 1 routes need `read`; key management needs `admin`.
+/// A part of what Singularr does that a key may be granted: everything the owner does in it. A
+/// key reads whatever its grants; a grant adds the changes and the acts of its area.
 #[derive(
     Debug,
     Clone,
@@ -92,38 +94,267 @@ impl Paging {
     utoipa::ToSchema,
 )]
 #[serde(rename_all = "lowercase")]
-pub enum Scope {
-    Read,
-    Library,
+pub enum Area {
+    /// Every area, now and later. It is never narrowed.
+    All,
+    /// Searches, grabs, imports and removals through the managers.
     Acquire,
+    /// Sends, the worker's actions, the processing controller's flows and runs, the queue, the
+    /// processing rules.
+    Processing,
+    /// The folder scans, the home movies' annotations, a job or an integration's read now.
+    Library,
+    /// The settings, the integrations' access, quality profiles, lists and rules, naming,
+    /// notifications.
     Settings,
-    Admin,
+    /// Play statistics: who played what, when, where and how.
+    Stats,
 }
 
-impl Scope {
-    pub const ALL: [Scope; 5] = [
-        Scope::Read,
-        Scope::Library,
-        Scope::Acquire,
-        Scope::Settings,
-        Scope::Admin,
+impl Area {
+    /// The areas a route needs: every one but `all`.
+    pub const EACH: [Area; 5] = [
+        Area::Acquire,
+        Area::Processing,
+        Area::Library,
+        Area::Settings,
+        Area::Stats,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Scope::Read => "read",
-            Scope::Library => "library",
-            Scope::Acquire => "acquire",
-            Scope::Settings => "settings",
-            Scope::Admin => "admin",
+            Area::All => "all",
+            Area::Acquire => "acquire",
+            Area::Processing => "processing",
+            Area::Library => "library",
+            Area::Settings => "settings",
+            Area::Stats => "stats",
         }
     }
 
-    pub fn parse(s: &str) -> Option<Scope> {
-        Scope::ALL
-            .into_iter()
-            .find(|x| x.as_str().eq_ignore_ascii_case(s.trim()))
+    pub fn parse(s: &str) -> Option<Area> {
+        std::iter::once(Area::All)
+            .chain(Area::EACH)
+            .find(|a| a.as_str().eq_ignore_ascii_case(s.trim()))
     }
+}
+
+/// The id under which a grant names Singularr's own changes, as it names an integration's actions
+/// by the integration's id: `{"singularr": ["settings"]}`. The markers' scope names Singularr so
+/// too.
+pub const SINGULARR: &str = "singularr";
+
+/// Singularr's own change that saves the installation's settings.
+pub const SAVE_SETTINGS: Need<'static> = Need::change(Area::Settings, "settings");
+
+/// One grant of a key: an area whole, or the area's reads and only the actions listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub area: Area,
+    /// Only these actions, by integration id: `{"tdarr": ["pause"]}`; Singularr's own changes
+    /// under `singularr`: `{"singularr": ["settings"]}`. Left out: everything in the area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl Grant {
+    /// Everything in an area.
+    pub fn whole(area: Area) -> Grant {
+        Grant {
+            area,
+            actions: None,
+        }
+    }
+
+    /// The area's reads and only these actions, by integration id.
+    pub fn only(area: Area, actions: &[(&str, &[&str])]) -> Grant {
+        Grant {
+            area,
+            actions: Some(
+                actions
+                    .iter()
+                    .map(|(id, list)| {
+                        (id.to_string(), list.iter().map(|a| a.to_string()).collect())
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Whether this grant covers a need.
+    pub fn covers(&self, need: &Need) -> bool {
+        if self.area == Area::All {
+            return true;
+        }
+        if self.area != need.area {
+            return false;
+        }
+        match (&self.actions, need.does) {
+            (None, _) | (Some(_), None) => true,
+            (Some(only), Some((integration, action))) => only
+                .get(integration)
+                .is_some_and(|listed| listed.iter().any(|a| a == action)),
+        }
+    }
+}
+
+/// Whether a list of grants covers a need: one grant of it does.
+pub fn covers(grants: &[Grant], need: &Need) -> bool {
+    grants.iter().any(|g| g.covers(need))
+}
+
+/// Grants as they are stored: each area once, in the order of [`Area`]; `all` alone when it is
+/// there; a whole area over a narrowed one; the actions of one area merged, each list sorted and
+/// without repeats; an integration with no action left out.
+pub fn normalized(grants: Vec<Grant>) -> Vec<Grant> {
+    if grants.iter().any(|g| g.area == Area::All) {
+        return vec![Grant::whole(Area::All)];
+    }
+    let mut by_area: BTreeMap<Area, Option<BTreeMap<String, Vec<String>>>> = BTreeMap::new();
+    for Grant { area, actions } in grants {
+        match by_area.get_mut(&area) {
+            None => {
+                by_area.insert(area, actions);
+            }
+            Some(slot) => match actions {
+                // A whole grant of the area wins over a narrowed one.
+                None => *slot = None,
+                Some(more) => {
+                    if let Some(have) = slot {
+                        for (id, list) in more {
+                            have.entry(id).or_default().extend(list);
+                        }
+                    }
+                }
+            },
+        }
+    }
+    by_area
+        .into_iter()
+        .map(|(area, actions)| Grant {
+            area,
+            actions: actions.map(|map| {
+                let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (id, list) in map {
+                    let list = list.into_iter().map(|a| a.trim().to_string());
+                    out.entry(id.trim().to_string()).or_default().extend(list);
+                }
+                out.into_iter()
+                    .filter_map(|(id, mut list)| {
+                        list.retain(|a| !a.is_empty());
+                        list.sort();
+                        list.dedup();
+                        (!list.is_empty()).then_some((id, list))
+                    })
+                    .collect()
+            }),
+        })
+        .collect()
+}
+
+/// What a route needs of a caller beyond reading: a read of an area that is not every key's,
+/// Singularr's own change in an area, or an action of an integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Need<'a> {
+    pub area: Area,
+    /// What it does: an integration's action (`("tdarr", "pause")`) or Singularr's own change
+    /// (`("singularr", "flows")`). `None`: a read of the area.
+    pub does: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> Need<'a> {
+    /// A read of an area: a key that holds the area, whole or narrowed.
+    pub const fn read(area: Area) -> Need<'static> {
+        Need { area, does: None }
+    }
+
+    /// Singularr's own change in an area: `Need::change(Area::Processing, "flows")`.
+    pub const fn change(area: Area, change: &'a str) -> Need<'a> {
+        Need {
+            area,
+            does: Some((SINGULARR, change)),
+        }
+    }
+
+    /// An action of an integration: `Need::act(Area::Processing, "tdarr", "pause")`.
+    pub const fn act(area: Area, integration: &'a str, action: &'a str) -> Need<'a> {
+        Need {
+            area,
+            does: Some((integration, action)),
+        }
+    }
+}
+
+/// What a key can be granted in one area, for the API page and for the check of a new key:
+/// Singularr's own changes and the actions of each integration in the area.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct GrantableArea {
+    pub area: Area,
+    /// `Processing`.
+    pub label: String,
+    /// What the area holds, in a few words.
+    pub detail: String,
+    /// What a grant of it can be narrowed to: Singularr (`singularr`) and each integration with
+    /// an action in the area.
+    pub integrations: Vec<GrantableIntegration>,
+}
+
+/// One integration's actions in an area, or Singularr's own changes (`singularr`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct GrantableIntegration {
+    /// `tdarr`, or `singularr`.
+    pub id: String,
+    pub name: String,
+    pub actions: Vec<GrantableAction>,
+}
+
+/// One action a grant can be narrowed to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct GrantableAction {
+    /// `pause`.
+    pub id: String,
+    /// `Pause and resume nodes`.
+    pub label: String,
+}
+
+/// The answer of `GET /api/v1/keys/grants`: every area a key can be granted, with what a grant of
+/// it can be narrowed to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Grantable {
+    pub areas: Vec<GrantableArea>,
+}
+
+/// Why grants cannot be given to a key, in one sentence for a 400: an action that is not one of
+/// what its area offers.
+pub fn check_grants(grants: &[Grant], grantable: &[GrantableArea]) -> Result<(), String> {
+    for g in grants {
+        let Some(actions) = &g.actions else {
+            continue;
+        };
+        if g.area == Area::All {
+            return Err("`all` is every area and takes no `actions`.".to_string());
+        }
+        let area = grantable.iter().find(|a| a.area == g.area);
+        for (id, listed) in actions {
+            let id = id.trim();
+            let Some(integration) = area.and_then(|a| a.integrations.iter().find(|i| i.id == id))
+            else {
+                return Err(format!("`{id}` has no action in `{}`.", g.area.as_str()));
+            };
+            if let Some(unknown) = listed
+                .iter()
+                .map(|a| a.trim())
+                .find(|a| !integration.actions.iter().any(|x| x.id == *a))
+            {
+                return Err(format!(
+                    "`{unknown}` is not an action of `{id}` in `{}`.",
+                    g.area.as_str()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One journal entry. Every change Singularr sees or makes is one of these.
@@ -137,7 +368,7 @@ pub struct Event {
     /// `title`, `copy`, `download`, `engine`, `policy`, `key`, `request`, `album` or `tape`.
     pub subject_type: String,
     pub subject_id: String,
-    /// Who did it: `sync:radarr`, `policy`, `user:<email>`, `key:<name>`.
+    /// Who did it: `sync:radarr`, `policy`, `user:<email>`, `key:<id>:<name>`.
     pub actor: String,
     /// The event that led to this one, when there is one.
     pub cause: Option<i64>,
@@ -175,17 +406,28 @@ pub struct ApiKeyInfo {
     pub name: String,
     /// The first characters of the key, enough to tell keys apart. Never the secret.
     pub prefix: String,
-    pub scopes: Vec<Scope>,
+    /// What it may do beyond reading. Empty: it reads.
+    pub grants: Vec<Grant>,
+    /// False for a key made before grants without `read`: it is refused every route.
+    pub reads: bool,
+    /// False when the stored grants do not read as grants (an area of a later version, a hand
+    /// edit, `all` with actions): the key is refused every route; the owner revokes it.
+    pub grants_valid: bool,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// A key to make. It reads; `grants` say what more it may do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewApiKey {
     pub name: String,
-    pub scopes: Vec<Scope>,
+    /// What it may do beyond reading: areas, whole or narrowed to listed actions. Left out or
+    /// empty: it reads.
+    #[serde(default)]
+    pub grants: Vec<Grant>,
 }
 
 /// The answer to creating a key. `secret` is shown this once and is not stored.
@@ -201,7 +443,8 @@ pub struct Whoami {
     /// `owner` or `key`.
     pub kind: String,
     pub name: String,
-    pub scopes: Vec<Scope>,
+    /// What the caller may do beyond reading. The owner holds `all`.
+    pub grants: Vec<Grant>,
 }
 
 /// One engine and how its last sync went.
@@ -264,9 +507,108 @@ mod tests {
     }
 
     #[test]
-    fn scopes_read_back() {
-        assert_eq!(Scope::parse(" Admin "), Some(Scope::Admin));
-        assert_eq!(Scope::parse("nope"), None);
-        assert_eq!(serde_json::to_string(&Scope::Read).unwrap(), "\"read\"");
+    fn areas_read_back() {
+        assert_eq!(Area::parse(" Processing "), Some(Area::Processing));
+        assert_eq!(Area::parse("all"), Some(Area::All));
+        assert_eq!(Area::parse("admin"), None);
+        assert_eq!(serde_json::to_string(&Area::Stats).unwrap(), "\"stats\"");
+    }
+
+    #[test]
+    fn a_grant_covers_its_area_whole_or_its_listed_actions() {
+        let pause = Need::act(Area::Processing, "tdarr", "pause");
+        let limits = Need::act(Area::Processing, "tdarr", "limits");
+        let flows = Need::change(Area::Processing, "flows");
+        let grab = Need::act(Area::Acquire, "radarr", "grab");
+        let whole = Grant::whole(Area::Processing);
+        assert!(whole.covers(&pause) && whole.covers(&flows) && !whole.covers(&grab));
+        assert!(whole.covers(&Need::read(Area::Processing)));
+        let narrowed = Grant::only(Area::Processing, &[("tdarr", &["pause"])]);
+        assert!(narrowed.covers(&pause));
+        assert!(!narrowed.covers(&limits) && !narrowed.covers(&flows));
+        // A narrowed area keeps its reads.
+        assert!(narrowed.covers(&Need::read(Area::Processing)));
+        assert!(!narrowed.covers(&Need::read(Area::Acquire)));
+        let own = Grant::only(Area::Settings, &[(SINGULARR, &["settings"])]);
+        assert!(own.covers(&SAVE_SETTINGS));
+        assert!(!own.covers(&Need::change(Area::Settings, "access")));
+        let all = Grant::whole(Area::All);
+        assert!(
+            [pause, limits, flows, grab, SAVE_SETTINGS]
+                .iter()
+                .all(|n| all.covers(n))
+        );
+        assert!(covers(
+            &[narrowed.clone(), Grant::whole(Area::Acquire)],
+            &grab
+        ));
+        assert!(!covers(&[], &Need::read(Area::Stats)));
+    }
+
+    #[test]
+    fn grants_are_stored_merged_and_sorted() {
+        let merged = normalized(vec![
+            Grant::only(Area::Settings, &[(SINGULARR, &["settings"])]),
+            Grant::only(Area::Processing, &[("tdarr", &["pause", " limits"])]),
+            Grant::only(Area::Processing, &[("tdarr", &["pause"]), ("hush", &[])]),
+            Grant::whole(Area::Library),
+            Grant::only(Area::Library, &[(SINGULARR, &["scans"])]),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                Grant::only(Area::Processing, &[("tdarr", &["limits", "pause"])]),
+                Grant::whole(Area::Library),
+                Grant::only(Area::Settings, &[(SINGULARR, &["settings"])]),
+            ]
+        );
+        assert_eq!(
+            normalized(vec![Grant::whole(Area::Stats), Grant::whole(Area::All)]),
+            vec![Grant::whole(Area::All)]
+        );
+        // The wire form: `actions` only when the grant is narrowed.
+        assert_eq!(
+            serde_json::to_value(&merged[1]).unwrap(),
+            serde_json::json!({"area": "library"})
+        );
+        let read: Grant =
+            serde_json::from_str(r#"{"area": "processing", "actions": {"tdarr": ["pause"]}}"#)
+                .unwrap();
+        assert!(read.covers(&Need::act(Area::Processing, "tdarr", "pause")));
+        assert!(serde_json::from_str::<Grant>(r#"{"area": "admin"}"#).is_err());
+        assert!(serde_json::from_str::<NewApiKey>(r#"{"name": "x", "scopes": ["read"]}"#).is_err());
+        let bare: NewApiKey = serde_json::from_str(r#"{"name": "x"}"#).unwrap();
+        assert!(bare.grants.is_empty());
+    }
+
+    #[test]
+    fn a_grant_names_only_what_the_area_offers() {
+        let offered = vec![GrantableArea {
+            area: Area::Processing,
+            label: "Processing".into(),
+            detail: String::new(),
+            integrations: vec![GrantableIntegration {
+                id: "tdarr".into(),
+                name: "Tdarr".into(),
+                actions: vec![GrantableAction {
+                    id: "pause".into(),
+                    label: "Pause and resume nodes".into(),
+                }],
+            }],
+        }];
+        let ok = [Grant::only(Area::Processing, &[("tdarr", &["pause"])])];
+        assert_eq!(check_grants(&ok, &offered), Ok(()));
+        assert_eq!(check_grants(&[Grant::whole(Area::Stats)], &offered), Ok(()));
+        for bad in [
+            Grant::only(Area::Processing, &[("tdarr", &["shutdown"])]),
+            Grant::only(Area::Processing, &[("radarr", &["grab"])]),
+            Grant::only(Area::Acquire, &[("tdarr", &["pause"])]),
+            Grant::only(Area::All, &[]),
+        ] {
+            assert!(
+                check_grants(std::slice::from_ref(&bad), &offered).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

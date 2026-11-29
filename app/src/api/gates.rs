@@ -1,0 +1,752 @@
+//! What a key needs for each route beyond reading: one table ([`GATES`]), one check after the
+//! read check ([`gate`]), and the same table in the OpenAPI document ([`annotate`]).
+//!
+//! Everything the owner can do in the interface a key can do through the API when the owner
+//! granted it (`core::model::Grant`): an area whole, or the area's reads and only the actions it
+//! lists. A caller may do a thing when it is the owner, or a key whose grants cover that thing
+//! (`Caller::may`). The integration's own access still decides an act: an action at `read` is sent
+//! by nobody, the owner neither.
+//!
+//! - A route that is not a plain read is in [`GATES`] with its area and what it does: a read of the
+//!   area (`Read`), Singularr's own change (`Change`, checked here whole), or an integration's
+//!   action (`Act`): the route names the integration (its path, its body, or what it reads: the
+//!   title's manager, the download's) and checks the integration and the action with
+//!   `Caller::may` where it checks the integration's access.
+//! - A route that reads with a POST is in [`PLAIN`]. The keys' routes are the owner's alone
+//!   ([`OWNER_ONLY`]): a key never makes, widens or revokes a key.
+//! - A key on any other route that is not a GET is refused: a route left out of the table is out of
+//!   every key's reach, and the test of the table names it.
+
+use super::state::AppState;
+use crate::core::auth::Caller;
+use crate::core::error::AppError;
+use crate::core::model::{
+    Area, GrantableAction, GrantableArea, GrantableIntegration, Need, SINGULARR,
+};
+use axum::extract::{MatchedPath, Request};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+/// What a route of [`GATES`] does in its area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Does {
+    /// A read a key needs the area for: an act's record, the interactive search, the play
+    /// statistics.
+    Read,
+    /// Singularr's own change in the area: one of [`CHANGES`]. [`gate`] checks it whole.
+    Change(&'static str),
+    /// An integration's actions: the route checks the integration it acts on and each action.
+    /// An empty list: the act's own action (the acts' routes).
+    Act(&'static [&'static str]),
+}
+
+/// One route that needs more than a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    /// `get`, `post`, `put`, `patch` or `delete`.
+    pub method: &'static str,
+    /// Under `/api/v1`, as the router names it: `/titles/{id}/grab`.
+    pub path: &'static str,
+    /// A key needs one of these. An act's routes: the act's own area.
+    pub areas: &'static [Area],
+    pub does: Does,
+}
+
+const fn gate_of(
+    method: &'static str,
+    path: &'static str,
+    area: &'static [Area],
+    does: Does,
+) -> Gate {
+    Gate {
+        method,
+        path,
+        areas: area,
+        does,
+    }
+}
+
+const ACQUIRE: &[Area] = &[Area::Acquire];
+const PROCESSING: &[Area] = &[Area::Processing];
+const LIBRARY: &[Area] = &[Area::Library];
+const SETTINGS: &[Area] = &[Area::Settings];
+const STATS: &[Area] = &[Area::Stats];
+/// An act's routes: the act is a manager's search, grab, import or removal (acquire), or any other
+/// act (processing).
+const ACTS: &[Area] = &[Area::Acquire, Area::Processing];
+
+/// Every route that is not a plain read, with its area and what it does.
+pub const GATES: &[Gate] = &[
+    // Acquire: the managers' interactive search and acts.
+    gate_of("get", "/titles/{id}/releases", ACQUIRE, Does::Read),
+    gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
+    gate_of(
+        "post",
+        "/titles/{id}/search",
+        ACQUIRE,
+        Does::Act(&["search"]),
+    ),
+    gate_of("post", "/search", ACQUIRE, Does::Act(&["search"])),
+    gate_of(
+        "post",
+        "/activity/queue/{id}/import",
+        ACQUIRE,
+        Does::Act(&["import"]),
+    ),
+    gate_of(
+        "delete",
+        "/activity/queue/{id}",
+        ACQUIRE,
+        Does::Act(&["remove"]),
+    ),
+    // The acts of the outbox: of the act's own area, integration and action.
+    gate_of("get", "/acts/{id}", ACTS, Does::Read),
+    gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
+    gate_of("post", "/acts/{id}/not-sent", ACTS, Does::Act(&[])),
+    gate_of("post", "/acts/{id}/done", ACTS, Does::Act(&[])),
+    // Processing: a send to a bridge (a run of the controller's worker needs `runs`).
+    gate_of("post", "/processing/runs", PROCESSING, Does::Act(&["send"])),
+    gate_of(
+        "post",
+        "/processing/runs/{id}/retry",
+        PROCESSING,
+        Does::Change("runs"),
+    ),
+    gate_of(
+        "post",
+        "/processing/runs/{id}/cancel",
+        PROCESSING,
+        Does::Change("runs"),
+    ),
+    gate_of(
+        "patch",
+        "/processing/queue",
+        PROCESSING,
+        Does::Change("queue"),
+    ),
+    // The worker's actions.
+    gate_of(
+        "post",
+        "/processing/workers/{service}/nodes/{node}/limits",
+        PROCESSING,
+        Does::Act(&["limits"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/workers/{service}/nodes/{node}/pause",
+        PROCESSING,
+        Does::Act(&["pause"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/workers/{service}/nodes/{node}/workers/{worker}/cancel",
+        PROCESSING,
+        Does::Act(&["cancel"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/workers/{service}/requeue",
+        PROCESSING,
+        Does::Act(&["requeue"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/workers/{service}/libraries/{library}/scan",
+        PROCESSING,
+        Does::Act(&["scan"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/workers/{service}/libraries/{library}/watch",
+        PROCESSING,
+        Does::Act(&["watch"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/workers/{service}/libraries/{library}/flow",
+        PROCESSING,
+        Does::Act(&["flow"]),
+    ),
+    // The processing controller's flows: saved in Singularr, written to Tdarr.
+    gate_of(
+        "put",
+        "/processing/flows/{key}",
+        PROCESSING,
+        Does::Change("flows"),
+    ),
+    gate_of(
+        "post",
+        "/processing/flows/import",
+        PROCESSING,
+        Does::Change("flows"),
+    ),
+    gate_of(
+        "delete",
+        "/processing/flows/{key}",
+        PROCESSING,
+        Does::Change("flows"),
+    ),
+    gate_of(
+        "post",
+        "/processing/flows/{key}/apply",
+        PROCESSING,
+        Does::Act(&["flow-write", "library-write"]),
+    ),
+    gate_of(
+        "post",
+        "/processing/flows/{key}/restore",
+        PROCESSING,
+        Does::Act(&[
+            "flow-write",
+            "library-write",
+            "flow-remove",
+            "library-remove",
+        ]),
+    ),
+    // The processing rules.
+    gate_of(
+        "post",
+        "/processing/rules",
+        PROCESSING,
+        Does::Change("rules"),
+    ),
+    gate_of(
+        "put",
+        "/processing/rules/{id}",
+        PROCESSING,
+        Does::Change("rules"),
+    ),
+    gate_of(
+        "delete",
+        "/processing/rules/{id}",
+        PROCESSING,
+        Does::Change("rules"),
+    ),
+    gate_of(
+        "post",
+        "/processing/rules/{id}/run",
+        PROCESSING,
+        Does::Act(&["send"]),
+    ),
+    // Library: the folder scans, the home movies, a job or an integration's read now.
+    gate_of("post", "/music/scan", LIBRARY, Does::Change("scans")),
+    gate_of("post", "/home-movies/scan", LIBRARY, Does::Change("scans")),
+    gate_of(
+        "patch",
+        "/home-movies/{id}",
+        LIBRARY,
+        Does::Change("home-movies"),
+    ),
+    gate_of("post", "/jobs/{id}/run", LIBRARY, Does::Change("jobs")),
+    gate_of(
+        "post",
+        "/integrations/{id}/sync",
+        LIBRARY,
+        Does::Change("jobs"),
+    ),
+    gate_of("post", "/guides/check", LIBRARY, Does::Change("jobs")),
+    // Settings.
+    gate_of("patch", "/settings", SETTINGS, Does::Change("settings")),
+    gate_of(
+        "patch",
+        "/integrations/{id}",
+        SETTINGS,
+        Does::Change("access"),
+    ),
+    gate_of("post", "/profiles", SETTINGS, Does::Change("profiles")),
+    gate_of("put", "/profiles/{id}", SETTINGS, Does::Change("profiles")),
+    gate_of(
+        "delete",
+        "/profiles/{id}",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
+    gate_of(
+        "post",
+        "/profiles/{id}/duplicate",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
+    gate_of("post", "/lists", SETTINGS, Does::Change("profiles")),
+    gate_of("put", "/lists/{id}", SETTINGS, Does::Change("profiles")),
+    gate_of("delete", "/lists/{id}", SETTINGS, Does::Change("profiles")),
+    gate_of(
+        "post",
+        "/advanced-rules",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
+    gate_of(
+        "put",
+        "/advanced-rules/{id}",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
+    gate_of(
+        "delete",
+        "/advanced-rules/{id}",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
+    gate_of("post", "/policy/import", SETTINGS, Does::Change("profiles")),
+    gate_of(
+        "post",
+        "/policy/versions/{version}/restore",
+        SETTINGS,
+        Does::Change("profiles"),
+    ),
+    gate_of("put", "/naming/{kind}", SETTINGS, Does::Change("naming")),
+    gate_of(
+        "post",
+        "/notifications/channels",
+        SETTINGS,
+        Does::Change("notifications"),
+    ),
+    gate_of(
+        "patch",
+        "/notifications/channels/{id}",
+        SETTINGS,
+        Does::Change("notifications"),
+    ),
+    gate_of(
+        "delete",
+        "/notifications/channels/{id}",
+        SETTINGS,
+        Does::Change("notifications"),
+    ),
+    gate_of(
+        "post",
+        "/notifications/channels/{id}/test",
+        SETTINGS,
+        Does::Change("notifications"),
+    ),
+    gate_of(
+        "post",
+        "/notifications/test",
+        SETTINGS,
+        Does::Change("notifications"),
+    ),
+    // Play statistics.
+    gate_of("get", "/stats/overview", STATS, Does::Read),
+    gate_of("get", "/stats/plays", STATS, Does::Read),
+    gate_of("get", "/stats/people", STATS, Does::Read),
+    gate_of("get", "/stats/people/{id}", STATS, Does::Read),
+    gate_of("get", "/stats/libraries", STATS, Does::Read),
+    gate_of("get", "/stats/players", STATS, Does::Read),
+    gate_of("get", "/stats/graphs", STATS, Does::Read),
+    gate_of("get", "/stats/options", STATS, Does::Read),
+];
+
+/// The routes that read with a POST: every key may call them.
+pub const PLAIN: &[(&str, &str)] = &[
+    ("post", "/releases/parse"),
+    ("post", "/releases/score"),
+    ("post", "/releases/shadow/parse"),
+    ("post", "/policy/simulate"),
+    ("post", "/profiles/preview"),
+    ("post", "/naming/preview"),
+    ("post", "/processing/rules/preview"),
+    ("post", "/processing/plans"),
+    ("post", "/integrations/{id}/test"),
+];
+
+/// The routes that are the owner's alone, whatever a key's grants: the keys. Who the owners are is
+/// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
+pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("get", "/keys"),
+    ("post", "/keys"),
+    ("get", "/keys/grants"),
+    ("delete", "/keys/{id}"),
+];
+
+/// Singularr's own changes, area by area, that a grant can be narrowed to (`singularr: [...]`).
+pub const CHANGES: &[(Area, &str, &str)] = &[
+    (Area::Processing, "flows", "Change processing flows"),
+    (Area::Processing, "rules", "Change processing rules"),
+    (Area::Processing, "runs", "Start, retry and cancel runs"),
+    (Area::Processing, "queue", "Change the queue"),
+    (Area::Library, "scans", "Scan folders"),
+    (Area::Library, "home-movies", "Annotate home movies"),
+    (Area::Library, "jobs", "Run jobs"),
+    (Area::Settings, "settings", "Change settings"),
+    (Area::Settings, "access", "Change integration access"),
+    (Area::Settings, "profiles", "Change quality profiles"),
+    (Area::Settings, "naming", "Change naming"),
+    (Area::Settings, "notifications", "Change notifications"),
+];
+
+/// The areas as the API page names them, with what each holds.
+const AREAS: &[(Area, &str, &str)] = &[
+    (Area::Acquire, "Acquire", "Search, grab, import and remove"),
+    (
+        Area::Processing,
+        "Processing",
+        "Send, worker actions, flows, runs and the queue",
+    ),
+    (
+        Area::Library,
+        "Library",
+        "Folder scans, home movies and jobs",
+    ),
+    (
+        Area::Settings,
+        "Settings",
+        "Settings, integration access, profiles, naming and notifications",
+    ),
+    (Area::Stats, "Statistics", "Play statistics"),
+];
+
+pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
+
+/// The area of an integration's action: a manager's search, grab, import or removal is acquire's.
+fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
+    if state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action) {
+        Area::Acquire
+    } else {
+        Area::Processing
+    }
+}
+
+/// What a key can be granted here, area by area: Singularr's own changes and the actions of each
+/// configured integration in the area.
+pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
+    AREAS
+        .iter()
+        .map(|(area, label, detail)| {
+            let mut integrations = Vec::new();
+            let own: Vec<GrantableAction> = CHANGES
+                .iter()
+                .filter(|(a, _, _)| a == area)
+                .map(|(_, id, label)| GrantableAction {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                })
+                .collect();
+            if !own.is_empty() {
+                integrations.push(GrantableIntegration {
+                    id: SINGULARR.to_string(),
+                    name: "Singularr".to_string(),
+                    actions: own,
+                });
+            }
+            for i in &state.config.integrations {
+                let access = state.engines.access.of(&i.id);
+                let actions: Vec<GrantableAction> = access
+                    .actions
+                    .iter()
+                    .filter(|a| area_of_action(state, &i.id, a.id) == *area)
+                    .map(|a| GrantableAction {
+                        id: a.id.to_string(),
+                        label: a.label.to_string(),
+                    })
+                    .collect();
+                if !actions.is_empty() {
+                    integrations.push(GrantableIntegration {
+                        id: i.id.clone(),
+                        name: i.name.clone(),
+                        actions,
+                    });
+                }
+            }
+            GrantableArea {
+                area: *area,
+                label: label.to_string(),
+                detail: detail.to_string(),
+                integrations,
+            }
+        })
+        .collect()
+}
+
+/// The gate of a route, by its method and its path under `/api/v1`.
+pub fn gate_for(method: &str, path: &str) -> Option<&'static Gate> {
+    GATES.iter().find(|g| g.method == method && g.path == path)
+}
+
+/// Whether a caller may call a route, before its handler runs. `path` is the router's (under
+/// `/api/v1`); `None` when the request names no route: the fallback answers a read, and a key's
+/// change is refused (a route the check cannot name is never open to a key).
+pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), AppError> {
+    let method = if method == "head" { "get" } else { method };
+    let Some(path) = path else {
+        return match caller {
+            Caller::Key { .. } if method != "get" => Err(AppError::Forbidden(
+                "No key may call a route the check cannot name.".to_string(),
+            )),
+            _ => Ok(()),
+        };
+    };
+    if let Some(g) = gate_for(method, path) {
+        if !g.areas.iter().any(|a| caller.allows(Need::read(*a))) {
+            let names: Vec<String> = g
+                .areas
+                .iter()
+                .map(|a| format!("`{}`", a.as_str()))
+                .collect();
+            return Err(AppError::Forbidden(format!(
+                "This key has no {} grant.",
+                names.join(" or ")
+            )));
+        }
+        if let Does::Change(change) = g.does {
+            caller.may(Need::change(g.areas[0], change))?;
+        }
+        return Ok(());
+    }
+    if OWNER_ONLY.contains(&(method, path)) {
+        return caller.owner_only("API keys");
+    }
+    if method == "get" || PLAIN.contains(&(method, path)) {
+        return Ok(());
+    }
+    match caller {
+        Caller::Key { .. } => Err(AppError::Forbidden(format!(
+            "No key may call {} {path}.",
+            method.to_ascii_uppercase()
+        ))),
+        Caller::Owner { .. } => Ok(()),
+    }
+}
+
+/// The table's check for every route, after the read check left the caller in the request. A
+/// request without a caller goes on: its handler answers 401.
+pub async fn gate(req: Request, next: Next) -> Response {
+    if let Some(caller) = req.extensions().get::<Caller>() {
+        let method = req.method().as_str().to_ascii_lowercase();
+        let path = req
+            .extensions()
+            .get::<MatchedPath>()
+            .map(|m| m.as_str().strip_prefix("/api/v1").unwrap_or(m.as_str()));
+        if let Err(e) = decide(caller, &method, path) {
+            return e.into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// The grant a route needs, in a line of its OpenAPI description.
+pub fn grant_line(method: &str, path: &str) -> String {
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    if path == "/health" {
+        return "**Grant:** none; no sign-in.".to_string();
+    }
+    if OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. A key never makes, widens or revokes a key."
+            .to_string();
+    }
+    let Some(g) = gate_for(method, path) else {
+        return "**Grant:** none. The owner and every key may call it.".to_string();
+    };
+    let area = g.areas[0].as_str();
+    match g.does {
+        Does::Read if g.areas == ACTS => "**Grant:** the act's area: `acquire` for a manager's \
+            search, grab, import or removal, else `processing`; whole or narrowed."
+            .to_string(),
+        Does::Read => format!("**Grant:** `{area}`, whole or narrowed."),
+        Does::Change(change) => {
+            format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: {change}`.")
+        }
+        Does::Act([]) => "**Grant:** the act's area (`acquire` for a manager's search, grab, \
+            import or removal, else `processing`), or that area narrowed to the act's own \
+            integration and action."
+            .to_string(),
+        Does::Act(actions) => {
+            let listed: Vec<String> = actions.iter().map(|a| format!("`{a}`")).collect();
+            let mut line = format!(
+                "**Grant:** `{area}`, or `{area}` narrowed to the integration's {}.",
+                listed.join(" and ")
+            );
+            if path == "/processing/runs" {
+                line.push_str(&format!(
+                    " A run of the processing controller's worker: `{area}`, or `{area}` \
+                     narrowed to `{SINGULARR}: runs`."
+                ));
+            }
+            line
+        }
+    }
+}
+
+/// Every operation of the document gets the line of its grant at the end of its description.
+pub fn annotate(doc: &mut utoipa::openapi::OpenApi) {
+    for (path, item) in doc.paths.paths.iter_mut() {
+        for (method, op) in [
+            ("get", item.get.as_mut()),
+            ("post", item.post.as_mut()),
+            ("put", item.put.as_mut()),
+            ("patch", item.patch.as_mut()),
+            ("delete", item.delete.as_mut()),
+        ] {
+            let Some(op) = op else {
+                continue;
+            };
+            let line = grant_line(method, path);
+            op.description = Some(
+                match op.description.take().filter(|d| !d.trim().is_empty()) {
+                    Some(text) => format!("{text}\n\n{line}"),
+                    None => line,
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::Grant;
+
+    fn key(grants: Vec<Grant>) -> Caller {
+        Caller::Key {
+            id: 7,
+            name: "program".into(),
+            grants,
+        }
+    }
+
+    /// Each route of the table once; each change one of Singularr's own in the route's area; each
+    /// action of an act a word an action id can be.
+    #[test]
+    fn the_table_names_each_route_once_and_only_known_changes() {
+        let mut seen = std::collections::BTreeSet::new();
+        for g in GATES {
+            assert!(
+                seen.insert((g.method, g.path)),
+                "{} {} twice",
+                g.method,
+                g.path
+            );
+            assert!(
+                !g.areas.is_empty() && !g.areas.contains(&Area::All),
+                "{g:?}"
+            );
+            match g.does {
+                Does::Change(change) => assert!(
+                    CHANGES
+                        .iter()
+                        .any(|(a, id, _)| *a == g.areas[0] && *id == change),
+                    "{} {}: `{change}` is not a change of {:?}",
+                    g.method,
+                    g.path,
+                    g.areas[0]
+                ),
+                Does::Act(actions) => {
+                    for a in actions {
+                        assert!(
+                            a.chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                            "{a}"
+                        );
+                    }
+                }
+                Does::Read => {}
+            }
+            assert!(
+                !PLAIN.contains(&(g.method, g.path)),
+                "{} {}",
+                g.method,
+                g.path
+            );
+            assert!(
+                !OWNER_ONLY.contains(&(g.method, g.path)),
+                "{} {}",
+                g.method,
+                g.path
+            );
+        }
+        for (area, id, label) in CHANGES {
+            assert!(Area::EACH.contains(area) && !id.is_empty() && !label.is_empty());
+        }
+        // Every area a route needs has its name on the API page.
+        for area in Area::EACH {
+            assert!(AREAS.iter().any(|(a, _, _)| *a == area), "{area:?}");
+        }
+    }
+
+    /// The owner passes every route; a key passes a route its grants cover and no other; no key
+    /// passes the keys' routes; a key on a route the table does not know is refused unless the
+    /// route reads.
+    #[test]
+    fn the_check_lets_the_owner_and_the_granted_keys_through() {
+        let owner = Caller::Owner {
+            email: "owner@example.com".into(),
+        };
+        let reader = key(Vec::new());
+        let everything = key(vec![Grant::whole(Area::All)]);
+        for g in GATES {
+            assert!(decide(&owner, g.method, Some(g.path)).is_ok());
+            assert!(decide(&everything, g.method, Some(g.path)).is_ok());
+            assert!(
+                matches!(
+                    decide(&reader, g.method, Some(g.path)),
+                    Err(AppError::Forbidden(_))
+                ),
+                "{} {}",
+                g.method,
+                g.path
+            );
+            let granted = key(vec![Grant::whole(g.areas[0])]);
+            assert!(decide(&granted, g.method, Some(g.path)).is_ok());
+            // Every other area whole, this one not: refused.
+            let others: Vec<Grant> = Area::EACH
+                .into_iter()
+                .filter(|a| !g.areas.contains(a))
+                .map(Grant::whole)
+                .collect();
+            assert!(
+                decide(&key(others), g.method, Some(g.path)).is_err(),
+                "{} {}",
+                g.method,
+                g.path
+            );
+            // The area narrowed to one of Singularr's other changes: a change is refused, the
+            // rest goes on to the route's own check.
+            let narrowed = key(vec![Grant::only(g.areas[0], &[(SINGULARR, &["other"])])]);
+            assert_eq!(
+                decide(&narrowed, g.method, Some(g.path)).is_ok(),
+                !matches!(g.does, Does::Change(_)),
+                "{} {}",
+                g.method,
+                g.path
+            );
+        }
+        for (method, path) in OWNER_ONLY {
+            assert!(decide(&owner, method, Some(path)).is_ok());
+            assert!(decide(&everything, method, Some(path)).is_err(), "{path}");
+        }
+        for (method, path) in PLAIN {
+            assert!(decide(&reader, method, Some(path)).is_ok(), "{path}");
+        }
+        assert!(decide(&reader, "get", Some("/titles")).is_ok());
+        assert!(decide(&reader, "head", Some("/titles")).is_ok());
+        assert!(decide(&reader, "post", Some("/no-such-route")).is_err());
+        assert!(decide(&everything, "post", Some("/no-such-route")).is_err());
+        // No route named: the fallback answers a read; a key's change is refused, the owner's not.
+        assert!(decide(&reader, "get", None).is_ok(), "the fallback answers");
+        assert!(decide(&everything, "post", None).is_err());
+        assert!(decide(&owner, "post", None).is_ok());
+    }
+
+    /// The lines of the document: one per kind of gate.
+    #[test]
+    fn each_kind_of_route_has_its_grant_line() {
+        assert!(grant_line("get", "/api/v1/titles").contains("every key"));
+        assert!(grant_line("get", "/api/v1/health").contains("no sign-in"));
+        assert!(grant_line("post", "/api/v1/keys").contains("owner's alone"));
+        assert!(grant_line("get", "/api/v1/stats/plays").contains("`stats`"));
+        assert!(
+            grant_line("patch", "/api/v1/settings").contains("`singularr: settings`"),
+            "{}",
+            grant_line("patch", "/api/v1/settings")
+        );
+        assert!(
+            grant_line(
+                "post",
+                "/api/v1/processing/workers/{service}/nodes/{node}/pause"
+            )
+            .contains("`pause`")
+        );
+        assert!(grant_line("post", "/api/v1/acts/{id}/cancel").contains("act's own"));
+        assert!(grant_line("post", "/api/v1/processing/runs").contains("`singularr: runs`"));
+    }
+}

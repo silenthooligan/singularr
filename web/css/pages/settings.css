@@ -136,6 +136,18 @@
   .st-scope span { display: grid; }
   .st-scope small { color: var(--text-2); font-size: var(--fs-sm); }
   .st-newkey { font-size: var(--fs-base); white-space: pre-wrap; word-break: break-all; }
+  /* A key's grants: an area per row; one that is on shows All actions or the actions picked, by integration. */
+  .st-grants { margin-block-start: 6px; }
+  .st-grant { display: grid; gap: 8px; }
+  .st-grant[data-off] { opacity: .5; }
+  .st-grant-more { display: grid; gap: 10px; padding-inline-start: 34px; }
+  .st-grant-more .mq-seg { justify-self: start; }
+  .st-grant-actions { display: grid; gap: 10px; }
+  .st-grant-int { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 4px 14px; margin: 0; padding: 0; border: 0; }
+  .st-grant-int legend { grid-column: 1 / -1; padding: 0; margin-block-end: 4px; color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }
+  .st-grant-act { display: flex; align-items: flex-start; gap: 8px; font-size: var(--fs-md); cursor: pointer; }
+  .st-grant-act .mq-check { margin-block-start: 2px; flex: none; }
+  @media (max-width: 560px) { .st-grant-more { padding-inline-start: 0; } .st-grant-int { grid-template-columns: minmax(0, 1fr); } }
 
   /* the add catalogs */
   .st-catalog { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 24px; margin-block-start: 12px; }

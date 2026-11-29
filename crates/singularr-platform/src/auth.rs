@@ -1,18 +1,20 @@
 //! Who is calling, and what they may do.
 //!
-//! Two kinds of caller exist in stage 1:
+//! Two kinds of caller exist:
 //!
 //! - The owner: a browser session through the edge. An authenticating proxy puts the
 //!   signed-in address in `X-Auth-Request-Email`; `identity::strip_untrusted_identity` has
 //!   already removed that header from every request that did not come from the edge, so a
 //!   header that is still there can be trusted. The address must be listed in
-//!   `SINGULARR_OWNER_EMAILS`. The owner holds every scope.
-//! - A machine: `Authorization: Bearer mq_<key>`. Keys are stored as a SHA-256 hash and
-//!   compared in constant time. A key holds the scopes it was created with.
+//!   `SINGULARR_OWNER_EMAILS`. The owner may do everything.
+//! - A program: `Authorization: Bearer mq_<key>`. Keys are stored as a SHA-256 hash and
+//!   compared in constant time. A key reads; its grants, chosen when the owner made it, say
+//!   what more it may do ([`Caller::may`]). A key never makes, widens or revokes a key
+//!   ([`Caller::owner_only`]).
 
 use super::error::AppError;
 use super::identity::{Allowlist, IDENTITY_HEADERS};
-use super::model::{Scope, Whoami};
+use super::model::{Area, Grant, GrantableArea, Need, Whoami, check_grants, covers, normalized};
 use super::store;
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
@@ -33,7 +35,8 @@ pub enum Caller {
     Key {
         id: i64,
         name: String,
-        scopes: Vec<Scope>,
+        /// What it may do beyond reading, as stored (normalized).
+        grants: Vec<Grant>,
     },
 }
 
@@ -52,30 +55,50 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 }
 
 impl Caller {
-    /// The owner may do everything. A key may do what its scopes say; `admin` includes all.
-    pub fn has(&self, scope: Scope) -> bool {
+    /// The one check: a caller may do a thing when it is the owner, or a key whose grants cover
+    /// it. The integration's own access still decides an act: that is the act's own check.
+    pub fn allows(&self, need: Need) -> bool {
         match self {
             Caller::Owner { .. } => true,
-            Caller::Key { scopes, .. } => scopes.contains(&scope) || scopes.contains(&Scope::Admin),
+            Caller::Key { grants, .. } => covers(grants, &need),
         }
     }
 
-    pub fn require(&self, scope: Scope) -> Result<(), AppError> {
-        if self.has(scope) {
-            Ok(())
-        } else {
-            Err(AppError::Forbidden(format!(
-                "This key lacks the `{}` scope.",
-                scope.as_str()
-            )))
+    /// [`Caller::allows`] as an answer: 403 `singularr.forbidden` naming the grant it lacks.
+    pub fn may(&self, need: Need) -> Result<(), AppError> {
+        if self.allows(need) {
+            return Ok(());
+        }
+        let area = need.area.as_str();
+        let holds = match self {
+            Caller::Key { grants, .. } => covers(grants, &Need::read(need.area)),
+            Caller::Owner { .. } => true,
+        };
+        Err(AppError::Forbidden(match need.does {
+            Some((integration, action)) if holds => {
+                format!("This key's `{area}` grant does not cover `{integration}: {action}`.")
+            }
+            _ => format!("This key has no `{area}` grant."),
+        }))
+    }
+
+    /// What is the owner's alone: the keys (a key never makes, widens or revokes a key) and who
+    /// the owners are. 403 for every key, whatever its grants.
+    pub fn owner_only(&self, what: &str) -> Result<(), AppError> {
+        match self {
+            Caller::Owner { .. } => Ok(()),
+            Caller::Key { .. } => Err(AppError::Forbidden(format!(
+                "{what} are the owner's alone: a key never makes, widens or revokes a key."
+            ))),
         }
     }
 
-    /// The journal's `actor` for something this caller did.
+    /// The journal's `actor` for something this caller did: `user:<address>`, or
+    /// `key:<id>:<name>`.
     pub fn actor(&self) -> String {
         match self {
             Caller::Owner { email } => format!("user:{email}"),
-            Caller::Key { name, .. } => format!("key:{name}"),
+            Caller::Key { id, name, .. } => format!("key:{id}:{name}"),
         }
     }
 
@@ -84,14 +107,69 @@ impl Caller {
             Caller::Owner { email } => Whoami {
                 kind: "owner".to_string(),
                 name: email.clone(),
-                scopes: Scope::ALL.to_vec(),
+                grants: vec![Grant::whole(Area::All)],
             },
-            Caller::Key { name, scopes, .. } => Whoami {
+            Caller::Key { name, grants, .. } => Whoami {
                 kind: "key".to_string(),
                 name: name.clone(),
-                scopes: scopes.clone(),
+                grants: grants.clone(),
             },
         }
+    }
+}
+
+/// The key and the name an actor of [`Caller::actor`] names: `key:12:Home Assistant` is key 12,
+/// `Home Assistant`. An actor of a key made before keys carried their id (`key:<name>`) names
+/// the name alone.
+pub fn key_of_actor(actor: &str) -> Option<(Option<i64>, &str)> {
+    let rest = actor.strip_prefix("key:")?;
+    match rest.split_once(':') {
+        Some((id, name)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((id.parse().ok(), name))
+        }
+        _ => Some((None, rest)),
+    }
+}
+
+/// Public audit identities for a delegated reader. Stored records keep their original actor.
+pub fn visible_actor<'a>(caller: &Caller, actor: &'a str) -> &'a str {
+    if let Caller::Key { id, .. } = caller {
+        if actor.starts_with("user:") && !caller.allows(Need::read(Area::Settings)) {
+            return "user:Owner";
+        }
+        if key_of_actor(actor).is_some_and(|(other, _)| other != Some(*id)) {
+            return "key:API key";
+        }
+    }
+    actor
+}
+
+tokio::task_local! {
+    pub(crate) static RESPONSE_CALLER: Caller;
+}
+
+/// Used only on public response fields containing an audit principal. Task scoping isolates
+/// concurrent requests and leaves stored records and asynchronous jobs untouched.
+pub fn response_actor(value: &str) -> &str {
+    RESPONSE_CALLER
+        .try_with(|caller| visible_actor(caller, value))
+        .unwrap_or(value)
+}
+
+pub fn serialize_actor<S: serde::Serializer>(
+    value: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(response_actor(value))
+}
+
+pub fn serialize_optional_actor<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(actor) => serialize_actor(actor, serializer),
+        None => serializer.serialize_none(),
     }
 }
 
@@ -200,6 +278,16 @@ pub async fn identify(
             if !matches || row.revoked_at.is_some() {
                 return Err(AppError::Unauthorized);
             }
+            // A key made before grants without `read` was refused every route: it still is.
+            if !row.reads() {
+                return Err(AppError::Forbidden("This key cannot read.".to_string()));
+            }
+            // Grants that do not read (a later version's area, a hand edit) give nothing.
+            let Some(grants) = row.grants() else {
+                return Err(AppError::Forbidden(
+                    "This key's grants cannot be read.".to_string(),
+                ));
+            };
             if let Err(e) = store::touch_api_key(pool, row.id).await {
                 tracing::warn!(
                     target: "singularr::core::auth",
@@ -210,33 +298,31 @@ pub async fn identify(
             Ok(Caller::Key {
                 id: row.id,
                 name: row.name.clone(),
-                scopes: row.scopes(),
+                grants,
             })
         }
     }
 }
 
-/// Create a key. The secret is returned once and only its hash is stored.
+/// Create a key: the owner's alone. It reads, and may do what its grants cover: each grant is
+/// held to what `grantable` offers in its area. The secret is returned once and only its hash is
+/// stored.
 pub async fn create_key(
     pool: &PgPool,
     journal: &super::journal::Journal,
     caller: &Caller,
     new: &super::model::NewApiKey,
+    grantable: &[GrantableArea],
 ) -> Result<super::model::CreatedApiKey, AppError> {
+    caller.owner_only("API keys")?;
     let name = new.name.trim();
     if name.is_empty() || name.len() > 80 {
         return Err(AppError::bad_request(
             "`name` is required, at most 80 characters.",
         ));
     }
-    let mut scopes = new.scopes.clone();
-    scopes.sort();
-    scopes.dedup();
-    if scopes.is_empty() {
-        return Err(AppError::bad_request(
-            "`scopes` needs one of read, library, acquire, settings, admin.",
-        ));
-    }
+    check_grants(&new.grants, grantable).map_err(AppError::BadRequest)?;
+    let grants = normalized(new.grants.clone());
     let minted = mint_key();
     let mut tx = journal.begin(pool).await?;
     let row = store::insert_api_key(
@@ -244,7 +330,7 @@ pub async fn create_key(
         name,
         &minted.prefix,
         &minted.sha256,
-        &scopes,
+        &grants,
         &caller.actor(),
     )
     .await?;
@@ -253,7 +339,7 @@ pub async fn create_key(
         "key",
         row.id,
         &caller.actor(),
-        serde_json::json!({ "name": row.name, "prefix": row.prefix, "scopes": row.scopes }),
+        serde_json::json!({ "name": row.name, "prefix": row.prefix, "grants": grants }),
     ))
     .await?;
     tx.commit().await?;
@@ -263,13 +349,14 @@ pub async fn create_key(
     })
 }
 
-/// Revoke a key. It stops working at once and stays listed as revoked.
+/// Revoke a key: the owner's alone. It stops working at once and stays listed as revoked.
 pub async fn revoke_key(
     pool: &PgPool,
     journal: &super::journal::Journal,
     caller: &Caller,
     id: i64,
 ) -> Result<super::model::ApiKeyInfo, AppError> {
+    caller.owner_only("API keys")?;
     let mut tx = journal.begin(pool).await?;
     let row = store::revoke_api_key(tx.conn(), id)
         .await?
@@ -388,26 +475,54 @@ mod tests {
     }
 
     #[test]
-    fn scopes_gate_what_a_key_may_do() {
+    fn grants_gate_what_a_key_may_do() {
         let reader = Caller::Key {
             id: 1,
             name: "reader".into(),
-            scopes: vec![Scope::Read],
+            grants: Vec::new(),
         };
-        assert!(reader.has(Scope::Read));
-        assert!(!reader.has(Scope::Admin));
-        assert!(reader.require(Scope::Settings).is_err());
-        let admin = Caller::Key {
+        let pause = Need::act(Area::Processing, "tdarr", "pause");
+        assert!(!reader.allows(Need::read(Area::Stats)));
+        let refused = reader.may(pause).unwrap_err().to_string();
+        assert!(refused.contains("no `processing` grant"), "{refused}");
+        let pauser = Caller::Key {
             id: 2,
-            name: "admin".into(),
-            scopes: vec![Scope::Admin],
+            name: "Home Assistant".into(),
+            grants: vec![Grant::only(Area::Processing, &[("tdarr", &["pause"])])],
         };
-        assert!(admin.has(Scope::Read) && admin.has(Scope::Acquire));
+        assert!(pauser.may(pause).is_ok());
+        let refused = pauser
+            .may(Need::act(Area::Processing, "tdarr", "limits"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("does not cover `tdarr: limits`"),
+            "{refused}"
+        );
+        let everything = Caller::Key {
+            id: 3,
+            name: "everything".into(),
+            grants: vec![Grant::whole(Area::All)],
+        };
+        assert!(everything.may(pause).is_ok());
+        // No grant makes a key the owner of the keys.
+        assert!(matches!(
+            everything.owner_only("API keys"),
+            Err(AppError::Forbidden(_))
+        ));
         let owner = Caller::Owner {
             email: "owner@example.com".into(),
         };
-        assert!(Scope::ALL.into_iter().all(|s| owner.has(s)));
+        assert!(owner.may(pause).is_ok() && owner.owner_only("API keys").is_ok());
+        assert_eq!(owner.whoami().grants, vec![Grant::whole(Area::All)]);
         assert_eq!(owner.actor(), "user:owner@example.com");
-        assert_eq!(reader.actor(), "key:reader");
+        assert_eq!(pauser.actor(), "key:2:Home Assistant");
+        assert_eq!(
+            key_of_actor(&pauser.actor()),
+            Some((Some(2), "Home Assistant"))
+        );
+        assert_eq!(key_of_actor("key:dashboard"), Some((None, "dashboard")));
+        assert_eq!(key_of_actor("key:12:a:b"), Some((Some(12), "a:b")));
+        assert_eq!(key_of_actor("user:owner@example.com"), None);
     }
 }
