@@ -1,10 +1,52 @@
-//! Cached native Seerr ratings. Cards read a bulk database projection. Opening a title can
-//! refresh that one title; a discover sync also warms a bounded number of due titles.
+//! On-demand and scheduled reads share the last good publisher scores and per-title claim.
+use super::store;
 use crate::catalog::model::TitleKind;
-use crate::engines::RequestSite;
-use chrono::{DateTime, Utc};
-use sqlx::{PgPool, types::Json};
+use crate::core::error::{AppError, AppResult};
+use crate::core::outbound::OutboundError;
+use crate::engines::{EngineError, RequestSite};
+use sqlx::PgPool;
 use std::time::Duration;
+
+pub const BATCH_INTERVAL: Duration = Duration::from_secs(120);
+const BATCH_SIZE: i64 = 12;
+
+enum Outcome {
+    Skipped,
+    Scored,
+    NoScores,
+    Failed,
+    Paused,
+}
+
+async fn fetch(
+    pool: &PgPool,
+    site: &dyn RequestSite,
+    kind: TitleKind,
+    tmdb: i64,
+) -> Result<Outcome, sqlx::Error> {
+    if !site.supports_ratings() || tmdb <= 0 {
+        return Ok(Outcome::Skipped);
+    }
+    let Some(fence) = store::claim_rating(pool, site.id(), kind.as_str(), tmdb).await? else {
+        return Ok(Outcome::Skipped);
+    };
+    match tokio::time::timeout(Duration::from_secs(4), site.ratings(kind, tmdb)).await {
+        Ok(Ok(readings)) => {
+            store::record_ratings(pool, site.id(), kind.as_str(), tmdb, fence, &readings).await?;
+            Ok(if readings.is_empty() {
+                Outcome::NoScores
+            } else {
+                Outcome::Scored
+            })
+        }
+        Ok(Err(EngineError::RateLimited { seconds })) => {
+            store::block_rating_site(pool, site.id(), i64::from(seconds)).await?;
+            Ok(Outcome::Paused)
+        }
+        Ok(Err(EngineError::Outbound(OutboundError::CircuitOpen { .. }))) => Ok(Outcome::Paused),
+        _ => Ok(Outcome::Failed),
+    }
+}
 
 pub async fn refresh(
     pool: &PgPool,
@@ -12,56 +54,55 @@ pub async fn refresh(
     kind: TitleKind,
     tmdb: i64,
 ) -> Result<(), sqlx::Error> {
-    if !site.supports_ratings() || tmdb <= 0 {
-        return Ok(());
-    }
-    let fence: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "INSERT INTO request_rating_sets (connector,kind,tmdb_id,retry_at)
-         VALUES ($1,$2,$3,now()+interval '5 minutes')
-         ON CONFLICT (kind,tmdb_id,connector) DO UPDATE SET retry_at=EXCLUDED.retry_at
-         WHERE request_rating_sets.retry_at <= now() RETURNING retry_at",
-    )
-    .bind(site.id())
-    .bind(kind.as_str())
-    .bind(tmdb)
-    .fetch_optional(pool)
-    .await?;
-    let Some(fence) = fence else {
-        return Ok(());
-    };
-    if let Ok(Ok(readings)) =
-        tokio::time::timeout(Duration::from_secs(3), site.ratings(kind, tmdb)).await
-    {
-        sqlx::query("UPDATE request_rating_sets SET readings=$5, observed_at=now(), retry_at=now()+interval '1 day'
-                     WHERE connector=$1 AND kind=$2 AND tmdb_id=$3 AND retry_at=$4")
-            .bind(site.id()).bind(kind.as_str()).bind(tmdb).bind(fence).bind(Json(readings)).execute(pool).await?;
-    }
+    fetch(pool, site, kind, tmdb).await?;
     Ok(())
 }
 
-pub async fn warm_discover(pool: &PgPool, site: &dyn RequestSite) -> Result<(), sqlx::Error> {
+/// A scheduled batch uses one request at a time and caps the attempted titles even if a job
+/// is manually retriggered. A provider pause ends the batch without claiming later titles.
+pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
     if !site.supports_ratings() {
-        return Ok(());
+        return Ok("Publisher ratings unavailable".into());
     }
-    let due: Vec<(String, i64)> = sqlx::query_as(
-        "WITH targets AS (
-            SELECT kind,tmdb_id,min(position) AS position FROM discover_items GROUP BY kind,tmdb_id
-            UNION ALL SELECT kind,tmdb_id,2147483647 FROM titles WHERE tmdb_id IS NOT NULL
-         )
-         SELECT d.kind,d.tmdb_id FROM targets d LEFT JOIN request_rating_sets r
-         ON r.kind=d.kind AND r.tmdb_id=d.tmdb_id AND r.connector=$1
-         WHERE r.retry_at IS NULL OR r.retry_at <= now() GROUP BY d.kind,d.tmdb_id,r.retry_at
-         ORDER BY r.retry_at NULLS FIRST,min(d.position),d.kind,d.tmdb_id LIMIT 8",
-    )
-    .bind(site.id())
-    .fetch_all(pool)
-    .await?;
-    use futures::{StreamExt, TryStreamExt, stream};
-    stream::iter(due)
-        .filter_map(|(kind, id)| async move { TitleKind::parse(&kind).map(|k| (k, id)) })
-        .map(|(kind, id)| refresh(pool, site, kind, id))
-        .buffer_unordered(2)
-        .try_collect::<Vec<_>>()
-        .await?;
-    Ok(())
+    if !store::claim_rating_batch(pool, site.id(), BATCH_INTERVAL.as_secs() as i32).await? {
+        return Ok("Waiting for the next ratings window".into());
+    }
+    let due = store::due_ratings(pool, site.id(), BATCH_SIZE).await?;
+    if due.is_empty() {
+        return Ok("Publisher ratings up to date".into());
+    }
+    let (mut scored, mut empty, mut failed) = (0, 0, 0);
+    let mut paused = false;
+    for (i, (kind, tmdb)) in due.iter().enumerate() {
+        let Some(kind) = TitleKind::parse(kind) else {
+            continue;
+        };
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        match fetch(pool, site, kind, *tmdb).await? {
+            Outcome::Scored => scored += 1,
+            Outcome::NoScores => empty += 1,
+            Outcome::Failed => {
+                failed += 1;
+                if failed >= 3 && scored + empty == 0 {
+                    break;
+                }
+            }
+            Outcome::Skipped => {}
+            Outcome::Paused => {
+                paused = true;
+                break;
+            }
+        }
+    }
+    if failed > 0 && scored + empty == 0 {
+        return Err(AppError::Upstream(format!(
+            "Publisher ratings unavailable. {failed} awaiting retry."
+        )));
+    }
+    let suffix = if paused { " · Provider paused" } else { "" };
+    Ok(format!(
+        "{scored} with scores · {empty} without scores · {failed} awaiting retry{suffix}"
+    ))
 }

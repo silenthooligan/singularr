@@ -198,7 +198,7 @@ and libraries, whose ids begin with `singularr-`.
 | `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
 | `SABNZBD_URL`, `SABNZBD_API_KEY` | SABnzbd (id `sabnzbd`): its queue and the jobs of its history that finished in the last 7 days, at most 100 |
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
-| `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`): requests and their accounts |
+| `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | listed as an integration. Not read yet |
@@ -212,6 +212,12 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr | `edit` Change a movie's profile and folder |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
+
+With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
+Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.
+A title page can also refresh a due score. A provider that returns no scores gets another check
+in seven days. Movies and Shows display available RT critics scores by default. Use **Columns**
+to add RT audience or change a saved table view.
 
 Every other type has no action. Its access is `read` whatever is set.
 

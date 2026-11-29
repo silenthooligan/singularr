@@ -896,6 +896,10 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
             format!("{of} requests"),
             "Requests, accounts and discover lists",
         ),
+        "ratings" => (
+            format!("{of} publisher ratings"),
+            "Rotten Tomatoes and other available scores for movies, shows and Discover",
+        ),
         "processing" => (
             format!("{of} processing runs"),
             "Status, runs, files and events",

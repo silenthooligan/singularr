@@ -4206,6 +4206,7 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
         serde_json::from_str(&fixture("seerr_requests.json")).unwrap();
     // The job reads the requests in pages of 100, as the loop did.
     record_seerr(&recorded, &requests, 100);
+    recorded.answer(Method::Get, "/ratings", 404, "{}");
     recorded.answer(
         Method::Get,
         &format!("{SEERR}/api/v1/user?take=100&skip=0"),
@@ -4244,6 +4245,7 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
             ("seerr:requests", "requests.pass", 300, true),
             ("seerr:accounts", "requests.accounts", 300, false),
             ("seerr:discover", "requests.discover", 1800, false),
+            ("seerr:ratings", "requests.ratings", 120, true),
         ]
     );
     let passes = st.engines.passes(true);
@@ -4261,7 +4263,12 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
                 .unwrap()
         }
     };
-    for key in ["seerr:requests", "seerr:accounts", "seerr:discover"] {
+    for key in [
+        "seerr:requests",
+        "seerr:accounts",
+        "seerr:discover",
+        "seerr:ratings",
+    ] {
         let ended = run(key).await;
         assert!(ended.ok(), "{key}: {ended:?}");
     }
@@ -4331,6 +4338,7 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
         listed,
         vec![
             ("plex:server".to_string(), 3600, "failed".to_string()),
+            ("seerr:ratings".to_string(), 120, "ok".to_string()),
             ("seerr:requests".to_string(), 300, "ok".to_string()),
         ]
     );
@@ -4345,7 +4353,12 @@ async fn the_server_and_seerr_passes_run_as_jobs() {
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     assert_eq!(
         started["jobs"],
-        serde_json::json!(["seerr:requests", "seerr:accounts", "seerr:discover"])
+        serde_json::json!([
+            "seerr:requests",
+            "seerr:accounts",
+            "seerr:discover",
+            "seerr:ratings"
+        ])
     );
     jobs.stop().await;
     sync.stop();
@@ -9651,6 +9664,66 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
         .await
         .unwrap();
     assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn ratings_batches_share_capacity_and_keep_missing_scores_distinct_from_zero() {
+    use singularr::catalog::model::TitleKind;
+    use singularr::requests::{ratings, store};
+    let Some(t) = TestDb::new("rating_batches").await else {
+        return;
+    };
+    sqlx::raw_sql("INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+          SELECT kind||'-'||n,kind,n,'Fixture','fixture' FROM generate_series(1,30) n CROSS JOIN (VALUES ('movie'),('show')) k(kind);
+        INSERT INTO title_server(server,rating_key,title_id,server_kind,critic_image,critic_rating)
+          SELECT 'server',id::text,id,'plex',CASE WHEN tmdb_id BETWEEN 11 AND 20 THEN 'rottentomatoes://image.rating.rotten' END,0 FROM titles;
+        INSERT INTO request_rating_sets(connector,kind,tmdb_id,retry_at) SELECT 'seerr',kind,tmdb_id,now()-interval '1 hour' FROM titles WHERE tmdb_id>20;
+        INSERT INTO discover_items(list,position,kind,tmdb_id,title) SELECT 'popular',n,'show',n,'Discover' FROM generate_series(29,60) n")
+        .execute(&t.pool).await.unwrap();
+    let due = store::due_ratings(&t.pool, "seerr", 12).await.unwrap();
+    let unique: std::collections::HashSet<_> = due.iter().collect();
+    assert_eq!((due.len(), unique.len()), (12, 12));
+    for kind in ["movie", "show"] {
+        let has = |first, last| {
+            due.iter()
+                .any(|(k, id)| k == kind && (first..=last).contains(id))
+        };
+        assert!(has(1, 10) && has(11, 20) && has(21, 30), "{due:?}");
+    }
+    assert!(due.iter().any(|(_, n)| *n > 30));
+    let recorded = Recorded::new();
+    let site = seerr_site(&outbound(recorded.clone()));
+    recorded.answer(Method::Get, "/ratings", 404, "{}");
+    let (first, second) = tokio::join!(
+        ratings::warm(&t.pool, site.as_ref()),
+        ratings::warm(&t.pool, site.as_ref())
+    );
+    let reports = [first.unwrap(), second.unwrap()];
+    assert!(
+        reports.iter().any(|r| r.contains("12 without scores")),
+        "{reports:?}"
+    );
+    assert!(reports.iter().any(|r| r.contains("window")), "{reports:?}");
+    assert_eq!(recorded.urls_seen().len(), 12);
+    let empty:i64=sqlx::query_scalar("SELECT count(*) FROM request_rating_sets WHERE observed_at IS NOT NULL AND readings='[]' AND retry_at>now()+interval '6 days'").fetch_one(&t.pool).await.unwrap();
+    assert_eq!(empty, 12);
+    recorded.answer_once(
+        Method::Get,
+        "/tv/100/ratings",
+        429,
+        "{}",
+        &[("Retry-After", "900")],
+    );
+    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Show, 100)
+        .await
+        .unwrap();
+    ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, 101)
+        .await
+        .unwrap();
+    assert_eq!(recorded.urls_seen().len(), 13);
+    let paused:bool=sqlx::query_scalar("SELECT blocked_until>now()+interval '14 minutes' FROM request_rating_windows WHERE connector='seerr'").fetch_one(&t.pool).await.unwrap();
+    assert!(paused);
     t.drop_db().await;
 }
 

@@ -93,7 +93,7 @@ fn source_of(settings: &Settings, setting: &str) -> Source {
 /// The passes of the sync, by the names their loops had: what each reads, its job's kind, the
 /// setting of its interval and whether the Jobs page lists it. The accounts and the discover
 /// lists of a Seerr site were read by its requests loop: their schedules are not listed.
-const SYNC_PASSES: [(&str, &str, &str, bool); 10] = [
+const SYNC_PASSES: [(&str, &str, &str, bool); 11] = [
     ("titles", sync::TITLES, "jobs.titles", true),
     ("queue", sync::QUEUE, "jobs.queue", true),
     ("history", sync::HISTORY, "jobs.history", true),
@@ -102,6 +102,7 @@ const SYNC_PASSES: [(&str, &str, &str, bool); 10] = [
     ("requests", sync::REQUESTS, "jobs.requests", true),
     ("accounts", sync::ACCOUNTS, "jobs.requests", false),
     ("discover", sync::DISCOVER, "", false),
+    ("ratings", sync::RATINGS, "", true),
     (
         "processing",
         processing::PROCESSING,
@@ -280,6 +281,9 @@ fn sync_keys(engines: &EngineSet) -> Vec<(String, String, &'static str)> {
         if n == 0 {
             out.push((format!("{id}:discover"), id.to_string(), "discover"));
         }
+        if site.supports_ratings() {
+            out.push((format!("{id}:ratings"), id.to_string(), "ratings"));
+        }
     }
     out
 }
@@ -419,6 +423,10 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             "server" => (s.server, 300),
             "requests" | "accounts" => (s.requests, 60),
             "discover" => (crate::requests::discover::TTL, 1800),
+            "ratings" => {
+                let every = crate::requests::ratings::BATCH_INTERVAL;
+                (every, every.as_secs())
+            }
             "processing" => (s.processing, 15),
             plays::HISTORY => (plays::history_every(settings), 300),
             _ => (s.downloads, 10),
@@ -670,7 +678,8 @@ pub async fn start_with(
             .handle(sync::SERVER, Arc::new(sync::ServerJob(jobs.clone())))
             .handle(sync::REQUESTS, Arc::new(sync::RequestsJob(jobs.clone())))
             .handle(sync::ACCOUNTS, Arc::new(sync::AccountsJob(jobs.clone())))
-            .handle(sync::DISCOVER, Arc::new(sync::DiscoverJob(jobs.clone())));
+            .handle(sync::DISCOVER, Arc::new(sync::DiscoverJob(jobs.clone())))
+            .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())));
     }
     if let Some(p) = &deps.processing {
         runtime = runtime

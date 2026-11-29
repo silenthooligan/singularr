@@ -21,6 +21,8 @@ def check(browser, base, width):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
+    tables_populated = True
+
     def api(route):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
         if key.startswith("metadata/titles/"):
@@ -32,7 +34,14 @@ def check(browser, base, width):
                      for source, score, scale in SCORES] if number == "20" else []
             return route.fulfill(json={"kind": kind, "id": kind + "-" + number,
                                        "title": "Signal Coast", "year": 2025, "ratingSources": facts})
-        replies = {"whoami": {"kind": "owner"}, "workspace": {"name": "Workspace", "integrations": []}}
+        if key in ("library/movies", "library/shows"):
+            kind = "movie" if key.endswith("movies") else "show"
+            scores = [{"source": source, "score": score, "scale": scale} for source, score, scale in SCORES]
+            return route.fulfill(json={"columns": ["id", "title", "ratingSources"], "rows": [
+                [kind + "-20", "Signal Coast", scores if tables_populated else []], [kind + "-21", "Unrated Coast", []],
+            ]})
+        replies = {"whoami": {"kind": "owner"}, "workspace": {"name": "Workspace", "integrations": [], "libraries": []},
+                   "discover": {"rows": []}}
         return route.fulfill(status=200 if key in replies else 404, json=replies.get(key, {}))
 
     page.route("**/api/v1/**", api)
@@ -67,6 +76,36 @@ def check(browser, base, width):
             page.locator(".mq-hero").screenshot(path=str(destination / f"{kind}-ratings-header-{width}.png"))
             details.evaluate("el => el.scrollIntoView({block: 'center'})")
             details.screenshot(path=str(destination / f"{kind}-ratings-details-{width}.png"))
+    for path in ("movies", "shows"):
+        page.goto(f"{base}/{path}")
+        library = page.locator("#lib")
+        library.get_by_role("button", name="Table", exact=True).click()
+        critics = library.locator('[data-sort="rt"]')
+        audience = library.locator('[data-sort="rtAudience"]')
+        expect(critics).to_have_count(1)
+        expect(audience).to_have_count(0)
+        scored = library.locator("tbody tr").filter(has_text="Signal Coast")
+        unrated = library.locator("tbody tr").filter(has_text="Unrated Coast")
+        expect(scored.locator('[data-k="rt"]')).to_have_text("0%")
+        expect(unrated.locator('[data-k="rt"]')).to_be_empty()
+        if width <= 720:
+            expect(scored.locator(".mq-row-rating")).to_have_text("RT critics 0%")
+            expect(scored.locator(".mq-row-rating")).to_be_visible()
+            expect(unrated.locator(".mq-row-rating")).to_have_count(0)
+            continue
+        library.get_by_role("button", name="Columns").click()
+        menu = page.locator(".mq-menu")
+        menu.get_by_text("RT critics", exact=True).click()
+        menu.get_by_text("RT audience", exact=True).click()
+        page.keyboard.press("Escape")
+        page.reload()
+        expect(critics).to_have_count(0)
+        expect(audience).to_have_count(1)
+        expect(scored.locator('[data-k="rtAudience"]')).to_have_text("83%")
+    tables_populated = False
+    page.goto(f"{base}/movies#mode=table")
+    expect(page.locator("#lib tbody")).to_contain_text("Signal Coast")
+    expect(page.locator('#lib [data-sort="rt"], #lib [data-sort="rtAudience"]')).to_have_count(0)
     page.goto(f"{base}/title?id=movie-21")
     expect(page.get_by_role("heading", name="Signal Coast")).to_be_visible()
     expect(page.locator(".mq-title-rating-details, .mq-hero .mq-ratings")).to_have_count(0)
@@ -83,7 +122,7 @@ if __name__ == "__main__":
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
                 for width in (390, 768, 1440):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width)
-                    print(f"{width}px movie and show rating marks, sources and focus passed", flush=True)
+                    print(f"{width}px movie and show ratings, table defaults, saved choices and unrated titles passed", flush=True)
                 browser.close()
         finally:
             server.shutdown()

@@ -20,6 +20,9 @@ pub enum EngineError {
         what: &'static str,
         message: String,
     },
+    /// A provider asked for a pause. Other lookups against it share this deadline.
+    #[error("the provider limited requests for {seconds} seconds")]
+    RateLimited { seconds: u32 },
     #[error("{engine} refused the sign-in: {message}")]
     Login { engine: String, message: String },
     /// An act was not sent: a read it needs first failed. Nothing of the act reached the service.
@@ -37,7 +40,9 @@ impl EngineError {
         match self {
             EngineError::Outbound(OutboundError::TooLarge { .. }) => false,
             EngineError::Outbound(e) => e.taxonomy().act_settled_no(),
-            EngineError::Login { .. } | EngineError::NotSent { .. } => true,
+            EngineError::Login { .. }
+            | EngineError::NotSent { .. }
+            | EngineError::RateLimited { .. } => true,
             EngineError::Decode { .. } => false,
         }
     }

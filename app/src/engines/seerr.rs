@@ -502,7 +502,22 @@ impl RequestSite for Seerr {
             TitleKind::Movie => format!("/movie/{tmdb_id}/ratingscombined"),
             TitleKind::Show => format!("/tv/{tmdb_id}/ratings"),
         };
-        let res = self.fetch(&path).await?;
+        // The ratings cache owns retries. A single attempt also preserves Retry-After.
+        let req = OutRequest::get(self.url(&path))
+            .header("X-Api-Key", self.api_key.clone())
+            .timeout(std::time::Duration::from_secs(3));
+        let res = self.out.send(req).await?;
+        if res.status == 429 {
+            let wait = res.header("retry-after").and_then(|v| {
+                v.trim().parse::<u32>().ok().or_else(|| {
+                    let date = DateTime::parse_from_rfc2822(v).ok()?;
+                    u32::try_from((date.to_utc() - Utc::now()).num_seconds().max(1)).ok()
+                })
+            });
+            return Err(EngineError::RateLimited {
+                seconds: wait.unwrap_or(300).max(1),
+            });
+        }
         if res.status == 404 {
             return Ok(Vec::new());
         }
