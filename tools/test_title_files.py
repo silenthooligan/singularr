@@ -18,6 +18,8 @@ def check(browser, base, width):
     record = {
         "kind": "movie", "id": "movie-42", "title": "Last Crossing", "year": 2026,
         "status": "Released", "language": "en", "countries": ["JP", "US"],
+        "watch": [{"name": "Disney+", "logo": "/disney.png"}, {"name": "Apple TV+"}],
+        "collection": {"id": "collection-9", "name": "Crossing Collection"}, "links": {"tmdb": "https://www.themoviedb.org/movie/42", "watch": "https://www.themoviedb.org/movie/42/watch?locale=US"},
         "dates": {"theatrical": "2026-10-16", "digital": "2026-12-01"},
         "studios": [{"name": "Studio West"}], "budget": 82000000, "revenue": 102369567,
         "library": {"state": "available", "library": "Cinema", "profile": "Archive", "monitored": True,
@@ -38,6 +40,12 @@ def check(browser, base, width):
     page.goto(f"{base}/title?id=movie-42")
     expect(page.locator("#secnav a").nth(0)).to_have_text("Files")
     expect(page.locator("#secnav a").nth(1)).to_have_text("Asset details")
+    providers = page.get_by_role("region", name="Currently streaming on")
+    expect(providers.get_by_role("link", name="Watch options")).to_have_attribute("href", "https://www.themoviedb.org/movie/42/watch?locale=US")
+    expect(providers.get_by_text("Disney+")).to_be_visible()
+    expect(providers.get_by_text("Apple TV+")).to_be_visible()
+    assert providers.evaluate("el => el.parentElement.matches('.media-facts') && el.previousElementSibling.tagName === 'DL'")
+    expect(page.get_by_role("link", name="Crossing Collection View")).to_have_count(1)
     files = page.locator("#files .mq-file-row")
     expect(files).to_have_count(2)
     for row in files.all():

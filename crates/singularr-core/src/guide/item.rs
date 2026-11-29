@@ -193,7 +193,8 @@ pub struct Specification {
 
 /// What one specification asks of a release. The numbers are the manager's own
 /// ([`super::tables`] names them).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Test {
     /// A pattern found in the release title.
     ReleaseTitle(String),

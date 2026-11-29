@@ -2671,6 +2671,119 @@ async fn owner_get(app: &axum::Router, path: &str) -> Value {
     body
 }
 
+/// Apply the selected upstream formats through the API and read the saved policy back.
+#[tokio::test]
+async fn selected_formats_preview_apply_and_survive_reopening() {
+    let Some(t) = TestDb::new("guide_import").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let up = pinned();
+    record(&recorded, &up, "one", None);
+    let deps = guide_deps(&t.pool, &recorded);
+    pass(&deps, &deps.journal).await.unwrap();
+    let routes = app(&t.pool, &deps.journal, &deps.guides);
+    let profiles = owner_get(&routes, "/api/v1/profiles").await;
+    let target = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["target"]["kind"] == "movie")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let formats = owner_get(
+        &routes,
+        "/api/v1/guides/items?app=radarr&kind=custom_format",
+    )
+    .await;
+    let keys: Vec<_> = formats["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["name"] == "AMZN" || r["name"] == "ATVP")
+        .map(|r| r["key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    let mut request =
+        json!({"revision": C1, "app":"radarr","kind":"custom_format","keys":keys,"profile":target});
+    async fn post(r: &axum::Router, who: (&str, &str), body: &Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/profiles/guide-import")
+            .header(who.0, who.1)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = r.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    let reader = reader_key(&t.pool, &deps.journal).await;
+    assert_eq!(
+        post(&routes, ("authorization", &reader), &request).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, preview) = post(&routes, OWNER, &request).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["changed"], 2);
+    request["apply"] = json!(true);
+    request["policyVersion"] = preview["version"].clone();
+    let (status, saved) = post(&routes, OWNER, &request).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["changed"], 2);
+    assert_eq!(post(&routes, OWNER, &request).await.0, StatusCode::CONFLICT);
+    request["policyVersion"] = saved["version"].clone();
+    let reopened = app(&t.pool, &deps.journal, &deps.guides);
+    let (status, second) = post(&reopened, OWNER, &request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["changed"], 0);
+    assert_eq!(second["version"], saved["version"]);
+    let profile = owner_get(&reopened, &format!("/api/v1/profiles/{target}")).await;
+    for item in saved["items"].as_array().unwrap() {
+        assert!(
+            profile["more"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["key"] == item["id"] && r["points"] == item["points"])
+        );
+    }
+    let profiles = owner_get(
+        &routes,
+        "/api/v1/guides/items?app=radarr&kind=quality_profile",
+    )
+    .await;
+    let guide = profiles["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "HD Bluray + WEB")
+        .unwrap();
+    let mut create =
+        json!({"revision": C1, "app":"radarr","kind":"quality_profile","keys":[guide["key"]]});
+    let (status, preview) = post(&routes, OWNER, &create).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    create["policyVersion"] = preview["version"].clone();
+    create["apply"] = json!(true);
+    let (status, saved) = post(&routes, OWNER, &create).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let id = saved["items"][0]["id"].as_str().unwrap();
+    let complete = owner_get(&routes, &format!("/api/v1/profiles/{id}")).await;
+    assert!(complete["scores"]["ladder"].as_array().unwrap().len() > 1);
+    assert!(
+        complete["more"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["points"].as_i64().is_some_and(|n| n > 0))
+    );
+    t.drop_db().await;
+}
+
 /// A key that reads and nothing more.
 async fn reader_key(pool: &PgPool, journal: &Journal) -> String {
     key_with(pool, journal, "reader", Vec::new()).await
@@ -2732,7 +2845,7 @@ async fn the_routes_read_the_catalog_and_a_check_is_asked_for_and_followed() {
             &json!("singularr:guides"),
             &json!(true),
             &json!(true),
-            &json!(false)
+            &json!(true)
         )
     );
     let empty = owner_get(
@@ -2774,6 +2887,7 @@ async fn the_routes_read_the_catalog_and_a_check_is_asked_for_and_followed() {
     let (status, as_reader) = call(&routes, "GET", "/api/v1/guides", &as_key).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(as_reader["canCheck"], false);
+    assert_eq!(as_reader["canImport"], false);
     assert_eq!(as_reader["sources"], after["sources"]);
     let (status, _) = call(&routes, "GET", "/api/v1/guides", &[]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

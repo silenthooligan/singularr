@@ -14,7 +14,7 @@
      (api::guides). A column or a facet names its value with a function for that reason: its key alone names no read. */
   /* reads:begin */
   const READS = {
-    "Guides": ["sources", "apps", "download", "canCheck"],
+    "Guides": ["sources", "apps", "download", "canCheck", "canImport"],
     "GuideSource": ["label", "link", "revision", "revisedAt", "checkedAt", "lastError", "unread", "license"],
     "GuideLicense": ["name"],
     "GuideAppSummary": ["app", "scoreSets", "kinds"],
@@ -157,6 +157,10 @@
   const firstOf = (list, show = 1) => (list.length ? html`<span${raw(list.length > show ? ` data-tip="${esc(list.join(', '))}"` : '')}>${list.slice(0, show).join(', ')}${list.length > show ? html` <small class="muted">+${list.length - show}</small>` : ''}</span>` : '');
   function tableOf(kind, rows, ctx) {
     const base = { id: TABLE[kind], rows, rowId: r => r.key, pageSize: 50, api: ctx.api, facets: [statusFacet], empty: { title: 'No items', icon: 'layers' } };
+    if (ctx.canImport && ['custom_format', 'quality_profile'].includes(kind)) {
+      base.selectable = true;
+      base.bulk = [{ label: 'Add selected', icon: 'plus', primary: true, keepSelection: true, onClick: ctx.review }];
+    }
     if (kind === 'custom_format') {
       /* A score set is a guide's word. It is looked up among the row's own sets alone. */
       const points = r => { const s = r.scores || {}; const set = ctx.set(); return Object.hasOwn(s, set) ? s[set] : Object.hasOwn(s, DEFAULT_SET) ? s[DEFAULT_SET] : null; };
@@ -219,14 +223,14 @@
   }
 
   /* ---------------------------------------------------------------- the tab */
-  async function draw(view) {
+  async function draw(view, rules) {
     /* The view is this draw's own. An answer that comes after the person went on finds it off the page. */
     const on = () => view.isConnected && here();
     let st;
     try { st = await load(); } catch (e) {
       if (!on()) return;
       view.innerHTML = String(html`${MQ.failed(e, 'Guides')}`);
-      view.onclick = ev => { if (ev.target.closest('[data-retry]')) draw(view); };
+      view.onclick = ev => { if (ev.target.closest('[data-retry]')) draw(view, rules); };
       return;
     }
     if (!on()) return;
@@ -238,7 +242,7 @@
     const set = () => { const s = MQ.hash.get('set'); return sets(app()).includes(s) ? s : sets(app())[0]; };
     const source = () => (st.guides.sources || [])[0] || {};
     view.innerHTML = String(html`<div class="rl-g"><div class="rl-g-head"><div class="rl-g-pick"><span class="rl-g-apps"></span><span class="rl-g-kinds"></span></div><div class="rl-g-source"></div></div>
-      <div class="rl-g-table"></div><div class="rl-g-foot"></div></div>`);
+      <p data-import-help class="muted"></p><div class="rl-g-table"></div><div class="rl-g-foot"></div></div>`);
     const box = $('.rl-g', view);
     const host = $('.rl-g-table', box);
     let busy = false;
@@ -293,14 +297,22 @@
       rows = page.items || []; rev = page.revision ?? null; failed = false;
       /* Rows of another revision than the head names: a check replaced the catalog since the head was read. */
       if (MQ.live && rev !== (source().revision ?? null)) { await readHead(); if (n !== seq || !on()) return; }
+      $('[data-import-help]', box).textContent = ['custom_format','quality_profile'].includes(k)
+        ? st.guides.canImport && rules.editable ? 'Select one or more rows to add them to your rules or quality profiles.'
+          : rules.source?.kind === 'file' ? 'The policy file is active. Import it under Rules to enable editing.' : 'Viewing guide definitions. Adding them requires permission to change quality profiles.'
+        : '';
       host.replaceChildren();
       if (!rows.length && !source().revision) { host.innerHTML = String(html`${MQ.empty('Catalog not fetched', '', 'download')}`); return; }
-      MQ.table(host, tableOf(k, rows, { sets: sets(a), set, api: `GET /api/v1/guides/items?app=${a}&kind=${k}`, open }));
+      MQ.table(host, tableOf(k, rows, { canImport: st.guides.canImport && rules.editable, review, sets: sets(a), set, api: `GET /api/v1/guides/items?app=${a}&kind=${k}`, open }));
     }
     /* The head is read again. The table follows when the catalog is at another revision than the rows shown. */
     async function renew() {
       await readHead();
       if (on() && (failed || (MQ.live && (source().revision ?? null) !== rev))) await show();
+    }
+    function review(selected) {
+      MQ.profiles.reviewGuides({ selected, a: app(), k: kind(), revision: rev, scoreSet: set(), rules,
+        onSaved: () => { if (on()) show(); } });
     }
     const mark = key => { MQ.table.unmark(); const tr = $$('tbody tr', host).find(x => x.dataset.id === key); if (tr) tr.dataset.open = '1'; };
 
@@ -333,10 +345,12 @@
       if (!mine()) return;
       if (MQ.live && (d.revision ?? null) !== rev) { await renew(); if (!mine()) return; }
       mark(row.key);
-      MQ.drawer({
+      const dr = MQ.drawer({
         title: d.name || row.name, sub: d.title && d.title !== d.name ? d.title : ONE[k],
         wide: true, body: BODY[k](d), onClose: () => MQ.table.unmark(),
+        foot: st.guides.canImport && rules.editable && ['custom_format','quality_profile'].includes(k) ? html`<button class="mq-btn mq-btn--primary" data-add-guide>${icon('plus')}Add ${k === 'quality_profile' ? 'profile' : 'format'}</button>` : '',
       });
+      $('[data-add-guide]', dr.el)?.addEventListener('click', () => { dr.close(); review([row]); });
     }
 
     /* A check is one run of the catalog's job, in the background. Its run is read until it ends: every 3 s, every

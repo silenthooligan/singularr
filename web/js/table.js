@@ -43,7 +43,8 @@
 (() => {
   'use strict';
   const { html, raw, esc, icon, fmt, $, $$ } = MQ;
-  const cmp = (a, b) => (a == null || a === '' ? (b == null || b === '' ? 0 : 1) : b == null || b === '' ? -1 : typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b), 'en', { numeric: true, sensitivity: 'base' }));
+  const titleCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+  const cmp = (a, b) => (a == null || a === '' ? (b == null || b === '' ? 0 : 1) : b == null || b === '' ? -1 : typeof a === 'number' && typeof b === 'number' ? a - b : titleCollator.compare(String(a), String(b)));
   const RENDER = {
     text: v => v ?? '', num: v => fmt.num(v), size: v => fmt.size(v), date: v => fmt.date(v, true),
     rel: v => (v ? html`<span data-tip="${fmt.datetime(v)}">${fmt.rel(v)}</span>` : ''),
@@ -308,7 +309,7 @@
       if (t.closest('button[data-density]')) { density = density === 'compact' ? 'comfortable' : 'compact'; keep('density', density); draw(); return; }
       if (t.closest('button[data-api]')) { apiMenu(t.closest('button[data-api]')); return; }
       if (t.closest('[data-none]')) { selected.clear(); draw(); return; }
-      const bk = t.closest('button[data-bulk]'); if (bk) { const picked = rows.filter(r => selected.has(rowId(r))); selected.clear(); cfg.bulk[bk.dataset.bulk].onClick(picked); draw(); return; }
+      const bk = t.closest('button[data-bulk]'); if (bk) { const picked = rows.filter(r => selected.has(rowId(r))); if (!cfg.bulk[bk.dataset.bulk].keepSelection) selected.clear(); cfg.bulk[bk.dataset.bulk].onClick(picked); draw(); return; }
       if (t.matches('[data-all]')) { shown.forEach(r => (t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)))); draw(); return; }
       if (t.matches('[data-sel]')) { const r = shown[t.closest('tr').dataset.i]; t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)); draw(); return; }
       const tr = t.closest('tbody tr[data-i]');

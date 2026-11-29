@@ -108,7 +108,7 @@ def check(browser, base, width):
         hero = page.locator(".mq-hero")
         expect(hero).to_contain_text("In Plex")
         decoded_art(hero, kind)
-        expect(hero.get_by_role("link", name="Open in Plex")).to_have_attribute("href", "https://app.plex.tv/desktop/")
+        expect(hero.get_by_role("link", name="Play on Plex")).to_have_attribute("href", "https://app.plex.tv/desktop/")
         expect(hero).not_to_contain_text("Unmonitored")
         band = page.locator('[data-sec="library"]')
         if kind == "movie":

@@ -201,6 +201,37 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
     ]
 }
 
+/// Lightweight identity and cover artwork for the first library paint.
+pub async fn poster_index(pool: &PgPool, kind: TitleKind) -> AppResult<LibraryTable> {
+    let mut titles = catalog_store::poster_index(pool, kind.as_str()).await?;
+    crate::api::artwork::fill(
+        pool,
+        titles
+            .iter_mut()
+            .filter(|r| r.native)
+            .filter_map(|r| Some((kind, r.tmdb_id?, &mut r.poster_url))),
+    )
+    .await?;
+    Ok(LibraryTable {
+        columns: ["id", "title", "year", "poster"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        rows: titles
+            .into_iter()
+            .map(|r| {
+                vec![
+                    json!(labels::title_id(kind.as_str(), r.tmdb_id)),
+                    json!(r.title),
+                    json!(r.year),
+                    json!(labels::poster(r.poster_url.as_deref())),
+                ]
+            })
+            .collect(),
+        words: Default::default(),
+    })
+}
+
 /// The whole table of one kind.
 pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult<LibraryTable> {
     let mut titles = catalog_store::library_rows(pool, kind.as_str()).await?;

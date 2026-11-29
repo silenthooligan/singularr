@@ -15,13 +15,31 @@
   const none = (text = 'None') => html`<span class="faint">${text}</span>`;
   /* A link that sets a filter on this page without losing the rest of the address. */
   const filterLink = (key, value, label) => html`<a class="lib-filter" href="#f.${key}=${encodeURIComponent(value)}" data-f="${key}" data-v="${value}">${label ?? value}</a>`;
-  /* Live, a helper list comes from its own route only (never the sample set's). */
-  const lean = (name, route, mark) => (MQ.live ? MQ.api(route).then(j => (j && mark(j) ? j : null)) : MQ.maybe(name));
+  const postersFirst = () => !location.hash && !MQ.param('library') && (() => {
+    try { return JSON.parse(localStorage.getItem(`mq:table:${location.pathname}:mode`)) !== 'table'; }
+    catch { return true; }
+  })();
+  const index = document.body.dataset.source !== 'sample' && postersFirst()
+    ? MQ.fetchJson('/library/movies?posters=true', { tries: 1 }).catch(() => null) : null;
+  const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+  function showIndex(root, data) {
+    const rows = MQ.rows(data);
+    if (!rows.length) return;
+    for (const row of rows) row.sortKey = sortTitle(row.title);
+    rows.sort((a, b) => collator.compare(a.sortKey, b.sortKey));
+    root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({title:'Movies', meta:MQ.plural(rows.length, 'movie')})}
+      <div class="mq-muted mq-movie-loading" role="status">Loading library filters and file details…</div>
+      <div class="mq-grid" data-movie-preview>${rows.slice(0, 24).map(r => MQ.card(r, { quick:false, meta:r.year || '' }))}</div></div>`);
+  }
 
   MQ.page({
     id: 'movies', title: 'Movies',
     async render(root, ws) {
-      const [data, disc] = await Promise.all([MQ.data('library-movies.json'), lean('discover.json', '/discover', j => Array.isArray(j.rows))]);
+      let pending = true;
+      if (MQ.live && index) index.then(data => { if (pending && data && postersFirst() && root.isConnected) showIndex(root, data); });
+      let data;
+      try { data = await MQ.data('library-movies.json'); } finally { pending = false; }
+      const focused = root.querySelector('[data-movie-preview] a:focus')?.dataset.id;
       const libs = (ws.libraries || []).filter(l => l.kind === 'movie');
       /* One library of several: ?library=<id>; a row names its library by id or by name. */
       const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
@@ -32,12 +50,10 @@
       const libraries = [...new Set(rows.flatMap(MQ.libraryKeys))];
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
       const since = new Date(MQ.now - 30 * DAY).toISOString();
-      const studios = new Map((disc?.studios || []).filter(s => s.key).map(s => [s.name, s.key]));
-
+      let studioIndex;
       const studioLink = r => {
         if (!r.studio) return '';
-        if (studios.has(r.studio)) return html`<a class="lib-link" href="${MQ.to('browse', { key: studios.get(r.studio) })}">${r.studio}</a>`;
-        return html`<a class="lib-link" href="#q=${encodeURIComponent(r.studio)}" data-q="${r.studio}" data-tip="Filter by studio">${r.studio}</a>`;
+        return html`<a class="lib-link" href="#q=${encodeURIComponent(r.studio)}" data-studio="${r.studio}" data-tip="Browse studio">${r.studio}</a>`;
       };
       const collectionLink = r => {
         if (!r.collection) return '';
@@ -126,8 +142,19 @@
         empty: { title: 'No movies', icon: 'movie' },
       });
 
+      if (focused) host.querySelector(`.mq-card[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll:true});
+
       /* Genre, studio and collection links inside a row filter this page instead of opening the row. */
-      host.addEventListener('click', e => {
+      host.addEventListener('click', async e => {
+        const studio = e.target.closest('a[data-studio]');
+        if (studio) {
+          e.preventDefault();
+          studioIndex ||= (MQ.live ? MQ.api('/discover') : MQ.maybe('discover.json')).then(data => new Map((data?.studios || []).map(s => [s.name, s.key])));
+          const key = (await studioIndex).get(studio.dataset.studio);
+          if (key) location.assign(MQ.to('browse', {key}));
+          else MQ.hash.set({q: studio.dataset.studio, page: null, view: null});
+          return;
+        }
         const f = e.target.closest('[data-f]');
         if (f) { e.preventDefault(); MQ.hash.set({ ['f.' + f.dataset.f]: f.dataset.v, page: null }); scrollTo({ top: 0 }); return; }
         const q = e.target.closest('a[data-q]');

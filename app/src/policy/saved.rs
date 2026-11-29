@@ -169,11 +169,28 @@ pub async fn change<T>(
     seed: impl FnOnce() -> Model,
     edit: impl FnOnce(&mut Model) -> Result<T, SaveError>,
 ) -> Result<(T, Saved, ActivePolicy), SaveError> {
+    change_at(pool, journal, what, None, seed, edit).await
+}
+
+/// Check the previewed version inside the same journal transaction that saves the model.
+pub async fn change_at<T>(
+    pool: &PgPool,
+    journal: &Journal,
+    what: Change<'_>,
+    expected: Option<i64>,
+    seed: impl FnOnce() -> Model,
+    edit: impl FnOnce(&mut Model) -> Result<T, SaveError>,
+) -> Result<(T, Saved, ActivePolicy), SaveError> {
     let mut tx = journal.begin(pool).await?;
     let previous = match store::latest_model_in(tx.conn()).await? {
         Some(row) => Some(saved_of(row)?),
         None => None,
     };
+    if expected.is_some_and(|v| v != previous.as_ref().map_or(0, |p| p.version)) {
+        return Err(SaveError::Conflict(
+            "The policy changed. Preview this import again.".into(),
+        ));
+    }
     let mut model = match &previous {
         Some(p) => p.model.clone(),
         None => seed(),

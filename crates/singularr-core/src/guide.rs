@@ -20,9 +20,11 @@
 
 pub mod blob;
 pub mod catalog;
+pub mod import;
 pub mod item;
 mod json;
 pub mod layout;
+pub mod scoring;
 pub mod tables;
 pub mod text;
 pub mod view;

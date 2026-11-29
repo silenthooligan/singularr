@@ -7,6 +7,8 @@
 //! (`policy::saved`), put in force at once, and the library's files are assessed again.
 //! `POST /api/v1/profiles/preview` ranks releases under a draft profile without saving it.
 
+mod guide_import;
+
 use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::catalog::ingest::Assess;
@@ -1424,6 +1426,7 @@ async fn policy_restore(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/profiles", get(profiles_list).post(profile_create))
+        .route("/profiles/guide-import", post(guide_import::guide_import))
         .route("/profiles/preview", post(profiles_preview))
         .route(
             "/profiles/{id}",
@@ -1446,6 +1449,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         profiles_list,
+        guide_import::guide_import,
         profile_get,
         profile_create,
         profile_put,
@@ -1466,7 +1470,15 @@ pub fn router() -> Router<AppState> {
         policy_version,
         policy_restore
     ),
-    components(schemas(ProfilesView, ListsView, SourceView, PreviewRequest))
+    components(schemas(
+        guide_import::GuideImport,
+        guide_import::GuideImportItem,
+        guide_import::GuideImportResult,
+        ProfilesView,
+        ListsView,
+        SourceView,
+        PreviewRequest
+    ))
 )]
 struct ProfilesDoc;
 

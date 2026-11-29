@@ -90,7 +90,7 @@ pub struct GuidesView {
     /// The caller may ask for a check now: the owner or a key with `library`, while the
     /// catalog is fetched.
     pub can_check: bool,
-    /// Whether the caller may import an item. This build imports nothing: false.
+    /// Whether the caller may import formats and quality profiles into the saved policy.
     pub can_import: bool,
 }
 
@@ -233,7 +233,9 @@ async fn guides_one(
             job: guides::JOB.to_string(),
             download,
             can_check: caller.allows(Need::change(Area::Library, "jobs")) && download,
-            can_import: false,
+            can_import: caller.allows(Need::change(Area::Settings, "profiles"))
+                && crate::policy::saved::origin(&state.settings)
+                    == crate::policy::saved::Origin::Saved,
         },
     )
 }
@@ -1738,6 +1740,7 @@ mod tests {
         "api",
         "assign",
         "badge",
+        "bulk",
         "callout",
         "cap",
         "close",
@@ -1749,6 +1752,7 @@ mod tests {
         "date",
         "datetime",
         "drawer",
+        "editable",
         "el",
         "empty",
         "failed",
@@ -1778,18 +1782,23 @@ mod tests {
         "onclick",
         "plural",
         "replaceChildren",
+        "review",
+        "reviewGuides",
         "sample",
         "seg",
+        "selectable",
         "send",
         "sets",
         "slice",
         "some",
         "split",
+        "source",
         "startsWith",
         "stateDot",
         "table",
         "target",
         "then",
+        "textContent",
         "toLocaleString",
         "toLowerCase",
         "toast",

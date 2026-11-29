@@ -253,6 +253,11 @@
   .rl-g-chips .mq-tag { block-size: auto; min-block-size: 24px; padding-block: 3px; white-space: normal; overflow-wrap: anywhere; }
   .rl-g-steps b, .rl-g-steps small, .mq-drawer .rl-plain b { overflow-wrap: anywhere; }
   @media (max-width: 720px) {
+    .rl-g-table tr:has([data-sel]) { grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; }
+    .rl-g-table .mq-table td.c-check { display: grid; grid-area: 1 / 1; inline-size: 32px; min-block-size: 44px; place-items: center; }
+    .rl-g-table tr:has([data-sel]) .m-main { grid-column: 2; }
+    .rl-g-table tr:has([data-sel]) .m-side { grid-column: 3; }
+    .rl-g-table .mq-bulk { flex-wrap: wrap; inset-block-end: calc(64px + env(safe-area-inset-bottom)); }
     .rl-g-specs li { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "kind kind" "name tags" "value value"; }
   }
 }

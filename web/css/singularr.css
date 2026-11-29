@@ -747,10 +747,6 @@
 
   .mq-ratings { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; }
   .mq-rating { display: inline-flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; }
-  .mq-rating em { font-style: normal; font-size: 10px; font-weight: 750; letter-spacing: 0.02em; padding: 0 5px; border-radius: 3px; line-height: 17px; color: #111; background: var(--text-2); }
-  .mq-rating em[data-src="tmdb"] { background: #5cc3a5; } .mq-rating em[data-src="imdb"] { background: #e2b616; }
-  .mq-rating em[data-src="rtCritics"] { background: #ff8d78; color: #111; } .mq-rating em[data-src="rtAudience"] { background: #f0a23d; }
-  .mq-rating em[data-src="metacritic"] { background: #6c3; }
   .mq-row-rating { display: block; padding-block-start: 3px; font-size: var(--fs-sm); color: var(--text-2); }
   @media (min-width: 721px) { [data-sortbox].mq-sort-stacked, .mq-row-rating--in-column { display: none; } }
   .mq-ratings--card { gap: 4px 9px; margin-block-start: 4px; font-size: var(--fs-sm); line-height: 1.4; }
@@ -758,6 +754,9 @@
   .mq-publisher-mark { inline-size: 29px; block-size: 29px; flex: none; }
   .mq-ratings--header { display: flex; align-items: center; justify-content: center; flex-wrap: nowrap; inline-size: 100%; gap: clamp(4px, calc(25% - 60px), 20px); }
   .mq-ratings--header .mq-rating { display: inline-flex; align-items: center; gap: 4px; min-block-size: 46px; color: var(--text); text-decoration: none; white-space: nowrap; }
+  .mq-ratings--card .mq-publisher-mark { inline-size: 15px; block-size: 15px; }
+  .mq-ratings--card .mq-publisher-mark:is([data-src="imdb"],[data-src="tmdb"]) { inline-size: 23px; }
+  .mq-ratings--card .mq-rating b { font-weight: 550; }
   .mq-ratings--header .mq-publisher-mark { inline-size: 24px; block-size: 24px; }
   .mq-ratings--header .mq-rating b { font-size: 18px; font-weight: 500; line-height: 1.2; font-variant-numeric: tabular-nums; }
   @media (max-width: 720px) {
@@ -1060,9 +1059,22 @@
   .mq-release-date img { inline-size: 1rem; block-size: 1rem; }
   .mq-country-flag { margin-inline-end: .375rem; vertical-align: baseline; font-size: .75rem; }
   .mq-asset-ratings { padding-inline: .75rem; border-block-end: 1px solid #374151; font-weight: 500; }
-  .mq-asset-watch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 2px 2px; font-size: var(--fs-sm); color: var(--text-2); }
-  .mq-asset-watch .mq-logos { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
-  .mq-asset-watch img { inline-size: 25px; block-size: 25px; border-radius: 5px; margin-inline-start: 4px; }
+  .mq-movie-loading { padding-block: 1rem; color: var(--text-2); }
+  .rl-guide-report { list-style: none; padding: 0; max-block-size: 45vh; overflow-y: auto; }
+  .rl-guide-report li { display: flex; justify-content: space-between; gap: 1rem; padding-block: .45rem; border-block-end: 1px solid var(--line); }
+  .mq-asset-watch { padding: .75rem 1rem; border-block-end: 1px solid #374151; }
+  .mq-asset-watch h3 { margin: 0 0 .55rem; font-size: inherit; }
+  .mq-asset-watch ul { display: flex; flex-wrap: wrap; gap: .5rem 1rem; list-style: none; margin: 0; padding: 0; }
+  .mq-asset-watch li { display: inline-flex; align-items: center; gap: .5rem; font-weight: 500; }
+  .mq-watch-credit { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin-block-start: .65rem; color: var(--text-2); }
+  .mq-asset-watch img { border-radius: .5rem; object-fit: contain; }
+  .mq-library-strip { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: .65rem 0; }
+  .mq-library-strip dt { font-size: var(--fs-sm); color: var(--text-2); }
+  .mq-library-strip dd { margin: 0; font-weight: 600; }
+  .mq-collection.mq-collection--title { margin: 0 0 .75rem; min-height: 72px; padding: .75rem 1rem; gap: .5rem; }
+  .mq-collection--title > b, .mq-collection--title > span { position: relative; }
+  .mq-collection--title > span { margin-inline-start: auto; display: inline-flex; align-items: center; }
+  @media (pointer: coarse) { .mq-asset-links a:link { opacity: .85; } }
   .mq-asset-links { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .25rem clamp(.35rem, 1vw, .9rem); padding: .3rem .5rem; }
   .mq-asset-links a { display: inline-flex; justify-content: center; align-items: center; min-block-size: 32px; opacity: .55; transition: opacity .2s ease; }
   .mq-asset-links a:hover, .mq-asset-links a:focus-visible { opacity: 1; }
