@@ -113,6 +113,14 @@ impl IntegrationType {
             .or_else(|| (t == "qbit").then_some(IntegrationType::Qbittorrent))
     }
 
+    /// Services that own management work outside the native workspace.
+    pub fn external_manager(self) -> bool {
+        matches!(
+            self,
+            Self::Radarr | Self::Sonarr | Self::Seerr | Self::Prowlarr
+        )
+    }
+
     /// The download client of this type, for a type that is one.
     pub fn client(self) -> Option<ClientKind> {
         ClientKind::ALL
@@ -177,6 +185,10 @@ impl Integration {
     /// Address and (where the type needs one) secret are set, so the integration is asked.
     pub fn configured(&self) -> bool {
         self.url.is_some() && (self.secret.is_some() || self.secret_optional)
+    }
+
+    pub fn configured_manager(&self) -> bool {
+        self.kind.external_manager() && self.configured()
     }
 
     /// Why an integration is not configured, in words. `None` when it is.
@@ -609,6 +621,8 @@ pub struct Config {
     /// Every integration, configured or not, in the order of the instance file and then the
     /// environment.
     pub integrations: Vec<Integration>,
+    /// The startup path, inferred from installed managers unless the operator pins it.
+    pub management_path: &'static str,
     /// The Radarr and Sonarr integrations, as the arr adapter takes them.
     pub arrs: Vec<ArrConfig>,
     /// The media servers, in the configuration's order: the first integration of each media
@@ -1173,6 +1187,25 @@ impl Config {
         };
         let from_env = env_integrations(env, &integrations, &mut warnings, manifests);
         integrations.extend(from_env);
+        let manager = integrations.iter().find(|i| i.configured_manager());
+        let management_path = match set(env, "SINGULARR_MANAGEMENT_PATH").as_deref() {
+            Some("native") if manager.is_some() => {
+                return Err(ConfigError::Invalid(
+                    "SINGULARR_MANAGEMENT_PATH",
+                    "native conflicts with a configured manager; choose connected or remove the manager configuration".into(),
+                ));
+            }
+            Some("native") => "native",
+            Some("connected") => "connected",
+            Some(_) => {
+                return Err(ConfigError::Invalid(
+                    "SINGULARR_MANAGEMENT_PATH",
+                    "choose native or connected".into(),
+                ));
+            }
+            None if manager.is_some() => "connected",
+            None => "native",
+        };
         for i in &integrations {
             if let Some(why) = i.missing() {
                 warnings.push(format!(
@@ -1588,6 +1621,7 @@ impl Config {
             editions_path: set(env, "SINGULARR_EDITIONS")
                 .unwrap_or_else(|| "/app/rules/editions.toml".to_string()),
             workspace,
+            management_path,
             integrations,
             arrs,
             media_servers,
@@ -2055,6 +2089,28 @@ mod tests {
             parsed.integration("radarr-4k").unwrap().kind,
             IntegrationType::Radarr
         );
+    }
+
+    #[test]
+    fn native_management_allows_plex_and_workers_and_rejects_manager_configuration() {
+        let mut basic = BTreeMap::from([
+            ("DATABASE_URL", "postgres://singularr@db/singularr"),
+            ("PLEX_URL", "http://plex:32400"),
+            ("TDARR_URL", "http://worker:8266"),
+            ("SINGULARR_MANAGEMENT_PATH", "native"),
+        ]);
+        assert_eq!(Config::from(&basic).unwrap().management_path, "native");
+        basic.insert("MOVIES_API_KEY", "test-connector");
+        let toml = "[[integration]]\nid='movies'\ntype='radarr'\nurl='http://movies:7878'";
+        assert!(Config::with_instance(&basic, Some(("config.toml", toml))).is_err());
+        basic.insert("SONARR_URL", "http://shows:8989");
+        assert_eq!(Config::from(&basic).unwrap().management_path, "native");
+        basic.insert("SONARR_API_KEY", "test-connector");
+        assert!(Config::from(&basic).is_err());
+        basic.remove("SINGULARR_MANAGEMENT_PATH");
+        assert_eq!(Config::from(&basic).unwrap().management_path, "connected");
+        basic.insert("SINGULARR_MANAGEMENT_PATH", "unknown");
+        assert!(Config::from(&basic).is_err());
     }
 
     #[test]

@@ -215,6 +215,7 @@
   function lockedWhy(f) {
     if (f.source === 'environment') return html`Set by ${f.env ? html`<code>${f.env}</code>` : 'the environment'}${f.restart ? ', applies after restart' : ''}`;
     if (f.withheld) return 'Requires the settings scope';
+    if (f.source === 'integration') return 'Selected by the configured management services';
     if (f.source === 'file') return html`Set in ${f.fileLabel || 'the instance file'}${f.file ? html` <code>${f.file}</code>` : ''}${f.restart ? ', applies after restart' : ''}`;
     return f.lockedWhy || 'Read-only';
   }

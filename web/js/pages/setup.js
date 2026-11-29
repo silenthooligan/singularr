@@ -1,4 +1,4 @@
-/* Setup: the first run, five steps on one centered page without the shell (body data-face="setup").
+/* Setup: the first run, guided steps on one centered page without the shell (body data-face="setup").
    It is Settings in another order: the same samples and routes (integrations, libraries, people,
    settings), the same field kit (settings-kit.js), the same marks and save bars. The step is kept in
    the address (#step=). Nothing is sent that Settings would not send. */
@@ -8,6 +8,7 @@
   const { group, wire, save, demo } = MQ.cfg;
 
   const STEPS = [
+    ['path', 'Management', 'Choose your management path'],
     ['server', 'Media server', 'Connect the media server'],
     ['integrations', 'Integrations', 'Add integrations'],
     ['libraries', 'Libraries', 'Map libraries'],
@@ -45,6 +46,56 @@
       const step = () => (ids.includes(MQ.hash.get('step')) ? MQ.hash.get('step') : ids[0]);
       let ctl = null;
 
+      const pathField = fields.find(f => f.key === 'general.managementPath');
+      const pathNames = { native: 'Singularr Native', connected: 'Connected stack' };
+      const managerTypes = new Set(['radarr', 'sonarr', 'seerr', 'prowlarr']);
+      const installedManagers = () => integrations().filter(i => managerTypes.has(i.type) && i.configured !== false);
+      const currentPath = () => pathField?.value || (installedManagers().length ? 'connected' : 'native');
+      let picked = currentPath();
+      let savingPath = false;
+
+      function pathStep(body) {
+        const active = currentPath();
+        const managers = installedManagers().map(i => i.name).join(', ');
+        const locked = !pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'));
+        const guidance = managers ? `Configured services: ${managers}. To use Native, remove their connection settings and recreate the workspace service.`
+          : pathField?.source === 'environment' ? 'Your deployment sets the path with SINGULARR_MANAGEMENT_PATH.'
+          : 'This account can view the current setup path.';
+        body.innerHTML = String(html`<fieldset class="su-paths-choice"><legend>How do you want to manage your library?</legend>
+          ${[['native', 'Start with Plex. Use built-in library views, playback history and quality rules.'],
+             ['connected', 'Bring your existing services together. Search, review and act from one workspace.']].map(([value, copy]) => html`
+            <label class="su-path-card"><input type="radio" name="managementPath" value="${value}"${raw(picked === value ? ' checked' : '')}>
+            <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
+          </fieldset>
+          <div class="su-path-details" aria-live="polite"></div>
+          <p class="su-note">Current path · ${pathNames[active]}${locked ? html`<span>${guidance}</span>` : ''}</p>
+          <div role="alert" data-path-error></div>`);
+        function describe() {
+          const native = picked === 'native';
+          const capabilities = native ? [
+            ['Movies and shows', 'See Plex library sections and playback history. Search title metadata with a TMDB connection. Native monitoring and import are planned.'],
+            ['Requests', 'Viewer sign-in currently needs a Plex account synced through Seerr. Independent viewer sign-in and native fulfillment are planned.'],
+            ['Music', 'Scan a mounted music folder for artists, albums and tracks. Music acquisition is planned.'],
+            ['Library automation', 'Quality scoring and rule previews are built in. Native search, import, subtitle acquisition, cleanup and retention are planned.']
+          ] : [
+            ['Movies and shows', 'Radarr handles movie acquisition and Sonarr handles shows. Each connector lists its allowed actions.'],
+            ['Requests', 'Inspect Seerr requests alongside the Plex request portal. Requests entered in the portal currently record intent.'],
+            ['Downloads and processing', 'See client queues and run configured Tdarr flows. Each service reports its own progress.'],
+            ['Other managers', 'Lidarr, Bazarr, Cleanuparr and Maintainerr have no connector in this build.']
+          ];
+          $('.su-path-details', body).innerHTML = String(html`<h2>${pathNames[picked]}</h2><dl class="su-capabilities">${capabilities.map(([k,v]) => html`<div><dt>${k}</dt><dd>${v}</dd></div>`)}</dl>`);
+          const next = $('[data-continue-path]', root);
+          next.disabled = savingPath || (locked && picked !== active);
+        }
+        body.addEventListener('change', e => {
+          if (e.target.name !== 'managementPath') return;
+          picked = e.target.value;
+          describe();
+        });
+        describe();
+        return [];
+      }
+
       /* ------------------------------------------------------- steps */
       async function serverStep(body) {
         const plex = MQ.mediaServer(integrations());
@@ -58,20 +109,20 @@
         } else {
           g = { id: 'plex', label: 'Connection', help: 'As reached from the Singularr server', fields: (t.fields || []).filter(f => f.part !== 'schedule').map(f => ({ ...f, key: `integrations.plex.${f.key}`, value: '', editable: true, source: 'default' })) };
         }
-        body.innerHTML = String(html`${plex ? html`<div class="su-status">${MQ.stateDot(plex.state)}<div><b>${plex.name}</b><small>${MQ.join([plex.version ? `Version ${plex.version}` : '', plex.detail], ' · ')}</small></div><button type="button" class="mq-btn mq-btn--sm" data-test="${plex.id}"${MQ.live ? '' : MQ.off()}>${icon('bolt', 'mq-icon--sm')}Test</button></div><div data-result></div>` : MQ.callout('No media server', '', 'info')}
+        body.innerHTML = String(html`${plex ? html`<div class="su-status">${MQ.stateDot(plex.state)}<div><b>${plex.name}</b><small>${MQ.join([plex.version ? `Version ${plex.version}` : '', plex.detail], ' · ')}</small></div><button type="button" class="mq-btn mq-btn--sm" data-test="${plex.id}"${MQ.live ? '' : MQ.off()}>${icon('bolt', 'mq-icon--sm')}Test</button></div><div data-result></div>` : html`${MQ.callout('Connect Plex', 'Use the server address and token to read your libraries and playback.', 'info')}<a class="mq-link" href="${MQ.to('settings')}#tab=integrations&configure=plex">Plex connection instructions</a>`}
           ${group(g, {})}`);
         return [g];
       }
       function integrationsStep(body) {
         const list = integrations().filter(i => i.group !== 'server');
         const groups = (ints?.groups || []).filter(g => g.id !== 'server');
-        body.innerHTML = String(html`<div data-ints></div>
+        body.innerHTML = String(html`<p class="su-note">${currentPath() === 'native' ? 'Optional connections for your native workspace include download clients, metadata providers and Tdarr.' : 'Connect the services you already run. Their health and available actions appear in Settings → Integrations.'}</p><div data-ints></div>
           <h3 class="su-h">Add integration</h3><div class="su-types">${groups.map(g => {
-            const ts = (ints?.types || []).filter(t => t.group === g.id);
+            const ts = (ints?.types || []).filter(t => t.group === g.id && (currentPath() === 'connected' || !managerTypes.has(t.type)));
             if (!ts.length) return '';
-            return html`<div class="su-typegroup"><span>${g.label}</span><div class="mq-row">${ts.map(t => html`<button type="button" class="mq-chip" data-add="${t.type}"${raw(t.available === false || ints?.editable === false ? ' disabled' : '')}${raw(t.available === false ? ' data-tip="Not available"' : '')}>${icon('plus')}${t.label}</button>`)}</div></div>`;
+            return html`<div class="su-typegroup"><span>${g.label}</span><div class="mq-row">${ts.map(t => ints?.editable === false && t.available !== false ? html`<a class="mq-chip" href="${MQ.to('settings')}#tab=integrations&configure=${encodeURIComponent(t.type)}">${icon('plus')}${t.label}</a>` : html`<button type="button" class="mq-chip" data-add="${t.type}"${raw(t.available === false || ints?.editable === false ? ' disabled' : '')}${raw(t.available === false ? ' data-tip="Not available"' : '')}>${icon('plus')}${t.label}</button>`)}</div></div>`;
           })}</div>
-          ${ints?.editable === false ? html`<p class="su-note">${icon('file', 'mq-icon--sm')}<span>Defined in <code>${ints.file || 'the instance file'}</code></span></p>` : ''}`);
+          ${ints?.editable === false ? html`<p class="su-note">${icon('file', 'mq-icon--sm')}<span>Choose a service above for its configuration and restart instructions.</span></p>` : ''}`);
         MQ.table($('[data-ints]', body), {
           id: 'su-ints', rows: list, toolbar: 'mini', title: 'Connected', pageSize: 0, sticky: false, sort: { key: 'group', dir: 'asc' },
           empty: { title: 'No integrations', text: '', icon: 'plug' },
@@ -115,6 +166,7 @@
         const methods = fields.find(f => f.key === 'access.methods');
         body.innerHTML = String(html`<div class="su-done">${icon('check', 'mq-icon--lg')}<div><b>Ready</b></div></div>
           <dl class="su-summary">${[
+            ['Management path', pathNames[currentPath()], 'path'],
             ['Media server', plex ? `${plex.name}${plex.version ? `, ${plex.version}` : ''}` : 'Not connected', 'server'],
             ['Integrations', MQ.plural(all.filter(i => i.group !== 'server').length, 'integration'), 'integrations'],
             ['Libraries', libs.map(l => `${l.name}${l.manager ? ` (${all.find(i => i.id === l.manager)?.name || l.manager})` : ''}`).join(', '), 'libraries'],
@@ -122,7 +174,7 @@
           ].map(([k, v, s]) => html`<div><dt>${k}</dt><dd>${v || ''}</dd><a class="mq-link" href="#step=${s}">Change</a></div>`)}</dl>`);
         return [];
       }
-      const BODY = { server: serverStep, integrations: integrationsStep, libraries: librariesStep, people: peopleStep, done: doneStep };
+      const BODY = { path: pathStep, server: serverStep, integrations: integrationsStep, libraries: librariesStep, people: peopleStep, done: doneStep };
 
       /* Add an integration from the step: its typed form, saved as Settings saves it. */
       function addIntegration(type) {
@@ -153,24 +205,60 @@
       }
 
       /* ------------------------------------------------------- the page */
-      async function paint() {
+      let paintRevision = 0;
+      async function paint(focusStep = false) {
+        const revision = ++paintRevision;
         const id = step(); const n = ids.indexOf(id);
         const [, , title] = STEPS[n];
         root.innerHTML = String(html`<div class="su">
           <header class="su-brand"><span class="su-logo">${MQ.mark('horizon')}</span><b>${ws.name || 'Singularr'}</b><span class="muted">Setup</span></header>
           <nav class="mq-steps su-steps" aria-label="Setup steps">${STEPS.map(([sid, label], i) => html`<a class="mq-step" href="#step=${sid}"${raw(i < n ? ' data-done="1"' : i === n ? ' data-now="1" data-tone="info" aria-current="step"' : '')}>${label}</a>`)}</nav>
           <section class="mq-panel su-card">
-            <header class="su-head"><span class="su-kicker">${id === 'done' ? 'Done' : `Step ${n + 1} of ${STEPS.length - 1}`}</span><h1>${title}</h1></header>
+            <header class="su-head"><span class="su-kicker">${id === 'done' ? 'Done' : `Step ${n + 1} of ${STEPS.length - 1}`}</span><h1 tabindex="-1">${title}</h1></header>
             <div class="su-body" id="su-body"></div>
-            <footer class="su-foot">${n > 0 ? html`<a class="mq-btn mq-btn--ghost" href="#step=${ids[n - 1]}">${icon('left', 'mq-icon--sm')}Back</a>` : html`<span></span>`}<span class="su-count">${id === 'done' ? '' : `${n + 1} of ${STEPS.length - 1}`}</span>${id === 'done' ? html`<a class="mq-btn mq-btn--primary mq-btn--lg" href="${MQ.to('index')}">Open Singularr${icon('right', 'mq-icon--sm')}</a>` : html`<a class="mq-btn mq-btn--primary" href="#step=${ids[n + 1]}">${n === STEPS.length - 2 ? 'Finish' : 'Continue'}${icon('right', 'mq-icon--sm')}</a>`}</footer>
+            <footer class="su-foot">${n > 0 ? html`<a class="mq-btn mq-btn--ghost" href="#step=${ids[n - 1]}">${icon('left', 'mq-icon--sm')}Back</a>` : html`<span></span>`}<span class="su-count">${id === 'done' ? '' : `${n + 1} of ${STEPS.length - 1}`}</span>${id === 'done' ? html`<a class="mq-btn mq-btn--primary mq-btn--lg" href="${MQ.to('index')}">Open Singularr${icon('right', 'mq-icon--sm')}</a>` : id === 'path' ? html`<button type="button" data-continue-path class="mq-btn mq-btn--primary">Continue${icon('right', 'mq-icon--sm')}</button>` : html`<a class="mq-btn mq-btn--primary" href="#step=${ids[n + 1]}">${n === STEPS.length - 2 ? 'Finish' : 'Continue'}${icon('right', 'mq-icon--sm')}</a>`}</footer>
           </section>
           <p class="su-fine"><a class="mq-link" href="${MQ.to('settings')}">Skip to Settings</a></p></div>`);
         const body = $('#su-body', root);
         const groups = await BODY[id](body);
+        if (revision !== paintRevision) return;
         ctl = wire(body, groups, {});
+        if (focusStep) $('h1', root).focus({ preventScroll: true });
         document.title = `${STEPS[n][1]} · Setup · ${ws.name || 'Singularr'}`;
       }
       root.addEventListener('click', async e => {
+        const next = e.target.closest('[data-continue-path]');
+        const jump = e.target.closest('a[href^="#step="]');
+        if (step() === 'path' && (next || jump)) {
+          e.preventDefault();
+          if (savingPath) return;
+          if (picked !== currentPath()) {
+            if (!pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'))) {
+              $('[data-path-error]', root).textContent = 'Select the current path to continue.';
+              return;
+            }
+            savingPath = true;
+            const value = picked;
+            const body = $('#su-body', root);
+            const submit = $('[data-continue-path]', root);
+            submit.disabled = true;
+            for (const radio of $$('input[name="managementPath"]', body)) radio.disabled = true;
+            let result;
+            try { result = await save({ 'general.managementPath': value }); }
+            catch { result = { ok: false, message: 'Connection failed. Try again.' }; }
+            savingPath = false;
+            if (result.ok) pathField.value = value;
+            if (!body.isConnected) return;
+            if (!result.ok) {
+              $('[data-path-error]', body).textContent = result.errors?.['general.managementPath'] || result.message;
+              for (const radio of $$('input[name="managementPath"]', body)) radio.disabled = false;
+              submit.disabled = false;
+              return;
+            }
+          }
+          location.hash = jump ? jump.hash : 'step=server';
+          return;
+        }
         const add = e.target.closest('[data-add]'); if (add && !add.disabled) { addIntegration(add.dataset.add); return; }
         const t = e.target.closest('[data-test]');
         if (t) {
@@ -191,7 +279,7 @@
           $('[data-leave]', dlg.el).addEventListener('click', () => { ctl.discardAll(); dlg.close(); });
         }
       });
-      addEventListener('hashchange', () => { paint(); scrollTo({ top: 0 }); });
+      addEventListener('hashchange', () => { paint(true); scrollTo({ top: 0 }); });
       await paint();
     },
   });

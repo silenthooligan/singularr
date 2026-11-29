@@ -358,7 +358,7 @@
       const plex = MQ.mediaServer(ws.integrations);
       const version = String(ws.server?.version || plex?.version || '').split('-')[0];
 
-      root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Home', meta: MQ.join([ws.server?.name, version ? `${plex?.name || 'Media server'} ${version}` : ''], ' · ') })}
+      root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Home', actions: html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('setup')}#step=path">${icon('settings', 'mq-icon--sm')}Management setup</a>`, meta: MQ.join([ws.server?.name, version ? `${plex?.name || 'Media server'} ${version}` : ''], ' · ') })}
         ${stats(statList, ws)}
         <div class="mq-grid-2 home-cols">
           <div class="mq-stack home-col"><div id="attention"></div><div id="waiting"></div><div id="queue"></div>${storagePanel(ws.storage || (real ? home.storage : null) || [])}</div>

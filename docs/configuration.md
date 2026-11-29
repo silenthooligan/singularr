@@ -5,6 +5,21 @@ Singularr reads its settings from the environment. With Docker Compose they are 
 warning. Settings that have a place on the Settings page are saved there when the environment leaves
 them unset.
 
+## Management path
+
+Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. Choose **Connected stack** to set up existing services. The choice is stored for the workspace. Changing the setup path does not install software or grant write access.
+
+| Path | Configure |
+|---|---|
+| Singularr Native | Connect Plex. Add TMDB for discovery, or optional download clients and a Tdarr worker. Leave the Radarr, Sonarr, Seerr and Prowlarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
+| Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
+
+For viewer requests, this build admits Plex accounts previously synced through Seerr. A fresh native install can use the owner workspace. Independent viewer access and automatic fulfillment are planned.
+
+A management service with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
+
+`GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, send `{"values":{"general.managementPath":"connected"}}` to `PATCH /api/v1/settings`. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
+
 ## The server
 
 | Setting | Default | Meaning |
