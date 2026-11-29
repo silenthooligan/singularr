@@ -7928,6 +7928,50 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
             .all(|u| u.contains("plex.tv") || u.contains("themoviedb.org"))
     );
 
+    recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/876123",
+        200,
+        r#"{"id":876123,"name":"Test Show","seasons":[{"season_number":1,"episode_count":2}]}"#,
+    );
+    recorded.answer(Method::Get, "https://api.themoviedb.org/3/tv/876123/season/1", 200,
+        r#"{"season_number":1,"episodes":[{"episode_number":1,"name":"Pilot"},{"episode_number":3,"name":"Follow-up"}]}"#);
+    let (status, _, page) = send("GET", "/show/876123", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"href="/show/876123/season/1""#));
+    let (status, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Request S01E03"));
+    for form in [
+        "seasons=1&episode=2",
+        "seasons=1&episode=0",
+        "seasons=1&seasons=1&episode=3",
+    ] {
+        assert_eq!(
+            send("POST", "/show/876123/request", Some(&session), Some(form))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, headers, _) = send(
+        "POST",
+        "/show/876123/request",
+        Some(&session),
+        Some("seasons=1&episode=3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers["location"], "/requests?asked=1");
+    let (_, _, receipt) = send("GET", "/requests?asked=1", Some(&session), None).await;
+    assert!(receipt.contains("S01E03"));
+    let (_, _, page) = send("GET", "/show/876123/season/1", Some(&session), None).await;
+    assert!(
+        page.contains("Recorded")
+            && !page.contains("Request S01E03")
+            && page.contains("Request S01E01")
+    );
+
     // Sign-out ends it.
     let (status, headers, _) = send("POST", "/signout", Some(&session), Some("")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);

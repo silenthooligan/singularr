@@ -454,7 +454,7 @@ async fn season_metadata(
     season: i32,
 ) -> Result<Option<crate::metadata::record::SeasonRecord>, crate::metadata::MetadataError> {
     use crate::metadata::records::{season_path, season_record};
-    if tmdb < 1 || season < 0 {
+    if tmdb < 1 || season < 1 {
         return Ok(None);
     }
     let raw = state.tmdb.get_json(&season_path(tmdb, season)).await?;
