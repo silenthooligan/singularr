@@ -538,6 +538,19 @@ pub fn label(act: &Act) -> String {
 }
 
 /// The managers' acts: the delivery of `grab`, `search`, `import` and `remove`.
+pub const ACQUIRE_ACTIONS: [&str; 4] = [SEARCH, GRAB, IMPORT, REMOVE];
+
+/// The area of an act of the outbox: a manager's search, grab, import or removal is acquire's,
+/// every other act processing's (a send, the worker's actions, a run's hand-back).
+pub fn area_of_act(kind: &str, action: &str) -> crate::core::model::Area {
+    use crate::core::model::Area;
+    if kind == KIND && ACQUIRE_ACTIONS.contains(&action) {
+        Area::Acquire
+    } else {
+        Area::Processing
+    }
+}
+
 pub struct ManagerActs {
     engines: Arc<EngineSet>,
     /// The integrations' sync runs (`SINGULARR_SYNC_ENABLED`). Off, no act goes out.
@@ -784,6 +797,10 @@ pub fn with(outbox: Outbox, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
 
 #[async_trait]
 impl Deliver for ManagerActs {
+    fn area(&self, act: &Act) -> crate::core::model::Area {
+        area_of_act(&act.kind, &act.action)
+    }
+
     fn plan(&self, act: &Act) -> Plan {
         match act.action.as_str() {
             GRAB => GRAB_PLAN,

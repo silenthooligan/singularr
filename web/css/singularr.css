@@ -543,6 +543,19 @@
   .mq-toolbar-end { margin-inline-start: auto; display: flex; align-items: center; gap: 8px; }
   .mq-toolbar-count { color: var(--text-2); font-size: var(--fs-md); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .mq-active-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-block-end: var(--s3); }
+  /* One Filter button beside the search: it says how many values are chosen and opens the Filter panel, a block per
+     facet with each value's count. The chosen values stay in view as chips under the toolbar. */
+  .mq-fbtn b { margin-inline-start: 2px; color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .mq-fbtn[data-active="1"], .mq-fbtn[aria-expanded="true"] { background: var(--select); border-color: var(--accent); color: var(--text); }
+  .mq-filterpanel { margin-block-end: var(--s3); padding: 12px 14px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); }
+  .mq-fpanel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 16px 28px; align-items: start; }
+  .mq-fgroup { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+  .mq-fgroup legend { padding: 0; margin-block-end: 4px; color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }
+  .mq-fopt { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; min-block-size: 26px; padding-inline: 4px; margin-inline: -4px; border-radius: 3px; font-size: var(--fs-md); cursor: pointer; }
+  .mq-fopt:hover { background: var(--head); }
+  .mq-fopt span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mq-fopt small { color: var(--text-2); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+  .mq-fmore { display: block; margin-block-start: 4px; font-size: var(--fs-sm); }
 
   .mq-tablewrap { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--panel); }
   .mq-tablewrap--wide { overflow-x: auto; }
@@ -645,6 +658,8 @@
     .mq-table .mq-cell-title:not(.mq-cell-title--square) img, .mq-table .mq-cell-title:not(.mq-cell-title--square) .mq-noart { inline-size: 32px; block-size: 48px; }
     .mq-tablefoot label { display: none; }
     .mq-toolbar .mq-inputwrap { inline-size: 100%; }
+    .mq-filterpanel { padding: 10px 12px 12px; }
+    .mq-fpanel-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 14px 16px; }
     .mq-tabrow { flex-wrap: wrap; border: 0; }
     .mq-tabrow .mq-tabs { border-block-end: 1px solid var(--line); }
     .mq-tabrow .mq-inputwrap { inline-size: 100%; }
@@ -1108,7 +1123,20 @@
   .mq-proc-flow b { font-weight: 600; }
   .mq-proc-flow small { color: var(--text-2); font-size: var(--fs-sm); }
   .mq-proc-stats { color: var(--text-3) !important; font-variant-numeric: tabular-nums; }
-  .mq-proc-svc { color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; padding-block-start: 2px; }
+  /* The hand-off's flows in groups, each named by what runs it; the plan of the flow picked in its row. */
+  .mq-proc-groups, .mq-proc-group + .mq-proc-group { margin-block-start: 18px; }
+  .mq-proc-plan:not(:empty) { margin-block-start: 8px; padding-block-start: 10px; border-block-start: 1px solid var(--line); }
+  .mq-proc-plan .mq-kv { font-size: var(--fs-sm); gap: 5px 16px; }
+  .mq-proc-plan .mq-kv code { font-size: var(--fs-xs); }
+  .mq-proc-planwhy { margin-block-start: 10px; }
+  .mq-proc-error:not(:empty) { margin-block-end: 12px; }
+  /* The flows of a group that cannot be picked, folded under one line at its end. */
+  .mq-proc-more > summary { padding: 11px 14px; border-block-start: 1px solid var(--line); color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; list-style-position: inside; }
+  .mq-proc-more:first-child > summary { border-block-start: 0; }
+  .mq-proc-more > summary:hover, .mq-proc-more[open] > summary { background: var(--head); color: var(--text); }
+  @media (max-width: 560px) { .mq-proc-foot { flex-basis: 100%; } }
+  .mq-proc-dual { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .mq-proc-dual span { color: var(--text-2); }
   .mq-proc-how { margin-block-start: 12px; color: var(--text-2); font-size: var(--fs-md); }
   .mq-proc-how code { padding: 0 5px; border-radius: 3px; background: var(--raised); color: var(--text); font-size: var(--fs-xs); line-height: 18px; }
   .mq-proc-foot { display: flex; align-items: flex-start; gap: 7px; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.4; max-inline-size: 62ch; }
@@ -1171,6 +1199,7 @@
     .mq-btn--icon { inline-size: 40px; }
     .mq-btn--icon.mq-btn--sm { inline-size: 36px; }
     .mq-chip { block-size: 36px; }
+    .mq-fopt { min-block-size: 36px; }
     .mq-seg button, .mq-seg a { block-size: 38px; }
     .mq-menu-item { min-block-size: 42px; }
     a.mq-tag { block-size: 32px; }

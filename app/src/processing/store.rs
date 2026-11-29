@@ -1655,18 +1655,21 @@ pub async fn refuse_run(
 pub async fn hand_back_again(
     conn: &mut PgConnection,
     id: &str,
+    actor: &str,
 ) -> Result<Option<Run>, sqlx::Error> {
     let moved = move_run(conn, id, &["failed"], "handing_back", None).await?;
     if moved.is_some() {
         sqlx::query(
-            "UPDATE processing_runs SET failed_step = NULL, failure = NULL, cancel_asked_at = NULL
+            "UPDATE processing_runs SET requested_by = $2, failed_step = NULL, failure = NULL, cancel_asked_at = NULL
              WHERE id = $1",
         )
         .bind(id)
+        .bind(actor)
         .execute(&mut *conn)
         .await?;
     }
     Ok(moved.map(|mut r| {
+        r.requested_by = Some(actor.to_string());
         r.failure = None;
         r.failed_step = None;
         r
@@ -1819,16 +1822,21 @@ pub async fn record_removed(conn: &mut PgConnection, id: &str) -> Result<(), sql
 /// A failed run queued again for a retry: open once more, its failure cleared, its folder and
 /// the steps it did kept, marked so that its record in Tdarr goes before it is handed over again.
 /// A unique violation is another open run of its file, started since.
-pub async fn requeue_run(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
+pub async fn requeue_run(
+    conn: &mut PgConnection,
+    id: &str,
+    actor: &str,
+) -> Result<Option<Run>, sqlx::Error> {
     let moved = move_run(conn, id, &["failed"], "queued", None).await?;
     if moved.is_some() {
         sqlx::query(
-            "UPDATE processing_runs SET failed_step = NULL, failure = NULL, result = NULL,
+            "UPDATE processing_runs SET requested_by = $2, failed_step = NULL, failure = NULL, result = NULL,
                     seen_in_tdarr_at = NULL, cancel_asked_at = NULL, record_first = true,
                     record_removed_at = NULL, folder_removed_at = NULL
              WHERE id = $1",
         )
         .bind(id)
+        .bind(actor)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
@@ -1839,7 +1847,10 @@ pub async fn requeue_run(conn: &mut PgConnection, id: &str) -> Result<Option<Run
         .execute(&mut *conn)
         .await?;
     }
-    Ok(moved)
+    Ok(moved.map(|mut r| {
+        r.requested_by = Some(actor.to_string());
+        r
+    }))
 }
 
 /// One step of a controller run as stored.

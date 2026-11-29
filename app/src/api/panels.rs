@@ -7,7 +7,7 @@ use crate::catalog::model::Library;
 use crate::catalog::store::LibraryHoldings;
 use crate::core::checks::Check;
 use crate::core::config::{Config, Integration, IntegrationType};
-use crate::core::model::Scope;
+use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
 use crate::engines::model::{ActionView, IntegrationView};
@@ -702,8 +702,8 @@ pub struct PersonView {
     pub target: Option<String>,
     /// Since when they are known: not known in this version.
     pub since: Option<DateTime<Utc>>,
-    /// A program's scopes.
-    pub scopes: Option<Vec<Scope>>,
+    /// What a program's key may do beyond reading.
+    pub grants: Option<Vec<Grant>>,
     /// Where they come from: `configuration`, `seerr`, `keys`.
     pub source: String,
 }

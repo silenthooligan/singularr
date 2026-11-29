@@ -12,8 +12,11 @@
   const DEPARTMENTS = ['Directing', 'Writing', 'Production', 'Camera', 'Editing', 'Sound', 'Art', 'Costume & Make-Up', 'Visual Effects', 'Lighting', 'Crew'];
 
   const filesOf = t => (t.library?.editions || []).flatMap(e => (e.files || []).map(f => ({ ...f, edition: e.label, editionKey: e.key, isDefault: e.default, wanted: e.wanted })));
-  /* "HEVC 10-bit · DV HDR10+": the codec with its bit depth, then the dynamic range. */
-  const video = f => [[f.codec, f.bitDepth ? `${f.bitDepth}-bit` : ''].filter(Boolean).join(' '), f.hdr].filter(Boolean).join(' · ');
+  /* What a file is, in the names of every table (`media`); an answer without them gives its words. */
+  const mediaOf = f => (f?.media && (f.media.video || f.media.audio || f.media.range) ? f.media : { video: f?.codec, bitDepth: f?.bitDepth, range: f?.hdr, audio: f?.audio });
+  /* "HEVC · 10-bit · DV HDR10+", as the Video column of the library tables. */
+  const video = f => MQ.media.video(mediaOf(f));
+  const audio = f => MQ.media.audio(mediaOf(f));
   const stateOf = t => t.library?.state || t.state || (t.requests?.some(r => !['declined', 'available'].includes(r.status)) ? 'requested' : null);
   const inLibrary = t => ['available', 'partial'].includes(stateOf(t));
   const departmentOf = p => p.dept || p.department || 'Crew';
@@ -172,8 +175,8 @@
     const mbps = megabits(f);
     const subs = f.subs || [];
     return html`<dl class="mq-facts-row">
-      ${fact('Video', [f.codec, f.bitDepth ? `${f.bitDepth}-bit` : ''].filter(Boolean).join(' '), MQ.join([resolutionWord(f), f.hdr || (f.codec ? 'SDR' : ''), f.fps ? `${f.fps} fps` : ''], ' · '))}
-      ${fact('Audio', f.audio, fmt.langs(f.audioLangs))}
+      ${fact('Video', MQ.media.video({ video: mediaOf(f).video, bitDepth: mediaOf(f).bitDepth }), MQ.join([resolutionWord(f), mediaOf(f).range, f.fps ? `${f.fps} fps` : ''], ' · '))}
+      ${fact('Audio', audio(f), fmt.langs(f.audioLangs))}
       ${fact('Subtitles', subs.length ? (subs.length > 2 ? MQ.plural(subs.length, 'language') : fmt.langs(subs)) : html`<span class="faint">None</span>`, subs.length > 2 ? fmt.langs(subs, 6) : '', subs.length > 6 ? fmt.langs(subs, 99) : '')}
       ${fact('Size', fmt.size(f.size), MQ.join([mbps ? `${mbps >= 10 ? Math.round(mbps) : mbps.toFixed(1)} Mbps` : '', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : ''], ' · '), mbps ? 'Average bitrate' : '')}
       ${fact('Score', f.score != null ? fmt.num(f.score) : '', scoreLine(f), 'Quality profile score')}
@@ -226,7 +229,7 @@
       ${stat('Library', lib.library || 'None', lib.added ? `Added ${fmt.date(lib.added)}` : '', { word: true })}
       ${stat('Quality profile', lib.profile || 'None', lib.profile ? fitMark(below) : '', { word: true })}
       ${stat('On disk', fmt.size(size) || 'Unknown', `${MQ.plural(real.length, 'file')}${editions > 1 ? ` in ${editions} editions` : ''}`)}
-      ${many && best ? stat('Best file', MQ.quality(best), MQ.join([video(best), best.audio], ' · '), { word: true }) : ''}
+      ${many && best ? stat('Best file', MQ.quality(best), MQ.join([video(best), audio(best)], ' · '), { word: true }) : ''}
       ${stat('Monitored', lib.monitored === false ? 'No' : 'Yes', '', { word: true })}
       ${playedTile(lib.plays)}</div>`;
     const canProcess = !!t.processing && !!MQ.proc;
@@ -262,7 +265,7 @@
         title: `${f.edition}, ${[resolutionWord(f), f.source].filter(Boolean).join(' ')}`, sub: t.title, wide: true, onClose: () => el.removeAttribute('data-open'),
         body: html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>
             <div style="margin-top:12px">${MQ.kv([['Release name', f.sceneName ? html`<span class="mono" style="font-size:12px">${f.sceneName}</span>` : ''], ['Folder', t.library?.path ? html`<span class="mono" style="font-size:12px">${t.library.path}</span>` : ''], ['Library', f.library], ['Added', fmt.datetime(f.added)], ['Size', fmt.size(f.size)]])}</div>
-            <h4>Media</h4>${MQ.kv([['Quality', MQ.quality(f)], ['Video', video(f)], ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Audio', f.audio], ['Audio languages', fmt.langs(f.audioLangs, 99)], ['Subtitles', fmt.langs(f.subs, 99)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime], ['Release group', f.group],
+            <h4>Media</h4>${MQ.kv([['Quality', MQ.quality(f)], ['Video', video(f)], ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Audio', audio(f)], ['Audio languages', fmt.langs(f.audioLangs, 99)], ['Subtitles', fmt.langs(f.subs, 99)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime], ['Release group', f.group],
               ['Formats', f.formats?.length ? html`<span class="mq-tags">${f.formats.map(x => html`<span class="mq-tag">${x}</span>`)}</span>` : '']])}
             ${f.trace?.length ? html`<h4>Score</h4>${MQ.trace(f.trace, f.score)}` : ''}
             ${mine.length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${mine.map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`,
@@ -336,6 +339,15 @@
     }).sort((a, b) => (a.number || 99) - (b.number || 99));
     if (!seasons.length) { host.innerHTML = String(MQ.empty('No seasons', '', 'show')); return; }
     const picked = new Map();
+    /* The Filter of the episodes: what their files are, as on the library tables. The chosen values live in the
+       address (ep.f.<facet>); while any is chosen every season is listed and shows only the episodes whose file
+       matches, and a season with none is left out. */
+    const F = MQ.table.filters;
+    const efacets = MQ.media.facets(e => (e.file ? [mediaOf(e.file)] : []));
+    const chosen = () => Object.fromEntries(efacets.map(fc => [fc.key, MQ.hash.get('ep.f.' + fc.key)]).filter(([, v]) => v).map(([k, v]) => [k, F.unpack(v)]));
+    const fmore = new Set();
+    let fopen = false;
+    const choose = patch => MQ.hash.set(Object.fromEntries(Object.entries(patch).map(([k, v]) => ['ep.f.' + k, v])));
     /* Whether the episode rows show file names: kept in this browser, since it is how one person likes to read the list. */
     let names = false;
     try { names = localStorage.getItem('mq:epnames') === '1'; } catch { /* no storage: the switch starts off */ }
@@ -378,12 +390,14 @@
         <td class="c-num c-dim hide-md">${e.runtime ? e.runtime + ' min' : ''}</td>
         <td class="m-side">${st ? MQ.stateDot(st) : ''}</td>
         <td class="hide-md">${e.file ? MQ.quality(e.file) : ''}${procMark(t, s.number, e.number)}</td>
+        <td class="hide-lg c-dim">${e.file ? video(e.file) : ''}</td>
+        <td class="hide-lg c-dim">${e.file ? audio(e.file) : ''}</td>
         <td class="c-num hide-md">${e.file ? fmt.size(e.file.size) : ''}</td>
         <td class="c-actions">${st === 'available' || !t.library ? '' : st === 'unaired' ? MQ.act('Request', { sm: true, ghost: true, icon: 'plus', needs: 'requests', kind }) : MQ.actBtn('Search', { sm: true, ghost: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-epsearch="${e.number}"` })}</td></tr>`;
     };
-    const seasonBlock = s => {
+    const seasonBlock = (s, only) => {
       const have = haveOf(s); const total = totalOf(s);
-      const isOpen = open.has(s.number);
+      const isOpen = only ? true : open.has(s.number);
       const sel = s.eps.filter(e => picked.has(keyOf(s.number, e.number))).length;
       const size = s.eps.reduce((n, e) => n + (e.file?.size || 0), 0);
       const st = seasonState(s);
@@ -398,21 +412,34 @@
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
           ${canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : html`<span class="hide-md"></span>`}
         </div>
-        ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"></th><th style="inline-size:44px">#</th><th>Episode</th><th>Aired</th><th class="c-num hide-md">Runtime</th><th>Status</th><th class="hide-md">Quality</th><th class="c-num hide-md">Size</th><th></th></tr></thead>
-          <tbody>${s.eps.map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;
+        ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"></th><th style="inline-size:44px">#</th><th>Episode</th><th>Aired</th><th class="c-num hide-md">Runtime</th><th>Status</th><th class="hide-md">Quality</th><th class="hide-lg">Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th></th></tr></thead>
+          <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;
     };
     function paint() {
       const total = seasons.reduce((n, s) => n + totalOf(s), 0);
       const have = seasons.reduce((n, s) => n + haveOf(s), 0);
       const short = t.library ? Math.max(0, total - have) : 0;
+      const ch = chosen();
+      const filtering = Object.keys(ch).length > 0;
+      const count = Object.values(ch).reduce((n, l) => n + l.length, 0);
+      const all = seasons.flatMap(s => s.eps);
+      const hits = filtering ? seasons.map(s => [s, s.eps.filter(e => F.passes(efacets, ch, e))]).filter(([, eps]) => eps.length) : null;
+      const matched = hits ? hits.reduce((n, [, eps]) => n + eps.length, 0) : 0;
+      /* The Filter is there when the library has files of the show to say what they are. */
+      const canFilter = !!t.library && ((t.library.have || 0) > 0 || all.some(e => e.file));
       host.innerHTML = String(html`<div class="mq-toolbar">
-        <span class="mq-toolbar-count">${t.library ? `${fmt.num(have)} of ${fmt.num(total)} episodes in the library${short ? `, ${fmt.num(short)} not in the library` : ''}` : `${fmt.num(total)} episodes in ${MQ.plural(seasons.length, 'season')}`}</span>
-        <div class="mq-toolbar-end">${short ? html`<button class="mq-btn mq-btn--sm" data-pickall>Select missing</button>` : ''}${t.library ? html`<button class="mq-btn mq-btn--sm${names ? '' : ' mq-btn--ghost'}" data-names aria-pressed="${names}" data-tip="Show file names">${icon('file', 'mq-icon--sm')}File names</button>` : ''}<button class="mq-btn mq-btn--sm mq-btn--ghost" data-expand>${open.size === seasons.length ? 'Collapse all' : 'Expand all'}</button></div></div>
-        ${seasons.map(seasonBlock)}
+        ${canFilter ? html`<span class="mq-row" style="gap:6px">${F.button(count, fopen, true)}${filtering ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}</span>` : ''}
+        <span class="mq-toolbar-count">${filtering ? `${fmt.num(matched)} of ${MQ.plural(total, 'episode')}` : t.library ? `${fmt.num(have)} of ${fmt.num(total)} episodes in the library${short ? `, ${fmt.num(short)} not in the library` : ''}` : `${fmt.num(total)} episodes in ${MQ.plural(seasons.length, 'season')}`}</span>
+        <div class="mq-toolbar-end">${short && !filtering ? html`<button class="mq-btn mq-btn--sm" data-pickall>Select missing</button>` : ''}${t.library ? html`<button class="mq-btn mq-btn--sm${names ? '' : ' mq-btn--ghost'}" data-names aria-pressed="${names}" data-tip="Show file names">${icon('file', 'mq-icon--sm')}File names</button>` : ''}${filtering ? '' : html`<button class="mq-btn mq-btn--sm mq-btn--ghost" data-expand>${open.size === seasons.length ? 'Collapse all' : 'Expand all'}</button>`}</div></div>
+        <div class="mq-filterpanel" data-panel role="group" aria-label="Filters"${raw(fopen && canFilter ? '' : ' hidden')}></div>
+        ${filtering ? html`<div class="mq-active-filters">${F.chips(efacets, ch)}</div>` : ''}
+        ${hits ? (hits.length ? hits.map(([s, eps]) => seasonBlock(s, eps)) : html`<div class="mq-season">${MQ.empty('No results', '', 'filter', html`<button type="button" class="mq-btn mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>`)}</div>`) : seasons.map(s => seasonBlock(s))}
         <div class="mq-bulk"${raw(picked.size ? '' : ' hidden')}><span><b>${picked.size}</b> selected</span><span class="muted">${picked.size ? MQ.what(asWhat()) : ''}</span>
           <button class="mq-btn mq-btn--sm mq-btn--primary" data-reqsel>${icon('plus', 'mq-icon--sm')}Request</button>${t.library ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: 'data-searchsel' }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })}${t.library && MQ.releases && oneSeason() != null ? MQ.releases.button({ sm: true, season: oneSeason(), episode: oneEpisode() }) : ''}${MQ.act('Unmonitor', { sm: true, icon: 'eyeoff', needs: 'manager', kind })}
           <button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>Clear</button></div>`);
       $$('[data-some]', host).forEach(c => (c.indeterminate = true));
+      const box = $('[data-panel]', host);
+      if (box && !box.hidden) F.keepFocus(box, () => { box.innerHTML = String(F.panel(efacets, all, ch, fmore)); });
     }
     /* A season the record lists only by count gets its episodes from the server when it is opened. */
     const fill = async s => {
@@ -426,8 +453,24 @@
     /* The season every picked episode is in, when there is one; the episode, when one alone is picked. */
     function oneSeason() { const all = new Set([...picked.keys()].map(k => Number(k.split(':')[0]))); return all.size === 1 ? [...all][0] : null; }
     function oneEpisode() { return picked.size === 1 ? Number([...picked.keys()][0].split(':')[1]) : null; }
+    /* The Filter lists every episode: each season the record gives by counts alone is asked for first. */
+    const fillAll = () => Promise.all(seasons.map(fill));
+    host.onchange = e => {
+      const opt = e.target.closest('[data-opt]'); if (!opt) return;
+      const cur = new Set(chosen()[opt.dataset.opt] || []);
+      opt.checked ? cur.add(opt.dataset.v) : cur.delete(opt.dataset.v);
+      choose({ [opt.dataset.opt]: F.pack([...cur]) || null });
+      paint();
+    };
+    host.onkeydown = e => { if (e.key === 'Escape' && fopen && e.target.closest('[data-panel]')) { e.stopPropagation(); fopen = false; paint(); $('[data-filters]', host)?.focus(); } };
     host.onclick = async e => {
       const el = e.target;
+      if (el.closest('[data-filters]')) { fopen = !fopen; if (fopen) await fillAll(); paint(); if (fopen) $('[data-panel] [data-opt]', host)?.focus(); return; }
+      const mo = el.closest('[data-more]'); if (mo) { fmore.has(mo.dataset.more) ? fmore.delete(mo.dataset.more) : fmore.add(mo.dataset.more); paint(); return; }
+      if (el.closest('[data-panel]')) return;
+      const drop = el.closest('[data-drop]');
+      if (drop) { choose({ [drop.dataset.drop]: F.pack((chosen()[drop.dataset.drop] || []).filter(v => v !== drop.dataset.v)) || null }); paint(); return; }
+      if (el.closest('[data-fclear]')) { choose(Object.fromEntries(efacets.map(fc => [fc.key, null]))); paint(); return; }
       if (el.closest('[data-expand]')) { open.size === seasons.length ? open.clear() : seasons.forEach(s => open.add(s.number)); paint(); seasons.forEach(fill); return; }
       if (el.closest('[data-pickall]')) {
         await Promise.all(seasons.map(fill));
@@ -460,6 +503,10 @@
     };
     paint();
     seasons.filter(s => open.has(s.number)).forEach(fill);
+    /* A filter in the address (a link, Back) lists every season. */
+    let was = JSON.stringify(chosen());
+    if (was !== '{}') fillAll();
+    addEventListener('mq:hash', () => { const now = JSON.stringify(chosen()); if (now !== was && host.isConnected) { was = now; fillAll(); paint(); } });
   }
   function episodeDrawer(t, s, ep, stateOfEp) {
     const f = ep.file; const st = stateOfEp(ep);
@@ -468,7 +515,7 @@
       head: st ? html`<div class="mq-row" style="margin-top:6px">${MQ.badge(st)}</div>` : '',
       body: html`${ep.still ? html`<img src="${MQ.img(ep.still, 'w780')}" alt="" style="border-radius:6px;margin-top:14px;inline-size:100%">` : ''}<p class="mt-3">${ep.overview || ''}</p>
         ${f ? html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>
-            <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(f)], ['Video', [f.codec, f.hdr].filter(Boolean).join(' · ')], ['Audio', f.audio], ['Size', fmt.size(f.size)], ['Release group', f.group], ['Score', fmt.num(f.score)], ['Added', fmt.datetime(f.added)]])}</div>
+            <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(f)], ['Video', video(f)], ['Audio', audio(f)], ['Size', fmt.size(f.size)], ['Release group', f.group], ['Score', fmt.num(f.score)], ['Added', fmt.datetime(f.added)]])}</div>
             ${t.processing && MQ.proc && episodeRuns(t, s.number, ep.number).length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${episodeRuns(t, s.number, ep.number).map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`
           : html`<div class="mt-5">${MQ.callout(st === 'unaired' ? 'Not aired' : 'Not in the library', '', st === 'unaired' ? 'info' : 'warn')}</div>`}`,
       foot: f

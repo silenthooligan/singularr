@@ -204,9 +204,9 @@ pub async fn queue_read(
 }
 
 /// The acts that need the owner's look, the newest first, `limit` at most. Every unknown act needs
-/// one. So does an act a person asked for (`user:`) that failed after its route answered: later
-/// than `answered_within` after it was asked, settled since `since`. An act the owner marked not
-/// sent needs none.
+/// one. So does an act a person or a key asked for (`user:`, `key:`) that failed after its route
+/// answered: later than `answered_within` after it was asked, settled since `since`. An act the
+/// owner marked not sent needs none.
 pub async fn to_look_at<'c, E: PgExecutor<'c>>(
     conn: E,
     answered_within: Duration,
@@ -216,7 +216,8 @@ pub async fn to_look_at<'c, E: PgExecutor<'c>>(
     sqlx::query_as::<_, Act>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM acts
          WHERE state = 'unknown'
-            OR (state = 'failed' AND actor LIKE 'user:%' AND error_class IS DISTINCT FROM $4
+            OR (state = 'failed' AND (actor LIKE 'user:%' OR actor LIKE 'key:%')
+                AND error_class IS DISTINCT FROM $4
                 AND settled_at >= $1
                 AND settled_at > created_at + make_interval(secs => $2::float8))
          ORDER BY COALESCE(settled_at, sent_at, created_at) DESC, id DESC

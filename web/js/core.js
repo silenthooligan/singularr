@@ -287,6 +287,7 @@
     [/^libraries\.json$/, '/libraries', j => Array.isArray(j.libraries)],
     [/^people\.json$/, '/people', j => Array.isArray(j.people) && Array.isArray(j.roles)],
     [/^keys\.json$/, '/keys', j => Array.isArray(j.items)],
+    [/^key-grants\.json$/, '/keys/grants', j => Array.isArray(j.areas)],
     [/^jobs\.json$/, '/jobs', j => Array.isArray(j.jobs)],
     [/^system\.json$/, '/system', j => Array.isArray(j.services)],
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
@@ -481,6 +482,45 @@
     const res = q.resolution ? (q.resolution >= 2160 ? '4K' : q.resolution + 'p') : '';
     const text = [res, q.source].filter(Boolean).join(' ') || q.quality || '';
     return html`<span class="mq-qual"><b>${text}</b>${q.hdr ? html`<i data-k="hdr">${String(q.hdr).includes('DV') ? 'DV' : 'HDR'}</i>` : ''}</span>`;
+  };
+  /** What a file is, in the server's names (`media`: {video, bitDepth, range, audio, channels}): its video in the words
+      of every table and page ("HEVC · 10-bit · DV HDR10"), its audio ("EAC3 Atmos 5.1"), the text a search reads (each
+      name with the other words it is found by, `words` of the library tables) and the facets of a table whose rows
+      carry their files' names (of(row) gives the list; a row matches when any of its files does). */
+  MQ.media = {
+    video: m => (m ? [m.video, m.bitDepth ? `${m.bitDepth}-bit` : '', m.range].filter(Boolean).join(' · ') : ''),
+    audio: m => (m ? [m.audio, m.channels].filter(Boolean).join(' ') : ''),
+    text: (list, words) => (list || []).flatMap(m => [m.video, m.range, m.audio, m.channels, m.bitDepth ? `${m.bitDepth}-bit` : '']
+      .filter(Boolean).flatMap(n => [n, ...((words || {})[n] || [])])).join(' '),
+    /** The words a search finds at the start of a word only (a table's `terms`): every word of the names in the rows
+        and of `words`, so dv finds Dolby Vision and not adventure. lists: the rows' lists of names. */
+    terms(words, lists) {
+      const out = new Set();
+      const add = n => String(n).toLowerCase().split(/\s+/).forEach(w => w && out.add(w));
+      for (const [name, list] of Object.entries(words || {})) { add(name); (list || []).forEach(add); }
+      for (const list of lists) for (const m of list || []) [m.video, m.range, m.audio].forEach(n => n && add(n));
+      return out;
+    },
+    facets(of) {
+      const vals = (r, f) => [...new Set((of(r) || []).map(f).filter(Boolean))];
+      return [
+        { key: 'video', label: 'Video codec', value: r => vals(r, m => m.video), sort: 'count' },
+        { key: 'depth', label: 'Bit depth', value: r => vals(r, m => (m.bitDepth ? `${m.bitDepth}-bit` : '')) },
+        { key: 'range', label: 'Dynamic range', value: r => vals(r, m => m.range), sort: 'count' },
+        { key: 'audio', label: 'Audio codec', value: r => vals(r, m => m.audio), sort: 'count' },
+        { key: 'channels', label: 'Channels', value: r => vals(r, m => m.channels) },
+      ];
+    },
+    /** A table cell of a title's files (`media` of the library tables, each with its count of files): the words most
+        of its files have, and "+N" for the others, which its tooltip lists with their counts. which: 'video' | 'audio'. */
+    cell(list, which) {
+      const files = new Map();
+      for (const m of list || []) { const w = MQ.media[which](m); if (w) files.set(w, (files.get(w) || 0) + (m.files || 1)); }
+      const words = [...files.keys()].sort((a, b) => files.get(b) - files.get(a));
+      if (!words.length) return '';
+      const tip = words.length > 1 ? words.map(w => `${w}: ${MQ.plural(files.get(w), 'file')}`).join(', ') : '';
+      return html`<span class="mq-media"${raw(tip ? ` data-tip="${esc(tip)}"` : '')}>${words[0]}${words.length > 1 ? html` <span class="faint">+${words.length - 1}</span>` : ''}</span>`;
+    },
   };
   const SRC = [['tmdb', 'TMDB'], ['imdb', 'IMDb'], ['rt', 'RT'], ['metacritic', 'MC']];
   MQ.ratings = r => {

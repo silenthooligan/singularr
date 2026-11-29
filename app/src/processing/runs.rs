@@ -596,7 +596,10 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
 
 /// The role a run's class stands for, as run.json's `requested_by` names it: a person's run is the
 /// owner's, a rule's and a batch's are theirs. Never an address.
-pub fn requester(class: Option<&str>) -> &'static str {
+pub fn requester(class: Option<&str>, actor: Option<&str>) -> &'static str {
+    if actor.is_some_and(|actor| actor.starts_with("key:")) {
+        return "key";
+    }
     match class {
         Some("rule") => "rule",
         Some("batch") => "batch",
@@ -711,7 +714,7 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
                     run: &run.job_id,
                     created: &created,
                     trigger: run.class.as_deref().unwrap_or(HAND),
-                    requested_by: requester(run.class.as_deref()),
+                    requested_by: requester(run.class.as_deref(), run.requested_by.as_deref()),
                     flow: run.flow_key.as_deref().unwrap_or_default(),
                     version: run.flow_version.unwrap_or_default(),
                     steps_hash: &steps_hash,
@@ -1244,7 +1247,7 @@ pub async fn retry(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryE
         return Err(Refused::NotNow("The file has an open run".to_string()).into());
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    let again = match store::requeue_run(tx.conn(), id).await {
+    let again = match store::requeue_run(tx.conn(), id, actor).await {
         Ok(Some(r)) => r,
         Ok(None) => {
             return Err(Refused::NotNow("Only a failed run can be retried".to_string()).into());
@@ -1296,6 +1299,19 @@ pub async fn cancel(
             .await?
             .filter(|a| outbox::HOLDING.contains(&a.state.as_str()))
     {
+        if a.state == outbox::PENDING
+            && a.kind == super::handback::KIND
+            && a.action == crate::engines::arr::IMPORT_FILE
+        {
+            let need = crate::core::model::Need::act(
+                crate::core::model::Area::Processing,
+                &a.integration,
+                &a.action,
+            );
+            if let Some(held) = outbox::Outbox::key_hold(&deps.pool, actor, need).await? {
+                return Err(Refused::ReadOnly(held.error).into());
+            }
+        }
         let mut conn = deps.pool.acquire().await?;
         store::cancel_asked(&mut conn, id).await?;
         // A profile change follows an import that went through: it still goes, the run says so.

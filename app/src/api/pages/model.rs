@@ -221,6 +221,9 @@ pub struct LibraryTable {
     pub columns: Vec<String>,
     #[schema(value_type = Vec<Vec<Object>>)]
     pub rows: Vec<Vec<serde_json::Value>>,
+    /// The words a search finds a name of what a file is by, beside its own: `H.264` by `h264`,
+    /// `x264` and `avc`.
+    pub words: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 // Activity ----------------------------------------------------------------------------------------

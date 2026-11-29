@@ -3,11 +3,12 @@
 //! people, jobs, the system) in the shapes of `api::panels`. `routes::router` merges them with
 //! one line and `routes::openapi` merges their document.
 //!
-//! Every route needs a caller with `read` (the layer in `routes::router`). Saving the
-//! installation's settings needs the `settings` scope; a person's own values (their appearance)
-//! need a person who signs in; what Singularr may do with an integration (`read`, or `act`) is
-//! the owner's alone to change. Nothing here writes to an engine: saves go to Singularr's own
-//! tables, each with a journal event.
+//! Every route needs a caller (the layer in `routes::router`). Saving the installation's settings
+//! needs the owner or a key whose `settings` grant covers Singularr's `settings`; a person's own
+//! values (their appearance) need a person who signs in; what Singularr may do with an
+//! integration (`read`, or `act`) is changed by the owner or a key whose `settings` grant covers
+//! Singularr's `access` (`api::gates`). Nothing here writes to an engine: saves go to Singularr's
+//! own tables, each with a journal event.
 
 use super::panels::{
     self, CacheView, CheckEntry, IntegrationDetail, IntegrationPanel, IntegrationPanels,
@@ -23,7 +24,7 @@ use crate::core::checks::{self, Check};
 use crate::core::config::Integration;
 use crate::core::db;
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::{EventQuery, Paging, Scope};
+use crate::core::model::{Area, EventQuery, Need, Paging};
 use crate::core::outbound::Access;
 use crate::core::runtime;
 use crate::core::schema::ProblemDoc;
@@ -358,7 +359,7 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
         out.push(access_field(
             &i.id,
             &access,
-            matches!(caller, Caller::Owner { .. }),
+            caller.allows(Need::change(Area::Settings, "access")),
         ));
     }
     out
@@ -366,15 +367,16 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
 
 /// What Singularr may do with an integration, as a field of its own part (`access`): `read` or
 /// `act`, with where the value comes from and what fixes it. It is saved with
-/// `PATCH /api/v1/integrations/{id}`, not with the settings route, and only by the owner.
-fn access_field(id: &str, access: &AccessState, owner: bool) -> FieldView {
+/// `PATCH /api/v1/integrations/{id}`, not with the settings route: by the owner, or a key whose
+/// grant covers Singularr's `access` (`may`).
+fn access_field(id: &str, access: &AccessState, may: bool) -> FieldView {
     let mut f = own_field(id, "access", "Access", "select", "access");
     f.value = Some(json!(access.access.as_str()));
     f.default = Some(json!(Access::Read.as_str()));
     f.source = access.source.to_string();
     f.env = access.env.clone();
     f.file = access.file.clone();
-    f.editable = owner && access.editable();
+    f.editable = may && access.editable();
     f.restart = false;
     f.options = Some(
         [(Access::Read, "Read-only"), (Access::Act, "Write access")]
@@ -491,8 +493,8 @@ async fn integration_detail(
 }
 
 /// Say what Singularr may do with an integration: every action at once (`{"access": "act"}`)
-/// or action by action (`{"actions": {"grab": "act"}}`). The owner alone may. It is in force at
-/// once, without a restart. Each action that changes is an `integration_access_changed` event.
+/// or action by action (`{"actions": {"grab": "act"}}`). It is in force at once, without a
+/// restart. Each action that changes is an `integration_access_changed` event.
 /// 400 for a type Singularr has no action for, or an action the type does not have. 409 when the
 /// environment or the instance file fixes the access, naming the variable or the file.
 #[utoipa::path(patch, path = "/api/v1/integrations/{id}", tag = "system", request_body = IntegrationPatch,
@@ -505,11 +507,6 @@ async fn integration_patch(
     ApiPath(id): ApiPath<String>,
     ApiJson(patch): ApiJson<IntegrationPatch>,
 ) -> Result<Response, AppError> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Err(AppError::Forbidden(
-            "Only the owner can change integration access.".to_string(),
-        ));
-    }
     let word = |text: &str| {
         Access::parse(text).ok_or_else(|| {
             AppError::bad_request(format!(
@@ -744,16 +741,14 @@ async fn integration_test(
     }))
 }
 
-/// Read an integration now: every job that reads it is woken. Needs `library`, like a folder
+/// Read an integration now: every job that reads it is woken. A job of the library, like a folder
 /// scan: it asks the integration more.
 #[utoipa::path(post, path = "/api/v1/integrations/{id}/sync", tag = "system", params(("id" = String, Path, description = "The integration's id")),
     responses((status = 202, body = Started), (status = 404, body = ProblemDoc), (status = 409, description = "Nothing to start: the sync is off, nothing reads it, or its jobs are running", body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn integration_sync(
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, AppError> {
-    caller.require(Scope::Library)?;
     if state.config.integration(&id).is_none() {
         return Err(AppError::not_found(format!(
             "There is no integration `{id}`."
@@ -830,16 +825,17 @@ async fn libraries(State(state): State<AppState>) -> ApiResult<LibraryPanels> {
     }))
 }
 
-/// Who signs in: the owner (by address, to callers with `settings`), the people the server is
-/// shared with (their Seerr accounts, with their requests and their last sign-in on the
-/// portal), and the programs with API keys; the roles and their permissions, as data.
+/// Who signs in: the owner (by address, to the owner and keys with the `settings` grant), the
+/// people the server is shared with (their Seerr accounts, with their requests and their last
+/// sign-in on the portal), and, to the owner alone, the programs with API keys and their grants;
+/// the roles and their permissions, as data.
 #[utoipa::path(get, path = "/api/v1/people", tag = "system",
     responses((status = 200, body = PeoplePanel), (status = 401, body = ProblemDoc)))]
 async fn people(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> ApiResult<PeoplePanel> {
-    let may_see = caller.has(Scope::Settings);
+    let may_see = caller.allows(Need::read(Area::Settings));
     let blank = |id: String, name: String, kind: &str, source: &str| PersonView {
         id,
         name,
@@ -854,7 +850,7 @@ async fn people(
         auto_approve: None,
         target: None,
         since: None,
-        scopes: None,
+        grants: None,
         source: source.to_string(),
     };
     let mut people: Vec<PersonView> = state
@@ -900,20 +896,18 @@ async fn people(
             });
         }
     }
-    for k in auth::list_keys(&state.pool)
-        .await?
-        .into_iter()
-        .filter(|k| k.revoked_at.is_none())
-    {
+    // The keys are the owner's alone: listed to the owner, to no key.
+    let keys = if caller.owner_only("API keys").is_ok() {
+        auth::list_keys(&state.pool).await?
+    } else {
+        Vec::new()
+    };
+    for k in keys.into_iter().filter(|k| k.revoked_at.is_none()) {
         people.push(PersonView {
-            role: k
-                .scopes
-                .contains(&Scope::Admin)
-                .then(|| "admin".to_string()),
             sign_in: Some("key".to_string()),
             last_seen: k.last_used,
             since: Some(k.created_at),
-            scopes: Some(k.scopes),
+            grants: Some(k.grants),
             ..blank(format!("key-{}", k.id), k.name, "program", "keys")
         });
     }
@@ -993,15 +987,13 @@ async fn jobs_list(State(state): State<AppState>) -> ApiResult<JobsPanel> {
     }))
 }
 
-/// Run a job now: its schedule queues a run at once, then keeps its interval. Needs `library`.
+/// Run a job now: its schedule queues a run at once, then keeps its interval.
 #[utoipa::path(post, path = "/api/v1/jobs/{id}/run", tag = "system", params(("id" = String, Path, description = "The job's id: radarr:titles, folder:music")),
     responses((status = 202, body = Started), (status = 404, body = ProblemDoc), (status = 409, description = "It is running now", body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn job_run(
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, AppError> {
-    caller.require(Scope::Library)?;
     let none = || AppError::not_found(format!("There is no job `{id}`."));
     if crate::lifecycle::jobs::listed(&id).is_none() {
         return Err(none());

@@ -286,6 +286,7 @@ pub async fn restore(
     journal: &Journal,
     version: i64,
     actor: &str,
+    restore_naming: bool,
 ) -> Result<(Saved, ActivePolicy), SaveError> {
     let old = at(pool, version)
         .await?
@@ -302,7 +303,11 @@ pub async fn restore(
         what,
         || old.model.clone(),
         |m| {
-            *m = old.model.clone();
+            let mut restored = old.model.clone();
+            if !restore_naming {
+                restored.naming.clone_from(&m.naming);
+            }
+            *m = restored;
             Ok(())
         },
     )

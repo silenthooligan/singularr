@@ -2,7 +2,8 @@
 //!
 //! `GET /api/v1/profiles` and `/api/v1/lists` answer the model of the policy in force: the saved
 //! model, or the pinned policy file read into the model (read-only, with Import). A change is
-//! the owner's, and only while the saved model is the source: each is a new version
+//! the owner's, or a key's whose `settings` grant covers Singularr's `profiles` (`api::gates`), and
+//! only while the saved model is the source: each is a new version naming its author
 //! (`policy::saved`), put in force at once, and the library's files are assessed again.
 //! `POST /api/v1/profiles/preview` ranks releases under a draft profile without saving it.
 
@@ -12,6 +13,7 @@ use crate::catalog::ingest::Assess;
 use crate::catalog::store::{self as catalog_store, HeldFile, ReleaseTags};
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
+use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use crate::policy::saved::{self, Change, Origin, SaveError, Saved};
 use crate::policy::{ActiveEditions, ActivePolicy, PolicySource, held_context};
@@ -69,16 +71,6 @@ fn save_failed(e: SaveError) -> Refused {
     }
 }
 
-fn owner_only(caller: &Caller) -> Result<(), Refused> {
-    if matches!(caller, Caller::Owner { .. }) {
-        Ok(())
-    } else {
-        Err(fail(AppError::Forbidden(
-            "Only the owner may change quality profiles, lists and naming.".to_string(),
-        )))
-    }
-}
-
 /// The problem a change meets while the policy file is in force: it names the file.
 fn pinned(state: &AppState) -> Refused {
     let file = &state.config.policy_path;
@@ -111,6 +103,7 @@ pub struct SourceView {
     /// The newest saved version, when and by whom it was saved.
     pub version: Option<i64>,
     pub saved_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_optional_actor")]
     pub saved_by: Option<String>,
 }
 
@@ -231,7 +224,7 @@ pub async fn apply_source(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
-/// A change of the saved model by the owner, put in force at once.
+/// A change of the saved model, put in force at once. Who may make it is the gates' (`profiles`).
 async fn edit<T>(
     state: &AppState,
     caller: &Caller,
@@ -239,7 +232,6 @@ async fn edit<T>(
     subject: &str,
     f: impl FnOnce(&mut Model) -> Result<T, SaveError>,
 ) -> Result<(T, Saved), Refused> {
-    owner_only(caller)?;
     if saved::origin(&state.settings) == Origin::File {
         return Err(pinned(state));
     }
@@ -434,7 +426,6 @@ async fn profile_create(
     Extension(caller): Extension<Caller>,
     ApiJson(mut p): ApiJson<Profile>,
 ) -> Answer {
-    owner_only(&caller)?;
     p.name = p.name.trim().to_string();
     if p.name.is_empty() {
         return Err(fail(AppError::bad_request("`name` is required.")));
@@ -545,7 +536,6 @@ async fn profile_duplicate(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> Answer {
-    owner_only(&caller)?;
     let cur = current(&state).await?;
     let taken: BTreeSet<String> = cur.model.profiles.iter().map(|x| x.id.clone()).collect();
     let new_id = unique_id(&format!("{id}-copy"), &taken);
@@ -975,7 +965,6 @@ async fn list_create(
     Extension(caller): Extension<Caller>,
     ApiJson(mut list): ApiJson<List>,
 ) -> Answer {
-    owner_only(&caller)?;
     clean(&mut list);
     if list.name.is_empty() {
         return Err(fail(AppError::bad_request("`name` is required.")));
@@ -1084,7 +1073,6 @@ async fn rule_create(
     Extension(caller): Extension<Caller>,
     ApiJson(mut rule): ApiJson<Rule>,
 ) -> Answer {
-    owner_only(&caller)?;
     rule.name = rule.name.trim().to_string();
     if rule.name.is_empty() {
         return Err(fail(AppError::bad_request("`name` is required.")));
@@ -1230,7 +1218,6 @@ async fn policy_import(
     Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<ImportQuery>,
 ) -> Answer {
-    owner_only(&caller)?;
     let mode = q.mode.unwrap_or_default();
     let field = state.settings.field(saved::SOURCE, &caller);
     if let Some(var) = field.as_ref().and_then(|f| f.env.clone())
@@ -1372,7 +1359,7 @@ async fn policy_versions(
                 "version": r.version,
                 "action": r.action,
                 "subject": r.subject,
-                "savedBy": r.saved_by,
+                "savedBy": singularr_platform::auth::response_actor(&r.saved_by),
                 "savedAt": r.saved_at,
                 "hash": r.hash,
                 "inForce": Some(r.version) == in_force,
@@ -1399,7 +1386,7 @@ async fn policy_version(State(state): State<AppState>, ApiPath(version): ApiPath
         "version": s.version,
         "action": s.action,
         "subject": s.subject,
-        "savedBy": s.saved_by,
+        "savedBy": singularr_platform::auth::response_actor(&s.saved_by),
         "savedAt": s.saved_at,
         "hash": s.hash,
         "model": s.model,
@@ -1417,13 +1404,18 @@ async fn policy_restore(
     Extension(caller): Extension<Caller>,
     ApiPath(version): ApiPath<i64>,
 ) -> Answer {
-    owner_only(&caller)?;
     if saved::origin(&state.settings) == Origin::File {
         return Err(pinned(&state));
     }
-    let (saved, active) = saved::restore(&state.pool, &state.journal, version, &caller.actor())
-        .await
-        .map_err(save_failed)?;
+    let (saved, active) = saved::restore(
+        &state.pool,
+        &state.journal,
+        version,
+        &caller.actor(),
+        caller.allows(Need::change(Area::Settings, "naming")),
+    )
+    .await
+    .map_err(save_failed)?;
     activate(&state, active).await?;
     Ok(Json(json!({"version": saved.version, "restored": version})).into_response())
 }

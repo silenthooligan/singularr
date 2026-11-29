@@ -1,7 +1,7 @@
 /* Settings. The sidebar carries the sections (#tab=<id>); one section fills the page, and below 1100 px,
    where the sidebar has no sub-pages, a section switch sits at the top. Sections, groups and fields come
    from GET /api/v1/settings and are drawn by the kit (settings-kit.js). Collections are panels with routes
-   of their own: integrations, libraries, people and roles, channels, jobs and cache, keys and webhooks,
+   of their own: integrations, libraries, people and roles, channels, jobs and cache, keys with their grants and webhooks,
    services and the about box. A drawer is addressable too: #tab=integrations&open=<id>. */
 (() => {
   'use strict';
@@ -16,13 +16,8 @@
   };
   const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home video' };
   const SIGNIN = { plex: 'Plex account', proxy: 'Proxy header', key: 'API key', email: 'Email link' };
-  const SCOPES = [
-    ['read', 'Read titles, activity, requests and the journal'],
-    ['library', 'Change titles: monitoring, quality profiles, searches'],
-    ['acquire', 'Grab releases and manage downloads'],
-    ['settings', 'Change settings and integrations'],
-    ['admin', 'Everything, including people and keys'],
-  ];
+  /* The areas a key may be granted, as the API names them. */
+  const AREAS = { all: 'All', acquire: 'Acquire', processing: 'Processing', library: 'Library', settings: 'Settings', stats: 'Statistics' };
   const humanize = k => (k == null || k === '' ? '' : fmt.cap(String(k).replace(/[._-]+/g, ' ')));
   const plural = (n, word) => `${fmt.num(n)} ${word}`;
   const ago = v => (v ? html`<span data-tip="${fmt.datetime(v)}">${fmt.rel(v)}</span>` : html`<span class="faint">Never</span>`);
@@ -589,6 +584,8 @@
       };
 
       /* -------------------------------------------------------------- keys */
+      /* A key reads; its grants say what more it may do: areas, each whole or narrowed to listed actions of its
+         integrations and of Singularr itself (GET /api/v1/keys/grants). The keys are the owner's alone. */
       const KEYS_DEMO = 'mq:keys:demo';
       const demoKeys = () => { try { return JSON.parse(localStorage.getItem(KEYS_DEMO)) || { added: [], revoked: {} }; } catch { return { added: [], revoked: {} }; } };
       const putDemoKeys = v => { try { localStorage.setItem(KEYS_DEMO, JSON.stringify(v)); return true; } catch { return false; } };
@@ -602,9 +599,24 @@
         const dk = demoKeys();
         return { items: [...dk.added, ...base].map(k => (dk.revoked[k.id] ? { ...k, revoked_at: dk.revoked[k.id] } : k)) };
       }
+      const areaLabel = a => AREAS[a] || humanize(a);
+      const countOf = g => Object.values(g.actions || {}).reduce((n, list) => n + (list || []).length, 0);
+      /** A grant in a few words: the area, and how many actions a narrowed one lists. */
+      const grantWords = g => {
+        if (!g.actions) return areaLabel(g.area);
+        const n = countOf(g);
+        return `${areaLabel(g.area)}: ${n === 0 ? 'read-only' : n === 1 ? '1 action' : plural(n, 'actions')}`;
+      };
+      /** The grants of a key as tags; a key without any is read-only. */
+      const grantTags = k => {
+        if (k.reads === false) return html`<span class="mq-tag tone-bad">No read access</span>`;
+        const gs = k.grants || [];
+        if (!gs.length) return html`<span class="mq-tag">Read-only</span>`;
+        return html`<span class="mq-tags">${gs.map(g => html`<span class="mq-tag">${grantWords(g)}</span>`)}</span>`;
+      };
       PANELS.keys = async slot => {
         const d = await loadKeys();
-        slot.innerHTML = String(html`${d.denied ? MQ.callout('Owner or admin access required', '', 'warn') : d.failed ? MQ.callout("Couldn't load keys", d.error, 'bad') : ''}<div data-keys></div>`);
+        slot.innerHTML = String(html`${d.denied ? MQ.callout('Owner access required', '', 'warn') : d.failed ? MQ.callout("Couldn't load keys", d.error, 'bad') : ''}<div data-keys></div>`);
         MQ.table($('[data-keys]', slot), {
           id: 'keys', rows: d.items, pageSize: 0, sticky: false, api: 'GET /api/v1/keys', noun: 'key', searchPlaceholder: 'Filter keys',
           heading: html`<div class="mq-section-head"><h2>API keys</h2></div>`,
@@ -613,7 +625,7 @@
           empty: { title: 'No keys', text: '', icon: 'api' },
           columns: [
             { key: 'name', label: 'Name', always: true, m: 'main', width: '24%', render: k => html`<span class="mq-cell-two"><b>${k.name}</b><small class="mono">${k.prefix}${'•'.repeat(8)}</small></span>` },
-            { key: 'scopes', label: 'Scopes', m: 'sub', sort: false, render: k => html`<span class="mq-tags">${(k.scopes || []).map(s => html`<span class="mq-tag mono">${s}</span>`)}</span>` },
+            { key: 'grants', label: 'Grants', m: 'sub', sort: false, value: k => (k.grants || []).map(grantWords).join(' '), render: grantTags },
             { key: 'created_at', label: 'Created', m: 'hide', cls: 'c-dim', render: k => html`<span class="mq-cell-two"><span>${fmt.date(k.created_at)}</span><small>${k.created_by || ''}</small></span>` },
             { key: 'last_used', label: 'Last used', m: 'side', value: k => k.last_used || '', render: k => (k.revoked_at ? html`<span class="tone-bad">Revoked ${fmt.rel(k.revoked_at)}</span>` : ago(k.last_used)) },
             { key: 'act', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: k => (k.revoked_at || d.denied ? '' : html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost mq-btn--danger" data-revoke="${k.id}">Revoke</button>`) },
@@ -626,37 +638,76 @@
         };
       };
       PANELS.keys.place = 'top';
+      /** One area of the grants: its switch, and below it once on, all of its actions or the ones picked. */
+      const grantRow = a => {
+        const narrows = (a.integrations || []).some(i => (i.actions || []).length);
+        return html`<div class="st-grant" data-area="${a.area}">
+          <label class="st-scope"><input type="checkbox" class="mq-check" data-area-on="${a.area}"><span><b>${a.label}</b><small>${a.detail}</small></span></label>
+          ${narrows ? html`<div class="st-grant-more" hidden>
+            <div class="mq-seg" role="group" aria-label="${a.label} actions"><button type="button" data-mode="all" aria-pressed="true">All actions</button><button type="button" data-mode="only" aria-pressed="false">Selected actions</button></div>
+            <div class="st-grant-actions" hidden>${a.integrations.filter(i => (i.actions || []).length).map(i => html`<fieldset class="st-grant-int"><legend>${i.name}</legend>${i.actions.map(x => html`<label class="st-grant-act"><input type="checkbox" class="mq-check" data-int="${i.id}" value="${x.id}"><span>${x.label}</span></label>`)}</fieldset>`)}</div>
+          </div>` : ''}
+        </div>`;
+      };
+      /** The grants as the form holds them, as `POST /api/v1/keys` takes them. */
+      const grantsIn = box => {
+        if ($('[data-area-on="all"]', box)?.checked) return [{ area: 'all' }];
+        return $$('.st-grant', box).filter(r => r.dataset.area !== 'all' && $('[data-area-on]', r).checked).map(r => {
+          const area = r.dataset.area;
+          if ($('[data-mode="only"]', r)?.getAttribute('aria-pressed') !== 'true') return { area };
+          const actions = {};
+          for (const c of $$('[data-int]:checked', r)) (actions[c.dataset.int] ||= []).push(c.value);
+          return { area, actions };
+        });
+      };
       function createKey(done) {
         const dlg = MQ.dialog({
-          title: 'Create key',
+          title: 'Create key', wide: true,
           body: html`<div data-step="form"><div class="mq-field"><label for="key-name">Name</label><input class="mq-input" id="key-name" placeholder="Home dashboard" autofocus><small class="st-err" data-name-err></small></div>
-            <div class="mq-field mt-5"><span class="mq-label">Scopes</span><div class="st-scopes">${SCOPES.map(([s, t], i) => html`<label class="st-scope"><input type="checkbox" class="mq-check" value="${s}"${raw(i === 0 ? ' checked' : '')}><span><b class="mono">${s}</b><small>${t}</small></span></label>`)}</div></div></div>
+            <div class="mq-field mt-5"><span class="mq-label">Grants</span><small class="st-fine">None: read-only</small><div class="st-scopes st-grants" data-grants><span class="faint">Loading</span></div></div></div>
             <div data-step="done" hidden></div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-create>Create key</button>`,
         });
+        const box = $('[data-grants]', dlg.el);
+        (async () => {
+          const areas = (await get('key-grants.json'))?.areas || [];
+          box.innerHTML = String(html`${grantRow({ area: 'all', label: AREAS.all, detail: 'Every area', integrations: [] })}${areas.map(grantRow)}`);
+        })();
+        /* An area on shows its choice of actions; `all` stands for every area. */
+        box.addEventListener('change', e => {
+          const on = e.target.closest('[data-area-on]'); if (!on) return;
+          const row = on.closest('.st-grant');
+          const more = $('.st-grant-more', row); if (more) more.hidden = !on.checked;
+          if (on.dataset.areaOn === 'all') for (const r of $$('.st-grant', box)) if (r !== row) { r.toggleAttribute('data-off', on.checked); for (const c of $$('input', r)) c.disabled = on.checked; for (const b of $$('button', r)) b.disabled = on.checked; }
+        });
+        box.addEventListener('click', e => {
+          const b = e.target.closest('[data-mode]'); if (!b) return;
+          const row = b.closest('.st-grant');
+          for (const x of $$('[data-mode]', row)) x.setAttribute('aria-pressed', String(x === b));
+          $('.st-grant-actions', row).hidden = b.dataset.mode !== 'only';
+        });
         $('[data-create]', dlg.el).addEventListener('click', async e => {
           const name = $('#key-name', dlg.el).value.trim();
-          const scopes = $$('.st-scope input:checked', dlg.el).map(x => x.value);
+          const grants = grantsIn(box);
           if (!name) { $('[data-name-err]', dlg.el).textContent = 'Name required'; return; }
-          if (!scopes.length) { $('[data-name-err]', dlg.el).textContent = 'Select at least one scope'; return; }
           e.currentTarget.disabled = true;
           let secret; let note = '';
           if (MQ.live) {
-            const r = await MQ.send('POST', '/keys', { name, scopes });
+            const r = await MQ.send('POST', '/keys', { name, grants });
             if (!r.ok) { e.currentTarget.disabled = false; $('[data-name-err]', dlg.el).textContent = r.data?.detail || r.data?.title || "Couldn't create key"; return; }
             secret = r.data.secret;
           } else {
             const bytes = new Uint8Array(20); crypto.getRandomValues(bytes);
             secret = 'mq_' + [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
             const dk = demoKeys();
-            dk.added.unshift({ id: 'demo-' + Date.now(), name, prefix: secret.slice(0, 7), scopes, created_by: 'This browser', created_at: new Date(MQ.now).toISOString(), last_used: null, revoked_at: null });
+            dk.added.unshift({ id: 'demo-' + Date.now(), name, prefix: secret.slice(0, 7), grants, reads: true, created_by: 'This browser', created_at: new Date(MQ.now).toISOString(), last_used: null, revoked_at: null });
             if (!putDemoKeys(dk)) { $('[data-name-err]', dlg.el).textContent = "Couldn't save in this browser"; return; }
             note = 'Demo key, not valid';
           }
           $('[data-step="form"]', dlg.el).hidden = true;
-          const box = $('[data-step="done"]', dlg.el); box.hidden = false;
-          box.innerHTML = String(html`${MQ.callout('Copy the key now', 'Shown only once', 'warn')}
-            <div class="mq-field mt-5"><span class="mq-label">${name} · ${scopes.join(', ')}</span><pre class="mq-code st-newkey">${secret}</pre></div>${note ? html`<p class="st-fine mt-3">${note}</p>` : ''}`);
+          const shown = $('[data-step="done"]', dlg.el); shown.hidden = false;
+          shown.innerHTML = String(html`${MQ.callout('Copy the key now', 'Shown only once', 'warn')}
+            <div class="mq-field mt-5"><span class="mq-label">${name} · ${grants.length ? grants.map(grantWords).join(', ') : 'Read-only'}</span><pre class="mq-code st-newkey">${secret}</pre></div>${note ? html`<p class="st-fine mt-3">${note}</p>` : ''}`);
           e.currentTarget.remove();
           $('.mq-dialog-foot', dlg.el).insertAdjacentHTML('beforeend', String(html`<button type="button" class="mq-btn mq-btn--primary" data-copykey>${icon('copy', 'mq-icon--sm')}Copy</button>`));
           $('[data-copykey]', dlg.el).addEventListener('click', () => MQ.copy(secret, 'API key'));

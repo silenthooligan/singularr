@@ -1477,7 +1477,7 @@ pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs:
     }
     hb.since = Some(Utc::now());
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    let again = match store::hand_back_again(tx.conn(), &run.id).await {
+    let again = match store::hand_back_again(tx.conn(), &run.id, actor).await {
         Ok(Some(r)) => r,
         Ok(None) => {
             return Err(

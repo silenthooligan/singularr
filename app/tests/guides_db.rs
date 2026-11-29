@@ -20,7 +20,7 @@ use singularr::api::state::{AppState, Inner};
 use singularr::core::auth::{self, Caller};
 use singularr::core::config::Config;
 use singularr::core::journal::{Fence, Journal};
-use singularr::core::model::{NewApiKey, Scope};
+use singularr::core::model::{Area, Grant, NewApiKey};
 use singularr::core::outbound::recorded::Recorded;
 use singularr::core::outbound::{Method, OutRequest, OutResponse, Outbound, Transport};
 use singularr::core::runtime::{self, LeaseError, Runtime, Schedule, Timing};
@@ -2673,11 +2673,11 @@ async fn owner_get(app: &axum::Router, path: &str) -> Value {
 
 /// A key that reads and nothing more.
 async fn reader_key(pool: &PgPool, journal: &Journal) -> String {
-    key_with(pool, journal, "reader", &[Scope::Read]).await
+    key_with(pool, journal, "reader", Vec::new()).await
 }
 
-/// A key with these scopes, as its `Authorization` header.
-async fn key_with(pool: &PgPool, journal: &Journal, name: &str, scopes: &[Scope]) -> String {
+/// A key with these grants, as its `Authorization` header.
+async fn key_with(pool: &PgPool, journal: &Journal, name: &str, grants: Vec<Grant>) -> String {
     let owner = Caller::Owner {
         email: "owner@example.com".into(),
     };
@@ -2687,8 +2687,9 @@ async fn key_with(pool: &PgPool, journal: &Journal, name: &str, scopes: &[Scope]
         &owner,
         &NewApiKey {
             name: name.into(),
-            scopes: scopes.to_vec(),
+            grants,
         },
+        &[],
     )
     .await
     .unwrap();
@@ -2944,18 +2945,24 @@ async fn the_routes_read_the_catalog_and_a_check_is_asked_for_and_followed() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(answered["cache-control"], "no-store");
 
-    // A check is asked for by whoever may run a job: the owner, a key with `library`, a key
-    // with `admin`. A key that reads may not. This process runs no job for it so far: there
-    // is none to ask.
+    // A check is asked for by whoever may run a job: the owner, a key granted `library`, a key
+    // granted every area. A key that reads may not. This process runs no job for it so far:
+    // there is none to ask.
     let library = key_with(
         &t.pool,
         &deps.journal,
         "library",
-        &[Scope::Read, Scope::Library],
+        vec![Grant::whole(Area::Library)],
     )
     .await;
     let as_library = [("authorization", library.as_str())];
-    let admin = key_with(&t.pool, &deps.journal, "admin", &[Scope::Admin]).await;
+    let admin = key_with(
+        &t.pool,
+        &deps.journal,
+        "admin",
+        vec![Grant::whole(Area::All)],
+    )
+    .await;
     let as_admin = [("authorization", admin.as_str())];
     for caller in [&as_library, &as_admin] {
         let (status, seen) = call(&routes, "GET", "/api/v1/guides", caller).await;

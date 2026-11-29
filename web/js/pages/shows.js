@@ -1,7 +1,8 @@
 /* Shows: the show library as posters or as a table, on the pattern of Movies. A row says the
    seasons and the episodes the library has of the total and when the next episode airs; views
-   for missing episodes, airing soon, recently added. ?library=<id> keeps to one show library
-   when the server has several. */
+   for missing episodes, airing soon, recently added; the Filter panel, what the episode files are
+   among the rest (a show matches when any of its episode files does). ?library=<id> keeps to one
+   show library when the server has several. */
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $ } = MQ;
@@ -20,7 +21,10 @@
     async render(root, ws) {
       const libs = (ws.libraries || []).filter(l => l.kind === 'show');
       const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
-      const all = MQ.rows(await MQ.data('library-shows.json'));
+      const data = await MQ.data('library-shows.json');
+      const all = MQ.rows(data);
+      /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
+      const words = data?.words || {};
       const rows = lib && libs.length > 1 ? all.filter(r => r.library === lib.id || r.library === lib.name) : all;
       const libraries = [...new Set(rows.map(r => r.library).filter(Boolean))];
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
@@ -57,6 +61,8 @@
         { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => (libs.find(l => l.id === r.library)?.name || r.library || '') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'plays', label: 'Plays', type: 'num', optional: true, render: r => (r.plays ? fmt.num(r.plays) : none('0')) },
+        { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
+        { key: 'audio', label: 'Audio', cls: 'hide-lg c-dim', value: r => MQ.media.audio(r.media?.[0]), render: r => MQ.media.cell(r.media, 'audio') },
       ];
       const decades = [...new Set(rows.map(r => decade(r.year)).filter(Boolean))].sort().reverse();
       /* A view earns its tab when the library has rows for it. */
@@ -73,6 +79,7 @@
       const facets = [
         { key: 'status', label: 'Show status', labels: { continuing: 'Continuing', ended: 'Ended', upcoming: 'Upcoming' }, order: ['continuing', 'upcoming', 'ended'] },
         { key: 'network', label: 'Network', sort: 'count' },
+        ...MQ.media.facets(r => r.media),
         { key: 'genre', label: 'Genre', value: r => r.genres },
         { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades },
         { key: 'certification', label: 'Certification', sort: 'count' },
@@ -91,8 +98,8 @@
       const bulk = label => ({ label, needs: 'manager', kind: 'show' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'show', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' },
-        searchPlaceholder: 'Filter by title, network, genre',
-        search: r => `${r.title} ${r.year || ''} ${r.network || ''} ${(r.genres || []).join(' ')}`,
+        searchPlaceholder: 'Filter by title, network, genre, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
+        search: r => `${r.title} ${r.year || ''} ${r.network || ''} ${(r.genres || []).join(' ')} ${MQ.media.text(r.media, words)}`,
         bulk: [
           { ...bulk('Search missing'), icon: 'search' }, { ...bulk('Refresh metadata'), icon: 'refresh' },
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete shows'), icon: 'trash', tone: 'bad' },

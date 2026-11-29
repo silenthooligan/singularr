@@ -77,8 +77,8 @@ pub struct FolderProblem {
     /// What is wrong, in a few words: `Couldn't read`, `Refused`, `Wrong file name`,
     /// `Too large`, `Link outside the folder`, `Not a file`, `No library`, `Name not UTF-8`.
     pub what: String,
-    /// The parser's or the check's own text, or the system's word for a read that failed. The
-    /// owner alone is shown it.
+    /// The parser's or the check's own text, or the system's word for a read that failed. Shown to
+    /// the owner and the keys that hold `processing`.
     pub detail: Option<String>,
 }
 

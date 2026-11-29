@@ -131,7 +131,7 @@ pub struct Field<C> {
     pub saves: bool,
     /// A change takes effect at the next start.
     pub restart: bool,
-    /// Shown only to callers that hold the `settings` scope.
+    /// Shown only to the owner and to keys that hold the `settings` grant.
     pub private: bool,
 }
 

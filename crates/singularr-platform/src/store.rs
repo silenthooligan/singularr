@@ -1,6 +1,6 @@
 //! SQL over the platform's tables: `events` and `api_keys`, plus the two health questions.
 
-use super::model::{ApiKeyInfo, Event, EventQuery, Paging, Scope};
+use super::model::{ApiKeyInfo, Area, Event, EventQuery, Grant, Paging};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 
@@ -73,6 +73,21 @@ pub async fn append_events(
     })
 }
 
+/// Project before filtering, counting or ordering, so a search cannot recover an audit
+/// identity that the response would hide.
+fn events_from(qb: &mut QueryBuilder<Postgres>, caller: Option<&super::auth::Caller>) {
+    let Some(caller @ super::auth::Caller::Key { id, .. }) = caller else {
+        qb.push(" FROM events");
+        return;
+    };
+    qb.push(" FROM (SELECT id, at, kind, subject_type, subject_id, cause, body, CASE ");
+    if !caller.allows(super::model::Need::read(Area::Settings)) {
+        qb.push("WHEN actor LIKE 'user:%' THEN 'user:Owner' ");
+    }
+    qb.push("WHEN actor LIKE 'key:%' AND actor NOT LIKE ").push_bind(format!("key:{id}:%"))
+      .push(" THEN 'key:API key' ELSE actor END AS actor FROM events WHERE subject_type <> 'key') visible");
+}
+
 fn event_filters(qb: &mut QueryBuilder<Postgres>, q: &EventQuery) {
     qb.push(" WHERE true");
     if let Some(kind) = q.kind.as_deref().filter(|k| !k.trim().is_empty()) {
@@ -125,11 +140,24 @@ pub async fn list_events(
     q: &EventQuery,
     paging: Paging,
 ) -> Result<(Vec<Event>, i64), sqlx::Error> {
-    let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM events");
+    list_events_hiding(pool, q, paging, None).await
+}
+
+/// [`list_events`] without the events about these kinds of subject: `key` for a caller that is a
+/// key (the keys' events are the owner's to read).
+pub async fn list_events_hiding(
+    pool: &PgPool,
+    q: &EventQuery,
+    paging: Paging,
+    caller: Option<&super::auth::Caller>,
+) -> Result<(Vec<Event>, i64), sqlx::Error> {
+    let mut count = QueryBuilder::<Postgres>::new("SELECT count(*)");
+    events_from(&mut count, caller);
     event_filters(&mut count, q);
     let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
 
-    let mut list = QueryBuilder::<Postgres>::new(format!("SELECT {EVENT_COLUMNS} FROM events"));
+    let mut list = QueryBuilder::<Postgres>::new(format!("SELECT {EVENT_COLUMNS}"));
+    events_from(&mut list, caller);
     event_filters(&mut list, q);
     let ascending = q
         .order
@@ -174,8 +202,23 @@ pub async fn find_events(
     before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<Event>, sqlx::Error> {
-    let mut qb =
-        QueryBuilder::<Postgres>::new(format!("SELECT {EVENT_COLUMNS} FROM events WHERE true"));
+    find_events_hiding(pool, kinds, actors, words, before, limit, None).await
+}
+
+/// [`find_events`] without the events about these kinds of subject: `key` for a caller that is a
+/// key.
+pub async fn find_events_hiding(
+    pool: &PgPool,
+    kinds: &[String],
+    actors: &[String],
+    words: Option<&str>,
+    before: Option<i64>,
+    limit: i64,
+    caller: Option<&super::auth::Caller>,
+) -> Result<Vec<Event>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(format!("SELECT {EVENT_COLUMNS}"));
+    events_from(&mut qb, caller);
+    qb.push(" WHERE true");
     if !kinds.is_empty() {
         qb.push(" AND kind = ANY(")
             .push_bind(kinds.to_vec())
@@ -255,7 +298,12 @@ pub struct ApiKeyRow {
     pub name: String,
     pub prefix: String,
     pub sha256: String,
+    /// The scopes of a key made before grants; `read` alone for one made since. A key without
+    /// `read` is refused every route.
     pub scopes: Vec<String>,
+    /// What it may do beyond reading (migration 0036), as stored: read per row ([`Self::grants`]),
+    /// so that one row that does not read breaks no listing.
+    pub grants: serde_json::Value,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
@@ -263,16 +311,32 @@ pub struct ApiKeyRow {
 }
 
 impl ApiKeyRow {
-    pub fn scopes(&self) -> Vec<Scope> {
-        self.scopes.iter().filter_map(|s| Scope::parse(s)).collect()
+    /// It reads: every key made since grants, and a key made before them with `read`.
+    pub fn reads(&self) -> bool {
+        self.scopes.iter().any(|s| s == "read")
+    }
+
+    /// Its grants. `None` when they do not read as grants (an area of a later version, a hand
+    /// edit) or name `all` with actions, which no key is made with: such a key is refused every
+    /// route.
+    pub fn grants(&self) -> Option<Vec<Grant>> {
+        serde_json::from_value::<Vec<Grant>>(self.grants.clone())
+            .ok()
+            .filter(|gs| {
+                !gs.iter()
+                    .any(|g| g.area == Area::All && g.actions.is_some())
+            })
     }
 
     pub fn info(&self) -> ApiKeyInfo {
+        let grants = self.grants();
         ApiKeyInfo {
             id: self.id,
             name: self.name.clone(),
             prefix: self.prefix.clone(),
-            scopes: self.scopes(),
+            grants_valid: grants.is_some(),
+            grants: grants.unwrap_or_default(),
+            reads: self.reads(),
             created_by: self.created_by.clone(),
             created_at: self.created_at,
             last_used: self.last_used,
@@ -282,26 +346,26 @@ impl ApiKeyRow {
 }
 
 const KEY_COLUMNS: &str =
-    "id, name, prefix, sha256, scopes, created_by, created_at, last_used, revoked_at";
+    "id, name, prefix, sha256, scopes, grants, created_by, created_at, last_used, revoked_at";
 
+/// A new key: it reads (`scopes` is `read`) and holds `grants`.
 pub async fn insert_api_key(
     conn: &mut PgConnection,
     name: &str,
     prefix: &str,
     sha256: &str,
-    scopes: &[Scope],
+    grants: &[Grant],
     created_by: &str,
 ) -> Result<ApiKeyRow, sqlx::Error> {
-    let scopes: Vec<String> = scopes.iter().map(|s| s.as_str().to_string()).collect();
-    sqlx::query_as::<_, ApiKeyRow>(
-        "INSERT INTO api_keys (name, prefix, sha256, scopes, created_by)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, prefix, sha256, scopes, created_by, created_at, last_used, revoked_at",
-    )
+    sqlx::query_as::<_, ApiKeyRow>(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO api_keys (name, prefix, sha256, scopes, grants, created_by)
+         VALUES ($1, $2, $3, ARRAY['read'], $4, $5)
+         RETURNING {KEY_COLUMNS}"
+    )))
     .bind(name)
     .bind(prefix)
     .bind(sha256)
-    .bind(scopes)
+    .bind(sqlx::types::Json(grants))
     .bind(created_by)
     .fetch_one(conn)
     .await
@@ -312,6 +376,16 @@ pub async fn list_api_keys(pool: &PgPool) -> Result<Vec<ApiKeyRow>, sqlx::Error>
         "SELECT {KEY_COLUMNS} FROM api_keys ORDER BY revoked_at IS NOT NULL, created_at DESC"
     )))
     .fetch_all(pool)
+    .await
+}
+
+/// The key with this id, revoked or not.
+pub async fn api_key(pool: &PgPool, id: i64) -> Result<Option<ApiKeyRow>, sqlx::Error> {
+    sqlx::query_as::<_, ApiKeyRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {KEY_COLUMNS} FROM api_keys WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
     .await
 }
 
@@ -333,10 +407,10 @@ pub async fn revoke_api_key(
     conn: &mut PgConnection,
     id: i64,
 ) -> Result<Option<ApiKeyRow>, sqlx::Error> {
-    sqlx::query_as::<_, ApiKeyRow>(
+    sqlx::query_as::<_, ApiKeyRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL
-         RETURNING id, name, prefix, sha256, scopes, created_by, created_at, last_used, revoked_at",
-    )
+         RETURNING {KEY_COLUMNS}"
+    )))
     .bind(id)
     .fetch_optional(conn)
     .await

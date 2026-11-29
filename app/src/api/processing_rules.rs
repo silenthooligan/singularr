@@ -13,6 +13,7 @@ use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
+use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::read_only_words;
 use crate::processing::model::{Run, file_name};
@@ -86,8 +87,10 @@ pub struct RuleView {
     pub flow_label: String,
     pub version: i32,
     pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub created_by: String,
     pub updated_at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub updated_by: String,
     /// What its log holds, by outcome.
     pub counts: OutcomeCounts,
@@ -103,6 +106,7 @@ pub struct VersionView {
     #[schema(value_type = Object)]
     pub body: serde_json::Value,
     pub saved_at: DateTime<Utc>,
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub saved_by: String,
 }
 
@@ -266,14 +270,6 @@ fn view(state: &AppState, rule: &RuleRow, counts: &[store::LogCount]) -> RuleVie
     }
 }
 
-fn owner_only(caller: &Caller, what: &str) -> AppResult<()> {
-    if matches!(caller, Caller::Owner { .. }) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(format!("Only the owner can {what}.")))
-    }
-}
-
 /// A rule as it may be saved: its words trimmed, and every part checked.
 fn checked(state: &AppState, mut body: RuleBody) -> AppResult<RuleBody> {
     body.name = body.name.trim().to_string();
@@ -394,7 +390,7 @@ async fn rules_one(
     }))
 }
 
-/// Add a rule. The owner alone. An import rule that is off only watches: its log says what it
+/// Add a rule. An import rule that is off only watches: its log says what it
 /// would have sent.
 #[utoipa::path(post, path = "/api/v1/processing/rules", tag = "processing", request_body = RuleBody,
     responses((status = 201, body = RuleView), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -403,8 +399,10 @@ async fn rules_add(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> AppResult<Response> {
-    owner_only(&caller, "change processing rules")?;
     let body = checked(&state, body)?;
+    if body.enabled {
+        caller.may(Need::act(Area::Processing, &body.service, "send"))?;
+    }
     let actor = caller.actor();
     let mut conn = state.pool.acquire().await?;
     let rule = store::insert_rule(&mut conn, &body, &actor).await?;
@@ -420,7 +418,7 @@ async fn rules_add(
     Ok((StatusCode::CREATED, Json(view(&state, &rule, &[]))).into_response())
 }
 
-/// Save a rule again: its next version. The owner alone.
+/// Save a rule again: its next version.
 #[utoipa::path(put, path = "/api/v1/processing/rules/{id}", tag = "processing", request_body = RuleBody,
     params(("id" = i64, Path, description = "The rule's id")),
     responses((status = 200, body = RuleView), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
@@ -431,8 +429,10 @@ async fn rules_save(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> AppResult<Json<RuleView>> {
-    owner_only(&caller, "change processing rules")?;
     let body = checked(&state, body)?;
+    if body.enabled {
+        caller.may(Need::act(Area::Processing, &body.service, "send"))?;
+    }
     let actor = caller.actor();
     let mut conn = state.pool.acquire().await?;
     let rule = store::update_rule(&mut conn, id, &body, &actor)
@@ -451,7 +451,7 @@ async fn rules_save(
     Ok(Json(view(&state, &rule, &counts)))
 }
 
-/// Remove a rule: it is never evaluated again; its log and versions stay. The owner alone.
+/// Remove a rule: it is never evaluated again; its log and versions stay.
 #[utoipa::path(delete, path = "/api/v1/processing/rules/{id}", tag = "processing",
     params(("id" = i64, Path, description = "The rule's id")),
     responses((status = 204, description = "Removed"), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -460,7 +460,6 @@ async fn rules_remove(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<StatusCode> {
-    owner_only(&caller, "change processing rules")?;
     let actor = caller.actor();
     let mut conn = state.pool.acquire().await?;
     let rule = store::remove_rule(&mut conn, id, &actor)
@@ -602,12 +601,12 @@ async fn rules_log(
 }
 
 /// Run a rule now for the files it matches: the ones not sent before, at most fifty, each
-/// decided and logged like an import. The owner alone, for a rule that is on, while Singularr may
-/// act on its service.
+/// decided and logged like an import. For a rule that is on, while Singularr may act on its
+/// service, and for a key whose `processing` grant covers the service's `send`.
 #[utoipa::path(post, path = "/api/v1/processing/rules/{id}/run", tag = "processing",
     params(("id" = i64, Path, description = "The rule's id")),
     responses((status = 200, body = RunAnswer),
-        (status = 403, description = "Not the owner; or `singularr.not_allowed`: the service is read-only", body = ProblemDoc),
+        (status = 403, description = "A key whose grants leave the service's `send` out; or `singularr.not_allowed`: the service is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "`singularr.conflict`: the rule is off", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn rules_run(
@@ -615,10 +614,10 @@ async fn rules_run(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
-    owner_only(&caller, "run processing rules")?;
     let rule = store::rule(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
+    caller.may(Need::act(Area::Processing, &rule.service, "send"))?;
     if !rule.enabled {
         return Ok(problem(
             StatusCode::CONFLICT,
@@ -641,6 +640,7 @@ async fn rules_run(
         &rule,
         state.config.sync.enabled,
         &state.outbox(),
+        &caller.actor(),
     )
     .await
     .map_err(AppError::Internal)?;

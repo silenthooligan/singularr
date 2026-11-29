@@ -250,10 +250,12 @@
   doc.addEventListener('click', e => { if (e.target.closest('[data-signin]')) { e.preventDefault(); e.stopPropagation(); location.reload(); } }, true);
   /** GET under /api/v1 when a server is there. Null in the demo, and when the route fails. */
   const api = (MQ.api = path => (MQ.live ? getJson('/api/v1' + path).catch(() => null) : Promise.resolve(null)));
-  /** POST, PUT, PATCH or DELETE under /api/v1. Resolves to {ok, status, data}; never rejects. */
+  /** A fresh key for one call: an act asked for twice under one key is sent once. */
+  const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
   MQ.send = async (method, path, body) => {
     try {
-      const r = await fetch('/api/v1' + path, { method, headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const r = await fetch('/api/v1' + path, { method, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -481,6 +483,45 @@
     const text = [res, q.source].filter(Boolean).join(' ') || q.quality || '';
     return html`<span class="mq-qual"><b>${text}</b>${q.hdr ? html`<i data-k="hdr">${String(q.hdr).includes('DV') ? 'DV' : 'HDR'}</i>` : ''}</span>`;
   };
+  /** What a file is, in the server's names (`media`: {video, bitDepth, range, audio, channels}): its video in the words
+      of every table and page ("HEVC · 10-bit · DV HDR10"), its audio ("EAC3 Atmos 5.1"), the text a search reads (each
+      name with the other words it is found by, `words` of the library tables) and the facets of a table whose rows
+      carry their files' names (of(row) gives the list; a row matches when any of its files does). */
+  MQ.media = {
+    video: m => (m ? [m.video, m.bitDepth ? `${m.bitDepth}-bit` : '', m.range].filter(Boolean).join(' · ') : ''),
+    audio: m => (m ? [m.audio, m.channels].filter(Boolean).join(' ') : ''),
+    text: (list, words) => (list || []).flatMap(m => [m.video, m.range, m.audio, m.channels, m.bitDepth ? `${m.bitDepth}-bit` : '']
+      .filter(Boolean).flatMap(n => [n, ...((words || {})[n] || [])])).join(' '),
+    /** The words a search finds at the start of a word only (a table's `terms`): every word of the names in the rows
+        and of `words`, so dv finds Dolby Vision and not adventure. lists: the rows' lists of names. */
+    terms(words, lists) {
+      const out = new Set();
+      const add = n => String(n).toLowerCase().split(/\s+/).forEach(w => w && out.add(w));
+      for (const [name, list] of Object.entries(words || {})) { add(name); (list || []).forEach(add); }
+      for (const list of lists) for (const m of list || []) [m.video, m.range, m.audio].forEach(n => n && add(n));
+      return out;
+    },
+    facets(of) {
+      const vals = (r, f) => [...new Set((of(r) || []).map(f).filter(Boolean))];
+      return [
+        { key: 'video', label: 'Video codec', value: r => vals(r, m => m.video), sort: 'count' },
+        { key: 'depth', label: 'Bit depth', value: r => vals(r, m => (m.bitDepth ? `${m.bitDepth}-bit` : '')) },
+        { key: 'range', label: 'Dynamic range', value: r => vals(r, m => m.range), sort: 'count' },
+        { key: 'audio', label: 'Audio codec', value: r => vals(r, m => m.audio), sort: 'count' },
+        { key: 'channels', label: 'Channels', value: r => vals(r, m => m.channels) },
+      ];
+    },
+    /** A table cell of a title's files (`media` of the library tables, each with its count of files): the words most
+        of its files have, and "+N" for the others, which its tooltip lists with their counts. which: 'video' | 'audio'. */
+    cell(list, which) {
+      const files = new Map();
+      for (const m of list || []) { const w = MQ.media[which](m); if (w) files.set(w, (files.get(w) || 0) + (m.files || 1)); }
+      const words = [...files.keys()].sort((a, b) => files.get(b) - files.get(a));
+      if (!words.length) return '';
+      const tip = words.length > 1 ? words.map(w => `${w}: ${MQ.plural(files.get(w), 'file')}`).join(', ') : '';
+      return html`<span class="mq-media"${raw(tip ? ` data-tip="${esc(tip)}"` : '')}>${words[0]}${words.length > 1 ? html` <span class="faint">+${words.length - 1}</span>` : ''}</span>`;
+    },
+  };
   const SRC = [['tmdb', 'TMDB'], ['imdb', 'IMDb'], ['rt', 'RT'], ['metacritic', 'MC']];
   MQ.ratings = r => {
     if (!r) return '';
@@ -591,6 +632,74 @@
     let box = $('.mq-toasts'); if (!box) { box = MQ.el('<div class="mq-toasts" role="status"></div>'); doc.body.append(box); }
     const t = MQ.el(html`<div class="mq-toast" data-tone="${tone}"><span>${text}</span></div>`); box.append(t); setTimeout(() => t.remove(), 4200);
   };
+  /* A page left for another ends its follows, one kept by the browser to come back to included. */
+  let pagesLeft = 0;
+  addEventListener('pagehide', () => { pagesLeft += 1; });
+  /** An act of the outbox read every 2 s until it rests: sent, confirmed, unconfirmed, failed or cancelled. A sent act
+      is read `settle` more times, for the read that confirms it, an unconfirmed one `unknown` more times, for the reads
+      that may settle it. `alive` says whether what shows the act is still on
+      the page: once it is gone the reads end. It is required: no follow outlives its page. Null then, or after
+      15 min. */
+  MQ.follow = async (id, alive, { settle = 0, unknown = 0 } = {}) => {
+    if (id == null || typeof alive !== 'function') return null;
+    const end = Date.now() + 15 * 60000;
+    const shown = pagesLeft;
+    let sent = 0;
+    let unclear = 0;
+    while (Date.now() < end) {
+      await new Promise(go => setTimeout(go, 2000));
+      if (shown !== pagesLeft || !alive()) return null;
+      const act = await api(`/acts/${encodeURIComponent(id)}`);
+      if (!act || act.state === 'pending' || act.state === 'sending') continue;
+      if (act.state === 'sent' && sent++ < settle) continue;
+      if (act.state === 'unknown' && unclear++ < unknown) continue;
+      return act;
+    }
+    return null;
+  };
+  /** What a manager's route answers for an act at rest, in its shape ({ok, status, data}): the answer a page shows
+      when it followed the act past the route's wait. */
+  MQ.actAnswer = act => {
+    const name = (MQ.workspace?.integrations || []).find(i => i.id === act.integration)?.name || act.integration;
+    if (act.state === 'sent' || act.state === 'confirmed') return { ok: true, status: 200, data: { act_id: act.id, manager: act.integration, command: act.result?.command ?? null, state: act.state } };
+    if (act.state === 'unknown') return { ok: false, status: 504, data: { code: 'singularr.unconfirmed', act: act.id, detail: `${name} gave no clear answer and may have taken it.` } };
+    if (act.state === 'cancelled') return { ok: false, status: 409, data: { act: act.id, detail: 'Canceled' } };
+    const status = { access: 403, refused: 422, not_offered: 409, sync_off: 409, stranded: 409, by_hand: 409, moved_on: 409, absent: 409, gone: 404 }[act.errorClass] || 502;
+    /* One sentence a class. A refusal is in the service's own words, one line; a connection's error stays on the act. */
+    const said = MQ.said(act.error);
+    const words = { access: `Read-only on ${name}.`, refused: said ? `${name} refused: ${said}` : `${name} refused.`, not_offered: `Not supported by ${name}.`, sync_off: 'Integration sync is off.',
+      stranded: `Never sent to ${name}.`, by_hand: 'Marked not sent.', moved_on: 'The worker moved on to another job.', gone: `The node is gone from ${name}.`,
+      unavailable: `${name} is not configured.`, absent: `${name}: ${act.error || 'Not done'}.` }[act.errorClass];
+    return { ok: false, status, data: { act: act.id, detail: words || `Could not reach ${name}.` } };
+  };
+  /** A service's own words fit for a toast: one line, no control character, 160 characters at most. */
+  MQ.said = text => {
+    const plain = [...String(text ?? '')].map(c => { const n = c.codePointAt(0); return n < 32 || (n >= 127 && n < 160) ? ' ' : c; }).join('');
+    const line = plain.replace(/\s+/g, ' ').trim();
+    return line.length > 160 ? `${line.slice(0, 159).trimEnd()}\u2026` : line;
+  };
+  /** The owner's word that an unconfirmed act did take place: it is confirmed by hand and what a confirmation
+      records is recorded. `done` runs once it is marked. */
+  MQ.markDone = (act, done) => {
+    const ask = MQ.dialog({ title: 'Mark as done?', body: html`<p>For a change seen in the service. It is recorded as done by hand.</p>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Mark done</button>` });
+    $('[data-yes]', ask.el).addEventListener('click', async () => {
+      const r = await MQ.send('POST', `/acts/${encodeURIComponent(act)}/done`);
+      ask.close();
+      if (r.ok) { MQ.toast('Marked done', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't mark done", 'bad');
+    });
+  };
+  /** The owner's word that an unconfirmed send never reached the service: its file is free again, for the
+      rules and for a new send. `done` runs once it is marked. */
+  MQ.notSent = (act, done, line = 'It can be asked for again.') => {
+    const ask = MQ.dialog({ title: 'Mark as not sent?', body: html`<p>${line}</p>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Mark not sent</button>` });
+    $('[data-yes]', ask.el).addEventListener('click', async () => {
+      const r = await MQ.send('POST', `/acts/${encodeURIComponent(act)}/not-sent`);
+      ask.close();
+      if (r.ok) { MQ.toast('Marked not sent', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't mark not sent", 'bad');
+    });
+  };
   /* Tooltips: any element with data-tip. A control that cannot act carries aria-disabled, never the disabled
      attribute (a disabled button gets no pointer events in some browsers), so its tooltip shows under the pointer
      and on keyboard focus like any other. */
@@ -665,22 +774,25 @@
      group, where the record carries one). The order is the one a name is taken in. */
   const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'] };
   /** The tooltip of a control that cannot act. needs: 'manager' (kind 'movie' or 'show' picks the manager of that kind;
-      without a kind every manager is named), 'requests', 'downloads', 'server' or 'processing'. It reads "Needs write
-      access to Radarr" when an integration of that group is configured and read-only, and "Not available" otherwise:
-      nothing is named, no such integration is configured, or it has write access and the control is still not one
-      that acts. The name is the integration's own, from the workspace. */
-  MQ.needTip = (needs, kind) => {
+      without a kind every manager is named), 'requests', 'downloads', 'server' or 'processing'. action: the id of the
+      act the control sends (grab, search, import, remove). It reads "Needs write access to Radarr" when an integration
+      of that group is configured and that action of it is read-only, and "Not available" otherwise: nothing is named,
+      no such integration is configured, it declares no such action, or the action has write access and the control is
+      still not one that acts. Without an action an integration is named while none of its actions has write access.
+      The name is the integration's own, from the workspace. */
+  MQ.needTip = (needs, kind, action) => {
     const types = needs === 'manager' && kind ? [{ movie: 'radarr', show: 'sonarr' }[kind]] : NEED[needs] || [];
     const group = needs === 'manager' ? (kind ? '' : 'managers') : needs;
     const rank = i => { const n = types.indexOf(i.type); return n < 0 ? types.length : n; };
     const all = (MQ.workspace?.integrations || []).filter(i => i && i.name && (types.includes(i.type) || (group && i.group === group))).sort((a, b) => rank(a) - rank(b));
     if (needs === 'server') return all.length ? `Not on ${all[0].name}` : 'No media server';
-    const names = [...new Set((needs === 'manager' ? all : all.slice(0, 1)).filter(i => i.access !== 'act').map(i => i.name))];
+    const readOnly = i => (action ? (i.actions || []).some(a => a.id === action && a.access !== 'act') : i.access !== 'act');
+    const names = [...new Set((needs === 'manager' ? all : all.slice(0, 1)).filter(readOnly).map(i => i.name))];
     return names.length ? `Needs write access to ${names.join(' and ')}` : 'Not available';
   };
   /** The attributes of a control that cannot act, for a button a page writes itself:
       html`<button type="button" class="mq-btn"${MQ.off('requests')}>Approve</button>`. */
-  MQ.off = (needs, kind) => raw(` aria-disabled="true" data-tip="${esc(MQ.needTip(needs, kind))}"`);
+  MQ.off = (needs, kind, action) => raw(` aria-disabled="true" data-tip="${esc(MQ.needTip(needs, kind, action))}"`);
 
   /* --------------------------------------------------------------- address state */
   /* State that should survive a reload lives after the #: tab=queue&kind=movie */
@@ -754,9 +866,9 @@
       ...((ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
         children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
-      { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats' },
+      { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [sub('Overview'), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
       { group: 'Automate' },
-      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
+      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
       { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: MQ.SETTINGS.map(([id, label], n) => sub(label, n ? { tab: id } : {})) },
@@ -845,8 +957,16 @@
     $('#mq-bell')?.addEventListener('click', async e => {
       const a = e.currentTarget; const list = ws.attention || (MQ.live ? [] : (await MQ.maybe('home.json'))?.attention || []);
       const all = MQ.to('activity', null, { state: 'attention' });
-      MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(x => html`<a class="mq-menu-item" href="${x.href || all}" style="align-items:flex-start"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
+      /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. */
+      const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`;
+      const row = x => (x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
+      const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
         : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in Activity</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
+      m?.el.addEventListener('click', ev => {
+        const d = ev.target.closest('[data-done]'); if (d) { m.close(); MQ.markDone(d.dataset.done, () => location.reload()); return; }
+        const b = ev.target.closest('[data-notsent]'); if (!b) return;
+        m.close(); MQ.notSent(b.dataset.notsent, () => location.reload());
+      });
     });
     $('#mq-help')?.addEventListener('click', () => MQ.dialog({ title: 'Keyboard shortcuts', body: MQ.kv([['Search', raw('<kbd>Ctrl</kbd> <kbd>K</kbd> or <kbd>/</kbd>')], ['Move between rows', raw('<kbd>J</kbd> <kbd>K</kbd> or arrow keys')], ['Open row', raw('<kbd>Enter</kbd>')], ['Select row', raw('<kbd>X</kbd>')], ['Close drawer or menu', raw('<kbd>Esc</kbd>')]]) }));
     search(ws);
@@ -1010,19 +1130,20 @@
   /** The standard page header. opts: title, meta, sub, crumbs [{label, href}], actions (markup). */
   MQ.head = opts => html`${opts.crumbs ? html`<nav class="mq-crumbs" aria-label="Breadcrumb">${MQ.join(opts.crumbs.map(c => c.href ? html`<a href="${c.href}">${c.label}</a>` : html`<span>${c.label}</span>`), icon('right'))}</nav>` : ''}
     <header class="mq-head"><h1>${opts.title}${opts.meta != null ? html`<span class="mq-head-meta">${opts.meta}</span>` : ''}</h1>${opts.actions ? html`<div class="mq-head-actions">${opts.actions}</div>` : ''}${opts.sub ? html`<p class="mq-head-sub">${opts.sub}</p>` : ''}</header>`;
-  /** A control that cannot act: a disabled button whose tooltip says what it needs (MQ.needTip). o: needs and kind (what
-      it needs), icon, primary, ghost, sm, danger, iconOnly (the label names the button and is not drawn). */
-  MQ.act = (label, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}${o.iconOnly ? ' mq-btn--icon' : ''}"${MQ.off(o.needs, o.kind)}${raw(o.iconOnly ? ` aria-label="${esc(label)}"` : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${o.iconOnly ? '' : label}</button>`;
-  /** Whether a control may act now: a server is behind the page and Singularr may act on the integration it needs
-      (needs and kind as for MQ.needTip). */
-  MQ.mayAct = (needs, kind) => {
+  /** A control that cannot act: a disabled button whose tooltip says what it needs (MQ.needTip). o: needs, kind and
+      action (what it needs), icon, primary, ghost, sm, danger, iconOnly (the label names the button and is not drawn). */
+  MQ.act = (label, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}${o.iconOnly ? ' mq-btn--icon' : ''}"${MQ.off(o.needs, o.kind, o.action)}${raw(o.iconOnly ? ` aria-label="${esc(label)}"` : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${o.iconOnly ? '' : label}</button>`;
+  /** Whether a control may act now: a server is behind the page and the action of the integration it needs has write
+      access (needs, kind and action as for MQ.needTip). Without an action: any action of it. */
+  MQ.mayAct = (needs, kind, action) => {
     if (!MQ.live) return false;
     const types = needs === 'manager' && kind ? [{ movie: 'radarr', show: 'sonarr' }[kind]] : NEED[needs] || [];
-    return (MQ.workspace?.integrations || []).some(i => types.includes(i.type) && i.access === 'act');
+    const acts = i => (action ? (i.actions || []).some(a => a.id === action && a.access === 'act') : i.access === 'act');
+    return (MQ.workspace?.integrations || []).some(i => types.includes(i.type) && acts(i));
   };
   /** A button that acts when MQ.mayAct allows it, else the same button drawn as one that cannot act (MQ.act). o: as
       MQ.act, and data: the attribute markup the page's click handler finds it by ('data-search'). */
-  MQ.actBtn = (label, o = {}) => (MQ.mayAct(o.needs, o.kind)
+  MQ.actBtn = (label, o = {}) => (MQ.mayAct(o.needs, o.kind, o.action)
     ? html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}"${raw(o.data ? ' ' + o.data : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${label}</button>`
     : MQ.act(label, o));
   /** Ask before an act: the title is the act as a question, one line of consequence, Cancel and the verb. Resolves true

@@ -40,7 +40,10 @@
 
 pub mod store;
 
+use crate::store as store_keys;
+
 use crate::journal::{Journal, JournalTx, NewEvent, event};
+use crate::model::{Area, Need, covers};
 use crate::runtime::{Cx, Done, Failed, Handler, Retry};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -96,6 +99,9 @@ pub const HOLDING: [&str; 4] = [PENDING, SENDING, SENT, UNKNOWN];
 
 /// The class of a failed act whose action's access was taken back before its send.
 pub const ACCESS: &str = "access";
+/// The class of a failed act a key asked for that the key may no longer ask at its send: the key
+/// is gone or revoked, or its grants leave the act out.
+pub const GRANT: &str = "grant";
 /// The class of a failed act of an action this process delivers no act of.
 pub const UNAVAILABLE: &str = "unavailable";
 /// The class of a failed act a read proved absent.
@@ -208,7 +214,7 @@ pub struct NewAct {
     pub request: Value,
     /// What it is about: (`title`, its id).
     pub subject: Option<(String, String)>,
-    /// Who asks: `user:<address>`, `key:<name>`, `rule:<id>`.
+    /// Who asks: `user:<address>`, `key:<id>:<name>`, `rule:<id>`.
     pub actor: String,
     /// The event that led to it.
     pub caused_by: Option<i64>,
@@ -385,6 +391,12 @@ pub trait Deliver: Send + Sync + 'static {
     /// off. `None` when it may go out.
     fn held(&self, act: &Act) -> Option<Held>;
 
+    /// The area of a key's grants its acts fall in: processing unless the domain says otherwise
+    /// (a manager's search, grab, import and removal are acquire's).
+    fn area(&self, _act: &Act) -> Area {
+        Area::Processing
+    }
+
     /// Send it once. The sender never retries an act.
     async fn send(&self, act: &Act) -> Delivered;
 
@@ -472,6 +484,7 @@ pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
         "already_staged" => return own().unwrap_or_else(|| "Already staged".to_string()),
         "unauthorized" => return own().unwrap_or_else(|| "Unauthorized".to_string()),
         ACCESS => "Read-only",
+        GRANT => return own().unwrap_or_else(|| "Not granted".to_string()),
         UNAVAILABLE => "Not configured",
         STRANDED => "Never sent",
         BY_HAND => "Marked not sent",
@@ -612,6 +625,39 @@ impl Outbox {
             .cloned()
     }
 
+    /// The area of a key's grants an act falls in: its delivery's word, processing for an action
+    /// this process delivers no act of.
+    pub fn area(&self, act: &Act) -> Area {
+        self.of(act).map_or(Area::Processing, |d| d.area(act))
+    }
+
+    /// Why an act a key asked for may not go out now: the key is gone or revoked, cannot read,
+    /// its grants do not read, or they leave the act out (its area, its integration and action).
+    /// An act of the owner, a rule or a job is never held here.
+    pub async fn key_hold(
+        pool: &PgPool,
+        actor: &str,
+        need: Need<'_>,
+    ) -> Result<Option<Held>, sqlx::Error> {
+        let Some((id, _)) = crate::auth::key_of_actor(actor) else {
+            return Ok(None);
+        };
+        let row = match id {
+            Some(id) => store_keys::api_key(pool, id).await?,
+            None => None,
+        };
+        let why = match row {
+            None => Some("Key gone"),
+            Some(r) if r.revoked_at.is_some() => Some("Key revoked"),
+            Some(r) => match r.grants().filter(|_| r.reads()) {
+                None => Some("Key refused"),
+                Some(grants) if !covers(&grants, &need) => Some("Not in the key's grants"),
+                Some(_) => None,
+            },
+        };
+        Ok(why.map(|w| Held::new(w, GRANT)))
+    }
+
     /// The words of an act: what it is about, from its action's delivery. None for an action this
     /// process delivers no act of.
     pub fn words(&self, act: &Act) -> Map<String, Value> {
@@ -712,6 +758,18 @@ impl Outbox {
                 .await;
         };
         if let Some(held) = d.held(&act) {
+            return self.refuse(&act, &held.error, &held.class).await;
+        }
+        // A key's act goes out only while the key may still ask it: it was granted at its route,
+        // and is asked again here for every act it set off (a run's hand-off, its hand-back).
+        if let Some(held) = Self::key_hold(
+            &self.pool,
+            &act.actor,
+            Need::act(d.area(&act), &act.integration, &act.action),
+        )
+        .await
+        .map_err(db)?
+        {
             return self.refuse(&act, &held.error, &held.class).await;
         }
         // The compare and set: one worker sends it.

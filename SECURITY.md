@@ -17,7 +17,8 @@ Describe the problem and the steps to reproduce it. Do not open a public issue f
 
 ## Scope
 
-- Use of the workspace or the API without the owner's sign-in or an API key with the right scope
+- Use of the workspace or the API without the owner's sign-in or an API key with the right grant
+- A key doing what its grants leave out, or making, widening or revoking a key
 - Identity headers accepted from a peer outside `SINGULARR_TRUSTED_PROXY_IPS` or without the edge token
 - A call to an integration that its adapter does not declare
 - A declared action sent without write access

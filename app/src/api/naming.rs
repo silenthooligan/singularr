@@ -1,6 +1,6 @@
 //! Naming conventions (`docs/profiles.md`, Naming): a template per kind of name, kept in the
 //! saved model with its versions. `GET /api/v1/naming` answers the conventions in force with the
-//! tokens and the presets; `PUT /api/v1/naming/{kind}` saves one (the owner's); `POST
+//! tokens and the presets; `PUT /api/v1/naming/{kind}` saves one (`settings`); `POST
 //! /api/v1/naming/preview` writes a template's names for files of the library beside their
 //! names now, and counts the files whose name differs.
 //!
@@ -239,11 +239,6 @@ async fn naming_put(
     ApiPath(kind): ApiPath<String>,
     ApiJson(body): ApiJson<NamingPut>,
 ) -> Result<Json<Value>, AppError> {
-    if !matches!(caller, Caller::Owner { .. }) {
-        return Err(AppError::Forbidden(
-            "Only the owner may change naming.".to_string(),
-        ));
-    }
     let kind = kind_of(&kind)?;
     let template = body.template.trim().to_string();
     convention::check(&template).map_err(AppError::BadRequest)?;

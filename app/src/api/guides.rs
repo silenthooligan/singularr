@@ -15,7 +15,7 @@ use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::http::Problem;
-use crate::core::model::Scope;
+use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use crate::core::{outbox, runtime};
 use crate::guides::{self, store};
@@ -232,7 +232,7 @@ async fn guides_one(
             apps: state.guides.current().tables.summary.clone(),
             job: guides::JOB.to_string(),
             download,
-            can_check: caller.has(Scope::Library) && download,
+            can_check: caller.allows(Need::change(Area::Library, "jobs")) && download,
             can_import: false,
         },
     )
@@ -373,19 +373,15 @@ fn not_started(why: &str) -> Response {
 }
 
 /// Ask for a check now: the catalog's job is queued at once, then keeps its interval. Needs
-/// what running a job needs: the owner, or a key with `library`. `run` names the run the check
-/// is. Nothing starts while the catalog is not fetched (the download is off, the sync is off, a
-/// setting of its place does not hold), nor while a check is queued or running:
-/// `GET /api/v1/guides/check` names that one.
+/// what running a job needs: the owner, or a key whose `library` grant covers Singularr's `jobs`.
+/// `run` names the run the check is. Nothing starts while the catalog is not fetched (the
+/// download is off, the sync is off, a setting of its place does not hold), nor while a check is
+/// queued or running: `GET /api/v1/guides/check` names that one.
 #[utoipa::path(post, path = "/api/v1/guides/check", tag = "guides",
     responses((status = 202, body = CheckStarted), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.conflict`: a check is open, or the catalog is not fetched", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn guides_check(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> AppResult<Response> {
-    caller.require(Scope::Library)?;
+async fn guides_check(State(state): State<AppState>) -> AppResult<Response> {
     match guides::reads(&state.settings) {
         guides::Reads::Off => return Ok(not_started("The download is off.")),
         guides::Reads::SyncOff => return Ok(not_started("The sync is off.")),

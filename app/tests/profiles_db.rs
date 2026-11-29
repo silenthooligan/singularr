@@ -13,7 +13,7 @@ use singularr::core::auth::{self, Caller};
 use singularr::core::config::Config;
 use singularr::core::db;
 use singularr::core::journal::Journal;
-use singularr::core::model::{NewApiKey, Scope};
+use singularr::core::model::{Area, Grant, NewApiKey};
 use singularr::core::outbound::recorded::Recorded;
 use singularr::core::outbound::{Allowlist, Outbound};
 use singularr::engines::service::EngineSet;
@@ -155,14 +155,16 @@ async fn every_save_is_a_version_and_an_earlier_one_can_be_restored() {
     }));
 
     // Undo: version 1 again, as version 3.
-    let (v3, _) = saved::restore(&t.pool, &journal, 1, OWNER).await.unwrap();
+    let (v3, _) = saved::restore(&t.pool, &journal, 1, OWNER, true)
+        .await
+        .unwrap();
     assert_eq!(v3.version, 3);
     assert_eq!(v3.model, v1.model);
     let latest = saved::latest(&t.pool).await.unwrap().unwrap();
     assert_eq!((latest.version, latest.action.as_str()), (3, "restored"));
     assert_eq!(latest.subject, "version:1");
     assert!(matches!(
-        saved::restore(&t.pool, &journal, 99, OWNER).await,
+        saved::restore(&t.pool, &journal, 99, OWNER, true).await,
         Err(SaveError::NotFound(_))
     ));
 
@@ -201,6 +203,27 @@ async fn every_save_is_a_version_and_an_earlier_one_can_be_restored() {
         .unwrap();
     assert!(loaded.is_some());
     assert_eq!(cell.current().source, PolicySource::Saved(2));
+    let (_, changed, _) = saved::change(
+        &t.pool,
+        &journal,
+        what("naming_saved", "naming"),
+        Model::default,
+        |model| {
+            model.naming = vec![singularr_core::profile::Convention {
+                kind: singularr_core::profile::NameKind::MovieFolder,
+                template: "{Title} ({Year})".into(),
+                preset: None,
+                rev: 1,
+            }];
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let (narrow, _) = saved::restore(&t.pool, &journal, 1, "key:1:profiles", false)
+        .await
+        .unwrap();
+    assert_eq!(narrow.model.naming, changed.model.naming);
     t.drop_db().await;
 }
 
@@ -326,8 +349,13 @@ async fn reader_key(pool: &PgPool, journal: &Journal) -> String {
         &owner,
         &NewApiKey {
             name: "pages".into(),
-            scopes: vec![Scope::Read, Scope::Settings],
+            grants: Area::EACH
+                .into_iter()
+                .filter(|a| *a != Area::Settings)
+                .map(Grant::whole)
+                .collect(),
         },
+        &[],
     )
     .await
     .unwrap();
@@ -380,7 +408,7 @@ async fn the_routes_read_change_and_refuse_as_the_source_says() {
         "{problem}"
     );
 
-    // Only the owner changes anything; a key that reads may not import.
+    // A key without the `settings` grant changes nothing: it may not import.
     let key = reader_key(&t.pool, &journal).await;
     let (status, _, _) = call(
         &app,

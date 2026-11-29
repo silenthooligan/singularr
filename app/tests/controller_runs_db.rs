@@ -3,7 +3,9 @@
 //! Tdarr that keeps its records, followed through Tdarr's record, the worker on it and the evidence
 //! the test plays into the run folder in the toolkit's shapes (contract 2, T1), to its hand-back; a
 //! failure in Tdarr, its retry, a cancel that closes and removes the run folder, a run lost by
-//! Tdarr; a source an open run holds; `enqueue` read-only stopping a run at staged. The hand-back
+//! Tdarr; a source an open run holds; `enqueue` read-only stopping a run at staged. The options
+//! the Send to processing dialog reads for the worker: every flow in force with the plan's verdict
+//! for the file and whether a run of it would start now (part P6). The hand-back
 //! (P5) against a fake Radarr and Sonarr that rename an imported file their own way: the planned
 //! name and group from the managers' parse and scores, made again from the output's streams; the
 //! identity check by the file on disk; the manual import of a movie and of episodes (busy, then
@@ -1296,6 +1298,276 @@ async fn a_failed_run_is_retried_a_cancelled_one_leaves_and_a_lost_one_fails() {
     assert_eq!(status, StatusCode::OK, "{paused}");
     assert_eq!(paused["classes"][0]["paused"], json!(true));
     assert_eq!(paused["classes"][1]["limit"], json!(4));
+
+    acts.stop().await;
+    t.drop_db().await;
+}
+
+/// Three flows beside Convert to HEVC, none of which takes the test's file: one for HEVC alone,
+/// one for Sonarr's files alone, one whose check skips a file under 1 GiB.
+const MORE_FLOWS: [(&str, &str); 3] = [
+    (
+        "from-hevc.toml",
+        r#"
+[flow]
+key = "from-hevc"
+name = "From HEVC"
+applies = { file = { video_codec = ["H265"] } }
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+
+[output]
+to = "manager"
+"#,
+    ),
+    (
+        "sonarr-only.toml",
+        r#"
+[flow]
+key = "sonarr-only"
+name = "Sonarr only"
+managers = ["sonarr"]
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+
+[output]
+to = "manager"
+"#,
+    ),
+    (
+        "tiny-skip.toml",
+        r#"
+[flow]
+key = "tiny-skip"
+name = "Tiny skip"
+
+[[step]]
+kind = "check"
+when = { file = { max_size_gb = 1.0 } }
+then = "skip"
+reason = "At most 1 GiB"
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+
+[output]
+to = "manager"
+"#,
+    ),
+];
+
+/// The options of the Send to processing dialog for the worker: every flow in force with the
+/// plan's verdict for the file (its managers, its `applies`, a check that skips it) and whether a
+/// run of it would start now: Apply, an open run of the source (the plan says the same), Tdarr's
+/// `enqueue` with write access. The one that would start comes first.
+#[tokio::test]
+async fn the_worker_s_options_are_the_flows_in_force_with_their_verdicts() {
+    let Some(t) = TestDb::new("controller_options").await else {
+        return;
+    };
+    let place = Place::new("options");
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return;
+    }
+    write_flows(&place);
+    for (file, text) in MORE_FLOWS {
+        std::fs::write(place.top.join("flows").join(file), text).unwrap();
+    }
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let asked = format!(
+        "/api/v1/processing/options?title=movie-603&file={}&service=tdarr",
+        singularr::core::outbound::encode_component(NAME)
+    );
+    let of = |answer: &Value, key: &str| {
+        answer["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["flow"] == key)
+            .cloned()
+            .unwrap_or_else(|| panic!("{key} is among the options: {answer}"))
+    };
+    let keys = |answer: &Value| -> Vec<String> {
+        answer["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["flow"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Before Apply: every flow in force, Convert to HEVC first. It takes the file and needs Apply;
+    // the others say why they do not take it.
+    let (status, options) = call(&app, "GET", &asked, None).await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    assert_eq!(
+        options["service"],
+        json!({"id": "tdarr", "name": "Tdarr", "access": "act", "offers": true})
+    );
+    assert_eq!(
+        (&options["canSend"], &options["why"], &options["dualAudio"]),
+        (&json!(true), &json!(null), &json!(["eng"]))
+    );
+    assert_eq!(options["file"]["name"], json!(NAME));
+    assert_eq!(
+        keys(&options),
+        ["convert-hevc", "from-hevc", "sonarr-only", "tiny-skip"]
+    );
+    let hevc = of(&options, "convert-hevc");
+    assert_eq!(
+        (
+            &hevc["fits"],
+            &hevc["wouldSend"],
+            &hevc["reason"],
+            &hevc["why"]
+        ),
+        (
+            &json!(true),
+            &json!(false),
+            &json!("not_applied"),
+            &json!("Needs Apply")
+        )
+    );
+    assert_eq!(
+        (&hevc["label"], &hevc["version"], &hevc["steps"]),
+        (
+            &json!("Convert to HEVC"),
+            &json!(1),
+            &json!(["Check", "Video", "Audio", "Verify"])
+        )
+    );
+    // Its audio step keeps what the flow sets: no languages of its own.
+    assert_eq!(hevc["audio"], json!({"languages": null}));
+    assert_eq!((&hevc["runs"], &hevc["openRun"]), (&json!(0), &json!(null)));
+    for (key, unfit) in [
+        ("from-hevc", "Does not apply: H.264"),
+        ("sonarr-only", "Does not apply: Radarr"),
+        ("tiny-skip", "Not needed: At most 1 GiB"),
+    ] {
+        let o = of(&options, key);
+        assert_eq!(
+            (&o["fits"], &o["unfit"], &o["wouldSend"]),
+            (&json!(false), &json!(unfit), &json!(false)),
+            "{key}"
+        );
+        assert_eq!(o["audio"], json!(null), "{key}: no audio step");
+    }
+
+    // Applied: a run of it would start.
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    let (_, options) = call(&app, "GET", &asked, None).await;
+    let hevc = of(&options, "convert-hevc");
+    assert_eq!(
+        (
+            &hevc["fits"],
+            &hevc["wouldSend"],
+            &hevc["reason"],
+            &hevc["why"]
+        ),
+        (&json!(true), &json!(true), &json!(null), &json!(null))
+    );
+    assert_eq!(keys(&options)[0], "convert-hevc");
+
+    // Started: the source is held, in the options and in the plan alike.
+    let start = json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc",
+                       "service": "tdarr"});
+    let (status, started) =
+        call(&app, "POST", "/api/v1/processing/runs", Some(start.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap().to_string();
+    let (_, options) = call(&app, "GET", &asked, None).await;
+    let hevc = of(&options, "convert-hevc");
+    assert_eq!(
+        (&hevc["wouldSend"], &hevc["reason"], &hevc["openRun"]),
+        (&json!(false), &json!("already_staged"), &json!(id))
+    );
+    assert_eq!(hevc["why"], json!("The file has an open run"));
+    let mut ask = start.clone();
+    ask.as_object_mut().unwrap().remove("service");
+    let (status, plan) = call(&app, "POST", "/api/v1/processing/plans", Some(ask)).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(
+        (&plan["canRun"], &plan["why"]),
+        (&json!(false), &json!("The file has an open run"))
+    );
+    let (status, again) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(
+        (&again["code"], &again["run"]),
+        (&json!("singularr.already_staged"), &json!(id))
+    );
+
+    // Canceled, and Tdarr's `enqueue` read-only: a run would stop at staged, so none would start.
+    let (status, canceled) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{canceled}");
+    st.engines
+        .access
+        .set_actions(
+            &st.pool,
+            &st.journal,
+            ACTOR,
+            "tdarr",
+            &[("enqueue".to_string(), Access::Read)],
+        )
+        .await
+        .unwrap();
+    let (_, options) = call(&app, "GET", &asked, None).await;
+    let hevc = of(&options, "convert-hevc");
+    assert_eq!(
+        (&hevc["wouldSend"], &hevc["reason"], &hevc["why"]),
+        (
+            &json!(false),
+            &json!("read_only"),
+            &json!("Needs write access to Tdarr")
+        )
+    );
+    assert_eq!(options["service"]["access"], json!("read"));
+
+    // No such service: no options.
+    let (status, _) = call(
+        &app,
+        "GET",
+        &asked.replace("service=tdarr", "service=tdarr2"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     acts.stop().await;
     t.drop_db().await;

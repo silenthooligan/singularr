@@ -1,6 +1,5 @@
 use super::*;
 use crate::core::auth::Caller;
-use crate::core::model::Scope;
 use model::{FieldView, SettingsView};
 use registry::{Kind, SECTIONS};
 use serde_json::{Value, json};
@@ -36,7 +35,7 @@ fn reader() -> Caller {
     Caller::Key {
         id: 1,
         name: "dashboard".into(),
-        scopes: vec![Scope::Read],
+        grants: Vec::new(),
     }
 }
 
@@ -571,4 +570,24 @@ fn a_view_serializes_in_the_contract_s_field_names() {
         date["options"][0],
         json!({"value": "D MMM YYYY", "label": "23 Nov 2026"})
     );
+}
+
+#[test]
+fn a_settings_editor_requires_separate_grants_for_privileged_fields() {
+    use crate::core::model::{Area, Grant};
+    let editor = Caller::Key {
+        id: 1,
+        name: "editor".into(),
+        grants: vec![Grant::only(Area::Settings, &[("singularr", &["settings"])])],
+    };
+    for field in [
+        crate::processing::runs::PAUSED,
+        crate::policy::saved::SOURCE,
+        crate::processing::flows::SOURCE,
+        "general.url",
+        "general.signOutUrl",
+    ] {
+        assert!(!Config::need_of(field).allows(&editor), "{field}");
+        assert!(Config::need_of(field).allows(&owner()));
+    }
 }
