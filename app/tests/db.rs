@@ -8791,7 +8791,7 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
     let movie = ("movie".to_string(), 42);
     let show = ("show".to_string(), 42);
     let keys = [movie.clone(), show.clone(), movie.clone()];
-    let show_id:i64 = sqlx::query_scalar("INSERT INTO titles(ext_key,kind,tmdb_id,title,imdb_id) VALUES('show:test-42','show',42,'Test show','tt1234567') RETURNING id").fetch_one(&t.pool).await.unwrap();
+    let show_id:i64 = sqlx::query_scalar("INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,imdb_id) VALUES('show:test-42','show',42,'Test show','test show','tt1234567') RETURNING id").fetch_one(&t.pool).await.unwrap();
     sqlx::query("INSERT INTO title_server(server,rating_key,title_id,audience_image,audience_rating,server_kind) VALUES('server','42',$1,'imdb://image.rating',8.3,'plex')").bind(show_id).execute(&t.pool).await.unwrap();
     let before = face_ratings(&t.pool, &keys).await.unwrap();
     assert_eq!(before[&movie].len(), 3);
