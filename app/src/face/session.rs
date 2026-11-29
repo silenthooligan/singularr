@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE: &str = "__Host-mq_session";
+pub const RATINGS_COOKIE: &str = "__Host-mq_ratings";
 pub const PIN_COOKIE: &str = "__Host-mq_pin";
 /// How long a session lives.
 pub const SESSION_DAYS: i64 = 30;
@@ -105,7 +106,7 @@ pub fn own_cookies(header: Option<&str>) -> HashMap<&'static str, String> {
         let Some((name, value)) = pair.trim().split_once('=') else {
             continue;
         };
-        for own in [SESSION_COOKIE, PIN_COOKIE] {
+        for own in [SESSION_COOKIE, PIN_COOKIE, RATINGS_COOKIE] {
             if name.trim() == own && !out.contains_key(own) {
                 out.insert(own, value.trim().to_string());
             }

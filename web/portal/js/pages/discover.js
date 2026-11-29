@@ -21,7 +21,7 @@
       <div class="pt-bb-body">
         <div class="pt-bb-kicker"><span>${b.kind === 'show' ? 'Show' : 'Movie'}</span>${st ? P.badge(st, b.kind) : ''}</div>
         <h2><a href="${MQ.link(b.id)}">${b.title}</a></h2>
-        ${meta}
+        ${meta}${MQ.ratings(b, true)}
         ${b.overview ? html`<p class="pt-clamp">${b.overview}</p>` : ''}
         <div class="pt-bb-act">${action(b)}</div>
       </div></div></div>`;

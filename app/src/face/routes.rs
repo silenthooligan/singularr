@@ -9,12 +9,13 @@
 use super::html::{self, Card, Here, SeasonRow, Shell};
 use super::plex::PlexSignIn;
 use super::session::{
-    self, Limiter, PIN_COOKIE, PIN_SECS, SESSION_COOKIE, SESSION_DAYS, form_pairs, own_cookies,
-    same_origin, set_cookie, token_sha256,
+    self, Limiter, PIN_COOKIE, PIN_SECS, RATINGS_COOKIE, SESSION_COOKIE, SESSION_DAYS, form_pairs,
+    own_cookies, same_origin, set_cookie, token_sha256,
 };
 use crate::catalog::model::TitleKind;
 use crate::core::config::RequestsFaceConfig;
 use crate::engines::model::DiscoverList;
+use crate::metadata::record::RatingSource;
 use crate::metadata::tmdb::Tmdb;
 use crate::requests::model::{FaceRules, FaceSession};
 use crate::requests::store as requests_store;
@@ -95,6 +96,7 @@ pub fn router(state: FaceState) -> Router {
         .route("/signin/plex", get(signin_back))
         .route("/signout", post(signout))
         .route("/search", get(search))
+        .route("/preferences/ratings", post(save_poster_sources))
         .route("/movie/{tmdb}", get(movie_page))
         .route("/show/{tmdb}", get(show_page))
         .route("/show/{tmdb}/season/{season}", get(episode_page))
@@ -256,6 +258,7 @@ fn shell<'a>(person: &'a FaceSession, rules: Option<&'a FaceRules>, here: Here) 
         person,
         owner_url: rules.and_then(|r| r.owner_url.as_deref()),
         here,
+        poster_sources: None,
     }
 }
 
@@ -282,6 +285,58 @@ macro_rules! signed_in {
 
 // Pages ----------------------------------------------------------------------------------------------
 
+fn poster_sources(headers: &HeaderMap) -> Option<Vec<&'static str>> {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    own_cookies(cookie).get(RATINGS_COOKIE).map(|saved| {
+        html::SOURCES
+            .iter()
+            .filter_map(|&(id, _)| saved.split('.').any(|s| s == id).then_some(id))
+            .collect()
+    })
+}
+
+async fn save_poster_sources(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let _ = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let chosen: Vec<&str> = html::SOURCES
+        .iter()
+        .filter_map(|&(id, _)| {
+            pairs
+                .iter()
+                .any(|(k, v)| k == "source" && v == id)
+                .then_some(id)
+        })
+        .collect();
+    let value = if chosen.is_empty() {
+        "none".to_string()
+    } else {
+        chosen.join(".")
+    };
+    see_other("/", &[set_cookie(RATINGS_COOKIE, &value, 365 * 86_400)])
+}
+
+async fn cached_ratings(
+    state: &FaceState,
+    keys: &[(String, i64)],
+) -> HashMap<(String, i64), Vec<RatingSource>> {
+    requests_store::face_ratings(&state.pool, keys)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the titles' ratings could not be read");
+            HashMap::new()
+        })
+}
+
 async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Response {
     let (me, _) = signed_in!(state, headers);
     let rules = rules(&state).await;
@@ -301,6 +356,7 @@ async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Respons
                     kind: &i.kind,
                     tmdb_id: i.tmdb_id,
                     title: &i.title,
+                    ratings: &i.rating_sources,
                     year: i.year,
                     poster_path: i.poster_path.as_deref(),
                     state: marks.get(&(i.kind.clone(), i.tmdb_id)).map(String::as_str),
@@ -309,10 +365,9 @@ async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Respons
             (list.label(), cards)
         })
         .collect();
-    html_response(
-        StatusCode::OK,
-        html::discover(&shell(&me, rules.as_ref(), Here::Discover), &lists),
-    )
+    let mut shell = shell(&me, rules.as_ref(), Here::Discover);
+    shell.poster_sources = poster_sources(&headers);
+    html_response(StatusCode::OK, html::discover(&shell, &lists))
 }
 
 async fn search(
@@ -326,7 +381,8 @@ async fn search(
         .get("q")
         .map(|s| s.trim().chars().take(100).collect())
         .unwrap_or_default();
-    let shell = shell(&me, rules.as_ref(), Here::Search);
+    let mut shell = shell(&me, rules.as_ref(), Here::Search);
+    shell.poster_sources = poster_sources(&headers);
     if words.is_empty() {
         return html_response(StatusCode::OK, html::search(&shell, "", None, None));
     }
@@ -347,19 +403,30 @@ async fn search(
     };
     let ids: Vec<i64> = found.iter().map(|r| r.tmdb_id).collect();
     let marks = states(&state, &ids).await;
+    let keys: Vec<_> = found
+        .iter()
+        .map(|r| (r.kind.as_str().to_string(), r.tmdb_id))
+        .collect();
+    let mut readings = cached_ratings(&state, &keys).await;
+    for (key, r) in keys.iter().zip(&found) {
+        RatingSource::prefer_tmdb(
+            readings.entry(key.clone()).or_default(),
+            RatingSource::tmdb(&key.0, key.1, r.vote_average, r.vote_count),
+        );
+    }
     let cards: Vec<Card<'_>> = found
         .iter()
-        .map(|r| {
+        .zip(&keys)
+        .map(|(r, key)| {
             let kind = r.kind.as_str();
             Card {
                 kind,
                 tmdb_id: r.tmdb_id,
                 title: &r.title,
+                ratings: readings.get(key).map(Vec::as_slice).unwrap_or_default(),
                 year: r.year,
                 poster_path: r.poster_path.as_deref(),
-                state: marks
-                    .get(&(kind.to_string(), r.tmdb_id))
-                    .map(String::as_str),
+                state: marks.get(key).map(String::as_str),
             }
         })
         .collect();
@@ -400,7 +467,16 @@ async fn title_page(
         }
     };
     let marks = states(state, &[tmdb_id]).await;
-    let title_state = marks.get(&(kind.as_str().to_string(), tmdb_id)).cloned();
+    let key = (kind.as_str().to_string(), tmdb_id);
+    let title_state = marks.get(&key).cloned();
+    let mut readings = cached_ratings(state, std::slice::from_ref(&key))
+        .await
+        .remove(&key)
+        .unwrap_or_default();
+    RatingSource::prefer_tmdb(
+        &mut readings,
+        RatingSource::tmdb(&key.0, tmdb_id, t.vote_average, t.vote_count),
+    );
     let season_states: HashMap<i32, String> = if kind == TitleKind::Show {
         match requests_store::face_seasons(&state.pool, tmdb_id).await {
             Ok(rows) => rows.into_iter().collect(),
@@ -424,6 +500,7 @@ async fn title_page(
         html::title(
             &shell,
             &t,
+            &readings,
             title_state.as_deref(),
             &seasons,
             rules.as_ref(),
@@ -1185,6 +1262,40 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn poster_preferences_require_a_signed_in_same_origin_viewer() {
+        let app = app();
+        let cookie = |sources: &str| {
+            HeaderMap::from_iter([(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{RATINGS_COOKIE}={sources}")).unwrap(),
+            )])
+        };
+        assert!(poster_sources(&HeaderMap::new()).is_none());
+        assert_eq!(
+            poster_sources(&cookie("tmdb.unknown.tmdb.imdb")),
+            Some(vec!["imdb", "tmdb"])
+        );
+        assert_eq!(poster_sources(&cookie("none")), Some(vec![]));
+        for (origin, expected) in [
+            ("https://other.example.org", StatusCode::FORBIDDEN),
+            ("https://requests.example.org", StatusCode::SEE_OTHER),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/preferences/ratings")
+                        .header("origin", origin)
+                        .body(Body::from("source=tmdb"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), expected);
+            assert!(!res.headers().contains_key(header::SET_COOKIE));
         }
     }
 

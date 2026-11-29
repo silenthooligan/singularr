@@ -3,6 +3,7 @@
 //! every script. Every value that comes from outside goes through [`esc`].
 
 use crate::engines::seerr::{POSTER_SIZE, image_url};
+use crate::metadata::record::RatingSource;
 use crate::metadata::tmdb::TmdbTitle;
 use crate::requests::model::{FaceMyRequest, FaceRules, FaceSession};
 use crate::requests::rules::seasons_text;
@@ -49,6 +50,7 @@ pub struct Shell<'a> {
     /// The owner face, linked for the owner only.
     pub owner_url: Option<&'a str>,
     pub here: Here,
+    pub poster_sources: Option<Vec<&'static str>>,
 }
 
 /// The words of a title's state. A title with no state is not here.
@@ -214,6 +216,7 @@ pub struct Card<'a> {
     pub year: Option<i32>,
     pub poster_path: Option<&'a str>,
     pub state: Option<&'a str>,
+    pub ratings: &'a [RatingSource],
 }
 
 /// The address of a title page.
@@ -233,7 +236,92 @@ fn poster(path: Option<&str>, alt: &str) -> String {
     }
 }
 
-pub fn cards(items: &[Card<'_>]) -> String {
+// The wire keys stay stable for browser preferences. The labels are shared by the picker and cards.
+pub const SOURCES: &[(&str, &str)] = &[
+    ("rtCritics", "RT critics"),
+    ("rtAudience", "RT audience"),
+    ("imdb", "IMDb"),
+    ("tmdb", "TMDB"),
+    ("metacritic", "Metacritic"),
+    ("trakt", "Trakt"),
+    ("tvdb", "TheTVDB"),
+];
+const DEFAULT_SOURCES: &[&str] = &["rtCritics", "rtAudience", "imdb"];
+
+fn rating_marks(facts: &[RatingSource], compact: bool, selection: Option<&[&str]>) -> String {
+    let mut marks = Vec::new();
+    let mut fallback = None;
+    let choices = selection.unwrap_or(DEFAULT_SOURCES);
+    for &(id, label) in SOURCES {
+        let Some(f) = facts.iter().find(|f| {
+            f.source == id
+                && matches!(f.scale, 10 | 100)
+                && (0.0..=f64::from(f.scale)).contains(&f.score)
+        }) else {
+            continue;
+        };
+        let value = if f.scale == 10 {
+            format!("{:.1}/10", f.score)
+        } else {
+            let number = format!("{:.1}", f.score);
+            let number = number.strip_suffix(".0").unwrap_or(&number);
+            if matches!(id, "rtCritics" | "rtAudience") {
+                format!("{number}%")
+            } else {
+                format!("{number}/100")
+            }
+        };
+        let votes = f
+            .votes
+            .filter(|v| *v >= 0)
+            .map(|v| format!(", {v} {}", if v == 1 { "vote" } else { "votes" }))
+            .unwrap_or_default();
+        let count = if !compact && !votes.is_empty() {
+            format!("<small>{}</small>", votes.trim_start_matches(", "))
+        } else {
+            String::new()
+        };
+        let content = format!(
+            r#"<span class="rq-source" data-source="{id}">{label}</span> <b>{value}</b>{count}"#
+        );
+        let url = if compact { None } else { f.publisher_url() };
+        let mark = match url {
+            Some(u) => format!(
+                r#"<a class="rq-rating" href="{}" title="{label} {value}{votes}" rel="noreferrer">{content}</a>"#,
+                esc(u.as_str())
+            ),
+            None => format!(
+                r#"<span class="rq-rating" title="{label} {value}{votes}">{content}</span>"#
+            ),
+        };
+        if !compact || choices.contains(&id) {
+            marks.push(mark);
+        } else if fallback.is_none() {
+            fallback = Some(mark);
+        }
+    }
+    if marks.is_empty() && compact && selection.is_none() {
+        marks.extend(fallback);
+    }
+    if marks.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="rq-ratings">{}</div>"#, marks.join(""))
+    }
+}
+
+fn poster_preferences(selection: Option<&[&str]>) -> String {
+    let choices = selection.unwrap_or(DEFAULT_SOURCES);
+    let fields: String = SOURCES.iter().map(|&(id,label)| {
+        let checked = if choices.contains(&id) { " checked" } else { "" };
+        format!(r#"<label><input type="checkbox" name="source" value="{id}"{checked}>{label}</label>"#)
+    }).collect();
+    format!(
+        r#"<details class="rq-rating-prefs"><summary>Ratings on posters</summary><form method="post" action="/preferences/ratings"><fieldset><legend>Choose sources for this browser</legend>{fields}</fieldset><button class="rq-button" type="submit">Save choices</button></form></details>"#
+    )
+}
+
+pub fn cards(items: &[Card<'_>], selection: Option<&[&str]>) -> String {
     if items.is_empty() {
         return r#"<p class="rq-facts">No titles</p>"#.to_string();
     }
@@ -243,8 +331,9 @@ pub fn cards(items: &[Card<'_>]) -> String {
             .year
             .map(|y| format!(r#"<div class="rq-card-year">{y}</div>"#))
             .unwrap_or_default();
+        let ratings = rating_marks(c.ratings, true, selection);
         out.push_str(&format!(
-            r#"<li class="rq-card"><a href="{}">{}<div class="rq-card-title">{}{}</div>{year}</a></li>"#,
+            r#"<li class="rq-card"><a href="{}">{}<div class="rq-card-title">{}{}</div>{year}{ratings}</a></li>"#,
             title_href(c.kind, c.tmdb_id),
             poster(c.poster_path, ""),
             esc(c.title),
@@ -263,11 +352,16 @@ pub fn discover(shell: &Shell<'_>, lists: &[(&str, Vec<Card<'_>>)]) -> String {
 {}"#,
         TEST_RUN
     );
+    main.push_str(&poster_preferences(shell.poster_sources.as_deref()));
     if lists.iter().all(|(_, items)| items.is_empty()) {
         main.push_str(r#"<p class="rq-facts">No lists</p>"#);
     }
     for (label, items) in lists.iter().filter(|(_, items)| !items.is_empty()) {
-        main.push_str(&format!("<h2>{}</h2>{}", esc(label), cards(items)));
+        main.push_str(&format!(
+            "<h2>{}</h2>{}",
+            esc(label),
+            cards(items, shell.poster_sources.as_deref())
+        ));
     }
     page(shell, "Discover", &main)
 }
@@ -291,7 +385,7 @@ pub fn search(
         ));
     }
     if let Some(results) = results {
-        main.push_str(&cards(results));
+        main.push_str(&cards(results, shell.poster_sources.as_deref()));
     }
     page(shell, "Search", &main)
 }
@@ -313,6 +407,7 @@ pub struct SeasonRow<'a> {
 pub fn title(
     shell: &Shell<'_>,
     t: &TmdbTitle,
+    ratings: &[RatingSource],
     state: Option<&str>,
     seasons: &[SeasonRow<'_>],
     rules: Option<&FaceRules>,
@@ -413,8 +508,9 @@ pub fn title(
             ),
         }
     };
+    let ratings = rating_marks(ratings, false, None);
     let main = format!(
-        r#"<article class="rq-title">{}<div><h1>{}{}</h1><p class="rq-facts">{facts}</p>{overview}{note}{request}{TEST_RUN}</div></article>"#,
+        r#"<article class="rq-title">{}<div><h1>{}{}</h1><p class="rq-facts">{facts}</p>{ratings}{overview}{note}{request}{TEST_RUN}</div></article>"#,
         poster(t.poster_path.as_deref(), &t.title),
         esc(&t.title),
         state_badge(state)
@@ -571,6 +667,7 @@ mod tests {
         let shell = Shell {
             person: &p,
             owner_url: Some("https://singularr.example.org"),
+            poster_sources: None,
             here: Here::Search,
         };
         let html = search(&shell, "\"><script>alert(1)</script>", None, None);
@@ -584,6 +681,7 @@ mod tests {
         let shell = Shell {
             person: &o,
             owner_url: Some("https://singularr.example.org"),
+            poster_sources: None,
             here: Here::Search,
         };
         assert!(search(&shell, "", None, None).contains(r#"href="https://singularr.example.org""#));
@@ -595,6 +693,7 @@ mod tests {
         let shell = Shell {
             person: &p,
             owner_url: None,
+            poster_sources: None,
             here: Here::Discover,
         };
         for html in [
@@ -617,6 +716,8 @@ mod tests {
         TmdbTitle {
             kind,
             tmdb_id: 42,
+            vote_average: None,
+            vote_count: None,
             title: "Signal Coast".to_string(),
             year: Some(2026),
             overview: None,
@@ -635,9 +736,18 @@ mod tests {
         let shell = Shell {
             person: &p,
             owner_url: None,
+            poster_sources: None,
             here: Here::Discover,
         };
-        let movie = title(&shell, &a_title(TitleKind::Movie), None, &[], None, None);
+        let movie = title(
+            &shell,
+            &a_title(TitleKind::Movie),
+            &[],
+            None,
+            &[],
+            None,
+            None,
+        );
         assert!(movie.contains(">Request this movie<"), "{movie}");
         assert!(movie.contains(r#"src="/brand/requests-dark.svg""#));
         assert!(movie.contains(r#"href="/manifest.webmanifest""#));
@@ -649,14 +759,30 @@ mod tests {
             state,
         };
         let one = [row(1, Some("available")), row(2, None)];
-        let show = title(&shell, &a_title(TitleKind::Show), None, &one, None, None);
+        let show = title(
+            &shell,
+            &a_title(TitleKind::Show),
+            &[],
+            None,
+            &one,
+            None,
+            None,
+        );
         assert!(show.contains(">Request this season<"), "{show}");
         assert!(
             show.contains(r#"value="2" id="season-2" checked>"#),
             "{show}"
         );
         let two = [row(1, None), row(2, None)];
-        let show = title(&shell, &a_title(TitleKind::Show), None, &two, None, None);
+        let show = title(
+            &shell,
+            &a_title(TitleKind::Show),
+            &[],
+            None,
+            &two,
+            None,
+            None,
+        );
         assert!(show.contains(">Request selected seasons<"), "{show}");
         assert!(!show.contains("checked"), "{show}");
     }
@@ -667,6 +793,7 @@ mod tests {
         let shell = Shell {
             person: &person,
             owner_url: None,
+            poster_sources: None,
             here: Here::Title,
         };
         let season = crate::metadata::records::season_record(
@@ -727,15 +854,82 @@ mod tests {
     }
 
     #[test]
+    fn viewer_rating_sources_follow_poster_choices() {
+        use crate::catalog::model::TitleKind;
+        let person = person(false);
+        let mut shell = Shell {
+            person: &person,
+            owner_url: None,
+            here: Here::Discover,
+            poster_sources: None,
+        };
+        let facts = vec![
+            RatingSource::tmdb("show", 42, Some(8.1), Some(16)).unwrap(),
+            RatingSource::new("rtCritics", "seerr", Some(0.0), Some(2), None).unwrap(),
+            RatingSource::new("rtAudience", "seerr", Some(87.0), Some(30), None).unwrap(),
+            RatingSource::new("metacritic", "radarr", Some(75.0), None, None).unwrap(),
+        ];
+        let lists = vec![(
+            "Popular shows",
+            vec![Card {
+                kind: "show",
+                tmdb_id: 42,
+                title: "Signal Coast",
+                year: Some(2026),
+                poster_path: None,
+                state: None,
+                ratings: &facts,
+            }],
+        )];
+        let discover_html = discover(&shell, &lists);
+        let cards_html = cards(&lists[0].1, None);
+        assert!(cards_html.contains("RT critics</span> <b>0%</b>"));
+        assert!(cards_html.contains("RT audience</span> <b>87%</b>"));
+        assert!(!cards_html.contains("8.1/10") && !cards_html.contains("www.themoviedb.org"));
+        shell.poster_sources = Some(vec!["tmdb"]);
+        let selected_html = discover(&shell, &lists);
+        let selected = cards(&lists[0].1, shell.poster_sources.as_deref());
+        assert!(selected.contains("TMDB</span> <b>8.1/10</b>") && !selected.contains("RT critics"));
+        assert!(!cards(&lists[0].1, Some(&[])).contains("rq-ratings"));
+        let title_html = title(
+            &shell,
+            &a_title(TitleKind::Show),
+            &facts,
+            None,
+            &[],
+            None,
+            None,
+        );
+        assert!(title_html.contains("TMDB 8.1/10, 16 votes"));
+        assert!(title_html.contains("Metacritic</span> <b>75/100</b>"));
+        assert!(title_html.contains("https://www.themoviedb.org/tv/42"));
+        // The Chromium review can load the actual script-free pages produced by this test.
+        if let Some(dir) = std::env::var_os("SINGULARR_REVIEW_HTML") {
+            let dir = std::path::PathBuf::from(dir);
+            for (name, content) in [
+                ("discover.html", discover_html),
+                ("selected.html", selected_html),
+                ("title.html", title_html),
+            ] {
+                std::fs::write(dir.join(name), content).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_title_card_links_to_its_page_with_its_state() {
-        let html = cards(&[Card {
-            kind: "show",
-            tmdb_id: 1396,
-            title: "A Show",
-            year: Some(2008),
-            poster_path: Some("/p.jpg"),
-            state: Some("requested"),
-        }]);
+        let html = cards(
+            &[Card {
+                kind: "show",
+                tmdb_id: 1396,
+                title: "A Show",
+                year: Some(2008),
+                poster_path: Some("/p.jpg"),
+                state: Some("requested"),
+                ratings: &[],
+            }],
+            None,
+        );
         assert!(html.contains(r#"href="/show/1396""#));
         assert!(html.contains("https://image.tmdb.org/t/p/w342/p.jpg"));
         assert!(html.contains(">Requested<"));

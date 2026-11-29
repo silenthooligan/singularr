@@ -34,7 +34,7 @@
           b.certification ? html`<span class="mq-cert">${b.certification}</span>` : '',
           b.runtime ? fmt.dur(b.runtime) : '',
           b.genres?.length ? MQ.join(b.genres.slice(0, 3).map(g => genreLink(b.kind, g)), ', ') : '',
-          b.rating ? html`<span class="mq-inline" style="gap:4px">${icon('star', 'mq-icon--sm disc-star')}${Number(b.rating).toFixed(1)}</span>` : '',
+          MQ.ratings(b, true),
         ])}
         ${b.overview || b.tagline ? html`<p>${b.overview || b.tagline}</p>` : ''}
         <div class="mq-hero-actions">${actions(b)}</div>`);

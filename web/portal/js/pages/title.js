@@ -57,7 +57,7 @@
         </div>
         <div class="pt-hero-more">
           ${t.tagline ? html`<p class="pt-hero-tagline">${t.tagline}</p>` : ''}
-          ${MQ.ratings(t.ratings)}
+          ${MQ.ratings(t)}
           <div class="pt-hero-actions">${p.primary}${p.secondary || ''}${trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : ''}</div>
         </div>
       </div></header>`;

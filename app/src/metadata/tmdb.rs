@@ -53,6 +53,8 @@ struct RawFind {
 /// One result of a search: a movie or a show.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TmdbResult {
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
     pub kind: TitleKind,
     pub tmdb_id: i64,
     pub title: String,
@@ -74,6 +76,8 @@ pub struct TmdbSeason {
 /// What a title page shows of a title.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TmdbTitle {
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
     pub kind: TitleKind,
     pub tmdb_id: i64,
     pub title: String,
@@ -95,6 +99,8 @@ struct RawGenre {
 
 #[derive(Deserialize)]
 struct RawSearchResult {
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
     id: Option<i64>,
     media_type: Option<String>,
     title: Option<String>,
@@ -121,6 +127,8 @@ struct RawDetailSeason {
 
 #[derive(Deserialize)]
 struct RawDetail {
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
     id: i64,
     title: Option<String>,
     name: Option<String>,
@@ -172,6 +180,8 @@ impl Tmdb {
                 };
                 let title = text(r.title.or(r.name))?;
                 Some(TmdbResult {
+                    vote_average: r.vote_average,
+                    vote_count: r.vote_count,
                     kind,
                     tmdb_id: r.id.filter(|n| *n > 0)?,
                     title,
@@ -195,6 +205,8 @@ impl Tmdb {
         };
         let raw: Option<RawDetail> = self.get(&path).await?;
         Ok(raw.map(|d| TmdbTitle {
+            vote_average: d.vote_average,
+            vote_count: d.vote_count,
             kind,
             tmdb_id: d.id,
             title: text(d.title.or(d.name)).unwrap_or_else(|| format!("TMDB {tmdb_id}")),
