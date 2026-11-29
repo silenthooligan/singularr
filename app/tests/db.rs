@@ -69,6 +69,8 @@ const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
 #[path = "db_cases/episode_workflow.rs"]
 mod episode_workflow;
+#[path = "db_cases/native_catalog.rs"]
+mod native_catalog;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 const SONARR: &str = "http://192.0.2.61:8989";
@@ -282,23 +284,20 @@ fn lanes() -> Vec<singularr::catalog::service::LaneSlot> {
     singularr::catalog::service::lane_slots(&ActivePolicy::builtin().policy, &config.arrs)
 }
 
-fn sync_config() -> singularr::core::config::SyncConfig {
-    Config::from(&BTreeMap::from([(
-        "DATABASE_URL",
-        "postgres://x@127.0.0.1:1/x",
-    )]))
-    .unwrap()
-    .sync
-}
-
 fn deps(
     pool: &PgPool,
     journal: &Journal,
     engines: Arc<EngineSet>,
     policy: &Arc<ActivePolicy>,
 ) -> SyncDeps {
+    let env = BTreeMap::from([
+        ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+        ("SINGULARR_MANAGEMENT_PATH", "connected"),
+    ]);
+    let config = Config::from(&env).unwrap();
     SyncDeps {
-        config: sync_config(),
+        config: config.sync.clone(),
+        settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         pool: pool.clone(),
         journal: journal.clone(),
         engines,
@@ -5368,6 +5367,7 @@ async fn start_sync_jobs(st: &AppState) -> (Jobs, SyncHandle) {
     let handle = lifecycle_sync::spawn(
         SyncDeps {
             config: st.config.sync.clone(),
+            settings: st.settings.clone(),
             pool: st.pool.clone(),
             journal: st.journal.clone(),
             engines: st.engines.clone(),
@@ -9675,7 +9675,9 @@ async fn the_plex_server_gives_libraries_ratings_plays_music_and_sessions() {
         &fixture("plex_library_sections.json"),
     );
     // The first movie of the section is 10 Cloverfield Lane, which the catalog holds.
-    let movies = fixture("plex_section_movies.json").replacen("tmdb://11974", "tmdb://333371", 1);
+    let movies = fixture("plex_section_movies.json")
+        .replacen("tmdb://11974", "tmdb://333371", 1)
+        .replacen("imdb://tt0096734", "imdb://tt1179933", 1);
     recorded.answer(
         Method::Get,
         &at("/library/sections/1/all?includeGuids=1&type=1"),
@@ -10230,7 +10232,9 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
         Method::Get,
         &at("/library/sections/1/all?includeGuids=1&type=1"),
         200,
-        &fixture("plex_section_movies.json").replacen("tmdb://11974", "tmdb://333371", 1),
+        &fixture("plex_section_movies.json")
+            .replacen("tmdb://11974", "tmdb://333371", 1)
+            .replacen("imdb://tt0096734", "imdb://tt1179933", 1),
     );
     for key in ["2/all?includeGuids=1&type=2", "5/all?includeGuids=1&type=1"] {
         recorded.answer(

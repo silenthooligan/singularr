@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 /// The movie table's columns, in the order of `web/data/library-movies.json`. `media` is what
 /// the title's files are ([`labels::media_profiles`]): each set of names with its count of files.
-pub const MOVIE_COLUMNS: [&str; 33] = [
+pub const MOVIE_COLUMNS: [&str; 34] = [
     "id",
     "title",
     "year",
@@ -50,11 +50,12 @@ pub const MOVIE_COLUMNS: [&str; 33] = [
     "rt",
     "media",
     "ratingSources",
+    "nativeLibraries",
 ];
 
 /// The show table's columns, in the order of `web/data/library-shows.json`. `media` is what the
 /// show's episode files are, as on the movie table.
-pub const SHOW_COLUMNS: [&str; 22] = [
+pub const SHOW_COLUMNS: [&str; 23] = [
     "id",
     "title",
     "year",
@@ -77,6 +78,7 @@ pub const SHOW_COLUMNS: [&str; 22] = [
     "plays",
     "media",
     "ratingSources",
+    "nativeLibraries",
 ];
 
 fn day(at: Option<DateTime<Utc>>) -> Option<NaiveDate> {
@@ -89,6 +91,8 @@ pub fn movie_row(r: &LibraryRow, motion: Motion, requested: bool, policy: &Polic
     // Held, or on its way; else not out yet, else asked for, else missing.
     let state = if r.files > 0 || motion.any() {
         labels::card_state("movie", r.files, 0, 0, motion, requested)
+    } else if !r.native_libraries.is_empty() {
+        "inPlex"
     } else if labels::unreleased(r.status.as_deref()) {
         "unreleased"
     } else if requested {
@@ -139,8 +143,8 @@ pub fn movie_row(r: &LibraryRow, motion: Motion, requested: bool, policy: &Polic
         json!(audio),
         json!(held.group),
         json!(r.editions),
-        json!(r.files),
-        json!(r.size_bytes),
+        json!((r.monitored.is_some() || r.files > 0).then_some(r.files)),
+        json!((r.monitored.is_some() || r.files > 0).then_some(r.size_bytes)),
         json!(added),
         json!(r.score),
         json!(cutoff_met),
@@ -159,6 +163,8 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
     // Held (all or part), or on its way; else nothing aired yet, else asked for, else missing.
     let state = if have > 0 || motion.any() {
         labels::card_state("show", i64::from(have), have, episodes, motion, requested)
+    } else if !r.native_libraries.is_empty() {
+        "inPlex"
     } else if episodes == 0
         || r.status
             .as_deref()
@@ -180,13 +186,13 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
         json!(r.network),
         json!(r.status.as_deref().map(str::to_ascii_lowercase)),
         json!(r.genres),
-        json!(r.seasons),
+        json!((r.monitored.is_some() || r.seasons > 0).then_some(r.seasons)),
         json!(r.episodes),
         json!(r.have),
         json!(day(r.next_airing.filter(|n| *n > now))),
         json!(r.library),
         json!(r.profile),
-        json!(r.size_bytes),
+        json!((r.monitored.is_some() || r.files > 0).then_some(r.size_bytes)),
         json!(r.server_added.or(r.engine_added)),
         json!(r.monitored),
         json!(state),
@@ -229,6 +235,7 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             row.push(json!(readings));
+            row.push(json!(r.native_libraries));
             row
         })
         .collect();

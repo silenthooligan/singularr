@@ -10,8 +10,8 @@
 //! artist photos). Plex starts work on some of its GETs (a library scan, a watched mark). These
 //! paths are the only GETs the way out lets through ([`calls`]).
 //!
-//! Answers are read leniently: a field of an unexpected shape is no value, and an item without
-//! a rating key is left out.
+//! Optional fields may be absent. Section and item listings must be internally complete
+//! before the catalog can replace its stored holdings.
 
 use super::{
     Delivery, EngineError, EpisodeIdentity, ItemLink, ItemMedia, MediaServer, ServerAccount,
@@ -136,16 +136,34 @@ fn guids(v: &Value) -> (Option<String>, Option<i64>, Option<i64>) {
     let mut imdb = None;
     let mut tmdb = None;
     let mut tvdb = None;
+    fn record<T: PartialEq>(slot: &mut Option<T>, value: T) -> bool {
+        if let Some(previous) = slot {
+            return *previous == value;
+        }
+        *slot = Some(value);
+        true
+    }
     for g in list(v, "Guid") {
-        let Some(id) = text(g, "id") else {
-            continue;
+        let Some(id) = text(g, "id") else { continue };
+        let valid = if let Some(value) = id.strip_prefix("imdb://") {
+            record(&mut imdb, value.to_owned())
+        } else if let Some(value) = id.strip_prefix("tmdb://") {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .is_none_or(|n| record(&mut tmdb, n))
+        } else if let Some(value) = id.strip_prefix("tvdb://") {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .is_none_or(|n| record(&mut tvdb, n))
+        } else {
+            true
         };
-        if let Some(x) = id.strip_prefix("imdb://") {
-            imdb = Some(x.to_string());
-        } else if let Some(x) = id.strip_prefix("tmdb://") {
-            tmdb = x.parse().ok().filter(|n: &i64| *n > 0);
-        } else if let Some(x) = id.strip_prefix("tvdb://") {
-            tvdb = x.parse().ok().filter(|n: &i64| *n > 0);
+        if !valid {
+            return (None, None, None);
         }
     }
     (imdb, tmdb, tvdb)
@@ -172,16 +190,32 @@ pub fn identity(v: &Value) -> ServerIdentity {
     }
 }
 
-pub fn sections(v: &Value) -> Vec<ServerSection> {
-    v.get("MediaContainer")
-        .map(|c| list(c, "Directory"))
-        .unwrap_or(&[])
+/// A section directory is authoritative only when every entry can be identified.
+fn sections(v: &Value) -> Option<Vec<ServerSection>> {
+    let container = v.get("MediaContainer").filter(|c| c.is_object())?;
+    let count = |key| int(container, key);
+    let rows = match container.get("Directory") {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        None if count("size") == Some(0) => &[],
+        _ => return None,
+    };
+    if ["size", "totalSize"]
         .iter()
-        .filter_map(|d| {
+        .any(|key| container.get(*key).is_some() && count(key) != Some(rows.len() as i64))
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    rows.iter()
+        .map(|d| {
+            let key = text(d, "key").filter(|s| is_key(s))?;
+            if !seen.insert(key.clone()) {
+                return None;
+            }
             Some(ServerSection {
-                key: text(d, "key")?,
-                kind: text(d, "type")?,
-                title: text(d, "title")?,
+                key,
+                kind: text(d, "type").filter(|s| !s.trim().is_empty())?,
+                title: text(d, "title").filter(|s| !s.trim().is_empty())?,
                 agent: text(d, "agent"),
                 locations: list(d, "Location")
                     .iter()
@@ -688,42 +722,78 @@ impl Plex {
         })
     }
 
-    /// Every item of one type in a section, page by page.
+    fn invalid_listing(&self, what: &'static str) -> EngineError {
+        EngineError::Decode {
+            engine: self.id.clone(),
+            what,
+            message: "The library listing was incomplete or inconsistent.".into(),
+        }
+    }
+
+    /// Every item of one type in a section. A short or malformed reply must not retire
+    /// catalog holdings. `size` is the current page length, while `totalSize` spans pages.
     async fn all(
         &self,
         what: &'static str,
         section: &str,
         kind: u32,
     ) -> Result<Vec<Value>, EngineError> {
-        let mut out: Vec<Value> = Vec::new();
+        let mut out = Vec::new();
+        let mut expected = None;
+        let mut seen = std::collections::HashSet::new();
         let ratings = if matches!(kind, TYPE_MOVIE | TYPE_SHOW) {
             "&includeOptionalElements=Rating"
         } else {
             ""
         };
-        for page in 0..MAX_PAGES {
-            let start = page * PAGE;
-            let answer = self
-                .get(
-                    what,
-                    &format!(
-                        "/library/sections/{}/all?includeGuids=1&type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE}{ratings}",
-                        encode_component(section)
-                    ),
-                )
-                .await?;
-            let items = metadata(&answer);
-            let total = answer
+        for _ in 0..MAX_PAGES {
+            let start = out.len();
+            let answer = self.get(what, &format!(
+                "/library/sections/{}/all?includeGuids=1&type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE}{ratings}",
+                encode_component(section)
+            )).await?;
+            let container = answer
                 .get("MediaContainer")
-                .and_then(|c| int(c, "totalSize").or_else(|| int(c, "size")))
-                .unwrap_or(0);
-            let got = items.len();
-            out.extend(items.iter().cloned());
-            if got < PAGE || (total > 0 && out.len() as i64 >= total) {
-                break;
+                .filter(|v| v.is_object())
+                .ok_or_else(|| self.invalid_listing(what))?;
+            let items = match container.get("Metadata") {
+                Some(Value::Array(items)) => items.as_slice(),
+                None if int(container, "size") == Some(0)
+                    || int(container, "totalSize") == Some(0) =>
+                {
+                    &[]
+                }
+                _ => return Err(self.invalid_listing(what)),
+            };
+            let total = int(container, "totalSize");
+            if ["size", "totalSize", "offset"]
+                .iter()
+                .any(|key| container.get(*key).is_some() && int(container, key).is_none())
+                || int(container, "offset").is_some_and(|n| usize::try_from(n) != Ok(start))
+                || int(container, "size").is_some_and(|n| usize::try_from(n) != Ok(items.len()))
+                || expected.zip(total).is_some_and(|(a, b)| a != b)
+                || total.is_some_and(|n| n < 0 || n < (start + items.len()) as i64)
+                || items.iter().any(|row| {
+                    text(row, "ratingKey").is_none_or(|key| {
+                        (matches!(kind, TYPE_MOVIE | TYPE_SHOW) && !is_key(&key))
+                            || !seen.insert(key)
+                    })
+                })
+            {
+                return Err(self.invalid_listing(what));
+            }
+            expected = expected.or(total);
+            out.extend_from_slice(items);
+            if expected.is_some_and(|n| n == out.len() as i64)
+                || (expected.is_none() && items.len() < PAGE)
+            {
+                return Ok(out);
+            }
+            if items.is_empty() {
+                return Err(self.invalid_listing(what));
             }
         }
-        Ok(out)
+        Err(self.invalid_listing(what))
     }
 }
 
@@ -758,7 +828,8 @@ impl MediaServer for Plex {
     }
 
     async fn sections(&self) -> Result<Vec<ServerSection>, EngineError> {
-        Ok(sections(&self.get("sections", "/library/sections").await?))
+        sections(&self.get("sections", "/library/sections").await?)
+            .ok_or_else(|| self.invalid_listing("sections"))
     }
 
     async fn items(&self, section: &ServerSection) -> Result<Vec<ServerItem>, EngineError> {
@@ -767,12 +838,15 @@ impl MediaServer for Plex {
         } else {
             TYPE_MOVIE
         };
-        Ok(self
-            .all("items", &section.key, kind)
+        self.all("items", &section.key, kind)
             .await?
             .iter()
-            .filter_map(item)
-            .collect())
+            .map(|row| {
+                item(row)
+                    .filter(|r| r.kind == section.kind && !r.title.trim().is_empty())
+                    .ok_or_else(|| self.invalid_listing("items"))
+            })
+            .collect()
     }
 
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError> {
@@ -1389,6 +1463,51 @@ mod tests {
                 .starts_with("https://plex.example.org/web/#!/server/abc123/")
         );
         assert_eq!((p.kind(), p.keeps_history()), ("plex", true));
+    }
+
+    #[test]
+    fn only_complete_section_directories_are_authoritative() {
+        use serde_json::json;
+        let movie = json!({"key":"1","title":"Movies","type":"movie"});
+        let photos = json!({"key":"2","title":"Photos","type":"photo"});
+        for container in [
+            json!({"size":2,"Directory":[movie]}),
+            json!({"size":2,"Directory":[movie,{"key":"2"}]}),
+            json!({"size":2,"Directory":[movie,movie]}),
+            json!({"size":"bad","Directory":[]}),
+            json!({"size":1}),
+            json!({"Directory":null}),
+        ] {
+            assert!(
+                sections(&json!({"MediaContainer":container})).is_none(),
+                "{container}"
+            );
+        }
+        assert_eq!(
+            sections(&json!({"MediaContainer":{"size":0}}))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            sections(&json!({"MediaContainer":{"size":2,"Directory":[movie,photos]}}))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_movie_pages_fail_before_inventory_reconciliation() {
+        let recorded = Recorded::new();
+        let uri = format!("{BASE}/library/sections/1/all?includeGuids=1&type=1");
+        recorded.answer(
+            Method::Get,
+            &uri,
+            200,
+            r#"{"MediaContainer":{"size":0,"totalSize":1,"Metadata":[]}}"#,
+        );
+        assert!(plex(recorded).all("items", "1", TYPE_MOVIE).await.is_err());
     }
 
     #[tokio::test]

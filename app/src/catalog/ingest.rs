@@ -38,11 +38,11 @@ pub fn title_facts_hash(title: &TitleFacts) -> String {
 }
 
 pub fn sort_key(title: &TitleFacts) -> String {
-    let base = title
-        .sort_title
-        .as_deref()
-        .unwrap_or(&title.title)
-        .to_lowercase();
+    sort_name(title.sort_title.as_deref().unwrap_or(&title.title))
+}
+
+pub fn sort_name(name: &str) -> String {
+    let base = name.to_lowercase();
     for article in ["the ", "a ", "an "] {
         if let Some(rest) = base.strip_prefix(article) {
             return rest.to_string();

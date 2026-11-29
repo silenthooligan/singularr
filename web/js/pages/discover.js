@@ -5,7 +5,6 @@
 (() => {
   'use strict';
   const { html, icon, fmt, $, $$ } = MQ;
-  const IN_LIBRARY = ['available', 'partial'];
   const KINDS = { movie: { label: 'Movies', one: 'movie' }, show: { label: 'Shows', one: 'show' } };
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const kindNow = () => (KINDS[MQ.hash.get('kind')] ? MQ.hash.get('kind') : 'all');
@@ -19,7 +18,7 @@
     const genreLink = (kind, g) => { const k = genreKeys[kind]?.get(g); return k ? html`<a href="${MQ.to('browse', { key: k })}">${g}</a>` : g; };
     const actions = b => {
       const href = MQ.link(b.id);
-      if (b.state && b.state !== 'declined') return html`<a class="mq-btn mq-btn--primary mq-btn--lg" href="${href}">${IN_LIBRARY.includes(b.state) ? icon('play') : icon('right')}Open</a>`;
+      if (b.state && b.state !== 'declined') return html`<a class="mq-btn mq-btn--primary mq-btn--lg" href="${href}">${MQ.heldState(b.state) ? icon('play') : icon('right')}Open</a>`;
       return html`<button class="mq-btn mq-btn--primary mq-btn--lg" data-request="${b.id}">${icon('plus')}Request</button><a class="mq-btn mq-btn--lg" href="${href}">Details</a>`;
     };
     const paint = () => {

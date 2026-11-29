@@ -21,8 +21,10 @@ pub async fn libraries(pool: &PgPool) -> Result<Vec<Library>, sqlx::Error> {
                 l.root_folders,
                 COALESCE((SELECT array_agg(DISTINCT te.engine ORDER BY te.engine)
                           FROM title_engines te WHERE te.library_id = l.id), '{}') AS engines,
-                (SELECT count(DISTINCT te.title_id) FROM title_engines te
-                 WHERE te.library_id = l.id) AS titles,
+                (SELECT count(*) FROM (
+                    SELECT title_id FROM title_engines WHERE library_id = l.id
+                    UNION SELECT title_id FROM title_server WHERE library_id = l.id AND native_holding
+                 ) members) AS titles,
                 (SELECT count(*) FROM copies c WHERE c.library_id = l.id) AS copies,
                 COALESCE((SELECT sum(c.size_bytes) FROM copies c
                           WHERE c.library_id = l.id), 0)::bigint AS size_bytes
@@ -43,9 +45,11 @@ fn title_filters(
         qb.push(" AND t.kind = ").push_bind(kind.as_str());
     }
     if let Some(library) = q.library.as_deref().filter(|v| !v.is_empty()) {
-        qb.push(" AND EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id AND te.library_id = ")
+        qb.push(" AND (EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding AND ts.library_id = ")
             .push_bind(library.to_string())
-            .push(")");
+            .push(") OR EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id AND te.library_id = ")
+            .push_bind(library.to_string())
+            .push("))");
     }
     if let Some(lane) = q.lane.as_deref().filter(|v| !v.is_empty()) {
         qb.push(" AND (EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id AND c.lane = ")
@@ -110,9 +114,14 @@ fn title_filters(
         .push(")");
     }
     if let Some(missing) = q.missing {
+        // A Plex series observation alone gives no evidence about episode completeness.
+        qb.push(" AND NOT (t.kind = 'show'
+                      AND EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding)
+                      AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id))");
         qb.push(if missing { " AND (" } else { " AND NOT (" });
         qb.push(
-            "NOT EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id)
+            "(NOT EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id)
+              AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding))
              OR EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id
                         AND te.episode_count IS NOT NULL AND te.file_count < te.episode_count))",
         );
@@ -162,17 +171,20 @@ const TITLE_SUMMARY: &str = "SELECT t.id, t.kind, t.title, t.year, t.poster_url,
         t.overview, t.genres, t.runtime_minutes, t.certification, t.studio, t.network, t.collection,
         t.collection_tmdb_id, t.original_title, t.rating, t.imdb_rating, t.fanart_url, t.banner_url, t.first_aired, t.next_airing,
         t.in_cinemas, t.digital_release,
-        CASE WHEN t.kind = 'show' THEN (SELECT count(*) FROM seasons se
+        CASE WHEN t.kind = 'show' AND (NOT native.held OR EXISTS
+                  (SELECT 1 FROM title_engines te WHERE te.title_id = t.id)) THEN (SELECT count(*) FROM seasons se
                   WHERE se.title_id = t.id AND se.season_number > 0)::int END AS season_count,
         (SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id) AS episode_count,
         CASE WHEN t.kind = 'show' THEN (SELECT max(te.file_count) FROM title_engines te
                   WHERE te.title_id = t.id) END AS episode_file_count,
-        COALESCE((SELECT array_agg(DISTINCT te.library_id ORDER BY te.library_id)
-                  FROM title_engines te WHERE te.title_id = t.id), '{}') AS libraries,
+        ARRAY(SELECT library_id FROM title_engines WHERE title_id = t.id
+              UNION SELECT library_id FROM title_server WHERE title_id = t.id AND native_holding
+                  AND library_id IS NOT NULL ORDER BY library_id) AS libraries,
+        native.held AS native_holding,
         COALESCE((SELECT array_agg(DISTINCT te.lane ORDER BY te.lane)
                   FROM title_engines te WHERE te.title_id = t.id AND te.lane IS NOT NULL), '{}') AS lanes,
         s.copies, s.size_bytes, s.protected,
-        (SELECT min(te.added_at) FROM title_engines te WHERE te.title_id = t.id) AS added_at,
+        COALESCE((SELECT min(te.added_at) FROM title_engines te WHERE te.title_id = t.id), native.added) AS added_at,
         s.best_score, s.newest_copy_at
      FROM titles t
      LEFT JOIN LATERAL (
@@ -180,13 +192,17 @@ const TITLE_SUMMARY: &str = "SELECT t.id, t.kind, t.title, t.year, t.poster_url,
                COALESCE(bool_or(cardinality(c.protections) > 0), false) AS protected,
                max(c.mq_score) AS best_score, max(c.date_added) AS newest_copy_at
         FROM copies c WHERE c.title_id = t.id
-     ) s ON true";
+     ) s ON true
+     LEFT JOIN LATERAL (
+        SELECT count(*) > 0 AS held, min(ts.added_at) AS added
+        FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding
+     ) native ON true";
 
 /// The sorts of the title list: the column, and whether its natural order is descending.
 /// The column comes from this table, never from the request text.
 pub fn title_sort(name: &str) -> Option<(&'static str, bool)> {
     Some(match name {
-        "added" => ("s.newest_copy_at", true),
+        "added" => ("COALESCE(s.newest_copy_at, native.added)", true),
         "title" => ("t.sort_title", false),
         "year" => ("t.year", true),
         "score" => ("s.best_score", true),
@@ -346,7 +362,8 @@ pub async fn list_titles(
         Some(rest) => (rest, true),
         None => (sort.unwrap_or("added"), false),
     };
-    let (column, natural_desc) = title_sort(name).unwrap_or(("s.newest_copy_at", true));
+    let (column, natural_desc) =
+        title_sort(name).unwrap_or(("COALESCE(s.newest_copy_at, native.added)", true));
     let descending = match q.order.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("asc") => false,
         Some("desc") => true,
@@ -372,6 +389,7 @@ pub async fn list_titles(
 /// A catalog title found by an outside id, with the number of files it holds.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TitleLink {
+    pub native_holding: bool,
     pub id: i64,
     pub kind: String,
     pub tmdb_id: Option<i64>,
@@ -391,6 +409,7 @@ pub async fn title_links(
     }
     sqlx::query_as::<_, TitleLink>(
         "SELECT t.id, t.kind, t.tmdb_id, t.tvdb_id,
+                EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding) AS native_holding,
                 (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies
          FROM titles t
          WHERE t.tmdb_id = ANY($1) OR t.tvdb_id = ANY($2)
@@ -440,6 +459,8 @@ pub async fn title_lanes(
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TitleRow {
+    #[sqlx(json)]
+    pub native_holdings: Vec<super::model::NativeHolding>,
     pub id: i64,
     pub kind: String,
     pub title: String,
@@ -459,7 +480,11 @@ pub async fn title(pool: &PgPool, id: i64) -> Result<Option<TitleRow>, sqlx::Err
         "SELECT id, kind, title, year, original_language, poster_url, status, tmdb_id, tvdb_id, imdb_id,
                 overview, genres, runtime_minutes, certification, studio, network, collection,
                 collection_tmdb_id, original_title, rating, imdb_rating, fanart_url, banner_url,
-                first_aired, next_airing, in_cinemas, digital_release
+                first_aired, next_airing, in_cinemas, digital_release,
+                COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY h.library, h.library_id, h.edition)
+                    FROM (SELECT DISTINCT l.id AS library_id, l.name AS library, ts.edition
+                          FROM title_server ts JOIN libraries l ON l.id = ts.library_id
+                          WHERE ts.title_id = titles.id AND ts.native_holding) h), '[]'::jsonb) AS native_holdings
          FROM titles WHERE id = $1",
     )
     .bind(id)
@@ -1025,6 +1050,18 @@ pub async fn upsert_title(
     engine: &str,
     t: &TitleFacts,
 ) -> Result<(i64, bool), sqlx::Error> {
+    let key = ingest::ext_key(t, engine);
+    // A show first identified by TMDB can arrive at Sonarr with a TVDB key. Move the
+    // eligible Native row to the manager's canonical key before its normal upsert.
+    // Multiple matching rows or contradictory secondary ids cannot establish adoption.
+    sqlx::query(include_str!("store/adopt_native_title.sql"))
+        .bind(&key)
+        .bind(t.kind.as_str())
+        .bind(t.tmdb_id.filter(|n| *n > 0))
+        .bind(t.tvdb_id.filter(|n| *n > 0))
+        .bind(super::server_identity::imdb_id(t.imdb_id.as_deref()))
+        .execute(&mut *conn)
+        .await?;
     sqlx::query_as::<_, (i64, bool)>(
         "INSERT INTO titles (ext_key, kind, tmdb_id, tvdb_id, imdb_id, title, sort_title, year,
                              original_language, poster_url, status, overview, genres,
@@ -1066,7 +1103,7 @@ pub async fn upsert_title(
              updated_at = now()
          RETURNING id, (xmax = 0) AS inserted",
     )
-    .bind(ingest::ext_key(t, engine))
+    .bind(&key)
     .bind(t.kind.as_str())
     .bind(t.tmdb_id.filter(|n| *n > 0))
     .bind(t.tvdb_id.filter(|n| *n > 0))
@@ -1214,10 +1251,13 @@ pub async fn delete_link(
 }
 
 pub async fn links_left(conn: &mut PgConnection, title_id: i64) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM title_engines WHERE title_id = $1")
-        .bind(title_id)
-        .fetch_one(conn)
-        .await
+    sqlx::query_scalar::<_, i64>(
+        "SELECT (SELECT count(*) FROM title_engines WHERE title_id = $1)
+        + (SELECT count(*) FROM title_server WHERE title_id = $1 AND native_holding)",
+    )
+    .bind(title_id)
+    .fetch_one(conn)
+    .await
 }
 
 pub async fn delete_title(conn: &mut PgConnection, title_id: i64) -> Result<(), sqlx::Error> {
@@ -1523,6 +1563,13 @@ pub async fn prune_engines(
     conn: &mut PgConnection,
     keep: &[String],
 ) -> Result<Pruned, sqlx::Error> {
+    lock_inventory(conn).await?;
+    let mut removed: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM title_server WHERE native_holding AND NOT (server = ANY($1)) RETURNING title_id",
+    )
+    .bind(keep)
+    .fetch_all(&mut *conn)
+    .await?;
     let engines: Vec<String> = sqlx::query_scalar(
         "SELECT engine FROM title_engines WHERE NOT (engine = ANY($1))
          UNION SELECT engine FROM copies WHERE NOT (engine = ANY($1))
@@ -1548,18 +1595,14 @@ pub async fn prune_engines(
             .execute(&mut *conn)
             .await?
             .rows_affected();
-        pruned.title_links = sqlx::query("DELETE FROM title_engines WHERE engine = ANY($1)")
-            .bind(gone)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
-        pruned.titles = sqlx::query(
-            "DELETE FROM titles t WHERE NOT EXISTS
-                 (SELECT 1 FROM title_engines te WHERE te.title_id = t.id)",
+        let links: Vec<i64> = sqlx::query_scalar(
+            "DELETE FROM title_engines WHERE engine = ANY($1) RETURNING title_id",
         )
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+        .bind(gone)
+        .fetch_all(&mut *conn)
+        .await?;
+        pruned.title_links = links.len() as u64;
+        removed.extend(links);
         sqlx::query(
             "DELETE FROM title_editions te
              WHERE te.set_by IS NULL
@@ -1581,6 +1624,7 @@ pub async fn prune_engines(
         .execute(&mut *conn)
         .await?;
     }
+    pruned.titles = remove_unheld_titles(conn, &removed).await?.len() as u64;
     pruned.libraries = sqlx::query(
         "DELETE FROM libraries l
          WHERE NOT (COALESCE(l.integration, l.id) = ANY($1))
@@ -1981,7 +2025,8 @@ pub async fn legacy_plex_servers(conn: &mut PgConnection) -> Result<Vec<String>,
 /// A different Plex authority must not inherit the previous token's sections or ratings.
 /// Preserve rows that also anchor manager-owned files, but strip their server attribution.
 pub async fn clear_server_inventory(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
-    write_title_server(conn, id, &[]).await?;
+    lock_inventory(conn).await?;
+    write_title_server(conn, id, &[], false).await?;
     write_server_libraries(conn, id, &[]).await?;
     sqlx::query(
         "UPDATE libraries SET section_key=NULL, machine_id=NULL, locations='{}', managed_by=NULL,
@@ -2000,6 +2045,8 @@ pub struct TitleServerWrite {
     pub server_kind: &'static str,
     pub rating_sources: Vec<singularr_sdk::model::RatingSource>,
     pub rating_key: String,
+    pub title: String,
+    pub year: Option<i32>,
     /// `movie` or `show`.
     pub kind: String,
     pub library_id: String,
@@ -2029,67 +2076,133 @@ pub async fn server_counts(pool: &PgPool, server: &str) -> Result<(i64, i64), sq
     .await
 }
 
-/// Write what the server says about the catalog's titles, each item matched by its TMDB, TVDB
-/// or IMDb id; an item that matches no title is left out. Rows of this server the pass did not
-/// write go. Returns the items matched.
+/// Serialize catalog identity decisions across server inventories, manager listings and pruning.
+/// Different jobs can claim or release the last reference to the same title. Reads use MVCC.
+pub async fn lock_inventory(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('singularr.catalog.inventory', 0))")
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct ServerTitleChange {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub tmdb_id: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct ServerInventory {
+    pub matched: u64,
+    pub added: Vec<ServerTitleChange>,
+    pub updated: Vec<ServerTitleChange>,
+    pub removed: Vec<ServerTitleChange>,
+}
+
+/// Reconcile the complete listing for one server, inside the inventory transaction.
+/// Connected listings identify existing titles. Native Plex can additionally introduce a
+/// navigable title whose media kind and TMDB identity are known.
 pub async fn write_title_server(
     conn: &mut PgConnection,
     server: &str,
     rows: &[TitleServerWrite],
-) -> Result<u64, sqlx::Error> {
-    let started: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut *conn)
-        .await?;
-    let mut matched = 0;
-    for r in rows {
-        matched += sqlx::query(
-            "INSERT INTO title_server (server, rating_key, title_id, library_id, critic_rating,
-                                       critic_image, audience_rating, audience_image, plays,
-                                       last_played, edition, added_at, seen_at, server_kind, rating_sources)
-             SELECT $1, $2, t.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), $16, $17
-             FROM titles t
-             WHERE t.kind = $12
-               AND (($13::bigint IS NOT NULL AND t.tmdb_id = $13)
-                    OR ($14::bigint IS NOT NULL AND t.tvdb_id = $14)
-                    OR ($15::text IS NOT NULL AND t.imdb_id = $15))
-             ORDER BY (t.tmdb_id IS NOT DISTINCT FROM $13) DESC, t.id
-             LIMIT 1
-             ON CONFLICT (server, rating_key) DO UPDATE SET
-                 title_id = EXCLUDED.title_id, library_id = EXCLUDED.library_id,
-                 server_kind = EXCLUDED.server_kind, rating_sources = EXCLUDED.rating_sources,
-                 critic_rating = EXCLUDED.critic_rating, critic_image = EXCLUDED.critic_image,
-                 audience_rating = EXCLUDED.audience_rating,
-                 audience_image = EXCLUDED.audience_image, plays = EXCLUDED.plays,
-                 last_played = EXCLUDED.last_played, edition = EXCLUDED.edition,
-                 added_at = EXCLUDED.added_at, seen_at = EXCLUDED.seen_at",
-        )
-        .bind(server)
-        .bind(&r.rating_key)
-        .bind(&r.library_id)
-        .bind(r.critic_rating)
-        .bind(&r.critic_image)
-        .bind(r.audience_rating)
-        .bind(&r.audience_image)
-        .bind(r.plays)
-        .bind(r.last_played)
-        .bind(&r.edition)
-        .bind(r.added_at)
-        .bind(&r.kind)
-        .bind(r.tmdb)
-        .bind(r.tvdb)
-        .bind(&r.imdb)
-        .bind(r.server_kind)
-        .bind(Json(&r.rating_sources))
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+    native: bool,
+) -> Result<ServerInventory, sqlx::Error> {
+    // Include replaced rating keys and a switch to Connected, as well as removed items.
+    let previous: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT title_id FROM title_server WHERE server = $1 AND native_holding",
+    )
+    .bind(server)
+    .fetch_all(&mut *conn)
+    .await?;
+    let identities = super::server_identity::identities(rows);
+    let mut inventory = ServerInventory::default();
+    let mut observed = Vec::with_capacity(rows.len());
+    for (r, identity) in rows.iter().zip(identities) {
+        let Some(super::server_identity::Identity {
+            tmdb,
+            tvdb,
+            imdb,
+            description,
+        }) = identity
+        else {
+            continue;
+        };
+        if !matches!(r.kind.as_str(), "movie" | "show") {
+            continue;
+        }
+        if tmdb.is_none() && tvdb.is_none() && imdb.is_none() {
+            continue;
+        }
+        let record =
+            sqlx::query_as::<_, (i64, bool, bool)>(include_str!("store/record_server_title.sql"))
+                .bind(server)
+                .bind(&r.rating_key)
+                .bind(&r.library_id)
+                .bind(r.critic_rating)
+                .bind(&r.critic_image)
+                .bind(r.audience_rating)
+                .bind(&r.audience_image)
+                .bind(r.plays)
+                .bind(r.last_played)
+                .bind(&r.edition)
+                .bind(r.added_at)
+                .bind(&r.kind)
+                .bind(tmdb)
+                .bind(tvdb)
+                .bind(imdb)
+                .bind(r.server_kind)
+                .bind(Json(&r.rating_sources))
+                .bind(native && r.server_kind == "plex")
+                .bind(description.title.trim())
+                .bind(ingest::sort_name(description.title.trim()))
+                .bind(description.year.filter(|y| *y > 0))
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some((id, added, updated)) = record {
+            observed.push(r.rating_key.as_str());
+            inventory.matched += 1;
+            if added || updated {
+                let change = ServerTitleChange {
+                    id,
+                    kind: r.kind.clone(),
+                    title: description.title.trim().into(),
+                    tmdb_id: tmdb,
+                };
+                if added {
+                    inventory.added.push(change);
+                } else {
+                    inventory.updated.push(change);
+                }
+            }
+        }
     }
-    sqlx::query("DELETE FROM title_server WHERE server = $1 AND seen_at < $2")
+    sqlx::query("DELETE FROM title_server WHERE server = $1 AND NOT (rating_key = ANY($2))")
         .bind(server)
-        .bind(started)
+        .bind(&observed)
         .execute(&mut *conn)
         .await?;
-    Ok(matched)
+    inventory.removed = remove_unheld_titles(conn, &previous).await?;
+    Ok(inventory)
+}
+
+async fn remove_unheld_titles(
+    conn: &mut PgConnection,
+    candidates: &[i64],
+) -> Result<Vec<ServerTitleChange>, sqlx::Error> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "DELETE FROM titles t WHERE t.id = ANY($1)
+         AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id=t.id AND ts.native_holding)
+         AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id) RETURNING id,kind,title,tmdb_id",
+    )
+    .bind(candidates)
+    .fetch_all(conn)
+    .await
 }
 
 // Reads for the pages (`api::pages`) ------------------------------------------------------------
@@ -2149,7 +2262,8 @@ pub struct LibraryRow {
     pub in_cinemas: Option<DateTime<Utc>>,
     pub digital_release: Option<DateTime<Utc>>,
     pub next_airing: Option<DateTime<Utc>>,
-    pub monitored: bool,
+    pub monitored: Option<bool>,
+    pub native_libraries: Vec<String>,
     pub profile: Option<String>,
     /// The server's section that holds the title, else the section its engine manages, else
     /// the engine's own library.
@@ -2189,7 +2303,9 @@ pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, 
         "SELECT t.id, t.tmdb_id, t.title, t.year, t.poster_url, t.rating, t.imdb_rating,
                 t.certification, t.runtime_minutes, t.genres, t.studio, t.network, t.collection,
                 t.collection_tmdb_id, t.status, t.in_cinemas, t.digital_release, t.next_airing,
-                COALESCE(e.monitored, false) AS monitored, e.profile,
+                CASE WHEN cardinality(srv.native_libraries) > 0 THEN e.monitored
+                     ELSE COALESCE(e.monitored, false) END AS monitored, e.profile,
+                COALESCE(srv.native_libraries, '{}') AS native_libraries,
                 COALESCE(srv.library, e.section, e.library) AS library,
                 e.added AS engine_added, srv.added AS server_added,
                 COALESCE(srv.plays, 0)::bigint AS plays, srv.critics,
@@ -2223,6 +2339,8 @@ pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, 
          ) e ON true
          LEFT JOIN LATERAL (
              SELECT sum(ts.plays)::bigint AS plays, min(ts.added_at) AS added,
+                    array_agg(DISTINCT ts.library_id ORDER BY ts.library_id)
+                        FILTER (WHERE ts.native_holding AND ts.library_id IS NOT NULL) AS native_libraries,
                     (array_agg(sl.name ORDER BY ts.plays DESC, ts.rating_key)
                          FILTER (WHERE sl.name IS NOT NULL))[1] AS library,
                     max(CASE WHEN ts.server_kind = 'plex' AND ts.critic_image IN ('rottentomatoes://image.rating.ripe','rottentomatoes://image.rating.rotten','rottentomatoes://image.rating.certified') AND ts.critic_rating BETWEEN 0 AND 10
@@ -2290,6 +2408,7 @@ pub struct CardLink {
 /// A title as a card shows it, with what decides its library state.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct CardRow {
+    pub native_holding: bool,
     pub id: i64,
     pub kind: String,
     pub tmdb_id: Option<i64>,
@@ -2307,6 +2426,7 @@ pub struct CardRow {
 
 const CARD_SELECT: &str = "SELECT t.id, t.kind, t.tmdb_id, t.title, t.year, t.poster_url, t.rating,
         t.status,
+        EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding) AS native_holding,
         (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies,
         (SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id) AS episodes,
         (SELECT max(te.file_count) FROM title_engines te WHERE te.title_id = t.id) AS have,

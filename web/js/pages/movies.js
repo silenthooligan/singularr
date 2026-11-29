@@ -28,8 +28,8 @@
       const all = MQ.rows(data);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
       const words = data?.words || {};
-      const rows = lib && libs.length > 1 ? all.filter(r => r.library === lib.id || r.library === lib.name) : all;
-      const libraries = [...new Set(rows.map(r => r.library).filter(Boolean))];
+      const rows = lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
+      const libraries = [...new Set(rows.flatMap(MQ.libraryKeys))];
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
       const since = new Date(MQ.now - 30 * DAY).toISOString();
       const studios = new Map((disc?.studios || []).filter(s => s.key).map(s => [s.name, s.key]));
@@ -58,18 +58,18 @@
         { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true }) },
         ...ratings.columns,
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
-        { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : none('No file')) },
+        { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : r.files == null ? none('Unknown') : none('No file')) },
         { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
         { key: 'audio', label: 'Audio', cls: 'hide-lg c-dim', value: r => MQ.media.audio(r.media?.[0]) || r.audio || '', render: r => MQ.media.cell(r.media, 'audio') || r.audio || '' },
         { key: 'editions', label: 'Editions', cls: 'hide-lg', value: r => (r.editions || []).join(', '), sortValue: r => (r.editions || []).length * 100 + (r.editions?.[0] === 'Theatrical' ? 0 : 1), render: editionsCell },
-        { key: 'files', label: 'Files', type: 'num', cls: 'hide-lg', tip: 'Files across editions', render: r => (r.files ? fmt.num(r.files) : none('0')) },
+        { key: 'files', label: 'Files', type: 'num', cls: 'hide-lg', tip: 'Files across editions', render: r => (r.files == null ? none('Unknown') : fmt.num(r.files)) },
         { key: 'size', label: 'Size', type: 'size', render: r => (r.size ? fmt.size(r.size) : '') },
         { key: 'added', label: 'Added', type: 'date', cls: 'hide-md c-dim', render: r => (r.added ? html`<span data-tip="${fmt.datetime(r.added)}">${fmt.date(r.added, true)}</span>` : '') },
         { key: 'state', label: 'Status', value: r => MQ.state(r.state).label, render: stateCell },
         { key: 'certification', label: 'Certification', optional: true, render: r => (r.certification ? html`<span class="mq-cert">${r.certification}</span>` : '') },
         { key: 'studio', label: 'Studio', optional: true, render: studioLink },
         { key: 'collection', label: 'Collection', optional: true, render: collectionLink },
-        { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => (libs.find(l => l.id === r.library)?.name || r.library || '') },
+        { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => MQ.libraryKeys(r).map(id => libs.find(l => l.id === id)?.name || id).join(', ') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'group', label: 'Release group', optional: true, cls: 'c-dim' },
         { key: 'score', label: 'Score', type: 'num', optional: true, tip: 'Quality profile score' },
@@ -80,7 +80,7 @@
       /* A view earns its tab when the library has rows for it. */
       const views = [
         { id: 'all', label: 'All' },
-        { id: 'missing', label: 'Missing', tone: 'warn', filter: r => !hasFile(r) && r.state !== 'unreleased' },
+        { id: 'missing', label: 'Missing', tone: 'warn', filter: r => r.files != null && !hasFile(r) && r.state !== 'unreleased' && !r.nativeLibraries?.length },
         { id: 'below', label: 'Can be upgraded', filter: r => r.cutoffMet === false },
         { id: 'editions', label: 'Multiple editions', filter: r => (r.editions || []).length > 1 || r.files > 1 },
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
@@ -97,7 +97,7 @@
         { key: 'certification', label: 'Certification', sort: 'count' },
         { key: 'profile', label: 'Quality profile', sort: 'count' },
         { key: 'edition', label: 'Edition', value: r => r.editions, sort: 'count' },
-        libraries.length > 1 && { key: 'library', label: 'Library', value: r => r.library, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
+        libraries.length > 1 && { key: 'library', label: 'Library', value: MQ.libraryKeys, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
       ].filter(Boolean);
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({

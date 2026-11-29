@@ -181,11 +181,13 @@ pub fn relevant(kind: &str) -> bool {
     matches!(
         kind,
         "title_added"
+            | "title_updated"
             | "title_removed"
             | "copy_added"
             | "copy_removed"
             | "album_added"
             | "album_removed"
+            | "plex_connection_changed"
             | "integrations_pruned"
     )
 }
@@ -268,7 +270,11 @@ mod tests {
             poster(Some("https://artworks.thetvdb.com/banners/x.jpg")).as_deref(),
             Some("https://artworks.thetvdb.com/banners/x.jpg")
         );
-        assert!(relevant("title_added") && relevant("album_removed"));
+        assert!(
+            relevant("title_added")
+                && relevant("album_removed")
+                && relevant("plex_connection_changed")
+        );
         assert!(!relevant("download_added") && !relevant("score_changed"));
     }
 }

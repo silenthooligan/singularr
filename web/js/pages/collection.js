@@ -5,8 +5,7 @@
   'use strict';
   const { html, raw, icon, fmt, $ } = MQ;
   const id = MQ.param('id') || '';
-  const IN_LIBRARY = ['available', 'partial'];
-  const inLibrary = p => IN_LIBRARY.includes(p.state);
+  const inLibrary = p => MQ.heldState(p.state);
   const askable = p => !p.state || p.state === 'declined';
   const dot = raw('<span class="faint">·</span>');
   const quality = r => (r?.files ? MQ.quality(r) : '');

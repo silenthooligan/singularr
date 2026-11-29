@@ -25,8 +25,8 @@
       const all = MQ.rows(data);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
       const words = data?.words || {};
-      const rows = lib && libs.length > 1 ? all.filter(r => r.library === lib.id || r.library === lib.name) : all;
-      const libraries = [...new Set(rows.map(r => r.library).filter(Boolean))];
+      const rows = lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
+      const libraries = [...new Set(rows.flatMap(MQ.libraryKeys))];
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
       const eps = rows.reduce((n, r) => n + (r.episodes || 0), 0);
       const have = rows.reduce((n, r) => n + (r.have || 0), 0);
@@ -44,7 +44,7 @@
       };
       /* Seasons: how many the library has of the total when the row says so, otherwise the total. */
       const seasonsCell = r => (r.seasonsHave != null && r.seasons ? html`<span class="num">${fmt.num(r.seasonsHave)} <span class="faint">of</span> ${fmt.num(r.seasons)}</span>` : r.seasons ? fmt.num(r.seasons) : '');
-      const episodesCell = r => (r.episodes ? MQ.progress(pct(r), complete(r) ? 'ok' : 'info', `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)}`) : none('No episodes'));
+      const episodesCell = r => (r.episodes ? MQ.progress(pct(r), complete(r) ? 'ok' : 'info', `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)}`) : none(r.episodes == null ? 'Unknown' : 'No episodes'));
 
       const ratings = MQ.table.ratings(rows);
       const columns = [
@@ -59,7 +59,7 @@
         { key: 'state', label: 'Status', m: 'side', value: r => MQ.state(r.state).label, render: stateCell },
         ...ratings.columns,
         { key: 'certification', label: 'Certification', optional: true, render: r => (r.certification ? html`<span class="mq-cert">${r.certification}</span>` : '') },
-        { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => (libs.find(l => l.id === r.library)?.name || r.library || '') },
+        { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => MQ.libraryKeys(r).map(id => libs.find(l => l.id === id)?.name || id).join(', ') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'plays', label: 'Plays', type: 'num', optional: true, render: r => (r.plays ? fmt.num(r.plays) : none('0')) },
         { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
@@ -86,7 +86,7 @@
         { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades },
         { key: 'certification', label: 'Certification', sort: 'count' },
         { key: 'profile', label: 'Quality profile', sort: 'count' },
-        libraries.length > 1 && { key: 'library', label: 'Library', value: r => r.library, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
+        libraries.length > 1 && { key: 'library', label: 'Library', value: MQ.libraryKeys, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
       ].filter(Boolean);
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
@@ -110,7 +110,7 @@
         grid: r => {
           const card = String(MQ.card({ ...r, kind: 'show' }, {
             flag: r.state === 'available' ? '' : undefined, progress: r.episodes ? pct(r) : null,
-            meta: MQ.join([r.year, r.episodes ? `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)} episodes` : 'No episodes'], dot),
+            meta: MQ.join([r.year, r.episodes ? `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)} episodes` : r.episodes == null ? MQ.state(r.state).label : 'No episodes'], dot),
           }));
           /* A show with every episode in the library carries an olive bar. */
           return raw(complete(r) ? card.replace('<span style="--p:', '<span data-tone="ok" style="--p:') : card);

@@ -24,7 +24,7 @@ pub struct TitleCard {
     pub rating: Option<f64>,
     #[serde(rename = "ratingSources")]
     pub rating_sources: Vec<crate::metadata::record::RatingSource>,
-    /// A word of the status vocabulary: `available`, `partial`, `downloading`, `importing`,
+    /// A word of the status vocabulary: `available`, `partial`, `inPlex`, `downloading`, `importing`,
     /// `attention`, `requested`, `missing`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,

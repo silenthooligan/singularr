@@ -243,6 +243,7 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
     let journal = Journal::new();
     let sync = SyncDeps {
         config: config.sync.clone(),
+        settings: Arc::new(singularr::settings::Settings::new(&config, &env(), None)),
         pool: t.pool.clone(),
         journal: journal.clone(),
         engines: engines.clone(),
