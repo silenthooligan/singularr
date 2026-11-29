@@ -12,7 +12,6 @@ use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
 use crate::engines::model::{ActionView, IntegrationView};
 use crate::engines::store::EngineStateRow;
-use crate::lifecycle::server::plain_video;
 use crate::settings::model::FieldView;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -377,6 +376,14 @@ pub fn without_credentials(url: &str) -> String {
     }
 }
 
+pub(super) fn integration_address(i: &Integration) -> Option<String> {
+    if i.kind == IntegrationType::Plex {
+        crate::core::config::visible_plex_url(i.url.as_deref(), i.secret.as_deref())
+    } else {
+        i.url.as_deref().map(without_credentials)
+    }
+}
+
 /// The numbers among what an integration's passes counted.
 fn numbers(counts: &Value) -> Value {
     match counts.as_object() {
@@ -417,7 +424,7 @@ pub fn integration_panel(
         state: view.state.clone(),
         detail: view.detail,
         version: view.version,
-        address: i.url.as_deref().map(without_credentials),
+        address: integration_address(i),
         source: if from_file { "file" } else { i.source }.to_string(),
         env: (i.source == "environment").then(|| i.url_var.clone()),
         file: if from_file {
@@ -627,13 +634,7 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                 out.push(lib);
             }
             None => {
-                // A video section no manager looks after is a plain video library here as
-                // it is in the workspace record, whatever agent the server gave it.
-                let kind = if plain_video(s.kind.as_deref(), true, s.managed_by.is_some()) {
-                    "homevideo".to_string()
-                } else {
-                    s.kind.clone().unwrap_or_default()
-                };
+                let kind = s.kind.clone().unwrap_or_default();
                 let music = (kind == "music" && music_sections == 1)
                     .then_some(facts.albums)
                     .flatten();

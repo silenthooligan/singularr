@@ -10,13 +10,43 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use std::time::Duration;
 
+#[path = "plex_runtime/store.rs"]
+mod authority_store;
+pub use authority_store::Authority;
+
 /// The connection is dedicated: dropping it releases its session-level advisory lock.
 pub struct Lease {
-    _session: PgConnection,
+    session: PgConnection,
+    pub authority: Authority,
 }
 
 impl Lease {
     pub async fn acquire(config: &Config, revision: i64) -> Result<Self, String> {
+        tokio::time::timeout(
+            Duration::from_secs(25),
+            Self::acquire_inner(config, revision),
+        )
+        .await
+        .map_err(|_| {
+            "Another owner did not release the previous Plex runtime in time.".to_string()
+        })?
+    }
+
+    pub async fn alive(&mut self) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), self.session.ping()).await,
+            Ok(Ok(()))
+        )
+    }
+
+    async fn held(mut session: PgConnection) -> Result<Self, String> {
+        let authority = Authority::of(&mut session)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Self { session, authority })
+    }
+
+    async fn acquire_inner(config: &Config, revision: i64) -> Result<Self, String> {
         let mut session = PgConnection::connect(&config.bootstrap.database_url)
             .await
             .map_err(|e| e.to_string())?;
@@ -28,6 +58,12 @@ impl Lease {
         let endpoint = server
             .and_then(|s| s.url.as_deref())
             .map(|url| hex::encode(Sha256::digest(url.trim_end_matches('/').as_bytes())));
+        let credential = server.and_then(|s| s.secret.as_deref()).map(|token| {
+            let mut digest = Sha256::new();
+            digest.update(b"singularr/plex/authority/v1");
+            digest.update(token.as_bytes());
+            hex::encode(digest.finalize())
+        });
         // Two replicas must never both queue an exclusive upgrade while one of them
         // already started its new generation. Try the exclusive lock, then reread.
         loop {
@@ -40,8 +76,9 @@ impl Lease {
             if state.revision == revision
                 && state.integration.as_deref() == id
                 && state.endpoint_hash == endpoint
+                && state.credential_hash == credential
             {
-                return Ok(Self { _session: session });
+                return Self::held(session).await;
             }
             store::plex_unlock_shared(&mut session)
                 .await
@@ -60,19 +97,35 @@ impl Lease {
                 let state = store::plex_runtime(&mut tx)
                     .await
                     .map_err(|e| e.to_string())?;
-                if state.revision >= 0
-                    && (state.integration.as_deref() != id || state.endpoint_hash != endpoint)
-                {
-                    if let (Some(old), Some(hash)) = (&state.integration, &state.endpoint_hash) {
-                        catalog::write_title_server(&mut tx, old, &[])
+                let different_server =
+                    state.integration.as_deref() != id || state.endpoint_hash != endpoint;
+                if state.revision < 0 {
+                    // Older releases did not record an endpoint. Refresh their inventory even
+                    // when the upgrade also removed a named deployment connector.
+                    for old in catalog::legacy_plex_servers(&mut tx)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        clear_inventory(&mut tx, &old)
                             .await
                             .map_err(|e| e.to_string())?;
-                        catalog::write_server_libraries(&mut tx, old, &[])
+                        if Some(old.as_str()) != id {
+                            crate::plays::store::rename_plex_history(
+                                &mut tx,
+                                &old,
+                                &format!("retired:{old}:legacy"),
+                            )
                             .await
                             .map_err(|e| e.to_string())?;
-                        crate::music::store::replace_server_music(&mut tx, old, &[], &[], &[])
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                } else if let Some(old) = &state.integration {
+                    // Rotating a token at a stable address can reduce the visible libraries.
+                    // Start that credential with an empty baseline before accepting its reads.
+                    clear_inventory(&mut tx, old)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if different_server && let Some(hash) = &state.endpoint_hash {
                         crate::plays::store::rename_plex_history(
                             &mut tx,
                             old,
@@ -80,23 +133,29 @@ impl Lease {
                         )
                         .await
                         .map_err(|e| e.to_string())?;
-                        crate::engines::store::forget_server(&mut tx, old)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
-                    if let (Some(id), Some(hash)) = (id, &endpoint) {
-                        crate::plays::store::rename_plex_history(
-                            &mut tx,
-                            &format!("retired:{id}:{hash}"),
-                            id,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
                     }
                 }
-                store::set_plex_runtime(&mut tx, revision, id, endpoint.as_deref())
+                if state.revision >= 0
+                    && different_server
+                    && let (Some(id), Some(hash)) = (id, &endpoint)
+                {
+                    crate::plays::store::rename_plex_history(
+                        &mut tx,
+                        &format!("retired:{id}:{hash}"),
+                        id,
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
+                }
+                store::set_plex_runtime(
+                    &mut tx,
+                    revision,
+                    id,
+                    endpoint.as_deref(),
+                    credential.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 tx.commit().await.map_err(|e| e.to_string())?;
                 store::plex_lock_shared(&mut session)
                     .await
@@ -104,9 +163,25 @@ impl Lease {
                 store::plex_unlock_exclusive(&mut session)
                     .await
                     .map_err(|e| e.to_string())?;
-                return Ok(Self { _session: session });
+                return Self::held(session).await;
+            }
+            if state.revision == revision {
+                // An active replica already owns this durable revision under another
+                // deployment's URL, token or integration id. Waiting cannot resolve a pin.
+                return Err(
+                    "Owner replicas must have the same Plex deployment configuration.".into(),
+                );
+            }
+            if state.revision > revision {
+                return Err("A newer Plex connection is being applied.".into());
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
+}
+
+async fn clear_inventory(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    catalog::clear_server_inventory(conn, id).await?;
+    crate::music::store::replace_server_music(conn, id, &[], &[], &[]).await?;
+    crate::engines::store::forget_server(conn, id).await
 }

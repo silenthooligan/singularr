@@ -307,7 +307,7 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
         i.url_var.strip_suffix("_URL").unwrap_or(&i.url_var)
     );
     let mut address = own_field(&i.id, "address", "Address", "url", "connection");
-    address.value = Some(json!(i.url.as_deref().map(panels::without_credentials)));
+    address.value = Some(json!(panels::integration_address(i)));
     address.help = "As reached from the server".to_string();
     address.placeholder = panels::kinds()
         .into_iter()

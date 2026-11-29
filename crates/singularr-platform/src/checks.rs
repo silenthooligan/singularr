@@ -35,6 +35,14 @@ pub fn recent() -> &'static Checks {
 }
 
 impl Checks {
+    /// A replaced connector starts with checks of its own authority.
+    pub fn forget(&self, integration: &str) {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(integration);
+    }
+
     /// Keep a check of an integration, the newest first. The oldest beyond the last few go.
     pub fn record(&self, integration: &str, check: Check) {
         let mut all = self.log.lock().unwrap_or_else(PoisonError::into_inner);

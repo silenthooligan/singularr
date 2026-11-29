@@ -861,7 +861,7 @@ async fn videos(
 ) -> ApiResult<Videos> {
     let libraries = catalog_store::library_names(&state.pool).await?;
     let wanted = q.id.as_deref().map(str::trim).filter(|i| !i.is_empty());
-    // The same rule as the workspace record, which is where the page got the library's id.
+    // An explicit id can still open recordings in older unmanaged video libraries.
     let plain = |l: &&catalog_store::LibraryName| {
         plain_video(
             l.kind.as_deref(),
@@ -877,7 +877,8 @@ async fn videos(
             .ok_or_else(|| AppError::not_found(format!("`{id}` is not a plain video library.")))?,
         None => libraries
             .iter()
-            .find(plain)
+            .find(|l| l.kind.as_deref() == Some("homevideo"))
+            .or_else(|| libraries.iter().find(plain))
             .ok_or_else(|| AppError::not_found("The server has no plain video library."))?,
     };
     let tapes = all_tapes(&state.pool).await?;

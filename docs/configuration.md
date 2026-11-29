@@ -23,7 +23,7 @@ A connection defined in the environment or instance file stays under the deploym
 
 ### Back up a saved connection
 
-PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.
+PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. Configure all owner replicas with the same Plex deployment settings. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.
 
 ## Management path
 

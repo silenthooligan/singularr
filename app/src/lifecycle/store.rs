@@ -394,10 +394,11 @@ pub struct PlexRuntime {
     pub revision: i64,
     pub integration: Option<String>,
     pub endpoint_hash: Option<String>,
+    pub credential_hash: Option<String>,
 }
 
 pub async fn plex_runtime(conn: &mut PgConnection) -> Result<PlexRuntime, sqlx::Error> {
-    sqlx::query_as("SELECT revision, integration, endpoint_hash FROM plex_runtime WHERE singleton")
+    sqlx::query_as("SELECT revision, integration, endpoint_hash, credential_hash FROM plex_runtime WHERE singleton")
         .fetch_one(conn)
         .await
 }
@@ -407,20 +408,22 @@ pub async fn set_plex_runtime(
     revision: i64,
     id: Option<&str>,
     hash: Option<&str>,
+    credential: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE plex_runtime SET revision=$1, integration=$2, endpoint_hash=$3 WHERE singleton",
+        "UPDATE plex_runtime SET revision=$1, integration=$2, endpoint_hash=$3, credential_hash=$4 WHERE singleton",
     )
     .bind(revision)
     .bind(id)
     .bind(hash)
+    .bind(credential)
     .execute(conn)
     .await?;
     Ok(())
 }
 
 // Database-local lock namespace for the owner generation's Plex connector.
-const PLEX_RUNTIME_LOCK: i64 = 0x53504700504c4558;
+pub(super) const PLEX_RUNTIME_LOCK: i64 = 0x53504700504c4558;
 
 pub async fn plex_lock_shared(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_lock_shared($1)")

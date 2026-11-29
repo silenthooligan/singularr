@@ -182,6 +182,23 @@ mod tests {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(CredentialKey::load(&dir, None, true).is_err());
         }
+        #[cfg(unix)]
+        {
+            let backup = dir.join("backup");
+            fs::rename(&file, &backup).unwrap();
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(&backup, &file).unwrap();
+            assert!(CredentialKey::load(&dir, None, true).is_err());
+            fs::remove_file(&file).unwrap();
+            fs::rename(backup, &file).unwrap();
+            assert_eq!(
+                CredentialKey::load(&dir, None, false)
+                    .unwrap()
+                    .open(b"owner/1", &results[0])
+                    .unwrap(),
+                b"sample"
+            );
+        }
         fs::remove_file(&file).unwrap();
         assert!(CredentialKey::load(&dir, None, false).is_err());
         assert!(CredentialKey::load(&dir, Some("bad"), true).is_err());

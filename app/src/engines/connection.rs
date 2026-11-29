@@ -4,11 +4,9 @@ mod overlay;
 use crate::core::config::{Config, MediaServerConfig, MediaServerKind};
 use crate::core::error::{AppError, AppResult};
 pub use overlay::with_saved_plex;
-use reqwest::Url;
 use serde::Serialize;
 use singularr_platform::credentials::{CredentialError, CredentialKey};
 use sqlx::{PgConnection, PgPool};
-use std::net::IpAddr;
 use std::path::Path;
 use utoipa::ToSchema;
 
@@ -109,12 +107,10 @@ impl Saved {
 
     pub(crate) fn view(&self, config: &Config) -> ConnectionView {
         if let Some(server) = pinned_server(config) {
-            let safe_url = server.url.as_deref().and_then(normalize_url).filter(|url| {
-                !server
-                    .secret
-                    .as_deref()
-                    .is_some_and(|secret| url.contains(secret))
-            });
+            let safe_url = crate::core::config::visible_plex_url(
+                server.url.as_deref(),
+                server.secret.as_deref(),
+            );
             return ConnectionView {
                 integration_id: server.id.clone(),
                 source: ConnectionSource::Deployment,
@@ -245,64 +241,4 @@ pub async fn resolve(pool: &PgPool, config: &Config) -> AppResult<ResolvedPlex> 
         view,
         server,
     })
-}
-
-/// A saved endpoint is an HTTP(S) base address. Local Plex servers and reverse proxy prefixes
-/// are supported. Secrets belong in the token field, never in userinfo, a query or fragment.
-/// Cloud metadata, link-local, multicast and unspecified addresses cannot be Plex endpoints.
-pub(crate) fn normalize_url(input: &str) -> Option<String> {
-    let input = input.trim();
-    if input.len() > 2048
-        || input
-            .chars()
-            .any(|c| c.is_control() || c == '\\' || c == '@')
-    {
-        return None;
-    }
-    let url = Url::parse(input).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !url
-            .path()
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
-    {
-        return None;
-    }
-    let host = url
-        .host_str()?
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.');
-    if matches!(
-        host,
-        "metadata.google.internal" | "instance-data.ec2.internal" | "metadata.azure.internal"
-    ) || host.parse::<IpAddr>().is_ok_and(forbidden_ip)
-    {
-        return None;
-    }
-    Some(url.as_str().trim_end_matches('/').to_owned())
-}
-
-fn forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-                || ip.octets() == [100, 100, 100, 200]
-        }
-        IpAddr::V6(ip) => {
-            ip.is_unicast_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| forbidden_ip(IpAddr::V4(v4)))
-        }
-    }
 }

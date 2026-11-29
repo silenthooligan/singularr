@@ -60,7 +60,7 @@ fn invalid(field: &str, message: &str) -> Response {
 async fn get_connection(State(state): State<AppState>) -> AppResult<Response> {
     Ok(result(
         StatusCode::OK,
-        connection::view(&state.pool, state.bootstrap_config()).await?,
+        connection::view(state.connection_pool(), state.bootstrap_config()).await?,
     ))
 }
 
@@ -97,7 +97,7 @@ async fn change_connection(
     change: Option<SaveConnection>,
 ) -> AppResult<Response> {
     let config = state.bootstrap_config();
-    let mut tx = state.journal.begin(&state.pool).await?;
+    let mut tx = state.journal.begin(state.connection_pool()).await?;
     let saved = Saved::locked(tx.conn()).await?;
     let current = saved.view(config);
     if current.source == ConnectionSource::Deployment {
@@ -114,7 +114,7 @@ async fn change_connection(
         .ok_or_else(|| AppError::Internal("Plex revision exhausted".into()))?;
     let (endpoint, sealed) = match change {
         Some(change) => {
-            let Some(url) = connection::normalize_url(&change.url) else {
+            let Some(url) = crate::core::config::plex_base_url(&change.url) else {
                 return Ok(invalid(
                     "url",
                     "Enter the HTTP or HTTPS base address of the Plex server, without credentials, a query or a fragment.",
@@ -176,8 +176,13 @@ async fn change_connection(
 // A client may have lost an earlier acknowledgment. Even a no-op write observes the
 // local runtime fence before returning success. No transaction is held while waiting.
 async fn applied(state: &AppState, view: ConnectionView) -> AppResult<Response> {
-    state.plex_changed(view.revision).await?;
-    Ok(result(StatusCode::OK, view))
+    let applied = state.plex_changed(view.revision).await;
+    let current = connection::view(state.connection_pool(), state.bootstrap_config()).await?;
+    if current.revision != view.revision {
+        return Ok(result(StatusCode::CONFLICT, current));
+    }
+    applied?;
+    Ok(result(StatusCode::OK, current))
 }
 
 pub fn router() -> Router<AppState> {

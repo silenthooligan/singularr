@@ -54,6 +54,7 @@ pub struct AppState(Arc<Inner>, Option<Arc<ConnectionUpdates>>);
 /// the replacement router and its jobs have been installed.
 pub struct ConnectionUpdates {
     pub bootstrap: Config,
+    pub pool: PgPool,
     pub requested: tokio::sync::watch::Sender<i64>,
     pub applied: tokio::sync::watch::Sender<i64>,
 }
@@ -73,12 +74,17 @@ impl AppState {
         self.1.as_ref().map_or(&self.config, |u| &u.bootstrap)
     }
 
+    /// Credential changes and their acknowledgments outlive the retired worker pool.
+    pub fn connection_pool(&self) -> &PgPool {
+        self.1.as_ref().map_or(&self.pool, |u| &u.pool)
+    }
+
     /// Another owner replica may have just saved a revision and still be draining this one.
     pub async fn plex_is_current(&self) -> AppResult<bool> {
         let Some(updates) = &self.1 else {
             return Ok(true);
         };
-        let revision = crate::engines::connection::revision(&self.pool).await?;
+        let revision = crate::engines::connection::revision(self.connection_pool()).await?;
         Ok(*updates.applied.borrow() == revision)
     }
 

@@ -144,10 +144,22 @@ async fn serve_owner() -> Result<(), String> {
     let (applied, _) = tokio::sync::watch::channel(-1);
     let updates = Arc::new(ConnectionUpdates {
         bootstrap: config,
+        pool: pool.clone(),
         requested,
         applied,
     });
     let (revision, effective, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
+    // General deployment pruning runs once at startup. Saving Plex only refreshes Plex data.
+    let pruned = if trusted && !updates.bootstrap.integrations.is_empty() {
+        singularr::api::state::prune_unconfigured(&pool, &journal, &effective)
+            .await
+            .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
+    } else {
+        Default::default()
+    };
+    if !pruned.is_empty() {
+        tracing::warn!(report = ?pruned, "rows of integrations the configuration no longer lists were removed or set aside");
+    }
     let initial = owner_generation(
         effective,
         revision,
@@ -158,19 +170,27 @@ async fn serve_owner() -> Result<(), String> {
         prometheus_layer.clone(),
     )
     .await?;
-    let current = Arc::new(tokio::sync::RwLock::new(Some(initial.router.clone())));
+    let current = Arc::new(tokio::sync::RwLock::new(Some(initial.routes())));
     updates
         .applied
         .send_replace(if trusted { revision } else { -1 });
     let front = current.clone();
     let live = current.clone();
     let database_ready = db::ready_check(pool.clone());
+    let control = pool.clone();
     let ready: http::ReadyCheck = Arc::new(move || {
         let live = live.clone();
         let database_ready = database_ready.clone();
+        let control = control.clone();
         Box::pin(async move {
-            if live.read().await.is_none() {
-                return Err("The workspace is applying a connection change.".into());
+            let authority = match &*live.read().await {
+                None => return Err("The workspace is applying a connection change.".into()),
+                Some((_, authority)) => *authority,
+            };
+            if let Some(authority) = authority
+                && !authority.ready(&control).await
+            {
+                return Err("The workspace is reconnecting to the database.".into());
             }
             database_ready().await
         })
@@ -195,7 +215,7 @@ async fn serve_owner() -> Result<(), String> {
                         axum::http::Method::PUT | axum::http::Method::DELETE
                     );
                 let guard = front.read().await;
-                let Some(router) = guard.as_ref().cloned() else {
+                let Some((router, _)) = guard.as_ref().cloned() else {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 };
                 let guard = if changes {
@@ -247,22 +267,23 @@ async fn serve_owner() -> Result<(), String> {
             _ = check.tick() => {}
             _ = requests.changed() => {}
         }
-        let durable = match singularr::engines::connection::revision(&pool).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "Plex connection revision could not be read");
+        let durable = singularr::engines::connection::revision(&pool).await;
+        if let Some(installed) = &mut installed {
+            let live = match &mut installed.lease {
+                Some(lease) => lease.alive().await,
+                None => true,
+            };
+            if live && durable.is_err() {
                 continue;
             }
-        };
-        if durable == loaded
-            && let Some(installed) = &installed
-        {
             // Restore a repaired key without another save or a process restart.
-            if installed._lease.is_some()
-                || !matches!(
-                    effective_connection(&pool, &updates.bootstrap).await,
-                    Ok((_, _, true))
-                )
+            if live
+                && durable.as_ref().ok() == Some(&loaded)
+                && (installed.lease.is_some()
+                    || !matches!(
+                        effective_connection(&pool, &updates.bootstrap).await,
+                        Ok((_, _, true))
+                    ))
             {
                 continue;
             }
@@ -271,6 +292,7 @@ async fn serve_owner() -> Result<(), String> {
         // Stop admitting work on the retired adapter, then drain its workers and active
         // HTTP handlers before replacing the read model or acknowledging the new revision.
         current.write().await.take();
+        updates.applied.send_replace(-1);
         if let Some(old) = installed.take() {
             old.stop().await;
         }
@@ -291,10 +313,10 @@ async fn serve_owner() -> Result<(), String> {
         .await;
         match result {
             Ok((next, generation)) => {
-                current.write().await.replace(generation.router.clone());
+                current.write().await.replace(generation.routes());
+                let effective = generation.lease.is_some();
                 installed = Some(generation);
                 loaded = next;
-                let effective = installed.as_ref().is_some_and(|g| g._lease.is_some());
                 updates
                     .applied
                     .send_replace(if effective { next } else { -1 });
@@ -359,15 +381,35 @@ struct Generation {
     router: Router,
     jobs: singularr::lifecycle::jobs::Jobs,
     sync: Option<sync::SyncHandle>,
-    _lease: Option<singularr::lifecycle::plex_runtime::Lease>,
+    lease: Option<singularr::lifecycle::plex_runtime::Lease>,
+    fenced: Option<sqlx::PgPool>,
+    plex_id: Option<String>,
 }
 
 impl Generation {
+    fn routes(
+        &self,
+    ) -> (
+        Router,
+        Option<singularr::lifecycle::plex_runtime::Authority>,
+    ) {
+        (
+            self.router.clone(),
+            self.lease.as_ref().map(|lease| lease.authority),
+        )
+    }
+
     async fn stop(self) {
         if let Some(sync) = &self.sync {
             sync.stop();
         }
         self.jobs.stop().await;
+        if let Some(pool) = self.fenced {
+            pool.close().await;
+        }
+        if let Some(id) = self.plex_id {
+            singularr::core::checks::recent().forget(&id);
+        }
     }
 }
 
@@ -385,6 +427,27 @@ async fn owner_generation(
     } else {
         None
     };
+    let fenced = match &lease {
+        Some(lease) => Some(
+            lease
+                .authority
+                .pool(
+                    &config.bootstrap.database_url,
+                    config.bootstrap.db_max_connections,
+                )
+                .await
+                .map_err(|e| {
+                    format!("the owner runtime could not acquire its database authority: {e}")
+                })?,
+        ),
+        None => None,
+    };
+    let pool = fenced.clone().unwrap_or(pool);
+    let plex_id = config
+        .media_servers
+        .iter()
+        .find(|s| s.kind == singularr::core::config::MediaServerKind::Plex)
+        .map(|s| s.id.clone());
     let loaded = policy::load(&config.policy_path).map_err(|e| e.to_string())?;
     if let Some(warning) = &loaded.warning {
         tracing::warn!("{warning}");
@@ -410,16 +473,6 @@ async fn owner_generation(
         "edition list loaded"
     );
 
-    let pruned = if trusted {
-        singularr::api::state::prune_unconfigured(&pool, &journal, &config)
-            .await
-            .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
-    } else {
-        Default::default()
-    };
-    if !pruned.is_empty() {
-        tracing::warn!(report = ?pruned, "rows of integrations the configuration no longer lists were removed or set aside");
-    }
     singularr::api::state::sync_libraries(&pool, &config)
         .await
         .map_err(|e| format!("the libraries could not be written: {e}"))?;
@@ -725,6 +778,8 @@ async fn owner_generation(
         router,
         jobs,
         sync,
-        _lease: lease,
+        lease,
+        fenced,
+        plex_id,
     })
 }

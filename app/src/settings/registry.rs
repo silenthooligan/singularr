@@ -1013,6 +1013,12 @@ pub static SECTIONS: &[Section] = &[
                     .private()
                     .restart(),
                     Field::new(
+                        "system.connectionKey", "Deployment connection key", Kind::Secret,
+                        "Used across owner servers. When unset, connection credentials use the key file in the data folder.",
+                    )
+                    .env(&["SINGULARR_CONNECTION_KEY"])
+                    .restart(),
+                    Field::new(
                         "system.databaseConnections",
                         "Connection pool size",
                         Kind::Number {

@@ -824,6 +824,74 @@ impl fmt::Display for RequestsFaceConfig {
     }
 }
 
+/// A saved endpoint is an HTTP(S) base address. Local Plex servers and reverse proxy prefixes
+/// are supported. Secrets belong in the token field, never in userinfo, a query or fragment.
+/// Cloud metadata, link-local, multicast and unspecified addresses cannot be Plex endpoints.
+pub(crate) fn plex_base_url(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.len() > 2048
+        || input
+            .chars()
+            .any(|c| c.is_control() || c == '\\' || c == '@')
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(input).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url
+            .path()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
+    {
+        return None;
+    }
+    let host = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if matches!(
+        host,
+        "metadata.google.internal" | "instance-data.ec2.internal" | "metadata.azure.internal"
+    ) || host.parse::<std::net::IpAddr>().is_ok_and(forbidden_ip)
+    {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.octets() == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| forbidden_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Safe address for logs and public views. Even a syntactically valid proxy prefix can
+/// contain the configured token. Such addresses can still be used by a pinned deployment.
+pub(crate) fn visible_plex_url(input: Option<&str>, token: Option<&str>) -> Option<String> {
+    input
+        .and_then(plex_base_url)
+        .filter(|url| !token.is_some_and(|secret| !secret.is_empty() && url.contains(secret)))
+}
+
 /// An address without its trailing `/`.
 fn base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
@@ -1776,17 +1844,23 @@ impl fmt::Display for Config {
                 Some(grant) => format!(", access {}", grant.as_text()),
                 None => String::new(),
             };
-            let web = match &i.web_url {
-                Some(web) => format!(", web app at {web}"),
-                None => String::new(),
+            let printable = |url: &Option<String>| match (i.kind, url.as_deref()) {
+                (IntegrationType::Plex, Some(value)) => {
+                    visible_plex_url(Some(value), i.secret.as_deref())
+                        .or_else(|| Some("(withheld)".to_owned()))
+                }
+                (_, value) => value.map(str::to_owned),
             };
+            let web = printable(&i.web_url)
+                .map(|web| format!(", web app at {web}"))
+                .unwrap_or_default();
             writeln!(
                 f,
                 "  integration {:<16} {} \"{}\" at {} ({}{}, {key}{access}{web}; from the {})",
                 i.id,
                 i.kind.as_str(),
                 i.name,
-                i.url.as_deref().unwrap_or("unset"),
+                printable(&i.url).as_deref().unwrap_or("unset"),
                 if i.user.is_some() { "user set, " } else { "" },
                 i.role,
                 i.source

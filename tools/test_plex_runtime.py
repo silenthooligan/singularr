@@ -22,7 +22,8 @@ SECTIONS = {"MVP Movie Library", "MVP Series Library"}
 
 class Plex(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.headers.get("X-Plex-Token") != os.environ["FIXTURE_TOKEN"]:
+        token = self.headers.get("X-Plex-Token")
+        if token not in (os.environ["FIXTURE_TOKEN"], os.environ["FIXTURE_LIMITED"]):
             self.send_error(401)
             return
         path = urlsplit(self.path).path
@@ -33,6 +34,8 @@ class Plex(BaseHTTPRequestHandler):
                 {"key": "1", "title": "MVP Movie Library", "type": "movie"},
                 {"key": "2", "title": "MVP Series Library", "type": "show"},
             ]}
+            if token == os.environ["FIXTURE_LIMITED"]:
+                data = {"size": 0, "Directory": []}
         elif path in ("/library/sections/1/all", "/library/sections/2/all", "/status/sessions",
                       "/status/sessions/history/all", "/accounts", "/devices"):
             data = {"size": 0, "totalSize": 0, "Metadata": []}
@@ -69,11 +72,11 @@ def api(path, method="GET", body=None):
                "X-Auth-Request-Email": "owner@example.com"}
     req = Request("http://workspace:3000/api/v1" + path, data=data, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=6) as response:
+        with urlopen(req, timeout=40 if method in ("PUT", "DELETE") else 6) as response:
             status, raw = response.status, response.read()
     except HTTPError as error:
         status, raw = error.code, error.read()
-    assert os.environ["FIXTURE_TOKEN"].encode() not in raw, "The API exposed a Plex credential"
+    assert all(os.environ[k].encode() not in raw for k in ("FIXTURE_TOKEN", "FIXTURE_LIMITED")), "API returned a Plex credential"
     return status, json.loads(raw) if raw else {}
 
 
@@ -83,6 +86,8 @@ def exercise(phase):
         return view if status == 200 else None
 
     state = eventually("the owner connection API", connection)
+    if phase == "ready":
+        return
     if phase == "save":
         assert state["source"] == "none" and state["editable"]
         status, state = api(CONNECTION, "PUT", {"revision": state["revision"], "url": "http://plex-fixture:32400",
@@ -101,10 +106,21 @@ def exercise(phase):
 
     def discovered():
         status, panel = api("/libraries")
-        return status == 200 and SECTIONS <= {row["name"] for row in panel["libraries"]}
+        rows = {row["name"]: row["kind"] for row in panel.get("libraries", [])}
+        return status == 200 and rows.get("MVP Movie Library") == "movie" and rows.get("MVP Series Library") == "show"
 
-    eventually("both real Plex sections in the workspace", discovered)
+    eventually("separate movie and TV sections with no external managers", discovered)
+    status, workspace = api("/workspace")
+    assert status == 200
+    kinds = {row["name"]: row["kind"] for row in workspace["libraries"]}
+    assert kinds["MVP Movie Library"] == "movie" and kinds["MVP Series Library"] == "show"
     if phase == "restore":
+        status, state = api(CONNECTION, "PUT", {"revision": state["revision"], "url": state["url"],
+                                               "token": os.environ["FIXTURE_LIMITED"]})
+        assert status == 200 and state["configured"]
+        eventually("the narrower token to verify at the same address", reaches_plex)
+        status, panel = api("/libraries")
+        assert status == 200 and SECTIONS.isdisjoint(row["name"] for row in panel["libraries"]), "Old sections survived rotation"
         status, cleared = api(CONNECTION, "DELETE", {"revision": state["revision"]})
         assert status == 200 and cleared["source"] == "none" and not cleared["tokenSet"]
         def detached():
@@ -116,12 +132,12 @@ def exercise(phase):
 def run(image):
     label = "singularr-plex-" + secrets.token_hex(6)
     pg, app, fixture, volume = (label + suffix for suffix in ("-db", "-app", "-fixture", "-data"))
-    password, token, edge = (secrets.token_hex(24) for _ in range(3))
+    password, token, limited, edge = (secrets.token_hex(24) for _ in range(4))
 
     def docker(*args, check=True):
         p = subprocess.run(["docker", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if check and p.returncode:
-            reason = p.stderr.replace(token, "[redacted]").replace(edge, "[redacted]").replace(password, "[redacted]")
+            reason = p.stderr.replace(token, "[redacted]").replace(limited, "[redacted]").replace(edge, "[redacted]").replace(password, "[redacted]")
             raise RuntimeError(f"Docker {args[0]} failed: {reason.strip()}")
         return p.stdout.strip()
 
@@ -131,7 +147,7 @@ def run(image):
                "--tmpfs", "/var/lib/postgresql", "-e", "POSTGRES_USER=singularr", "-e", "POSTGRES_DB=singularr",
                "-e", "POSTGRES_PASSWORD=" + password, os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
         docker("create", "--network", label, "--network-alias", "plex-fixture", "--name", fixture,
-               "-e", "FIXTURE_TOKEN=" + token, "-e", "FIXTURE_EDGE=" + edge, PYTHON, "python", "/fixture.py", "--serve")
+               "-e", "FIXTURE_TOKEN=" + token, "-e", "FIXTURE_LIMITED=" + limited, "-e", "FIXTURE_EDGE=" + edge, PYTHON, "python", "/fixture.py", "--serve")
         docker("cp", str(Path(__file__).resolve()), fixture + ":/fixture.py")
         docker("start", fixture)
         peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", fixture)
@@ -144,12 +160,31 @@ def run(image):
                "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_SYNC_ENABLED=true",
                "-e", "SINGULARR_SYNC_JITTER_SECS=0", "-e", "SINGULARR_GEOIP_DOWNLOAD=off",
                "-e", "SINGULARR_GUIDES_DOWNLOAD=off", image)
+        def sql(statement):
+            return docker("exec", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
+
+        docker("exec", fixture, "python", "/fixture.py", "--exercise", "ready")
+        docker("stop", "--time", "20", app)
+        # Seed the rows a pre-0.3 deployment leaves when the owner removes its pinned
+        # Plex connection during upgrade. Keep a separate disconnected manager as a sentinel.
+        sql("""BEGIN;
+            INSERT INTO engine_state(engine,kind) VALUES ('old-cinema','plex'), ('offline-manager','sonarr');
+            INSERT INTO libraries(id,name,kind,integration,section_key) VALUES
+                ('old-cinema-8','Previous library','movie','old-cinema','8');
+            INSERT INTO plays(server,server_kind,kind,title,started_at) VALUES
+                ('old-cinema','plex','movie','Historical play',now());
+            UPDATE plex_runtime SET revision=-1, integration=NULL, endpoint_hash=NULL, credential_hash=NULL;
+            COMMIT""")
+        docker("start", app)
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "save")
+        assert sql("SELECT count(*) FROM libraries WHERE id='old-cinema-8'") == "0"
+        assert sql("SELECT count(*) FROM plays WHERE server='retired:old-cinema:legacy' AND title='Historical play'") == "1"
+        assert sql("SELECT count(*) FROM engine_state WHERE engine='offline-manager'") == "1"
         docker("restart", "--time", "20", app)
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "restore")
         logs = subprocess.check_output(["docker", "logs", app], stderr=subprocess.STDOUT)
-        assert token.encode() not in logs, "The runtime logged a Plex credential"
-        print("Packaged Plex connection passed save, discovery, restart and removal.")
+        assert all(t.encode() not in logs for t in (token, limited)), "The runtime logged a Plex credential"
+        print("Packaged Plex connection passed upgrade, movie and TV discovery, restart, limited-token rotation and disconnect.")
     finally:
         docker("rm", "-f", app, fixture, pg, check=False)
         docker("volume", "rm", volume, check=False)
