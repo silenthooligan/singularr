@@ -183,7 +183,7 @@
           MQ.join((t.genres || []).slice(0, 4), ', '),
           show ? fmt.cap(t.status) : '',
         ])}
-        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fmt.size(lib.size) : ''], ['Original language', fmt.lang(t.language)]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
+        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fileSize(lib.size) : ''], ['Original language', fmt.lang(t.language)]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
         ${t.tagline ? html`<p class="mq-hero-tagline">${t.tagline}</p>` : ''}
         <div class="mq-hero-actions">${actions}</div>
       </div></div></div>`;
@@ -301,6 +301,58 @@
       <div class="mq-file-proc" data-tone="${r.stuck ? 'warn' : (MQ.proc.STATES[r.state] || ['', 'mute'])[1]}">${icon('refresh', 'mq-icon--sm')}<span class="mq-file-proc-text">${MQ.proc.sentence(r)}<small class="mono">${r.source?.file || ''}</small></span>
         ${MQ.proc.mark(r)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-run="${r.id}">View run${icon('right', 'mq-icon--sm')}</button></div></article>`);
   }
+  const fileSize = bytes => fmt.size(bytes).replace(/([KMGT])B$/, '$1iB');
+  const qualityName = f => [resolutionWord(f), f.source].filter(Boolean).join(' ') || fmt.quality(f.quality);
+  const soundLanguages = f => fmt.langs(f.media?.languages?.length ? f.media.languages : f.audioLangs, 99);
+  const points = score => score == null ? '' : `${score > 0 ? '+' : ''}${fmt.num(score)} points`;
+  const qualityTarget = f => f.cutoffMet == null || f.score == null ? '' : f.cutoffMet ? 'Target met' : 'Can be upgraded';
+  const twoLines = (main, sub) => html`<span class="mq-copy-value"><b>${main || '—'}</b>${sub ? html`<small>${sub}</small>` : ''}</span>`;
+
+  function fileDetails(f) {
+    const info = (title, facts) => facts.some(([, value]) => value != null && value !== '')
+      ? html`<h4${raw(title === 'Quality profile' ? ' data-copy-profile tabindex="-1"' : '')}>${title}</h4>${MQ.kv(facts)}` : '';
+    return html`<div class="mq-copy-details">
+      ${info('Playback', [['Quality', qualityName(f)], ['Video', video(f)], ['Audio', audio(f)],
+        ['Audio languages', soundLanguages(f)], ['Subtitle tracks', fmt.langs(f.subs, 99)],
+        ['Size', fileSize(f.size)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime],
+        ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Average bitrate', megabits(f) ? `${megabits(f).toFixed(1)} Mbps` : '']])}
+      ${info('Quality profile', [['Profile', f.profile], ['Quality target', qualityTarget(f)],
+        ['File score', points(f.score)], ['Matched formats', f.formats?.length ? f.formats.join(', ') : '']])}
+      ${f.trace?.length ? html`<details class="mq-score-details"><summary>How the score was calculated</summary>${MQ.trace(f.trace, f.score)}</details>` : ''}
+      ${info('File information', [['File name', f.fileName ? html`<span class="mq-copy-location"><code>${f.fileName}</code>${copyBtn(f.fileName, 'File name', 'Copy file name')}</span>` : ''],
+        ['File path', f.filePath ? html`<span class="mq-copy-location"><code>${f.filePath}</code>${copyBtn(f.filePath, 'Path', 'Copy file path')}</span>` : ''],
+        ['Library', f.library], ['Release group', f.group], ['Release name', f.sceneName], ['Added', fmt.datetime(f.added)]])}
+    </div>`;
+  }
+
+  function wireCompanions(t, root) {
+    const section = $('[data-companions]', root);
+    if (!section) return;
+    const content = $('[data-companion-list]', section);
+    let reading = false;
+    let complete = false;
+    async function read() {
+      if (!section.open || reading || complete) return;
+      reading = true;
+      content.innerHTML = '<p role="status">Checking library files…</p>';
+      const inventories = await MQ.api(`/metadata/movies/${t.id.slice(6)}/companion-files`);
+      const known = Array.isArray(inventories);
+      const retry = !known || inventories.some(group => group.files == null);
+      content.innerHTML = String(html`${known ? inventories.map(group => html`
+        ${inventories.length > 1 ? html`<h4>${group.library}</h4>` : ''}
+        ${group.files?.length ? html`<ul class="mq-companion-list">${group.files.map(file => html`<li><span><b>${file.relativePath}</b>
+          <small>${[fmt.cap(file.kind), file.extension, fmt.langs(file.languages)].filter(Boolean).join(' · ')}</small></span>
+          ${copyBtn(file.relativePath, 'Relative path', 'Copy relative path')}</li>`)}</ul>`
+          : html`<p>${group.files == null ? 'Couldn’t read this library’s files.' : 'No separate files reported.'}</p>`}`) : html`<p>Couldn’t load related files.</p>`}
+        ${known && !inventories.length ? html`<p>This library does not report separate files.</p>` : ''}
+        ${retry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry-files>Try again</button>` : ''}`);
+      complete = !retry;
+      reading = false;
+    }
+    section.addEventListener('toggle', read);
+    section.addEventListener('click', e => { if (e.target.closest('[data-retry-files]')) read(); });
+  }
+
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
@@ -308,21 +360,19 @@
     if (!lib || !rows.length) return band('library', 'Files', html`<div class="mq-files-empty">${askBox(t)}</div>`);
     const real = rows.filter(r => !r.missing);
     const bytes = real.every(f => f.size > 0) ? real.reduce((n, f) => n + f.size, 0) : null;
-    const row = f => f.missing
-      ? html`<div class="mq-file-row mq-file-row--missing"><span>${f.edition}</span>${MQ.stateDot('missing')}${MQ.act('Unmonitor', { sm: true, ghost: true, icon: 'x', needs: 'manager', kind })}</div>`
-      : html`<article class="mq-file mq-file-row" data-file="${f.id}">
-          <button type="button" class="mq-file-open" data-file-open aria-label="File details for ${f.fileName || f.edition}">
-            ${icon('file')}<span class="mq-file-caption"><b>${f.edition || 'File'}${f.isDefault && real.length > 1 ? html` <small>Default</small>` : ''}</b>
-            <code title="${f.fileName || ''}">${f.fileName || 'File name unavailable'}</code></span></button>
-          <div class="mq-file-format">${MQ.quality(f)}${video(f) ? html`<small>${video(f)}</small>` : ''}</div>
-          <span class="mq-file-size">${fmt.size(f.size) || '—'}</span>
-          <button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-filemenu="${f.id}" aria-label="Actions for ${f.fileName || f.edition}">${icon('more')}</button>
-        </article>`;
-    return band('library', 'Files', html`<div class="mq-compact-files" id="files">${rows.map(row)}${otherRuns(t, real)}</div>
-      <details class="mq-library-more"><summary>Library details${bytes ? html`<span>${fmt.size(bytes)} total</span>` : ''}</summary>
+    const missing = rows.filter(row => row.missing);
+    return band('library', 'Files', html`<div id="files">
+      ${real.length ? html`<div class="mq-copy-table" data-copies></div>` : ''}
+      ${missing.map(f => html`<div class="mq-copy-missing">${MQ.stateDot('missing')}<b>${f.edition}</b></div>`)}
+      ${otherRuns(t, real)}</div>
+      ${MQ.live && lib.manager ? html`<details class="mq-library-more" data-companions><summary>Subtitles &amp; other files</summary><div data-companion-list aria-live="polite"></div></details>` : ''}
+      <details class="mq-library-more"><summary>Library details${bytes ? html`<span>${fileSize(bytes)} total</span>` : ''}</summary>
         ${MQ.kv([['Library', lib.library], ['Quality profile', lib.profile], ['Monitored', lib.monitored == null ? '' : lib.monitored ? 'Yes' : 'No'],
           ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']])}${folderLine(lib)}
-        <div class="mq-row">${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}</div></details>`, { count: real.length });
+        <div class="mq-row">${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}</div></details>`, {
+        count: real.length,
+        tools: real.some(f => f.fileName) ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-toggle-file-names aria-pressed="false" aria-controls="files">${icon('file', 'mq-icon--sm')}File names</button>` : '',
+      });
   }
   function wireFiles(t, root) {
     const host = $('#files', root); if (!host) return;
@@ -330,21 +380,18 @@
     const byId = id => rows.find(r => r.id === id);
     const runById = rid => (t.processing?.runs || []).find(r => r.id === rid);
     const openRun = (rid, el) => { const r = runById(rid); if (r) MQ.proc.drawer(r, { onClose: () => el?.removeAttribute('data-open') }); };
-    const details = el => {
+    const details = (el, focusProfile = false) => {
       const f = byId(el.dataset.file); if (!f || f.missing) return;
-      $$('.mq-file[data-open]', host).forEach(x => x.removeAttribute('data-open'));
+      $$('[data-file][data-open]', host).forEach(x => x.removeAttribute('data-open'));
       el.dataset.open = '1';
       const mine = t.processing && MQ.proc ? runsOf(t, f) : [];
       const d = MQ.drawer({
-        title: `${f.edition}, ${[resolutionWord(f), f.source].filter(Boolean).join(' ')}`, sub: t.title, wide: true, onClose: () => el.removeAttribute('data-open'),
-        body: html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}
-            <div style="margin-top:12px">${MQ.kv([['Release name', f.sceneName ? html`<span class="mono" style="font-size:12px">${f.sceneName}</span>` : ''], ['Folder', t.library?.path ? html`<span class="mono" style="font-size:12px">${t.library.path}</span>` : ''], ['Library', f.library], ['Added', fmt.datetime(f.added)], ['Size', fmt.size(f.size)]])}</div>
-            <h4>Media</h4>${MQ.kv([['Quality', MQ.quality(f)], ['Cutoff', f.cutoffMet == null ? '' : f.cutoffMet ? 'Met' : 'Can be upgraded'], ['Score', f.score == null ? '' : String(f.score)], ['Bitrate', megabits(f) ? megabits(f).toFixed(1) + ' Mbps' : ''], ['Video', video(f)], ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Audio', audio(f)], ['Audio languages', fmt.langs(f.audioLangs, 99)], ['Subtitles', fmt.langs(f.subs, 99)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime], ['Release group', f.group],
-              ['Formats', f.formats?.length ? html`<span class="mq-tags">${f.formats.map(x => html`<span class="mq-tag">${x}</span>`)}</span>` : '']])}
-            ${f.trace?.length ? html`<h4>Score</h4>${MQ.trace(f.trace, f.score)}` : ''}
+        title: [f.edition, qualityName(f)].filter(Boolean).join(' · ') || 'File details', sub: t.title, wide: true, onClose: () => el.removeAttribute('data-open'),
+        body: html`${fileDetails(f)}
             ${mine.length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${mine.map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`,
-        foot: html`${searchButton('file', f.fileName || f.edition)}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}${MQ.act('Make default', { icon: 'star', needs: 'manager', kind })}<span class="mq-spacer"></span>${MQ.act('Delete file', { icon: 'trash', danger: true, needs: 'manager', kind })}`,
+        foot: html`${searchButton('file', f.fileName || f.edition)}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`,
       });
+      if (focusProfile) requestAnimationFrame(() => $('[data-copy-profile]', d.el)?.focus());
       d.el.addEventListener('click', e => {
         const run = e.target.closest('[data-run]'); if (run) { openRun(run.dataset.run); return; }
         const search = e.target.closest('[data-title-search="file"]');
@@ -352,10 +399,76 @@
         if (e.target.closest('[data-process]')) MQ.proc.send(t, f);
       });
     };
+    const copies = rows.filter(row => !row.missing);
+    const table = $('[data-copies]', host);
+    if (table) {
+      const many = copies.length > 3;
+      const severalEditions = new Set(copies.map(f => f.editionKey)).size > 1;
+      const namesButton = $('[data-toggle-file-names]', root);
+      if (namesButton) {
+        const setNames = visible => {
+          table.classList.toggle('mq-copy-table--names', visible);
+          namesButton.setAttribute('aria-pressed', String(visible));
+        };
+        try { setNames(localStorage.getItem('mq:files:show-names') === 'true'); } catch { setNames(false); }
+        namesButton.onclick = () => {
+          const visible = namesButton.getAttribute('aria-pressed') !== 'true';
+          setNames(visible);
+          try { localStorage.setItem('mq:files:show-names', String(visible)); } catch { /* device storage unavailable */ }
+        };
+      }
+      const uniqueLibraries = new Set(copies.map(f => f.library)).size > 1;
+      const column = (key, label, render, value, opts = {}) => ({
+        key, label, value, sort: copies.length > 1, ...opts,
+        render: f => html`${key !== 'edition' ? html`<span class="mq-mobile-label" aria-hidden="true">${label}</span>` : ''}${render(f)}`,
+      });
+      const sortOptions = [['', 'Library order'], ['edition:asc', 'Edition A–Z'], ['picture:desc', 'Highest resolution'], ['size:desc', 'Largest file'], ['target:desc', 'Highest score']];
+      if (copies.length > 1) {
+        table.innerHTML = String(html`<label class="mq-copy-sort">Sort files <select>${sortOptions.map(([key, label]) => html`<option value="${key}">${label}</option>`)}</select></label>`);
+        $('select', table).onchange = e => MQ.hash.set({ 'title-copies.sort': e.target.value || null });
+      }
+      MQ.table(table, {
+        id: 'title-copies', noun: 'file', sticky: false, pageSize: 0, toolbar: many,
+        onShow: () => {
+          const picker = $('.mq-copy-sort select', table);
+          if (!picker) return;
+          const chosen = MQ.hash.get('title-copies.sort') || '';
+          const extra = picker.querySelector('[data-desktop-sort]');
+          extra?.remove();
+          if (chosen && !sortOptions.some(([key]) => key === chosen)) {
+            const header = $('th[aria-sort] button', table);
+            if (header) {
+              const option = new Option(`${header.textContent} · ${chosen.endsWith(':desc') ? 'descending' : 'ascending'}`, chosen);
+              option.dataset.desktopSort = '';
+              picker.add(option);
+            }
+          }
+          picker.value = chosen;
+        },
+        rows: copies, rowAttrs: f => ` class="mq-file-row" data-file="${f.id}"`,
+        search: f => [f.edition, f.library, qualityName(f), video(f), audio(f), f.group, soundLanguages(f), f.fileName, ...(f.formats || [])].filter(Boolean).join(' '),
+        facets: MQ.media.facets(f => [mediaOf(f)]), onRow: (_f, tr) => details(tr),
+        columns: [
+          column('edition', 'Edition', f => html`<button type="button" class="mq-file-open" data-file-open aria-label="File details for ${f.fileName || f.edition}">
+            <span class="mq-copy-value"><b>${f.edition || 'Movie file'} ${icon('right', 'mq-file-arrow')}${f.isDefault && severalEditions ? html` <small class="mq-copy-default">Default</small>` : ''}</b>
+            <small>${[uniqueLibraries ? f.library : '', f.group ? `Release group ${f.group}` : ''].filter(Boolean).join(' · ')}</small>
+            ${f.fileName ? html`<code class="mq-copy-filename">${f.fileName}</code>` : ''}</span></button>`, f => f.edition, { m: 'main' }),
+          column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0),
+          column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f)),
+          column('size', 'Size', f => fileSize(f.size) || '—', f => f.size, { type: 'size' }),
+          column('target', 'Quality target', f => twoLines(qualityTarget(f) || (f.score == null ? 'Unscored' : 'Unknown'),
+            html`<span class="mq-copy-score">${points(f.score)}${f.formats?.length ? html`<button type="button" data-file-formats aria-label="View ${MQ.plural(f.formats.length, 'matched format')}">${MQ.plural(f.formats.length, 'format')}</button>` : ''}</span>`), f => f.score),
+          { key: 'actions', label: '', sort: false, render: f => html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon" data-filemenu="${f.id}" aria-label="Actions for ${f.fileName || f.edition}">${icon('more')}</button>` },
+        ],
+      });
+      $('table', table).setAttribute('aria-label', 'Movie files');
+    }
+    wireCompanions(t, root);
     /* Keep edition actions bound to the selected file as the drawer or menu opens. */
     host.addEventListener('click', e => {
-      const el = e.target.closest('.mq-file'); if (!el) return;
+      const el = e.target.closest('[data-file], .mq-file--run'); if (!el) return;
       const f = byId(el.dataset.file);
+      if (e.target.closest('[data-file-formats]')) { details(el, true); return; }
       if (e.target.closest('[data-file-open]')) { details(el); return; }
       const search = e.target.closest('[data-title-search="file"]');
       if (search) { searchMenu(search, t, [fileScope(f)]); return; }
@@ -367,17 +480,10 @@
           { label: 'Open details', icon: 'panel', onClick: () => details(el) },
           { label: 'Search releases', icon: 'search', onClick: () => searchMenu(menu, t, [fileScope(f)]) },
           ...(t.processing && MQ.proc ? [{ label: 'Send to processing', icon: 'refresh', onClick: () => MQ.proc.send(t, f) }] : []),
-          { label: 'Copy path', icon: 'copy', onClick: () => MQ.copy([t.library?.path, f.fileName].filter(Boolean).join('/'), 'Path') }, '-',
-          { label: 'Make default', icon: 'star', disabled: true, tip: MQ.needTip('manager', kind) },
-          { label: 'Delete file', icon: 'trash', tone: 'bad', disabled: true, tip: MQ.needTip('manager', kind) },
+          ...(f.filePath ? [{ label: 'Copy file path', icon: 'copy', onClick: () => MQ.copy(f.filePath, 'Path') }] : []),
         ], { align: 'end' });
         return;
       }
-      if (e.target.closest('button, a, input') || String(getSelection())) return;
-      details(el);
-    });
-    host.addEventListener('keydown', e => {
-      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.mq-file')) { e.preventDefault(); details(e.target); }
     });
   }
 
@@ -397,7 +503,7 @@
     const counts = episodeCounts(t);
     const tracked = lib && !plexOnly(t);
     const summary = plexOnly(t) ? [plexLibraries(lib), 'Episode availability unverified']
-      : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fmt.size(lib.size) : ''];
+      : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
     const opened = MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
     return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
@@ -466,15 +572,13 @@
       const st = stateOfEp(e); const on = picked.has(keyOf(s.number, e.number));
       return html`<tr data-row="1" data-e="${e.number}"${raw(on ? ' aria-selected="true"' : '')}>
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
-        <td class="num c-dim">${e.number}</td>
-        <td class="m-main"><span class="mq-ep">${e.still ? html`<img class="mq-ep-still" src="${MQ.img(e.still, 'w185')}" alt="" loading="lazy">` : ''}<span><b><button type="button" data-episode-open>${e.title || `Episode ${e.number}`}</button></b>${names && e.file?.fileName ? html`<small class="mono mq-ep-file">${e.file.fileName}</small>` : e.overview ? html`<small>${e.overview}</small>` : ''}</span></span></td>
-        <td class="c-dim">${fmt.date(e.airDate, true)}</td>
-        <td class="c-num c-dim hide-md">${e.runtime ? e.runtime + ' min' : ''}</td>
-        <td class="m-side">${st ? MQ.stateDot(st) : ''}</td>
-        <td class="hide-md">${e.file ? MQ.quality(e.file) : ''}${procMark(t, s.number, e.number)}</td>
-        <td class="hide-lg c-dim">${e.file ? video(e.file) : ''}</td>
-        <td class="hide-lg c-dim">${e.file ? audio(e.file) : ''}</td>
-        <td class="c-num hide-md">${e.file ? fmt.size(e.file.size) : ''}</td>
+        <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
+          <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
+          ${names && e.file?.fileName ? html`<small class="mono mq-ep-file">${e.file.fileName}</small>` : ''}</span></span></td>
+        <td class="m-side">${st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
+        <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
+        <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
+        <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
         <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButton('episode', fmt.ep(s.number, e.number), true) : ''}</td></tr>`;
     };
     const seasonBlock = (s, only) => {
@@ -490,11 +594,11 @@
           <span class="mq-season-thumb hide-md">${MQ.art(s.poster || t.poster, 'w92', '')}</span>
           <h3><button type="button" data-season-open aria-expanded="${String(isOpen)}">${s.name}</button> <span class="muted" style="font-weight:400">${fmt.year(s.airDate)}</span></h3>
           <span class="hide-md" style="inline-size:190px">${tracksEpisodes ? MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`) : ''}</span>
-          <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fmt.size(size) : ''}</span>
+          <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fileSize(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
           <span class="mq-season-actions">${tracksEpisodes ? searchButton('season', s.name, true) : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
-        ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"></th><th style="inline-size:44px">#</th><th>Episode</th><th>Aired</th><th class="c-num hide-md">Runtime</th><th>Status</th><th class="hide-md">Quality</th><th class="hide-lg">Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th></th></tr></thead>
+        ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"><span class="sr">Select</span></th><th>Episode</th><th>Status</th><th>Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th><span class="sr">Actions</span></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;
     };
     function paint() {
@@ -602,13 +706,14 @@
     const d = MQ.drawer({
       title: ep.title || `Episode ${ep.number}`, sub: `${t.title} · ${fmt.ep(s.number, ep.number)}${ep.airDate ? ' · ' + fmt.date(ep.airDate) : ''}`, wide: true,
       head: st ? html`<div class="mq-row" style="margin-top:6px">${MQ.badge(st)}</div>` : '',
-      body: html`${ep.still ? html`<img src="${MQ.img(ep.still, 'w780')}" alt="" style="border-radius:6px;margin-top:14px;inline-size:100%">` : ''}<p class="mt-3">${ep.overview || ''}</p>
-        ${f ? html`<h4>File</h4><code class="mq-code mq-code--wrap">${f.fileName || ''}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}
-            <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(f)], ['Cutoff', f.cutoffMet == null ? '' : f.cutoffMet ? 'Met' : 'Can be upgraded'], ['Score', f.score == null ? '' : String(f.score)], ['Bitrate', megabits(f) ? megabits(f).toFixed(1) + ' Mbps' : ''], ['Video', video(f)], ['Audio', audio(f)], ['Size', fmt.size(f.size)], ['Release group', f.group], ['Score', fmt.num(f.score)], ['Added', fmt.datetime(f.added)]])}</div>
+      body: html`
+        ${f ? html`${fileDetails(f)}
             ${t.processing && MQ.proc && episodeRuns(t, s.number, ep.number).length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${episodeRuns(t, s.number, ep.number).map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`
-          : html`<div class="mt-5">${MQ.callout(st === 'unaired' ? 'Not aired' : plexOnly(t) ? 'Episode availability is unverified' : 'Not in the library', '', st === 'unaired' ? 'info' : 'warn')}</div>`}`,
+          : html`<div class="mt-5">${MQ.callout(st === 'unaired' ? 'Not aired' : plexOnly(t) ? 'Episode availability is unverified' : 'Not in the library', '', st === 'unaired' ? 'info' : 'warn')}</div>`}
+        ${ep.overview ? html`<h4>Episode overview</h4><p>${ep.overview}</p>` : ''}
+        ${ep.still ? html`<img class="mq-episode-image" src="${MQ.img(ep.still, 'w780')}" alt="">` : ''}`,
       foot: f
-        ? html`${searchButton('episode', fmt.ep(s.number, ep.number))}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}<span class="mq-spacer"></span>${MQ.act('Delete file', { icon: 'trash', danger: true, needs: 'manager', kind })}`
+        ? html`${searchButton('episode', fmt.ep(s.number, ep.number))}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
         : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library && !plexOnly(t) ? searchButton('episode', fmt.ep(s.number, ep.number)) : ''}`,
     });
     d.el.querySelector('[data-one]')?.addEventListener('click', () => MQ.request.open(t, { preset: { [s.number]: [ep.number] } }));
