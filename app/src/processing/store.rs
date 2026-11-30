@@ -1471,11 +1471,33 @@ pub async fn controller_open(pool: &PgPool) -> Result<Vec<Run>, sqlx::Error> {
     .await
 }
 
-/// The controller's closed runs whose folder or Tdarr record is still there: a failed or refused
-/// one once it closed before `failed_before` (its folder and record stay for Retry, or a refused
-/// output a person may take, until then), every other one
-/// at once; none whose place a close found half done (it waits for a person), none looked at
-/// since `touched_before` (a close tried again at most that often), the oldest first.
+// Cleanup and its scheduler share this predicate. Older runs may record the recovery
+// output only in a JSON document. Retention expiry never releases that output.
+const CLEANABLE: &str = "r.controller AND NOT (r.state = ANY($1))
+    AND r.failure IS DISTINCT FROM 'place'
+    AND NOT (r.state = 'imported' AND COALESCE(r.plan #>> '{output,to}', 'manager') = 'manager'
+             AND jsonb_typeof(r.handback #> '{import,file}') IS DISTINCT FROM 'object'
+             AND NOT COALESCE(r.handback #>> '{identity,verdict}' = 'imported'
+                 AND jsonb_typeof(r.handback #> '{identity,file}') = 'object', false))
+    AND NOT (r.state IN ('failed', 'refused', 'cancelled') AND
+        (r.output_path IS NOT NULL OR r.result_path IS NOT NULL
+         OR r.result #>> '{output,path}' IS NOT NULL
+         OR r.handback #>> '{output,path}' IS NOT NULL
+         OR r.handback #>> '{import,act}' IS NOT NULL
+         OR COALESCE(r.failure IN ('identity', 'import', 'confirm', 'after'), false)))";
+
+/// Re-read eligibility under a lock held until removal and its journal update finish.
+pub async fn lock_cleanup(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "{SELECT} WHERE {CLEANABLE} AND r.id = $2 FOR UPDATE"
+    )))
+    .bind(open_states())
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Closed controller runs with disposable work or queue records left to remove.
 pub async fn controller_leftovers(
     pool: &PgPool,
     failed_before: DateTime<Utc>,
@@ -1483,10 +1505,9 @@ pub async fn controller_leftovers(
     limit: i64,
 ) -> Result<Vec<Run>, sqlx::Error> {
     sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
-        "{SELECT} WHERE r.controller AND NOT (r.state = ANY($1))
+        "{SELECT} WHERE {CLEANABLE}
            AND (r.folder_removed_at IS NULL OR r.record_removed_at IS NULL)
            AND (r.state NOT IN ('failed', 'refused') OR r.finished_at < $2)
-           AND r.failure IS DISTINCT FROM 'place'
            AND COALESCE(r.updated_at, r.created_at) < $3
          ORDER BY r.finished_at NULLS FIRST, r.id LIMIT $4"
     )))

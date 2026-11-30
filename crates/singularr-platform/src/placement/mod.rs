@@ -1,0 +1,103 @@
+//! Contract shared by the controller and its separately mounted library writer.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[cfg(target_os = "linux")]
+mod filesystem;
+#[cfg(target_os = "linux")]
+pub use filesystem::{place, stage_input};
+
+#[cfg(target_os = "linux")]
+pub mod socket;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Content {
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+pub fn same_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (a.dev(), a.ino(), a.ctime(), a.ctime_nsec())
+            != (b.dev(), b.ino(), b.ctime(), b.ctime_nsec())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(a.len() == b.len() && a.modified()? == b.modified()?)
+}
+
+impl Content {
+    pub fn read(mut file: &File) -> io::Result<Self> {
+        let before = file.metadata()?;
+        if !before.is_file() || before.len() == 0 {
+            return Err(io::Error::other("a nonempty regular file is required"));
+        }
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
+        let mut block = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&block[..n]);
+            bytes += n as u64;
+        }
+        let after = file.metadata()?;
+        if bytes != before.len() || !same_version(&before, &after)? {
+            return Err(io::Error::other("the file changed during verification"));
+        }
+        Ok(Self {
+            bytes,
+            sha256: hex::encode(hash.finalize()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    #[default]
+    Replace,
+    CopyToFolder,
+    MoveToFolder,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    #[serde(default)]
+    pub mode: Destination,
+    pub id: Uuid,
+    pub original: PathBuf,
+    pub destination: PathBuf,
+    pub staged: PathBuf,
+    /// None is an authorized recovery into an empty library slot.
+    pub expected: Option<Content>,
+    pub output: Content,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriterRoots {
+    pub libraries: Vec<PathBuf>,
+    pub staging: Vec<PathBuf>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Receipt {
+    pub id: Uuid,
+    pub path: PathBuf,
+    pub output: Content,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

@@ -1244,11 +1244,6 @@ pub fn schema() -> Schema {
                 label: StepKind::Result.label(),
                 when: "Every flow",
             },
-            AddedStep {
-                kind: StepKind::Place.id(),
-                label: StepKind::Place.label(),
-                when: "Output in place or to a folder",
-            },
         ],
         columns: columns(),
         output: output(),

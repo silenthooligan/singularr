@@ -170,6 +170,7 @@ ENV SINGULARR_LISTEN="0.0.0.0:3000" \
     SINGULARR_WEB_DIR="/app/web" \
     RUST_LOG="info"
 EXPOSE 3000
+RUN mkdir -p /run/singularr-placement && chown 10001:10001 /run/singularr-placement && chmod 2770 /run/singularr-placement
 USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["/app/singularrd", "health"]
 CMD ["/app/singularrd"]

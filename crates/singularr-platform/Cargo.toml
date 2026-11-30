@@ -29,7 +29,7 @@ tracing = "0.1"
 sha2 = "0.11"
 hex = "0.4"
 subtle = "2.6"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 utoipa = { version = "6", features = ["chrono"] }
 metrics = "0.24"
 # Mail (smtp): TLS over tokio with the crates sqlx and reqwest already build on. No default
@@ -41,6 +41,9 @@ rustls-native-certs = "0.8"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [features]
 # What only tests use: `Settings::remember` and `Running::abort`. The app's dev-dependencies and the

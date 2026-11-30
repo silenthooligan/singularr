@@ -102,6 +102,16 @@ pub async fn run(
     dir: Option<&Path>,
     limits: Limits,
 ) -> Result<Output, MediaError> {
+    run_with_stdin(program, args, dir, limits, Stdio::null()).await
+}
+
+async fn run_with_stdin(
+    program: &Path,
+    args: &[OsString],
+    dir: Option<&Path>,
+    limits: Limits,
+    stdin: Stdio,
+) -> Result<Output, MediaError> {
     let name = program.display().to_string();
     if !program.is_file() {
         return Err(MediaError::Missing(name));
@@ -110,7 +120,7 @@ pub async fn run(
     command
         .args(args)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -302,6 +312,27 @@ pub async fn probe(path: &Path) -> Result<Probe, MediaError> {
 
 /// Probes a file, an absolute path without `..` ([`input_args`]).
 pub async fn probe_with(ffprobe: &Path, path: &Path, limits: Limits) -> Result<Probe, MediaError> {
+    probe_input(ffprobe, path, limits, Stdio::null()).await
+}
+
+/// Probe an already opened regular file. The child reopens its own descriptor as a seekable file.
+#[cfg(target_os = "linux")]
+pub async fn probe_open(file: std::fs::File) -> Result<Probe, MediaError> {
+    probe_input(
+        Path::new(FFPROBE),
+        Path::new("/proc/self/fd/0"),
+        Limits::default(),
+        Stdio::from(file),
+    )
+    .await
+}
+
+async fn probe_input(
+    ffprobe: &Path,
+    path: &Path,
+    limits: Limits,
+    stdin: Stdio,
+) -> Result<Probe, MediaError> {
     let mut args = words(&[
         "-hide_banner",
         "-v",
@@ -312,7 +343,7 @@ pub async fn probe_with(ffprobe: &Path, path: &Path, limits: Limits) -> Result<P
         "-show_streams",
     ]);
     args.extend(input_args(path)?);
-    let out = run(ffprobe, &args, None, limits).await?;
+    let out = run_with_stdin(ffprobe, &args, None, limits, stdin).await?;
     if out.code != Some(0) {
         return Err(MediaError::Failed {
             program: ffprobe.display().to_string(),

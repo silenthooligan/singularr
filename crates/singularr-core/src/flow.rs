@@ -1545,14 +1545,7 @@ impl Flow {
         video && audio
     }
 
-    /// The node places the output itself: in the library file's place, or in a folder.
-    pub fn places(&self) -> bool {
-        matches!(self.output.to, To::InPlace | To::Folder)
-    }
-
-    /// The steps a run goes through: the flow's own, with `join` right after the last step that
-    /// makes video, audio or subtitles when video and audio are made apart, then `result`, then
-    /// `place` when the node places the output. They count from 0.
+    /// The processing node ends at Result. Placement belongs to Singularr's scoped writer.
     pub fn run_steps(&self) -> Vec<RunStep> {
         let mut kinds: Vec<(StepKind, Option<usize>)> = self
             .steps
@@ -1568,9 +1561,6 @@ impl Flow {
             kinds.insert(at, (StepKind::Join, None));
         }
         kinds.push((StepKind::Result, None));
-        if self.places() {
-            kinds.push((StepKind::Place, None));
-        }
         kinds
             .into_iter()
             .enumerate()
@@ -1579,14 +1569,11 @@ impl Flow {
     }
 
     /// What the flow's Tdarr graph depends on, hashed: the order and kinds of its steps, and
-    /// `place` after them when the node places the output (the graph's `join` and `result` follow
+    /// the graph revision (the graph's `join` and `result` follow
     /// from the kinds). Eight hex digits (FNV-1a, a change marker and not a seal). A change of any
     /// setting leaves it as it is, the verify step's health check too: the toolkit runs it.
     pub fn steps_hash(&self) -> String {
-        let mut kinds: Vec<&str> = self.steps.iter().map(|s| s.kind().id()).collect();
-        if self.places() {
-            kinds.push(StepKind::Place.id());
-        }
+        let kinds: Vec<&str> = self.steps.iter().map(|s| s.kind().id()).collect();
         format!("{:08x}", fnv1a(kinds.join(",").as_bytes()))
     }
 

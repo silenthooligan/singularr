@@ -603,6 +603,8 @@ pub struct Config {
     /// processing controller's files (`_controller.toml` and the library template it names).
     /// `None`: no folder, and the flows' source is the saved model.
     pub flows_path: Option<String>,
+    /// Private socket for the separately mounted placement service.
+    pub placement_socket: Option<String>,
     /// `rules/editions.toml` in the image: the closed list of editions.
     pub editions_path: String,
     pub workspace: Workspace,
@@ -1585,6 +1587,7 @@ impl Config {
                 .unwrap_or_else(|| "/app/rules/policy.toml".to_string()),
             policy_pinned: set(env, "SINGULARR_POLICY").is_some(),
             flows_path: set(env, "SINGULARR_FLOWS"),
+            placement_socket: set(env, "SINGULARR_PLACEMENT_SOCKET"),
             editions_path: set(env, "SINGULARR_EDITIONS")
                 .unwrap_or_else(|| "/app/rules/editions.toml".to_string()),
             workspace,

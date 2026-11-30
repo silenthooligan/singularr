@@ -1,0 +1,57 @@
+# docker compose -f docker-compose.yml -f compose.placement.yml up -d
+# Mount both paths using the names the manager and processing worker report.
+services:
+  singularr:
+    environment:
+      SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
+    volumes:
+      - placement-ipc:/run/singularr-placement:ro
+      - type: bind
+        source: ${SINGULARR_PLACEMENT_LIBRARY_HOST:?select one library directory}
+        target: ${SINGULARR_PLACEMENT_LIBRARY_PATH:?set its absolute manager path}
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SINGULARR_PLACEMENT_STAGING_HOST:?select the processing queue}
+        target: ${SINGULARR_PLACEMENT_STAGING_PATH:?set its absolute processing path}
+        bind: {create_host_path: false}
+
+  placement-worker:
+    image: ghcr.io/silenthooligan/singularr:${SINGULARR_VERSION:-beta}
+    command: [/app/singularrd, placement-worker]
+    restart: unless-stopped
+    read_only: true
+    network_mode: none
+    user: "${SINGULARR_PLACEMENT_UID:-10001}:${SINGULARR_PLACEMENT_GID:-10001}"
+    group_add: ["10001"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - placement-ipc:/run/singularr-placement
+      - type: bind
+        source: ${SINGULARR_PLACEMENT_LIBRARY_HOST:?select one library directory}
+        target: ${SINGULARR_PLACEMENT_LIBRARY_PATH:?set its absolute manager path}
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SINGULARR_PLACEMENT_STAGING_HOST:?select the processing queue}
+        target: ${SINGULARR_PLACEMENT_STAGING_PATH:?set its absolute processing path}
+        read_only: true
+        bind: {create_host_path: false}
+    environment:
+      SINGULARR_PLACEMENT_CONFIG: /etc/singularr-placement/roots.json
+      SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
+    configs:
+      - source: placement-roots
+        target: /etc/singularr-placement/roots.json
+    healthcheck:
+      test: [CMD, /app/singularrd, placement-health]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+configs:
+  placement-roots:
+    file: ${SINGULARR_PLACEMENT_ROOTS_FILE:?set the path to your writer roots JSON file}
+
+volumes:
+  placement-ipc:

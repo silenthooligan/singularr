@@ -26,6 +26,30 @@ async fn main() -> std::process::ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(target_os = "linux")]
+        Some("placement-worker" | "placement-health") => {
+            use singularr_platform::placement::{WriterRoots, socket};
+            let path = std::path::PathBuf::from(
+                std::env::var_os("SINGULARR_PLACEMENT_SOCKET")
+                    .unwrap_or_else(|| "/run/singularr-placement/worker.sock".into()),
+            );
+            let result = if command.as_deref() == Some("placement-health") {
+                socket::ping(&path)
+            } else {
+                let config = std::env::var_os("SINGULARR_PLACEMENT_CONFIG")
+                    .unwrap_or_else(|| "/etc/singularr-placement/roots.json".into());
+                std::fs::read(config)
+                    .and_then(|b| Ok(serde_json::from_slice::<WriterRoots>(&b)?))
+                    .and_then(|roots| socket::serve(&path, roots))
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("placement worker: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("doctor") => doctor::run().await,
         // The images' health check. The binary asks itself: the public image holds no curl.
         Some("health") => {
@@ -54,6 +78,8 @@ async fn main() -> std::process::ExitCode {
         }
         Some("help") | Some("--help") | Some("-h") => {
             println!("singularrd           start the server");
+            println!("singularrd placement-worker    run the dedicated Linux library writer");
+            println!("singularrd placement-health    check the local placement worker");
             println!(
                 "singularrd doctor    check the database, the migrations, the policy file and every engine"
             );

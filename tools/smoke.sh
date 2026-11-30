@@ -449,3 +449,7 @@ if [ "$fail" != 0 ]; then
   exit 1
 fi
 echo "smoke: every check passed"
+
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  bash "$ROOT/tools/smoke-placement.sh"
+fi

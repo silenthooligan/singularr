@@ -48,6 +48,8 @@ pub mod model;
 pub mod observe;
 pub mod outbound;
 pub mod outbox;
+pub mod placement;
+pub mod queue_directory;
 pub mod runtime;
 pub mod settings;
 pub mod smtp;

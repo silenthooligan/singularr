@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Run the packaged worker against four disposable volumes on an isolated Docker network namespace.
+set -Eeuo pipefail
+trap 'echo "placement smoke failed at line $LINENO" >&2' ERR
+: "${SMOKE_IMAGE:?provide the image under test}"
+client_image='python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e'
+id="singularr-placement-test-$$-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d '[:space:]')"
+volumes=(library staging ipc config)
+cleanup() {
+  docker rm -f "$id" >/dev/null 2>&1 || true
+  for volume in "${volumes[@]}"; do docker volume rm "$id-$volume" >/dev/null 2>&1 || true; done
+}
+trap cleanup EXIT
+for volume in "${volumes[@]}"; do docker volume create "$id-$volume" >/dev/null; done
+docker run --rm -i --network none --user 0:0 --entrypoint sh \
+  -v "$id-library:/library" -v "$id-staging:/staging" -v "$id-config:/config" \
+  "$SMOKE_IMAGE" -ec '
+    printf original >/library/Film.mkv
+    printf verified >/staging/output.mkv
+    cat >/config/roots.json
+    chown -R 10001:10001 /library /staging
+  ' <<'ROOTS'
+{"libraries":["/library"],"staging":["/staging"]}
+ROOTS
+docker run -d --name "$id" --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --user 10001:10001 \
+  -e SINGULARR_PLACEMENT_CONFIG=/config/roots.json -e SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock \
+  -v "$id-ipc:/run/singularr-placement" -v "$id-library:/library" \
+  -v "$id-staging:/staging:ro" -v "$id-config:/config:ro" \
+  "$SMOKE_IMAGE" /app/singularrd placement-worker >/dev/null
+for _ in $(seq 1 30); do
+  if docker exec "$id" /app/singularrd placement-health >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+docker exec "$id" /app/singularrd placement-health
+test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$id")" = none
+if docker exec "$id" sh -c 'echo test >/staging/readonly-check' 2>/dev/null; then
+  echo 'packaged worker has writable staging' >&2
+  exit 1
+fi
+# Give the client the same read-only library and IPC mounts as the web service.
+client=(docker run --rm -i --network none --read-only --cap-drop ALL --user 10001:10001
+  -v "$id-ipc:/ipc:ro" -v "$id-library:/library:ro" "$client_image" python -)
+"${client[@]}" <<'PY'
+import hashlib, json, pathlib, socket
+
+path = pathlib.Path("/library/Film.mkv")
+assert path.read_bytes() == b"original"
+try:
+    with path.open("ab"):
+        raise AssertionError("client has library write access")
+except OSError as e:
+    import errno
+    assert e.errno == errno.EROFS, e
+def digest(b):
+    return {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+intent = {"id":"84988c5f-51c7-41e4-8ccf-e40b805303ee","original":str(path),"destination":str(path),
+          "staged":"/staging/output.mkv","expected":digest(b"original"),"output":digest(b"verified")}
+def call(operation):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect("/ipc/worker.sock")
+        s.sendall(json.dumps({"operation":operation,"placement":intent}).encode() + bytes([10]))
+        reply=json.loads(s.makefile("rb").readline())
+        assert reply["status"] == "placed", reply
+        return reply["receipt"]
+first = call("place")
+assert call("place") == call("status") == first
+assert first["path"] == str(path) and first["output"] == digest(b"verified")
+assert path.read_bytes() == b"verified"
+assert (path.parent / ".singularr-recovery" / intent["id"] / "original").read_bytes() == b"original"
+PY
+docker restart "$id" >/dev/null
+for _ in $(seq 1 30); do
+  if docker exec "$id" /app/singularrd placement-health >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+docker exec "$id" /app/singularrd placement-health
+echo 'PLACEMENT_SMOKE_OK packaged writer, original retained, read-only client, restart'
