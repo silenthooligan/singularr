@@ -1126,7 +1126,7 @@
     .mq-copy-table .mq-table td[data-k="picture"] { grid-area: 2 / 1; }
     .mq-copy-table .mq-table td[data-k="audio"] { grid-area: 2 / 2 / 3 / 4; }
     .mq-copy-table .mq-table td[data-k="size"] { grid-area: 1 / 2; align-self: center; text-align: end; }
-    .mq-copy-table .mq-table td[data-k="size"] .mq-mobile-label { display: none; }
+    .mq-copy-table .mq-table td[data-k="size"] .mq-mobile-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     .mq-copy-table .mq-table td[data-k="target"] { grid-area: 3 / 1 / 4 / 4; display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .65rem; padding-block-start: .35rem; border-block-start: 1px solid var(--line); }
     .mq-copy-table td[data-k="target"] .mq-copy-value { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; }
     .mq-copy-table .mq-table td .mq-mobile-label { display: block; margin-block-end: 1px; font-size: var(--fs-sm); color: var(--text-2); }

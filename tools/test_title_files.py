@@ -70,6 +70,7 @@ def check(browser, base, width):
         page.locator('[data-copies] [data-sort="size"]').click()
     else:
         page.get_by_label("Sort files").select_option("size:desc")
+        expect(files.first.get_by_role("cell", name="Audio AC3 5.1 English")).to_be_visible()
     expect(files.first).to_contain_text("Extended")
     expect(files.first).to_contain_text("AC3 5.1")
     expect(files.first).to_contain_text("Can be upgraded")

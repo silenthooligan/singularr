@@ -420,7 +420,7 @@
       const uniqueLibraries = new Set(copies.map(f => f.library)).size > 1;
       const column = (key, label, render, value, opts = {}) => ({
         key, label, value, sort: copies.length > 1, ...opts,
-        render: f => html`${key !== 'edition' ? html`<span class="mq-mobile-label" aria-hidden="true">${label}</span>` : ''}${render(f)}`,
+        render: f => html`${key !== 'edition' ? html`<span class="mq-mobile-label">${label}</span>` : ''}${render(f)}`,
       });
       const sortOptions = [['', 'Library order'], ['edition:asc', 'Edition A–Z'], ['picture:desc', 'Highest resolution'], ['size:desc', 'Largest file'], ['target:desc', 'Highest score']];
       if (copies.length > 1) {
