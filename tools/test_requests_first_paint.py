@@ -18,7 +18,7 @@ def check(browser, base, width):
              "title": {"kind": "show", "id": f"show-{i}", "title": f"Archive series {i}"},
              "what": {"type": "seasons", "scope": "all"}} for i in range(1, 32)]
     rows.insert(0, {"id": "r-film", "at": "2026-11-20T10:00:00Z", "status": "downloading",
-                    "queue": ["q-film"], "title": {"kind": "movie", "id": "movie-100", "title": "Harbor Film"},
+                    "queue": ["q-film"], "by":{"id":"u-7","name":"Test viewer"}, "title": {"kind": "movie", "id": "movie-100", "title": "Harbor Film"},
                     "what": {"type": "movie"}})
     rows[-1]["queue"] = ["q-offscreen"]
     queue_batches = []
@@ -26,7 +26,10 @@ def check(browser, base, width):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
         if key == "activity/queue":
             queue_batches.extend(parse_qs(urlsplit(route.request.url).query).get("ids", []))
-        if key in ("people", "activity/queue"):
+        query = parse_qs(urlsplit(route.request.url).query)
+        if key == "requests" and query.get("view") == ["people"]:
+            key = "requester" if query.get("person") == ["u-7"] else "people"
+        if key in ("requester", "people", "activity/queue"):
             pending[key] = route
             return
         if key.startswith("metadata/titles/show/"):
@@ -41,7 +44,8 @@ def check(browser, base, width):
     drawer = page.get_by_role("dialog")
     expect(drawer).to_contain_text("Harbor Film")
     page.wait_for_function("document.querySelectorAll('tr[data-id]').length > 5")
-    assert set(pending) == {"activity/queue"}, pending
+    assert set(pending) == {"activity/queue","requester"}, pending
+    pending["requester"].fulfill(json={"people":[{"id":"u-7","name":"Test viewer","role":"member","requests":3}]})
     assert queue_batches == ["q-film"], queue_batches
     pending["activity/queue"].fulfill(json={"queue": [{"id": "q-film", "stage": "downloading",
         "release": "Harbor.2026.1080p", "progress": 50}]})
@@ -49,7 +53,7 @@ def check(browser, base, width):
     assert "people" not in pending
     assert 0 < len(set(titles)) <= 10, titles
     page.keyboard.press("Escape")
-    with page.expect_request(lambda req: urlsplit(req.url).path == "/api/v1/people"):
+    with page.expect_request(lambda req: urlsplit(req.url).query == "view=people"):
         page.get_by_role("tab", name="People", exact=False).click()
     assert "people" in pending
     pending["people"].fulfill(json={"people": [], "roles": []})

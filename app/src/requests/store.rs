@@ -282,6 +282,34 @@ pub struct SiteAccount {
     pub is_owner: bool,
 }
 
+/// Requester counts use the same recent request window as the inbox, without loading titles.
+pub async fn directory(
+    pool: &PgPool,
+    site: &str,
+    limit: i64,
+    person: Option<i64>,
+) -> Result<Vec<(i64, String, bool, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH recent AS (
+             SELECT requested_by_id, requested_by, requested_at, id FROM requests
+             ORDER BY requested_at DESC, id DESC LIMIT $2
+         ), counts AS (
+             SELECT requested_by_id AS id, count(*) AS total,
+                    (array_agg(requested_by ORDER BY requested_at DESC, id DESC))[1] AS name
+             FROM recent WHERE requested_by_id IS NOT NULL
+               AND ($3::bigint IS NULL OR requested_by_id=$3) GROUP BY requested_by_id
+         ), accounts AS (
+             SELECT seerr_user_id, display_name, is_owner FROM seerr_users WHERE site=$1
+               AND ($3::bigint IS NULL OR seerr_user_id=$3)
+         )
+         SELECT COALESCE(a.seerr_user_id,c.id), COALESCE(a.display_name,c.name),
+                COALESCE(a.is_owner,false), COALESCE(c.total,0)
+         FROM accounts a FULL JOIN counts c ON a.seerr_user_id=c.id
+         ORDER BY COALESCE(c.total,0) DESC, lower(COALESCE(a.display_name,c.name)), COALESCE(a.seerr_user_id,c.id)"
+    )
+    .bind(site).bind(limit).bind(person).fetch_all(pool).await
+}
+
 /// The accounts of a request site, by name.
 pub async fn site_accounts(pool: &PgPool, site: &str) -> Result<Vec<SiteAccount>, sqlx::Error> {
     sqlx::query_as::<_, SiteAccount>(

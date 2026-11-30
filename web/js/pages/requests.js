@@ -75,6 +75,9 @@
   /* ------------------------------------------------------------------ data */
   let data = { requests: [] };
   let people = [];
+  const requesterSummaries = new Map();
+  const requesterLoading = new Set();
+  let directoryKnown = false;
   let roles = new Map();
   const queueById = new Map();
   const queueLoading = new Set();
@@ -86,7 +89,23 @@
   const files = new Map();
   const tables = {};
 
-  const personOf = by => people.find(p => p.id === (by?.id === 'me' ? MQ.workspace?.user?.id : by?.id));
+  const personOf = by => {
+    const id = by?.id === 'me' ? MQ.workspace?.user?.id : by?.id;
+    return people.find(p => p.id === id) || requesterSummaries.get(id);
+  };
+  async function loadRequester(by) {
+    const id = by?.id;
+    if (!MQ.live || directoryKnown || !/^u-\d+$/.test(id || '') || requesterSummaries.has(id) || requesterLoading.has(id)) return;
+    requesterLoading.add(id);
+    try {
+      const answer = await MQ.api('/requests?' + new URLSearchParams({ view: 'people', person: id }));
+      if (!Array.isArray(answer?.people)) return;
+      requesterSummaries.set(id, answer.people.find(p => p.id === id) || null);
+      refreshDrawer();
+    } finally {
+      requesterLoading.delete(id);
+    }
+  }
   const roleLabel = role => roles.get(role) || fmt.cap(role);
   const quotaOf = p => p?.quota || p?.limits || {};
   const limitOf = q => (q ? q.limit ?? q.of ?? null : null);
@@ -356,6 +375,7 @@
     const t = r.title;
     const show = kindOf(r) === 'show';
     loadQueueDetails([r]);
+    loadRequester(r.by);
     if (show) loadShowRecords([r]); else loadMovieFiles([r]);
     let queue = queueOf(r);
     const rules = r.rules || [];
@@ -582,7 +602,10 @@
     id: 'requests', title: 'Requests',
     async render(root) {
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
-      data = await MQ.data('requests.json');
+      data = MQ.live ? await MQ.api('/requests?view=inbox') : await MQ.data('requests.json');
+      if (!Array.isArray(data?.requests)) throw new Error('Requests could not be loaded.');
+      directoryKnown = !MQ.live;
+      requesterSummaries.clear();
       people = data.people || [];
       roles = new Map((data.roles || []).map(x => [x.id, x.label]));
       if (MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
@@ -600,11 +623,12 @@
       rows = allRows();
       let directoryLoad;
       function loadDirectory() {
-        if (people.length || !MQ.live || directoryLoad) return;
-        directoryLoad = MQ.api('/people').then(dir => {
+        if (directoryKnown || !MQ.live || directoryLoad) return;
+        directoryLoad = MQ.api('/requests?view=people').then(dir => {
           if (!dir?.people) return;
+          directoryKnown = true;
           people = dir.people;
-          roles = new Map((dir.roles || []).map(x => [x.id, x.label]));
+          if (dir.roles) roles = new Map(dir.roles.map(x => [x.id, x.label]));
           tabs?.setCount('people', people.length);
           if (tab === 'people') { drawPeople(view); checkWho(); }
         }).finally(() => { directoryLoad = null; });
@@ -621,7 +645,7 @@
       q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
 
       let tab = null;
-      const sections = [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: people.length }];
+      const sections = [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
       if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
       tabs = MQ.tabs.mount($('#tabs', root), sections, next => {
         MQ.drawer.current?.close();

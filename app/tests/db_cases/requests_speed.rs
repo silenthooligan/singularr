@@ -344,6 +344,19 @@ fn canonical(mut page: serde_json::Value) -> serde_json::Value {
 /// The digest of each field of the requests over the whole list, so a difference names its
 /// field.
 fn field_digests(page: &serde_json::Value) -> String {
+    let (_, bytes) = timed(&app, "/api/v1/requests?view=inbox").await;
+    let inbox: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(inbox["requests"], page["requests"]);
+    assert_eq!(inbox["people"], serde_json::json!([]));
+    let (_, bytes) = timed(&app, "/api/v1/requests?view=people").await;
+    let directory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(directory["people"], page["people"]);
+    assert_eq!(directory["requests"], serde_json::json!([]));
+    let first_person = &directory["people"][0];
+    let id = first_person["id"].as_str().unwrap();
+    let (_, bytes) = timed(&app, &format!("/api/v1/requests?view=people&person={id}")).await;
+    let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(summary["people"], serde_json::json!([first_person]));
     let list = page["requests"].as_array().unwrap();
     let mut out = Vec::new();
     for key in [

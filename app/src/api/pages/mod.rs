@@ -194,13 +194,41 @@ async fn activity_wanted(State(state): State<AppState>) -> ApiResult<Activity> {
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct RequestsQuery {
+    view: Option<String>,
+    person: Option<String>,
+}
+
 /// Every request, newest first: the title, what was asked (the movie or seasons), the target,
 /// who asked, the status in the client's words, the season gate, the downloads; and the people
 /// who ask.
 #[utoipa::path(get, path = "/api/v1/requests", tag = "pages",
-    responses((status = 200, body = RequestsPage), (status = 401, body = ProblemDoc)))]
-async fn requests_route(State(state): State<AppState>) -> ApiResult<RequestsPage> {
-    Ok(Json(requests::requests(&state).await?))
+    params(("view" = Option<String>, Query, description = "inbox for requests, people for requester summaries, or omit for both."),
+           ("person" = Option<String>, Query, description = "Optional requester ID in the people view.")),
+    responses((status = 200, body = RequestsPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn requests_route(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<RequestsQuery>,
+) -> ApiResult<RequestsPage> {
+    match (query.view.as_deref(), query.person.as_deref()) {
+        (None, None) => Ok(Json(requests::requests(&state, true).await?)),
+        (Some("inbox"), None) => Ok(Json(requests::requests(&state, false).await?)),
+        (Some("people"), who) => {
+            let person = who
+                .map(|id| {
+                    id.strip_prefix("u-")
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| AppError::bad_request("Invalid requester ID"))
+                })
+                .transpose()?;
+            Ok(Json(requests::directory(&state, person).await?))
+        }
+        _ => Err(AppError::bad_request(
+            "Choose inbox or people for the request view",
+        )),
+    }
 }
 
 /// Episodes airing and movies releasing between two days, from the managers' calendars, each
