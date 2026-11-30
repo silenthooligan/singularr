@@ -2495,6 +2495,7 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
         ("00000a02", None, true),
         ("00000a03", None, false),
         ("00000a04", None, false),
+        ("00000a05", None, false),
     ] {
         let place = Place::new(hex);
         assert!(make_movie(&place.source()));
@@ -2580,9 +2581,38 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             assert!(!Path::new(&place.source()).exists());
             assert_eq!(std::fs::read(&output).unwrap(), bytes);
         } else {
-            let placement = run
+            let mut placement = run
                 .act_id
                 .unwrap_or_else(|| panic!("recovery did not queue: {:?}", run));
+            let socket = place.at("ipc/writer.sock");
+            let offline = place.at("ipc/disconnected.sock");
+            let intent = outbox::act(&st.pool, placement).await.unwrap().unwrap();
+            let destination = Path::new(intent.request["writer"]["destination"].as_str().unwrap());
+            if hex == "00000a03" {
+                std::fs::rename(&socket, &offline).unwrap();
+            } else {
+                std::fs::write(destination, b"another library file").unwrap();
+            }
+            st.outbox().send(placement).await.unwrap();
+            wait_act(&st.pool, placement, "failed").await;
+            wait_for(&st.pool, &id, "failed").await;
+            if hex == "00000a03" {
+                std::fs::rename(&offline, &socket).unwrap();
+            }
+            runs::retry(&deps, &id, ACTOR).await.unwrap();
+            singularr::processing::handback::pass(&deps, "tdarr")
+                .await
+                .unwrap();
+            let retry = store::one(&st.pool, &id).await.unwrap().unwrap();
+            if hex == "00000a05" {
+                assert_eq!(retry.state, "refused");
+                assert_eq!(std::fs::read(destination).unwrap(), b"another library file");
+                assert_eq!(std::fs::read(&output).unwrap(), bytes);
+                continue;
+            }
+            placement = retry
+                .act_id
+                .expect("the offline writer never received its first attempt");
             st.outbox().send(placement).await.unwrap();
             let act = wait_act(&st.pool, placement, "sent").await;
             assert!(act.request["writer"]["expected"].is_null());
@@ -2638,16 +2668,17 @@ async fn full_length_audio_cannot_qualify_a_short_picture() {
     };
     let place = Place::new("short-picture");
     write_flows(&place);
-    std::fs::write(place.source(), vec![5u8; 4096]).unwrap();
+    assert!(make_movie(&place.source()));
     let fake = Arc::new(FakeTdarr::default());
     let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
     let deps = deps_of(&st, &place);
     let source = place.source();
+    let approved = std::fs::read(&source).unwrap();
     fake.arr
         .files
         .lock()
         .unwrap()
-        .insert(MOVIE, vec![source_record(&source, 4096)]);
+        .insert(MOVIE, vec![source_record(&source, approved.len() as u64)]);
     let frame = json!({"integration": "radarr", "type":"radarr", "movie": MOVIE, "file":456});
     let (id, _, output) =
         inserted_run(&st, &place, "000000fa", NAMED, frame, None, None, None).await;
@@ -2655,8 +2686,18 @@ async fn full_length_audio_cannot_qualify_a_short_picture() {
         &output,
         "testsrc2=size=320x240:rate=25:duration=0.4"
     ));
+    // A legacy run has no recorded picture time. Its original moved. The old pathname
+    // now contains a different, shorter picture which must never authorize the output.
+    let moved = format!("{}/Moved.mkv", place.movie_folder());
+    std::fs::rename(&source, &moved).unwrap();
+    std::fs::copy(&output, &source).unwrap();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&moved, approved.len() as u64)]);
     let size = std::fs::metadata(&output).unwrap().len() as i64;
-    sqlx::query("UPDATE processing_runs SET result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)), output_size = $2 WHERE id = $1")
+    sqlx::query("UPDATE processing_runs SET plan = plan #- '{frame,source_video_seconds}', result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)), output_size = $2 WHERE id = $1")
         .bind(&id).bind(size).execute(&st.pool).await.unwrap();
     singularr::processing::handback::pass(&deps, "tdarr")
         .await
@@ -2667,8 +2708,12 @@ async fn full_length_audio_cannot_qualify_a_short_picture() {
         run.detail.as_deref(),
         Some("Output running time differs from the source")
     );
-    assert_eq!(std::fs::metadata(output).unwrap().len(), size as u64);
-    assert_eq!(std::fs::read(&source).unwrap(), vec![5u8; 4096]);
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), size as u64);
+    assert_eq!(std::fs::read(&moved).unwrap(), approved);
+    assert_eq!(
+        std::fs::read(&source).unwrap(),
+        std::fs::read(&output).unwrap()
+    );
     assert!(run.act_id.is_none());
     assert!(fake.arr.posts.lock().unwrap().is_empty());
     t.drop_db().await;
@@ -3179,6 +3224,31 @@ async fn an_episode_file_s_episodes_are_the_ones_sonarr_maps_it_to() {
             .as_str()
             .unwrap()
             .contains("multiple seasons")
+    );
+    // The IDs still belong to the same file, but Sonarr has renumbered the second episode.
+    {
+        let mut episodes = fake.arr.episodes.lock().unwrap();
+        episodes.retain(|e| e["id"] != 1800);
+        let held = episodes
+            .iter_mut()
+            .find(|e| e["episodeFileId"] == 501 && e["episodeNumber"] == 2)
+            .unwrap();
+        held["episodeNumber"] = json!(4);
+    }
+    let (_, gap) = call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+    assert_eq!(gap["canRun"], false);
+    assert!(gap["why"].as_str().unwrap().contains("nonconsecutive"));
+    let changed = singularr::processing::handback::identity(
+        engine,
+        &json!({"manager":manager}),
+        &json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        changed.verdict,
+        singularr::processing::handback::ANOTHER_FILE
     );
     // Sonarr maps the file to no episode: no run.
     for e in fake.arr.episodes.lock().unwrap().iter_mut() {

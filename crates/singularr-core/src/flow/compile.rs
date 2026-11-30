@@ -214,7 +214,7 @@ pub fn template_of(library: &Value) -> Option<Value> {
 }
 
 /// The id of a run step's node.
-fn node_id(s: &RunStep) -> String {
+pub fn node_id(s: &RunStep) -> String {
     format!("step-{}-{}", s.index, s.kind.id().replace('_', "-"))
 }
 

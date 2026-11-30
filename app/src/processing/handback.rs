@@ -667,6 +667,12 @@ async fn confirmed_output<'a>(
     Ok(records.first())
 }
 
+pub(crate) fn consecutive_episodes(sorted: &[i32]) -> bool {
+    sorted
+        .windows(2)
+        .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+}
+
 /// The title's files now. For Sonarr, None means the file's episode membership changed.
 async fn current_files(
     engine: &Arc<dyn LibraryEngine>,
@@ -704,6 +710,19 @@ async fn current_files(
     let distinct: std::collections::BTreeSet<_> = selected.iter().map(|e| e.id).collect();
     if expected == 0 || selected.len() != expected || distinct.len() != expected {
         return Err("The manager has not mapped every selected episode".into());
+    }
+    let mut numbers: Vec<_> = selected.iter().map(|episode| episode.number).collect();
+    numbers.sort_unstable();
+    let mut approved_numbers = ids.episodes.clone();
+    approved_numbers.sort_unstable();
+    if ids.season.is_none()
+        || selected
+            .iter()
+            .any(|episode| Some(episode.season) != ids.season)
+        || numbers != approved_numbers
+        || !consecutive_episodes(&numbers)
+    {
+        return Ok(None);
     }
     let file = selected[0].file_id;
     if selected.iter().any(|e| e.file_id != file) {
@@ -1066,26 +1085,43 @@ async fn recover_missing(
     if checked.verdict != NO_FILE {
         return Ok(());
     }
-    let (Some(prior), Some(print), Some(ids)) = (hb.previous_imports.last(), print, Ids::of(frame))
-    else {
+    let (Some(print), Some(ids)) = (print, Ids::of(frame)) else {
         return Ok(());
     };
-    let Some(act) = outbox::act(pool, *prior).await.map_err(db)? else {
-        return Ok(());
-    };
-    let request = &act.request;
-    if act.integration != ids.manager
-        || act.kind != KIND
-        || act.action != IMPORT_FILE
-        || act.state != FAILED
-        || request.get("phase").is_some()
-        || request["run"].as_str() != Some(run.id.as_str())
-        || request["title"].as_i64() != Some(ids.title)
-        || OutputPrint::of(request).as_ref() != Some(print)
-    {
-        return Ok(());
+    let mut prior_command = None;
+    for prior in hb.previous_imports.iter().rev() {
+        let Some(act) = outbox::act(pool, *prior).await.map_err(db)? else {
+            return Ok(());
+        };
+        let request = &act.request;
+        if act.integration != ids.manager
+            || act.kind != KIND
+            || act.action != IMPORT_FILE
+            || act.state != FAILED
+            || request["run"].as_str() != Some(run.id.as_str())
+            || request["title"].as_i64() != Some(ids.title)
+            || OutputPrint::of(request).as_ref() != Some(print)
+        {
+            return Ok(());
+        }
+        if request.get("phase").is_none() {
+            prior_command = act.result.as_ref().and_then(|r| r["command"].as_i64());
+            break;
+        }
+        // A guarded retry that never reached the writer cannot have filled this empty
+        // slot. Any submitted or uncertain placement must reconcile its own receipt.
+        if request["phase"] != "place"
+            || request.pointer("/writer/expected") != Some(&Value::Null)
+            || !(act
+                .result
+                .as_ref()
+                .is_some_and(|r| r["writer_submitted"] == false)
+                || act.error_class.as_deref() == Some(super::worker_acts::UNREACHABLE))
+        {
+            return Ok(());
+        }
     }
-    let Some(command_id) = act.result.as_ref().and_then(|r| r["command"].as_i64()) else {
+    let Some(command_id) = prior_command else {
         return Ok(());
     };
     let Some(title) = engine
@@ -1190,17 +1226,37 @@ async fn verify_media(
     let src = match recorded {
         Some(seconds) => seconds,
         None => {
-            let source = run.source_path.as_deref().and_then(|path| {
-                std::fs::File::open(path)
-                    .ok()
-                    .map(|file| (file, Path::new(path)))
-            });
-            let Some((file, path)) = source else {
-                return Err("Source running time unavailable. Keep the recovery output and review the source.".into());
-            };
-            crate::core::media::primary_video_seconds(&file, path)
+            let path = p.hb.identity.as_ref().and_then(|id| id.file.as_ref())
+                .and_then(|entry| entry["path"].as_str()).map(Path::new)
+                .ok_or("Source running time unavailable. Keep the recovery output and review the source.")?;
+            let expected: singularr_platform::placement::Content =
+                serde_json::from_value(p.frame["source_content"].clone())
+                    .map_err(|_| "Original video evidence unavailable. Review a new plan.")?;
+            let file = std::fs::File::open(path).map_err(|_| "Original video is unreadable")?;
+            let before = file.metadata().map_err(|e| e.to_string())?;
+            let copy = file.try_clone().map_err(|e| e.to_string())?;
+            let matches = tokio::task::spawn_blocking(move || {
+                singularr_platform::placement::Content::read(&copy)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+                == expected;
+            if !matches {
+                return Err("Original video changed. Review a new plan.".into());
+            }
+            let seconds = crate::core::media::primary_video_seconds(&file, path)
                 .await
-                .map_err(|_| "Source video running time unavailable".to_string())?
+                .map_err(|_| "Source video running time unavailable".to_string())?;
+            if !singularr_platform::placement::same_version(
+                &before,
+                &file.metadata().map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                return Err("Original video changed during measurement".into());
+            }
+            seconds
         }
     };
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -2397,7 +2453,10 @@ impl Deliver for HandbackActs {
                 Err(stop) => return stop,
             }
         } else if act.request["phase"] == "place" {
-            if let Err(stop) = self.check_placement(&engine, act).await {
+            if let Err(mut stop) = self.check_placement(&engine, act).await {
+                if let Delivered::No { result, .. } = &mut stop {
+                    *result = Some(json!({"writer_submitted": false}));
+                }
                 return stop;
             }
             return match self.writer(act, true).await {

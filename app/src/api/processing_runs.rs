@@ -686,40 +686,45 @@ async fn planned(
         None
     };
     let conflict = (StatusCode::CONFLICT, "singularr.conflict");
-    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) =
-        if let Some(tag) = protected {
-            (
-                Some(super::processing::protected_words(tag)),
-                Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
-            )
-        } else if held_by.is_some() {
-            (
-                Some(OPEN_RUN.to_string()),
-                Some((StatusCode::CONFLICT, "singularr.already_staged")),
-            )
-        } else if let Some((words, status, code)) = manager_misfit {
-            (Some(words), Some((status, code)))
-        } else if let Some((_, words)) = unready(&plan, in_force.version, &standing, probed) {
-            (Some(words.to_string()), Some(conflict))
-        } else if naming_failed || episodes_unread {
-            (
-                Some(format!("Couldn't reach {manager_word}")),
-                Some(conflict),
-            )
-        } else if no_episodes {
-            (
-                Some(format!("No episodes in {manager_word}")),
-                Some(conflict),
-            )
-        } else if mapped.iter().any(|e| Some(e.season) != season) {
-            (Some(CROSS_SEASON_FILE.into()), Some(conflict))
-        } else if let Some((words, status, code)) = misfit(&plan, None) {
-            (Some(words), Some((status, code)))
-        } else if state.engines.placement_socket.is_none() {
-            (Some(CONNECT_WRITER.into()), Some(conflict))
-        } else {
-            (None, None)
-        };
+    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) = if let Some(tag) =
+        protected
+    {
+        (
+            Some(super::processing::protected_words(tag)),
+            Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
+        )
+    } else if held_by.is_some() {
+        (
+            Some(OPEN_RUN.to_string()),
+            Some((StatusCode::CONFLICT, "singularr.already_staged")),
+        )
+    } else if let Some((words, status, code)) = manager_misfit {
+        (Some(words), Some((status, code)))
+    } else if let Some((_, words)) = unready(&plan, in_force.version, &standing, probed) {
+        (Some(words.to_string()), Some(conflict))
+    } else if naming_failed || episodes_unread {
+        (
+            Some(format!("Couldn't reach {manager_word}")),
+            Some(conflict),
+        )
+    } else if no_episodes {
+        (
+            Some(format!("No episodes in {manager_word}")),
+            Some(conflict),
+        )
+    } else if mapped.iter().any(|e| Some(e.season) != season) {
+        (Some(CROSS_SEASON_FILE.into()), Some(conflict))
+    } else if !mapped.is_empty()
+        && !crate::processing::handback::consecutive_episodes(&episode_numbers)
+    {
+        (Some("This file contains nonconsecutive episodes. Its range filename would include other episodes.".into()), Some(conflict))
+    } else if let Some((words, status, code)) = misfit(&plan, None) {
+        (Some(words), Some((status, code)))
+    } else if state.engines.placement_socket.is_none() {
+        (Some(CONNECT_WRITER.into()), Some(conflict))
+    } else {
+        (None, None)
+    };
     let view = PlanView {
         service: service.to_string(),
         file: PlanFile {

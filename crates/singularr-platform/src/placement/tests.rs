@@ -73,6 +73,11 @@ fn an_occupied_new_name_or_changed_source_leaves_both_library_files_intact() {
     job.destination = job.original.with_file_name("Film HEVC.mkv");
     fs::write(&job.destination, b"another edition").unwrap();
     assert!(place(&roots, &job).is_err());
+    let ready = roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string())
+        .join("ready");
+    assert!(!ready.exists());
     assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
     assert_eq!(fs::read(&job.destination).unwrap(), b"another edition");
     fs::remove_file(&job.destination).unwrap();
@@ -138,6 +143,87 @@ fn a_download_hard_link_cannot_change_the_retained_original_or_its_receipt() {
 }
 
 #[test]
+fn an_open_writer_on_a_single_link_original_cannot_change_the_recovery_copy() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let (_area, roots, job) = fixture();
+    assert_eq!(fs::metadata(&job.original).unwrap().nlink(), 1);
+    let mut open = fs::OpenOptions::new()
+        .write(true)
+        .open(&job.original)
+        .unwrap();
+    let receipt = place(&roots, &job).unwrap();
+    open.write_all(b"an older writer is still open").unwrap();
+    open.sync_all().unwrap();
+    let kept = roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string())
+        .join("original");
+    assert_eq!(digest(&kept), *job.expected.as_ref().unwrap());
+    assert_eq!(digest(&job.destination), job.output);
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
+fn restart_reclaims_only_redundant_unpublished_files_from_both_volumes() {
+    for (mode, change_source, change_staging) in [
+        (Destination::Replace, false, false),
+        (Destination::MoveToFolder, false, false),
+        (Destination::MoveToFolder, true, false),
+        (Destination::MoveToFolder, false, true),
+    ] {
+        let (area, mut roots, mut job) = fixture();
+        let source_root = roots.libraries[0].clone();
+        let destination_root = if mode == Destination::MoveToFolder {
+            let root = area.0.join("exports");
+            fs::create_dir(&root).unwrap();
+            roots.libraries.push(root.clone());
+            job.destination = root.join("Film.mkv");
+            root
+        } else {
+            source_root.clone()
+        };
+        job.mode = mode;
+        let relative = Path::new(".singularr-recovery").join(job.id.to_string());
+        let backup = source_root.join(&relative);
+        let journal = destination_root.join(relative);
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(
+            journal.join("intent.json"),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        fs::write(journal.join("preparing"), b"").unwrap();
+        fs::copy(&job.staged, journal.join("ready")).unwrap();
+        fs::copy(&job.original, backup.join("original.snapshot")).unwrap();
+        if change_source {
+            fs::write(&job.original, b"later original").unwrap();
+        }
+        if change_staging {
+            fs::remove_file(&job.staged).unwrap();
+        }
+        super::filesystem::recover(&roots).unwrap();
+        let uncertain = change_source || change_staging;
+        assert_eq!(backup.join("original.snapshot").exists(), uncertain);
+        assert_eq!(journal.join("ready").exists(), uncertain);
+        assert!(journal.join("intent.json").is_file());
+        assert!(!journal.join("placed").exists());
+        assert!(job.original.is_file());
+        if mode == Destination::MoveToFolder {
+            assert!(!job.destination.exists());
+        }
+        if !uncertain {
+            job.id = Uuid::new_v4();
+            assert!(place(&roots, &job).is_ok());
+        }
+    }
+}
+
+#[test]
 fn restart_after_displacing_a_hard_link_preserves_the_download_on_conflict_or_completion() {
     use std::os::unix::fs::MetadataExt;
     for conflict in [false, true] {
@@ -168,6 +254,8 @@ fn restart_after_displacing_a_hard_link_preserves_the_download_on_conflict_or_co
             );
             assert_eq!(fs::read(&job.destination).unwrap(), b"later edition");
             assert!(!journal.join("placed").exists());
+            assert!(!journal.join("ready").exists());
+            assert!(!journal.join("original.snapshot").exists());
         } else {
             fs::write(&download, b"updated download").unwrap();
             assert_eq!(digest(&job.destination), job.output);
