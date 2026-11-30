@@ -2487,9 +2487,6 @@ async fn a_movie_is_imported_under_its_planned_name_and_its_profile_set() {
 /// rescan cannot explain an empty library slot.
 #[tokio::test]
 async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
-    let Some(t) = TestDb::new("legacy_placement").await else {
-        return;
-    };
     for (hex, phase, relocated) in [
         ("00000a01", Some("rescan"), false),
         ("00000a02", None, true),
@@ -2497,6 +2494,11 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
         ("00000a04", None, false),
         ("00000a05", None, false),
     ] {
+        // Each scenario starts a new manager with the same title ID. Give it its own outbox:
+        // an earlier successful placement holds the title lock until its manager rescan completes.
+        let Some(t) = TestDb::new("legacy_placement").await else {
+            return;
+        };
         let place = Place::new(hex);
         assert!(make_movie(&place.source()));
         write_flows(&place);
@@ -2608,19 +2610,19 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
                 assert_eq!(retry.state, "refused");
                 assert_eq!(std::fs::read(destination).unwrap(), b"another library file");
                 assert_eq!(std::fs::read(&output).unwrap(), bytes);
-                continue;
+            } else {
+                placement = retry
+                    .act_id
+                    .expect("the offline writer never received its first attempt");
+                st.outbox().send(placement).await.unwrap();
+                let act = wait_act(&st.pool, placement, "sent").await;
+                assert!(act.request["writer"]["expected"].is_null());
+                let destination = act.request["writer"]["destination"].as_str().unwrap();
+                assert_eq!(std::fs::read(destination).unwrap(), bytes);
             }
-            placement = retry
-                .act_id
-                .expect("the offline writer never received its first attempt");
-            st.outbox().send(placement).await.unwrap();
-            let act = wait_act(&st.pool, placement, "sent").await;
-            assert!(act.request["writer"]["expected"].is_null());
-            let destination = act.request["writer"]["destination"].as_str().unwrap();
-            assert_eq!(std::fs::read(destination).unwrap(), bytes);
         }
+        t.drop_db().await;
     }
-    t.drop_db().await;
 }
 
 /// A completed worker result still needs independent media evidence before release.
