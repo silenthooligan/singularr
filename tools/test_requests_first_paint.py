@@ -1,0 +1,62 @@
+"""Exercise the real inbox while secondary API reads are held open."""
+import os
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+from test_management_paths import QuietFiles
+
+
+def check(browser, base, width):
+    page = browser.new_page(viewport={"width": width, "height": 880})
+    errors, titles, pending = [], [], {}
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    rows = [{"id": f"r-{i}", "at": "2026-11-20T10:00:00Z", "status": "approved",
+             "title": {"kind": "show", "id": f"show-{i}", "title": f"Archive series {i}"},
+             "what": {"type": "seasons", "scope": "all"}} for i in range(1, 32)]
+    rows.insert(0, {"id": "r-film", "at": "2026-11-20T10:00:00Z", "status": "downloading",
+                    "queue": ["q-film"], "title": {"kind": "movie", "id": "movie-100", "title": "Harbor Film"},
+                    "what": {"type": "movie"}})
+    def route_api(route):
+        key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if key in ("people", "activity/queue"):
+            pending[key] = route
+            return
+        if key.startswith("metadata/titles/show/"):
+            titles.append(key)
+            return route.fulfill(json={"seasons": []})
+        answers = {"whoami": {"kind": "owner"}, "workspace": {"user": {}, "libraries": [], "integrations": []},
+                   "requests": {"requests": rows, "people": []}, "requests/intents": {"items": [], "total": 0}}
+        route.fulfill(json=answers.get(key, {}))
+    page.route("**/api/v1/**", route_api)
+    page.goto(base + "/requests#id=r-film", wait_until="domcontentloaded")
+    expect(page.get_by_role("searchbox", name="Filter requests")).to_be_visible()
+    drawer = page.get_by_role("dialog")
+    expect(drawer).to_contain_text("Harbor Film")
+    page.wait_for_function("document.querySelectorAll('tr[data-id]').length > 5")
+    assert set(pending) == {"people", "activity/queue"}
+    pending["activity/queue"].fulfill(json={"queue": [{"id": "q-film", "stage": "downloading",
+        "release": "Harbor.2026.1080p", "progress": 50}]})
+    expect(drawer).to_contain_text("Harbor.2026.1080p")
+    pending["people"].fulfill(json={"people": [], "roles": []})
+    assert 0 < len(set(titles)) <= 10, titles
+    page.keyboard.press("Escape")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert not errors, errors
+    page.close()
+
+
+if __name__ == "__main__":
+    web = Path(__file__).resolve().parents[1] / "web"
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+            for width in (390, 1440):
+                check(browser, f"http://127.0.0.1:{server.server_port}", width)
+                print(f"{width}px: inbox and drawer usable before secondary reads; only visible shows hydrated")
+            browser.close()
+        server.shutdown()

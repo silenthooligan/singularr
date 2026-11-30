@@ -1,0 +1,157 @@
+"""Verify title search menus in Chromium. Every request uses a local fixture."""
+import os
+from pathlib import Path
+from urllib.parse import urlparse
+
+from playwright.sync_api import expect, sync_playwright
+
+WEB = Path(__file__).resolve().parents[1] / "web"
+INTEGRATIONS = [
+    {"id": key, "name": key.title(), "type": kind, "actions": [{"id": "search", "access": access}]}
+    for key, kind, access in [
+        ("movies", "radarr", "act"), ("archive", "radarr", "act"),
+        ("readonly", "radarr", "read"), ("shows", "sonarr", "act"),
+    ]
+]
+MOVIE = {
+    "id": "movie-10", "title": "Test Movie", "kind": "movie",
+    "library": {"state": "available", "manager": "movies", "editions": [
+        {"key": key, "label": key.title(), "files": [{"copyId": n, "manager": key, "fileName": f"{key}.mkv"}]}
+        for n, key in enumerate(["movies", "archive", "readonly"], 1)
+    ]},
+}
+MIXED_MOVIE = {
+    **MOVIE, "id": "movie-11",
+    "library": {**MOVIE["library"], "editions": [
+        {"label": "Scanned", "files": [{"fileName": "scan.mkv", "manager": None, "copyId": None}]},
+        MOVIE["library"]["editions"][1],
+    ]},
+}
+SHOW = {
+    "id": "show-20", "title": "Test Show", "kind": "show",
+    "library": {"state": "partial", "manager": "shows"},
+    "seasons": [{"number": 1, "name": "Season 1", "episodes": [{"number": 1, "state": "missing"}]},
+                {"number": 2, "name": "Season 2", "episodes": [
+                    {"number": 1, "state": "available", "file": {"manager": "shows", "fileName": "episode.mkv", "copyId": 21}},
+                    *[{"number": n, "state": "missing"} for n in range(2, 53)],
+                ]}],
+}
+
+
+def serve(route):
+    url = urlparse(route.request.url)
+    if url.hostname != "singularr.test":
+        return route.abort()
+    if url.path.startswith("/api/v1/"):
+        endpoints = {
+            "whoami": {"name": "Tester", "kind": "owner"},
+            "workspace": {"name": "Test", "user": {"name": "Tester", "role": "owner"},
+                          "libraries": [], "integrations": INTEGRATIONS, "server": {}},
+            "metadata/titles/movie/10": MOVIE, "metadata/titles/movie/11": MIXED_MOVIE, "metadata/titles/show/20": SHOW,
+        }
+        return route.fulfill(json=endpoints.get(url.path.removeprefix("/api/v1/"), {}))
+    path = WEB / url.path.lstrip("/")
+    if path.is_file():
+        return route.fulfill(path=str(path))
+    return route.fulfill(status=404, body="")
+
+
+def navigate(page, title):
+    page.goto(f"http://singularr.test/title.html?id={title}")
+    expect(page.locator("body")).to_have_attribute("data-ready", "1")
+    page.evaluate("""() => { window.calls = [];
+        MQ.releases.search = async (t, s) => { calls.push(['auto', s]); return true; };
+        MQ.releases.open = (t, s) => calls.push(['manual', s]); }""")
+
+
+def check(page, parent, level, expected, *, broad=False, modes=("automatic", "interactive")):
+    for mode in modes:
+        button = parent.locator(f"[data-title-search='{level}'][data-mode='{mode}']")
+        expect(button).to_be_enabled()
+        button.press("Enter")
+        if broad and mode == "automatic":
+            confirm = page.get_by_role("dialog", name="Start automatic search?")
+            expect(confirm).to_be_visible()
+            assert page.evaluate("calls.length") == 0
+            confirm.get_by_role("button", name="Start search").press("Enter")
+        arguments = expected.copy()
+        if mode == "automatic" and "episode" in arguments:
+            arguments["episodes"] = [arguments.pop("episode")]
+        page.wait_for_function("calls.length === 1")
+        assert page.evaluate("calls.pop()") == ["auto" if mode == "automatic" else "manual", arguments]
+
+
+def file_drawer(page, filename):
+    page.get_by_role("button", name=f"File details for {filename}").press("Enter")
+    return page.get_by_role("dialog")
+
+
+def run(page):
+    navigate(page, "movie-11")
+    expect(page.locator("[data-title-search=title][data-mode=automatic]")).to_have_attribute(
+        "aria-description", "Movies searches for a first file using its quality profile.")
+    scanned = file_drawer(page, "scan.mkv")
+    for action in ("Automatic search", "Interactive search"):
+        expect(scanned.get_by_role("button", name=action)).to_be_disabled()
+    navigate(page, "movie-10")
+    expect(page.locator("[data-title-search=title][data-mode=automatic]")).to_have_attribute(
+        "aria-description", "Movies searches for an upgrade using its quality profile.")
+    check(page, page, "title", {})
+    check(page, file_drawer(page, "archive.mkv"), "file", {"copyId": 2})
+    page.keyboard.press("Escape")
+    readonly = file_drawer(page, "readonly.mkv")
+    expect(readonly.get_by_role("button", name="Automatic search")).to_be_disabled()
+    check(page, readonly, "file", {"copyId": 3}, modes=("interactive",))
+
+    navigate(page, "show-20")
+    check(page, page, "title", {}, broad=True, modes=("automatic",))
+    page.locator("[data-title-search=title][data-mode=interactive]").press("Enter")
+    page.get_by_role("menu", name="Choose a season").get_by_role("menuitem").last.press("Enter")
+    assert page.evaluate("calls.pop()") == ["manual", {"season": 2}]
+    inventory = page.locator(".mq-episode-inventory")
+    if inventory.get_attribute("open") is None:
+        inventory.locator("summary").press("Enter")
+    season = page.locator('.mq-season[data-s="2"]')
+    check(page, season, "season", {"season": 2}, broad=True)
+    toggle = season.locator("[data-season-open]")
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.press("Enter")
+    available = season.locator('tr[data-e="1"]')
+    missing = season.locator('tr[data-e="2"]')
+    check(page, available, "episode", {"season": 2, "episode": 1, "copyId": 21})
+    check(page, missing, "episode", {"season": 2, "episode": 2})
+    available.locator("[data-episode-open]").press("Enter")
+    check(page, page.get_by_role("dialog"), "episode", {"season": 2, "episode": 1, "copyId": 21})
+    page.keyboard.press("Escape")
+    available.get_by_role("checkbox").check()
+    missing.get_by_role("checkbox").check()
+    page.locator("[data-title-search=picked][data-mode=interactive]").press("Enter")
+    page.get_by_role("menu", name="Choose an episode").get_by_role("menuitem").last.press("Enter")
+    assert page.evaluate("calls.pop()") == ["manual", {"season": 2, "episode": 2}]
+    page.locator("[data-pickall]").click()
+    page.locator("[data-title-search=picked][data-mode=automatic]").press("Enter")
+    confirm = page.get_by_role("dialog", name="Start automatic search?")
+    expect(confirm).to_contain_text("selected episodes")
+    confirm.get_by_role("button", name="Start search").press("Enter")
+    page.wait_for_function("calls.length === 3")
+    assert page.evaluate("calls") == [
+        ["auto", {"season": 1, "episodes": [1]}],
+        ["auto", {"season": 2, "episodes": list(range(2, 52))}],
+        ["auto", {"season": 2, "episodes": [52]}],
+    ]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+if __name__ == "__main__":
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+        for width in (390, 1440, 1600):
+            page = browser.new_page(viewport={"width": width, "height": 900}, reduced_motion="reduce")
+            page.route("**/*", serve)
+            try:
+                run(page)
+                print(f"{width}px: named search actions, keyboard, manager access and bulk limits passed", flush=True)
+            finally:
+                page.close()
+        browser.close()
+
