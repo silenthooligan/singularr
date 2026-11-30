@@ -38,3 +38,5 @@ Finish or inspect any previously submitted processing runs before switching writ
 For a folder export, mount the destination in the writer and list it in its selected roots. A copy keeps the source file. A move retains its original on the source filesystem. The target folder must already exist. When the export is outside the manager’s library, the placement receipt records the export separately from the manager’s catalog.
 
 A Radarr profile follow-up updates the quality profile in its current library. When the profile specifies another root, the run lists the suggested folder for a separate title move.
+
+For an older failed import with an empty library slot, Retry checks the old manager command and the title’s current directory. It compares the saved source runtime, including the original duration recorded by a successful video coverage check, with a fresh probe of the retained output. If the original runtime cannot be established, the run retains the output for inspection.

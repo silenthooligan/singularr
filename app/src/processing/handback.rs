@@ -1113,10 +1113,52 @@ async fn verify_media(
     {
         return Err("Output verification did not finish".into());
     }
-    let src = p.frame["source_seconds"]
+    let recorded = p.frame["source_seconds"]
         .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .ok_or_else(|| "Source running time unavailable. Review a new plan.".to_string())?;
+        .filter(|n| n.is_finite() && *n > 0.0);
+    // Earlier plans did not store a runtime. The completed verify step recorded the
+    // original video's duration when the source still existed. Use it only for recovery
+    // into an empty slot, and probe today's output independently below.
+    let recorded = recorded.or_else(|| {
+        if p.hb.identity.as_ref()?.verdict != "recover_missing" {
+            return None;
+        }
+        let mut seconds = None;
+        for step in &evidence {
+            if step.kind != "verify" || !verifications.iter().any(|v| v.index as i32 == step.index)
+            {
+                continue;
+            }
+            let Some(checks) = step
+                .evidence
+                .as_ref()?
+                .pointer("/measured/checks")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for check in checks
+                .iter()
+                .filter(|c| c["check"] == "video_coverage" && c["ok"] == true)
+            {
+                let Some(source) = check["source"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                else {
+                    continue;
+                };
+                if seconds.is_some_and(|previous: f64| (previous - source).abs() > 0.01) {
+                    return None;
+                }
+                seconds = Some(source);
+            }
+        }
+        seconds
+    });
+    let src = recorded.ok_or_else(|| {
+        "Source running time unavailable. Keep the recovery output and review the source."
+            .to_string()
+    })?;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let before = file.metadata().map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]

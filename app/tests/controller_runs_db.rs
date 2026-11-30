@@ -2423,9 +2423,10 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
         ("00000a01", Some("rescan"), false),
         ("00000a02", None, true),
         ("00000a03", None, false),
+        ("00000a04", None, false),
     ] {
         let place = Place::new(hex);
-        std::fs::write(place.source(), vec![5u8; 4096]).unwrap();
+        assert!(make_movie(&place.source()));
         write_flows(&place);
         let fake = Arc::new(FakeTdarr::default());
         fake.arr
@@ -2459,6 +2460,21 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             .unwrap();
         let frame = json!({"integration":"radarr","type":"radarr","movie":MOVIE,"file":456});
         let (id, _, output) = inserted_run(&st, &place, hex, NAMED, frame, None, None, None).await;
+        let runtime_recorded = hex != "00000a04";
+        if runtime_recorded {
+            sqlx::query(
+                "UPDATE processing_run_steps SET evidence = $2 WHERE run = $1 AND kind = 'verify'",
+            )
+            .bind(&id)
+            .bind(json!({"ok":true,"measured":{"checks":[
+                    {"check":"video_coverage","ok":true,"source":1.0,"output":1.0}]}}))
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        }
+        // Before 0.2.2 the plan did not persist a full digest or source duration.
+        sqlx::query("UPDATE processing_runs SET plan = plan #- '{frame,source_seconds}' #- '{frame,source_content}' WHERE id = $1")
+            .bind(&id).execute(&st.pool).await.unwrap();
         let bytes = std::fs::read(&output).unwrap();
         let mut request = json!({"run":id,"title":MOVIE,"size":bytes.len(),
             "fingerprint":runs::fingerprint(Path::new(&output), bytes.len() as u64).unwrap()});
@@ -2488,7 +2504,7 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             .await
             .unwrap();
         let run = store::one(&st.pool, &id).await.unwrap().unwrap();
-        if phase.is_some() || relocated {
+        if phase.is_some() || relocated || !runtime_recorded {
             assert!(run.act_id.is_none());
             assert!(!Path::new(&place.source()).exists());
             assert_eq!(std::fs::read(&output).unwrap(), bytes);

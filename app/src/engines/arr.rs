@@ -2345,7 +2345,7 @@ impl LibraryEngine for Sonarr {
     }
 
     async fn title_record(&self, series: i64) -> Result<Option<Value>, EngineError> {
-        self.client.title_record("series", series).await
+        self.0.title_record("series", series).await
     }
 
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
