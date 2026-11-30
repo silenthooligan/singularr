@@ -2,6 +2,12 @@
 
 Rules for every string a person sees in Singularr: the web client and anything the server sends for display (setting labels, check names, job lines, attention items, problem titles). The interface is a product for a worldwide audience. It uses the standard terms of its field and says as little as possible. It never explains itself, narrates, or addresses the reader in prose.
 
+## Reviewing a screen
+
+Start with the decision a person came to make. On a title page, someone comparing two copies should be able to identify the edition, picture, sound and upgrade status before opening either file. Keep the exact filename, individual format matches and score calculation within reach for the person who needs them.
+
+Read the screen with a single item, with several similar items, and with information missing. Check that the next action is recognizable by its label and works with a keyboard and on a phone. An unavailable reading should be distinguishable from a confirmed empty result.
+
 ## Rules
 
 1. **Labels are noun phrases** in the field's standard terms: Quality profile, Root folder, Release group, Indexer, Download client, Media server, Library, Subtitles, Notifications, Webhook, API key, Queue, History, Wanted, Monitored, Cutoff. Never a pronoun label (Its profile), never a sentence.

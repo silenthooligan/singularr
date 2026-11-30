@@ -476,11 +476,29 @@ pub struct DownloadPathMapping {
     pub local_path: String,
 }
 
+/// A companion file reported by a catalog connector, relative to the title folder.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionFile {
+    pub relative_path: String,
+    pub kind: String,
+    pub extension: Option<String>,
+    pub languages: Vec<String>,
+}
+
 /// A manager (Radarr, Sonarr): titles, files, queue, grab history, its own parser for the
 /// shadow comparison; its interactive search, its manual import offer; and the acts its
 /// adapter declares ([`LibraryEngine::act`]), which pass only with write access.
 #[async_trait]
 pub trait LibraryEngine: Send + Sync {
+    /// Separate subtitles, metadata and other files. None means this connector has no inventory.
+    async fn companion_files(
+        &self,
+        _title: i64,
+    ) -> Result<Option<Vec<CompanionFile>>, EngineError> {
+        Ok(None)
+    }
     /// Configured roots, with access and free space as seen by the manager.
     async fn storage_roots(&self) -> Result<Vec<ReportedFolder>, EngineError> {
         Ok(Vec::new())
