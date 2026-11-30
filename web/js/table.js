@@ -229,7 +229,8 @@
 
       /* head */
       const allSel = shown.length && shown.every(r => selected.has(rowId(r)));
-      $('thead', table).innerHTML = String(html`<tr>${cfg.selectable ? html`<th class="c-check"><input type="checkbox" class="mq-check" data-all aria-label="Select all on this page"${raw(allSel ? ' checked' : '')}></th>` : ''}${visible.map(c => {
+      const gridMode = cfg.grid && mode === 'grid';
+      $('thead', table).innerHTML = gridMode ? '' : String(html`<tr>${cfg.selectable ? html`<th class="c-check"><input type="checkbox" class="mq-check" data-all aria-label="Select all on this page"${raw(allSel ? ' checked' : '')}></th>` : ''}${visible.map(c => {
         const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
         const sorted = s.sort?.key === c.key ? (s.sort.dir === 'desc' ? 'descending' : 'ascending') : '';
         return html`<th class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.cls || ''}"${raw(c.width ? ` style="inline-size:${c.width}"` : '')}${raw(sorted ? ` aria-sort="${sorted}"` : '')}${raw(c.tip ? ` data-tip="${esc(c.tip)}"` : '')}>${c.sort === false || !c.label ? c.label || '' : html`<button class="mq-th-sort" data-sort="${c.key}">${c.label}${icon('sort')}</button>`}</th>`;
@@ -247,7 +248,9 @@
             return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}${metric}</td>`;
           });
       const tb = $('tbody', table);
-      if (!shown.length) {
+      if (gridMode) {
+        tb.replaceChildren();
+      } else if (!shown.length) {
         tb.innerHTML = String(html`<tr><td class="m-main m-wide" colspan="${visible.length + (cfg.selectable ? 1 : 0)}" style="white-space:normal">${MQ.empty(rows.length ? 'No results' : cfg.empty?.title || 'No items', rows.length ? '' : cfg.empty?.text || '', rows.length ? 'filter' : cfg.empty?.icon || 'check', rows.length && narrowed ? clearBtn : '')}</td></tr>`);
       } else {
         tb.innerHTML = shown.map((r, i) => {
@@ -257,7 +260,7 @@
         }).join('');
       }
 
-      if (cfg.pinnedRow) {
+      if (cfg.pinnedRow && !gridMode) {
         const pinned = cfg.pinnedRow();
         if (pinned) tb.insertAdjacentHTML('afterbegin', String(html`<tr data-pinned>${cells(pinned)}</tr>`));
       }
@@ -270,6 +273,7 @@
         const g = mode === 'grid'; const gridEl = $('[data-grid]', el);
         table.hidden = g; gridEl.hidden = !g; $('.mq-tablewrap', el).classList.toggle('mq-tablewrap--bare', g);
         if (g) gridEl.innerHTML = shown.length ? shown.map(r => String(cfg.grid(r))).join('') : String(html`<div style="grid-column:1/-1">${MQ.empty(rows.length ? 'No results' : cfg.empty?.title || 'No items', rows.length ? '' : cfg.empty?.text || '', 'filter', rows.length && narrowed ? clearBtn : '')}</div>`);
+        else gridEl.replaceChildren();
         $$('[data-mode]', el).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
         $$('button[data-columns], button[data-density]', el).forEach(b => (b.hidden = g));
       }
@@ -384,7 +388,19 @@
       const m = MQ.menu(btn, html`<div class="mq-menu-label">API request</div><div style="padding:6px 8px 8px;display:grid;gap:8px"><code class="mq-code mq-code--wrap">${req}</code>${note ? html`<p class="mq-menu-note">${note}</p>` : ''}<div class="mq-row"><button class="mq-btn mq-btn--sm" data-copy>${icon('copy', 'mq-icon--sm')}Copy as curl</button><a class="mq-btn mq-btn--ghost mq-btn--sm" href="${MQ.to('settings', null, { tab: 'api' })}">API reference</a></div></div>`, { align: 'end', wide: true, keepOpen: true });
       m?.el.querySelector('[data-copy]')?.addEventListener('click', () => MQ.copy(curl, 'curl command'));
     }
-    const move = d => { if (!shown.length) return; cursor = Math.max(0, Math.min(shown.length - 1, cursor + d)); $$('tbody tr[data-i]', table).forEach((tr, i) => (i === cursor ? (tr.style.outline = '1px solid var(--accent)', tr.style.outlineOffset = '-1px', tr.scrollIntoView({ block: 'nearest' })) : (tr.style.outline = ''))); };
+    const inGrid = () => cfg.grid && mode === 'grid';
+    const rowElements = () => inGrid() ? Array.from($('[data-grid]', el).children) : $$('tbody tr[data-i]', table);
+    const move = delta => {
+      if (!shown.length) return;
+      cursor = Math.max(0, Math.min(shown.length - 1, cursor + delta));
+      rowElements().forEach((item, index) => {
+        item.style.outline = index === cursor ? '1px solid var(--accent)' : '';
+        if (index !== cursor) return;
+        item.style.outlineOffset = '-1px';
+        if (inGrid()) item.focus({preventScroll:true});
+        item.scrollIntoView({block:'nearest'});
+      });
+    };
     const ctl = {
       el, state: st, visible: () => shown, selected: () => rows.filter(r => selected.has(rowId(r))), mode: () => mode, setMode(m) { if (cfg.grid && modeIn(m)) { mode = m; keep('mode', m); set({ mode: m }); } },
       update(next) { rows = next; selected.clear(); draw(); },
@@ -396,7 +412,10 @@
       key(e) {
         if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }
         else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-        else if (e.key === 'Enter' && cursor >= 0) { const tr = $$('tbody tr[data-i]', table)[cursor]; if (tr) open(tr); }
+        else if (e.key === 'Enter' && cursor >= 0 && !e.target.closest('a, button')) {
+          const item = rowElements()[cursor];
+          if (item) { e.preventDefault(); if (inGrid()) item.click(); else open(item); }
+        }
         else if (e.key === 'x' && cfg.selectable && cursor >= 0) { const r = shown[cursor]; selected.has(rowId(r)) ? selected.delete(rowId(r)) : selected.add(rowId(r)); draw(); move(0); }
       },
     };

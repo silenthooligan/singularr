@@ -50,6 +50,7 @@
       /* One library of several: ?library=<id>; a row names its library by id or by name. */
       const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
       const all = MQ.rows(data);
+      for (const row of all) row.sortKey = sortTitle(row.title);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
       const words = data?.words || {};
       const rows = lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
@@ -77,7 +78,7 @@
 
       const ratings = MQ.table.ratings(rows);
       const columns = [
-        { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true }) },
+        { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => r.sortKey, render: r => MQ.titleCell(r, genres(r), { plain: true }) },
         ...ratings.columns,
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
         { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : r.files == null ? none('Unknown') : none('No file')) },
