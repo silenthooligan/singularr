@@ -553,9 +553,35 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
     ));
     // An episode outside the synced request history shares paging, search and counts.
     // The same read through a key must omit both its existence and its title.
-    let episode_id: i64 = sqlx::query_scalar("INSERT INTO request_intents (plex_account_id, display_name, seerr_user_id, kind, tmdb_id, seasons, episode_number, title)
-        VALUES (888, 'Window viewer', 8, 'show', 999990, ARRAY[0], 105, 'Inbox special') RETURNING id")
-        .fetch_one(pool).await.unwrap();
+    let token = singularr::face::session::new_token();
+    requests_store::insert_session(
+        pool,
+        &singularr::face::session::token_sha256(&token),
+        5008,
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    requests_store::insert_intent(
+        pool,
+        &token,
+        &requests_store::IntentWrite {
+            kind: "show",
+            tmdb_id: 999990,
+            seasons: &[0],
+            episode_number: Some(105),
+            title: Some("Inbox special"),
+            year: None,
+            episode_tmdb_id: None,
+            episode_tvdb_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let episode_id: i64 = sqlx::query_scalar("SELECT id FROM request_intents WHERE tmdb_id=999990")
+        .fetch_one(pool)
+        .await
+        .unwrap();
     let episode_path = "/api/v1/requests?view=window&q=Inbox%20S00E105&show_size=1";
     let (_, owner) = timed(&app, episode_path).await;
     let owner: serde_json::Value = serde_json::from_slice(&owner).unwrap();
