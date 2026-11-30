@@ -786,7 +786,7 @@ impl ControllerActs {
                         plan.steps
                             .iter()
                             .filter(|s| s.kind == singularr_core::flow::StepKind::Verify)
-                            .map(singularr_core::flow::compile::node_id),
+                            .map(|s| singularr_core::flow::compile::node_id(s.index, s.kind)),
                     );
                 }
                 let (now, written) = self
