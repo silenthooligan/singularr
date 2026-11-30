@@ -464,6 +464,24 @@ const CONNECT_WRITER: &str = "Connect the library placement worker and set SINGU
 const CROSS_SEASON_FILE: &str =
     "This file spans multiple seasons. Review its episode mapping in Sonarr.";
 
+fn episode_name_issue(
+    to: singularr_core::flow::To,
+    spans_seasons: bool,
+    numbers: &[i32],
+) -> Option<&'static str> {
+    if to == singularr_core::flow::To::CheckOnly {
+        None
+    } else if spans_seasons {
+        Some(CROSS_SEASON_FILE)
+    } else if !crate::processing::handback::consecutive_episodes(numbers) {
+        Some(
+            "This file contains nonconsecutive episodes. Its range filename would include other episodes.",
+        )
+    } else {
+        None
+    }
+}
+
 type Misfit = (String, StatusCode, &'static str);
 
 /// A misfit a start refuses with 422.
@@ -747,12 +765,14 @@ async fn planned(
             Some(format!("No episodes in {manager_word}")),
             Some(conflict),
         )
-    } else if mapped.iter().any(|e| Some(e.season) != season) {
-        (Some(CROSS_SEASON_FILE.into()), Some(conflict))
     } else if !mapped.is_empty()
-        && !crate::processing::handback::consecutive_episodes(&episode_numbers)
+        && let Some(reason) = episode_name_issue(
+            plan.output.to,
+            mapped.iter().any(|e| Some(e.season) != season),
+            &episode_numbers,
+        )
     {
-        (Some("This file contains nonconsecutive episodes. Its range filename would include other episodes.".into()), Some(conflict))
+        (Some(reason.into()), Some(conflict))
     } else if let Some((words, status, code)) = misfit(&plan, None) {
         (Some(words), Some((status, code)))
     } else if let Err(reason) =
@@ -1634,6 +1654,15 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 mod grants_tests {
     use super::*;
     use crate::core::model::Grant;
+
+    #[test]
+    fn stock_health_checks_accept_episode_files_that_a_range_cannot_name() {
+        use singularr_core::flow::To;
+        for (spans_seasons, numbers) in [(false, [1, 3]), (true, [1, 1])] {
+            assert!(super::episode_name_issue(To::CheckOnly, spans_seasons, &numbers).is_none());
+            assert!(super::episode_name_issue(To::Manager, spans_seasons, &numbers).is_some());
+        }
+    }
 
     #[test]
     fn a_manager_output_checks_the_import_and_optional_profile_change() {
