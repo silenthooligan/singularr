@@ -136,14 +136,39 @@ async fn library_shows(
     library_answer(&state, &headers, TitleKind::Show, false).await
 }
 
+#[derive(serde::Deserialize)]
+struct QueueQuery {
+    ids: Option<String>,
+}
+
 /// Activity's queue: every download the server tracks, with the managers' queue facts, the
 /// release's score and trace in the title's profile, and the journal's timeline. Each row says
 /// whether it is a movie or a show. The managers are not asked for a history or a wanted list.
 /// (Activity's record is three addresses, none ending in `/activity`: EasyPrivacy blocks a
 /// first-party request whose address ends there.)
 #[utoipa::path(get, path = "/api/v1/activity/queue", tag = "pages",
-    responses((status = 200, description = "`{queue}`", body = Activity), (status = 401, body = ProblemDoc)))]
-async fn activity_queue(State(state): State<AppState>) -> ApiResult<Activity> {
+    params(("ids" = Option<String>, Query, description = "Up to 32 comma-separated queue row IDs such as q-abc.")),
+    responses((status = 200, description = "`{queue}`", body = Activity), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn activity_queue(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<QueueQuery>,
+) -> ApiResult<Activity> {
+    if let Some(ids) = query.ids {
+        let mut hashes = Vec::new();
+        for id in ids.split(',') {
+            let hash = id
+                .strip_prefix("q-")
+                .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control));
+            let Some(hash) = hash else {
+                return Err(AppError::bad_request("Invalid queue row ID"));
+            };
+            if hashes.len() == 32 {
+                return Err(AppError::bad_request("Choose at most 32 queue rows"));
+            }
+            hashes.push(hash.to_ascii_uppercase());
+        }
+        return Ok(Json(activity::selected_queue(&state, &hashes).await?));
+    }
     Ok(Json(
         activity::activity(&state, activity::Parts::QUEUE).await?,
     ))

@@ -2731,6 +2731,17 @@ async fn a_usenet_client_lives_beside_a_torrent_client_and_meets_its_manager() {
     let st = state_over(&t.pool, journal.clone(), &[("SABNZBD_URL", SAB)], &out);
     let app = routes::router(st);
     let queue = get_ok(&app, "/api/v1/activity/queue").await;
+    let id = format!("q-{}", MOVING.to_ascii_lowercase());
+    let subset = get_ok(&app, &format!("/api/v1/activity/queue?ids={id},q-unknown")).await;
+    let expected = queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    assert_eq!(subset["queue"], serde_json::json!([expected]));
+    let empty = get_ok(&app, "/api/v1/activity/queue?ids=q-absent").await;
+    assert_eq!(empty["queue"], serde_json::json!([]));
     let stage_of = |id: &str| {
         let row = queue["queue"]
             .as_array()

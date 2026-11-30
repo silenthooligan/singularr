@@ -48,6 +48,19 @@ pub async fn all(pool: &PgPool) -> Result<Vec<Download>, sqlx::Error> {
     qb.build_query_as::<Download>().fetch_all(pool).await
 }
 
+/// Current downloads for the visible queue rows. The stored hash is normalized at ingestion.
+pub async fn current_by_hash(
+    pool: &PgPool,
+    hashes: &[String],
+) -> Result<Vec<Download>, sqlx::Error> {
+    let mut query = QueryBuilder::<Postgres>::new(SELECT);
+    query
+        .push(" WHERE d.absent_since IS NULL AND d.hash = ANY(")
+        .push_bind(hashes)
+        .push(")");
+    query.build_query_as().fetch_all(pool).await
+}
+
 /// Only the download fields rendered in the request inbox, for its requested titles.
 pub async fn request_queue(
     pool: &PgPool,
