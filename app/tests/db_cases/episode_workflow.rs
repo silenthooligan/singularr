@@ -763,6 +763,7 @@ async fn episode_workflow_serializes_replica_revocation_with_the_actual_saved_gr
     record_sonarr_episode(&read);
     let (release, paused) = tokio::sync::watch::channel(false);
     let silent = Arc::new(Silent {
+        entered: Arc::new(tokio::sync::Notify::new()),
         inner: read.clone(),
         part: SONARR.into(),
         open: paused,

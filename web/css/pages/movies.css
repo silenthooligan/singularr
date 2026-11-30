@@ -6,3 +6,13 @@
   .lib-rating .mq-icon { inline-size: 11px; block-size: 11px; fill: var(--warn); stroke: none; }
   td[data-k="network"] .lib-filter { color: inherit; }
 }
+
+@layer utilities {
+  @media (max-width: 480px) {
+    #lib .mq-grid, [data-movie-preview] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #lib .mq-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+    #lib .mq-toolbar .mq-inputwrap { min-inline-size: 0; inline-size: 100%; }
+    #lib .mq-toolbar [data-facets] { inline-size: auto; padding: 0; }
+    #lib .mq-toolbar [data-facets]:has([data-clear]), #lib .mq-toolbar-end { grid-column: 1 / -1; }
+  }
+}

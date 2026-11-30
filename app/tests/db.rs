@@ -20796,6 +20796,7 @@ async fn the_sweep_settles_an_act_no_job_moves() {
 /// A transport that holds the calls beyond GET to one address until it is let go: a manager that
 /// does not answer its acts. Every other call goes to the recorded answers.
 struct Silent {
+    entered: Arc<tokio::sync::Notify>,
     inner: Arc<Recorded>,
     part: String,
     open: tokio::sync::watch::Receiver<bool>,
@@ -20809,6 +20810,7 @@ impl singularr::core::outbound::Transport for Silent {
         req: &singularr::core::outbound::OutRequest,
     ) -> Result<singularr::core::outbound::OutResponse, String> {
         if req.method != Method::Get && url.as_str().contains(&self.part) {
+            self.entered.notify_one();
             let mut open = self.open.clone();
             while !*open.borrow() {
                 if open.changed().await.is_err() {
@@ -20836,7 +20838,9 @@ async fn a_silent_manager_holds_one_worker_and_the_other_s_acts_go_out() {
     let journal = Journal::new();
     let recorded = Recorded::new();
     let (open, gate) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(tokio::sync::Notify::new());
     let silent = Arc::new(Silent {
+        entered: entered.clone(),
         inner: recorded.clone(),
         part: RADARR.to_string(),
         open: gate,
@@ -20867,7 +20871,6 @@ async fn a_silent_manager_holds_one_worker_and_the_other_s_acts_go_out() {
             ManagerAct::SearchMovies { movies: vec![501] },
             "r-2",
         ),
-        ask("sonarr", ManagerAct::SearchSeries { series: 7 }, "s-1"),
     ] {
         ids.push(outbox.enqueue(&mut tx, new).await.unwrap().into_act().id);
     }
@@ -20883,6 +20886,21 @@ async fn a_silent_manager_holds_one_worker_and_the_other_s_acts_go_out() {
         }
     };
     let acts_running = acts_runtime(&st);
+    // Start the healthy manager's clock only once the other transport is actually blocked.
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the first manager reached its closed transport");
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    let healthy_act = ask("sonarr", ManagerAct::SearchSeries { series: 7 }, "s-1");
+    ids.push(
+        outbox
+            .enqueue(&mut tx, healthy_act)
+            .await
+            .unwrap()
+            .into_act()
+            .id,
+    );
+    tx.commit().await.unwrap();
     let began = Instant::now();
     let healthy =
         singularr::core::outbox::rested(&t.pool, ids[2], Duration::ZERO, Duration::from_secs(10))
