@@ -78,6 +78,7 @@
   let roles = new Map();
   let queueById = new Map();
   let queueKnown = false;
+  let refreshDrawer = () => {};
   let rows = [];
   let inbox = null, updateTotals = () => {};
   /* Title records of requested shows (episodes and their states), and the file of requested movies. */
@@ -154,6 +155,7 @@
       const done = rec => {
         records.set(id, rec || false);
         for (const x of rows) if (x.title.id === id) tables.show?.patch(x);
+        refreshDrawer(id);
       };
       MQ.title(id).then(done, () => done(null));
     }
@@ -165,7 +167,7 @@
     const want = list.filter(r => r.status !== 'declined' && !r.file && r.title?.id && !files.has(r.title.id) && !askedFiles.has(r.title.id));
     if (!want.length) return;
     for (const r of want) askedFiles.add(r.title.id);
-    const put = (id, f) => { files.set(id, f); for (const x of rows) if (x.title.id === id) tables.movie?.patch(x); };
+    const put = (id, f) => { files.set(id, f); for (const x of rows) if (x.title.id === id) tables.movie?.patch(x); refreshDrawer(id); };
     if (!MQ.live) {
       const lib = await MQ.maybe('library-movies.json');
       if (!lib) return;
@@ -332,7 +334,8 @@
     openId = r.id;
     const t = r.title;
     const show = kindOf(r) === 'show';
-    const queue = queueOf(r);
+    if (show) loadShowRecords([r]); else loadMovieFiles([r]);
+    let queue = queueOf(r);
     const rules = r.rules || [];
     const activityHref = MQ.to('activity', null, { kind: show ? 'show' : 'movie', q: t.title });
     const bad = ['attention', 'failed'].includes(r.status);
@@ -349,7 +352,7 @@
       ${queue.length ? html`<h4>Queue</h4><div class="mq-panel"><div class="mq-list">${queue.map(q => html`<a class="mq-list-row rq-qrow" href="${activityHref}"><div><b>${q.episode ? html`<span class="mq-coord">${fmt.ep(q.episode.season, q.episode.number)}</span> <span class="muted" style="font-weight:400">${q.episode.title || ''}</span>` : q.pack ? `Season ${q.pack.season}` : q.edition || 'Movie'}</b><small class="mono">${q.release || ''}</small></div>${MQ.progress(q.progress, TONE[q.attention ? 'attention' : q.stage] || 'info')}${MQ.stateDot(q.attention ? 'attention' : q.stage)}</a>`)}</div></div>` : ''}
       <h4>Timeline</h4>${timeline(r)}`;
     const foot = html`${decide(r, false)}${!isWait(r) ? MQ.act('Edit request', { icon: 'edit', ghost: true, needs: 'requests' }) : ''}${MQ.act('Remove request', { icon: 'trash', ghost: true, needs: 'requests' })}
-      <span class="mq-spacer"></span>${queue.length ? html`<a class="mq-btn mq-btn--ghost" href="${activityHref}">${icon('activity', 'mq-icon--sm')}Activity</a>` : ''}<a class="mq-btn mq-btn--ghost" href="${MQ.link(t.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`;
+      <span class="mq-spacer"></span>${r.queue?.length ? html`<a class="mq-btn mq-btn--ghost" href="${activityHref}">${icon('activity', 'mq-icon--sm')}Activity</a>` : ''}<a class="mq-btn mq-btn--ghost" href="${MQ.link(t.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`;
     const d = MQ.drawer({
       title: html`<a href="${MQ.link(t.id)}">${t.title}</a>${t.year ? html` <span class="muted" style="font-weight:400">${t.year}</span>` : ''}`,
       label: t.title, wide: true,
@@ -358,17 +361,15 @@
       head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(r.status)}${target(r)}${r.local ? html`<span class="mq-badge mq-badge--line">Made in this browser</span>` : ''}</div>`,
       body: body(), foot,
       onClose: () => {
-        if (openId === r.id) { openId = null; if (MQ.hash.get('id') === r.id) MQ.hash.set({ id: null }); }
+        if (openId === r.id) { refreshDrawer = () => {}; openId = null; if (MQ.hash.get('id') === r.id) MQ.hash.set({ id: null }); }
         MQ.table.unmark();
       },
     });
-    /* A show's episode list arrives with its record. */
-    if (show && records.get(t.id) === null) {
-      const wait = setInterval(() => {
-        if (openId !== r.id || !document.body.contains(d.el)) { clearInterval(wait); return; }
-        if (records.get(t.id)) { clearInterval(wait); $('.mq-drawer-body', d.el).innerHTML = String(body()); }
-      }, 250);
-    }
+    refreshDrawer = id => {
+      if (!d.el.isConnected || openId !== r.id || (id && id !== t.id)) return;
+      queue = queueOf(r);
+      $('.mq-drawer-body', d.el).innerHTML = String(body());
+    };
   }
   function rowMenu(btn, r) {
     MQ.menu(btn, [
@@ -398,7 +399,7 @@
         extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k.id}" data-only="${k.id}">View all</a>` : ''}`,
         sort: { key: 'at', dir: 'desc' }, pageSize: kind === 'all' ? SHARED_ROWS : 50,
         api: 'GET /api/v1/requests', onRow: r => MQ.hash.set({ id: r.id }),
-        onShow: k.id === 'movie' ? shown => loadMovieFiles(shown) : null,
+        onShow: k.id === 'movie' ? loadMovieFiles : loadShowRecords,
         rowAttrs: r => (isWait(r) ? ' data-wait="1"' : ''),
         empty: { title: '', text: '', icon: k.icon },
       };
@@ -439,9 +440,7 @@
         /* The block's summary: its requests by status. */
         $('[data-meta]', t.el).textContent = VIEWS.slice(1).map(v => [v, mine.filter(v.test).length]).filter(([, n]) => n).map(([v, n]) => `${fmt.num(n)} ${v.word}`).join(' · ');
       }
-      /* A show request's state depends on its episodes, so the shows' records are read for the whole list (there are
-         few); a movie request's file is only shown, so it is read for the rows on screen (the tables' onShow). */
-      loadShowRecords(base.filter(r => kindOf(r) === 'show'));
+
     };
 
     view.onclick = e => {
@@ -557,15 +556,10 @@
   MQ.page({
     id: 'requests', title: 'Requests',
     async render(root) {
-      const [req, act] = await Promise.all([MQ.data('requests.json'), lean('activity.json', '/activity/queue', j => Array.isArray(j.queue))]);
-      data = req || { requests: [] };
+      root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
+      data = await MQ.data('requests.json');
       people = data.people || [];
-      /* Live answers may keep people apart, in the shape of Settings, People and access. */
-      const dir = !people.length && MQ.live ? await MQ.api('/people') : null;
-      if (dir?.people) people = dir.people;
-      roles = new Map((dir?.roles || data.roles || []).map(x => [x.id, x.label]));
-      queueById = new Map((act?.queue || []).map(q => [q.id, q]));
-      queueKnown = !!act;
+      roles = new Map((data.roles || []).map(x => [x.id, x.label]));
       if (MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
         rows = allRows(); drawRequests.pick?.(); checkId();
         inbox.controls($('[data-intake-pages]', root));
@@ -579,6 +573,7 @@
         if (head) head.textContent = summary();
       };
       rows = allRows();
+      queueKnown = !data.requests.some(r => r.queue?.length);
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: 'Requests',
@@ -619,6 +614,20 @@
         checkWho();
       });
       inbox?.more();
+      if (!queueKnown) {
+        lean('activity.json', '/activity/queue', j => Array.isArray(j.queue)).then(act => {
+          queueById = new Map((act?.queue || []).map(q => [q.id, q]));
+          queueKnown = !!act;
+          if (tab === 'requests') { drawRequests.pick?.(); refreshDrawer(); }
+        });
+      }
+      if (!people.length && MQ.live) MQ.api('/people').then(dir => {
+        if (!dir?.people) return;
+        people = dir.people;
+        roles = new Map((dir.roles || []).map(x => [x.id, x.label]));
+        tabs.setCount('people', people.length);
+        if (tab === 'people') { drawPeople(view); checkWho(); } else refreshDrawer();
+      });
     },
   });
 })();

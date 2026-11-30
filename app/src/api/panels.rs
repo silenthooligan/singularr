@@ -91,6 +91,9 @@ pub struct IntegrationGroup {
     pub id: String,
     pub label: String,
     pub description: String,
+    /// Singularr fills this role itself: `managers` while the management path is `native`
+    /// (`general.managementPath`). False for every role an integration fills.
+    pub native: bool,
 }
 
 /// A field an integration of a type has: what an instance file entry or the environment form
@@ -204,7 +207,7 @@ pub struct Started {
     pub jobs: Vec<String>,
 }
 
-/// The groups of integration types, in the page's order.
+/// The groups of integration types, in the page's order. None is marked as Singularr's own.
 pub fn groups() -> Vec<IntegrationGroup> {
     Group::ALL
         .into_iter()
@@ -212,8 +215,19 @@ pub fn groups() -> Vec<IntegrationGroup> {
             id: g.id().to_string(),
             label: g.label().to_string(),
             description: g.description().to_string(),
+            native: false,
         })
         .collect()
+}
+
+/// The groups on a management path (`native` or `connected`): on the native path Singularr
+/// manages the library itself, so the managers' group is its own. Pure.
+pub fn groups_on(management_path: &str) -> Vec<IntegrationGroup> {
+    let mut out = groups();
+    for g in &mut out {
+        g.native = management_path == "native" && g.id == Group::Managers.id();
+    }
+    out
 }
 
 /// The group of an integration type.

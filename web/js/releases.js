@@ -25,7 +25,7 @@
       { key: 'name', label: 'Release', always: true, td: 'c-wrap', m: 'main', render: r => html`<div class="mq-release-name"><span>${r.held ? html`<strong class="mq-release-current">Current file</strong>` : ''}${r.held ? html`<code>${r.name}</code>` : html`<button type="button" class="mq-release-detail" data-release-detail="${r.id}"><code>${r.name}</code></button>`}<small>${[r.singularr.group, r.singularr.edition, episodes(r)].filter(Boolean).join(' · ')}</small><small class="mq-release-mobile">${[r.quality || r.singularr.quality, fmt.size(r.size), r.held ? words(r.manager.formats) : r.indexer, !r.held && signed(delta(r, baseline())) && `Difference ${signed(delta(r, baseline()))}`].filter(Boolean).join(' · ')}</small></span>${copy(r)}</div>` },
       { key: 'quality', label: 'Quality', value: r => r.quality || r.singularr.quality || '', render: r => fmt.quality(r.quality || r.singularr.quality) },
       { key: 'size', label: 'Size', type: 'size' },
-      { key: 'score', label: 'Score', type: 'num', m: 'sub', value: r => r.singularr.score, render: r => number(r.singularr.score) },
+      { key: 'score', label: 'Singularr score', type: 'num', m: 'sub', value: r => r.singularr.score, render: r => number(r.singularr.score) },
       { key: 'delta', label: 'Difference', type: 'num', value: r => delta(r, baseline()), render: r => signed(delta(r, baseline())) },
       { key: 'indexer', label: 'Indexer', value: r => r.indexer || '' },
       { key: 'age', label: 'Age', type: 'num', value: r => r.age ?? null, render: r => r.held ? '' : r.age == null ? 'Unknown' : `${fmt.num(r.age)} d` },
@@ -119,7 +119,7 @@
 
   function open(t, scope = {}) {
     const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : scope.season != null ? `Season ${scope.season}` : t.year;
-    const d = MQ.drawer({ title: 'Choose a release', label: 'Choose a release', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-drawer--xl mq-release-drawer', onClose: MQ.table?.unmark });
+    const d = MQ.drawer({ title: 'Interactive search', label: 'Interactive search', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-drawer--xl mq-release-drawer', onClose: MQ.table?.unmark });
     const body = $('.mq-drawer-body', d.el);
     const endpoint = `/titles/${encodeURIComponent(t.id)}/releases${query(scope)}`;
     let rows = [], ctl, list, current;
@@ -162,7 +162,7 @@
   }
 
   function button(o = {}) {
-    return html`<button type="button" class="mq-btn${o.sm ? ' mq-btn--sm' : ''}${o.ghost ? ' mq-btn--ghost' : ''}" ${MQ.raw(MQ.live ? 'data-releases' : 'disabled')}${MQ.raw(o.season != null ? ` data-season="${Number(o.season)}"` : '')}${MQ.raw(o.episode != null ? ` data-episode="${Number(o.episode)}"` : '')}>${icon('table')}Choose a release</button>`;
+    return html`<button type="button" class="mq-btn${o.sm ? ' mq-btn--sm' : ''}${o.ghost ? ' mq-btn--ghost' : ''}" ${MQ.raw(MQ.live ? 'data-releases' : 'disabled')}${MQ.raw(o.season != null ? ` data-season="${Number(o.season)}"` : '')}${MQ.raw(o.episode != null ? ` data-episode="${Number(o.episode)}"` : '')}>${icon('table')}Interactive search</button>`;
   }
   async function search(t, body = {}) {
     let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/search`, body);

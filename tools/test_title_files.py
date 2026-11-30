@@ -61,7 +61,7 @@ def check(browser, base, width):
     page.route("**/api/v1/**", api)
     page.goto(f"{base}/title?id=movie-42")
     expect(page.locator("#secnav a").nth(0)).to_have_text("Files")
-    expect(page.locator("#secnav a").nth(1)).to_have_text("Asset details")
+    expect(page.locator("#secnav a").nth(1)).to_have_text("Overview")
     providers = page.get_by_role("region", name="Currently streaming on")
     expect(providers.get_by_role("link", name="Watch options")).to_have_attribute("href", "https://www.themoviedb.org/movie/42/watch?locale=US")
     expect(providers.get_by_text("Disney+")).to_be_visible()
@@ -100,7 +100,8 @@ def check(browser, base, width):
     expect(drawer.get_by_role("heading", name="Library details")).to_be_visible()
     expect(drawer).to_contain_text("Archive")
     expect(drawer.locator(".mq-trace")).to_contain_text("Edition")
-    expect(drawer.get_by_role("button", name="Search Last.Crossing.Extended.2160p.mkv")).to_be_visible()
+    expect(drawer.get_by_role("button", name="Automatic search", exact=True)).to_be_visible()
+    expect(drawer.get_by_role("button", name="Interactive search", exact=True)).to_be_visible()
     page.keyboard.press("Escape")
     expect(drawer).to_have_count(0)
     assert len(pending_companions) == 1

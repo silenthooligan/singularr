@@ -969,8 +969,11 @@ async fn my_requests(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let (me, token) = signed_in!(state, headers);
-    let rules = rules(&state).await;
-    let items = match requests_store::face_my_requests(&state.pool, &token).await {
+    let (rules, items) = tokio::join!(
+        rules(&state),
+        requests_store::face_my_requests(&state.pool, &token)
+    );
+    let items = match items {
         Ok(items) => items,
         Err(e) => return failed(e, "the person's requests could not be read"),
     };

@@ -68,7 +68,7 @@
       root.innerHTML = String(html`<div class="mq-wrap st">
         <div class="st-switch" id="st-switch"></div>
         <div id="st-section"></div></div>`);
-      let ctl = null; let drawn = null; let openers = {}; let plexEditor = null;
+      let ctl = null; let drawn = null; let openers = {}; let plexEditor = null; let renderRole = null;
       const dirty = () => (ctl?.dirty() || 0) + Number(!!plexEditor?.dirty());
 
       /* ------------------------------------------------------------ section */
@@ -76,7 +76,7 @@
         const id = current();
         const s = sections.find(x => x.id === id);
         if (!s) { $('#st-section', root).innerHTML = String(MQ.empty('No settings', '', 'settings')); return; }
-        drawn = id; openers = {}; plexEditor = null;
+        drawn = id; openers = {}; plexEditor = null; renderRole = null;
         MQ.drawer.current?.close();
         $('#st-switch', root).innerHTML = String(html`<button type="button" class="mq-btn st-switch-btn" aria-haspopup="menu">${icon(iconOf(s.id), 'mq-icon--sm')}<span>${s.label}</span><small>${sections.findIndex(x => x.id === s.id) + 1} of ${sections.length}</small>${icon('down', 'mq-icon--sm')}</button>`);
         const host = MQ.el('<div class="st-body"></div>');
@@ -256,39 +256,86 @@
         const acting = all.filter(x => x.access === 'act').length;
         return !acting ? 'read' : acting === all.length ? 'act' : 'partial';
       };
-      const intColumns = withAccess => [
-        { key: 'name', label: 'Integration', always: true, m: 'main', width: '22%', render: i => html`<span class="st-int">${mono(i.typeLabel || i.type, i.group)}<span class="mq-cell-two"><b>${i.name}</b><small>${subOf(i)}</small></span></span>` },
-        { key: 'state', label: 'Status', m: 'side', width: '116px', value: i => ({ ok: 0, warn: 1, down: 2 }[i.state] ?? 3), render: i => html`<span data-tip="${i.detail || ''}" data-state-of="${i.id}">${MQ.stateDot(i.state)}</span>` },
-        ...(withAccess ? [{ key: 'access', label: 'Access', m: 'hide', width: '156px', cls: 'hide-md', value: i => ({ act: 0, partial: 1, read: 2 })[accessWord(i)], render: i => ({ act: html`<span class="mq-state" data-tone="proc"><span class="mq-dot"></span>Write access</span>`, partial: html`<span class="mq-state" data-tone="proc"><span class="mq-dot"></span>Partial write access</span>`, read: html`<span class="c-dim">Read-only</span>` })[accessWord(i)] }] : []),
-        { key: 'version', label: 'Version', m: 'hide', width: '84px', cls: 'c-dim hide-lg', render: i => (i.version ? html`<span class="st-ellipsis" data-tip="${i.version}">${i.version}</span>` : '') },
-        { key: 'address', label: 'Address', m: 'hide', width: '19%', cls: 'hide-md', render: i => (i.address ? html`<span class="mono st-addr st-ellipsis">${i.address}</span>` : html`<span class="faint">None</span>`) },
-        { key: 'lastSync', label: 'Last synced', m: 'hide', width: '92px', type: 'rel', cls: 'c-dim' },
-        { key: 'latencyMs', label: 'Latency', m: 'hide', width: '148px', align: 'end', cls: 'hide-lg', render: i => (i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '') },
-        { key: 'counts', label: 'Items', m: 'sub', sort: false, cls: 'c-dim st-holds', td: 'c-wrap', render: i => countsText(i) || html`<span class="faint">No data</span>` },
-      ];
+      const attention = i => i.state === 'warn' || i.state === 'down';
+      const roleHref = id => '#tab=integrations' + (id ? '&role=' + encodeURIComponent(id) : '');
+      function accessSummary(list) {
+        const actions = list.flatMap(i => i.actions || []);
+        const on = actions.filter(a => a.access === 'act').length;
+        return on ? `${on} of ${actions.length} actions on` : list.some(i => accessWord(i) === 'act') ? 'Write access' : 'Read only';
+      }
+      function latest(values) { return values.filter(Boolean).sort().at(-1); }
+      function addressHost(i) {
+        if (!i.address) return '';
+        try { return new URL(i.address).host; } catch { return ''; }
+      }
       PANELS.integrations = async slot => {
         const d = await integrationsData();
-        const list = d.integrations;
-        const bad = list.filter(i => i.state !== 'ok');
-        const pinned = list.filter(i => i.source === 'environment' || i.source === 'file');
-        slot.innerHTML = String(html`
-          <div class="mq-stats st-stats">
-            <div class="mq-stat"><span class="mq-stat-label">Integrations</span><span class="mq-stat-value">${list.length}</span>${list.some(i => i.group) ? html`<span class="mq-stat-sub">in ${MQ.plural(new Set(list.map(i => i.group)).size, 'group')}</span>` : ''}</div>
-            <div class="mq-stat"><span class="mq-stat-label">Healthy</span><span class="mq-stat-value">${list.length - bad.length}</span><span class="mq-stat-sub">of ${fmt.num(list.length)}</span></div>
-            <div class="mq-stat"${raw(bad.length ? ' data-tone="warn"' : '')}><span class="mq-stat-label">Degraded or offline</span><span class="mq-stat-value">${bad.length}</span><span class="mq-stat-sub">${bad.map(i => i.name).join(', ') || 'None'}</span></div>
-            ${list.some(i => i.source) ? html`<div class="mq-stat"><span class="mq-stat-label">Set externally</span><span class="mq-stat-value">${pinned.length}</span><span class="mq-stat-sub">Environment or instance file</span></div>` : ''}
-          </div>
-          ${d.editable === false ? MQ.callout('Defined in the instance file', html`Edit <code>${d.file || 'the instance file'}</code>, then restart`, 'info') : ''}
-          <div class="st-intgroups">${d.groups.map(g => html`<section class="st-intgroup" data-intgroup="${g.id}"><div class="mq-section-head"><h2>${g.label}<span class="mq-count">${list.filter(i => i.group === g.id).length || ''}</span></h2><div class="mq-section-tools">${d.editable === false ? '' : html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-add-integration="${g.id}">${icon('plus', 'mq-icon--sm')}Add</button>`}</div></div>${g.description ? html`<p class="mq-section-note">${g.description}</p>` : ''}<div data-table></div></section>`)}</div>`);
-        for (const g of d.groups) {
-          const rows = list.filter(i => i.group === g.id);
-          const host = $(`[data-intgroup="${g.id}"] [data-table]`, slot);
-          if (!rows.length) { host.innerHTML = String(html`<div class="st-emptyrow">${icon('plug', 'mq-icon--sm')}<span>No ${g.label.toLowerCase()}</span></div>`); continue; }
-          MQ.table(host, { id: 'int-' + g.id, rows, toolbar: false, pageSize: 0, sticky: false, columns: intColumns(list.some(x => x.access)), onRow: i => openIntegration(i.id) }).el.classList.add('st-inttable');
-        }
-        /* One head for the stacked tables: the columns line up, so only the first says what they are. */
-        $$('.st-inttable', slot).forEach((t, n) => t.classList.toggle('st-inttable--more', n > 0));
+        if (!slot.isConnected) return;
+        const groups = d.groups.map(g => {
+          const services = d.integrations.filter(i => i.group === g.id || (g.id === 'other' && !d.groups.some(k => k.id === i.group)));
+          const worst = ['down', 'warn', 'ok'].find(s => services.some(i => i.state === s)) || (g.native ? 'native' : 'off');
+          return { ...g, services, worst, access: services.length ? accessSummary(services) : '', checked: latest(services.map(i => i.lastCheck)) };
+        });
+        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles">${[{ id: '', label: 'Overview' }, ...groups].map(g => html`<a href="${roleHref(g.id)}" data-role-nav="${g.id}"><span>${g.label}</span>${g.services ? html`<small>${g.services.length + Number(!!g.native)}</small>` : ''}${g.services?.some(attention) ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`)}</nav><section class="st-role-main" data-role-main></section></div>`);
+        let shown = null;
+        const section = $('[data-role-main]', slot);
+        const syncJobs = async g => {
+          const jobs = (await get('jobs.json'))?.jobs || [];
+          if (!slot.isConnected || shown !== g.id) return;
+          $$('[data-next-sync]', section).forEach(cell => {
+            const next = jobs.filter(j => j.integration === cell.dataset.nextSync && j.nextRun).map(j => j.nextRun).sort()[0];
+            cell.textContent = next ? `Next ${fmt.time(next)}` : '';
+            if (next) cell.title = fmt.datetime(next);
+          });
+        };
+        renderRole = () => {
+          const g = groups.find(g => g.id === MQ.hash.get('role'));
+          const id = g?.id || '';
+          if (id === shown) return;
+          shown = id;
+          const body = slot.closest('.st-body');
+          if (body) $$(':scope > [data-group]', body).forEach(el => {
+            el.hidden = !!g && !dirty() && !(g.id === 'metadata' && el.dataset.group === 'metadata');
+          });
+          const add = slot.closest('.st-body')?.querySelector('[data-add-integration]');
+          if (add) add.dataset.addIntegration = id;
+          $$('[data-role-nav]', slot).forEach(a => {
+            if (a.dataset.roleNav === id) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+          });
+          section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${g?.label || 'Overview'}</h2></div>${g?.description ? html`<p class="mq-section-note">${g.description}</p>` : ''}<div data-result aria-live="polite"></div><div data-role-table></div>`);
+          const host = $('[data-role-table]', section);
+          if (!g) {
+            MQ.table(host, { id: 'integration-roles', rows: groups, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
+              searchPlaceholder: 'Filter roles or services', search: r => [r.label, ...r.services.map(i => i.name), r.native ? 'Singularr' : ''].join(' '),
+              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: r => r.services.some(attention) }, { id: 'read', label: 'Read only', filter: r => r.access === 'Read only' }, { id: 'off', label: 'Off', filter: r => r.worst === 'off' }],
+              columns: [
+                { key: 'label', label: 'Role', always: true, render: r => html`<a class="mq-link" href="${roleHref(r.id)}">${r.label}</a>` },
+                { key: 'services', label: 'Services', m: 'sub', value: r => r.services.map(i => i.name).join(', '), render: r => html`<div class="st-role-services">${r.native ? MQ.stateDot('native', 'Singularr') : ''}${r.services.map(i => MQ.stateDot(i.state, i.name))}${!r.native && !r.services.length ? html`<span class="faint">Not connected</span>` : ''}</div>` },
+                { key: 'worst', label: 'Status', m: 'side', render: r => r.worst === 'native' ? html`<span class="muted">Native catalog</span>` : MQ.stateDot(r.worst) },
+                { key: 'access', label: 'Access', m: 'sub' }, { key: 'checked', label: 'Last checked', type: 'rel' },
+              ], onRow: r => { location.hash = roleHref(r.id); } });
+            return;
+          }
+          if (!g.services.length) { host.innerHTML = String(MQ.empty(g.native ? 'Managed by Singularr' : 'No connected services', '', 'plug')); return; }
+          MQ.table(host, { id: 'int-' + id, rows: g.services, pageSize: 0, noun: 'integration', api: 'GET /api/v1/integrations', searchPlaceholder: 'Filter services',
+            columns: [
+              { key: 'name', label: 'Integration', always: true, render: i => html`<span class="st-int">${mono(i.typeLabel || i.type, i.group)}<span class="mq-cell-two"><a href="${roleHref(id)}&open=${encodeURIComponent(i.id)}">${i.name}</a><small>${MQ.join([i.typeLabel, i.version], ' · ')}</small></span></span>` },
+              { key: 'state', label: 'Status', m: 'side', render: i => html`<div class="mq-cell-two"><span data-state-of="${i.id}">${MQ.stateDot(i.state)}</span><small>${attention(i) ? i.detail : i.lastCheck ? ago(i.lastCheck) : ''}</small></div>` },
+              { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]) },
+              { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${i.lastSync ? ago(i.lastSync) : '—'}</span><small data-next-sync="${i.id}"></small></div>` },
+              { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
+              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${['test', 'sync'].map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
+            ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(g); } });
+        };
+        section.addEventListener('click', e => {
+          const button = e.target.closest('[data-run-check]');
+          if (button) {
+            const i = d.integrations.find(i => i.id === button.dataset.service);
+            if (i) runCheck(button, i, button.dataset.runCheck, section);
+          }
+        });
         openers.integration = openIntegration;
+        renderRole();
       };
       PANELS.integrations.place = 'top';
       async function integrationDetail(id) {
@@ -968,6 +1015,7 @@
           shownTab = tab; draw().then(() => scrollTo({ top: 0 }));
           return;
         }
+        if (tab === 'integrations') renderRole?.();
         openFromHash();
       };
       /* core.js raises mq:hash for every change of the address, a hashchange included: one listener, or this runs twice. */

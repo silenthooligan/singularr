@@ -85,8 +85,10 @@ pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
     let gate_rules = &state.requests.rules;
     let rows = requests_store::newest(pool, REQUEST_ROWS).await?;
     let accounts = requests_store::site_accounts(pool, SITE).await?;
-    let title_ids: Vec<i64> = rows.iter().filter_map(|r| r.facts.title_id).collect();
-    let cards = Cards::of_titles(pool, &title_ids).await?;
+    let mut title_ids: Vec<i64> = rows.iter().filter_map(|r| r.facts.title_id).collect();
+    title_ids.sort_unstable();
+    title_ids.dedup();
+    let cards = Cards::request_titles(pool, &title_ids).await?;
     let keys: Vec<_> = rows
         .iter()
         .filter_map(|r| r.facts.tmdb_id.map(|id| (r.facts.kind.clone(), id)))
@@ -94,15 +96,11 @@ pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
     let ratings = requests_store::face_ratings(pool, &keys).await?;
     // The downloads in motion of each requested title.
     let mut queue: HashMap<i64, Vec<(String, f64)>> = HashMap::new();
-    for d in downloads_store::all(pool).await? {
-        if let Some(t) = d.title_id
-            && (d.progress < 1.0 || d.queue_state.is_some() || d.stuck)
-        {
-            queue
-                .entry(t)
-                .or_default()
-                .push((format!("q-{}", d.hash.to_ascii_lowercase()), d.progress));
-        }
+    for (title, hash, progress) in downloads_store::request_queue(pool, &title_ids).await? {
+        queue
+            .entry(title)
+            .or_default()
+            .push((format!("q-{}", hash.to_ascii_lowercase()), progress));
     }
     // The season gate counts the requests for the same show, as the request service does.
     let inputs: Vec<RuleInput<'_>> = rows.iter().map(|r| rule_input(&r.facts)).collect();
@@ -189,11 +187,6 @@ pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
         people: people(&rows, &accounts, gate_rules),
         requests: out,
     })
-}
-
-/// Requests still waiting for a decision, newest first.
-pub fn waiting(page: &RequestsPage) -> impl Iterator<Item = &RequestItem> {
-    page.requests.iter().filter(|r| r.status == "requested")
 }
 
 #[cfg(test)]

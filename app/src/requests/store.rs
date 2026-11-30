@@ -255,6 +255,25 @@ pub async fn newest(pool: &PgPool, limit: i64) -> Result<Vec<RequestRow>, sqlx::
     qb.build_query_as::<RequestRow>().fetch_all(pool).await
 }
 
+#[derive(sqlx::FromRow)]
+pub struct WaitingOnHome {
+    pub id: String,
+    pub title: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Home shows pending ids and titles from the same bounded history as the full inbox.
+pub async fn waiting_on_home(pool: &PgPool, limit: i64) -> Result<Vec<WaitingOnHome>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT 'r-' || r.id AS id, coalesce(m.title, t.title, 'Unknown title') AS title, r.requested_at AS at
+         FROM (SELECT id, kind, tmdb_id, title_id, requested_at, request_status FROM requests
+               ORDER BY requested_at DESC, id DESC LIMIT $1) r
+         LEFT JOIN request_media m ON m.kind = r.kind AND m.tmdb_id = r.tmdb_id
+         LEFT JOIN titles t ON t.id = r.title_id
+         WHERE r.request_status = 'pending' ORDER BY r.requested_at DESC, r.id DESC",
+    ).bind(limit).fetch_all(pool).await
+}
+
 /// An account of a request site, by its display name.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct SiteAccount {
