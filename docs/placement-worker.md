@@ -21,7 +21,7 @@ The workspace approves a file and the placement worker installs it. This overlay
    SINGULARR_PLACEMENT_ROOTS_FILE=./roots.json
    ```
 
-   Set `SINGULARR_PLACEMENT_UID` and `SINGULARR_PLACEMENT_GID` to the library's file owner and group. The worker must be able to preserve file permissions and create `.singularr-recovery` inside the selected library. For additional libraries, explicitly add their bind mounts and configuration entries. Disks containing nested mounts may need a separately selected root on each filesystem.
+   Set `SINGULARR_PLACEMENT_UID` and `SINGULARR_PLACEMENT_GID` to the library's file owner and group. The overlay adds this group to the Singularr web service. Add the same group to external readers such as Radarr, Sonarr, and Plex. Files restored into a missing slot use the worker's owner and group with mode `0640`. Replacements retain the original file's permissions. The worker must be able to create `.singularr-recovery` inside the selected library. For additional libraries, explicitly add their bind mounts and configuration entries. Disks containing nested mounts may need a separately selected root on each filesystem.
 
 4. Run `docker compose -f docker-compose.yml -f compose.placement.yml config` and inspect the mounts. Then use the same files with `up -d`. Grant the processing import action on the intended manager. In the Radarr or Sonarr deployment, mount this library read-only at its existing path so the manager can rescan the placed title. Apply the same read-only mount to Tdarr nodes, Plex, and any other service with access to this directory. Check for a writable parent mount or a second path to the same files. The overlay controls Singularr's containers. Each external service has its own mount configuration.
 
@@ -29,11 +29,17 @@ The workspace approves a file and the placement worker installs it. This overlay
 
 ## Placement and recovery
 
-The worker compares whole-file SHA-256 digests and saves the original under `.singularr-recovery/<placement-id>/original`. It publishes the checked output only into an empty destination. Its durable record lets a repeated delivery resume the same placement. A later edition or an occupied destination requires review. The recovery journal and the published file need space on the library's filesystem. Retained originals can be large.
+The worker compares whole-file SHA-256 digests and saves the original under `.singularr-recovery/<placement-id>/original`. If a download shares the original through a hard link, the worker makes an independent recovery copy before moving the library file. Allow space for a full original on filesystems without copy-on-write cloning. The worker publishes the checked output only into an empty destination. Its durable record lets a repeated delivery resume the same placement. A later edition or an occupied destination requires review. The recovery journal and the published file need space on the library's filesystem. Retained originals can be large.
+
+Staging measures the playable video packets in the approved file. Before placement, Singularr measures the output the same way. It keeps the output for review when the picture falls short, even if its audio plays to the end.
+
+Sonarr must still map the file to the same episodes at placement and confirmation. Multi-episode files within a season are supported. The controller flags files that span seasons during planning.
 
 A rescan and a verified movie or episode file are required to finish hand-back. Keep the recovery directory intact while investigating a pending run. A disconnected worker, unsupported filesystem operation or interrupted transfer leaves evidence for reconciliation.
 
 ## Upgrading existing flows
+
+Each conversion flow needs a Verify step. If an installed flow has none, add a Verify step after the steps that make the media, choose its checks, and apply the flow before starting a new plan.
 
 Finish or inspect any previously submitted processing runs before switching writers. Mount the library read-only in the processing nodes too. Keep the queue and transcode cache writable. Reapply each flow that previously wrote in place or exported to a folder. The updated processing graph ends at Result. Singularr checks the resulting media, asks the placement worker to install it, and requests a scan of the affected movie or series.
 

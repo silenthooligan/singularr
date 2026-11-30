@@ -1,12 +1,12 @@
 use super::{Content, Destination, Placement, Receipt, WriterRoots};
 use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, RenameFlags, flock, linkat, mkdirat, open, openat,
-    renameat_with, unlinkat,
+    renameat, renameat_with, unlinkat,
 };
 use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Error, Read, Write};
+use std::io::{self, Error, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
@@ -58,6 +58,18 @@ fn remove_partial(parent: &File, name: &str) -> io::Result<()> {
     }
 }
 
+fn clone_or_copy(mut source: &File, mut output: &File) -> io::Result<()> {
+    match rustix::fs::ioctl_ficlone(output, source) {
+        Ok(()) => Ok(()),
+        Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOTTY | Errno::INVAL | Errno::NOSYS) => {
+            source.rewind()?;
+            io::copy(&mut source, &mut output)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn publish_record(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
     remove_partial(dir, "record.tmp")?;
     let mut file = create(dir, "record.tmp")?;
@@ -99,12 +111,17 @@ fn locate<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<Locati
 
 /// Publish a private processing input from the exact approved library bytes. The encoder can
 /// open this path independently of later library renames or edits.
-pub fn stage_input(root: &Path, path: &Path, source: &Path, expected: &Content) -> io::Result<()> {
+pub fn stage_input(
+    root: &Path,
+    path: &Path,
+    source: &Path,
+    expected: &Content,
+) -> io::Result<File> {
     let dest = locate(&[root.to_path_buf()], path)?;
     flock(&dest.parent, FlockOperation::LockExclusive)?;
     if let Some(file) = present(&dest.parent, dest.name)? {
         return if Content::read(&file)? == *expected {
-            Ok(())
+            Ok(file)
         } else {
             Err(Error::other(
                 "processing input differs from the approved source",
@@ -113,22 +130,17 @@ pub fn stage_input(root: &Path, path: &Path, source: &Path, expected: &Content) 
     }
     let temp = ".singularr-input.partial";
     remove_partial(&dest.parent, temp)?;
-    let result = (|| -> io::Result<()> {
-        let mut input: File = open(source, READ, Mode::empty())?.into();
+    let result = (|| -> io::Result<File> {
+        let input: File = open(source, READ, Mode::empty())?.into();
         if !input.metadata()?.is_file() {
             return Err(Error::other("processing source must be a regular file"));
         }
-        let mut output = create(&dest.parent, temp)?;
-        match rustix::fs::ioctl_ficlone(&output, &input) {
-            Ok(()) => (),
-            Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOTTY | Errno::INVAL | Errno::NOSYS) => {
-                io::copy(&mut input, &mut output)?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+        let output = create(&dest.parent, temp)?;
+        clone_or_copy(&input, &output)?;
         rustix::fs::fchmod(&output, Mode::from_raw_mode(0o440))?;
         output.sync_all()?;
-        if Content::read(&regular(&dest.parent, temp.as_ref())?)? != *expected {
+        let verified = regular(&dest.parent, temp.as_ref())?;
+        if Content::read(&verified)? != *expected {
             return Err(Error::other(
                 "source changed while staging the processing input",
             ));
@@ -140,7 +152,8 @@ pub fn stage_input(root: &Path, path: &Path, source: &Path, expected: &Content) 
             dest.name,
             RenameFlags::NOREPLACE,
         )?;
-        dest.parent.sync_all()
+        dest.parent.sync_all()?;
+        Ok(verified)
     })();
     if result.is_err() {
         remove_partial(&dest.parent, temp)?;
@@ -225,18 +238,86 @@ fn ensure_staged(
     remove_partial(job, "output.tmp")?;
     let source = locate(&roots.staging, path)?;
     let mut input = regular(&source.parent, source.name)?;
-    let mut candidate = create(job, "output.tmp")?;
-    io::copy(&mut input, &mut candidate)?;
-    candidate.sync_all()?;
-    let checked = regular(job, "output.tmp".as_ref())?;
-    if &Content::read(&checked)? != output {
-        return Err(Error::other(
-            "staged output differs from the approved media",
-        ));
+    let staged = (|| {
+        let mut candidate = create(job, "output.tmp")?;
+        io::copy(&mut input, &mut candidate)?;
+        candidate.sync_all()?;
+        let checked = regular(job, "output.tmp".as_ref())?;
+        if &Content::read(&checked)? != output {
+            return Err(Error::other(
+                "staged output differs from the approved media",
+            ));
+        }
+        renameat_with(job, "output.tmp", job, "ready", RenameFlags::NOREPLACE)?;
+        job.sync_all()?;
+        Ok(checked)
+    })();
+    if staged.is_err() {
+        remove_partial(job, "output.tmp")?;
+        job.sync_all()?;
     }
-    renameat_with(job, "output.tmp", job, "ready", RenameFlags::NOREPLACE)?;
-    job.sync_all()?;
-    Ok(checked)
+    staged
+}
+
+// A download can share the old library inode. Keep an independent verified snapshot on the
+// source volume before displacement, so activity at that other name cannot edit the backup.
+fn snapshot_original(backup: &File, source: &File, expected: &Content) -> io::Result<()> {
+    if let Some(snapshot) = present(backup, "original.snapshot".as_ref())? {
+        return if Content::read(&snapshot)? == *expected {
+            Ok(())
+        } else {
+            Err(Error::other("retained original snapshot changed"))
+        };
+    }
+    remove_partial(backup, "original.tmp")?;
+    let result = (|| -> io::Result<()> {
+        let copy = create(backup, "original.tmp")?;
+        clone_or_copy(source, &copy)?;
+        let checked = regular(backup, "original.tmp".as_ref())?;
+        if Content::read(&checked)? != *expected {
+            return Err(Error::other(
+                "original changed while making its recovery copy",
+            ));
+        }
+        let metadata = source.metadata()?;
+        copy.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(metadata.accessed()?)
+                .set_modified(metadata.modified()?),
+        )?;
+        preserve_access(source, &copy)?;
+        renameat_with(
+            backup,
+            "original.tmp",
+            backup,
+            "original.snapshot",
+            RenameFlags::NOREPLACE,
+        )?;
+        backup.sync_all()
+    })();
+    if result.is_err() {
+        remove_partial(backup, "original.tmp")?;
+        backup.sync_all()?;
+    }
+    result
+}
+
+fn commit_snapshot(backup: &File, expected: &Content) -> io::Result<()> {
+    let original = regular(backup, "original".as_ref())?;
+    if original.metadata()?.nlink() > 1 || present(backup, "original.snapshot".as_ref())?.is_some()
+    {
+        if Content::read(&original)? != *expected {
+            return Err(Error::other(
+                "retained original differs from the approved file",
+            ));
+        }
+        snapshot_original(backup, &original, expected)?;
+        // Both entries are private and verified. Only the journal's reference to the shared
+        // inode is retired, and the independent approved bytes stay under the recovery name.
+        renameat(backup, "original.snapshot", backup, "original")?;
+        backup.sync_all()?;
+    }
+    Ok(())
 }
 
 // A private receipt binds the verified data to the exact inodes and metadata at publication.
@@ -284,9 +365,18 @@ fn stamps(
 fn record_placement(
     roots: &WriterRoots,
     job: &File,
+    backup: &File,
     dest: &Location<'_>,
     request: &Placement,
 ) -> io::Result<()> {
+    // Recovery may have found the link after a crash before this directory was synced.
+    dest.parent.sync_all()?;
+    // Keep the actual displaced inode available for rollback until publication succeeds.
+    if let Some(expected) = &request.expected
+        && request.mode != Destination::CopyToFolder
+    {
+        commit_snapshot(backup, expected)?;
+    }
     publish_record(job, "placed", &stamps(roots, job, dest, request)?)
 }
 
@@ -401,7 +491,15 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
                 return self::receipt(roots, request)?
                     .ok_or_else(|| Error::other("missing placement receipt"));
             }
-            record_placement(roots, &job, &dest, request)?;
+            if let Some(expected) = &request.expected
+                && request.mode != Destination::CopyToFolder
+                && Content::read(&regular(&backup, "original".as_ref())?)? != *expected
+            {
+                return Err(Error::other(
+                    "retained original differs from the approved file",
+                ));
+            }
+            record_placement(roots, &job, &backup, &dest, request)?;
             return Ok(receipt);
         }
         if finished || !same_name {
@@ -430,6 +528,9 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
                 ));
             }
             preserve_access(&old, &ready)?;
+            if old.metadata()?.nlink() > 1 {
+                snapshot_original(&backup, &old, expected)?;
+            }
             // Refuse unsupported no-replace operations before modifying other directory entries.
             renameat_with(
                 &original.parent,
@@ -459,7 +560,10 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
         {
             return Err(Error::other("recovery requires an empty library slot"));
         }
-        rustix::fs::fchmod(&ready, Mode::from_raw_mode(0o660))?;
+        // Empty-slot recovery has no original from which to inherit access. The configured
+        // worker group is also the selected library's reader group.
+        rustix::fs::fchown(&ready, None, Some(rustix::process::getegid()))?;
+        rustix::fs::fchmod(&ready, Mode::from_raw_mode(0o640))?;
         ready.sync_all()?;
     }
     // For a renamed edition, recheck the old name as well. Retain the original on any conflict.
@@ -477,8 +581,7 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
         }
         return Err(e.into());
     }
-    dest.parent.sync_all()?;
-    record_placement(roots, &job, &dest, request)?;
+    record_placement(roots, &job, &backup, &dest, request)?;
     Ok(receipt)
 }
 
@@ -498,12 +601,18 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
             };
             let result = (|| -> io::Result<()> {
                 let job = child(&journal, &name)?;
+                flock(&job, FlockOperation::NonBlockingLockExclusive)?;
                 if present(&job, "placed".as_ref())?.is_some() {
                     return Ok(());
                 }
                 let Some(intent) = present(&job, "intent.json".as_ref())? else {
                     return Ok(());
                 };
+                // An abandoned private temporary can also outlive its selected title folder.
+                if present(&job, "output.tmp".as_ref())?.is_some() {
+                    remove_partial(&job, "output.tmp")?;
+                    job.sync_all()?;
+                }
                 let request: Placement = serde_json::from_reader(intent.take(32_769))?;
                 let dest = locate(&roots.libraries, &request.destination)?;
                 if request.id != id || !same_file(&root, &dest.root)? {
@@ -520,12 +629,19 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
                     false
                 } else {
                     match backup_dir(roots, &request, false) {
-                        Ok(backup) => present(&backup, "original".as_ref())?.is_some(),
+                        Ok(backup) => {
+                            if present(&backup, "original.tmp".as_ref())?.is_some() {
+                                remove_partial(&backup, "original.tmp")?;
+                                backup.sync_all()?;
+                            }
+                            present(&backup, "original".as_ref())?.is_some()
+                        }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
                         Err(e) => return Err(e),
                     }
                 };
                 if published || displaced {
+                    drop(job);
                     place(roots, &request)?;
                 }
                 Ok(())

@@ -790,23 +790,17 @@ impl ControllerActs {
                         let stored = store::papers(&self.pool, run)
                             .await
                             .map_err(|e| no(&e.to_string(), "error"))?;
-                        let unsafe_plan = stored.is_some_and(|p| {
-                            p.plan
+                        if let Some(papers) = stored {
+                            let plan = papers
+                                .plan
                                 .and_then(|v| {
                                     serde_json::from_value::<singularr_core::flow::run::Plan>(v)
                                         .ok()
                                 })
-                                .is_none_or(|p| {
-                                    p.steps
-                                        .iter()
-                                        .any(|s| s.kind == singularr_core::flow::StepKind::Place)
-                                })
-                        });
-                        if unsafe_plan {
-                            return Err(no(
-                                "Reapply the flow and start a new plan with guarded placement.",
-                                OUTSIDE,
-                            ));
+                                .ok_or_else(|| no("The run has no readable plan", OUTSIDE))?;
+                            if let Some(reason) = super::runs::placement_plan_issue(&plan) {
+                                return Err(no(reason, OUTSIDE));
+                            }
                         }
                     }
                     // A record of the path would answer for this enqueue: it is removed first.

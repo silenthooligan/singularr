@@ -206,7 +206,16 @@ impl FakeArr {
                 }
             }
             (Method::Get, "/api/v3/episode") => {
-                ok(Value::Array(self.episodes.lock().unwrap().clone()).to_string())
+                let season = id_of("seasonNumber");
+                let episodes = self
+                    .episodes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| season.is_none_or(|s| e["seasonNumber"].as_i64() == Some(s)))
+                    .cloned()
+                    .collect();
+                ok(Value::Array(episodes).to_string())
             }
             (Method::Get, "/api/v3/qualityprofile") => {
                 ok(json!([{"id": 1, "name": "HD-1080p"}, {"id": 8, "name": "UHD-4K"}]).to_string())
@@ -500,6 +509,10 @@ impl Drop for Place {
 
 /// A second of picture and sound under the library's name, made with ffmpeg's test sources.
 fn make_movie(path: &str) -> bool {
+    make_movie_with_picture(path, "testsrc2=size=320x240:rate=25:duration=1")
+}
+
+fn make_movie_with_picture(path: &str, picture: &str) -> bool {
     if !Path::new(FFMPEG).is_file() || !Path::new(FFPROBE).is_file() {
         assert!(
             std::env::var("SINGULARR_TEST_MEDIA").as_deref() != Ok("required"),
@@ -518,7 +531,7 @@ fn make_movie(path: &str) -> bool {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=320x240:rate=25:duration=1",
+            picture,
             "-f",
             "lavfi",
             "-i",
@@ -1596,6 +1609,64 @@ async fn the_worker_s_options_are_the_flows_in_force_with_their_verdicts() {
     t.drop_db().await;
 }
 
+#[tokio::test]
+async fn an_installed_flow_without_verify_stops_before_encoding() {
+    let Some(t) = TestDb::new("controller_missing_verify").await else {
+        return;
+    };
+    let place = Place::new("missing-verify");
+    assert!(make_movie(&place.source()));
+    write_flows(&place);
+    let flow = FLOW.replace("[[step]]\nkind = \"verify\"\nhealth = \"quick\"\n", "");
+    std::fs::write(place.top.join("flows/convert-hevc.toml"), flow).unwrap();
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let app = routes::router(st);
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    let opts = format!(
+        "/api/v1/processing/options?title=movie-603&file={}&service=tdarr",
+        singularr::core::outbound::encode_component(NAME)
+    );
+    let (_, options) = call(&app, "GET", &opts, None).await;
+    let option = &options["options"][0];
+    assert_eq!(option["wouldSend"], false);
+    assert_eq!(option["reason"], "flow_needs_update");
+    let why = option["why"].as_str().unwrap();
+    assert!(why.contains("Add a Verify step"));
+    let mut ask = json!({"title":"movie-603","file":NAME,"flow":"convert-hevc"});
+    let (_, plan) = call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+    assert_eq!(plan["canRun"], false);
+    assert_eq!(plan["why"], why);
+    ask["service"] = json!("tdarr");
+    let (status, _) = call(&app, "POST", "/api/v1/processing/runs", Some(ask)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE controller")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    acts.stop().await;
+    t.drop_db().await;
+}
+
 // The hand-back (part P5) --------------------------------------------------------------------
 
 /// The engines over the fake transport alone, for a test that needs no database.
@@ -2012,7 +2083,7 @@ async fn inserted_run(
         candidates: Vec::new(),
     });
     let mut plan_value = serde_json::to_value(&plan).unwrap();
-    plan_value["frame"] = json!({"manager": frame, "source_seconds": 1.0, "steps_hash": "h"});
+    plan_value["frame"] = json!({"manager": frame, "source_video_seconds": 1.0, "steps_hash": "h"});
     let source = place.source();
     plan_value["frame"]["source_content"] = serde_json::to_value(
         singularr_platform::placement::Content::read(&std::fs::File::open(&source).unwrap())
@@ -2473,7 +2544,7 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             .unwrap();
         }
         // Before 0.2.2 the plan did not persist a full digest or source duration.
-        sqlx::query("UPDATE processing_runs SET plan = plan #- '{frame,source_seconds}' #- '{frame,source_content}' WHERE id = $1")
+        sqlx::query("UPDATE processing_runs SET plan = plan #- '{frame,source_video_seconds}' #- '{frame,source_content}' WHERE id = $1")
             .bind(&id).execute(&st.pool).await.unwrap();
         let bytes = std::fs::read(&output).unwrap();
         let mut request = json!({"run":id,"title":MOVIE,"size":bytes.len(),
@@ -2550,8 +2621,55 @@ async fn an_unverified_output_stays_in_recovery() {
         .unwrap();
     let run = store::one(&st.pool, &id).await.unwrap().unwrap();
     assert_eq!(run.state, "failed");
-    assert_eq!(run.detail.as_deref(), Some("Output could not be probed"));
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("Output video could not be measured")
+    );
     assert_eq!(std::fs::metadata(output).unwrap().len(), size as u64);
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
+/// The audio and container last one second, but the picture only lasts 400 ms.
+#[tokio::test]
+async fn full_length_audio_cannot_qualify_a_short_picture() {
+    let Some(t) = TestDb::new("short_picture").await else {
+        return;
+    };
+    let place = Place::new("short-picture");
+    write_flows(&place);
+    std::fs::write(place.source(), vec![5u8; 4096]).unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
+    let deps = deps_of(&st, &place);
+    let source = place.source();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&source, 4096)]);
+    let frame = json!({"integration": "radarr", "type":"radarr", "movie": MOVIE, "file":456});
+    let (id, _, output) =
+        inserted_run(&st, &place, "000000fa", NAMED, frame, None, None, None).await;
+    assert!(make_movie_with_picture(
+        &output,
+        "testsrc2=size=320x240:rate=25:duration=0.4"
+    ));
+    let size = std::fs::metadata(&output).unwrap().len() as i64;
+    sqlx::query("UPDATE processing_runs SET result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)), output_size = $2 WHERE id = $1")
+        .bind(&id).bind(size).execute(&st.pool).await.unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "failed");
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("Output running time differs from the source")
+    );
+    assert_eq!(std::fs::metadata(output).unwrap().len(), size as u64);
+    assert_eq!(std::fs::read(&source).unwrap(), vec![5u8; 4096]);
+    assert!(run.act_id.is_none());
     assert!(fake.arr.posts.lock().unwrap().is_empty());
     t.drop_db().await;
 }
@@ -2656,7 +2774,20 @@ async fn episodes_are_imported_with_sonarr_s_ids_and_retried_after_nothing_was_i
         "sent"
     );
     fake.arr.finish_scan(&scan);
+    let file_id = fake.arr.episodes.lock().unwrap()[0]["episodeFileId"].clone();
+    fake.arr
+        .episodes
+        .lock()
+        .unwrap()
+        .push(json!({"id":1800,"seriesId":SERIES,
+        "seasonNumber":3,"episodeNumber":1,"episodeFileId":file_id}));
     st.outbox().confirm(scan.id, 1, 2).await.unwrap();
+    assert_eq!(
+        outbox::act(&st.pool, scan.id).await.unwrap().unwrap().state,
+        "sent"
+    );
+    fake.arr.episodes.lock().unwrap().pop();
+    st.outbox().confirm(scan.id, 1, 3).await.unwrap();
     wait_for(&st.pool, &id, "imported").await;
     assert!(fake.paths("scan").is_empty(), "no new encode");
     acts.stop().await;
@@ -3022,6 +3153,33 @@ async fn an_episode_file_s_episodes_are_the_ones_sonarr_maps_it_to() {
     assert_eq!(manager["season"], json!(2));
     let name = plan["plan"]["output"]["name"].as_str().unwrap();
     assert!(name.starts_with("Show (2020) - S02E01-E02"), "{name}");
+    fake.arr
+        .episodes
+        .lock()
+        .unwrap()
+        .push(json!({"id":1800,"seriesId":SERIES,
+        "seasonNumber":3,"episodeNumber":1,"episodeFileId":501}));
+    let engine = st.engines.arr("sonarr").unwrap();
+    let changed = singularr::processing::handback::identity(
+        engine,
+        &json!({"manager":manager}),
+        &json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        changed.verdict,
+        singularr::processing::handback::ANOTHER_FILE
+    );
+    let (_, cross_season) = call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+    assert_eq!(cross_season["canRun"], false);
+    assert!(
+        cross_season["why"]
+            .as_str()
+            .unwrap()
+            .contains("multiple seasons")
+    );
     // Sonarr maps the file to no episode: no run.
     for e in fake.arr.episodes.lock().unwrap().iter_mut() {
         e["episodeFileId"] = json!(502);
@@ -3315,6 +3473,50 @@ async fn a_cancel_once_the_import_went_through_closes_the_run_imported_with_the_
         fake.arr.posts.lock().unwrap().len(),
         3,
         "one import for each run that went through"
+    );
+
+    // A queued catalog rescan must finish even when cancellation arrives after placement.
+    reset();
+    let frame = json!({"integration":"radarr","type":"radarr","movie":MOVIE,"file":456});
+    let (fourth, _, _) = inserted_run(
+        &st,
+        &place,
+        "00000010",
+        NAMED,
+        frame,
+        name,
+        Some("SHH"),
+        None,
+    )
+    .await;
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let writer = run_of(fourth.clone()).await.act_id.unwrap();
+    outbox.send(writer).await.unwrap();
+    outbox.confirm(writer, 1, 1).await.unwrap();
+    handback::pass(&deps, "tdarr").await.unwrap();
+    let scan_id = run_of(fourth.clone()).await.act_id.unwrap();
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/acts/{scan_id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let asked = cancel_run(&app, &fourth).await;
+    assert_eq!(asked["state"], "handing_back");
+    assert_eq!(asked["detail"], CANCEL_NOTE);
+    assert_eq!(act_state(scan_id).await, "pending");
+    outbox.send(scan_id).await.unwrap();
+    let scan = wait_act(&st.pool, scan_id, "sent").await;
+    fake.arr.finish_scan(&scan);
+    outbox.confirm(scan_id, 1, 1).await.unwrap();
+    assert_eq!(
+        wait_for(&st.pool, &fourth, "imported")
+            .await
+            .detail
+            .as_deref(),
+        Some(CANCEL_NOTE)
     );
     t.drop_db().await;
 }

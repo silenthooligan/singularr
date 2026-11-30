@@ -377,6 +377,11 @@ async fn acts_cancel(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
     let act = settled_by(&state, &caller, id).await?;
+    if act.request["phase"] == "rescan"
+        && let Some(problem) = controller_import_evidence(&act)
+    {
+        return Ok(problem);
+    }
     match state.outbox().cancel(id, &caller.actor()).await? {
         Some(cancelled) => Ok(Json(ActView::of(&cancelled)).into_response()),
         None => Ok(not_now(&act, "Not pending")),

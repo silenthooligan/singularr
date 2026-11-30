@@ -166,7 +166,6 @@ struct Planned {
     source_path: String,
     source_size: i64,
     planned_print: Option<String>,
-    source_seconds: Option<f64>,
     title_id: i64,
     season: Option<i32>,
     episode: Option<i32>,
@@ -462,6 +461,8 @@ fn value_words(value: &str) -> String {
 
 /// Why a flow does not take a file, in a few words, with the problem a start answers then.
 const CONNECT_WRITER: &str = "Connect the library placement worker and set SINGULARR_PLACEMENT_SOCKET before starting a conversion.";
+const CROSS_SEASON_FILE: &str =
+    "This file spans multiple seasons. Review its episode mapping in Sonarr.";
 
 type Misfit = (String, StatusCode, &'static str);
 
@@ -505,11 +506,14 @@ fn misfit(plan: &Plan, manager: Option<&str>) -> Option<Misfit> {
 /// words: its version not recorded, the worker not holding its steps, no queue root for the file
 /// that the worker holds, the file not readable here.
 fn unready(
+    plan: &Plan,
     version: Option<i32>,
     standing: &Standing,
     probed: bool,
 ) -> Option<(&'static str, &'static str)> {
-    if version.is_none() {
+    if let Some(reason) = runs::placement_plan_issue(plan) {
+        Some(("flow_needs_update", reason))
+    } else if version.is_none() {
         Some(("not_recorded", NOT_RECORDED))
     } else if !standing.applied {
         Some(("not_applied", NEEDS_APPLY))
@@ -556,25 +560,20 @@ async fn planned(
     if manager_type.as_deref() == Some("sonarr")
         && let Some(engine) = &manager_engine
     {
-        episode_map = Some(
-            match engine
-                .episodes(copy.engine_title_id, copy.season_number)
-                .await
-            {
-                Ok(all) => {
-                    let mut held: Vec<_> = all
-                        .into_iter()
-                        .filter(|e| e.file_id == Some(copy.engine_file_id))
-                        .collect();
-                    held.sort_by_key(|e| (e.season, e.number));
-                    Ok(held)
-                }
-                Err(e) => {
-                    tracing::warn!(path = %path, error = %e, "a file's episodes were not read from Sonarr");
-                    Err(e.to_string())
-                }
-            },
-        );
+        episode_map = Some(match engine.episodes(copy.engine_title_id, None).await {
+            Ok(all) => {
+                let mut held: Vec<_> = all
+                    .into_iter()
+                    .filter(|e| e.file_id == Some(copy.engine_file_id))
+                    .collect();
+                held.sort_by_key(|e| (e.season, e.number));
+                Ok(held)
+            }
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "a file's episodes were not read from Sonarr");
+                Err(e.to_string())
+            }
+        });
     }
     let mapped: &[crate::engines::ManagerEpisode] = match &episode_map {
         Some(Ok(held)) => held,
@@ -700,7 +699,7 @@ async fn planned(
             )
         } else if let Some((words, status, code)) = manager_misfit {
             (Some(words), Some((status, code)))
-        } else if let Some((_, words)) = unready(in_force.version, &standing, probed) {
+        } else if let Some((_, words)) = unready(&plan, in_force.version, &standing, probed) {
             (Some(words.to_string()), Some(conflict))
         } else if naming_failed || episodes_unread {
             (
@@ -712,6 +711,8 @@ async fn planned(
                 Some(format!("No episodes in {manager_word}")),
                 Some(conflict),
             )
+        } else if mapped.iter().any(|e| Some(e.season) != season) {
+            (Some(CROSS_SEASON_FILE.into()), Some(conflict))
         } else if let Some((words, status, code)) = misfit(&plan, None) {
             (Some(words), Some((status, code)))
         } else if state.engines.placement_socket.is_none() {
@@ -776,7 +777,6 @@ async fn planned(
         source_path: path.clone(),
         source_size: copy.size_bytes,
         planned_print: read.planned_print,
-        source_seconds: read.probe.as_ref().and_then(|p| p.format.seconds()),
         title_id: copy.title_id,
         season,
         episode: episode_numbers.first().copied(),
@@ -837,7 +837,7 @@ pub(super) async fn options(
         // run that would stop at staged is none: Tdarr's `enqueue` is the act that starts it.
         let blocked: Option<(&str, String)> = if held.is_some() {
             Some(("already_staged", OPEN_RUN.to_string()))
-        } else if let Some((code, words)) = unready(f.version, &at, probed) {
+        } else if let Some((code, words)) = unready(&plan, f.version, &at, probed) {
             Some((code, words.to_string()))
         } else if !enqueue {
             Some(("read_only", needs_access(&name)))
@@ -1191,7 +1191,6 @@ pub(super) async fn start(
             source_path: &p.source_path,
             source_size: p.source_size,
             planned_print: p.planned_print.as_deref(),
-            source_seconds: p.source_seconds,
             root,
             title_id: Some(p.title_id),
             season: p.season,
