@@ -59,7 +59,7 @@ fn sorting(raw: Option<&str>, kind: &str) -> AppResult<(String, bool)> {
     };
     // These identifiers and expressions are selected exclusively from literals above.
     Ok((
-        format!("CASE WHEN i.kind='{kind}' THEN {expr} END {direction} NULLS LAST"),
+        format!("{expr} {direction} NULLS LAST"),
         matches!(column, "what" | "progress"),
     ))
 }
@@ -98,7 +98,8 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
     let (movies, _) = sorting(q.movie_sort.as_deref(), "movie")?;
     let (shows, seasons) = sorting(q.show_sort.as_deref(), "show")?;
     let sql = include_str!("../../requests/inbox.sql")
-        .replace("/*SORT*/", &format!("{movies}, {shows}"))
+        .replace("/*MOVIE_SORT*/", &movies)
+        .replace("/*SHOW_SORT*/", &shows)
         .replace("/*SEASON_SORT*/", if seasons { "true" } else { "false" });
     let mut stuck = Vec::new();
     let mut importing = Vec::new();
