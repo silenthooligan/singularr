@@ -443,13 +443,22 @@ impl Place {
             .unwrap()
             .as_nanos();
         let top = std::env::temp_dir().join(format!("singularr-runs-{test}-{nanos:x}"));
-        for d in ["media/movies/Film (2001)", "media/hush/queue", "flows"] {
+        for d in [
+            "media/movies/Film (2001)",
+            "media/shows",
+            "media/hush/queue",
+            "flows",
+        ] {
             std::fs::create_dir_all(top.join(d)).unwrap();
         }
         let ipc = top.join("ipc");
         std::fs::create_dir(&ipc).unwrap();
         let roots = top.join("roots.json");
-        std::fs::write(&roots, json!({"libraries":[top.join("media/movies")], "staging":[top.join("media/hush/queue")]}).to_string()).unwrap();
+        let selected = json!({
+            "libraries": [top.join("media/movies"), top.join("media/shows")],
+            "staging": [top.join("media/hush/queue")],
+        });
+        std::fs::write(&roots, selected.to_string()).unwrap();
         let socket = ipc.join("writer.sock");
         let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_singularrd"))
             .arg("placement-worker")
