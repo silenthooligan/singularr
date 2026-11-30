@@ -301,6 +301,25 @@ async fn settled_by(state: &AppState, caller: &Caller, id: i64) -> AppResult<Act
     Ok(act)
 }
 
+/// A hand-back can release the controller's recovery copy. Only the manager's observed
+/// file can settle this attempt, including when a delivery acknowledgement was lost.
+fn controller_import_evidence(act: &Act) -> Option<Response> {
+    if act.kind == crate::processing::handback::KIND
+        && act.action == crate::engines::arr::IMPORT_FILE
+        && act.request["run"].is_string()
+    {
+        let mut problem = Problem::new(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "File verification required",
+        );
+        problem.detail = Some("Open the processing run to check the manager's file. The recovery copy is retained while the outcome is unknown.".into());
+        Some(problem.with_act(act.id).into_response())
+    } else {
+        None
+    }
+}
+
 /// An act that is not in the state a hand on it needs.
 fn not_now(act: &Act, title: &str) -> Response {
     let mut p = Problem::new(StatusCode::CONFLICT, "singularr.conflict", title);
@@ -364,6 +383,11 @@ async fn acts_cancel(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
     let act = settled_by(&state, &caller, id).await?;
+    if act.request["phase"] == "rescan"
+        && let Some(problem) = controller_import_evidence(&act)
+    {
+        return Ok(problem);
+    }
     match state.outbox().cancel(id, &caller.actor()).await? {
         Some(cancelled) => Ok(Json(ActView::of(&cancelled)).into_response()),
         None => Ok(not_now(&act, "Not pending")),
@@ -385,6 +409,9 @@ async fn acts_done(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
     let act = settled_by(&state, &caller, id).await?;
+    if let Some(problem) = controller_import_evidence(&act) {
+        return Ok(problem);
+    }
     if crate::acquire::acts::is_episode_import(&act) {
         let mut problem = Problem::new(
             StatusCode::CONFLICT,
@@ -435,6 +462,9 @@ async fn acts_not_sent(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
     let act = settled_by(&state, &caller, id).await?;
+    if let Some(problem) = controller_import_evidence(&act) {
+        return Ok(problem);
+    }
     match state.outbox().not_sent(id, &caller.actor()).await? {
         Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
         None => {

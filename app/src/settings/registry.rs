@@ -1149,6 +1149,15 @@ pub static SECTIONS: &[Section] = &[
                     .read(|c| opt(&c.flows_path))
                     .restart(),
                     Field::new(
+                        "system.placementSocket",
+                        "Library placement worker",
+                        Kind::Path,
+                        "Local socket for the worker that writes approved library files",
+                    )
+                    .env(&["SINGULARR_PLACEMENT_SOCKET"])
+                    .read(|c| opt(&c.placement_socket))
+                    .restart(),
+                    Field::new(
                         "system.flowsSource",
                         "Flows source",
                         Kind::Select(FLOW_SOURCES),

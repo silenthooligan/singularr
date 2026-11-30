@@ -20,6 +20,14 @@ change settings or behavior.
 - Webhook retries retain their delivery identifier. A late acknowledgement cannot overwrite a newer attempt.
 - Tautulli playback history uses a standalone connector crate. A malformed entry on a full page no longer hides older plays.
 
+## 0.2.2 (beta)
+
+- A dedicated placement worker can install verified processing output in selected libraries. The web service reads the library, the worker retains the original, and Radarr or Sonarr rescans the affected title. Existing conversion flows require the [worker setup and flow upgrade](https://github.com/silenthooligan/singularr/blob/v0.2.2/docs/placement-worker.md).
+- Processing checks the approved source before staging and compares the primary video packets in the approved source and output before replacement. Audio and cover art cannot extend picture coverage. A separate profile change updates the Radarr quality profile in the current folder.
+- Requests to unrecognized API routes now share one HTTP metrics label.
+- Maintenance releases publish their versioned images while preserving newer release channels.
+
+
 ## 0.2.1 (beta)
 
 - Search from the movie, show, season, episode or file you are viewing. Choose an automatic manager search or compare releases for that selection.

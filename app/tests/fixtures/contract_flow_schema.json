@@ -9,11 +9,6 @@
    "kind": "result",
    "label": "Result",
    "when": "Every flow"
-  },
-  {
-   "kind": "place",
-   "label": "Place",
-   "when": "Output in place or to a folder"
   }
  ],
  "applies": [

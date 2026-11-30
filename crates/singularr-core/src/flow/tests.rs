@@ -858,10 +858,10 @@ fn the_steps_hash_names_the_order_and_kinds_of_the_steps() {
     };
     v.health = None;
     assert_eq!(thorough.steps_hash(), flow.steps_hash());
-    // The node placing the output is a node of the graph: another hash, the same for either place.
+    // All destinations use the same processing graph ending at Result.
     let mut in_place = flow.clone();
     in_place.output.to = To::InPlace;
-    assert_eq!(in_place.steps_hash(), "9ec9ca6f");
+    assert_eq!(in_place.steps_hash(), flow.steps_hash());
     let mut to_folder = flow.clone();
     to_folder.output.to = To::Folder;
     assert_eq!(to_folder.steps_hash(), in_place.steps_hash());
@@ -901,22 +901,11 @@ fn a_run_joins_video_and_audio_after_the_last_step_that_makes_either() {
     let mut video_only = flow.clone();
     video_only.steps.remove(1);
     assert_eq!(kinds(&video_only), "video,subtitles,verify,result");
-    // An output the node places, in the file's place or in a folder: `place` after the result,
-    // counted with the rest. One the manager imports has none.
-    assert!(!flow.places());
     for to in [To::InPlace, To::Folder] {
         let mut placed = flow.clone();
         placed.output.to = to;
-        assert!(placed.places());
-        assert_eq!(
-            kinds(&placed),
-            "video,audio,subtitles,join,verify,result,place"
-        );
-        let steps = placed.run_steps();
-        assert_eq!(
-            (steps[6].kind, steps[6].index, steps[6].step),
-            (StepKind::Place, 6, None)
-        );
+        assert_eq!(kinds(&placed), "video,audio,subtitles,join,verify,result");
+        assert_eq!(placed.steps_hash(), flow.steps_hash());
     }
 }
 
@@ -1321,31 +1310,12 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
         nodes[6]["inputsDB"]["cliArguments"],
         "step 5 --file \"{{{args.originalLibraryFile._id}}}\""
     );
-    // An output the node places: a Place node after Result, its step counted with the rest, in
-    // the same form. One the manager imports ends at Result.
     let mut placed = flow.clone();
     placed.output.to = To::InPlace;
     let out = compile::compile(&placed, &target).unwrap();
-    let placed_nodes = out.flow["flowPlugins"].as_array().unwrap();
-    assert_eq!(placed_nodes.len(), nodes.len() + 1);
-    let place = &placed_nodes[7];
-    assert_eq!(
-        (&place["id"], &place["name"], &place["pluginName"]),
-        (&json!("step-6-place"), &json!("Place"), &json!("runCli"))
-    );
-    assert_eq!(
-        place["inputsDB"]["cliArguments"],
-        "step 6 --file \"{{{args.originalLibraryFile._id}}}\""
-    );
-    assert_eq!(place["inputsDB"]["doesCommandCreateOutputFile"], "false");
-    assert_eq!(place["position"], json!({"x": 0, "y": 1050}));
-    let placed_edges = out.flow["flowEdges"].as_array().unwrap();
-    assert_eq!(
-        (&placed_edges[6]["source"], &placed_edges[6]["target"]),
-        (&json!("step-5-result"), &json!("step-6-place"))
-    );
-    assert_eq!(out.steps_hash, placed.steps_hash());
-    assert_ne!(out.steps_hash, flow.steps_hash());
+    assert_eq!(out.flow["flowPlugins"], f["flowPlugins"]);
+    assert_eq!(out.flow["flowEdges"], f["flowEdges"]);
+    assert_eq!(out.steps_hash, flow.steps_hash());
     assert_eq!(nodes.last().unwrap()["name"], "Result");
     let edges = f["flowEdges"].as_array().unwrap();
     assert_eq!(edges.len(), nodes.len() - 1);
@@ -1676,7 +1646,7 @@ fn every_new_step_of_the_form_passes_the_checks_at_save() {
         }
     }
     let added: Vec<&str> = form.added.iter().map(|a| a.kind).collect();
-    assert_eq!(added, ["join", "result", "place"]);
+    assert_eq!(added, ["join", "result"]);
     assert_eq!(form.tokens, NAME_TOKENS.to_vec());
 }
 

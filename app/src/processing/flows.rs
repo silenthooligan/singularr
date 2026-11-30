@@ -344,7 +344,9 @@ pub async fn in_force(
                 let row = rows.iter().find(|r| r.key == flow.key);
                 let body = body_of(flow);
                 InForce {
-                    version: row.filter(|r| r.body == body).map(|r| r.current_version),
+                    version: row
+                        .filter(|r| r.body == body && r.steps_hash == flow.steps_hash())
+                        .map(|r| r.current_version),
                     stored: row.cloned(),
                     flow: flow.clone(),
                     file: Some(name.clone()),
@@ -433,7 +435,10 @@ pub async fn record_pinned(
     let mut recorded = 0;
     for (name, flow) in &folder.flows {
         let body = body_of(flow);
-        if rows.iter().any(|r| r.key == flow.key && r.body == body) {
+        if rows
+            .iter()
+            .any(|r| r.key == flow.key && r.body == body && r.steps_hash == flow.steps_hash())
+        {
             continue;
         }
         match save(pool, journal, flow, "file", &format!("file:{name}")).await {

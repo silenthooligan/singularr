@@ -107,7 +107,7 @@ pub struct Verdict {
 /// One step of the run as the plan resolved it: what `run.json` holds for it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedStep {
-    /// From 0, `join`, Result and `place` included, as the compiler numbers them.
+    /// Processing step index, including the generated join and result steps.
     pub index: usize,
     pub kind: StepKind,
     /// Its settings resolved for the file, in the flow's JSON form. Empty for the compiler's own
@@ -829,8 +829,7 @@ to = "in_place"
                 "choose_by_probe",
                 "join",
                 "verify",
-                "result",
-                "place"
+                "result"
             ]
         );
         assert_eq!(p.steps[0].verdict.as_ref().unwrap().outcome, PASS);
