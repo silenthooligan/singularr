@@ -2373,7 +2373,7 @@ async fn a_movie_is_imported_under_its_planned_name_and_its_profile_set() {
     assert_ne!(edit, import);
     wait_act(&st.pool, edit, "sent").await;
     let (query, put) = fake.arr.puts.lock().unwrap()[0].clone();
-    assert!(query.ends_with("?moveFiles=true"), "{query}");
+    assert!(query.ends_with("?moveFiles=false"), "{query}");
     let mut differs: Vec<&str> = record
         .as_object()
         .unwrap()
@@ -2382,11 +2382,16 @@ async fn a_movie_is_imported_under_its_planned_name_and_its_profile_set() {
         .map(String::as_str)
         .collect();
     differs.sort_unstable();
-    assert_eq!(differs, ["path", "qualityProfileId", "rootFolderPath"]);
+    assert_eq!(differs, ["qualityProfileId"]);
     assert_eq!(put["qualityProfileId"], json!(1));
-    assert_eq!(put["path"], json!(format!("{hd}/Film (2001)")));
+    assert_eq!(put["path"], record["path"]);
     outbox.confirm(edit, 1, 1).await.unwrap();
     let run = wait_for(&st.pool, &id, "imported").await;
+    let edit_receipt = outbox::act(&st.pool, edit).await.unwrap().unwrap();
+    assert_eq!(
+        edit_receipt.result.unwrap()["confirmed"]["suggested_root"],
+        json!(hd)
+    );
     assert!(run.finished_at.is_some());
     let closed: Value = sqlx::query_scalar(
         "SELECT body FROM events WHERE kind = 'processing_run_closed' ORDER BY id DESC LIMIT 1",

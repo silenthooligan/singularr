@@ -9,31 +9,13 @@
 //!   The manager's parse of each name is read once. At the hand back the parts of the name that
 //!   describe the streams are taken from result.json's streams of the output; when that changes
 //!   the name, the group is chosen again with the manager's parse ([`naming_now`]).
-//! - **The identity check** ([`identity`]), before any import, again right before the import is
-//!   sent and while the manager keeps it queued: the title's file in its manager now is the run's
-//!   source. The file on disk decides, not the manager's record of it: at the source's path its
-//!   size and fingerprint, at another path the source's fingerprint. Files with the output's size
-//!   and fingerprint are the output, imported already. A file that cannot be read fails the
-//!   hand-back for a retry. Any other answer refuses the run (class `identity`): nothing is
-//!   imported, the run folder with the output stays as a failed run's does (the sweep keeps it 7
-//!   days), the closing event goes to the notification channels. Singularr writes nowhere outside
-//!   the queue roots.
-//! - **The import** (the act `import-file`, read until the owner allows it): the output renamed
-//!   in the run folder to its name, then the manager's manual import of that one path with the
-//!   title's ids (a series' episodes as Sonarr maps the source file to them, read at the plan),
-//!   the quality, languages and group, and the flow's import mode. Confirmed by a file of the
-//!   title with the output's size and fingerprint, read from disk: a manager renames the file and
-//!   keeps no original name. The command is read first and the title's files after it: failed or
-//!   cancelled is the manager's no, still queued or running waits (a busy manager), completed
-//!   without the output fails in the manager's words. Once the act's reads are over, each pass of
-//!   the runs reads the command and the title once more and settles the act.
-//! - **After** (`after = profile`, the act `edit` on Radarr, read until the owner allows it): the
-//!   movie's record read at the send, its quality profile set and, when the controller file names
-//!   the profile's root folder, its folder moved there (`moveFiles`). Nothing else of the record
-//!   differs. Confirmed by the movie's record.
-//! - **In place, to a folder**: the toolkit's `place` did it (result.json's `placed`): the placed
-//!   file on disk at its path with the output's size confirms it at once, without waiting for the
-//!   manager, whose own scan catches up.
+//! - **Placement** verifies the approved source, the output media and the verify steps. The
+//!   scoped worker retains the original and publishes the verified output. A separate durable
+//!   act requests a scan of the movie or series. Legacy submitted imports are reconciled.
+//! - **Confirmation** checks the worker receipt and the manager's file. For Sonarr, every
+//!   planned episode must point to that file. An external folder export records the placement.
+//! - **After** can update a Radarr movie's quality profile. Its directory stays with the
+//!   verified placement. A configured alternative root is shown in the run for a separate move.
 //! - **Close**: imported or placed, the closing event with the sizes, the times, the Tdarr jobs,
 //!   the name the output went under and the name the manager gave the file; the run folder and
 //!   Tdarr's record go with the close of part P4. A cancel asked before the import went through
@@ -1065,6 +1047,7 @@ async fn recover_missing(
         || act.kind != KIND
         || act.action != IMPORT_FILE
         || act.state != FAILED
+        || request.get("phase").is_some()
         || request["run"].as_str() != Some(run)
         || request["title"].as_i64() != Some(ids.title)
         || OutputPrint::of(request).as_ref() != Some(print)
@@ -2126,8 +2109,7 @@ impl HandbackActs {
         }
     }
 
-    /// A movie's change held to its bounds: the movie's record read now, the profile set and, with
-    /// a root named, the folder moved under it; nothing else of the record differs.
+    /// The current movie record with only its quality profile changed.
     async fn edit_call(
         &self,
         engine: &Arc<dyn LibraryEngine>,
@@ -2156,56 +2138,18 @@ impl HandbackActs {
         if record["id"].as_i64() != Some(movie) {
             return Err(no("Not the run's movie", OUT_OF_BOUNDS));
         }
-        let mut body = record.clone();
-        let mut changes = Map::new();
-        if record["qualityProfileId"].as_i64() != Some(pid) {
-            body["qualityProfileId"] = json!(pid);
-            changes.insert("qualityProfileId".to_string(), json!(pid));
-        }
-        let mut move_files = false;
-        if let Some(root) = r["root"].as_str().map(|s| s.trim_end_matches('/'))
-            && let Some(path) = record["path"].as_str()
-            && !lies_in(path, root)
-        {
-            let to = format!("{root}/{}", file_name(path.trim_end_matches('/')));
-            body["rootFolderPath"] = json!(root);
-            body["path"] = json!(to);
-            changes.insert("rootFolderPath".to_string(), json!(root));
-            changes.insert("path".to_string(), json!(to));
-            move_files = true;
-        }
-        // Nothing else of the record changes: the bound of section 13.
-        let allowed = [
-            "qualityProfileId",
-            "rootFolderPath",
-            "path",
-            "tags",
-            "monitored",
-        ];
-        let differs = record
-            .as_object()
-            .zip(body.as_object())
-            .is_none_or(|(a, b)| {
-                a.keys()
-                    .chain(b.keys())
-                    .any(|k| !allowed.contains(&k.as_str()) && a.get(k) != b.get(k))
-            });
-        if differs {
-            return Err(no(
-                "The change goes beyond the profile and folder",
-                OUT_OF_BOUNDS,
-            ));
-        }
-        if changes.is_empty() {
+        if record["qualityProfileId"].as_i64() == Some(pid) {
             return Ok(None);
         }
+        let mut body = record;
+        body["qualityProfileId"] = json!(pid);
         Ok(Some((
             ManagerAct::Edit {
                 movie,
                 record: body,
-                move_files,
+                move_files: false,
             },
-            json!({"changes": changes, "profile_id": pid, "move_files": move_files}),
+            json!({"changes": {"qualityProfileId": pid}, "profile_id": pid, "move_files": false}),
         )))
     }
 
@@ -2315,9 +2259,14 @@ impl HandbackActs {
             .as_object()
             .is_none_or(|c| c.iter().all(|(k, v)| record.get(k) == Some(v)));
         Ok(if holds {
-            Confirmation::Done(
-                json!({"profile": record["qualityProfileId"], "path": record["path"]}),
-            )
+            let mut result = json!({"profile": record["qualityProfileId"], "path": record["path"]});
+            if let (Some(root), Some(path)) =
+                (act.request["root"].as_str(), record["path"].as_str())
+                && !lies_in(path, root.trim_end_matches('/'))
+            {
+                result["suggested_root"] = json!(root);
+            }
+            Confirmation::Done(result)
         } else {
             Confirmation::Absent
         })
@@ -2353,7 +2302,7 @@ impl Deliver for HandbackActs {
         let (call, extra) = if act.action == EDIT {
             match self.edit_call(&engine, act).await {
                 Ok(Some((call, extra))) => (call, extra),
-                // Already on the profile and in the folder: the read finds it so.
+                // The selected profile is already active.
                 Ok(None) => return Delivered::Answered(json!({"changes": {}, "sent": false})),
                 Err(stop) => return stop,
             }

@@ -36,3 +36,5 @@ A rescan and a verified movie or episode file are required to finish hand-back. 
 Finish or inspect any previously submitted processing runs before switching writers. Mount the library read-only in the processing nodes too. Keep the queue and transcode cache writable. Reapply each flow that previously wrote in place or exported to a folder. The updated processing graph ends at Result. Singularr checks the resulting media, asks the placement worker to install it, and requests a scan of the affected movie or series.
 
 For a folder export, mount the destination in the writer and list it in its selected roots. A copy keeps the source file. A move retains its original on the source filesystem. The target folder must already exist. When the export is outside the manager’s library, the placement receipt records the export separately from the manager’s catalog.
+
+A Radarr profile follow-up updates the quality profile in its current library. When the profile specifies another root, the run lists the suggested folder for a separate title move.
