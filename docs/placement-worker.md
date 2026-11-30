@@ -23,7 +23,9 @@ The workspace approves a file and the placement worker installs it. This overlay
 
    Set `SINGULARR_PLACEMENT_UID` and `SINGULARR_PLACEMENT_GID` to the library's file owner and group. The worker must be able to preserve file permissions and create `.singularr-recovery` inside the selected library. For additional libraries, explicitly add their bind mounts and configuration entries. Disks containing nested mounts may need a separately selected root on each filesystem.
 
-4. Run `docker compose -f docker-compose.yml -f compose.placement.yml config` and inspect the mounts. Then use the same files with `up -d`. Grant the processing import action on the intended manager. The manager needs to see the resulting file at the configured container path.
+4. Run `docker compose -f docker-compose.yml -f compose.placement.yml config` and inspect the mounts. Then use the same files with `up -d`. Grant the processing import action on the intended manager. In the Radarr or Sonarr deployment, mount this library read-only at its existing path so the manager can rescan the placed title. Apply the same read-only mount to Tdarr nodes, Plex, and any other service with access to this directory. Check for a writable parent mount or a second path to the same files. The overlay controls Singularr's containers. Each external service has its own mount configuration.
+
+   A connected manager that ordinarily imports downloads, renames files or upgrades titles will lose those writes on this selected root. Give manager-owned libraries a separate writable root if you want those operations to continue. To inspect a running container's mounts, run `docker inspect --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}' CONTAINER`. The selected library should show `true` for the placement worker and `false` for each reader.
 
 ## Placement and recovery
 

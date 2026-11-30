@@ -18,12 +18,13 @@ docker run --rm -i --network none --user 0:0 --entrypoint sh \
     printf original >/library/Film.mkv
     printf verified >/staging/output.mkv
     cat >/config/roots.json
-    chown -R 10001:10001 /library /staging
+    chown -R 12001:12001 /library /staging
+    chmod 0666 /library/Film.mkv /staging/output.mkv
   ' <<'ROOTS'
 {"libraries":["/library"],"staging":["/staging"]}
 ROOTS
 docker run -d --name "$id" --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --user 10001:10001 \
+  --security-opt no-new-privileges --user 12001:12001 --group-add 10001 \
   -e SINGULARR_PLACEMENT_CONFIG=/config/roots.json -e SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock \
   -v "$id-ipc:/run/singularr-placement" -v "$id-library:/library" \
   -v "$id-staging:/staging:ro" -v "$id-config:/config:ro" \
@@ -41,39 +42,58 @@ fi
 # Give the client the same read-only library and IPC mounts as the web service.
 client=(docker run --rm -i --network none --read-only --cap-drop ALL --user 10001:10001
   -v "$id-ipc:/ipc:ro" -v "$id-library:/library:ro" "$client_image" python -)
-"${client[@]}" <<'PY'
-import hashlib, json, pathlib, socket
+check_placement() {
+  "${client[@]}" "$1" <<'PY'
+import errno
+import hashlib
+import json
+import pathlib
+import socket
+import sys
 
+phase = sys.argv[1]
 path = pathlib.Path("/library/Film.mkv")
-assert path.read_bytes() == b"original"
+assert path.read_bytes() == (b"original" if phase == "initial" else b"verified")
 try:
     with path.open("ab"):
         raise AssertionError("client has library write access")
 except OSError as e:
-    import errno
     assert e.errno == errno.EROFS, e
-def digest(b):
-    return {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
-intent = {"id":"84988c5f-51c7-41e4-8ccf-e40b805303ee","original":str(path),"destination":str(path),
-          "staged":"/staging/output.mkv","expected":digest(b"original"),"output":digest(b"verified")}
+
+def digest(data):
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+intent = {
+    "id": "84988c5f-51c7-41e4-8ccf-e40b805303ee", "original": str(path),
+    "destination": str(path), "staged": "/staging/output.mkv",
+    "expected": digest(b"original"), "output": digest(b"verified"),
+}
 def call(operation):
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(10)
         s.connect("/ipc/worker.sock")
-        s.sendall(json.dumps({"operation":operation,"placement":intent}).encode() + bytes([10]))
-        reply=json.loads(s.makefile("rb").readline())
+        s.sendall(json.dumps({"operation": operation, "placement": intent}).encode() + bytes([10]))
+        reply = json.loads(s.makefile("rb").readline())
         assert reply["status"] == "placed", reply
         return reply["receipt"]
-first = call("place")
-assert call("place") == call("status") == first
-assert first["path"] == str(path) and first["output"] == digest(b"verified")
+
+receipt = call("place" if phase == "initial" else "status")
+assert call("place") == call("status") == receipt
+assert receipt["path"] == str(path) and receipt["output"] == digest(b"verified")
 assert path.read_bytes() == b"verified"
-assert (path.parent / ".singularr-recovery" / intent["id"] / "original").read_bytes() == b"original"
+stat = path.stat()
+assert (stat.st_uid, stat.st_gid, stat.st_mode & 0o777) == (12001, 12001, 0o666)
+print(json.dumps([receipt, stat.st_dev, stat.st_ino, stat.st_mtime_ns], sort_keys=True))
 PY
+}
+first=$(check_placement initial)
 docker restart "$id" >/dev/null
 for _ in $(seq 1 30); do
   if docker exec "$id" /app/singularrd placement-health >/dev/null 2>&1; then break; fi
   sleep 1
 done
 docker exec "$id" /app/singularrd placement-health
+resumed=$(check_placement restarted)
+test "$first" = "$resumed"
+docker exec "$id" sh -ec 'test "$(cat /library/.singularr-recovery/84988c5f-51c7-41e4-8ccf-e40b805303ee/original)" = original'
 echo 'PLACEMENT_SMOKE_OK packaged writer, original retained, read-only client, restart'
