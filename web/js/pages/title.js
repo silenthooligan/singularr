@@ -308,9 +308,12 @@
   const qualityTarget = f => f.cutoffMet == null || f.score == null ? '' : f.cutoffMet ? 'Target met' : 'Can be upgraded';
   const twoLines = (main, sub) => html`<span class="mq-copy-value"><b>${main || '—'}</b>${sub ? html`<small>${sub}</small>` : ''}</span>`;
 
+  // Let adjacent release tags wrap intact. The text stays identical when selected or copied.
+  const filenameText = name => MQ.join(name.split(/(?<=[\]}.])/u), raw('<wbr>'));
+
   function fileDetails(f) {
     const info = (title, facts) => facts.some(([, value]) => value != null && value !== '')
-      ? html`<h4${raw(title === 'Quality profile' ? ' data-copy-profile tabindex="-1"' : '')}>${title}</h4>${MQ.kv(facts)}` : '';
+      ? html`<h4>${title}</h4>${MQ.kv(facts)}` : '';
     return html`<div class="mq-copy-details">
       ${info('Playback', [['Quality', qualityName(f)], ['Video', video(f)], ['Audio', audio(f)],
         ['Audio languages', soundLanguages(f)], ['Subtitle tracks', fmt.langs(f.subs, 99)],
@@ -318,7 +321,7 @@
         ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Average bitrate', megabits(f) ? `${megabits(f).toFixed(1)} Mbps` : '']])}
       ${info('Quality profile', [['Profile', f.profile], ['Quality target', qualityTarget(f)],
         ['File score', points(f.score)], ['Matched formats', f.formats?.length ? f.formats.join(', ') : '']])}
-      ${f.trace?.length ? html`<details class="mq-score-details"><summary>How the score was calculated</summary>${MQ.trace(f.trace, f.score)}</details>` : ''}
+      ${f.trace?.length ? html`<h4>Score breakdown</h4>${MQ.trace(f.trace, f.score)}` : ''}
       ${info('File information', [['File name', f.fileName ? html`<span class="mq-copy-location"><code>${f.fileName}</code>${copyBtn(f.fileName, 'File name', 'Copy file name')}</span>` : ''],
         ['File path', f.filePath ? html`<span class="mq-copy-location"><code>${f.filePath}</code>${copyBtn(f.filePath, 'Path', 'Copy file path')}</span>` : ''],
         ['Library', f.library], ['Release group', f.group], ['Release name', f.sceneName], ['Added', fmt.datetime(f.added)]])}
@@ -328,29 +331,33 @@
   function wireCompanions(t, root) {
     const section = $('[data-companions]', root);
     if (!section) return;
-    const content = $('[data-companion-list]', section);
     let reading = false;
-    let complete = false;
     async function read() {
-      if (!section.open || reading || complete) return;
+      if (reading) return;
       reading = true;
-      content.innerHTML = '<p role="status">Checking library files…</p>';
+      section.setAttribute('aria-busy', 'true');
       const inventories = await MQ.api(`/metadata/movies/${t.id.slice(6)}/companion-files`);
       const known = Array.isArray(inventories);
       const retry = !known || inventories.some(group => group.files == null);
-      content.innerHTML = String(html`${known ? inventories.map(group => html`
-        ${inventories.length > 1 ? html`<h4>${group.library}</h4>` : ''}
-        ${group.files?.length ? html`<ul class="mq-companion-list">${group.files.map(file => html`<li><span><b>${file.relativePath}</b>
-          <small>${[fmt.cap(file.kind), file.extension, fmt.langs(file.languages)].filter(Boolean).join(' · ')}</small></span>
-          ${copyBtn(file.relativePath, 'Relative path', 'Copy relative path')}</li>`)}</ul>`
-          : html`<p>${group.files == null ? 'Couldn’t read this library’s files.' : 'No separate files reported.'}</p>`}`) : html`<p>Couldn’t load related files.</p>`}
-        ${known && !inventories.length ? html`<p>This library does not report separate files.</p>` : ''}
-        ${retry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry-files>Try again</button>` : ''}`);
-      complete = !retry;
+      const files = (known ? inventories : []).flatMap(group => (group.files || []).map(file => html`<li>
+        <span class="mq-extra-kind">${fmt.cap(file.kind) || file.extension || 'File'}</span><code>${filenameText(file.relativePath)}</code>
+        <small>${[inventories.length > 1 ? group.library : '', fmt.langs(file.languages)].filter(Boolean).join(' · ')}</small>
+        ${copyBtn(file.relativePath, 'Relative path', 'Copy relative path')}</li>`));
+      const failed = known ? inventories.filter(group => group.files == null).map(group => group.library).filter(Boolean) : [];
+      section.innerHTML = String(html`${files.length ? html`<h3>Subtitles &amp; extras</h3><ul class="mq-companion-list">${files}</ul>` : ''}
+        ${retry ? html`<p class="mq-companion-retry">Couldn’t load companion files${failed.length ? ` (${failed.join(', ')})` : ''} <button type="button" data-retry-files>Retry</button></p>` : ''}
+        ${!retry && !files.length ? html`<span class="sr">No companion files reported</span>` : ''}`);
+      section.removeAttribute('aria-busy');
       reading = false;
     }
-    section.addEventListener('toggle', read);
     section.addEventListener('click', e => { if (e.target.closest('[data-retry-files]')) read(); });
+    read();
+  }
+
+  function libraryDetails(lib) {
+    return html`${MQ.kv([['Library', lib.library], ['Quality profile', lib.profile], ['Monitored', lib.monitored == null ? '' : lib.monitored ? 'Yes' : 'No'],
+      ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']])}${folderLine(lib)}
+      <div class="mq-row">${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}</div>`;
   }
 
   function filesBand(t) {
@@ -365,13 +372,9 @@
       ${real.length ? html`<div class="mq-copy-table" data-copies></div>` : ''}
       ${missing.map(f => html`<div class="mq-copy-missing">${MQ.stateDot('missing')}<b>${f.edition}</b></div>`)}
       ${otherRuns(t, real)}</div>
-      ${MQ.live && lib.manager ? html`<details class="mq-library-more" data-companions><summary>Subtitles &amp; other files</summary><div data-companion-list aria-live="polite"></div></details>` : ''}
-      <details class="mq-library-more"><summary>Library details${bytes ? html`<span>${fileSize(bytes)} total</span>` : ''}</summary>
-        ${MQ.kv([['Library', lib.library], ['Quality profile', lib.profile], ['Monitored', lib.monitored == null ? '' : lib.monitored ? 'Yes' : 'No'],
-          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']])}${folderLine(lib)}
-        <div class="mq-row">${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}</div></details>`, {
-        count: real.length,
-        tools: real.some(f => f.fileName) ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-toggle-file-names aria-pressed="false" aria-controls="files">${icon('file', 'mq-icon--sm')}File names</button>` : '',
+      ${MQ.live && lib.manager ? html`<div data-companions aria-live="polite"></div>` : ''}
+      ${!real.length ? html`<button type="button" class="mq-file-details-btn" data-library-open>Library details</button>` : ''}`, {
+        count: real.length, tools: real.length > 1 && bytes ? html`<small class="mq-copy-total">${fileSize(bytes)} total</small>` : '',
       });
   }
   function wireFiles(t, root) {
@@ -380,18 +383,18 @@
     const byId = id => rows.find(r => r.id === id);
     const runById = rid => (t.processing?.runs || []).find(r => r.id === rid);
     const openRun = (rid, el) => { const r = runById(rid); if (r) MQ.proc.drawer(r, { onClose: () => el?.removeAttribute('data-open') }); };
-    const details = (el, focusProfile = false) => {
+    $('[data-library-open]', root)?.addEventListener('click', () => MQ.drawer({ title: 'Library details', sub: t.title, body: libraryDetails(t.library) }));
+    const details = el => {
       const f = byId(el.dataset.file); if (!f || f.missing) return;
       $$('[data-file][data-open]', host).forEach(x => x.removeAttribute('data-open'));
       el.dataset.open = '1';
       const mine = t.processing && MQ.proc ? runsOf(t, f) : [];
       const d = MQ.drawer({
         title: [f.edition, qualityName(f)].filter(Boolean).join(' · ') || 'File details', sub: t.title, wide: true, onClose: () => el.removeAttribute('data-open'),
-        body: html`${fileDetails(f)}
+        body: html`${fileDetails(f)}<h4>Library details</h4>${libraryDetails(t.library)}
             ${mine.length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${mine.map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`,
         foot: html`${searchButton('file', f.fileName || f.edition)}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`,
       });
-      if (focusProfile) requestAnimationFrame(() => $('[data-copy-profile]', d.el)?.focus());
       d.el.addEventListener('click', e => {
         const run = e.target.closest('[data-run]'); if (run) { openRun(run.dataset.run); return; }
         const search = e.target.closest('[data-title-search="file"]');
@@ -404,25 +407,12 @@
     if (table) {
       const many = copies.length > 3;
       const severalEditions = new Set(copies.map(f => f.editionKey)).size > 1;
-      const namesButton = $('[data-toggle-file-names]', root);
-      if (namesButton) {
-        const setNames = visible => {
-          table.classList.toggle('mq-copy-table--names', visible);
-          namesButton.setAttribute('aria-pressed', String(visible));
-        };
-        try { setNames(localStorage.getItem('mq:files:show-names') === 'true'); } catch { setNames(false); }
-        namesButton.onclick = () => {
-          const visible = namesButton.getAttribute('aria-pressed') !== 'true';
-          setNames(visible);
-          try { localStorage.setItem('mq:files:show-names', String(visible)); } catch { /* device storage unavailable */ }
-        };
-      }
       const uniqueLibraries = new Set(copies.map(f => f.library)).size > 1;
       const column = (key, label, render, value, opts = {}) => ({
         key, label, value, sort: copies.length > 1, ...opts,
-        render: f => html`${key !== 'edition' ? html`<span class="mq-mobile-label">${label}</span>` : ''}${render(f)}`,
+        render: f => html`${key !== 'filename' ? html`<span class="mq-mobile-label">${label}</span>` : ''}${render(f)}`,
       });
-      const sortOptions = [['', 'Library order'], ['edition:asc', 'Edition A–Z'], ['picture:desc', 'Highest resolution'], ['size:desc', 'Largest file'], ['target:desc', 'Highest score']];
+      const sortOptions = [['', 'Library order'], ['filename:asc', 'File name A–Z'], ['picture:desc', 'Highest resolution'], ['size:desc', 'Largest file'], ['target:desc', 'Highest score']];
       if (copies.length > 1) {
         table.innerHTML = String(html`<label class="mq-copy-sort">Sort files <select>${sortOptions.map(([key, label]) => html`<option value="${key}">${label}</option>`)}</select></label>`);
         $('select', table).onchange = e => MQ.hash.set({ 'title-copies.sort': e.target.value || null });
@@ -447,43 +437,32 @@
         },
         rows: copies, rowAttrs: f => ` class="mq-file-row" data-file="${f.id}"`,
         search: f => [f.edition, f.library, qualityName(f), video(f), audio(f), f.group, soundLanguages(f), f.fileName, ...(f.formats || [])].filter(Boolean).join(' '),
-        facets: MQ.media.facets(f => [mediaOf(f)]), onRow: (_f, tr) => details(tr),
+        facets: MQ.media.facets(f => [mediaOf(f)]),
+        onRow: (_file, tr) => {
+          if (window.getSelection()?.type === 'Range') tr.removeAttribute('data-open');
+          else details(tr);
+        },
         columns: [
-          column('edition', 'Edition', f => html`<button type="button" class="mq-file-open" data-file-open aria-label="File details for ${f.fileName || f.edition}">
-            <span class="mq-copy-value"><b>${f.edition || 'Movie file'} ${icon('right', 'mq-file-arrow')}${f.isDefault && severalEditions ? html` <small class="mq-copy-default">Default</small>` : ''}</b>
-            <small>${[uniqueLibraries ? f.library : '', f.group ? `Release group ${f.group}` : ''].filter(Boolean).join(' · ')}</small>
-            ${f.fileName ? html`<code class="mq-copy-filename">${f.fileName}</code>` : ''}</span></button>`, f => f.edition, { m: 'main' }),
-          column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0),
-          column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f)),
-          column('size', 'Size', f => fileSize(f.size) || '—', f => f.size, { type: 'size' }),
-          column('target', 'Quality target', f => twoLines(qualityTarget(f) || (f.score == null ? 'Unscored' : 'Unknown'),
-            html`<span class="mq-copy-score">${points(f.score)}${f.formats?.length ? html`<button type="button" data-file-formats aria-label="View ${MQ.plural(f.formats.length, 'matched format')}">${MQ.plural(f.formats.length, 'format')}</button>` : ''}</span>`), f => f.score),
-          { key: 'actions', label: '', sort: false, render: f => html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon" data-filemenu="${f.id}" aria-label="Actions for ${f.fileName || f.edition}">${icon('more')}</button>` },
+          column('filename', 'File name', f => html`<code class="mq-copy-filename">${f.fileName ? filenameText(f.fileName) : 'Filename unavailable'}</code>
+            ${copies.length > 1 || !f.fileName ? html`<small class="mq-copy-context">${[f.edition, f.isDefault && severalEditions ? 'Default' : '', uniqueLibraries ? f.library : '', f.group].filter(Boolean).join(' · ')}</small>` : ''}`,
+            f => f.fileName, { m: 'main', always: true }),
+          column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0, { cls: 'mq-copy-video' }),
+          column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f), { cls: 'mq-copy-audio' }),
+          column('size', 'Size', f => fileSize(f.size) || '—', f => f.size, { type: 'size', cls: 'mq-copy-size' }),
+          column('formats', 'Formats', f => f.formats?.length ? html`<span class="mq-copy-formats">${f.formats.map(name => html`<span>${name}</span>`)}</span>` : '—',
+            f => f.formats?.join(', ') || '', { cls: 'mq-formats-col' }),
+          column('target', 'Quality target', f => twoLines(qualityTarget(f) || (f.score == null ? 'Unscored' : 'Unknown'), points(f.score)), f => f.score, { cls: 'mq-target-col' }),
+          { key: 'actions', label: '', sort: false, always: true, cls: 'mq-detail-col', render: f => html`<button type="button" class="mq-file-details-btn" data-file-open aria-label="File details for ${f.fileName || f.edition}">Details</button>` },
         ],
       });
       $('table', table).setAttribute('aria-label', 'Movie files');
     }
     wireCompanions(t, root);
-    /* Keep edition actions bound to the selected file as the drawer or menu opens. */
+    /* The details button stays bound to its copy when the table is sorted. */
     host.addEventListener('click', e => {
       const el = e.target.closest('[data-file], .mq-file--run'); if (!el) return;
-      const f = byId(el.dataset.file);
-      if (e.target.closest('[data-file-formats]')) { details(el, true); return; }
       if (e.target.closest('[data-file-open]')) { details(el); return; }
-      const search = e.target.closest('[data-title-search="file"]');
-      if (search) { searchMenu(search, t, [fileScope(f)]); return; }
-      const run = e.target.closest('[data-run]'); if (run) { $$('.mq-file[data-open]', host).forEach(x => x.removeAttribute('data-open')); el.dataset.open = '1'; openRun(run.dataset.run, el); return; }
-      if (e.target.closest('[data-process]')) { MQ.proc.send(t, f); return; }
-      const menu = e.target.closest('[data-filemenu]');
-      if (menu) {
-        MQ.menu(menu, [
-          { label: 'Open details', icon: 'panel', onClick: () => details(el) },
-          { label: 'Search releases', icon: 'search', onClick: () => searchMenu(menu, t, [fileScope(f)]) },
-          ...(t.processing && MQ.proc ? [{ label: 'Send to processing', icon: 'refresh', onClick: () => MQ.proc.send(t, f) }] : []),
-          ...(f.filePath ? [{ label: 'Copy file path', icon: 'copy', onClick: () => MQ.copy(f.filePath, 'Path') }] : []),
-        ], { align: 'end' });
-        return;
-      }
+      const run = e.target.closest('[data-run]'); if (run) { el.dataset.open = '1'; openRun(run.dataset.run, el); }
     });
   }
 
@@ -504,7 +483,7 @@
     const tracked = lib && !plexOnly(t);
     const summary = plexOnly(t) ? [plexLibraries(lib), 'Episode availability unverified']
       : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
-    const opened = MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
+    const opened = (tracked && counts.have > 0) || MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
     return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
@@ -535,9 +514,6 @@
     const fmore = new Set();
     let fopen = false;
     const choose = patch => MQ.hash.set(Object.fromEntries(Object.entries(patch).map(([k, v]) => ['ep.f.' + k, v])));
-    /* Whether the episode rows show file names: kept in this browser, since it is how one person likes to read the list. */
-    let names = false;
-    try { names = localStorage.getItem('mq:epnames') === '1'; } catch { /* no storage: the switch starts off */ }
     const wanted = MQ.hash.get('season');
     const latest = [...seasons].reverse().find(s => s.number > 0 && s.eps.some(e => e.state === 'available')) || seasons.filter(s => s.number > 0).slice(-1)[0] || seasons[0];
     const initial = seasons.find(s => String(s.number) === wanted) || latest;
@@ -574,7 +550,7 @@
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
           <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
-          ${names && e.file?.fileName ? html`<small class="mono mq-ep-file">${e.file.fileName}</small>` : ''}</span></span></td>
+          ${e.file?.fileName ? html`<small class="mono mq-ep-file">${filenameText(e.file.fileName)}</small>` : ''}</span></span></td>
         <td class="m-side">${st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
@@ -616,7 +592,7 @@
       host.innerHTML = String(html`<div class="mq-toolbar">
         ${canFilter ? html`<span class="mq-row" style="gap:6px">${F.button(count, fopen, true)}${filtering ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}</span>` : ''}
         <span class="mq-toolbar-count">${filtering ? `${fmt.num(matched)} of ${MQ.plural(total, 'episode')}` : tracksEpisodes ? `${fmt.num(have)} of ${fmt.num(total)} episodes in the library${short ? `, ${fmt.num(short)} not in the library` : ''}` : `${fmt.num(total)} episodes in ${MQ.plural(seasons.length, 'season')}`}</span>
-        <div class="mq-toolbar-end">${short && !filtering ? html`<button class="mq-btn mq-btn--sm" data-pickall>Select missing</button>` : ''}${tracksEpisodes ? html`<button class="mq-btn mq-btn--sm${names ? '' : ' mq-btn--ghost'}" data-names aria-pressed="${names}" data-tip="Show file names">${icon('file', 'mq-icon--sm')}File names</button>` : ''}${filtering ? '' : html`<button class="mq-btn mq-btn--sm mq-btn--ghost" data-expand>${open.size === seasons.length ? 'Collapse all' : 'Expand all'}</button>`}</div></div>
+        <div class="mq-toolbar-end">${short && !filtering ? html`<button class="mq-btn mq-btn--sm" data-pickall>Select missing</button>` : ''}${filtering ? '' : html`<button class="mq-btn mq-btn--sm mq-btn--ghost" data-expand>${open.size === seasons.length ? 'Collapse all' : 'Expand all'}</button>`}</div></div>
         <div class="mq-filterpanel" data-panel role="group" aria-label="Filters"${raw(fopen && canFilter ? '' : ' hidden')}></div>
         ${filtering ? html`<div class="mq-active-filters">${F.chips(efacets, ch)}</div>` : ''}
         ${hits ? (hits.length ? hits.map(([s, eps]) => seasonBlock(s, eps)) : html`<div class="mq-season">${MQ.empty('No results', '', 'filter', html`<button type="button" class="mq-btn mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>`)}</div>`) : seasons.map(s => seasonBlock(s))}
@@ -663,7 +639,6 @@
         paint(); return;
       }
       if (el.closest('[data-clear]')) { picked.clear(); wholeSeasons.clear(); paint(); return; }
-      if (el.closest('[data-names]')) { names = !names; try { localStorage.setItem('mq:epnames', names ? '1' : '0'); } catch { /* no storage */ } paint(); return; }
       if (el.closest('[data-reqsel]')) { MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset: presetOf(picked.keys()) }); return; }
       const search = el.closest('[data-title-search]');
       if (search?.dataset.titleSearch === 'picked') {
