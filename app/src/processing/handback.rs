@@ -221,10 +221,7 @@ fn streams_of(
     let Some(p) = probe else {
         return (None, None, None, None);
     };
-    let video = p.streams.iter().find(|s| {
-        s.codec_type.as_deref() == Some("video")
-            && s.disposition.get("attached_pic").copied().unwrap_or(0) == 0
-    });
+    let video = p.primary_video();
     let depth = video.and_then(|v| v.pix_fmt.as_deref()).map(|f| {
         if f.contains("12le") || f.contains("12be") {
             12
@@ -551,6 +548,7 @@ struct Ids {
     name: String,
     kind: Kind,
     title: i64,
+    file: Option<i64>,
     season: Option<i32>,
     episodes: Vec<i32>,
     /// The episodes as Sonarr maps the source file to them, by its ids (read at the plan). Empty
@@ -582,6 +580,7 @@ impl Ids {
             manager,
             kind,
             title,
+            file: m["file"].as_i64(),
             season: m["season"].as_i64().and_then(|s| i32::try_from(s).ok()),
             episodes: ints("episodes")
                 .into_iter()
@@ -668,18 +667,27 @@ async fn confirmed_output<'a>(
     Ok(records.first())
 }
 
-/// The title's files now: a movie's, or the records that hold the run's episodes.
-async fn current_files(engine: &Arc<dyn LibraryEngine>, ids: &Ids) -> Result<Vec<Value>, String> {
+pub(crate) fn consecutive_episodes(sorted: &[i32]) -> bool {
+    sorted
+        .windows(2)
+        .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+}
+
+/// The title's files now. For Sonarr, None means the file's episode membership changed.
+async fn current_files(
+    engine: &Arc<dyn LibraryEngine>,
+    ids: &Ids,
+) -> Result<Option<Vec<Value>>, String> {
     let records = engine
         .file_records(ids.title)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "The manager could not report this title's files".to_string())?;
     if ids.kind == Kind::Movie {
-        return Ok(records);
+        return Ok(Some(records));
     }
     let episodes = engine
-        .episodes(ids.title, ids.season)
+        .episodes(ids.title, None)
         .await
         .map_err(|e| e.to_string())?;
     let selected: Vec<_> = episodes
@@ -687,6 +695,14 @@ async fn current_files(engine: &Arc<dyn LibraryEngine>, ids: &Ids) -> Result<Vec
         .filter(|episode| ids.holds(episode))
         .collect();
     let expected = if ids.episode_ids.is_empty() {
+        if ids.season.is_none()
+            || ids
+                .episodes
+                .iter()
+                .any(|number| selected.iter().filter(|e| e.number == *number).count() != 1)
+        {
+            return Ok(None);
+        }
         ids.episodes.len()
     } else {
         ids.episode_ids.len()
@@ -695,21 +711,49 @@ async fn current_files(engine: &Arc<dyn LibraryEngine>, ids: &Ids) -> Result<Vec
     if expected == 0 || selected.len() != expected || distinct.len() != expected {
         return Err("The manager has not mapped every selected episode".into());
     }
-    let held: Vec<i64> = selected.iter().filter_map(|e| e.file_id).collect();
-    if held.is_empty() {
-        return Ok(Vec::new());
-    }
-    if held.len() != expected
-        || held
+    let mut numbers: Vec<_> = selected.iter().map(|episode| episode.number).collect();
+    numbers.sort_unstable();
+    let mut approved_numbers = ids.episodes.clone();
+    approved_numbers.sort_unstable();
+    if ids.season.is_none()
+        || selected
             .iter()
-            .any(|id| !records.iter().any(|r| r["id"].as_i64() == Some(*id)))
+            .any(|episode| Some(episode.season) != ids.season)
+        || numbers != approved_numbers
+        || !consecutive_episodes(&numbers)
     {
-        return Err("The manager's episode and file records are not in agreement".into());
+        return Ok(None);
     }
-    Ok(records
+    let file = selected[0].file_id;
+    if selected.iter().any(|e| e.file_id != file) {
+        return Ok(None);
+    }
+    let Some(file) = file else {
+        // An old file that Sonarr still holds or has reassigned is not an empty slot.
+        if let Some(original) = ids.file
+            && (episodes.iter().any(|e| e.file_id == Some(original))
+                || records.iter().any(|r| r["id"].as_i64() == Some(original)))
+        {
+            return Ok(None);
+        }
+        return Ok(Some(Vec::new()));
+    };
+    if episodes
+        .iter()
+        .any(|e| e.file_id == Some(file) && !ids.holds(e))
+    {
+        return Ok(None);
+    }
+    let mut matches = records
         .into_iter()
-        .filter(|r| r["id"].as_i64().is_some_and(|id| held.contains(&id)))
-        .collect())
+        .filter(|r| r["id"].as_i64() == Some(file));
+    let Some(record) = matches.next() else {
+        return Err("The manager's episode and file records are not in agreement".into());
+    };
+    if matches.next().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(vec![record]))
 }
 
 /// The identity check: the title's file now against the run's source (`run.json`'s `source`),
@@ -724,12 +768,18 @@ pub async fn identity(
 ) -> Result<Identity, String> {
     let ids = Ids::of(ids_frame).ok_or("the run names no title of a manager")?;
     let now = Some(Utc::now());
-    let files = current_files(engine, &ids).await?;
     let verdict = |v: &str, detail: String, file: Option<&Value>| Identity {
         verdict: v.to_string(),
         detail,
         file: file.map(file_view),
         at: now,
+    };
+    let Some(files) = current_files(engine, &ids).await? else {
+        return Ok(verdict(
+            ANOTHER_FILE,
+            "The file's episode mapping changed".into(),
+            None,
+        ));
     };
     if files.is_empty() {
         return Ok(verdict(NO_FILE, format!("No file in {}", ids.name), None));
@@ -1045,26 +1095,43 @@ async fn recover_missing(
     if checked.verdict != NO_FILE {
         return Ok(());
     }
-    let (Some(prior), Some(print), Some(ids)) = (hb.previous_imports.last(), print, Ids::of(frame))
-    else {
+    let (Some(print), Some(ids)) = (print, Ids::of(frame)) else {
         return Ok(());
     };
-    let Some(act) = outbox::act(pool, *prior).await.map_err(db)? else {
-        return Ok(());
-    };
-    let request = &act.request;
-    if act.integration != ids.manager
-        || act.kind != KIND
-        || act.action != IMPORT_FILE
-        || act.state != FAILED
-        || request.get("phase").is_some()
-        || request["run"].as_str() != Some(run.id.as_str())
-        || request["title"].as_i64() != Some(ids.title)
-        || OutputPrint::of(request).as_ref() != Some(print)
-    {
-        return Ok(());
+    let mut prior_command = None;
+    for prior in hb.previous_imports.iter().rev() {
+        let Some(act) = outbox::act(pool, *prior).await.map_err(db)? else {
+            return Ok(());
+        };
+        let request = &act.request;
+        if act.integration != ids.manager
+            || act.kind != KIND
+            || act.action != IMPORT_FILE
+            || act.state != FAILED
+            || request["run"].as_str() != Some(run.id.as_str())
+            || request["title"].as_i64() != Some(ids.title)
+            || OutputPrint::of(request).as_ref() != Some(print)
+        {
+            return Ok(());
+        }
+        if request.get("phase").is_none() {
+            prior_command = act.result.as_ref().and_then(|r| r["command"].as_i64());
+            break;
+        }
+        // A guarded retry that never reached the writer cannot have filled this empty
+        // slot. Any submitted or uncertain placement must reconcile its own receipt.
+        if request["phase"] != "place"
+            || request.pointer("/writer/expected") != Some(&Value::Null)
+            || !(act
+                .result
+                .as_ref()
+                .is_some_and(|r| r["writer_submitted"] == false)
+                || act.error_class.as_deref() == Some(super::worker_acts::UNREACHABLE))
+        {
+            return Ok(());
+        }
     }
-    let Some(command_id) = act.result.as_ref().and_then(|r| r["command"].as_i64()) else {
+    let Some(command_id) = prior_command else {
         return Ok(());
     };
     let Some(title) = engine
@@ -1123,7 +1190,7 @@ async fn verify_media(
     {
         return Err("Output verification did not finish".into());
     }
-    let recorded = p.frame["source_seconds"]
+    let recorded = p.frame["source_video_seconds"]
         .as_f64()
         .filter(|n| n.is_finite() && *n > 0.0);
     // Earlier plans did not store a runtime. The completed verify step recorded the
@@ -1165,29 +1232,48 @@ async fn verify_media(
         }
         seconds
     });
-    let src = recorded.ok_or_else(|| {
-        "Source running time unavailable. Keep the recovery output and review the source."
-            .to_string()
-    })?;
+    // In-flight older runs can still have an intact original. Read its picture track.
+    let src = match recorded {
+        Some(seconds) => seconds,
+        None => {
+            let path = p.hb.identity.as_ref().and_then(|id| id.file.as_ref())
+                .and_then(|entry| entry["path"].as_str()).map(Path::new)
+                .ok_or("Source running time unavailable. Keep the recovery output and review the source.")?;
+            let expected: singularr_platform::placement::Content =
+                serde_json::from_value(p.frame["source_content"].clone())
+                    .map_err(|_| "Original video evidence unavailable. Review a new plan.")?;
+            let file = std::fs::File::open(path).map_err(|_| "Original video is unreadable")?;
+            let before = file.metadata().map_err(|e| e.to_string())?;
+            let copy = file.try_clone().map_err(|e| e.to_string())?;
+            let matches = tokio::task::spawn_blocking(move || {
+                singularr_platform::placement::Content::read(&copy)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+                == expected;
+            if !matches {
+                return Err("Original video changed. Review a new plan.".into());
+            }
+            let seconds = crate::core::media::primary_video_seconds(&file, path)
+                .await
+                .map_err(|_| "Source video running time unavailable".to_string())?;
+            if !singularr_platform::placement::same_version(
+                &before,
+                &file.metadata().map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                return Err("Original video changed during measurement".into());
+            }
+            seconds
+        }
+    };
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let before = file.metadata().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "linux")]
-    let result = crate::core::media::probe_open(file.try_clone().map_err(|e| e.to_string())?).await;
-    #[cfg(not(target_os = "linux"))]
-    let result = crate::core::media::probe(path).await;
-    let probed = result.map_err(|_| "Output could not be probed".to_string())?;
-    if !probed
-        .streams
-        .iter()
-        .any(|s| s.codec_type.as_deref() == Some("video"))
-    {
-        return Err("Output has no video stream".into());
-    }
-    let seconds = probed
-        .format
-        .seconds()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .ok_or_else(|| "Output running time unavailable".to_string())?;
+    let seconds = crate::core::media::primary_video_seconds(&file, path)
+        .await
+        .map_err(|_| "Output video could not be measured".to_string())?;
     // Allow short container timestamp differences. A flow's requested minimum coverage
     // may tighten the lower bound but cannot admit a truncated feature.
     let coverage = verifications
@@ -2265,7 +2351,9 @@ impl HandbackActs {
         if ids.manager != act.integration || Some(ids.title) != act.request["title"].as_i64() {
             return Ok(Confirmation::NotYet);
         }
-        let records = current_files(engine, &ids).await?;
+        let Some(records) = current_files(engine, &ids).await? else {
+            return Ok(Confirmation::NotYet);
+        };
         if act.request["phase"] == "rescan" {
             let Some(receipt) = self.writer(act, false).await.map_err(|e| e.to_string())? else {
                 return Ok(Confirmation::NotYet);
@@ -2375,7 +2463,10 @@ impl Deliver for HandbackActs {
                 Err(stop) => return stop,
             }
         } else if act.request["phase"] == "place" {
-            if let Err(stop) = self.check_placement(&engine, act).await {
+            if let Err(mut stop) = self.check_placement(&engine, act).await {
+                if let Delivered::No { result, .. } = &mut stop {
+                    *result = Some(json!({"writer_submitted": false}));
+                }
                 return stop;
             }
             return match self.writer(act, true).await {

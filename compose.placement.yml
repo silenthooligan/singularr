@@ -2,6 +2,7 @@
 # Mount both paths using the names the manager and processing worker report.
 services:
   singularr:
+    group_add: ["${SINGULARR_PLACEMENT_GID:-10001}"]
     environment:
       SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
     volumes:

@@ -1861,6 +1861,16 @@ pub async fn fail_run(
     }))
 }
 
+/// Keep the approved input's measured picture duration independently of Tdarr's files.
+pub async fn set_source_video_seconds(
+    conn: &mut PgConnection,
+    id: &str,
+    seconds: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_video_seconds}', to_jsonb($2::float8)) WHERE id = $1")
+        .bind(id).bind(seconds).execute(conn).await.map(|_| ())
+}
+
 /// run.json as written at the stage.
 pub async fn set_run_json(
     conn: &mut PgConnection,

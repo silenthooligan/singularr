@@ -431,6 +431,7 @@ impl ControllerActs {
         processor: &Arc<dyn Processor>,
         library: &str,
         enqueue: bool,
+        expected_verify: &[String],
     ) -> Result<(Option<String>, Option<String>), Delivered> {
         if !owned(library) {
             return Err(no("Not Singularr's library", NOT_OWNED));
@@ -444,11 +445,7 @@ impl ControllerActs {
                         .ok_or_else(|| no("Not Singularr's flow", NOT_OWNED))?;
                     match processor.document(DocumentKind::Flow, flow_id).await {
                         Ok(DocumentAnswer::Known(flow))
-                            if flow["flowPlugins"].as_array().is_some_and(|nodes| {
-                                nodes.iter().all(|n| {
-                                    !n["id"].as_str().is_some_and(|id| id.ends_with("-place"))
-                                })
-                            }) => {}
+                            if guarded_graph(&flow, expected_verify) => {}
                         Err(e) => return Err(unread(&e)),
                         _ => {
                             return Err(no(
@@ -769,8 +766,33 @@ impl ControllerActs {
             ENQUEUE | RECORD_REMOVE => {
                 let library = text(act, "library").ok_or_else(broken)?.to_string();
                 let path = text(act, "path").ok_or_else(broken)?.to_string();
+                let mut expected_verify = Vec::new();
+                if act.action == ENQUEUE
+                    && let Some(run) = text(act, "run")
+                    && let Some(papers) = store::papers(&self.pool, run)
+                        .await
+                        .map_err(|e| no(&e.to_string(), "error"))?
+                {
+                    let plan = papers
+                        .plan
+                        .and_then(|p| {
+                            serde_json::from_value::<singularr_core::flow::run::Plan>(p).ok()
+                        })
+                        .ok_or_else(|| no("The run has no readable plan", OUTSIDE))?;
+                    if let Some(reason) = super::runs::placement_plan_issue(&plan) {
+                        return Err(no(reason, OUTSIDE));
+                    }
+                    if plan.output.to != singularr_core::flow::To::CheckOnly {
+                        expected_verify.extend(
+                            plan.steps
+                                .iter()
+                                .filter(|s| s.kind == singularr_core::flow::StepKind::Verify)
+                                .map(|s| singularr_core::flow::compile::node_id(s.index, s.kind)),
+                        );
+                    }
+                }
                 let (now, written) = self
-                    .folders_of(processor, &library, act.action == ENQUEUE)
+                    .folders_of(processor, &library, act.action == ENQUEUE, &expected_verify)
                     .await?;
                 let Some(written) = written else {
                     return Err(no("The library was never applied", NO_LIBRARY));
@@ -786,29 +808,6 @@ impl ControllerActs {
                     Err(e) => return Err(unread(&e)),
                 };
                 if act.action == ENQUEUE {
-                    if let Some(run) = text(act, "run") {
-                        let stored = store::papers(&self.pool, run)
-                            .await
-                            .map_err(|e| no(&e.to_string(), "error"))?;
-                        let unsafe_plan = stored.is_some_and(|p| {
-                            p.plan
-                                .and_then(|v| {
-                                    serde_json::from_value::<singularr_core::flow::run::Plan>(v)
-                                        .ok()
-                                })
-                                .is_none_or(|p| {
-                                    p.steps
-                                        .iter()
-                                        .any(|s| s.kind == singularr_core::flow::StepKind::Place)
-                                })
-                        });
-                        if unsafe_plan {
-                            return Err(no(
-                                "Reapply the flow and start a new plan with guarded placement.",
-                                OUTSIDE,
-                            ));
-                        }
-                    }
                     // A record of the path would answer for this enqueue: it is removed first.
                     if record.is_some() {
                         return Err(no("A record of the file is in Tdarr", RECORDED));
@@ -1158,8 +1157,34 @@ impl Deliver for ControllerActs {
     }
 }
 
+fn guarded_graph(flow: &Value, expected_verify: &[String]) -> bool {
+    flow["flowPlugins"].as_array().is_some_and(|nodes| {
+        nodes
+            .iter()
+            .all(|n| !n["id"].as_str().is_some_and(|id| id.ends_with("-place")))
+            && expected_verify.iter().all(|id| {
+                nodes.iter().any(|n| {
+                    n["id"].as_str() == Some(id.as_str())
+                        && n["fpEnabled"] == true
+                        && n["pluginName"] == "runCli"
+                })
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn controlled_enqueue_requires_each_live_verify_node() {
+        let planned = vec!["step-3-verify".to_string()];
+        let mut live = serde_json::json!({"flowPlugins":[{"id":"step-3-verify","pluginName":"runCli","fpEnabled":true}]});
+        assert!(super::guarded_graph(&live, &planned));
+        live["flowPlugins"][0]["fpEnabled"] = false.into();
+        assert!(!super::guarded_graph(&live, &planned));
+        live["flowPlugins"] = serde_json::json!([]);
+        assert!(!super::guarded_graph(&live, &planned));
+    }
+
     use super::*;
 
     #[test]

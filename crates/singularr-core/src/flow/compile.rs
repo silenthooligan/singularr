@@ -214,8 +214,8 @@ pub fn template_of(library: &Value) -> Option<Value> {
 }
 
 /// The id of a run step's node.
-fn node_id(s: &RunStep) -> String {
-    format!("step-{}-{}", s.index, s.kind.id().replace('_', "-"))
+pub fn node_id(index: usize, kind: super::StepKind) -> String {
+    format!("step-{index}-{}", kind.id().replace('_', "-"))
 }
 
 /// The nodes' names: the step's name, and its number among the steps of its kind when there
@@ -260,7 +260,7 @@ fn toolkit_node(launcher: &str, s: &RunStep, name: &str, row: usize) -> Value {
         "doesCommandCreateOutputFile": "false",
         "userOutputFilePath": "",
     });
-    node(&node_id(s), name, "runCli", inputs, row)
+    node(&node_id(s.index, s.kind), name, "runCli", inputs, row)
 }
 
 /// The schedule as Tdarr writes it: a slot per hour of the week, `Sun:00-01` to `Sat:23-00`.
@@ -347,7 +347,7 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
         let row = nodes.len();
         nodes.push(match stock {
             Some(health) => node(
-                &node_id(s),
+                &node_id(s.index, s.kind),
                 name,
                 "runHealthCheck",
                 json!({"type":health.id(), "gpuAcceleration":"none"}),

@@ -336,7 +336,6 @@ pub struct Ask<'a> {
     pub source_path: &'a str,
     pub source_size: i64,
     pub planned_print: Option<&'a str>,
-    pub source_seconds: Option<f64>,
     pub root: &'a Root,
     pub title_id: Option<i64>,
     pub season: Option<i32>,
@@ -418,7 +417,7 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
     // ids, the title's original language, the steps hash.
     let mut plan = serde_json::to_value(a.plan).unwrap_or(Value::Null);
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
-                         "source_fingerprint": a.planned_print, "source_content": content, "source_seconds": a.source_seconds, "steps_hash": a.steps_hash});
+                         "source_fingerprint": a.planned_print, "source_content": content, "steps_hash": a.steps_hash});
     let mut tx = journal.begin(pool).await?;
     if a.plan.output.to == singularr_core::flow::To::CheckOnly {
         store::lock_flow(tx.conn(), a.flow_key).await?;
@@ -485,6 +484,20 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
 
 /// The member of a stored plan that holds what run.json says beside the plan.
 pub const FRAME: &str = "frame";
+
+/// A saved plan can predate the guarded writer and its verification requirement.
+pub fn placement_plan_issue(plan: &Plan) -> Option<&'static str> {
+    use singularr_core::flow::StepKind;
+    if plan.steps.iter().any(|step| step.kind == StepKind::Place) {
+        Some("Reapply this processing flow and start a new plan for the placement worker.")
+    } else if plan.output.to != singularr_core::flow::To::CheckOnly
+        && !plan.steps.iter().any(|step| step.kind == StepKind::Verify)
+    {
+        Some("Add a Verify step, reapply this flow, and start a new plan.")
+    } else {
+        None
+    }
+}
 
 /// A journal event of a run: on its title when it has one, else on the run.
 pub fn run_event(kind: &str, run: &Run, actor: &str, extra: Value) -> NewEvent {
@@ -760,17 +773,8 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         tx.commit().await.map_err(db)?;
     }
     let size = run.source_size.unwrap_or_default();
-    if plan
-        .steps
-        .iter()
-        .any(|s| s.kind == singularr_core::flow::StepKind::Place)
-    {
-        fail_stage(
-            deps,
-            run,
-            "Reapply this processing flow and start a new plan for the placement worker.",
-        )
-        .await?;
+    if let Some(reason) = placement_plan_issue(&plan) {
+        fail_stage(deps, run, reason).await?;
         return Ok(false);
     }
     let fp = match source_print(&source, size).await {
@@ -893,12 +897,37 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
     })
     .await
     .map_err(|e| e.to_string())?;
-    if let Err(e) = wrote {
-        tracing::warn!(run = %run.id, error = %e, "a run folder could not be written");
-        fail_stage(deps, run, "Cannot stage the approved source. Check queue space and permissions or review a new plan.").await?;
-        return Err(format!("the run folder could not be written: {e}"));
-    }
+    let file = match wrote {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "a run folder could not be written");
+            fail_stage(deps, run, "Cannot stage the approved source. Check queue space and permissions or review a new plan.").await?;
+            return Err(format!("the run folder could not be written: {e}"));
+        }
+    };
+    // Read the approved staged copy in the background, before enqueueing it for conversion.
+    let runtime = if plan.output.to == singularr_core::flow::To::CheckOnly {
+        None
+    } else {
+        let Ok(seconds) =
+            crate::core::media::primary_video_seconds(&file, Path::new(&queue_path)).await
+        else {
+            fail_stage(
+                deps,
+                run,
+                "Cannot measure the source video. The queued file was kept for review.",
+            )
+            .await?;
+            return Ok(false);
+        };
+        Some(seconds)
+    };
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    if let Some(seconds) = runtime {
+        store::set_source_video_seconds(tx.conn(), &run.id, seconds)
+            .await
+            .map_err(db)?;
+    }
     store::set_run_json(tx.conn(), &run.id, &written)
         .await
         .map_err(db)?;
@@ -931,7 +960,7 @@ fn write_run_folder(
     source: &Path,
     doc: &Value,
     expected: Option<&singularr_platform::placement::Content>,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
         return Err(std::io::Error::new(
@@ -979,7 +1008,7 @@ fn write_run_folder(
         if std::fs::symlink_metadata(link).is_err() {
             symlink(source, link)?;
         }
-        return Ok(());
+        return std::fs::File::open(link);
     }
     let _ = expected;
     Err(std::io::Error::other(
@@ -1504,10 +1533,11 @@ pub async fn cancel(
             .await?
             .filter(|a| outbox::HOLDING.contains(&a.state.as_str()))
     {
-        if a.state == outbox::PENDING
+        let cancel_pending_import = a.state == outbox::PENDING
             && a.kind == super::handback::KIND
             && a.action == crate::engines::arr::IMPORT_FILE
-        {
+            && a.request["phase"] != "rescan";
+        if cancel_pending_import {
             let need = crate::core::model::Need::act(
                 crate::core::model::Area::Processing,
                 &a.integration,
@@ -1520,15 +1550,14 @@ pub async fn cancel(
         let mut conn = deps.pool.acquire().await?;
         store::cancel_asked(&mut conn, id).await?;
         // A profile change follows an import that went through: it still goes, the run says so.
-        if a.kind == super::handback::KIND && a.action == crate::engines::arr::EDIT {
+        if a.kind == super::handback::KIND
+            && (a.action == crate::engines::arr::EDIT || a.request["phase"] == "rescan")
+        {
             store::note_run(&mut conn, id, Some(super::handback::CANCEL_NOTE)).await?;
         }
         drop(conn);
         // A hand-back's import not sent yet goes no further: its cancel closes the run.
-        if a.state == outbox::PENDING
-            && a.kind == super::handback::KIND
-            && a.action == crate::engines::arr::IMPORT_FILE
-        {
+        if cancel_pending_import {
             deps.outbox().cancel(a.id, actor).await?;
         }
         return Ok(store::one(&deps.pool, id).await?.unwrap_or(run));
@@ -1988,10 +2017,7 @@ pub fn decide(
 /// and its bitrate, the file's bitrate, the audio tracks' languages and the default track's.
 pub fn probe_facts(p: &crate::core::media::Probe, f: &mut flow_run::Facts) {
     let bits = |text: Option<&str>| text.and_then(|b| b.trim().parse::<u64>().ok());
-    let video = p.streams.iter().find(|s| {
-        s.codec_type.as_deref() == Some("video")
-            && s.disposition.get("attached_pic").copied().unwrap_or(0) == 0
-    });
+    let video = p.primary_video();
     if let Some(v) = video {
         f.width = v.width;
         f.height = v.height;

@@ -17,14 +17,16 @@ docker run --rm -i --network none --user 0:0 --entrypoint sh \
   "$SMOKE_IMAGE" -ec '
     printf original >/library/Film.mkv
     printf verified >/staging/output.mkv
+    dd if=/dev/zero of=/staging/large.mkv bs=1048576 count=2 2>/dev/null
     cat >/config/roots.json
     chown -R 12001:12001 /library /staging
     chmod 0666 /library/Film.mkv /staging/output.mkv
   ' <<'ROOTS'
-{"libraries":["/library"],"staging":["/staging"]}
+{"libraries":["/library","/limited"],"staging":["/staging"]}
 ROOTS
 docker run -d --name "$id" --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 12001:12001 --group-add 10001 \
+  --tmpfs /limited:rw,noexec,nosuid,size=1m,uid=12001,gid=12001,mode=0755 \
   -e SINGULARR_PLACEMENT_CONFIG=/config/roots.json -e SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock \
   -v "$id-ipc:/run/singularr-placement" -v "$id-library:/library" \
   -v "$id-staging:/staging:ro" -v "$id-config:/config:ro" \
@@ -40,7 +42,7 @@ if docker exec "$id" sh -c 'echo test >/staging/readonly-check' 2>/dev/null; the
   exit 1
 fi
 # Give the client the same read-only library and IPC mounts as the web service.
-client=(docker run --rm -i --network none --read-only --cap-drop ALL --user 10001:10001
+client=(docker run --rm -i --network none --read-only --cap-drop ALL --user 10001:10001 --group-add 12001
   -v "$id-ipc:/ipc:ro" -v "$id-library:/library:ro" "$client_image" python -)
 check_placement() {
   "${client[@]}" "$1" <<'PY'
@@ -68,14 +70,14 @@ intent = {
     "destination": str(path), "staged": "/staging/output.mkv",
     "expected": digest(b"original"), "output": digest(b"verified"),
 }
-def call(operation):
+def call(operation, placement=intent, status="placed"):
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(10)
         s.connect("/ipc/worker.sock")
-        s.sendall(json.dumps({"operation": operation, "placement": intent}).encode() + bytes([10]))
+        s.sendall(json.dumps({"operation": operation, "placement": placement}).encode() + bytes([10]))
         reply = json.loads(s.makefile("rb").readline())
-        assert reply["status"] == "placed", reply
-        return reply["receipt"]
+        assert reply["status"] == status, reply
+        return reply.get("receipt")
 
 receipt = call("place" if phase == "initial" else "status")
 assert call("place") == call("status") == receipt
@@ -83,10 +85,26 @@ assert receipt["path"] == str(path) and receipt["output"] == digest(b"verified")
 assert path.read_bytes() == b"verified"
 stat = path.stat()
 assert (stat.st_uid, stat.st_gid, stat.st_mode & 0o777) == (12001, 12001, 0o666)
+missing = pathlib.Path("/library/Recovered.mkv")
+recovery = dict(intent, id="8b05e25f-20ff-43b2-b6a8-c68e7771fd9d",
+                original=str(missing), destination=str(missing), expected=None)
+assert call("place" if phase == "initial" else "status", recovery) == call("status", recovery)
+assert missing.read_bytes() == b"verified"
+restored = missing.stat()
+assert (restored.st_uid, restored.st_gid, restored.st_mode & 0o777) == (12001, 12001, 0o640)
+if phase == "initial":
+    large = dict(recovery, id="49e19769-94d8-425b-8293-4294ad800e91", original="/limited/large.mkv",
+                 destination="/limited/large.mkv", staged="/staging/large.mkv", output=digest(bytes(2 * 1024 * 1024)))
+    call("place", large, status="review")
 print(json.dumps([receipt, stat.st_dev, stat.st_ino, stat.st_mtime_ns], sort_keys=True))
 PY
 }
 first=$(check_placement initial)
+docker exec "$id" sh -ec '
+  journal=/limited/.singularr-recovery/49e19769-94d8-425b-8293-4294ad800e91
+  test -f "$journal/intent.json"
+  test ! -e "$journal/output.tmp" && test ! -e "$journal/ready" && test ! -e /limited/large.mkv
+'
 docker restart "$id" >/dev/null
 for _ in $(seq 1 30); do
   if docker exec "$id" /app/singularrd placement-health >/dev/null 2>&1; then break; fi
