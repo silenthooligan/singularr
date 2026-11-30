@@ -2412,6 +2412,83 @@ async fn a_movie_is_imported_under_its_planned_name_and_its_profile_set() {
     t.drop_db().await;
 }
 
+/// A terminal legacy manual import may have removed the old file. A failed read-only
+/// rescan cannot explain an empty library slot.
+#[tokio::test]
+async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
+    let Some(t) = TestDb::new("legacy_placement").await else {
+        return;
+    };
+    for (hex, phase) in [("00000a01", Some("rescan")), ("00000a02", None)] {
+        let place = Place::new(hex);
+        std::fs::write(place.source(), vec![5u8; 4096]).unwrap();
+        write_flows(&place);
+        let fake = Arc::new(FakeTdarr::default());
+        fake.arr
+            .commands
+            .lock()
+            .unwrap()
+            .insert(87, json!({"id":87,"status":"failed"}));
+        let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
+        let deps = deps_of(&st, &place);
+        st.engines
+            .access
+            .set_actions(
+                &st.pool,
+                &st.journal,
+                ACTOR,
+                "radarr",
+                &[("import-file".to_owned(), Access::Act)],
+            )
+            .await
+            .unwrap();
+        let frame = json!({"integration":"radarr","type":"radarr","movie":MOVIE,"file":456});
+        let (id, _, output) = inserted_run(&st, &place, hex, NAMED, frame, None, None, None).await;
+        let bytes = std::fs::read(&output).unwrap();
+        let mut request = json!({"run":id,"title":MOVIE,"size":bytes.len(),
+            "fingerprint":runs::fingerprint(Path::new(&output), bytes.len() as u64).unwrap()});
+        if let Some(value) = phase {
+            request["phase"] = json!(value);
+        }
+        let prior: i64 = sqlx::query_scalar(
+            "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request,
+              state, result, actor) VALUES('radarr','manager','import-file',$1,'fixture',$2,
+              'failed',$3,'fixture') RETURNING id",
+        )
+        .bind(&id)
+        .bind(request)
+        .bind(json!({"command":87}))
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        store::set_handback(
+            &mut st.pool.acquire().await.unwrap(),
+            &id,
+            &json!({"previous_imports":[prior]}),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(place.source()).unwrap();
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+        if phase.is_some() {
+            assert!(run.act_id.is_none());
+            assert!(!Path::new(&place.source()).exists());
+            assert_eq!(std::fs::read(&output).unwrap(), bytes);
+        } else {
+            let placement = run.act_id.expect("retained output offered for recovery");
+            st.outbox().send(placement).await.unwrap();
+            let act = wait_act(&st.pool, placement, "sent").await;
+            assert!(act.request["writer"]["expected"].is_null());
+            let destination = act.request["writer"]["destination"].as_str().unwrap();
+            assert_eq!(std::fs::read(destination).unwrap(), bytes);
+        }
+    }
+    t.drop_db().await;
+}
+
 /// A completed worker result still needs independent media evidence before release.
 #[tokio::test]
 async fn an_unverified_output_stays_in_recovery() {
