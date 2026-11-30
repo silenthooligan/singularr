@@ -234,7 +234,8 @@
       if (!localCache.has(x.id)) localCache.set(x.id, { rules: [], ...x, local: true });
       return localCache.get(x.id);
     });
-    return [...local, ...(inbox?.rows.values() || []), ...(data.requests || [])].filter(r => r && r.title && r.title.id);
+    const episodes = data.window ? data.window.episodes.map(MQ.episodes.mapped) : [...(inbox?.rows.values() || [])];
+    return [...local, ...episodes, ...(data.requests || [])].filter(r => r && r.title && r.title.id);
   }
 
   /* ----------------------------------------------------------- cell pieces */
@@ -309,7 +310,7 @@
   }
 
   /* ------------------------------------------------------------ the drawer */
-  let openId = null;
+  let openId = null, focusLoading = null;
   function askedBlock(r) {
     const w = r.what || { type: 'movie' };
     if (kindOf(r) === 'movie') {
@@ -429,10 +430,68 @@
   /* In the view of both kinds each block shows its first rows, so both are in sight; one kind alone shows everything. */
   const SHARED_ROWS = 10;
   const kindNow = () => (KINDS.some(k => k.id === MQ.hash.get('kind')) ? MQ.hash.get('kind') : 'all');
+  function windowParams() {
+    const kind = kindNow();
+    const params = new URLSearchParams({ view: 'window' });
+    for (const [param, key] of [['status', 'view'], ['person', 'by'], ['q', 'q']]) {
+      const value = MQ.hash.get(key);
+      if (value) params.set(param, value);
+    }
+    for (const k of KINDS) {
+      const prefix = 'rq-' + k.id;
+      let size = kind === 'all' ? SHARED_ROWS : 50;
+      try {
+        const saved = Number(localStorage.getItem('mq:table:' + prefix + ':size'));
+        if ([10, 25, 50, 100, 250].includes(saved)) size = saved;
+      } catch {}
+      params.set(k.id + '_size', kind === 'all' || kind === k.id ? size : 0);
+      for (const key of ['sort', 'page']) {
+        const value = MQ.hash.get(prefix + '.' + key);
+        if (value) params.set(k.id + '_' + key, value);
+      }
+    }
+    return params;
+  }
+
+  function countWindow(kind, bucket, field = 'matched', info = data.window) {
+    return info.counts.reduce((sum, c) => sum +
+      ((!kind || kind === 'all' || c.kind === kind) && (!bucket || bucket === 'all' || c.bucket === bucket) ? c[field] : 0), 0);
+  }
+
+  let currentWindow = '', pendingWindow = '', generation = 0, timer;
+  function scheduleWindow(view, force = false) {
+    if (!data.window) return;
+    const key = windowParams().toString();
+    const message = $('[data-window-status]', view);
+    if (!message) return;
+    if (!force && key === pendingWindow) return;
+    clearTimeout(timer);
+    const token = ++generation;
+    if (!force && key === currentWindow) {
+      pendingWindow = ''; message.replaceChildren(); view.removeAttribute('aria-busy'); return;
+    }
+    pendingWindow = key;
+    view.setAttribute('aria-busy', 'true');
+    message.textContent = 'Updating requests…';
+    timer = setTimeout(async () => {
+      try {
+        const next = await MQ.api('/requests?' + key);
+        if (!next?.window) throw new Error();
+        if (token !== generation || !view.isConnected) return;
+        currentWindow = key; pendingWindow = '';
+        data = next; rows = allRows(); updateTotals(); drawRequests.pick?.(); checkId();
+      } catch {
+        if (token !== generation) return;
+        pendingWindow = '';
+        message.innerHTML = String(html`Could not load these requests. <button type="button" class="mq-link" data-retry-window>Retry</button>`);
+      } finally { if (token === generation) view.removeAttribute('aria-busy'); }
+    }, 100);
+  }
+
   function drawRequests(view, kindbar) {
     const st = () => ({ kind: kindNow(), view: VIEWS.find(x => x.id === MQ.hash.get('view')) || VIEWS[0], q: MQ.hash.get('q', ''), by: MQ.hash.get('by', '') });
     const kind = kindNow();
-    view.innerHTML = String(html`<div class="mq-toolbar rq-controls"><span class="mq-row rq-views" data-views></span><span data-by></span></div><div data-blocks></div>`);
+    view.innerHTML = String(html`<div class="mq-toolbar rq-controls"><span class="mq-row rq-views" data-views></span><span data-by></span><span role="status" data-window-status></span></div><div data-blocks></div>`);
     for (const k of KINDS) delete tables[k.id];
     for (const k of KINDS.filter(x => kind === 'all' || x.id === kind)) {
       const cfg = {
@@ -445,6 +504,10 @@
           loadQueueDetails(visible);
           if (k.id === 'movie') loadMovieFiles(visible); else loadShowRecords(visible);
         },
+        ...(data.window ? {
+          pageTotal: () => countWindow(k.id, st().view.id),
+          onSize: () => scheduleWindow(view),
+        } : {}),
         rowAttrs: r => (isWait(r) ? ' data-wait="1"' : ''),
         empty: { title: '', text: '', icon: k.icon },
       };
@@ -460,38 +523,41 @@
       const words = s.q.toLowerCase().split(/\s+/).filter(Boolean);
       const text = r => `${r.code || ''} ${r.intentId ? MQ.episodes.label(r.status) : ''} ${r.title.title} ${r.title.year || ''} ${r.by?.name || ''} ${askedWords(r.what).text} ${MQ.state(r.status).label} ${r.target || ''}`.toLowerCase();
       const base = rows.filter(r => (!words.length || words.every(w => text(r).includes(w))) && (!s.by || r.by?.id === s.by));
-      const inKind = s.kind === 'all' ? base : base.filter(r => kindOf(r) === s.kind);
+      const count = (kind, status) => data.window ? countWindow(kind, status.id) : base.filter(r => (kind === 'all' || kindOf(r) === kind) && status.test(r)).length;
 
       /* The kind switch under the page head, and the status views, counted in the search at hand. */
       kindbar.replaceChildren(MQ.seg([
-        { id: 'all', label: 'All', count: base.filter(s.view.test).length },
-        ...KINDS.map(k => ({ id: k.id, label: k.label, icon: k.icon, count: base.filter(r => kindOf(r) === k.id && s.view.test(r)).length })),
+        { id: 'all', label: 'All', count: count("all", s.view) },
+        ...KINDS.map(k => ({ id: k.id, label: k.label, icon: k.icon, count: count(k.id, s.view) })),
       ], s.kind, v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Type'));
       $('[data-views]', view).innerHTML = String(MQ.join(VIEWS.map(v => {
-        const n = inKind.filter(v.test).length;
+        const n = count(s.kind, v);
         return html`<button class="mq-chip" data-rqview="${v.id}" aria-pressed="${v === s.view}">${v.tone === 'warn' && n ? html`<span class="mq-dot" data-tone="warn"></span>` : ''}${v.label}<small>${fmt.num(n)}</small></button>`;
       })));
       const p = s.by ? people.find(x => x.id === s.by) || rows.find(r => r.by?.id === s.by)?.by : null;
       $('[data-by]', view).innerHTML = s.by ? String(html`<button class="mq-chip" data-active="1" data-clear-by>Requested by: <b>${p?.name || s.by}</b>${icon('x')}</button>`) : '';
 
+      const byId = new Map(rows.map(r => [r.id, r]));
       for (const k of KINDS) {
         const t = tables[k.id];
         if (!t) continue;
         const mine = base.filter(r => kindOf(r) === k.id);
-        const shown = mine.filter(s.view.test);
-        t.cfg.empty.title = mine.length && s.view.word ? `None ${s.view.word}` : words.length || s.by ? 'No results' : `No ${k.one} requests`;
+        const shown = data.window ? data.window.order.map(id => byId.get(id)).filter(r => r && kindOf(r) === k.id) : mine.filter(s.view.test);
+        t.cfg.empty.title = count(k.id, VIEWS[0]) && s.view.word ? `None ${s.view.word}` : words.length || s.by ? 'No results' : `No ${k.one} requests`;
         t.cfg.empty.text = '';
         t.update(shown);
         /* The block's summary: its requests by status. */
-        $('[data-meta]', t.el).textContent = VIEWS.slice(1).map(v => [v, mine.filter(v.test).length]).filter(([, n]) => n).map(([v, n]) => `${fmt.num(n)} ${v.word}`).join(' · ');
+        $('[data-meta]', t.el).textContent = VIEWS.slice(1).map(v => [v, count(k.id, v)]).filter(([, n]) => n).map(([v, n]) => `${fmt.num(n)} ${v.word}`).join(' · ');
       }
 
+      scheduleWindow(view);
     };
 
     view.onclick = e => {
+      if (e.target.closest("[data-retry-window]")) { scheduleWindow(view, true); return; }
       const native = e.target.closest('[data-episode-open]'); if (native) { e.preventDefault(); MQ.hash.set({ id: native.dataset.episodeOpen }); return; }
       const v = e.target.closest('[data-rqview]');
-      if (v) { MQ.hash.set({ view: v.dataset.rqview === 'all' ? null : v.dataset.rqview }); return; }
+      if (v) { MQ.hash.set({ view: v.dataset.rqview === 'all' ? null : v.dataset.rqview, 'rq-movie.page': null, 'rq-show.page': null }); return; }
       const only = e.target.closest('[data-only]');
       if (only) { e.preventDefault(); MQ.hash.set({ kind: only.dataset.only }); scrollTo({ top: 0 }); return; }
       if (e.target.closest('[data-clear-by]')) { MQ.hash.set({ by: null }); return; }
@@ -511,14 +577,16 @@
   let openWho = null;
   function openPerson(p) {
     openWho = p.id;
-    const mine = rows.filter(r => r.by?.id === p.id);
+    let mine = rows.filter(r => r.by?.id === p.id);
+    let personWindow;
     const q = quotaOf(p);
     const list = (kind, label) => {
       const of = mine.filter(r => kindOf(r) === kind);
       if (!of.length) return '';
-      return html`<h4>${label} (${fmt.num(of.length)})</h4><div class="mq-panel"><div class="mq-list">${of.slice(0, 6).map(r => html`<a class="mq-list-row" href="#" data-open-req="${r.id}" style="grid-template-columns:auto minmax(0,1fr) auto">${MQ.art(r.title.poster, 'w92', '', 'mq-thumb')}<div><b>${r.title.title}</b><small>${MQ.join([kind === 'show' ? askedWords(r.what).text : '', r.at ? fmt.rel(r.at) : ''], ' · ')}</small></div>${MQ.stateDot(r.status)}</a>`)}</div></div>`;
+      return html`<h4>${label} (${fmt.num(personWindow ? countWindow(kind, "all", "matched", personWindow) : of.length)})</h4><div class="mq-panel"><div class="mq-list">${of.slice(0, 6).map(r => html`<a class="mq-list-row" href="#" data-open-req="${r.id}" style="grid-template-columns:auto minmax(0,1fr) auto">${MQ.art(r.title.poster, 'w92', '', 'mq-thumb')}<div><b>${r.title.title}</b><small>${MQ.join([kind === 'show' ? askedWords(r.what).text : '', r.at ? fmt.rel(r.at) : ''], ' · ')}</small></div>${MQ.stateDot(r.status)}</a>`)}</div></div>`;
     };
-    MQ.drawer({
+    const history = () => mine.length ? html`${list('movie', 'Movie requests')}${list('show', 'Show requests')}` : html`<h4>Requests</h4><p class="muted">No requests</p>`;
+    const drawer = MQ.drawer({
       title: p.name, sub: MQ.join([roleLabel(p.role), p.lastSeen ? `last seen ${fmt.rel(p.lastSeen)}` : ''], raw(' · ')),
       art: MQ.avatar(p.name, 'mq-avatar--lg'),
       body: html`
@@ -526,14 +594,28 @@
         ${q.movies || q.seasons ? html`<div class="rq-meters">${meter(q.movies, 'Movies')}${meter(q.seasons, 'Seasons')}</div>` : html`<p class="muted">No limits</p>`}
         <h4>Approval</h4>
         ${p.autoApprove == null ? '' : html`<p>${p.autoApprove ? 'Automatic' : 'Manual'}</p>`}
-        ${list('movie', 'Movie requests')}${list('show', 'Show requests')}
-        ${!mine.length ? html`<h4>Requests</h4><p class="muted">No requests</p>` : ''}`,
-      foot: html`${mine.length ? html`<a class="mq-btn" href="#by=${encodeURIComponent(p.id)}" data-their>${icon('requests', 'mq-icon--sm')}View requests</a>` : ''}<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.to('settings', null, { tab: 'people' })}">People and access${icon('right', 'mq-icon--sm')}</a>`,
+        <div data-person-history aria-live="polite">${data.window ? 'Loading recent requests…' : history()}</div>`,
+      foot: html`${data.window || mine.length ? html`<a class="mq-btn" href="#by=${encodeURIComponent(p.id)}" data-their>${icon('requests', 'mq-icon--sm')}View requests</a>` : ''}<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.to('settings', null, { tab: 'people' })}">People and access${icon('right', 'mq-icon--sm')}</a>`,
       onClose: () => { if (openWho === p.id) { openWho = null; if (MQ.hash.get('who')) MQ.hash.set({ who: null }); } MQ.table.unmark(); },
-    }).el.addEventListener('click', e => {
-      const o = e.target.closest('[data-open-req]');
-      if (o) { e.preventDefault(); const r = rows.find(x => x.id === o.dataset.openReq); if (r) MQ.hash.set({ tab: null, who: null, id: r.id }); }
     });
+    drawer.el.addEventListener('click', e => {
+      const o = e.target.closest('[data-open-req]');
+      if (o) { e.preventDefault(); MQ.hash.set({ tab: null, who: null, id: o.dataset.openReq }); }
+      if (e.target.closest('[data-their]')) {
+        e.preventDefault(); MQ.hash.set({tab:null, who:null, by:p.id, kind:null, view:null, q:null, 'rq-movie.page':null, 'rq-show.page':null});
+      }
+    });
+    if (data.window) {
+      MQ.api('/requests?' + new URLSearchParams({view:'window',person:p.id,movie_size:6,show_size:6})).then(answer => {
+        const host = $('[data-person-history]', drawer.el);
+        if (!host || !drawer.el.isConnected) return;
+        if (!answer?.window) { host.textContent = 'Could not load recent requests.'; return; }
+        personWindow = answer.window;
+        const items = new Map([...answer.requests, ...personWindow.episodes.map(MQ.episodes.mapped)].filter(Boolean).map(r => [r.id,r]));
+        mine = personWindow.order.map(id => items.get(id)).filter(Boolean);
+        host.innerHTML = String(history());
+      });
+    }
   }
   /* #id=r-12 opens that request's drawer: a row sets it, and Home, the bell and the journal link to it, so an open
      request can be linked and reloaded. The row is marked after every table has drawn itself again. */
@@ -546,6 +628,10 @@
     if (native && MQ.episodes.enabled() && Number.isSafeInteger(Number(native[1]))) {
       openId = id;
       MQ.episodes.open(Number(native[1]), r, update => {
+        if (data.window) {
+          if (r && r.status !== update.state) scheduleWindow($('#view'), true);
+          return;
+        }
         const row = inbox?.rows.get(id);
         if (row && row.status !== update.state) { row.status = update.state; drawRequests.pick?.(); updateTotals(); }
       }, () => {
@@ -553,6 +639,17 @@
         MQ.table.unmark();
         if (document.activeElement === document.body) document.querySelector('a[data-episode-open="' + id + '"]')?.focus();
       });
+      return;
+    }
+    if (!r && data.window && /^r-[1-9]\d*$/.test(id)) {
+      if (focusLoading === id) return;
+      focusLoading = id;
+      MQ.api('/requests?' + new URLSearchParams({view:'window',movie_size:0,show_size:0,focus:id})).then(answer => {
+        if (focusLoading !== id || MQ.hash.get('id') !== id) return;
+        const item = answer?.requests?.find(x => x.id === id);
+        if (item) { loadQueueDetails([item]); openRequest(item); }
+        else MQ.toast(answer?.window ? 'Request no longer available' : 'Could not load request');
+      }).finally(() => { if (focusLoading === id) focusLoading = null; });
       return;
     }
     if (!r) return;
@@ -602,21 +699,26 @@
     id: 'requests', title: 'Requests',
     async render(root) {
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
-      data = MQ.live ? await MQ.api('/requests?view=inbox') : await MQ.data('requests.json');
+      currentWindow = windowParams().toString();
+      const initial = new URLSearchParams(currentWindow);
+      const focus = MQ.hash.get('id', '');
+      if (/^r-[1-9]\d*$/.test(focus)) initial.set('focus', focus);
+      data = MQ.live ? await MQ.api('/requests?' + initial) : await MQ.data('requests.json');
       if (!Array.isArray(data?.requests)) throw new Error('Requests could not be loaded.');
       directoryKnown = !MQ.live;
       requesterSummaries.clear();
       people = data.people || [];
       roles = new Map((data.roles || []).map(x => [x.id, x.label]));
-      if (MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
+      if (!data.window && MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
         rows = allRows(); drawRequests.pick?.(); checkId();
         inbox.controls($('[data-intake-pages]', root));
         updateTotals();
       });
-      const summary = () => MQ.plural(rows.filter(isWait).length, 'pending request') + ', ' + rows.filter(r => MOVING.includes(r.status)).length + ' in progress';
+      const total = () => data.window ? countWindow('all', 'all', 'overall') : rows.length;
+      const summary = () => MQ.plural(data.window ? countWindow('all','waiting','overall') : rows.filter(isWait).length, 'pending request') + ', ' + (data.window ? countWindow('all','moving','overall') : rows.filter(r => MOVING.includes(r.status)).length) + ' in progress';
       let tabs = null;
       updateTotals = () => {
-        tabs?.setCount('requests', rows.length);
+        tabs?.setCount('requests', total());
         const head = $('.mq-head-meta', root);
         if (head) head.textContent = summary();
       };
@@ -636,16 +738,16 @@
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: 'Requests',
-        meta: inbox || rows.length ? summary() : '',
+        meta: data.window || inbox || rows.length ? summary() : '',
         actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}Request rules</a>`,
       })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div><div class="ep-pages" data-intake-pages></div></div>`);
       const view = $('#view', root);
       const q = $('#q', root);
       q.value = MQ.hash.get('q', '');
-      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
+      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null, 'rq-movie.page': null, 'rq-show.page': null });
 
       let tab = null;
-      const sections = [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
+      const sections = [{ id: 'requests', label: 'Requests', count: total() }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
       if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
       tabs = MQ.tabs.mount($('#tabs', root), sections, next => {
         MQ.drawer.current?.close();

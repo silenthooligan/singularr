@@ -166,6 +166,13 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<Option<RequestRow>, sqlx::Err
     qb.build_query_as::<RequestRow>().fetch_optional(pool).await
 }
 
+/// Rich records only for the slice selected by inbox paging.
+pub async fn inbox_rows(pool: &PgPool, ids: &[i64]) -> Result<Vec<RequestRow>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(ROW_SELECT);
+    qb.push(" WHERE r.id = ANY(").push_bind(ids).push(")");
+    qb.build_query_as().fetch_all(pool).await
+}
+
 /// Every show request for one of these TMDB ids, on either site: what the season gate counts.
 pub async fn show_requests<'e>(
     db: impl sqlx::PgExecutor<'e>,

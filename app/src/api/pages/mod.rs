@@ -12,6 +12,7 @@ mod cache;
 mod calendar;
 pub(in crate::api) mod cards;
 mod home;
+mod inbox;
 pub(in crate::api) mod labels;
 mod library;
 mod managers;
@@ -194,24 +195,27 @@ async fn activity_wanted(State(state): State<AppState>) -> ApiResult<Activity> {
     ))
 }
 
-#[derive(serde::Deserialize)]
-struct RequestsQuery {
-    view: Option<String>,
-    person: Option<String>,
-}
-
 /// Every request, newest first: the title, what was asked (the movie or seasons), the target,
 /// who asked, the status in the client's words, the season gate, the downloads; and the people
 /// who ask.
 #[utoipa::path(get, path = "/api/v1/requests", tag = "pages",
-    params(("view" = Option<String>, Query, description = "inbox for requests, people for requester summaries, or omit for both."),
-           ("person" = Option<String>, Query, description = "Optional requester ID in the people view.")),
+    params(inbox::InboxQuery),
     responses((status = 200, body = RequestsPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn requests_route(
     State(state): State<AppState>,
-    ApiQuery(query): ApiQuery<RequestsQuery>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(query): ApiQuery<inbox::InboxQuery>,
 ) -> ApiResult<RequestsPage> {
     match (query.view.as_deref(), query.person.as_deref()) {
+        (Some("window"), _) => Ok(Json(
+            inbox::page(
+                &state,
+                super::gates::decide(&caller, "get", Some("/requests/intents/{id}/episode"))
+                    .is_ok(),
+                query,
+            )
+            .await?,
+        )),
         (None, None) => Ok(Json(requests::requests(&state, true).await?)),
         (Some("inbox"), None) => Ok(Json(requests::requests(&state, false).await?)),
         (Some("people"), who) => {
@@ -226,7 +230,7 @@ async fn requests_route(
             Ok(Json(requests::directory(&state, person).await?))
         }
         _ => Err(AppError::bad_request(
-            "Choose inbox or people for the request view",
+            "Choose window, inbox or people for the request view",
         )),
     }
 }

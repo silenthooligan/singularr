@@ -38,6 +38,8 @@
      grid       row -> card markup. Adds a posters and table switch: in posters mode the same filtered, sorted, paged rows
                 are drawn as cards (a sort menu replaces the column heads). mode: 'grid' | 'table' is the first choice
      sticky     'tabs' when the page has sticky tabs above the table
+     pageTotal  () -> filtered total for an externally sorted, already paged slice
+     onSize     () -> page size changed, including while already on page one
      onShow     (rows) -> void, called after each draw with the rows now on screen (a page loads what only those rows need)
    returns { el, update(rows), patch(row), state, visible(), selected(), mode(), setMode(m) } */
 (() => {
@@ -191,11 +193,11 @@
       const s = st();
       const visible = cols.filter(c => c.always || !hidden.has(c.key));
       let list = filtered(s);
-      if (s.sort) { const c = cols.find(x => x.key === s.sort.key); if (c) { const sv = c.sortValue || (r => val(c, r)); const d = s.sort.dir === 'desc' ? -1 : 1; list = [...list].sort((a, b) => { const x = sv(a); const y = sv(b); const e = (x == null || x === '') - (y == null || y === ''); return e || d * cmp(x, y); }); } }
-      const total = list.length;
+      if (!cfg.pageTotal && s.sort) { const c = cols.find(x => x.key === s.sort.key); if (c) { const sv = c.sortValue || (r => val(c, r)); const d = s.sort.dir === 'desc' ? -1 : 1; list = [...list].sort((a, b) => { const x = sv(a); const y = sv(b); const e = (x == null || x === '') - (y == null || y === ''); return e || d * cmp(x, y); }); } }
+      const total = cfg.pageTotal ? cfg.pageTotal() : list.length;
       const pages = s.size ? Math.max(1, Math.ceil(total / s.size)) : 1;
       const page = Math.min(s.page, pages);
-      shown = s.size ? list.slice((page - 1) * s.size, page * s.size) : list;
+      shown = s.size && !cfg.pageTotal ? list.slice((page - 1) * s.size, page * s.size) : list;
       table.dataset.density = density;
 
       /* views */
@@ -330,7 +332,7 @@
       }
       const opt = e.target.closest('[data-opt]');
       if (opt) { const k = opt.dataset.opt; const cur = new Set(st().f[k] || []); opt.checked ? cur.add(opt.dataset.v) : cur.delete(opt.dataset.v); set({ ['f.' + k]: pack([...cur]) || null, page: null }); return; }
-      if (e.target.matches('[data-sortsel]')) { const c = cols.find(x => x.key === e.target.value); set({ sort: `${c.key}:${['num', 'size', 'date', 'rel', 'progress'].includes(c.type) ? 'desc' : 'asc'}`, page: null }); return; } if (e.target.matches('[data-size]')) { keep('size', Number(e.target.value)); set({ page: null }); draw(); } });
+      if (e.target.matches('[data-sortsel]')) { const c = cols.find(x => x.key === e.target.value); set({ sort: `${c.key}:${['num', 'size', 'date', 'rel', 'progress'].includes(c.type) ? 'desc' : 'asc'}`, page: null }); return; } if (e.target.matches('[data-size]')) { keep('size', Number(e.target.value)); set({ page: null }); draw(); cfg.onSize?.(); } });
     q?.addEventListener('input', () => set({ q: q.value.trim() || null, page: null }));
     el.addEventListener('pointerenter', () => { active = ctl; });
     /* Escape in the Filter panel closes it, and the Filter button has the focus again. */

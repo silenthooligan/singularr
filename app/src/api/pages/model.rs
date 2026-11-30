@@ -400,8 +400,41 @@ pub struct WantedRow {
 /// `GET /api/v1/requests`: every request, newest first, and the people who ask.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct RequestsPage {
+    /// Page totals and display order when selecting an inbox window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<InboxWindow>,
     pub requests: Vec<RequestItem>,
     pub people: Vec<Person>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct InboxCount {
+    pub kind: String,
+    pub bucket: String,
+    pub overall: i64,
+    pub matched: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema, sqlx::FromRow)]
+pub struct InboxEpisode {
+    pub id: i64,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub seasons: Vec<i32>,
+    pub episode_number: i32,
+    pub requested_by: String,
+    pub asked_at: DateTime<Utc>,
+    #[serde(rename = "episodeState")]
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct InboxWindow {
+    pub counts: Vec<InboxCount>,
+    pub order: Vec<String>,
+    pub episodes: Vec<InboxEpisode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]

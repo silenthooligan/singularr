@@ -451,6 +451,106 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
     assert_eq!(summary["people"], serde_json::json!([first_person]));
     let list = page["requests"].as_array().unwrap();
     assert_eq!(list.len() as i64, REQUESTS);
+    let (elapsed, window_body) = timed(&app, "/api/v1/requests?view=window").await;
+    let window: serde_json::Value = serde_json::from_slice(&window_body).unwrap();
+    let order = window["window"]["order"].as_array().unwrap();
+    assert_eq!(order.len(), 20);
+    assert_eq!(window["requests"].as_array().unwrap().len(), 20);
+    assert!(window_body.len() < body.len() / 10);
+    let groups = window["window"]["counts"].as_array().unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g["overall"].as_i64().unwrap())
+            .sum::<i64>(),
+        REQUESTS
+    );
+    for kind in ["movie", "show"] {
+        let first: Vec<_> = list
+            .iter()
+            .filter(|r| r["title"]["kind"] == kind)
+            .take(10)
+            .collect();
+        let actual: Vec<_> = order
+            .iter()
+            .filter_map(|id| {
+                window["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| &r["id"] == id && r["title"]["kind"] == kind)
+            })
+            .collect();
+        assert_eq!(
+            actual, first,
+            "the smaller response must retain ratings, rules, motion and order"
+        );
+        for bucket in ["available", "moving", "waiting", "declined"] {
+            let n = list
+                .iter()
+                .filter(|r| {
+                    r["title"]["kind"] == kind
+                        && match r["status"].as_str().unwrap() {
+                            "available" | "partial" => bucket == "available",
+                            "declined" => bucket == "declined",
+                            "pending" | "requested" => bucket == "waiting",
+                            _ => bucket == "moving",
+                        }
+                })
+                .count();
+            assert_eq!(
+                groups
+                    .iter()
+                    .find(|g| g["kind"] == kind && g["bucket"] == bucket)
+                    .and_then(|g| g["matched"].as_u64())
+                    .unwrap_or(0),
+                n as u64
+            );
+        }
+    }
+    let (_, other) = timed(
+        &app,
+        "/api/v1/requests?view=window&movie_page=2&show_size=0",
+    )
+    .await;
+    let other: serde_json::Value = serde_json::from_slice(&other).unwrap();
+    assert_eq!(
+        other["window"]["order"].as_array().unwrap(),
+        &list
+            .iter()
+            .filter(|r| r["title"]["kind"] == "movie")
+            .skip(10)
+            .take(10)
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>()
+    );
+    let old = list.last().unwrap();
+    let (_, focused) = timed(
+        &app,
+        &format!(
+            "/api/v1/requests?view=window&movie_size=0&show_size=0&focus={}",
+            old["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    let focused: serde_json::Value = serde_json::from_slice(&focused).unwrap();
+    assert_eq!(focused["requests"], serde_json::json!([old]));
+    assert_eq!(focused["window"]["order"], serde_json::json!([]));
+    let (_, filtered) = timed(&app,&format!("/api/v1/requests?view=window&status=available&person={id}&movie_sort=title:asc&show_sort=progress:desc")).await;
+    let filtered: serde_json::Value = serde_json::from_slice(&filtered).unwrap();
+    assert!(
+        filtered["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["by"]["id"] == id
+                && matches!(r["status"].as_str(), Some("available" | "partial")))
+    );
+    report(&format!(
+        "first window: {elapsed:.0} ms, {} bytes, {} visible out of {REQUESTS}",
+        window_body.len(),
+        order.len()
+    ));
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
     for r in list {
         *statuses
