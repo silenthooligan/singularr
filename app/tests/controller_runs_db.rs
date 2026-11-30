@@ -2419,7 +2419,11 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
     let Some(t) = TestDb::new("legacy_placement").await else {
         return;
     };
-    for (hex, phase) in [("00000a01", Some("rescan")), ("00000a02", None)] {
+    for (hex, phase, relocated) in [
+        ("00000a01", Some("rescan"), false),
+        ("00000a02", None, true),
+        ("00000a03", None, false),
+    ] {
         let place = Place::new(hex);
         std::fs::write(place.source(), vec![5u8; 4096]).unwrap();
         write_flows(&place);
@@ -2429,6 +2433,17 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             .lock()
             .unwrap()
             .insert(87, json!({"id":87,"status":"failed"}));
+        fake.arr.files.lock().unwrap().insert(MOVIE, Vec::new());
+        let folder = if relocated {
+            place.at("other-library")
+        } else {
+            place.movie_folder()
+        };
+        fake.arr
+            .movies
+            .lock()
+            .unwrap()
+            .insert(MOVIE, json!({"id":MOVIE,"path":folder}));
         let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
         let deps = deps_of(&st, &place);
         st.engines
@@ -2473,12 +2488,14 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             .await
             .unwrap();
         let run = store::one(&st.pool, &id).await.unwrap().unwrap();
-        if phase.is_some() {
+        if phase.is_some() || relocated {
             assert!(run.act_id.is_none());
             assert!(!Path::new(&place.source()).exists());
             assert_eq!(std::fs::read(&output).unwrap(), bytes);
         } else {
-            let placement = run.act_id.expect("retained output offered for recovery");
+            let placement = run
+                .act_id
+                .unwrap_or_else(|| panic!("recovery did not queue: {:?}", run));
             st.outbox().send(placement).await.unwrap();
             let act = wait_act(&st.pool, placement, "sent").await;
             assert!(act.request["writer"]["expected"].is_null());

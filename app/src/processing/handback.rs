@@ -1026,7 +1026,7 @@ async fn print_of(output: &Path, size: i64) -> std::io::Result<OutputPrint> {
 async fn recover_missing(
     pool: &PgPool,
     engine: &Arc<dyn LibraryEngine>,
-    run: &str,
+    run: &Run,
     frame: &Value,
     print: Option<&OutputPrint>,
     hb: &Handback,
@@ -1048,7 +1048,7 @@ async fn recover_missing(
         || act.action != IMPORT_FILE
         || act.state != FAILED
         || request.get("phase").is_some()
-        || request["run"].as_str() != Some(run)
+        || request["run"].as_str() != Some(run.id.as_str())
         || request["title"].as_i64() != Some(ids.title)
         || OutputPrint::of(request).as_ref() != Some(print)
     {
@@ -1057,6 +1057,21 @@ async fn recover_missing(
     let Some(command_id) = act.result.as_ref().and_then(|r| r["command"].as_i64()) else {
         return Ok(());
     };
+    let Some(title) = engine
+        .title_record(ids.title)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if title["id"].as_i64() != Some(ids.title)
+        || !title["path"]
+            .as_str()
+            .zip(run.source_path.as_deref())
+            .is_some_and(|(folder, source)| lies_in(source, folder))
+    {
+        return Ok(());
+    }
     if engine
         .command(command_id)
         .await
@@ -1211,7 +1226,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
     recover_missing(
         &deps.pool,
         &engine,
-        &run.id,
+        run,
         &p.frame,
         print.as_ref(),
         &p.hb,
@@ -1959,8 +1974,9 @@ impl HandbackActs {
         &self,
         engine: &Arc<dyn LibraryEngine>,
         act: &Act,
+        media_run: &Run,
     ) -> Result<Identity, String> {
-        let run = act.request["run"].as_str().unwrap_or_default();
+        let run = media_run.id.as_str();
         let Some(p) = store::papers(&self.pool, run).await.map_err(db)? else {
             return Err("the run has no papers".to_string());
         };
@@ -1977,7 +1993,7 @@ impl HandbackActs {
         recover_missing(
             &self.pool,
             engine,
-            run,
+            media_run,
             &frame,
             print.as_ref(),
             &hb,
@@ -2040,7 +2056,7 @@ impl HandbackActs {
             return Err(no("Not the run's title", OUT_OF_BOUNDS));
         }
         let checked = self
-            .check_again(engine, act)
+            .check_again(engine, act, &run)
             .await
             .map_err(|e| no(&e, super::worker_acts::UNREACHABLE))?;
         if !checked.passes() {

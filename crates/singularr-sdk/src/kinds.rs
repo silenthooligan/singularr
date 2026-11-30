@@ -566,6 +566,10 @@ pub trait LibraryEngine: Send + Sync {
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
         Ok(None)
     }
+    /// The current catalog record for this movie or series, including its library directory.
+    async fn title_record(&self, title: i64) -> Result<Option<Value>, EngineError> {
+        self.movie_record(title).await
+    }
     /// One movie's record as the manager writes it (`/movie/{id}`). `None`: not offered, or no
     /// such movie.
     async fn movie_record(&self, _movie: i64) -> Result<Option<Value>, EngineError> {

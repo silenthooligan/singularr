@@ -316,9 +316,13 @@ impl ArrClient {
             .await
     }
 
-    /// One movie's record as Radarr writes it. `None` for one it does not know: a 404.
-    async fn movie_record(&self, movie: i64) -> Result<Option<Value>, EngineError> {
-        let url = format!("{}/api/v3/movie/{movie}", self.base);
+    /// A single movie or series record. `None` for one it does not know: a 404.
+    async fn title_record(
+        &self,
+        resource: &'static str,
+        id: i64,
+    ) -> Result<Option<Value>, EngineError> {
+        let url = format!("{}/api/v3/{resource}/{id}", self.base);
         let res = self
             .out
             .send(OutRequest::get(&url).header("X-Api-Key", self.api_key.clone()))
@@ -331,7 +335,7 @@ impl ArrClient {
             .map(Some)
             .map_err(|e| EngineError::Decode {
                 engine: self.engine.id.clone(),
-                what: "movie",
+                what: resource,
                 message: e.to_string(),
             })
     }
@@ -2109,7 +2113,7 @@ impl LibraryEngine for Radarr {
     }
 
     async fn movie_record(&self, movie: i64) -> Result<Option<Value>, EngineError> {
-        self.client.movie_record(movie).await
+        self.client.title_record("movie", movie).await
     }
 }
 
@@ -2338,6 +2342,10 @@ impl LibraryEngine for Sonarr {
 
     async fn parse_record(&self, name: &str) -> Result<Option<Value>, EngineError> {
         self.0.parse_record(name).await.map(Some)
+    }
+
+    async fn title_record(&self, series: i64) -> Result<Option<Value>, EngineError> {
+        self.client.title_record("series", series).await
     }
 
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
