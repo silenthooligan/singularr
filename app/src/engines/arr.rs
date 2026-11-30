@@ -2068,6 +2068,44 @@ impl Radarr {
 
 #[async_trait]
 impl LibraryEngine for Radarr {
+    async fn companion_files(
+        &self,
+        title: i64,
+    ) -> Result<Option<Vec<super::CompanionFile>>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Extra {
+            movie_id: i64,
+            relative_path: Option<String>,
+            extension: Option<String>,
+            language_tags: Option<Vec<String>>,
+            #[serde(rename = "type")]
+            kind: Option<String>,
+        }
+        let extras: Vec<Extra> = self
+            .client
+            .get_limited(
+                "companion files",
+                &format!("/extrafile?movieId={title}"),
+                1024 * 1024,
+            )
+            .await?;
+        let mut files: Vec<_> = extras
+            .into_iter()
+            .filter(|row| row.movie_id == title)
+            .filter_map(|row| {
+                Some(super::CompanionFile {
+                    relative_path: row.relative_path.filter(|name| !name.trim().is_empty())?,
+                    kind: row.kind.unwrap_or_else(|| "other".into()),
+                    extension: row.extension,
+                    languages: row.language_tags.unwrap_or_default(),
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        Ok(Some(files))
+    }
+
     async fn storage_roots(&self) -> Result<Vec<super::ReportedFolder>, EngineError> {
         self.client.storage_roots().await
     }
@@ -2610,6 +2648,17 @@ mod tests {
             api_key: Some("test-key".to_string()),
         };
         ArrClient::new(&config, out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn companion_inventory_is_scoped_to_the_movie_and_reports_support() {
+        let (manager, calls) = radarr();
+        calls.answer(Method::Get, "/api/v3/extrafile", 200, r#"[{"movieId":4,"relativePath":"Feature.en.srt","type":"subtitle","extension":".srt","languageTags":["en"]},{"movieId":5,"relativePath":"Other.srt"},{"movieId":4,"relativePath":null}]"#);
+        let files = manager.companion_files(4).await.unwrap().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "Feature.en.srt");
+        assert_eq!(files[0].languages, ["en"]);
+        assert!(sonarr().0.companion_files(4).await.unwrap().is_none());
     }
 
     fn radarr() -> (Radarr, Arc<Recorded>) {

@@ -278,6 +278,9 @@ pub struct LibraryFile {
     pub runtime: Option<i64>,
     pub fps: Option<f64>,
     pub group: Option<String>,
+    /// Path in this copy's own library, including the season folder when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     pub file_name: String,
     pub scene_name: Option<String>,
     pub added: Option<DateTime<Utc>>,
@@ -648,7 +651,12 @@ pub struct EpisodeFile {
     pub group: Option<String>,
     pub score: Option<i32>,
     pub added: Option<DateTime<Utc>>,
+    /// Path in this copy's own library, including the season folder when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     pub file_name: String,
+    #[serde(default)]
+    pub subs: Vec<String>,
     pub formats: Vec<String>,
     pub cutoff_met: bool,
     /// What processing did or does to the file, as on a movie's file. Null for a file no run

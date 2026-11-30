@@ -261,6 +261,23 @@ fn file_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
+fn copy_path(folder: Option<&str>, relative: &str) -> Option<String> {
+    let folder = folder.filter(|s| !s.is_empty())?;
+    if relative.is_empty() {
+        return None;
+    }
+    let separator = if folder.contains('\\') && !folder.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    Some(format!(
+        "{}{separator}{}",
+        folder.trim_end_matches(['/', '\\']),
+        relative.replace(['/', '\\'], &separator.to_string())
+    ))
+}
+
 /// The lines of a resolution as written: `1080p` is 1080, `4K` is 2160.
 pub fn lines(label: &str) -> Option<i32> {
     let t = label.trim().to_ascii_lowercase();
@@ -460,6 +477,14 @@ fn library_file(
             .and_then(runtime_minutes),
         fps: field("videoFps").and_then(serde_json::Value::as_f64),
         group: held.group.clone(),
+        file_path: copy_path(
+            detail
+                .engines
+                .iter()
+                .find(|e| e.engine == c.engine && e.library == c.library)
+                .and_then(|e| e.path.as_deref()),
+            &c.relative_path,
+        ),
         file_name: file_name(&c.relative_path),
         scene_name: c.scene_name.clone(),
         added: c.date_added,
@@ -617,6 +642,14 @@ fn library_facts(
                                 runtime: None,
                                 fps: None,
                                 group: None,
+                                file_path: copy_path(
+                                    detail
+                                        .engines
+                                        .iter()
+                                        .find(|e| e.engine == h.engine && e.library == h.library)
+                                        .and_then(|e| e.path.as_deref()),
+                                    &h.file_name,
+                                ),
                                 file_name: file_name(&h.file_name),
                                 scene_name: None,
                                 added: None,
@@ -852,6 +885,47 @@ fn title_request(r: &requests_store::TitleRequestRow, kind: TitleKind) -> TitleR
 }
 
 // Handlers ---------------------------------------------------------------------------------------
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct CompanionInventory {
+    library: String,
+    /// None means the library could not be reached. An empty list is a successful reading.
+    files: Option<Vec<crate::engines::CompanionFile>>,
+}
+
+/// Read companion files only when requested. One unavailable library does not hide the others.
+#[utoipa::path(get, path = "/api/v1/metadata/movies/{tmdb}/companion-files", tag = "metadata",
+    params(("tmdb" = i64, Path, description = "The movie's TMDB id")),
+    responses((status = 200, body = [CompanionInventory]), (status = 401, body = ProblemDoc)))]
+async fn movie_companions(
+    State(state): State<AppState>,
+    ApiPath(tmdb): ApiPath<i64>,
+) -> ApiResult<Vec<CompanionInventory>> {
+    let Some(id) = catalog_title(&state.pool, TitleKind::Movie, tmdb, None).await? else {
+        return Ok(Json(Vec::new()));
+    };
+    let engines = catalog_store::title_engines(&state.pool, id).await?;
+    let mut inventories = Vec::new();
+    for entry in engines {
+        let Some(manager) = state.engines.arr(&entry.engine) else {
+            inventories.push(CompanionInventory {
+                library: entry.library,
+                files: None,
+            });
+            continue;
+        };
+        let files = match manager.companion_files(entry.engine_title_id).await {
+            Ok(Some(files)) => Some(files),
+            Ok(None) => continue,
+            Err(_) => None,
+        };
+        inventories.push(CompanionInventory {
+            library: entry.library,
+            files,
+        });
+    }
+    Ok(Json(inventories))
+}
 
 /// A rich title record: facts, ratings, release dates, cast and crew (up to 40 each, with the
 /// totals), videos, keywords, the collection, where to watch, recommendations and similar
@@ -1099,6 +1173,8 @@ async fn season_record(
                     score: file.score,
                     added: file.added,
                     file_name: file.file_name,
+                    file_path: file.file_path,
+                    subs: file.subs,
                     formats: file.formats,
                     cutoff_met: file.cutoff_met,
                     processing,
@@ -1365,6 +1441,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/metadata/titles/{kind}/{tmdb}", get(title_record))
         .route("/metadata/titles/{kind}/{tmdb}/credits", get(title_credits))
+        .route(
+            "/metadata/movies/{tmdb}/companion-files",
+            get(movie_companions),
+        )
         .route("/metadata/shows/{tmdb}/seasons/{n}", get(season_record))
         .route("/metadata/people/{id}", get(person_record))
         .route("/metadata/collections/{id}", get(collection_one))
@@ -1377,6 +1457,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(paths(
     title_record,
     title_credits,
+    movie_companions,
     season_record,
     person_record,
     collection_one,
@@ -1396,6 +1477,19 @@ mod tests {
     use super::*;
     use crate::engines::DownloadStatus;
     use chrono::Utc;
+
+    #[test]
+    fn file_location_uses_its_own_folder_and_preserves_nested_episode_paths() {
+        assert_eq!(
+            copy_path(Some("/library/show/"), "Season 01/Episode.mkv").as_deref(),
+            Some("/library/show/Season 01/Episode.mkv")
+        );
+        assert_eq!(
+            copy_path(Some(r"D:\Cinema"), "Extended/Film.mkv").as_deref(),
+            Some(r"D:\Cinema\Extended\Film.mkv")
+        );
+        assert_eq!(copy_path(None, "Film.mkv"), None);
+    }
 
     fn in_queue(protocol: &str, state: &str, status: Option<&str>, progress: f64) -> Download {
         Download {
