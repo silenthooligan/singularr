@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 /// The movie table's columns, in the order of `web/data/library-movies.json`. `media` is what
 /// the title's files are ([`labels::media_profiles`]): each set of names with its count of files.
-pub const MOVIE_COLUMNS: [&str; 34] = [
+pub const MOVIE_COLUMNS: [&str; 35] = [
     "id",
     "title",
     "year",
@@ -51,6 +51,7 @@ pub const MOVIE_COLUMNS: [&str; 34] = [
     "media",
     "ratingSources",
     "nativeLibraries",
+    "titleRank",
 ];
 
 /// The show table's columns, in the order of `web/data/library-shows.json`. `media` is what the
@@ -201,9 +202,83 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
     ]
 }
 
+// Keep the established provider sort and row id as stable ties for identical display keys.
+fn movie_order<'a>(titles: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<Option<usize>>) {
+    use icu_collator::{
+        Collator, CollatorBorrowed,
+        options::{CollatorOptions, Strength},
+    };
+    use std::sync::LazyLock;
+    static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[^\p{L}\p{N}]*(?:(?i-u:the|a|an)[\p{Zs}\t\n\x0b\x0c\r\u{2028}\u{2029}\u{feff}]+)?[^\p{L}\p{N}]*").expect("movie title prefix")
+    });
+    static COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
+        let mut options = CollatorOptions::default();
+        options.strength = Some(Strength::Primary);
+        let locale: icu_locale_core::Locale =
+            "en-u-kn-true".parse().expect("English numeric locale");
+        Collator::try_new(locale.into(), options).expect("compiled English collation data")
+    });
+    let keys: Vec<_> = titles
+        .map(|t| PREFIX.replace(t, "").to_lowercase())
+        .collect();
+    let cmp = |a: usize, b: usize| {
+        keys[a]
+            .is_empty()
+            .cmp(&keys[b].is_empty())
+            .then_with(|| COLLATOR.compare(&keys[a], &keys[b]))
+    };
+    let mut order: Vec<_> = (0..keys.len()).collect();
+    order.sort_by(|&a, &b| cmp(a, b));
+    let mut ranks = vec![None; keys.len()];
+    let mut last = None;
+    let mut rank = 0;
+    for &i in &order {
+        if keys[i].is_empty() {
+            break;
+        }
+        if last.is_none_or(|j| !cmp(i, j).is_eq()) {
+            rank += 1;
+        }
+        ranks[i] = Some(rank);
+        last = Some(i);
+    }
+    (order, ranks)
+}
+
 /// Lightweight identity and cover artwork for the first library paint.
-pub async fn poster_index(pool: &PgPool, kind: TitleKind) -> AppResult<LibraryTable> {
-    let mut titles = catalog_store::poster_index(pool, kind.as_str()).await?;
+pub async fn poster_index(
+    pool: &PgPool,
+    kind: TitleKind,
+    first_page: bool,
+) -> AppResult<LibraryTable> {
+    let (mut titles, total) = if first_page {
+        // Both reads must see the same catalog even when discovery is replacing titles.
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let keys: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id,title FROM titles WHERE kind = 'movie' ORDER BY sort_title,id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let (order, _) = movie_order(keys.iter().map(|(_, name)| name.as_str()));
+        let ids: Vec<i64> = order.iter().take(24).map(|&i| keys[i].0).collect();
+        let posters = sqlx::query_as::<_,catalog_store::PosterIndexRow>(
+            "SELECT t.tmdb_id, t.title, t.year, t.poster_url,
+                EXISTS(SELECT 1 FROM title_server s WHERE s.title_id=t.id AND s.native_holding) AS native
+             FROM unnest($1::bigint[]) WITH ORDINALITY AS p(id, position)
+             JOIN titles t ON t.id=p.id ORDER BY p.position")
+            .bind(&ids).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        (posters, Some(keys.len() as i64))
+    } else {
+        (
+            catalog_store::poster_index(pool, kind.as_str()).await?,
+            None,
+        )
+    };
     crate::api::artwork::fill(
         pool,
         titles
@@ -213,6 +288,7 @@ pub async fn poster_index(pool: &PgPool, kind: TitleKind) -> AppResult<LibraryTa
     )
     .await?;
     Ok(LibraryTable {
+        total,
         columns: ["id", "title", "year", "poster"]
             .into_iter()
             .map(String::from)
@@ -261,9 +337,12 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
         .map(|id| (kind.as_str().to_string(), *id))
         .collect();
     let sources = crate::requests::store::face_ratings(pool, &keys).await?;
+    let ranks =
+        (kind == TitleKind::Movie).then(|| movie_order(titles.iter().map(|r| r.title.as_str())).1);
     let rows = titles
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(index, r)| {
             let mut row = match kind {
                 TitleKind::Movie => movie_row(r, motion(r), is_requested(r), policy),
                 TitleKind::Show => show_row(r, motion(r), is_requested(r), now),
@@ -275,12 +354,29 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
                 .unwrap_or_default();
             row.push(json!(readings));
             row.push(json!(r.native_libraries));
+            if let Some(ranks) = &ranks {
+                row.push(json!(ranks[index]));
+            }
             row
         })
         .collect();
     Ok(LibraryTable {
+        total: None,
         columns: columns.iter().map(|c| c.to_string()).collect(),
         rows,
         words: labels::media_words(),
     })
+}
+
+#[cfg(test)]
+mod order_tests {
+    #[test]
+    fn numbers_outside_ascii_stay_in_the_display_title() {
+        let (_, ranks) =
+            super::movie_order(["Fast", "½ Nelson", "Nelson", "² Fast", "!!!"].into_iter());
+        assert!(ranks[1].unwrap() < ranks[0].unwrap());
+        assert!(ranks[3].unwrap() < ranks[0].unwrap());
+        assert!(ranks[0].unwrap() < ranks[2].unwrap());
+        assert_eq!(ranks[4], None);
+    }
 }

@@ -20,15 +20,21 @@
     catch { return true; }
   })();
   const index = document.body.dataset.source !== 'sample' && postersFirst()
-    ? MQ.fetchJson('/library/movies?posters=true', { tries: 1 }).catch(() => null) : null;
+    ? MQ.fetchJson('/library/movies?posters=true&firstPage=true', { tries: 1 }).catch(() => null) : null;
   const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
   function showIndex(root, data, failed = false) {
-    if (!Array.isArray(data?.columns) || !Array.isArray(data?.rows) || !data.rows.length) return false;
+    if (!Array.isArray(data?.columns) || !Array.isArray(data?.rows)) return false;
     const rows = MQ.rows(data);
-    for (const row of rows) row.sortKey = sortTitle(row.title);
-    rows.sort((a, b) => collator.compare(a.sortKey, b.sortKey));
-    root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({title:'Movies', meta:MQ.plural(rows.length, 'movie')})}
-      <div class="mq-muted mq-movie-loading" role="status">${failed ? html`File details and filters couldn’t load. <button type="button" class="mq-btn mq-btn--sm" data-retry-library>Retry</button>` : 'Loading library filters and file details…'}</div>
+    const bounded = Number.isSafeInteger(data.total);
+    if (!bounded) {
+      for (const row of rows) row.sortKey = sortTitle(row.title);
+      rows.sort((a, b) => Number(!a.sortKey) - Number(!b.sortKey) || collator.compare(a.sortKey, b.sortKey));
+    }
+    const status = failed ? html`File details and filters couldn’t load. <button type="button" class="mq-btn mq-btn--sm" data-retry-library>Retry</button>` : 'Loading library filters and file details…';
+    const message = root.querySelector('.mq-movie-loading');
+    if (message) message.innerHTML = String(status);
+    else root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({title:'Movies', meta:MQ.plural(bounded ? data.total : rows.length, 'movie')})}
+      <div class="mq-muted mq-movie-loading" role="status">${status}</div>
       <div class="mq-grid" data-movie-preview>${rows.slice(0, 24).map(r => MQ.card(r, { quick:false, meta:r.year || '' }))}</div></div>`);
     root.querySelector('[data-retry-library]')?.addEventListener('click', () => location.reload());
     return true;
@@ -50,7 +56,7 @@
       /* One library of several: ?library=<id>; a row names its library by id or by name. */
       const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
       const all = MQ.rows(data);
-      for (const row of all) row.sortKey = sortTitle(row.title);
+      for (const row of all) row.sortKey = Object.hasOwn(row, 'titleRank') ? row.titleRank : sortTitle(row.title);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
       const words = data?.words || {};
       const rows = lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;

@@ -339,6 +339,7 @@
       if (e.target.matches('[data-sortsel]')) { const c = cols.find(x => x.key === e.target.value); set({ sort: `${c.key}:${['num', 'size', 'date', 'rel', 'progress'].includes(c.type) ? 'desc' : 'asc'}`, page: null }); return; } if (e.target.matches('[data-size]')) { keep('size', Number(e.target.value)); set({ page: null }); draw(); cfg.onSize?.(); } });
     q?.addEventListener('input', () => set({ q: q.value.trim() || null, page: null }));
     el.addEventListener('pointerenter', () => { active = ctl; });
+    el.addEventListener('focusin', () => { active = ctl; });
     /* Escape in the Filter panel closes it, and the Filter button has the focus again. */
     el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('.mq-filterpanel')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
     function open(tr) {
@@ -392,8 +393,10 @@
     const rowElements = () => inGrid() ? Array.from($('[data-grid]', el).children) : $$('tbody tr[data-i]', table);
     const move = delta => {
       if (!shown.length) return;
-      cursor = Math.max(0, Math.min(shown.length - 1, cursor + delta));
-      rowElements().forEach((item, index) => {
+      const items = rowElements();
+      const focused = inGrid() ? items.indexOf(document.activeElement?.closest('.mq-card')) : -1;
+      cursor = Math.max(0, Math.min(shown.length - 1, (focused >= 0 ? focused : cursor) + delta));
+      items.forEach((item, index) => {
         item.style.outline = index === cursor ? '1px solid var(--accent)' : '';
         if (index !== cursor) return;
         item.style.outlineOffset = '-1px';

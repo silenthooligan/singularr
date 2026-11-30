@@ -57,17 +57,18 @@ async fn library_answer(
     state: &AppState,
     headers: &HeaderMap,
     kind: TitleKind,
-    posters: bool,
+    query: MoviesQuery,
 ) -> Result<Response, AppError> {
     let slot = match kind {
-        TitleKind::Movie if posters => &state.pages.movie_posters,
+        TitleKind::Movie if query.posters && query.first_page => &state.pages.movie_poster_window,
+        TitleKind::Movie if query.posters => &state.pages.movie_posters,
         TitleKind::Movie => &state.pages.movies,
         TitleKind::Show => &state.pages.shows,
     };
     let built = slot
         .get(|| async {
-            let table = if posters {
-                library::poster_index(&state.pool, kind).await?
+            let table = if query.posters {
+                library::poster_index(&state.pool, kind, query.first_page).await?
             } else {
                 library::table(&state.pool, kind, &state.policy.current().policy).await?
             };
@@ -106,23 +107,26 @@ async fn library_answer(
         .into_response())
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct MoviesQuery {
     #[serde(default)]
     posters: bool,
+    #[serde(default, rename = "firstPage")]
+    first_page: bool,
 }
 
 /// Every movie as one row of `{columns, rows}`: facts, state, profile, the lead file's
 /// quality, editions, files, size, score, plays. Cacheable: `ETag` and 30 seconds.
 #[utoipa::path(get, path = "/api/v1/library/movies", tag = "pages",
-    params(("posters" = Option<bool>, Query, description = "Return just title identity and cover art for initial browsing.")),
+    params(("posters" = Option<bool>, Query, description = "Return just title identity and cover art for browsing."),
+           ("firstPage" = Option<bool>, Query, description = "With posters=true, return the first 24 movie posters in display order and the total movie count.")),
     responses((status = 200, body = LibraryTable), (status = 304, description = "The tag sent is current"), (status = 401, body = ProblemDoc)))]
 async fn library_movies(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<MoviesQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    library_answer(&state, &headers, TitleKind::Movie, query.posters).await
+    library_answer(&state, &headers, TitleKind::Movie, query).await
 }
 
 /// Every show as one row of `{columns, rows}`: facts, status, seasons, episodes and what the
@@ -134,7 +138,7 @@ async fn library_shows(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    library_answer(&state, &headers, TitleKind::Show, false).await
+    library_answer(&state, &headers, TitleKind::Show, MoviesQuery::default()).await
 }
 
 #[derive(serde::Deserialize)]

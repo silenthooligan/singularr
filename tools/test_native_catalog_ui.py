@@ -64,14 +64,18 @@ def check_first_paint(browser, base):
     page = browser.new_page()
     held = []
     requests = []
+    ids = [f"movie-{n}" for n in range(1, 29)]
+    names = [f"The Film {n}" for n in range(1, 29)]
+    names[21:24] = ["The Fílm 22", "“A Film 23", "Film 024"]
+    totals = len(ids)
+    preview_rows = [[key, name, 2026, None] for key, name in zip(ids[:24], names[:24])]
 
     def routes(route):
         url = urlsplit(route.request.url)
         requests.append(url.path)
         if url.path == "/api/v1/library/movies":
-            if url.query == "posters=true":
-                route.fulfill(json={"columns": ["id","title","year","poster"], "rows": [
-                    ["movie-42", MOVIE, 2026, "/api/v1/library/posters/movie/42"]]})
+            if url.query == "posters=true&firstPage=true":
+                route.fulfill(json={"columns": ["id","title","year","poster"], "rows": preview_rows, "total": totals})
             else:
                 held.append(route)
         else:
@@ -80,11 +84,20 @@ def check_first_paint(browser, base):
     page.route("**/api/v1/**", routes)
     page.goto(base + "/movies", wait_until="domcontentloaded")
     preview = page.locator("[data-movie-preview] .mq-card")
-    expect(preview).to_have_attribute("href", "/title?id=movie-42")
-    preview.focus()
+    expect(preview).to_have_count(24)
+    expect(page.get_by_text("28 movies", exact=True)).to_be_visible()
+    assert preview.evaluate_all("(nodes) => nodes.map(n => n.dataset.id)") == ids[:24]
+    preview.nth(22).focus()
     assert held, "full library not requested"
-    api(held.pop())
-    expect(page.locator('#lib .mq-card[data-id="movie-42"]')).to_be_focused()
+    full = [[ids[n], names[n], 2026, n+1] for n in reversed(range(totals))]
+    held.pop().fulfill(json={"columns": ["id", "title", "year", "titleRank"], "rows": full})
+    cards = page.locator("#lib [data-grid] .mq-card")
+    expect(cards.nth(22)).to_be_focused()
+    assert cards.evaluate_all("(nodes) => nodes.slice(0,24).map(n => n.dataset.id)") == ids[:24]
+    page.keyboard.press("ArrowDown")
+    expect(cards.nth(23)).to_be_focused()
+    page.keyboard.press("Enter")
+    page.wait_for_url("**/title?id=movie-24")
     assert "/api/v1/discover" not in requests
     page.close()
 

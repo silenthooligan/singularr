@@ -110,6 +110,7 @@ type CalendarSlots = HashMap<(NaiveDate, NaiveDate), Arc<Slot<Calendars>>>;
 pub struct PageCache {
     pub movies: Slot<Built>,
     pub movie_posters: Slot<Built>,
+    pub movie_poster_window: Slot<Built>,
     pub shows: Slot<Built>,
     pub history: Slot<Vec<ManagerList<HistoryEntry>>>,
     pub wanted: Slot<Vec<ManagerWanted>>,

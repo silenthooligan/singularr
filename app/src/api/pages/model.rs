@@ -220,6 +220,9 @@ pub struct Profile {
 /// order of `columns`.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct LibraryTable {
+    /// Movie count across all pages when the response is the opening poster window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
     pub columns: Vec<String>,
     #[schema(value_type = Vec<Vec<Object>>)]
     pub rows: Vec<Vec<serde_json::Value>>,
