@@ -340,8 +340,34 @@ fn commit_snapshot(backup: &File, expected: &Content) -> io::Result<()> {
             "retained original differs from the approved file",
         ));
     }
-    snapshot_original(backup, &original, expected)?;
-    // Both entries are private and verified. The independent bytes stay under the recovery name.
+    // Pin the verified copy in the private journal before promoting it. A second name
+    // survives a restart without occupying another file's worth of blocks.
+    let witness = present(backup, "original.verified".as_ref())?;
+    if let Some(pinned) = &witness {
+        if same_file(&original, pinned)? {
+            return backup.sync_all();
+        }
+        let pending = regular(backup, "original.snapshot".as_ref())?;
+        if !same_file(&pending, pinned)? || Content::read(&pending)? != *expected {
+            return Err(Error::other("the verified recovery copy changed"));
+        }
+    } else {
+        // Older unfinished journals have no identity witness. Verify or build their copy first.
+        snapshot_original(backup, &original, expected)?;
+        let pending = regular(backup, "original.snapshot".as_ref())?;
+        if same_file(&original, &pending)? || pending.metadata()?.nlink() != 1 {
+            return Err(Error::other("the recovery copy is not independent"));
+        }
+        linkat(
+            backup,
+            "original.snapshot",
+            backup,
+            "original.verified",
+            AtFlags::empty(),
+        )?;
+    }
+    // Persist the witness even if a previous attempt stopped before this sync.
+    backup.sync_all()?;
     renameat(backup, "original.snapshot", backup, "original")?;
     backup.sync_all()
 }
@@ -650,14 +676,6 @@ fn place_locked(
             if finished {
                 return self::receipt(roots, request)?
                     .ok_or_else(|| Error::other("missing placement receipt"));
-            }
-            if let Some(expected) = &request.expected
-                && request.mode != Destination::CopyToFolder
-                && Content::read(&regular(backup, "original".as_ref())?)? != *expected
-            {
-                return Err(Error::other(
-                    "retained original differs from the approved file",
-                ));
             }
             record_placement(roots, job, backup, dest, request)?;
             return Ok(receipt);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the packaged worker against four disposable volumes on an isolated Docker network namespace.
+# Run the packaged worker against disposable volumes on an isolated Docker network namespace.
 set -Eeuo pipefail
 trap 'echo "placement smoke failed at line $LINENO" >&2' ERR
 : "${SMOKE_IMAGE:?provide the image under test}"
@@ -7,10 +7,13 @@ client_image='python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d60705
 id="singularr-placement-test-$$-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d '[:space:]')"
 volumes=(library staging ipc config)
 cleanup() {
-  docker rm -f "$id" >/dev/null 2>&1 || true
-  for volume in "${volumes[@]}"; do docker volume rm "$id-$volume" >/dev/null 2>&1 || true; done
+  docker rm -f "$id" "$id-reader" >/dev/null 2>&1 || true
+  for volume in limited "${volumes[@]}"; do docker volume rm "$id-$volume" >/dev/null 2>&1 || true; done
 }
 trap cleanup EXIT
+# A named tmpfs stays mounted across the worker restart while the separate reader holds it.
+docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+  --opt o=size=1m,uid=12001,gid=12001,mode=0755 "$id-limited" >/dev/null
 for volume in "${volumes[@]}"; do docker volume create "$id-$volume" >/dev/null; done
 docker run --rm -i --network none --user 0:0 --entrypoint sh \
   -v "$id-library:/library" -v "$id-staging:/staging" -v "$id-config:/config" \
@@ -24,9 +27,32 @@ docker run --rm -i --network none --user 0:0 --entrypoint sh \
   ' <<'ROOTS'
 {"libraries":["/library","/limited"],"staging":["/staging"]}
 ROOTS
+docker run -d --name "$id-reader" --network none --read-only --cap-drop ALL --user 12001:12001 \
+  -v "$id-limited:/limited" "$client_image" python -u -c '
+import os, pathlib, time
+root = pathlib.Path("/limited")
+path = root / "Film.mkv"
+data = bytes(384 * 1024)
+path.write_bytes(data)
+with path.open("rb") as reader:
+    (root / "reader-ready").touch()
+    for _ in range(600):
+        if (root / "restarted").exists():
+            assert os.fstat(reader.fileno()).st_ino != path.stat().st_ino
+            assert reader.read() == data and path.read_bytes() == b"verified"
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("timed out waiting for recovery")
+' >/dev/null
+for _ in $(seq 1 30); do
+  if docker exec "$id-reader" test -e /limited/reader-ready; then break; fi
+  sleep 1
+done
+docker exec "$id-reader" test -e /limited/reader-ready
 docker run -d --name "$id" --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 12001:12001 --group-add 10001 \
-  --tmpfs /limited:rw,noexec,nosuid,size=1m,uid=12001,gid=12001,mode=0755 \
+  -v "$id-limited:/limited" \
   -e SINGULARR_PLACEMENT_CONFIG=/config/roots.json -e SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock \
   -v "$id-ipc:/run/singularr-placement" -v "$id-library:/library" \
   -v "$id-staging:/staging:ro" -v "$id-config:/config:ro" \
@@ -92,6 +118,9 @@ assert call("place" if phase == "initial" else "status", recovery) == call("stat
 assert missing.read_bytes() == b"verified"
 restored = missing.stat()
 assert (restored.st_uid, restored.st_gid, restored.st_mode & 0o777) == (12001, 12001, 0o640)
+bounded = dict(intent, id="73b4310b-d739-4e48-ad24-deef91e42cb2", original="/limited/Film.mkv",
+               destination="/limited/Film.mkv", expected=digest(bytes(384 * 1024)))
+assert call("place" if phase == "initial" else "status", bounded)["output"] == intent["output"]
 if phase == "initial":
     large = dict(recovery, id="49e19769-94d8-425b-8293-4294ad800e91", original="/limited/large.mkv",
                  destination="/limited/large.mkv", staged="/staging/large.mkv", output=digest(bytes(2 * 1024 * 1024)))
@@ -103,7 +132,17 @@ first=$(check_placement initial)
 docker exec "$id" sh -ec '
   journal=/limited/.singularr-recovery/49e19769-94d8-425b-8293-4294ad800e91
   test -f "$journal/intent.json"
-  test ! -e "$journal/output.tmp" && test ! -e "$journal/ready" && test ! -e /limited/large.mkv
+  test ! -e "$journal/output.tmp"
+  test ! -e "$journal/ready"
+  test ! -e /limited/large.mkv
+  journal=/limited/.singularr-recovery/73b4310b-d739-4e48-ad24-deef91e42cb2
+  test "$journal/original" -ef "$journal/original.verified"
+  # Recreate the on-disk boundary after promotion and before the receipt is published.
+  rm "$journal/placed"
+  free_kib=$(df -Pk /limited | tail -1 | tr -s " " | cut -d " " -f 4)
+  test "$free_kib" -gt 16
+  test "$free_kib" -lt 384
+  echo "Recovery fixture has ${free_kib} KiB free for a 384 KiB original"
 '
 docker restart "$id" >/dev/null
 for _ in $(seq 1 30); do
@@ -114,4 +153,11 @@ docker exec "$id" /app/singularrd placement-health
 resumed=$(check_placement restarted)
 test "$first" = "$resumed"
 docker exec "$id" sh -ec 'test "$(cat /library/.singularr-recovery/84988c5f-51c7-41e4-8ccf-e40b805303ee/original)" = original'
-echo 'PLACEMENT_SMOKE_OK packaged writer, original retained, read-only client, restart'
+docker exec "$id" sh -ec '
+  journal=/limited/.singularr-recovery/73b4310b-d739-4e48-ad24-deef91e42cb2
+  test -f "$journal/placed"
+  test "$journal/original" -ef "$journal/original.verified"
+  touch /limited/restarted
+'
+test "$(docker wait "$id-reader")" = 0
+echo 'PLACEMENT_SMOKE_OK packaged writer, retained original, read-only client, low-space restart with open reader'
