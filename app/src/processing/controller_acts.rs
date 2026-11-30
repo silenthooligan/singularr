@@ -766,8 +766,18 @@ impl ControllerActs {
             ENQUEUE | RECORD_REMOVE => {
                 let library = text(act, "library").ok_or_else(broken)?.to_string();
                 let path = text(act, "path").ok_or_else(broken)?.to_string();
+                let stock = if act.action == ENQUEUE
+                    && let Some(id) = text(act, "run")
+                {
+                    store::stock_target(&self.pool, id)
+                        .await
+                        .map_err(|e| no(&e.to_string(), "error"))?
+                } else {
+                    None
+                };
                 let mut expected_verify = Vec::new();
                 if act.action == ENQUEUE
+                    && stock.is_none()
                     && let Some(run) = text(act, "run")
                     && let Some(papers) = store::papers(&self.pool, run)
                         .await
@@ -812,11 +822,7 @@ impl ControllerActs {
                     if record.is_some() {
                         return Err(no("A record of the file is in Tdarr", RECORDED));
                     }
-                    if let Some(id) = text(act, "run")
-                        && let Some((key, root, hash)) = store::stock_target(&self.pool, id)
-                            .await
-                            .map_err(|e| no(&e.to_string(), "error"))?
-                    {
+                    if let Some((key, root, hash)) = stock {
                         let applied = store::last_apply(&self.pool, &key)
                             .await
                             .map_err(|e| no(&e.to_string(), "error"))?
