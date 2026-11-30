@@ -123,8 +123,29 @@ fn last_of(events: &[&Event], kind: &str) -> Option<DateTime<Utc>> {
 /// score and trace, its timeline and the request for its title; without, only what the
 /// counts and the attention list need.
 pub async fn queue(state: &AppState, full: bool) -> AppResult<Vec<Queued>> {
+    let downloads = downloads_store::all(&state.pool).await?;
+    queue_rows(state, full, downloads).await
+}
+
+pub async fn selected_queue(state: &AppState, hashes: &[String]) -> AppResult<Activity> {
+    let downloads = downloads_store::current_by_hash(&state.pool, hashes).await?;
+    let rows = queue_rows(state, true, downloads).await?;
+    Ok(Activity {
+        queue: Some(rows.into_iter().map(|q| q.row).collect()),
+        history: None,
+        wanted: None,
+    })
+}
+
+async fn queue_rows(
+    state: &AppState,
+    full: bool,
+    mut downloads: Vec<Download>,
+) -> AppResult<Vec<Queued>> {
+    if downloads.is_empty() {
+        return Ok(Vec::new());
+    }
     let pool = &state.pool;
-    let mut downloads: Vec<Download> = downloads_store::all(pool).await?;
     // One row per download id: two clients can hold the same torrent. The row kept is the one
     // an act on the id takes (`downloads_store::one`): owned first, then written last.
     downloads.sort_by(|a, b| {

@@ -75,9 +75,12 @@
   /* ------------------------------------------------------------------ data */
   let data = { requests: [] };
   let people = [];
+  const requesterSummaries = new Map();
+  const requesterLoading = new Set();
+  let directoryKnown = false;
   let roles = new Map();
-  let queueById = new Map();
-  let queueKnown = false;
+  const queueById = new Map();
+  const queueLoading = new Set();
   let refreshDrawer = () => {};
   let rows = [];
   let inbox = null, updateTotals = () => {};
@@ -86,7 +89,23 @@
   const files = new Map();
   const tables = {};
 
-  const personOf = by => people.find(p => p.id === (by?.id === 'me' ? MQ.workspace?.user?.id : by?.id));
+  const personOf = by => {
+    const id = by?.id === 'me' ? MQ.workspace?.user?.id : by?.id;
+    return people.find(p => p.id === id) || requesterSummaries.get(id);
+  };
+  async function loadRequester(by) {
+    const id = by?.id;
+    if (!MQ.live || directoryKnown || !/^u-\d+$/.test(id || '') || requesterSummaries.has(id) || requesterLoading.has(id)) return;
+    requesterLoading.add(id);
+    try {
+      const answer = await MQ.api('/requests?' + new URLSearchParams({ view: 'people', person: id }));
+      if (!Array.isArray(answer?.people)) return;
+      requesterSummaries.set(id, answer.people.find(p => p.id === id) || null);
+      refreshDrawer();
+    } finally {
+      requesterLoading.delete(id);
+    }
+  }
   const roleLabel = role => roles.get(role) || fmt.cap(role);
   const quotaOf = p => p?.quota || p?.limits || {};
   const limitOf = q => (q ? q.limit ?? q.of ?? null : null);
@@ -144,6 +163,27 @@
       return asked ? { have: Math.min(have, asked), asked } : null;
     }
     return { have: eps.filter(e => e.state === 'available').length, asked: eps.length };
+  }
+
+  async function loadQueueDetails(list) {
+    const ids = [...new Set(list.flatMap(r => r.queue || []))]
+      .filter(id => !queueById.has(id) && !queueLoading.has(id));
+    ids.forEach(id => queueLoading.add(id));
+    for (let start = 0; start < ids.length; start += 24) {
+      const batch = ids.slice(start, start + 24);
+      try {
+        const route = '/activity/queue?' + new URLSearchParams({ ids: batch.join(',') });
+        const reply = await lean('activity.json', route, value => Array.isArray(value.queue)).catch(() => null);
+        if (!reply) continue;
+        const byId = new Map(reply.queue.map(q => [q.id, q]));
+        for (const id of batch) queueById.set(id, byId.get(id) || null);
+        const affected = rows.filter(r => (r.queue || []).some(id => batch.includes(id)));
+        for (const r of affected) tables[r.title.kind]?.patch(r);
+        refreshDrawer();
+      } finally {
+        batch.forEach(id => queueLoading.delete(id));
+      }
+    }
   }
 
   /* Loaded after the first paint; each answer redraws the cells that wait on it. */
@@ -220,7 +260,7 @@
     if (r.status === 'declined' || isWait(r)) return '';
     if (DONE.includes(r.status)) return html`<span class="faint">In the library</span>`;
     /* Without the queue (a server that does not send it yet) nothing is known of a release. */
-    return queueKnown ? html`<span class="faint">No release</span>` : '';
+    return Array.isArray(r.queue) && r.queue.every(id => queueById.has(id)) ? html`<span class="faint">No release</span>` : '';
   }
   function askedCell(r) {
     const a = askedWords(r.what);
@@ -334,6 +374,8 @@
     openId = r.id;
     const t = r.title;
     const show = kindOf(r) === 'show';
+    loadQueueDetails([r]);
+    loadRequester(r.by);
     if (show) loadShowRecords([r]); else loadMovieFiles([r]);
     let queue = queueOf(r);
     const rules = r.rules || [];
@@ -399,7 +441,10 @@
         extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k.id}" data-only="${k.id}">View all</a>` : ''}`,
         sort: { key: 'at', dir: 'desc' }, pageSize: kind === 'all' ? SHARED_ROWS : 50,
         api: 'GET /api/v1/requests', onRow: r => MQ.hash.set({ id: r.id }),
-        onShow: k.id === 'movie' ? loadMovieFiles : loadShowRecords,
+        onShow: visible => {
+          loadQueueDetails(visible);
+          if (k.id === 'movie') loadMovieFiles(visible); else loadShowRecords(visible);
+        },
         rowAttrs: r => (isWait(r) ? ' data-wait="1"' : ''),
         empty: { title: '', text: '', icon: k.icon },
       };
@@ -557,7 +602,10 @@
     id: 'requests', title: 'Requests',
     async render(root) {
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
-      data = await MQ.data('requests.json');
+      data = MQ.live ? await MQ.api('/requests?view=inbox') : await MQ.data('requests.json');
+      if (!Array.isArray(data?.requests)) throw new Error('Requests could not be loaded.');
+      directoryKnown = !MQ.live;
+      requesterSummaries.clear();
       people = data.people || [];
       roles = new Map((data.roles || []).map(x => [x.id, x.label]));
       if (MQ.episodes.enabled()) inbox = MQ.episodes.list(() => {
@@ -573,7 +621,18 @@
         if (head) head.textContent = summary();
       };
       rows = allRows();
-      queueKnown = !data.requests.some(r => r.queue?.length);
+      let directoryLoad;
+      function loadDirectory() {
+        if (directoryKnown || !MQ.live || directoryLoad) return;
+        directoryLoad = MQ.api('/requests?view=people').then(dir => {
+          if (!dir?.people) return;
+          directoryKnown = true;
+          people = dir.people;
+          if (dir.roles) roles = new Map(dir.roles.map(x => [x.id, x.label]));
+          tabs?.setCount('people', people.length);
+          if (tab === 'people') { drawPeople(view); checkWho(); }
+        }).finally(() => { directoryLoad = null; });
+      }
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: 'Requests',
@@ -586,7 +645,7 @@
       q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
 
       let tab = null;
-      const sections = [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: people.length }];
+      const sections = [{ id: 'requests', label: 'Requests', count: rows.length }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
       if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
       tabs = MQ.tabs.mount($('#tabs', root), sections, next => {
         MQ.drawer.current?.close();
@@ -600,6 +659,7 @@
         if (MQ.hash.get('kind')) MQ.hash.set({ kind: null });
         if (next === 'viewers') { MQ.portalViewers(view); return; }
         drawPeople(view);
+        loadDirectory();
         checkWho();
       });
       addEventListener('mq:hash', () => {
@@ -614,20 +674,7 @@
         checkWho();
       });
       inbox?.more();
-      if (!queueKnown) {
-        lean('activity.json', '/activity/queue', j => Array.isArray(j.queue)).then(act => {
-          queueById = new Map((act?.queue || []).map(q => [q.id, q]));
-          queueKnown = !!act;
-          if (tab === 'requests') { drawRequests.pick?.(); refreshDrawer(); }
-        });
-      }
-      if (!people.length && MQ.live) MQ.api('/people').then(dir => {
-        if (!dir?.people) return;
-        people = dir.people;
-        roles = new Map((dir.roles || []).map(x => [x.id, x.label]));
-        tabs.setCount('people', people.length);
-        if (tab === 'people') { drawPeople(view); checkWho(); } else refreshDrawer();
-      });
+
     },
   });
 })();

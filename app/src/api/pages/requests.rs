@@ -80,11 +80,41 @@ fn people(rows: &[RequestRow], accounts: &[SiteAccount], rules: &Rules) -> Vec<P
     out
 }
 
-pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
+pub async fn directory(state: &AppState, person: Option<i64>) -> AppResult<RequestsPage> {
+    let rows = requests_store::directory(&state.pool, SITE, REQUEST_ROWS, person).await?;
+    let people = rows
+        .into_iter()
+        .map(|(id, name, owner, requests)| Person {
+            id: format!("u-{id}"),
+            name,
+            requests,
+            role: if owner || state.requests.rules.is_owner(Some(id)) {
+                "owner"
+            } else {
+                "member"
+            }
+            .into(),
+        })
+        .collect();
+    Ok(RequestsPage {
+        requests: Vec::new(),
+        people,
+    })
+}
+
+pub async fn requests(state: &AppState, include_people: bool) -> AppResult<RequestsPage> {
     let pool = &state.pool;
     let gate_rules = &state.requests.rules;
     let rows = requests_store::newest(pool, REQUEST_ROWS).await?;
-    let accounts = requests_store::site_accounts(pool, SITE).await?;
+    let directory = if include_people {
+        people(
+            &rows,
+            &requests_store::site_accounts(pool, SITE).await?,
+            gate_rules,
+        )
+    } else {
+        Vec::new()
+    };
     let mut title_ids: Vec<i64> = rows.iter().filter_map(|r| r.facts.title_id).collect();
     title_ids.sort_unstable();
     title_ids.dedup();
@@ -184,7 +214,7 @@ pub async fn requests(state: &AppState) -> AppResult<RequestsPage> {
         });
     }
     Ok(RequestsPage {
-        people: people(&rows, &accounts, gate_rules),
+        people: directory,
         requests: out,
     })
 }

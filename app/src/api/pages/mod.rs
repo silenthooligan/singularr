@@ -136,14 +136,39 @@ async fn library_shows(
     library_answer(&state, &headers, TitleKind::Show, false).await
 }
 
+#[derive(serde::Deserialize)]
+struct QueueQuery {
+    ids: Option<String>,
+}
+
 /// Activity's queue: every download the server tracks, with the managers' queue facts, the
 /// release's score and trace in the title's profile, and the journal's timeline. Each row says
 /// whether it is a movie or a show. The managers are not asked for a history or a wanted list.
 /// (Activity's record is three addresses, none ending in `/activity`: EasyPrivacy blocks a
 /// first-party request whose address ends there.)
 #[utoipa::path(get, path = "/api/v1/activity/queue", tag = "pages",
-    responses((status = 200, description = "`{queue}`", body = Activity), (status = 401, body = ProblemDoc)))]
-async fn activity_queue(State(state): State<AppState>) -> ApiResult<Activity> {
+    params(("ids" = Option<String>, Query, description = "Up to 32 comma-separated queue row IDs such as q-abc.")),
+    responses((status = 200, description = "`{queue}`", body = Activity), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn activity_queue(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<QueueQuery>,
+) -> ApiResult<Activity> {
+    if let Some(ids) = query.ids {
+        let mut hashes = Vec::new();
+        for id in ids.split(',') {
+            let hash = id
+                .strip_prefix("q-")
+                .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control));
+            let Some(hash) = hash else {
+                return Err(AppError::bad_request("Invalid queue row ID"));
+            };
+            if hashes.len() == 32 {
+                return Err(AppError::bad_request("Choose at most 32 queue rows"));
+            }
+            hashes.push(hash.to_ascii_uppercase());
+        }
+        return Ok(Json(activity::selected_queue(&state, &hashes).await?));
+    }
     Ok(Json(
         activity::activity(&state, activity::Parts::QUEUE).await?,
     ))
@@ -169,13 +194,41 @@ async fn activity_wanted(State(state): State<AppState>) -> ApiResult<Activity> {
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct RequestsQuery {
+    view: Option<String>,
+    person: Option<String>,
+}
+
 /// Every request, newest first: the title, what was asked (the movie or seasons), the target,
 /// who asked, the status in the client's words, the season gate, the downloads; and the people
 /// who ask.
 #[utoipa::path(get, path = "/api/v1/requests", tag = "pages",
-    responses((status = 200, body = RequestsPage), (status = 401, body = ProblemDoc)))]
-async fn requests_route(State(state): State<AppState>) -> ApiResult<RequestsPage> {
-    Ok(Json(requests::requests(&state).await?))
+    params(("view" = Option<String>, Query, description = "inbox for requests, people for requester summaries, or omit for both."),
+           ("person" = Option<String>, Query, description = "Optional requester ID in the people view.")),
+    responses((status = 200, body = RequestsPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn requests_route(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<RequestsQuery>,
+) -> ApiResult<RequestsPage> {
+    match (query.view.as_deref(), query.person.as_deref()) {
+        (None, None) => Ok(Json(requests::requests(&state, true).await?)),
+        (Some("inbox"), None) => Ok(Json(requests::requests(&state, false).await?)),
+        (Some("people"), who) => {
+            let person = who
+                .map(|id| {
+                    id.strip_prefix("u-")
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| AppError::bad_request("Invalid requester ID"))
+                })
+                .transpose()?;
+            Ok(Json(requests::directory(&state, person).await?))
+        }
+        _ => Err(AppError::bad_request(
+            "Choose inbox or people for the request view",
+        )),
+    }
 }
 
 /// Episodes airing and movies releasing between two days, from the managers' calendars, each

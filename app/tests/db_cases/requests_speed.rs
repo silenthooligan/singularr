@@ -436,6 +436,19 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
     // The route, as the page asks it.
     let (first, best, median, body) = calls(&app, "/api/v1/requests", 3).await;
     let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let (_, bytes) = timed(&app, "/api/v1/requests?view=inbox").await;
+    let inbox: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(inbox["requests"], page["requests"]);
+    assert_eq!(inbox["people"], serde_json::json!([]));
+    let (_, bytes) = timed(&app, "/api/v1/requests?view=people").await;
+    let directory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(directory["people"], page["people"]);
+    assert_eq!(directory["requests"], serde_json::json!([]));
+    let first_person = &directory["people"][0];
+    let id = first_person["id"].as_str().unwrap();
+    let (_, bytes) = timed(&app, &format!("/api/v1/requests?view=people&person={id}")).await;
+    let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(summary["people"], serde_json::json!([first_person]));
     let list = page["requests"].as_array().unwrap();
     assert_eq!(list.len() as i64, REQUESTS);
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
