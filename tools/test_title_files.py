@@ -13,6 +13,9 @@ from test_management_paths import QuietFiles
 
 def check(browser, base, width):
     page = browser.new_page(viewport={"width": width, "height": 900})
+    page.add_init_script("""localStorage.setItem('mq:files:show-names', 'false');
+        localStorage.setItem('mq:epnames', '0');
+        localStorage.setItem('mq:table:title-copies:hidden', '["filename","actions"]');""")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     record = {
@@ -35,6 +38,7 @@ def check(browser, base, width):
                              "trace": [{"label": "Edition", "points": 200}], "score": 200, "cutoffMet": False}]}]},
     }
     companion_reads = []
+    pending_companions = []
     episode = {"number": 1, "title": "First light", "state": "available", "overview": "The crossing begins.",
                "file": record["library"]["editions"][1]["files"][0]}
     season = {"number": 1, "name": "Season 1", "have": 1, "total": 2,
@@ -46,7 +50,10 @@ def check(browser, base, width):
         if key == "metadata/movies/42/companion-files":
             companion_reads.append(key)
             files = [{"relativePath": "Subs/Feature.en.srt", "extension": ".srt", "kind": "subtitle", "languages": ["en"]}]
-            return route.fulfill(json=[{"library": "Cinema", "files": None if len(companion_reads) == 1 else files}])
+            if len(companion_reads) == 1:
+                pending_companions.append(route)
+                return
+            return route.fulfill(json=[{"library": "Cinema", "files": files}])
         payload = {"metadata/titles/movie/42": record, "metadata/titles/show/42": show, "metadata/shows/42/seasons/1": season,
                    "whoami": {"kind": "owner", "name": "Owner", "grants": []},
                    "workspace": {"name": "Workspace", "user": {}, "libraries": [], "integrations": [], "server": {}}}
@@ -63,10 +70,13 @@ def check(browser, base, width):
     expect(page.get_by_role("link", name="Crossing Collection View")).to_have_count(1)
     files = page.locator("#files .mq-file-row")
     expect(files).to_have_count(2)
-    if width > 760:
+    for row in files.all():
+        expect(row.locator(".mq-copy-filename")).to_be_visible()
+    assert page.get_by_role("button", name="File names", exact=True).count() == 0
+    if page.locator('[data-copies] thead').is_visible():
         expect(page.get_by_role("columnheader", name="Audio", exact=True)).to_be_visible()
         for row in files.all():
-            assert row.bounding_box()["height"] <= 95
+            assert row.bounding_box()["height"] <= 50
         page.locator('[data-copies] [data-sort="size"]').click()
     else:
         page.get_by_label("Sort files").select_option("size:desc")
@@ -74,18 +84,10 @@ def check(browser, base, width):
     expect(files.first).to_contain_text("Extended")
     expect(files.first).to_contain_text("AC3 5.1")
     expect(files.first).to_contain_text("Can be upgraded")
-    names = page.get_by_role("button", name="File names", exact=True)
-    expect(files.first.locator(".mq-copy-filename")).to_be_hidden()
-    names.click()
     expect(files.first.locator(".mq-copy-filename")).to_have_text("Last.Crossing.Extended.2160p.mkv")
-    page.reload()
-    expect(names).to_have_attribute("aria-pressed", "true")
-    expect(files.first.locator(".mq-copy-filename")).to_be_visible()
-    names.click()
-    files.first.get_by_role("button", name="View 1 matched format").press("Enter")
-    expect(page.locator("[data-copy-profile]")).to_be_focused()
-    expect(page.get_by_role("dialog")).to_contain_text("Special Edition")
-    page.keyboard.press("Escape")
+    expect(files.first.get_by_text("Special Edition", exact=True)).to_be_visible()
+    expect(files.first.get_by_role("button")).to_have_count(1)
+    expect(page.locator("#sec-library details")).to_have_count(0)
     expect(page.locator(".mq-asset-record")).to_contain_text("$102,369,567.00")
     expect(page.locator(".mq-asset-record")).to_contain_text("Japan")
     expect(page.locator(".mq-asset-record img[alt=Digital]")).to_be_visible()
@@ -95,23 +97,31 @@ def check(browser, base, width):
     expect(drawer).to_contain_text("Can be upgraded")
     expect(drawer).to_contain_text("English, Spanish")
     expect(drawer.get_by_role("button", name="Copy file path")).to_have_attribute("data-copy", "/archive/Extended/Last.Crossing.Extended.2160p.mkv")
-    drawer.get_by_text("How the score was calculated").click()
+    expect(drawer.get_by_role("heading", name="Library details")).to_be_visible()
+    expect(drawer).to_contain_text("Archive")
     expect(drawer.locator(".mq-trace")).to_contain_text("Edition")
     expect(drawer.get_by_role("button", name="Search Last.Crossing.Extended.2160p.mkv")).to_be_visible()
     page.keyboard.press("Escape")
     expect(drawer).to_have_count(0)
-    assert not companion_reads
-    page.get_by_text("Subtitles & other files", exact=True).click()
-    expect(page.get_by_text("Couldn’t read this library’s files.")).to_be_visible()
-    page.get_by_role("button", name="Try again").click()
+    assert len(pending_companions) == 1
+    pending_companions.pop().fulfill(json=[{"library": "Cinema", "files": None}])
+    expect(page.get_by_text("Couldn’t load companion files", exact=False)).to_be_visible()
+    assert len(companion_reads) == 1
+    page.get_by_role("button", name="Retry", exact=True).click()
     expect(page.locator(".mq-companion-list")).to_contain_text("Subs/Feature.en.srt")
-    expect(page.locator(".mq-companion-list")).to_contain_text("Subtitle · .srt · English")
-    page.get_by_text("Subtitles & other files", exact=True).click()
-    page.get_by_text("Subtitles & other files", exact=True).click()
+    expect(page.locator(".mq-companion-list")).to_contain_text("English")
     assert len(companion_reads) == 2
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    long_name = "Last Crossing (2026) {imdb-tt1234567} {edition-Theatrical} [WEBDL-1080p][AAC 5.1][x265]-Example.mkv"
+    record["library"]["editions"][0]["files"][0]["fileName"] = long_name
     record["dates"] = {"release": "2026-10-16", "digital": "2026-12-01"}
     page.reload()
+    filename = page.locator(".mq-copy-filename").filter(has_text=long_name)
+    expect(filename).to_be_visible()
+    assert filename.text_content() == long_name
+    assert filename.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1")
+    if width == 2011:
+        assert filename.bounding_box()["width"] > page.locator("[data-copies] table").bounding_box()["width"] * .45
     expect(page.locator(".mq-release-date img[alt=Digital]")).to_be_visible()
     expect(page.locator(".mq-release-date img[alt=Theatrical]")).to_have_count(0)
     record["dates"] = {"release": "2026-10-16"}
@@ -129,6 +139,8 @@ def check(browser, base, width):
         season_open.click()
     row = page.locator('tr[data-e="1"]')
     expect(row).to_contain_text("S01E01")
+    expect(row.locator(".mq-ep-file")).to_be_visible()
+    expect(row.locator(".mq-ep-file")).to_have_text(episode["file"]["fileName"])
     expect(row.locator(".mq-episode-video")).to_be_visible()
     row.locator("[data-episode-open]").press("Enter")
     expect(drawer.get_by_role("heading", name="Playback")).to_be_visible()
@@ -150,7 +162,7 @@ if __name__ == "__main__":
         try:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
-                for width in (320, 390, 768, 1440):
+                for width in (320, 390, 768, 1024, 1440, 2011):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width)
                     print(f"{width}px files-first title record passed", flush=True)
                 browser.close()

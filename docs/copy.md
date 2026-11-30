@@ -4,7 +4,7 @@ Rules for every string a person sees in Singularr: the web client and anything t
 
 ## Reviewing a screen
 
-Start with the decision a person came to make. On a title page, someone comparing two copies should be able to identify the edition, picture, sound and upgrade status before opening either file. Keep the exact filename, individual format matches and score calculation within reach for the person who needs them.
+Start with the decision a person came to make. On a title page, show the exact filename alongside the edition, picture, sound, size and upgrade status. Show matched formats and companion filenames in place. Keep the full path, scoring breakdown and library settings together in file details.
 
 Read the screen with a single item, with several similar items, and with information missing. Check that the next action is recognizable by its label and works with a keyboard and on a phone. An unavailable reading should be distinguishable from a confirmed empty result.
 
