@@ -22,6 +22,24 @@ def run_case(browser, base, width):
         request = route.request
         url = urlsplit(request.url)
         name = url.path.removeprefix("/api/v1/")
+        if name == "requests" and parse_qs(url.query).get("view") == ["window"]:
+            q = parse_qs(url.query)
+            words = q.get("q", [""])[0].lower().split()
+            def matches(text):
+                return all(word in text.lower() for word in words)
+            movie = {"id":"r-9","title":{"id":"movie-9","kind":"movie","title":"Signal Movie"},
+                "status":"requested","what":{"type":"movie"},"at":"2026-01-02T10:00:00Z"}
+            movies = [movie] if matches("Signal Movie") and q.get("movie_size") != ["0"] else []
+            episodes, counts = [], [{"kind":"movie","bucket":"waiting","overall":1,"matched":int(matches("Signal Movie"))}]
+            for ident, title, stage in [(4,"Signal Coast",state["state"]),(8,"Harbor Line","requested")]:
+                match = matches(f"{title} Taylor {episode_code}")
+                counts.append({"kind":"show","bucket":"waiting" if stage=="requested" else "available" if stage=="available" else "moving",
+                    "overall":1,"matched":int(match)})
+                if match and q.get("show_size") != ["0"]:
+                    episodes.append({"id":ident,"kind":"show","tmdb_id":42,"title":title,"seasons":[season],"episode_number":8,
+                        "asked_at":"2026-01-03T10:00:00Z","requested_by":"Taylor","episodeState":stage})
+            return route.fulfill(json={"requests":movies,"people":[],"window":{"episodes":episodes,"counts":counts,
+                "order":[r["id"] for r in movies]+[f"episode-{r['id']}" for r in episodes]}})
         if name == "requests/intents":
             q = parse_qs(url.query)
             assert q["scope"] == ["episode"]
@@ -97,7 +115,6 @@ def run_case(browser, base, width):
     title = page.get_by_role("link", name="Signal Coast", exact=True)
     expect(title).to_be_visible()
     expect(page.get_by_text("Signal Movie", exact=True)).to_have_count(0)
-    page.get_by_role("button", name="Load older episode requests").click()
     expect(page.get_by_role("link", name="Harbor Line")).to_be_visible()
     search = page.get_by_role("searchbox", name="Filter requests")
     search.fill(f"{episode_code} Taylor Coast")

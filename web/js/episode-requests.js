@@ -147,5 +147,5 @@
     });
     read();
   }
-  MQ.episodes = { enabled, list, label, badge, open };
+  MQ.episodes = { enabled, list, mapped, label, badge, open };
 })();

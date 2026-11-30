@@ -451,6 +451,175 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
     assert_eq!(summary["people"], serde_json::json!([first_person]));
     let list = page["requests"].as_array().unwrap();
     assert_eq!(list.len() as i64, REQUESTS);
+    let (elapsed, window_body) = timed(&app, "/api/v1/requests?view=window").await;
+    let window: serde_json::Value = serde_json::from_slice(&window_body).unwrap();
+    let order = window["window"]["order"].as_array().unwrap();
+    assert_eq!(order.len(), 20);
+    assert_eq!(window["requests"].as_array().unwrap().len(), 20);
+    assert!(window_body.len() < body.len() / 10);
+    let groups = window["window"]["counts"].as_array().unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g["overall"].as_i64().unwrap())
+            .sum::<i64>(),
+        REQUESTS
+    );
+    for kind in ["movie", "show"] {
+        let first: Vec<_> = list
+            .iter()
+            .filter(|r| r["title"]["kind"] == kind)
+            .take(10)
+            .collect();
+        let actual: Vec<_> = order
+            .iter()
+            .filter_map(|id| {
+                window["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| &r["id"] == id && r["title"]["kind"] == kind)
+            })
+            .collect();
+        assert_eq!(
+            actual, first,
+            "the smaller response must retain ratings, rules, motion and order"
+        );
+        for bucket in ["available", "moving", "waiting", "declined"] {
+            let n = list
+                .iter()
+                .filter(|r| {
+                    r["title"]["kind"] == kind
+                        && match r["status"].as_str().unwrap() {
+                            "available" | "partial" => bucket == "available",
+                            "declined" => bucket == "declined",
+                            "pending" | "requested" => bucket == "waiting",
+                            _ => bucket == "moving",
+                        }
+                })
+                .count();
+            assert_eq!(
+                groups
+                    .iter()
+                    .find(|g| g["kind"] == kind && g["bucket"] == bucket)
+                    .and_then(|g| g["matched"].as_u64())
+                    .unwrap_or(0),
+                n as u64
+            );
+        }
+    }
+    let (_, other) = timed(
+        &app,
+        "/api/v1/requests?view=window&movie_page=2&show_size=0",
+    )
+    .await;
+    let other: serde_json::Value = serde_json::from_slice(&other).unwrap();
+    assert_eq!(
+        other["window"]["order"].as_array().unwrap(),
+        &list
+            .iter()
+            .filter(|r| r["title"]["kind"] == "movie")
+            .skip(10)
+            .take(10)
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>()
+    );
+    let old = list.last().unwrap();
+    let (_, focused) = timed(
+        &app,
+        &format!(
+            "/api/v1/requests?view=window&movie_size=0&show_size=0&focus={}",
+            old["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    let focused: serde_json::Value = serde_json::from_slice(&focused).unwrap();
+    assert_eq!(focused["requests"], serde_json::json!([old]));
+    assert_eq!(focused["window"]["order"], serde_json::json!([]));
+    let (_, filtered) = timed(&app,&format!("/api/v1/requests?view=window&status=available&person={id}&movie_sort=title:asc&show_sort=progress:desc")).await;
+    let filtered: serde_json::Value = serde_json::from_slice(&filtered).unwrap();
+    assert!(
+        filtered["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["by"]["id"] == id
+                && matches!(r["status"].as_str(), Some("available" | "partial")))
+    );
+    report(&format!(
+        "first window: {elapsed:.0} ms, {} bytes, {} visible out of {REQUESTS}",
+        window_body.len(),
+        order.len()
+    ));
+    // An episode outside the synced request history shares paging, search and counts.
+    // The same read through a key must omit both its existence and its title.
+    let token = singularr::face::session::new_token();
+    requests_store::insert_session(
+        pool,
+        &singularr::face::session::token_sha256(&token),
+        5008,
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    requests_store::insert_intent(
+        pool,
+        &token,
+        &requests_store::IntentWrite {
+            kind: "show",
+            tmdb_id: 999990,
+            seasons: &[0],
+            episode_number: Some(105),
+            title: Some("Inbox special"),
+            year: None,
+            episode_tmdb_id: None,
+            episode_tvdb_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let episode_id: i64 = sqlx::query_scalar("SELECT id FROM request_intents WHERE tmdb_id=999990")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let episode_path = "/api/v1/requests?view=window&q=Inbox%20S00E105&show_size=1";
+    let (_, owner) = timed(&app, episode_path).await;
+    let owner: serde_json::Value = serde_json::from_slice(&owner).unwrap();
+    assert_eq!(
+        owner["window"]["order"],
+        serde_json::json!([format!("episode-{episode_id}")])
+    );
+    assert_eq!(owner["window"]["episodes"][0]["episode_number"], 105);
+    let key = singularr::core::auth::mint_key();
+    sqlx::query("INSERT INTO api_keys (name,prefix,sha256,scopes,created_by) VALUES ('read window',$1,$2,ARRAY['read'],'test')")
+        .bind(key.prefix).bind(key.sha256).execute(pool).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(episode_path)
+                .header("Authorization", format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body_key = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let key_page: serde_json::Value = serde_json::from_slice(&body_key).unwrap();
+    assert_eq!(key_page["window"]["episodes"], serde_json::json!([]));
+    assert_eq!(key_page["window"]["order"], serde_json::json!([]));
+    assert_eq!(
+        key_page["window"]["counts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["overall"].as_i64().unwrap())
+            .sum::<i64>(),
+        REQUESTS
+    );
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
     for r in list {
         *statuses

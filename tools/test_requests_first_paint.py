@@ -17,11 +17,11 @@ def check(browser, base, width):
     rows = [{"id": f"r-{i}", "at": "2026-11-20T10:00:00Z", "status": "approved",
              "title": {"kind": "show", "id": f"show-{i}", "title": f"Archive series {i}"},
              "what": {"type": "seasons", "scope": "all"}} for i in range(1, 32)]
-    rows.insert(0, {"id": "r-film", "at": "2026-11-20T10:00:00Z", "status": "downloading",
+    rows.insert(0, {"id": "r-101", "at": "2026-11-20T10:00:00Z", "status": "downloading",
                     "queue": ["q-film"], "by":{"id":"u-7","name":"Test viewer"}, "title": {"kind": "movie", "id": "movie-100", "title": "Harbor Film"},
                     "what": {"type": "movie"}})
     rows[-1]["queue"] = ["q-offscreen"]
-    queue_batches = []
+    queue_batches, windows = [], []
     def route_api(route):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
         if key == "activity/queue":
@@ -29,6 +29,23 @@ def check(browser, base, width):
         query = parse_qs(urlsplit(route.request.url).query)
         if key == "requests" and query.get("view") == ["people"]:
             key = "requester" if query.get("person") == ["u-7"] else "people"
+        if key == "requests":
+            assert query.get("view") == ["window"], query
+            windows.append(query)
+            chosen, groups = [], []
+            for kind in ("movie", "show"):
+                all_rows = [r for r in rows if r["title"]["kind"] == kind]
+                words = query.get("q", [""])[0].lower().split()
+                found = [r for r in all_rows if all(w in r["title"]["title"].lower() for w in words)]
+                size = int(query.get(kind + "_size", ["10"])[0])
+                start = (int(query.get(kind + "_page", ["1"])[0]) - 1) * size
+                chosen.extend(found[start:start + size])
+                groups.append({"kind":kind,"bucket":"moving","overall":len(all_rows),"matched":len(found)})
+            order = [r["id"] for r in chosen]
+            focus = query.get("focus", [""])[0]
+            chosen.extend(r for r in rows if r["id"] == focus and focus not in order)
+            return route.fulfill(json={"requests": chosen, "people": [],
+                "window":{"counts":groups,"order":order,"episodes":[]}})
         if key in ("requester", "people", "activity/queue"):
             pending[key] = route
             return
@@ -39,7 +56,7 @@ def check(browser, base, width):
                    "requests": {"requests": rows, "people": []}, "requests/intents": {"items": [], "total": 0}}
         route.fulfill(json=answers.get(key, {}))
     page.route("**/api/v1/**", route_api)
-    page.goto(base + "/requests#id=r-film", wait_until="domcontentloaded")
+    page.goto(base + "/requests#id=r-101", wait_until="domcontentloaded")
     expect(page.get_by_role("searchbox", name="Filter requests")).to_be_visible()
     drawer = page.get_by_role("dialog")
     expect(drawer).to_contain_text("Harbor Film")
@@ -53,6 +70,15 @@ def check(browser, base, width):
     assert "people" not in pending
     assert 0 < len(set(titles)) <= 10, titles
     page.keyboard.press("Escape")
+    assert len(windows) == 1, windows
+    shows = page.locator('[data-kind="show"][data-table]')
+    expect(shows.get_by_text("Page 1 of 4")).to_be_visible()
+    shows.get_by_role("button", name="Next page").click()
+    expect(shows.get_by_text("Archive series 11", exact=True)).to_be_visible()
+    expect(shows.get_by_text("Archive series 1", exact=True)).to_have_count(0)
+    page.get_by_role("searchbox", name="Filter requests").fill("Archive series 30")
+    expect(shows.get_by_text("Archive series 30", exact=True)).to_be_visible()
+    assert windows[-1].get("show_page", ["1"]) == ["1"]
     with page.expect_request(lambda req: urlsplit(req.url).query == "view=people"):
         page.get_by_role("tab", name="People", exact=False).click()
     assert "people" in pending

@@ -80,8 +80,12 @@ fn people(rows: &[RequestRow], accounts: &[SiteAccount], rules: &Rules) -> Vec<P
     out
 }
 
-pub async fn directory(state: &AppState, person: Option<i64>) -> AppResult<RequestsPage> {
-    let rows = requests_store::directory(&state.pool, SITE, REQUEST_ROWS, person).await?;
+pub async fn directory(
+    state: &AppState,
+    person: Option<i64>,
+    episodes_visible: bool,
+) -> AppResult<RequestsPage> {
+    let rows = requests_store::directory(&state.pool, SITE, episodes_visible, person).await?;
     let people = rows
         .into_iter()
         .map(|(id, name, owner, requests)| Person {
@@ -98,6 +102,7 @@ pub async fn directory(state: &AppState, person: Option<i64>) -> AppResult<Reque
         .collect();
     Ok(RequestsPage {
         requests: Vec::new(),
+        window: None,
         people,
     })
 }
@@ -115,6 +120,24 @@ pub async fn requests(state: &AppState, include_people: bool) -> AppResult<Reque
     } else {
         Vec::new()
     };
+    enrich(state, rows, directory, false).await
+}
+
+pub(super) async fn enrich(
+    state: &AppState,
+    rows: Vec<RequestRow>,
+    directory: Vec<Person>,
+    window: bool,
+) -> AppResult<RequestsPage> {
+    let pool = &state.pool;
+    let gate_rules = &state.requests.rules;
+    if rows.is_empty() {
+        return Ok(RequestsPage {
+            window: None,
+            requests: Vec::new(),
+            people: directory,
+        });
+    }
     let mut title_ids: Vec<i64> = rows.iter().filter_map(|r| r.facts.title_id).collect();
     title_ids.sort_unstable();
     title_ids.dedup();
@@ -135,7 +158,28 @@ pub async fn requests(state: &AppState, include_people: bool) -> AppResult<Reque
     // The season gate counts the requests for the same show, as the request service does.
     let inputs: Vec<RuleInput<'_>> = rows.iter().map(|r| rule_input(&r.facts)).collect();
     let mut shows: HashMap<i64, Vec<RuleInput<'_>>> = HashMap::new();
-    for i in inputs.iter().filter(|i| i.kind == "show") {
+    // A page boundary must never change the history used for this show's season gate.
+    let related = if window {
+        let mut ids: Vec<_> = inputs
+            .iter()
+            .filter(|i| i.kind == "show")
+            .filter_map(|i| i.tmdb_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(requests_store::show_requests(pool, &ids).await?)
+    } else {
+        None
+    };
+    let siblings: Option<Vec<_>> = related
+        .as_ref()
+        .map(|all| all.iter().map(|r| rule_input(&r.facts)).collect());
+    for i in siblings
+        .as_ref()
+        .unwrap_or(&inputs)
+        .iter()
+        .filter(|i| i.kind == "show")
+    {
         if let Some(t) = i.tmdb_id {
             shows.entry(t).or_default().push(i.clone());
         }
@@ -214,6 +258,7 @@ pub async fn requests(state: &AppState, include_people: bool) -> AppResult<Reque
         });
     }
     Ok(RequestsPage {
+        window: None,
         people: directory,
         requests: out,
     })

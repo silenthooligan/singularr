@@ -166,6 +166,13 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<Option<RequestRow>, sqlx::Err
     qb.build_query_as::<RequestRow>().fetch_optional(pool).await
 }
 
+/// Rich records only for the slice selected by inbox paging.
+pub async fn inbox_rows(pool: &PgPool, ids: &[i64]) -> Result<Vec<RequestRow>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(ROW_SELECT);
+    qb.push(" WHERE r.id = ANY(").push_bind(ids).push(")");
+    qb.build_query_as().fetch_all(pool).await
+}
+
 /// Every show request for one of these TMDB ids, on either site: what the season gate counts.
 pub async fn show_requests<'e>(
     db: impl sqlx::PgExecutor<'e>,
@@ -282,17 +289,20 @@ pub struct SiteAccount {
     pub is_owner: bool,
 }
 
-/// Requester counts use the same recent request window as the inbox, without loading titles.
+/// Requester totals cover the same visible history as a filtered inbox window.
 pub async fn directory(
     pool: &PgPool,
     site: &str,
-    limit: i64,
+    episodes_visible: bool,
     person: Option<i64>,
 ) -> Result<Vec<(i64, String, bool, i64)>, sqlx::Error> {
     sqlx::query_as(
         "WITH recent AS (
              SELECT requested_by_id, requested_by, requested_at, id FROM requests
-             ORDER BY requested_at DESC, id DESC LIMIT $2
+             UNION ALL
+             SELECT i.seerr_user_id,i.display_name,i.created_at,-i.id FROM request_intents i
+             JOIN episode_fulfillment_facts f ON f.id=i.id
+             WHERE $2 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
          ), counts AS (
              SELECT requested_by_id AS id, count(*) AS total,
                     (array_agg(requested_by ORDER BY requested_at DESC, id DESC))[1] AS name
@@ -307,7 +317,7 @@ pub async fn directory(
          FROM accounts a FULL JOIN counts c ON a.seerr_user_id=c.id
          ORDER BY COALESCE(c.total,0) DESC, lower(COALESCE(a.display_name,c.name)), COALESCE(a.seerr_user_id,c.id)"
     )
-    .bind(site).bind(limit).bind(person).fetch_all(pool).await
+    .bind(site).bind(episodes_visible).bind(person).fetch_all(pool).await
 }
 
 /// The accounts of a request site, by name.
