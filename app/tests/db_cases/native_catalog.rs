@@ -429,3 +429,76 @@ async fn native_poster_uses_current_typed_holdings_and_preserves_existing_artwor
     );
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn opening_movie_window_matches_the_full_title_order_and_total() {
+    use super::{Journal, Recorded, get_ok, routes, state_on, table_rows};
+    let Some(db) = TestDb::new("movie_window").await else {
+        return;
+    };
+    let pool = &db.pool;
+    let app = || routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    let first = "/api/v1/library/movies?posters=true&firstPage=true";
+    let empty = get_ok(&app(), first).await;
+    assert_eq!(empty["total"], 0);
+    assert!(table_rows(&empty).is_empty());
+
+    sqlx::query(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title)
+        SELECT 'series:' || n, 'movie', n, 'The Reel ' || n, lpad((99-n)::text,2,'0')
+        FROM generate_series(1,30) n",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (id, name, provider_sort) in [
+        (41, "2", "z"),
+        (42, "A 10", "y"),
+        (43, "“The Écho", "b"),
+        (44, "An Echo", "a"),
+        (45, "!!!", "0"),
+        (46, "Reel 020", "00"),
+    ] {
+        sqlx::query(
+            "INSERT INTO titles (ext_key,kind,tmdb_id,title,sort_title)
+            VALUES ($1,'movie',$2,$3,$4)",
+        )
+        .bind(format!("case:{id}"))
+        .bind(i64::from(id))
+        .bind(name)
+        .bind(provider_sort)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let app = app();
+    let older = get_ok(&app, "/api/v1/library/movies?posters=true").await;
+    let window = get_ok(&app, first).await;
+    assert_eq!(table_rows(&older).len(), 36);
+    assert!(older.get("total").is_none());
+    assert_eq!(window["total"], 36);
+    let expected: Vec<String> = [41, 42, 44, 43]
+        .into_iter()
+        .chain(1..20)
+        .chain([46])
+        .map(|id| format!("movie-{id}"))
+        .collect();
+    let rows = table_rows(&window);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let mut full = table_rows(&get_ok(&app, "/api/v1/library/movies").await);
+    full.sort_by_key(|r| r["titleRank"].as_i64().unwrap_or(i64::MAX));
+    assert_eq!(
+        full.iter()
+            .take(24)
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(full.last().unwrap()["id"], "movie-45");
+    db.drop_db().await;
+}

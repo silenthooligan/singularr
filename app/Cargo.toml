@@ -25,6 +25,9 @@ serde_json = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 
 # server
+icu_collator = { version = "2.4", optional = true }
+icu_locale_core = { version = "2.4", optional = true }
+regex = { workspace = true, optional = true }
 axum = { version = "0.8", features = ["macros"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 # Compressed answers (gzip, brotli), negotiated by Accept-Encoding: the API and the web client.
@@ -73,6 +76,9 @@ optional = true
 # Everything that touches the database or the network is behind `ssr`, the server feature.
 default = ["ssr"]
 ssr = [
+    "dep:icu_collator",
+    "dep:icu_locale_core",
+    "dep:regex",
     "dep:image",
     "dep:singularr-platform",
     "dep:singularr-connector-tautulli",

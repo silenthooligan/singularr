@@ -392,8 +392,10 @@
     const rowElements = () => inGrid() ? Array.from($('[data-grid]', el).children) : $$('tbody tr[data-i]', table);
     const move = delta => {
       if (!shown.length) return;
-      cursor = Math.max(0, Math.min(shown.length - 1, cursor + delta));
-      rowElements().forEach((item, index) => {
+      const items = rowElements();
+      const focused = inGrid() ? items.indexOf(document.activeElement?.closest('.mq-card')) : -1;
+      cursor = Math.max(0, Math.min(shown.length - 1, (focused >= 0 ? focused : cursor) + delta));
+      items.forEach((item, index) => {
         item.style.outline = index === cursor ? '1px solid var(--accent)' : '';
         if (index !== cursor) return;
         item.style.outlineOffset = '-1px';
