@@ -80,8 +80,12 @@ fn people(rows: &[RequestRow], accounts: &[SiteAccount], rules: &Rules) -> Vec<P
     out
 }
 
-pub async fn directory(state: &AppState, person: Option<i64>) -> AppResult<RequestsPage> {
-    let rows = requests_store::directory(&state.pool, SITE, REQUEST_ROWS, person).await?;
+pub async fn directory(
+    state: &AppState,
+    person: Option<i64>,
+    episodes_visible: bool,
+) -> AppResult<RequestsPage> {
+    let rows = requests_store::directory(&state.pool, SITE, episodes_visible, person).await?;
     let people = rows
         .into_iter()
         .map(|(id, name, owner, requests)| Person {

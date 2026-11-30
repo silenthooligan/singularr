@@ -551,6 +551,49 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
         window_body.len(),
         order.len()
     ));
+    // An episode outside the synced request history shares paging, search and counts.
+    // The same read through a key must omit both its existence and its title.
+    let episode_id: i64 = sqlx::query_scalar("INSERT INTO request_intents (plex_account_id, display_name, seerr_user_id, kind, tmdb_id, seasons, episode_number, title)
+        VALUES (888, 'Window viewer', 8, 'show', 999990, ARRAY[0], 105, 'Inbox special') RETURNING id")
+        .fetch_one(pool).await.unwrap();
+    let episode_path = "/api/v1/requests?view=window&q=Inbox%20S00E105&show_size=1";
+    let (_, owner) = timed(&app, episode_path).await;
+    let owner: serde_json::Value = serde_json::from_slice(&owner).unwrap();
+    assert_eq!(
+        owner["window"]["order"],
+        serde_json::json!([format!("episode-{episode_id}")])
+    );
+    assert_eq!(owner["window"]["episodes"][0]["episode_number"], 105);
+    let key = singularr::core::auth::mint_key();
+    sqlx::query("INSERT INTO api_keys (name,prefix,sha256,scopes,created_by) VALUES ('read window',$1,$2,ARRAY['read'],'test')")
+        .bind(key.prefix).bind(key.sha256).execute(pool).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(episode_path)
+                .header("Authorization", format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body_key = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let key_page: serde_json::Value = serde_json::from_slice(&body_key).unwrap();
+    assert_eq!(key_page["window"]["episodes"], serde_json::json!([]));
+    assert_eq!(key_page["window"]["order"], serde_json::json!([]));
+    assert_eq!(
+        key_page["window"]["counts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["overall"].as_i64().unwrap())
+            .sum::<i64>(),
+        REQUESTS
+    );
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
     for r in list {
         *statuses

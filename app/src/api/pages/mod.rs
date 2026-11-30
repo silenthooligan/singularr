@@ -206,16 +206,10 @@ async fn requests_route(
     Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<inbox::InboxQuery>,
 ) -> ApiResult<RequestsPage> {
+    let episodes_visible =
+        super::gates::decide(&caller, "get", Some("/requests/intents/{id}/episode")).is_ok();
     match (query.view.as_deref(), query.person.as_deref()) {
-        (Some("window"), _) => Ok(Json(
-            inbox::page(
-                &state,
-                super::gates::decide(&caller, "get", Some("/requests/intents/{id}/episode"))
-                    .is_ok(),
-                query,
-            )
-            .await?,
-        )),
+        (Some("window"), _) => Ok(Json(inbox::page(&state, episodes_visible, query).await?)),
         (None, None) => Ok(Json(requests::requests(&state, true).await?)),
         (Some("inbox"), None) => Ok(Json(requests::requests(&state, false).await?)),
         (Some("people"), who) => {
@@ -227,7 +221,9 @@ async fn requests_route(
                         .ok_or_else(|| AppError::bad_request("Invalid requester ID"))
                 })
                 .transpose()?;
-            Ok(Json(requests::directory(&state, person).await?))
+            Ok(Json(
+                requests::directory(&state, person, episodes_visible).await?,
+            ))
         }
         _ => Err(AppError::bad_request(
             "Choose window, inbox or people for the request view",

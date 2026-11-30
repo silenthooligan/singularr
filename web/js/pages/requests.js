@@ -499,7 +499,7 @@
         title: html`<span class="mq-kind-icon">${icon(k.icon)}</span>${k.label}`,
         extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k.id}" data-only="${k.id}">View all</a>` : ''}`,
         sort: { key: 'at', dir: 'desc' }, pageSize: kind === 'all' ? SHARED_ROWS : 50,
-        api: 'GET /api/v1/requests', onRow: r => MQ.hash.set({ id: r.id }),
+        api: data.window ? () => 'GET /api/v1/requests?' + windowParams() : 'GET /api/v1/requests', onRow: r => MQ.hash.set({ id: r.id }),
         onShow: visible => {
           loadQueueDetails(visible);
           if (k.id === 'movie') loadMovieFiles(visible); else loadShowRecords(visible);
@@ -629,7 +629,8 @@
       openId = id;
       MQ.episodes.open(Number(native[1]), r, update => {
         if (data.window) {
-          if (r && r.status !== update.state) scheduleWindow($('#view'), true);
+          const current = rows.find(x => x.id === id);
+          if (current && current.status !== update.state) scheduleWindow($('#view'), true);
           return;
         }
         const row = inbox?.rows.get(id);
