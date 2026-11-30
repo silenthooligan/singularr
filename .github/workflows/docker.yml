@@ -20,6 +20,12 @@ on:
       version:
         type: string
         default: ''
+      promote_line:
+        type: boolean
+        default: false
+      channel:
+        type: string
+        default: ''
 
 concurrency:
   group: docker-${{ github.workflow }}-${{ github.ref }}
@@ -129,16 +135,19 @@ jobs:
       - name: Create the multi-architecture tags
         env:
           VERSION: ${{ inputs.version }}
+          PROMOTE_LINE: ${{ inputs.promote_line }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           set -eu
           echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
           sources=""
           for f in /tmp/digests/*; do sources="$sources ${IMAGE_NAME}@$(cat "$f")"; done
           tags="-t ${IMAGE_NAME}:${VERSION}"
-          case "$VERSION" in
-            *-*) ;;                                                  # a pre-release: its own tag only
-            0.*) tags="$tags -t ${IMAGE_NAME}:${VERSION%.*} -t ${IMAGE_NAME}:beta" ;;
-            *)   tags="$tags -t ${IMAGE_NAME}:${VERSION%.*} -t ${IMAGE_NAME}:latest" ;;
+          if [ "$PROMOTE_LINE" = true ]; then tags="$tags -t ${IMAGE_NAME}:${VERSION%.*}"; fi
+          case "$CHANNEL" in
+            beta|latest) tags="$tags -t ${IMAGE_NAME}:${CHANNEL}" ;;
+            '') ;;
+            *) echo "Unknown release channel"; exit 1 ;;
           esac
           docker buildx imagetools create $tags $sources
           docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}"

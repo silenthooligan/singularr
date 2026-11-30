@@ -3,6 +3,13 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## 0.2.2 (beta)
+
+<!-- draft: release verification in progress -->
+
+- Requests to unrecognized API routes now share one HTTP metrics label.
+- Maintenance releases publish their versioned images while preserving newer release channels.
+
 ## 0.2.1 (beta)
 
 - Search from the movie, show, season, episode or file you are viewing. Choose an automatic manager search or compare releases for that selection.

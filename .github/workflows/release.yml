@@ -2,8 +2,7 @@ name: release
 
 # A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI, both native images verified, pushed, signed and
 # attested, then the GitHub release with the changelog's section for that version. Until 1.0 every
-# release is a beta. It is published as the repository's latest release: the Releases box on the front
-# page shows it. A version with a suffix (0.2.0-rc.1, 0.2.0-beta.2) is published as a pre-release and
+# release is a beta. The highest stable version becomes the latest release. A version with a suffix (0.2.0-rc.1, 0.2.0-beta.2) is published as a pre-release and
 # never as the latest, whatever its major version.
 #
 # A release candidate runs every step a release runs. Its tag and the crates' version agree
@@ -28,8 +27,13 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       notes: ${{ steps.version.outputs.notes }}
+      line: ${{ steps.channels.outputs.line }}
+      channel: ${{ steps.channels.outputs.channel }}
+      latest: ${{ steps.channels.outputs.latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: The tag, the crate version and the changelog agree
         id: version
         run: |
@@ -54,6 +58,14 @@ jobs:
           echo "version=$tag" >> "$GITHUB_OUTPUT"
           echo "notes=$notes" >> "$GITHUB_OUTPUT"
 
+      - name: Decide which release channels advance
+        id: channels
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 .github/scripts/test_release_channels.py
+          python3 .github/scripts/release_channels.py "$VERSION"
+
   checks:
     needs: validate
     uses: ./.github/workflows/ci.yml
@@ -69,6 +81,8 @@ jobs:
     with:
       publish: true
       version: ${{ needs.validate.outputs.version }}
+      promote_line: ${{ needs.validate.outputs.line == 'true' }}
+      channel: ${{ needs.validate.outputs.channel }}
 
   publish:
     needs: [validate, checks, images]
@@ -83,12 +97,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.validate.outputs.version }}
           NOTES: ${{ needs.validate.outputs.notes }}
+          MAKE_LATEST: ${{ needs.validate.outputs.latest }}
         run: |
           set -eu
           awk -v v="## $NOTES" '$0 == v || index($0, v " ") == 1 { on = 1; next } /^## / && on { exit } on' CHANGELOG.md > notes.md
           printf '\nImage: `ghcr.io/%s:%s`, signed, with a record of its build ([how to check it](https://github.com/%s#verify-an-image)).\n' \
             "$GITHUB_REPOSITORY" "$VERSION" "$GITHUB_REPOSITORY" >> notes.md
-          flags="--latest"
+          flags="--latest=$MAKE_LATEST"
           case "$VERSION" in *-*) flags="--prerelease --latest=false" ;; esac
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "v$VERSION is already published"
