@@ -1313,6 +1313,10 @@ async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
     let mut flow = json!({"key":"check-health","name":"Check health","steps":[{"kind":"verify","health":"quick"}],"output":{"to":"check_only"}});
     let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
     assert!(status.is_success(), "{saved}");
+    let stock_flow: singularr_core::flow::Flow = serde_json::from_value(flow.clone()).unwrap();
+    let stock_plan =
+        singularr_core::flow::run::plan(&stock_flow, &Default::default(), &Default::default())
+            .unwrap();
     flow["steps"][0]["video_coverage"] = json!(0.8);
     let (status, refused) = call(&app, "PUT", at, Some(flow.clone())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
@@ -1391,8 +1395,41 @@ async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
     )
     .await;
     assert_eq!(act.state, "failed");
-    assert!(act.error.as_deref().unwrap().contains("changed"));
-    assert_eq!(fake.writes(), before, "no change or enqueue went out");
+    assert!(
+        act.error.as_deref().unwrap().contains("start a new plan"),
+        "{:?}",
+        act.error
+    );
+    assert_eq!(
+        fake.writes(),
+        before,
+        "a partial legacy plan cannot enqueue"
+    );
+
+    assert_eq!(stock_flow.steps_hash(), hash);
+    let mut stored_plan = serde_json::to_value(stock_plan).unwrap();
+    stored_plan[singularr::processing::runs::FRAME] = json!({"steps_hash": hash});
+    sqlx::query("UPDATE processing_runs SET plan=$1 WHERE id='tdarr:stock'")
+        .bind(stored_plan)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let drifted = sent(
+        &st,
+        new::enqueue("tdarr", library, queue_path, Some("tdarr:stock"), ACTOR),
+    )
+    .await;
+    assert_eq!(drifted.state, "failed");
+    assert!(
+        drifted.error.as_deref().unwrap().contains("changed"),
+        "{:?}",
+        drifted.error
+    );
+    assert_eq!(
+        fake.writes(),
+        before,
+        "a changed stock library cannot enqueue"
+    );
     std::fs::remove_dir_all(dir).unwrap();
     t.drop_db().await;
 }
