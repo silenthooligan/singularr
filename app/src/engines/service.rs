@@ -54,6 +54,7 @@ fn is_arr(kind: &str) -> bool {
 
 /// Every engine this run talks to.
 pub struct EngineSet {
+    pub placement_socket: Option<std::path::PathBuf>,
     pub arrs: Vec<Arc<dyn LibraryEngine>>,
     /// Every download client that is configured, torrents and usenet alike.
     pub download_clients: Vec<Arc<dyn DownloadClient>>,
@@ -358,6 +359,10 @@ impl EngineSet {
         let mut set = EngineSet::new(arrs, download_clients, slots)
             .with_request_sites(request_sites)
             .with_processors(processors);
+        set.placement_socket = config
+            .placement_socket
+            .as_ref()
+            .map(std::path::PathBuf::from);
         set.media_servers = media_servers;
         set.play_history = play_history;
         // The book shares the switches of the allowlist the adapters call through, so what it
@@ -384,6 +389,7 @@ impl EngineSet {
             access: AccessBook::default(),
             searches: Searches::default(),
             geoip: GeoIp::default(),
+            placement_socket: None,
         }
     }
 
@@ -890,6 +896,7 @@ mod tests {
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"),
+                        (Method::Post, "/api/v3/command"), // title-scoped rescan after placement
                         (Method::Delete, "/api/v3/queue/{id}"),
                         (Method::Put, "/api/v3/movie/{id}"),
                     ],

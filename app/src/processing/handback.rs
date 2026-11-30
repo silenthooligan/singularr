@@ -9,31 +9,13 @@
 //!   The manager's parse of each name is read once. At the hand back the parts of the name that
 //!   describe the streams are taken from result.json's streams of the output; when that changes
 //!   the name, the group is chosen again with the manager's parse ([`naming_now`]).
-//! - **The identity check** ([`identity`]), before any import, again right before the import is
-//!   sent and while the manager keeps it queued: the title's file in its manager now is the run's
-//!   source. The file on disk decides, not the manager's record of it: at the source's path its
-//!   size and fingerprint, at another path the source's fingerprint. Files with the output's size
-//!   and fingerprint are the output, imported already. A file that cannot be read fails the
-//!   hand-back for a retry. Any other answer refuses the run (class `identity`): nothing is
-//!   imported, the run folder with the output stays as a failed run's does (the sweep keeps it 7
-//!   days), the closing event goes to the notification channels. Singularr writes nowhere outside
-//!   the queue roots.
-//! - **The import** (the act `import-file`, read until the owner allows it): the output renamed
-//!   in the run folder to its name, then the manager's manual import of that one path with the
-//!   title's ids (a series' episodes as Sonarr maps the source file to them, read at the plan),
-//!   the quality, languages and group, and the flow's import mode. Confirmed by a file of the
-//!   title with the output's size and fingerprint, read from disk: a manager renames the file and
-//!   keeps no original name. The command is read first and the title's files after it: failed or
-//!   cancelled is the manager's no, still queued or running waits (a busy manager), completed
-//!   without the output fails in the manager's words. Once the act's reads are over, each pass of
-//!   the runs reads the command and the title once more and settles the act.
-//! - **After** (`after = profile`, the act `edit` on Radarr, read until the owner allows it): the
-//!   movie's record read at the send, its quality profile set and, when the controller file names
-//!   the profile's root folder, its folder moved there (`moveFiles`). Nothing else of the record
-//!   differs. Confirmed by the movie's record.
-//! - **In place, to a folder**: the toolkit's `place` did it (result.json's `placed`): the placed
-//!   file on disk at its path with the output's size confirms it at once, without waiting for the
-//!   manager, whose own scan catches up.
+//! - **Placement** verifies the approved source, the output media and the verify steps. The
+//!   scoped worker retains the original and publishes the verified output. A separate durable
+//!   act requests a scan of the movie or series. Legacy submitted imports are reconciled.
+//! - **Confirmation** checks the worker receipt and the manager's file. For Sonarr, every
+//!   planned episode must point to that file. An external folder export records the placement.
+//! - **After** can update a Radarr movie's quality profile. Its directory stays with the
+//!   verified placement. A configured alternative root is shown in the run for a separate move.
 //! - **Close**: imported or placed, the closing event with the sizes, the times, the Tdarr jobs,
 //!   the name the output went under and the name the manager gave the file; the run folder and
 //!   Tdarr's record go with the close of part P4. A cancel asked before the import went through
@@ -206,6 +188,17 @@ pub fn parsed_of(rec: &Value, kind: Kind, title_id: Option<i64>) -> Parsed {
         quality: rec[info].get("quality").filter(|q| q.is_object()).cloned(),
         languages: rec.get("languages").filter(|l| l.is_array()).cloned(),
     }
+}
+
+fn known_quality(value: &Value) -> bool {
+    value
+        .pointer("/quality/id")
+        .and_then(Value::as_i64)
+        .is_some_and(|id| id > 0)
+        && value
+            .pointer("/quality/name")
+            .and_then(Value::as_str)
+            .is_none_or(|name| !name.eq_ignore_ascii_case("unknown"))
 }
 
 /// Languages a manager says it does not know.
@@ -464,7 +457,10 @@ pub struct Identity {
 
 impl Identity {
     pub fn passes(&self) -> bool {
-        matches!(self.verdict.as_str(), MATCH | MATCH_CONTENT | ALREADY)
+        matches!(
+            self.verdict.as_str(),
+            MATCH | MATCH_CONTENT | ALREADY | "recover_missing"
+        )
     }
 
     /// The title's file is not the run's source: the run is refused.
@@ -491,6 +487,12 @@ pub struct Handback {
     /// (`{id, path, name, size}`).
     #[serde(default)]
     pub import: Option<Value>,
+    /// Earlier attempts retained so recovery can verify a terminal command against this output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_imports: Vec<i64>,
+    /// Placement receipt that authorized a subsequent manager rescan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_act: Option<i64>,
     /// The profile change after the import: `{act, profile, root, done}`.
     #[serde(default)]
     pub after: Option<Value>,
@@ -513,6 +515,10 @@ impl Handback {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
+    fn written(&self) -> bool {
+        self.writer_act.is_some() || self.imported().is_some()
+    }
+
     fn imported(&self) -> Option<&Value> {
         self.import
             .as_ref()
@@ -526,7 +532,7 @@ impl Handback {
 pub async fn went_through(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
     Ok(store::papers(pool, id)
         .await?
-        .is_some_and(|p| Handback::of(p.handback.as_ref()).imported().is_some()))
+        .is_some_and(|p| Handback::of(p.handback.as_ref()).written()))
 }
 
 /// The same in a transaction, the run's row locked first: an act that settles meanwhile has
@@ -535,7 +541,7 @@ pub async fn went_through_in(conn: &mut PgConnection, id: &str) -> Result<bool, 
     store::run_for_update(&mut *conn, id).await?;
     Ok(store::papers_in(conn, id)
         .await?
-        .is_some_and(|p| Handback::of(p.handback.as_ref()).imported().is_some()))
+        .is_some_and(|p| Handback::of(p.handback.as_ref()).written()))
 }
 
 /// The manager's ids the plan's frame names: `{integration, type, movie, file}` or
@@ -649,21 +655,17 @@ async fn is_output(r: &Value, out: &OutputPrint) -> std::io::Result<bool> {
     Ok(i64::try_from(len).ok() == Some(out.size) && fp == out.fingerprint)
 }
 
-/// The record of the output's own among a title's file records. `Err`: a record of the output's
-/// size whose file could not be read, and none found.
-async fn own_record<'r>(
-    records: &'r [Value],
-    out: &OutputPrint,
-) -> std::io::Result<Option<&'r Value>> {
-    let mut unread = None;
-    for r in records {
-        match is_output(r, out).await {
-            Ok(true) => return Ok(Some(r)),
-            Ok(false) => {}
-            Err(e) => unread = Some(e),
+/// Confirm every selected file. An incomplete episode mapping cannot certify a multi-episode import.
+async fn confirmed_output<'a>(
+    records: &'a [Value],
+    print: &OutputPrint,
+) -> std::io::Result<Option<&'a Value>> {
+    for record in records {
+        if !is_output(record, print).await? {
+            return Ok(None);
         }
     }
-    unread.map_or(Ok(None), Err)
+    Ok(records.first())
 }
 
 /// The title's files now: a movie's, or the records that hold the run's episodes.
@@ -672,7 +674,7 @@ async fn current_files(engine: &Arc<dyn LibraryEngine>, ids: &Ids) -> Result<Vec
         .file_records(ids.title)
         .await
         .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+        .ok_or_else(|| "The manager could not report this title's files".to_string())?;
     if ids.kind == Kind::Movie {
         return Ok(records);
     }
@@ -680,11 +682,30 @@ async fn current_files(engine: &Arc<dyn LibraryEngine>, ids: &Ids) -> Result<Vec
         .episodes(ids.title, ids.season)
         .await
         .map_err(|e| e.to_string())?;
-    let held: Vec<i64> = episodes
+    let selected: Vec<_> = episodes
         .iter()
-        .filter(|e| ids.holds(e))
-        .filter_map(|e| e.file_id)
+        .filter(|episode| ids.holds(episode))
         .collect();
+    let expected = if ids.episode_ids.is_empty() {
+        ids.episodes.len()
+    } else {
+        ids.episode_ids.len()
+    };
+    let distinct: std::collections::BTreeSet<_> = selected.iter().map(|e| e.id).collect();
+    if expected == 0 || selected.len() != expected || distinct.len() != expected {
+        return Err("The manager has not mapped every selected episode".into());
+    }
+    let held: Vec<i64> = selected.iter().filter_map(|e| e.file_id).collect();
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    if held.len() != expected
+        || held
+            .iter()
+            .any(|id| !records.iter().any(|r| r["id"].as_i64() == Some(*id)))
+    {
+        return Err("The manager's episode and file records are not in agreement".into());
+    }
     Ok(records
         .into_iter()
         .filter(|r| r["id"].as_i64().is_some_and(|id| held.contains(&id)))
@@ -713,33 +734,31 @@ pub async fn identity(
     if files.is_empty() {
         return Ok(verdict(NO_FILE, format!("No file in {}", ids.name), None));
     }
-    if let Some(out) = output {
-        let mut all = true;
-        for r in &files {
-            match is_output(r, out).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    all = false;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "a title's file was not read as the output");
-                    all = false;
-                    break;
-                }
-            }
-        }
-        if all {
-            return Ok(verdict(
-                ALREADY,
-                "Already imported".to_string(),
-                files.first(),
-            ));
-        }
+    if let Some(out) = output
+        && let Ok(Some(file)) = confirmed_output(&files, out).await
+    {
+        return Ok(verdict(ALREADY, "Already imported".to_string(), Some(file)));
     }
     let path = source["path"].as_str().unwrap_or_default();
     let size = source["size"].as_i64();
     let want = source["fingerprint"].as_str();
+    let Some(want) = want else {
+        return Ok(verdict(
+            UNVERIFIED,
+            "Source fingerprint unavailable".to_owned(),
+            None,
+        ));
+    };
+    if let Some(expected) = ids_frame["manager"]["file"].as_i64()
+        && files.iter().any(|r| r["id"].as_i64() != Some(expected))
+    {
+        return Ok(verdict(
+            ANOTHER_FILE,
+            "Manager file identity changed".to_owned(),
+            None,
+        ));
+    }
+    let want = Some(want);
     let mut found = None;
     for r in &files {
         let at = r["path"].as_str().unwrap_or_default();
@@ -914,20 +933,25 @@ async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     if p.hb.since.is_none() {
         p.hb.since = Some(Utc::now());
     }
-    match p.plan.output.to {
-        To::CheckOnly => {
-            fail(
-                deps,
-                run,
-                &p.hb,
-                IMPORT,
-                "A check-only run has no output to import",
-            )
-            .await
-        }
-        To::Manager => to_manager(deps, run, &mut p).await,
-        To::InPlace | To::Folder => placed(deps, run, &mut p).await,
+    if p.plan.output.to == To::CheckOnly {
+        return fail(
+            deps,
+            run,
+            &p.hb,
+            IMPORT,
+            "A check-only run has no output to import",
+        )
+        .await;
     }
+    if p.result["placed"].is_object()
+        || p.plan
+            .steps
+            .iter()
+            .any(|s| s.kind == singularr_core::flow::StepKind::Place)
+    {
+        return fail(deps, run, &p.hb, CONFIRM, "A previous processing node handled placement. Inspect the retained files and review a new plan.").await;
+    }
+    to_manager(deps, run, &mut p).await
 }
 
 /// The output as the hand-back renamed it, else as result.json names it, when it lies in the run's
@@ -938,17 +962,53 @@ fn output_of(run: &Run, hb: &Handback, result: &Value) -> Option<(PathBuf, i64)>
     renamed
         .and_then(|p| output_at(run, p))
         .or_else(|| named.and_then(|p| output_at(run, p)))
+        .or_else(|| {
+            hb.output
+                .as_ref()
+                .and_then(|o| o["recovery_path"].as_str())
+                .and_then(|path| output_at(run, path))
+        })
+        .filter(|(_, size)| result["output"]["size"].as_i64() == Some(*size))
 }
 
-fn output_at(run: &Run, path: &str) -> Option<(PathBuf, i64)> {
+fn owned_run_folder(run: &Run, root: &str) -> bool {
+    let (Some(folder), Some(flow)) = (&run.run_folder, &run.flow_key) else {
+        return false;
+    };
+    let components = [flow.as_str(), run.job_id.as_str()];
+    if root.is_empty()
+        || components
+            .iter()
+            .any(|s| Path::new(s).file_name().and_then(|n| n.to_str()) != Some(*s))
+    {
+        return false;
+    }
+    let (Ok(base), Ok(actual)) = (
+        Path::new(root).canonicalize(),
+        Path::new(folder).canonicalize(),
+    ) else {
+        return false;
+    };
+    actual == base.join(flow).join(&run.job_id)
+}
+
+pub(super) fn output_at(run: &Run, path: &str) -> Option<(PathBuf, i64)> {
     let folder = run.run_folder.as_deref()?;
     if !lies_in(path, folder) {
         return None;
     }
+    let folder = Path::new(folder);
+    let path = Path::new(path);
+    let relative = path.strip_prefix(folder).ok()?;
+    if relative
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || path.canonicalize().ok()? != folder.canonicalize().ok()?.join(relative)
+    {
+        return None;
+    }
     let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.file_type()
-        .is_file()
-        .then(|| (PathBuf::from(path), meta.len() as i64))
+    (meta.is_file() && meta.len() > 0).then(|| (path.to_owned(), meta.len() as i64))
 }
 
 /// The output's file name: its name with the output's own extension, else the output's own.
@@ -971,6 +1031,187 @@ async fn print_of(output: &Path, size: i64) -> std::io::Result<OutputPrint> {
 
 /// An output to its manager: the identity check, the name from the output's streams, the output
 /// renamed to it, the import act; once imported, the profile change; then the close.
+/// A missing destination may be recovered only from the same previously submitted
+/// output, after a fresh manager read proves that the previous command is terminal.
+async fn recover_missing(
+    pool: &PgPool,
+    engine: &Arc<dyn LibraryEngine>,
+    run: &Run,
+    frame: &Value,
+    print: Option<&OutputPrint>,
+    hb: &Handback,
+    checked: &mut Identity,
+) -> Result<(), String> {
+    if checked.verdict != NO_FILE {
+        return Ok(());
+    }
+    let (Some(prior), Some(print), Some(ids)) = (hb.previous_imports.last(), print, Ids::of(frame))
+    else {
+        return Ok(());
+    };
+    let Some(act) = outbox::act(pool, *prior).await.map_err(db)? else {
+        return Ok(());
+    };
+    let request = &act.request;
+    if act.integration != ids.manager
+        || act.kind != KIND
+        || act.action != IMPORT_FILE
+        || act.state != FAILED
+        || request.get("phase").is_some()
+        || request["run"].as_str() != Some(run.id.as_str())
+        || request["title"].as_i64() != Some(ids.title)
+        || OutputPrint::of(request).as_ref() != Some(print)
+    {
+        return Ok(());
+    }
+    let Some(command_id) = act.result.as_ref().and_then(|r| r["command"].as_i64()) else {
+        return Ok(());
+    };
+    let Some(title) = engine
+        .title_record(ids.title)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if title["id"].as_i64() != Some(ids.title)
+        || !title["path"]
+            .as_str()
+            .zip(run.source_path.as_deref())
+            .is_some_and(|(folder, source)| lies_in(source, folder))
+    {
+        return Ok(());
+    }
+    if engine
+        .command(command_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some_and(|c| c.failed() || c.completed() || c.status == "cancelled")
+    {
+        checked.verdict = "recover_missing".into();
+        checked.detail =
+            "Prior import ended without a library file. Recovering its verified output.".into();
+    }
+    Ok(())
+}
+
+async fn verify_media(
+    deps: &RunsDeps,
+    run: &Run,
+    p: &Papers,
+    path: &Path,
+) -> Result<singularr_platform::placement::Content, String> {
+    let verifications: Vec<_> = p
+        .plan
+        .steps
+        .iter()
+        .filter(|step| step.kind == singularr_core::flow::StepKind::Verify)
+        .collect();
+    let evidence = store::steps_of(&deps.pool, &run.id).await.map_err(db)?;
+    if verifications.is_empty()
+        || verifications.iter().any(|v| {
+            !evidence.iter().any(|e| {
+                e.index == v.index as i32
+                    && e.kind == "verify"
+                    && e.state == "done"
+                    && e.evidence
+                        .as_ref()
+                        .and_then(|record| record["ok"].as_bool())
+                        == Some(true)
+            })
+        })
+    {
+        return Err("Output verification did not finish".into());
+    }
+    let recorded = p.frame["source_seconds"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0);
+    // Earlier plans did not store a runtime. The completed verify step recorded the
+    // original video's duration when the source still existed. Use it only for recovery
+    // into an empty slot, and probe today's output independently below.
+    let recorded = recorded.or_else(|| {
+        if p.hb.identity.as_ref()?.verdict != "recover_missing" {
+            return None;
+        }
+        let mut seconds = None;
+        for step in &evidence {
+            if step.kind != "verify" || !verifications.iter().any(|v| v.index as i32 == step.index)
+            {
+                continue;
+            }
+            let Some(checks) = step
+                .evidence
+                .as_ref()?
+                .pointer("/measured/checks")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for check in checks
+                .iter()
+                .filter(|c| c["check"] == "video_coverage" && c["ok"] == true)
+            {
+                let Some(source) = check["source"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                else {
+                    continue;
+                };
+                if seconds.is_some_and(|previous: f64| (previous - source).abs() > 0.01) {
+                    return None;
+                }
+                seconds = Some(source);
+            }
+        }
+        seconds
+    });
+    let src = recorded.ok_or_else(|| {
+        "Source running time unavailable. Keep the recovery output and review the source."
+            .to_string()
+    })?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let before = file.metadata().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    let result = crate::core::media::probe_open(file.try_clone().map_err(|e| e.to_string())?).await;
+    #[cfg(not(target_os = "linux"))]
+    let result = crate::core::media::probe(path).await;
+    let probed = result.map_err(|_| "Output could not be probed".to_string())?;
+    if !probed
+        .streams
+        .iter()
+        .any(|s| s.codec_type.as_deref() == Some("video"))
+    {
+        return Err("Output has no video stream".into());
+    }
+    let seconds = probed
+        .format
+        .seconds()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .ok_or_else(|| "Output running time unavailable".to_string())?;
+    // Allow short container timestamp differences. A flow's requested minimum coverage
+    // may tighten the lower bound but cannot admit a truncated feature.
+    let coverage = verifications
+        .iter()
+        .filter_map(|v| v.settings["video_coverage"].as_f64())
+        .fold(0.98_f64, f64::max);
+    if seconds < (src * coverage).min(src - 0.1) || seconds > src + (src * 0.02).max(0.1) {
+        return Err("Output running time differs from the source".into());
+    }
+    tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use singularr_platform::placement::{Content, same_version};
+        let content = Content::read(&file)?;
+        if !same_version(&before, &file.metadata()?)? {
+            return Err(std::io::Error::other(
+                "Output changed during media verification",
+            ));
+        }
+        Ok(content)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, String> {
     let Some(ids) = Ids::of(&p.frame) else {
         return fail(deps, run, &p.hb, IMPORT, "No manager named").await;
@@ -980,6 +1221,26 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
     };
     if p.hb.imported().is_some() {
         return after_import(deps, run, p, &ids).await;
+    }
+    if let Some(prior) = p.hb.writer_act {
+        return queue_rescan(deps, run, &mut p.hb, prior).await;
+    }
+    let roots = deps.roots().await;
+    let Some(root) = roots
+        .iter()
+        .find(|root| Some(root.id.as_str()) == run.root.as_deref())
+    else {
+        return fail(deps, run, &p.hb, IMPORT, "Queue root unavailable").await;
+    };
+    if !owned_run_folder(run, &root.path) {
+        return fail(
+            deps,
+            run,
+            &p.hb,
+            IMPORT,
+            "Run folder outside the configured queue root",
+        )
+        .await;
     }
     // The output in the run folder; when a move took it, as recorded at its import.
     let output = output_of(run, &p.hb, &p.result);
@@ -994,8 +1255,13 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         },
         None => p.hb.output.as_ref().and_then(OutputPrint::of),
     };
+    if let (Some(actual), Some(expected)) = (&print, p.hb.output.as_ref().and_then(OutputPrint::of))
+        && actual != &expected
+    {
+        return fail(deps, run, &p.hb, IMPORT, "Recovery output changed").await;
+    }
     let source = p.run_json.get("source").cloned().unwrap_or(Value::Null);
-    let checked = match identity(&engine, &p.frame, &source, print.as_ref()).await {
+    let mut checked = match identity(&engine, &p.frame, &source, None).await {
         Ok(i) => i,
         Err(e) => {
             tracing::warn!(run = %run.id, error = %e, "a run's identity check could not read its manager");
@@ -1009,12 +1275,17 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
             return Ok(false);
         }
     };
+    recover_missing(
+        &deps.pool,
+        &engine,
+        run,
+        &p.frame,
+        print.as_ref(),
+        &p.hb,
+        &mut checked,
+    )
+    .await?;
     p.hb.identity = Some(checked.clone());
-    if checked.verdict == ALREADY {
-        p.hb.import = Some(json!({"act": null, "by": "identity", "file": checked.file}));
-        save(deps, run, &p.hb, None).await?;
-        return after_import(deps, run, p, &ids).await;
-    }
     if checked.verdict == UNREADABLE {
         return fail(deps, run, &p.hb, IMPORT, &checked.detail).await;
     }
@@ -1024,6 +1295,10 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
     }
     let (Some((output, size)), Some(print)) = (output, print) else {
         return fail(deps, run, &p.hb, IMPORT, "No output in the run folder").await;
+    };
+    let output_content = match verify_media(deps, run, p, &output).await {
+        Ok(content) => content,
+        Err(why) => return fail(deps, run, &p.hb, IMPORT, &why).await,
     };
     // The name from the output's streams, the group chosen again when that changed it.
     let planned = p.plan.output.naming.clone();
@@ -1051,29 +1326,64 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         .map(|n| n.name.clone())
         .filter(|n| !n.trim().is_empty())
         .or_else(|| p.plan.output.name.clone());
-    let file = file_for(name.as_deref(), &output);
-    // The output takes its name in its own folder: a rename on one dataset.
+    let file =
+        p.hb.output
+            .as_ref()
+            .and_then(|o| o["name"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| file_for(name.as_deref(), &output));
+    if Path::new(&file).file_name().and_then(|n| n.to_str()) != Some(file.as_str()) {
+        return fail(deps, run, &p.hb, IMPORT, "Invalid output filename").await;
+    }
     let target = output.with_file_name(&file);
-    if target != output {
-        let (from, to) = (output.clone(), target.clone());
-        let renamed = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            if std::fs::symlink_metadata(&to).is_ok() {
-                return Err(std::io::Error::other("a file of the name is there"));
+    let recovery = target.with_file_name(".singularr-recovery");
+    if p.hb.output.is_none() {
+        p.hb.output = Some(json!({
+            "path": target.to_string_lossy(), "name": file, "size": size,
+            "fingerprint": print.fingerprint, "recovery_path": recovery,
+            "renamed_from": (target != output).then(|| file_name(&output.to_string_lossy()).to_string()),
+        }));
+        save(deps, run, &p.hb, None).await?;
+    }
+    if let Some(saved) = p.hb.output.as_mut()
+        && saved["recovery_path"].is_null()
+    {
+        saved["recovery_path"] = json!(recovery);
+        save(deps, run, &p.hb, None).await?;
+    }
+    if output != recovery {
+        match tokio::fs::hard_link(&output, &recovery).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let valid = recovery
+                    .to_str()
+                    .and_then(|s| output_at(run, s))
+                    .is_some_and(|(_, n)| n == size)
+                    && print_of(&recovery, size).await.ok().as_ref() == Some(&print);
+                if !valid {
+                    return fail(deps, run, &p.hb, IMPORT, "Recovery copy changed").await;
+                }
             }
-            std::fs::rename(&from, &to)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Err(e) = renamed {
-            tracing::warn!(run = %run.id, error = %e, "a run's output was not renamed");
+            Err(_) => {
+                return fail(
+                    deps,
+                    run,
+                    &p.hb,
+                    IMPORT,
+                    "Could not retain a recovery copy in the run folder",
+                )
+                .await;
+            }
+        }
+    }
+    if target != output {
+        // Publish the manager's name exclusively. The worker's original path remains
+        // valid for the run drawer and for recovery. Both names share the same bytes.
+        if let Err(e) = tokio::fs::hard_link(&output, &target).await {
+            tracing::warn!(run = %run.id, error = %e, "the recovery output was kept under its existing name");
             return fail(deps, run, &p.hb, IMPORT, "Output not renamed").await;
         }
     }
-    p.hb.output = Some(json!({
-        "path": target.to_string_lossy(), "name": file, "size": size,
-        "fingerprint": print.fingerprint,
-        "renamed_from": (target != output).then(|| file_name(&output.to_string_lossy()).to_string()),
-    }));
     if !deps.engines.access.allows(&ids.manager, IMPORT_FILE) {
         save(
             deps,
@@ -1114,7 +1424,10 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
             json!({"path": target.to_string_lossy(), "seriesId": ids.title, "episodeIds": wanted})
         }
     };
-    let mut quality = naming.as_ref().and_then(|n| n.quality.clone());
+    let mut quality = naming
+        .as_ref()
+        .and_then(|n| n.quality.clone())
+        .filter(known_quality);
     let mut languages = naming.as_ref().and_then(|n| n.languages.clone());
     // A run planned before its output was named imports with the source's quality and
     // languages, as the manager holds them.
@@ -1123,7 +1436,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         if let Ok(Some(records)) = engine.file_records(ids.title).await
             && let Some(r) = records.iter().find(|r| r["id"].as_i64() == wanted)
         {
-            quality = r.get("quality").filter(|q| q.is_object()).cloned();
+            quality = r.get("quality").filter(|q| known_quality(q)).cloned();
             languages = languages.or_else(|| r.get("languages").cloned());
         }
     }
@@ -1144,11 +1457,120 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         Some(singularr_core::flow::ImportMode::Copy) => ImportMode::Copy,
         _ => ImportMode::Move,
     };
-    let roots = deps.roots().await;
-    let root = roots
-        .iter()
-        .find(|r| Some(r.id.as_str()) == run.root.as_deref())
-        .map(|r| r.path.clone());
+    if deps.engines.placement_socket.is_none() {
+        save(
+            deps,
+            run,
+            &p.hb,
+            Some("Connect the library placement worker".into()),
+        )
+        .await?;
+        return Ok(false);
+    }
+    let recovering = checked.verdict == "recover_missing";
+    let original = if recovering {
+        run.source_path.as_deref()
+    } else {
+        checked.file.as_ref().and_then(|f| f["path"].as_str())
+    };
+    let Some(original) = original else {
+        return fail(
+            deps,
+            run,
+            &p.hb,
+            IMPORT,
+            "The library destination could not be verified",
+        )
+        .await;
+    };
+    let library_path = PathBuf::from(original);
+    use singularr_platform::placement::Destination;
+    let placement_mode = match (p.plan.output.to, p.plan.output.remove_source) {
+        (To::Folder, Some(true)) => Destination::MoveToFolder,
+        (To::Folder, _) => Destination::CopyToFolder,
+        _ => Destination::Replace,
+    };
+    let destination = if p.plan.output.to == To::Folder {
+        let Some(folder) = p
+            .plan
+            .output
+            .folder
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+        else {
+            return fail(
+                deps,
+                run,
+                &p.hb,
+                IMPORT,
+                "Choose an absolute destination folder on a selected library.",
+            )
+            .await;
+        };
+        folder.join(&file)
+    } else if p.plan.output.to == To::InPlace || naming.is_some() || p.plan.output.name.is_some() {
+        library_path.with_file_name(&file)
+    } else if library_path.extension() == target.extension() {
+        library_path.clone()
+    } else {
+        library_path.with_extension(target.extension().unwrap_or_default())
+    };
+    let source_path = library_path.clone();
+    let contents = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        if recovering {
+            Ok(None)
+        } else {
+            Ok(Some(singularr_platform::placement::Content::read(
+                &std::fs::File::open(source_path)?,
+            )?))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let expected = match contents {
+        Ok(contents) => contents,
+        Err(_) => {
+            return fail(
+                deps,
+                run,
+                &p.hb,
+                IMPORT,
+                "The placement inputs could not be verified",
+            )
+            .await;
+        }
+    };
+    // An older run has only a sampled fingerprint. It needs a fresh plan before a replacement.
+    if !recovering
+        && expected.as_ref().is_none_or(|source| {
+            serde_json::from_value::<singularr_platform::placement::Content>(
+                p.frame["source_content"].clone(),
+            )
+            .ok()
+            .as_ref()
+                != Some(source)
+        })
+    {
+        return fail(
+            deps,
+            run,
+            &p.hb,
+            IMPORT,
+            "The approved source changed or predates full verification. Review a new plan.",
+        )
+        .await;
+    }
+    let writer = singularr_platform::placement::Placement {
+        mode: placement_mode,
+        id: uuid::Uuid::new_v4(),
+        original: library_path,
+        destination,
+        staged: target.clone(),
+        expected,
+        output: output_content,
+    };
+    let root = &root.path;
     let act = NewAct {
         integration: ids.manager.clone(),
         kind: KIND.to_string(),
@@ -1158,6 +1580,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         open_key: Some(format!("import-file:{}:{}", ids.manager, ids.title)),
         request: json!({
             "run": run.id, "title": ids.title, "kind": ids.kind.label(), "file": entry,
+            "phase":"place", "writer": writer,
             "mode": mode.as_str(), "name": file, "size": size, "fingerprint": print.fingerprint,
             "root": root, "folder": run.run_folder, "manager_name": ids.name,
             "title_id": run.title_id, "flow": run.flow_key, "flow_name": run.flow_name,
@@ -1200,6 +1623,70 @@ fn after_profile(plan: &Plan, ids: &Ids) -> Option<String> {
         .then(|| plan.output.after.first())
         .flatten()
         .map(|a| a.profile.clone())
+}
+
+/// Queue a title-scoped rescan after the writer's durable receipt.
+async fn queue_rescan(
+    deps: &RunsDeps,
+    run: &Run,
+    hb: &mut Handback,
+    writer_act: i64,
+) -> Result<bool, String> {
+    let Some(prior) = outbox::act(&deps.pool, writer_act).await.map_err(db)? else {
+        return Err("Missing placement receipt".into());
+    };
+    if prior.state != CONFIRMED
+        || prior.request["run"].as_str() != Some(run.id.as_str())
+        || prior.request["phase"] != "place"
+    {
+        return Err("Invalid placement receipt".into());
+    }
+    let mut request = prior.request.clone();
+    request["phase"] = json!("rescan");
+    let act = NewAct {
+        integration: prior.integration,
+        kind: KIND.into(),
+        action: IMPORT_FILE.into(),
+        key: format!(
+            "handback:{}:rescan:{writer_act}:{}",
+            run.id,
+            uuid::Uuid::new_v4()
+        ),
+        ask: None,
+        open_key: prior.open_key,
+        subject: run.title_id.map(|t| ("title".into(), t.to_string())),
+        actor: prior.actor,
+        caused_by: None,
+        request,
+    };
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    let current = store::run_for_update(tx.conn(), &run.id)
+        .await
+        .map_err(db)?;
+    if !current.is_some_and(|r| r.state == HANDING_BACK && r.act_id.is_none()) {
+        return Ok(false);
+    }
+    let enqueued = match deps.outbox().enqueue(&mut tx, act).await {
+        Ok(Enqueued::Open(_)) | Err(EnqueueError::Mismatch(_)) => return Ok(false),
+        Ok(value) => value,
+        Err(EnqueueError::Db(e)) => return Err(db(e)),
+    };
+    let id = enqueued.act().id;
+    hb.import = Some(json!({"act":id,"mode":"rescan"}));
+    store::set_run_act(tx.conn(), &run.id, Some(id))
+        .await
+        .map_err(db)?;
+    store::set_handback(tx.conn(), &run.id, &hb.value())
+        .await
+        .map_err(db)?;
+    store::note_run(
+        tx.conn(),
+        &run.id,
+        Some("Waiting for the manager to rescan the placed file"),
+    )
+    .await
+    .map_err(db)?;
+    tx.commit().await.map(|_| true).map_err(db)
 }
 
 /// The profile change's act, in the caller's transaction.
@@ -1397,43 +1884,6 @@ async fn refuse(
     Ok(true)
 }
 
-/// An output the node placed: in place or in a folder. The placed file on disk at its path with
-/// the output's size confirms it at once; the manager's own scan catches up. Else the hand-back
-/// fails for a retry (class `confirm`).
-async fn placed(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, String> {
-    let Some(placed) = p.result.get("placed").filter(|v| v.is_object()).cloned() else {
-        return fail(deps, run, &p.hb, CONFIRM, "Place not recorded").await;
-    };
-    let at = placed["path"].as_str().unwrap_or_default().to_string();
-    let size = p.result["output"]["size"].as_i64();
-    let path = PathBuf::from(&at);
-    let len = tokio::task::spawn_blocking(move || std::fs::metadata(&path).map(|m| m.len()))
-        .await
-        .map_err(|e| e.to_string())?;
-    match len {
-        Ok(l) if i64::try_from(l).ok() == size && size.is_some() => {}
-        Ok(_) => return fail(deps, run, &p.hb, CONFIRM, "Not placed").await,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return fail(deps, run, &p.hb, CONFIRM, "Not placed").await;
-        }
-        Err(e) => {
-            tracing::warn!(run = %run.id, error = %e, "a placed output was not read");
-            let why = format!("Couldn't read {}", file_name(&at));
-            return fail(deps, run, &p.hb, CONFIRM, &why).await;
-        }
-    }
-    p.hb.placed = Some(json!({"path": at, "name": file_name(&at), "size": size, "by": "disk"}));
-    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
-    store::set_handback(tx.conn(), &run.id, &p.hb.value())
-        .await
-        .map_err(db)?;
-    close_in(&mut tx, run, PLACED, &p.hb, Some(&p.plan))
-        .await
-        .map_err(db)?;
-    tx.commit().await.map_err(db)?;
-    Ok(true)
-}
-
 /// A run whose act's reads are over without an answer (a busy manager, or unseen): the act read
 /// once more, as each read reads it (an import's command, then the title's files). It settles when
 /// the output shows, the command failed, or it ran with nothing imported; its settlement moves the
@@ -1481,7 +1931,11 @@ pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs:
     match run.failure.as_deref() {
         Some(AFTER) => hb.after = None,
         _ => {
-            hb.import = None;
+            if let Some(prior) = hb.import.take().and_then(|i| i["act"].as_i64())
+                && !hb.previous_imports.contains(&prior)
+            {
+                hb.previous_imports.push(prior);
+            }
             hb.identity = None;
         }
     }
@@ -1551,7 +2005,10 @@ impl HandbackActs {
         let id = act.request["run"].as_str().unwrap_or_default();
         match store::one(&self.pool, id).await {
             Ok(Some(r)) if r.controller && r.state == HANDING_BACK && r.act_id == Some(act.id) => {
-                if r.cancel_asked_at.is_some() && act.action != EDIT {
+                if r.cancel_asked_at.is_some()
+                    && act.action != EDIT
+                    && act.request["phase"] != "rescan"
+                {
                     Err(no("Canceled", CANCELLED))
                 } else {
                     Ok(r)
@@ -1569,8 +2026,9 @@ impl HandbackActs {
         &self,
         engine: &Arc<dyn LibraryEngine>,
         act: &Act,
+        media_run: &Run,
     ) -> Result<Identity, String> {
-        let run = act.request["run"].as_str().unwrap_or_default();
+        let run = media_run.id.as_str();
         let Some(p) = store::papers(&self.pool, run).await.map_err(db)? else {
             return Err("the run has no papers".to_string());
         };
@@ -1582,9 +2040,19 @@ impl HandbackActs {
             .cloned()
             .unwrap_or(Value::Null);
         let print = OutputPrint::of(&act.request);
-        let checked = identity(engine, &frame, &source, print.as_ref()).await?;
+        let mut checked = identity(engine, &frame, &source, None).await?;
+        let mut hb = Handback::of(p.handback.as_ref());
+        recover_missing(
+            &self.pool,
+            engine,
+            media_run,
+            &frame,
+            print.as_ref(),
+            &hb,
+            &mut checked,
+        )
+        .await?;
         if !checked.passes() {
-            let mut hb = Handback::of(p.handback.as_ref());
             hb.identity = Some(checked.clone());
             let mut conn = self.pool.acquire().await.map_err(db)?;
             store::set_handback(&mut conn, run, &hb.value())
@@ -1596,19 +2064,19 @@ impl HandbackActs {
 
     /// An import held to its bounds: one path in the run's folder under a queue root, the title
     /// and the episodes of the run; the title's file still the run's source, checked right before
-    /// it goes. `None`: the output is the title's file already, nothing to send.
-    async fn import_call(
+    /// it goes. The writer also checks the whole approved input and output.
+    async fn check_placement(
         &self,
         engine: &Arc<dyn LibraryEngine>,
         act: &Act,
-    ) -> Result<Option<ManagerAct>, Delivered> {
+    ) -> Result<(), Delivered> {
         let run = self.run_of(act).await?;
         let r = &act.request;
         let file = r["file"].clone();
         let path = file["path"].as_str().unwrap_or_default();
         let folder = run.run_folder.as_deref().unwrap_or_default();
         let root = r["root"].as_str().unwrap_or_default();
-        if !lies_in(path, folder) || !lies_in(folder, root) {
+        if !lies_in(path, folder) || !lies_in(folder, root) || !owned_run_folder(&run, root) {
             return Err(no("Outside the run folder", OUT_OF_BOUNDS));
         }
         let plan = store::papers(&self.pool, &run.id)
@@ -1640,24 +2108,76 @@ impl HandbackActs {
             return Err(no("Not the run's title", OUT_OF_BOUNDS));
         }
         let checked = self
-            .check_again(engine, act)
+            .check_again(engine, act, &run)
             .await
             .map_err(|e| no(&e, super::worker_acts::UNREACHABLE))?;
-        if checked.verdict == ALREADY {
-            return Ok(None);
-        }
         if !checked.passes() {
             return Err(no(&checked.detail, REFUSED));
         }
-        let mode = match r["mode"].as_str() {
-            Some("copy") => ImportMode::Copy,
-            _ => ImportMode::Move,
+        let Some(expected) = OutputPrint::of(r) else {
+            return Err(no("Missing output identity", REFUSED));
         };
-        Ok(Some(ManagerAct::ImportFile { file, mode }))
+        let Some((output, size)) = output_at(&run, path) else {
+            return Err(no("Output unavailable", REFUSED));
+        };
+        if size != expected.size || print_of(&output, size).await.ok() != Some(expected) {
+            return Err(no("Output changed before import", REFUSED));
+        }
+        let placement: singularr_platform::placement::Placement =
+            serde_json::from_value(r["writer"].clone())
+                .map_err(|_| no("Invalid placement intent", REFUSED))?;
+        let current = if checked.verdict == "recover_missing" && placement.expected.is_none() {
+            run.source_path.as_deref()
+        } else {
+            checked.file.as_ref().and_then(|f| f["path"].as_str())
+        };
+        if current.map(Path::new) != Some(placement.original.as_path())
+            || placement.staged != output
+        {
+            return Err(no(
+                "Placement inputs no longer match the manager file",
+                REFUSED,
+            ));
+        }
+        Ok(())
     }
 
-    /// A movie's change held to its bounds: the movie's record read now, the profile set and, with
-    /// a root named, the folder moved under it; nothing else of the record differs.
+    async fn writer(
+        &self,
+        act: &Act,
+        submit: bool,
+    ) -> std::io::Result<Option<singularr_platform::placement::Receipt>> {
+        use std::io::Error;
+        let socket = self
+            .engines
+            .placement_socket
+            .clone()
+            .ok_or_else(|| Error::other("Connect the library placement worker"))?;
+        let intent: singularr_platform::placement::Placement =
+            serde_json::from_value(act.request["writer"].clone())?;
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(move || {
+                use singularr_platform::placement::socket as writer;
+                if submit {
+                    writer::submit(&socket, &intent).map(Some)
+                } else {
+                    writer::receipt(&socket, &intent)
+                }
+            })
+            .await
+            .map_err(Error::other)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (socket, intent, submit);
+            Err(Error::other(
+                "Library placement requires a Linux worker socket",
+            ))
+        }
+    }
+
+    /// The current movie record with only its quality profile changed.
     async fn edit_call(
         &self,
         engine: &Arc<dyn LibraryEngine>,
@@ -1686,122 +2206,101 @@ impl HandbackActs {
         if record["id"].as_i64() != Some(movie) {
             return Err(no("Not the run's movie", OUT_OF_BOUNDS));
         }
-        let mut body = record.clone();
-        let mut changes = Map::new();
-        if record["qualityProfileId"].as_i64() != Some(pid) {
-            body["qualityProfileId"] = json!(pid);
-            changes.insert("qualityProfileId".to_string(), json!(pid));
-        }
-        let mut move_files = false;
-        if let Some(root) = r["root"].as_str().map(|s| s.trim_end_matches('/'))
-            && let Some(path) = record["path"].as_str()
-            && !lies_in(path, root)
-        {
-            let to = format!("{root}/{}", file_name(path.trim_end_matches('/')));
-            body["rootFolderPath"] = json!(root);
-            body["path"] = json!(to);
-            changes.insert("rootFolderPath".to_string(), json!(root));
-            changes.insert("path".to_string(), json!(to));
-            move_files = true;
-        }
-        // Nothing else of the record changes: the bound of section 13.
-        let allowed = [
-            "qualityProfileId",
-            "rootFolderPath",
-            "path",
-            "tags",
-            "monitored",
-        ];
-        let differs = record
-            .as_object()
-            .zip(body.as_object())
-            .is_none_or(|(a, b)| {
-                a.keys()
-                    .chain(b.keys())
-                    .any(|k| !allowed.contains(&k.as_str()) && a.get(k) != b.get(k))
-            });
-        if differs {
-            return Err(no(
-                "The change goes beyond the profile and folder",
-                OUT_OF_BOUNDS,
-            ));
-        }
-        if changes.is_empty() {
+        if record["qualityProfileId"].as_i64() == Some(pid) {
             return Ok(None);
         }
+        let mut body = record;
+        body["qualityProfileId"] = json!(pid);
         Ok(Some((
             ManagerAct::Edit {
                 movie,
                 record: body,
-                move_files,
+                move_files: false,
             },
-            json!({"changes": changes, "profile_id": pid, "move_files": move_files}),
+            json!({"changes": {"qualityProfileId": pid}, "profile_id": pid, "move_files": false}),
         )))
     }
 
-    /// Did the import take place: the command first, then the title's files. Failed or
-    /// cancelled is the manager's no. Still queued, the title's file is held to the run's source
-    /// again (changed, the act fails and the run is refused); running, the manager is on it.
-    /// Otherwise a file of the title with the output's size and fingerprint confirms it; a
-    /// command that completed without it imported nothing, one the manager no longer knows is
-    /// absent. A file that cannot be read tells nothing yet.
+    /// A queued, unknown or unreported command may still write. A terminal receipt allows
+    /// verifying the file for the requested movie or every requested episode.
     async fn imported(
         &self,
         engine: &Arc<dyn LibraryEngine>,
         act: &Act,
     ) -> Result<Confirmation, String> {
-        let command = match act.result.as_ref().and_then(|r| r["command"].as_i64()) {
-            Some(id) => Some(engine.command(id).await.map_err(|e| e.to_string())?),
-            None => None,
-        };
-        if let Some(Some(c)) = &command {
+        let result = act.result.as_ref();
+        let command = if let Some(id) = result.and_then(|r| r["command"].as_i64()) {
+            let Some(c) = engine.command(id).await.map_err(|e| e.to_string())? else {
+                return Ok(Confirmation::NotYet);
+            };
             if c.failed() || c.status == "cancelled" {
                 return Ok(Confirmation::Failed(
-                    c.message
-                        .clone()
-                        .unwrap_or_else(|| format!("Import {}", c.status)),
+                    c.message.unwrap_or_else(|| format!("Import {}", c.status)),
                 ));
             }
-            if c.open() {
-                if c.status == "queued" {
-                    let checked = self.check_again(engine, act).await?;
-                    if checked.verdict == ALREADY {
-                        return Ok(Confirmation::Done(json!({"file": checked.file})));
-                    }
-                    if checked.refuses() {
-                        return Ok(Confirmation::Failed(checked.detail));
-                    }
-                }
+            if !c.completed() {
                 return Ok(Confirmation::NotYet);
             }
-        }
+            Some(c)
+        } else if result.and_then(|r| r["sent"].as_bool()) == Some(false) {
+            None
+        } else if act.request["phase"] == "rescan" {
+            return Ok(Confirmation::Absent);
+        } else {
+            return Ok(Confirmation::NotYet);
+        };
         let Some(print) = OutputPrint::of(&act.request) else {
             return Ok(Confirmation::NotYet);
         };
-        let title = act.request["title"].as_i64().unwrap_or_default();
-        let records = engine
-            .file_records(title)
+        let run = act.request["run"]
+            .as_str()
+            .ok_or("Missing controller run")?;
+        let frame = store::papers(&self.pool, run)
             .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        match own_record(&records, &print).await {
-            Ok(Some(r)) => return Ok(Confirmation::Done(json!({"file": file_view(r)}))),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(act = act.id, error = %e, "an imported file was not read");
+            .map_err(db)?
+            .and_then(|papers| papers.plan)
+            .map(|p| frame_of(&p))
+            .ok_or("Missing controller plan")?;
+        let ids = Ids::of(&frame).ok_or("Missing manager identity")?;
+        if ids.manager != act.integration || Some(ids.title) != act.request["title"].as_i64() {
+            return Ok(Confirmation::NotYet);
+        }
+        let records = current_files(engine, &ids).await?;
+        if act.request["phase"] == "rescan" {
+            let Some(receipt) = self.writer(act, false).await.map_err(|e| e.to_string())? else {
+                return Ok(Confirmation::NotYet);
+            };
+            let mode = &act.request["writer"]["mode"];
+            if mode == "copy_to_folder" || mode == "move_to_folder" {
+                // Folder exports may be outside the manager's indexed title directory.
+                // The terminal, title-scoped scan and writer receipt confirm the export.
+                return Ok(Confirmation::Done(
+                    json!({"file":{"path":receipt.path,"size":receipt.output.bytes},"by":"placement-worker"}),
+                ));
+            }
+            if records.is_empty()
+                || records
+                    .iter()
+                    .any(|r| r["path"].as_str().map(Path::new) != Some(receipt.path.as_path()))
+            {
                 return Ok(Confirmation::NotYet);
             }
         }
-        Ok(match command {
-            Some(Some(c)) if c.completed() => Confirmation::Failed(
-                c.message
-                    .filter(|m| !m.trim().eq_ignore_ascii_case("completed"))
-                    .unwrap_or_else(|| "Nothing imported".to_string()),
-            ),
-            // Aborted, orphaned, or a command the manager no longer knows.
-            Some(_) => Confirmation::Absent,
-            None => Confirmation::NotYet,
-        })
+        match confirmed_output(&records, &print).await {
+            Ok(Some(r)) => Ok(Confirmation::Done(json!({"file": file_view(r)}))),
+            Ok(None) => Ok(match command {
+                Some(c) => Confirmation::Failed(
+                    c.message
+                        .filter(|m| !m.trim().eq_ignore_ascii_case("completed"))
+                        .unwrap_or_else(|| "Nothing imported".to_string()),
+                ),
+                None => Confirmation::NotYet,
+            }),
+            Err(e) => {
+                tracing::warn!(act = act.id, error = %e, "an imported file was not read");
+                Ok(Confirmation::NotYet)
+            }
+        }
     }
 
     /// The change took place: the movie's record holds the profile and the path asked.
@@ -1828,9 +2327,14 @@ impl HandbackActs {
             .as_object()
             .is_none_or(|c| c.iter().all(|(k, v)| record.get(k) == Some(v)));
         Ok(if holds {
-            Confirmation::Done(
-                json!({"profile": record["qualityProfileId"], "path": record["path"]}),
-            )
+            let mut result = json!({"profile": record["qualityProfileId"], "path": record["path"]});
+            if let (Some(root), Some(path)) =
+                (act.request["root"].as_str(), record["path"].as_str())
+                && !lies_in(path, root.trim_end_matches('/'))
+            {
+                result["suggested_root"] = json!(root);
+            }
+            Confirmation::Done(result)
         } else {
             Confirmation::Absent
         })
@@ -1842,6 +2346,11 @@ impl Deliver for HandbackActs {
     fn plan(&self, act: &Act) -> ActPlan {
         if act.action == EDIT {
             EDIT_PLAN
+        } else if matches!(act.request["phase"].as_str(), Some("rescan" | "place")) {
+            ActPlan {
+                resend: Resend::WhenAbsent,
+                ..IMPORT_PLAN
+            }
         } else {
             IMPORT_PLAN
         }
@@ -1861,17 +2370,59 @@ impl Deliver for HandbackActs {
         let (call, extra) = if act.action == EDIT {
             match self.edit_call(&engine, act).await {
                 Ok(Some((call, extra))) => (call, extra),
-                // Already on the profile and in the folder: the read finds it so.
+                // The selected profile is already active.
                 Ok(None) => return Delivered::Answered(json!({"changes": {}, "sent": false})),
                 Err(stop) => return stop,
             }
-        } else {
-            match self.import_call(&engine, act).await {
-                Ok(Some(call)) => (call, json!({})),
-                // The output is the title's file already: the read finds it so.
-                Ok(None) => return Delivered::Answered(json!({"sent": false})),
-                Err(stop) => return stop,
+        } else if act.request["phase"] == "place" {
+            if let Err(stop) = self.check_placement(&engine, act).await {
+                return stop;
             }
+            return match self.writer(act, true).await {
+                Ok(Some(receipt)) => Delivered::Answered(json!({"writer":receipt})),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    no(&e.to_string(), REFUSED)
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    no(
+                        "The placement worker is offline. Reconnect it and retry.",
+                        super::worker_acts::UNREACHABLE,
+                    )
+                }
+                Ok(None) | Err(_) => Delivered::Unknown {
+                    error: "Waiting for the placement worker receipt".into(),
+                    result: None,
+                },
+            };
+        } else if act.request["phase"] == "rescan" {
+            if let Err(e) = self.run_of(act).await {
+                return e;
+            }
+            if !matches!(self.writer(act, false).await, Ok(Some(_))) {
+                return no("The placed file could not be verified", REFUSED);
+            }
+            let Some(title) = act.request["title"].as_i64().filter(|id| *id > 0) else {
+                return no("Invalid rescan target", OUT_OF_BOUNDS);
+            };
+            let file = &act.request["file"];
+            let call = if file["movieId"].as_i64() == Some(title) {
+                ManagerAct::RescanMovie { movie: title }
+            } else if file["seriesId"].as_i64() == Some(title) {
+                ManagerAct::RescanSeries { series: title }
+            } else {
+                return no("The manager title changed", OUT_OF_BOUNDS);
+            };
+            (call, json!({}))
+        } else {
+            return no(
+                "Review a new plan with the library placement worker",
+                REFUSED,
+            );
         };
         match engine.act(&call).await {
             Ok(ManagerActed::Done { command }) => {
@@ -1895,6 +2446,18 @@ impl Deliver for HandbackActs {
         let Some(engine) = self.engines.arr(&act.integration).cloned() else {
             return Err(format!("{} is not configured", act.integration));
         };
+        if act.request["phase"] == "place"
+            && !act.result.as_ref().is_some_and(|r| r["sent"] == false)
+        {
+            return match self.writer(act, false).await {
+                Ok(Some(written)) => Ok(Confirmation::Done(json!({"writer": written}))),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    Ok(Confirmation::Failed(e.to_string()))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotConnected => Ok(Confirmation::Absent),
+                Ok(None) | Err(_) => Ok(Confirmation::NotYet),
+            };
+        }
         if act.action == EDIT {
             self.changed_movie(&engine, act).await
         } else {
@@ -1986,6 +2549,27 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
             .and_then(|r| r.get("confirmed"))
             .cloned()
             .unwrap_or(Value::Null);
+        if act.request["phase"] == "place" && found.get("writer").is_some_and(Value::is_object) {
+            hb.writer_act = Some(act.id);
+            store::set_handback(tx.conn(), id, &hb.value()).await?;
+            store::note_run(
+                tx.conn(),
+                id,
+                Some("File placed. Waiting for the manager rescan."),
+            )
+            .await?;
+            return Ok(());
+        }
+        if act.request["phase"] == "rescan"
+            && plan.as_ref().is_some_and(|p| p.output.to != To::Manager)
+        {
+            let file = found.get("file").cloned().unwrap_or(Value::Null);
+            hb.placed = Some(
+                json!({"path":file["path"],"name":act.request["name"],"size":file["size"],"by":"placement-worker","rescan":act.id}),
+            );
+            store::set_handback(tx.conn(), id, &hb.value()).await?;
+            return close_in(tx, &run, PLACED, &hb, plan.as_ref()).await;
+        }
         if act.action == EDIT {
             if let Some(a) = hb.after.as_mut() {
                 a["done"] = json!(true);
@@ -2007,7 +2591,7 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
     let canceled = run.cancel_asked_at.is_some();
     // A cancel asked before the import went through closes the run canceled once its act
     // settled: nothing more goes out. Once the import went through it stops nothing.
-    if canceled && hb.imported().is_none() {
+    if canceled && !hb.written() {
         if let Some(c) =
             store::move_run(tx.conn(), id, &[HANDING_BACK], RUN_CANCELLED, None).await?
         {
@@ -2023,7 +2607,7 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
         }
         return Ok(());
     }
-    if !confirmed && canceled {
+    if !confirmed && canceled && act.action == EDIT {
         // The profile change after an import that went through did not take place: the run
         // closes imported all the same, the cancel noted, the change's end on its page.
         return close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await;

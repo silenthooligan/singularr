@@ -342,6 +342,7 @@ at `GET /api/v1/search/status`.
 |---|---|---|
 | `SINGULARR_POLICY` | `/app/rules/policy.toml` | the policy file. A missing file falls back to the built-in policy with a warning. An invalid file stops the start |
 | `SINGULARR_POLICY_SOURCE` | `file` when `SINGULARR_POLICY` is set, else `saved` | the source of the policy in force: the file (read only in Rules, with Import) or the saved quality profiles and lists |
+| `SINGULARR_PLACEMENT_SOCKET` | unset | Unix socket shared with the optional [library placement worker](placement-worker.md) |
 | `SINGULARR_FLOWS` | unset | the folder that pins the processing flows: one file per flow, beside the controller's `_controller.toml` and the library template it names |
 | `SINGULARR_FLOWS_SOURCE` | `file` when `SINGULARR_FLOWS` is set, else `saved` | the source of the processing flows in force: the folder (read only, with Import) or the saved flows |
 | `SINGULARR_EDITIONS` | `/app/rules/editions.toml` | the list of editions |

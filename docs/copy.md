@@ -71,3 +71,7 @@ Read the screen with a single item, with several similar items, and with informa
 | Rebuild audio has been waiting 8 d. No worker has a record of this file, so it can never finish. | Stuck 8 d, not in worker queue |
 | The processing service answers | Processing service |
 | Read the whole ledger: 1,019 jobs. | 1,019 runs |
+
+## Processing run details
+
+**Suggested library root** appears when the Radarr profile names a different folder from the movie's verified location. The run shows the configured path and the instruction “Move the title separately to use this folder.”

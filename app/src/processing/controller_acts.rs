@@ -430,12 +430,36 @@ impl ControllerActs {
         &self,
         processor: &Arc<dyn Processor>,
         library: &str,
+        enqueue: bool,
     ) -> Result<(Option<String>, Option<String>), Delivered> {
         if !owned(library) {
             return Err(no("Not Singularr's library", NOT_OWNED));
         }
         let now = match processor.document(DocumentKind::Library, library).await {
-            Ok(DocumentAnswer::Known(d)) => Some(folder_in(&d)),
+            Ok(DocumentAnswer::Known(d)) => {
+                if enqueue {
+                    let flow_id = d["flowId"]
+                        .as_str()
+                        .filter(|id| owned(id))
+                        .ok_or_else(|| no("Not Singularr's flow", NOT_OWNED))?;
+                    match processor.document(DocumentKind::Flow, flow_id).await {
+                        Ok(DocumentAnswer::Known(flow))
+                            if flow["flowPlugins"].as_array().is_some_and(|nodes| {
+                                nodes.iter().all(|n| {
+                                    !n["id"].as_str().is_some_and(|id| id.ends_with("-place"))
+                                })
+                            }) => {}
+                        Err(e) => return Err(unread(&e)),
+                        _ => {
+                            return Err(no(
+                                "Reapply the flow before sending work to its processing node.",
+                                OUTSIDE,
+                            ));
+                        }
+                    }
+                }
+                Some(folder_in(&d))
+            }
             Ok(DocumentAnswer::Absent) => None,
             Ok(DocumentAnswer::NotOffered) => return Err(no("Not supported", NOT_OFFERED)),
             Err(e) => return Err(unread(&e)),
@@ -745,7 +769,9 @@ impl ControllerActs {
             ENQUEUE | RECORD_REMOVE => {
                 let library = text(act, "library").ok_or_else(broken)?.to_string();
                 let path = text(act, "path").ok_or_else(broken)?.to_string();
-                let (now, written) = self.folders_of(processor, &library).await?;
+                let (now, written) = self
+                    .folders_of(processor, &library, act.action == ENQUEUE)
+                    .await?;
                 let Some(written) = written else {
                     return Err(no("The library was never applied", NO_LIBRARY));
                 };
@@ -760,6 +786,29 @@ impl ControllerActs {
                     Err(e) => return Err(unread(&e)),
                 };
                 if act.action == ENQUEUE {
+                    if let Some(run) = text(act, "run") {
+                        let stored = store::papers(&self.pool, run)
+                            .await
+                            .map_err(|e| no(&e.to_string(), "error"))?;
+                        let unsafe_plan = stored.is_some_and(|p| {
+                            p.plan
+                                .and_then(|v| {
+                                    serde_json::from_value::<singularr_core::flow::run::Plan>(v)
+                                        .ok()
+                                })
+                                .is_none_or(|p| {
+                                    p.steps
+                                        .iter()
+                                        .any(|s| s.kind == singularr_core::flow::StepKind::Place)
+                                })
+                        });
+                        if unsafe_plan {
+                            return Err(no(
+                                "Reapply the flow and start a new plan with guarded placement.",
+                                OUTSIDE,
+                            ));
+                        }
+                    }
                     // A record of the path would answer for this enqueue: it is removed first.
                     if record.is_some() {
                         return Err(no("A record of the file is in Tdarr", RECORDED));
@@ -991,6 +1040,7 @@ impl Deliver for ControllerActs {
                         Confirmation::Done(json!({"state": f.state, "words": f.words}))
                     }
                     FileAnswer::Known(_) => Confirmation::Differs("In another library".to_string()),
+                    FileAnswer::Absent if act.request["run"].is_string() => Confirmation::NotYet,
                     FileAnswer::Absent => Confirmation::Absent,
                     FileAnswer::NotOffered => Confirmation::NotYet,
                 },

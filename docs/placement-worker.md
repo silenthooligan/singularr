@@ -1,0 +1,46 @@
+# Library placement worker
+
+The workspace approves a file and the placement worker installs it. This overlay requires an image built with the placement worker. Only the worker mounts the selected library with write access. It receives work over a Unix socket and requires no network, database password or manager API key. Singularr asks Radarr or Sonarr to rescan the specific movie or series and verifies the manager's resulting file.
+
+## Mount one library
+
+1. Choose a library directory and a separate processing queue on the same filesystem. The controller uses that filesystem to select the queue for an existing flow. Use the same absolute container paths that your manager and processing service report. Singularr stages a read-only copy of the approved input in the processing queue. Copy-on-write filesystems can share its data blocks. Allow space for a full source copy on other filesystems.
+2. Create a `roots.json` file for the worker. For example:
+
+   ```json
+   {"libraries":["/media/movies"],"staging":["/processing/queue"]}
+   ```
+
+3. Set the following values in your Compose environment:
+
+   ```dotenv
+   SINGULARR_PLACEMENT_LIBRARY_HOST=/srv/movies
+   SINGULARR_PLACEMENT_LIBRARY_PATH=/media/movies
+   SINGULARR_PLACEMENT_STAGING_HOST=/srv/processing/queue
+   SINGULARR_PLACEMENT_STAGING_PATH=/processing/queue
+   SINGULARR_PLACEMENT_ROOTS_FILE=./roots.json
+   ```
+
+   Set `SINGULARR_PLACEMENT_UID` and `SINGULARR_PLACEMENT_GID` to the library's file owner and group. The worker must be able to preserve file permissions and create `.singularr-recovery` inside the selected library. For additional libraries, explicitly add their bind mounts and configuration entries. Disks containing nested mounts may need a separately selected root on each filesystem.
+
+4. Run `docker compose -f docker-compose.yml -f compose.placement.yml config` and inspect the mounts. Then use the same files with `up -d`. Grant the processing import action on the intended manager. In the Radarr or Sonarr deployment, mount this library read-only at its existing path so the manager can rescan the placed title. Apply the same read-only mount to Tdarr nodes, Plex, and any other service with access to this directory. Check for a writable parent mount or a second path to the same files. The overlay controls Singularr's containers. Each external service has its own mount configuration.
+
+   A connected manager that ordinarily imports downloads, renames files or upgrades titles will lose those writes on this selected root. Give manager-owned libraries a separate writable root if you want those operations to continue. To inspect a running container's mounts, run `docker inspect --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}' CONTAINER`. The selected library should show `true` for the placement worker and `false` for each reader.
+
+## Placement and recovery
+
+When you preview a conversion, the worker checks that it can read the source and queue and that any export folder exists under its selected libraries. The preview explains a missing mount before you start the encode. Check-only flows can run with their existing Tdarr setup.
+
+The worker compares whole-file SHA-256 digests and saves the original under `.singularr-recovery/<placement-id>/original`. It publishes the checked output only into an empty destination. Its durable record lets a repeated delivery resume the same placement. A later edition or an occupied destination requires review. The recovery journal and the published file need space on the library's filesystem. Retained originals can be large.
+
+A rescan and a verified movie or episode file are required to finish hand-back. Keep the recovery directory intact while investigating a pending run. A disconnected worker, unsupported filesystem operation or interrupted transfer leaves evidence for reconciliation.
+
+## Upgrading existing flows
+
+Finish or inspect any previously submitted processing runs before switching writers. Mount the library read-only in the processing nodes too. Keep the queue and transcode cache writable. Reapply each flow that previously wrote in place or exported to a folder. The updated processing graph ends at Result. Singularr checks the resulting media, asks the placement worker to install it, and requests a scan of the affected movie or series.
+
+For a folder export, mount the destination in the writer and list it in its selected roots. A copy keeps the source file. A move retains its original on the source filesystem. The target folder must already exist. When the export is outside the manager’s library, the placement receipt records the export separately from the manager’s catalog.
+
+A Radarr profile follow-up updates the quality profile in its current library. When the profile specifies another root, the run lists the suggested folder for a separate title move.
+
+For an older failed import with an empty library slot, Retry checks the old manager command and the title’s current directory. It compares the saved source runtime, including the original duration recorded by a successful video coverage check, with a fresh probe of the retained output. If the original runtime cannot be established, the run retains the output for inspection.

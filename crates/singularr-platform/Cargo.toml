@@ -31,7 +31,7 @@ hex = "0.4"
 ring = "0.17"
 libc = "0.2"
 subtle = "2.6"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 utoipa = { version = "6", features = ["chrono"] }
 metrics = "0.24"
 # Mail (smtp): TLS over tokio with the crates sqlx and reqwest already build on. No default
