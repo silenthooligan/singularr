@@ -51,7 +51,11 @@ pub struct Cards {
 }
 
 impl Cards {
-    async fn from_rows(pool: &PgPool, mut rows: Vec<CardRow>) -> AppResult<Cards> {
+    async fn from_rows(
+        pool: &PgPool,
+        mut rows: Vec<CardRow>,
+        include_ratings: bool,
+    ) -> AppResult<Cards> {
         crate::api::artwork::fill(
             pool,
             rows.iter_mut()
@@ -71,7 +75,11 @@ impl Cards {
             .iter()
             .filter_map(|r| r.tmdb_id.map(|id| (r.kind.clone(), id)))
             .collect();
-        let ratings = crate::requests::store::face_ratings(pool, &keys).await?;
+        let ratings = if include_ratings {
+            crate::requests::store::face_ratings(pool, &keys).await?
+        } else {
+            HashMap::new()
+        };
         let motions = motions(pool).await?;
         let mut by_engine = HashMap::new();
         for r in &rows {
@@ -94,7 +102,13 @@ impl Cards {
         ids.sort_unstable();
         ids.dedup();
         let rows = catalog_store::title_cards(pool, &ids).await?;
-        Cards::from_rows(pool, rows).await
+        Cards::from_rows(pool, rows, true).await
+    }
+
+    /// Requests attach publisher ratings by request identity, including titles outside the catalog.
+    pub async fn request_titles(pool: &PgPool, ids: &[i64]) -> AppResult<Cards> {
+        let rows = catalog_store::title_cards(pool, ids).await?;
+        Cards::from_rows(pool, rows, false).await
     }
 
     /// The cards of the titles engines know by these ids of their own, per engine.
@@ -113,7 +127,7 @@ impl Cards {
                 }
             }
         }
-        Cards::from_rows(pool, rows).await
+        Cards::from_rows(pool, rows, true).await
     }
 
     pub fn row(&self, title_id: i64) -> Option<&CardRow> {

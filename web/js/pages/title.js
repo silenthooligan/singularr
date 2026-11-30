@@ -40,8 +40,6 @@
   /* The folder a title is kept in: one line under what the library has of it, with a button that copies it. */
   const folderLine = (lib, alone) => (lib?.path ? html`<div class="mq-folder${alone ? ' mq-folder--alone' : ''}"><span class="mq-folder-label">${icon('folder', 'mq-icon--sm')}Folder</span><code>${lib.path}</code>${copyBtn(lib.path, 'Path', 'Copy path')}</div>` : '');
 
-  const searchButton = (level, name, small = false) => html`<button type="button" class="mq-btn${small ? ' mq-btn--sm' : ''}" data-title-search="${level}" aria-label="Search ${name}" aria-haspopup="menu" aria-expanded="false">${icon('search', 'mq-icon--sm')}Search</button>`;
-
   /* A scope stays attached to its button through the menu and the manager request. */
   const seasonScope = s => ({ season: s.number, label: s.name || `Season ${s.number}` });
   const episodeScope = (s, e) => ({ season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), file: e.file, held: !!e.file || e.state === 'available' });
@@ -108,7 +106,7 @@
     });
   }
 
-  function searchMenu(anchor, t, scopes) {
+  function searchOptions(anchor, t, scopes) {
     const first = scopes[0];
     if (!first) return;
     const series = show && first.season == null;
@@ -118,30 +116,54 @@
       && (!scope.file || Number.isSafeInteger(scope.file.copyId));
     const canSearch = scope => capable(scope) && managerFor(t, scope).actions?.some(a => a.id === 'search' && a.access === 'act');
     const ready = scopes.every(canSearch);
-    const subject = scopes.length === 1 ? first.label : MQ.plural(scopes.length, 'selected episode');
     const sameManager = manager && scopes.every(s => managerFor(t, s)?.id === manager.id);
     const who = sameManager ? manager.name : 'Each episode’s manager';
+    const profile = first.file?.profile || (sameManager && manager.id === t.library?.manager && t.library?.profile);
+    const rules = profile ? `the ${profile} quality profile` : 'its quality profile';
     const automatic = !scopes.every(capable) ? 'Requires a connected manager for this selection.'
-      : !ready ? 'Automatic search requires permission to search on the manager.'
-      : first.held && scopes.length === 1 ? `${who} checks for an upgrade. Better than the current file only.`
-      : `${who} searches and grabs the best release its profile allows.`;
+      : !ready ? 'The manager allows read access only.'
+      : `${who} searches for ${scopes.every(s => s.held) ? 'an upgrade' : scopes.some(s => s.held) || series || (show && first.episode == null) ? 'missing files and upgrades' : 'a first file'} using ${rules}.`;
     const choices = series ? (t.seasons || []).map(seasonScope) : scopes;
     const choose = choices.length > 1 || series;
     const manual = choices.some(capable);
-    choiceMenu(anchor, `Search · ${subject}`, [
-      { name: 'Search automatically', detail: automatic, icon: 'search', disabled: !ready, run: () => automaticSearch(t, scopes) },
-      { name: 'Choose a release', detail: !choices.length ? 'No seasons are listed for this series.'
+    return [
+      { name: 'Automatic search', detail: automatic, icon: 'search', disabled: !ready, run: () => automaticSearch(t, scopes) },
+      { name: 'Interactive search', detail: !choices.length ? 'No seasons are listed for this series.'
         : !manual ? 'Requires a connected manager for this selection.'
         : series ? 'Pick a season, then compare the releases Sonarr finds.'
         : choose ? 'Pick one of the selected episodes to compare releases.'
-        : 'Compare releases before choosing one to grab.', icon: 'table', disabled: !manual, run: () => {
+        : 'Compare the manager’s decisions and Singularr scores, then choose a release to grab.', icon: 'table', disabled: !manual, run: () => {
           const open = scope => MQ.releases.open(t, searchParams(scope, true));
           if (!choose) { open(first); return; }
           choiceMenu(anchor, series ? 'Choose a season' : 'Choose an episode', choices.map(s => ({
             name: s.label, disabled: !capable(s), detail: capable(s) ? '' : 'No connected manager', run: () => open(s),
           })));
         } },
-    ]);
+    ];
+  }
+
+  function titleScope(t) {
+    return [{ label: t.title, held: !show && filesOf(t).some(f => f.manager === t.library.manager && Number.isSafeInteger(f.copyId)) }];
+  }
+
+  function searchButtons(level, t, scopes, compact = false) {
+    if (!scopes.length) return '';
+    const subject = scopes.length === 1 ? scopes[0].label : MQ.plural(scopes.length, 'selected episode');
+    return searchOptions(null, t, scopes).map((o, i) => html`<button type="button" class="mq-btn${compact ? ' mq-btn--sm mq-btn--icon' : ''}" data-title-search="${level}" data-mode="${i ? 'interactive' : 'automatic'}" aria-label="${compact ? o.name + ' for ' + subject : o.name}" data-tip="${o.name} · ${o.detail}" aria-description="${o.detail}"${raw(o.disabled ? ' disabled' : '')}>${icon(o.icon, 'mq-icon--sm')}${compact ? '' : o.name}</button>`);
+  }
+
+  async function runSearch(anchor, t, scopes) {
+    if (!scopes.length) return;
+    const auto = anchor.dataset.mode === 'automatic';
+    const action = searchOptions(anchor, t, scopes)[auto ? 0 : 1];
+    if (action.disabled) return;
+    const broad = scopes.length > 1 || (show && scopes[0].episode == null && !scopes[0].file);
+    if (auto && broad) {
+      const subject = scopes.length > 1 ? MQ.plural(scopes.length, 'selected episode')
+        : scopes[0].season == null ? `the whole series ${t.title}` : `${t.title}, ${scopes[0].label}`;
+      if (!await MQ.ask('Start automatic search?', `Search ${subject}? ${action.detail}`, 'Start search')) return;
+    }
+    return action.run();
   }
 
   /* ------------------------------------------------------------------ header */
@@ -166,7 +188,7 @@
       have ? (plexOnly(t) && !lib?.plex?.url ? '' : play) : html`<button class="mq-btn mq-btn--primary" data-request>${icon('plus')}Request</button>`,
       have && show ? html`<button class="mq-btn" data-request>${icon('plus')}Request more</button>` : '',
       have && !show && !uhd && !plexOnly(t) ? html`<button class="mq-btn" data-request="4K">${icon('plus')}Request in 4K</button>` : '',
-      lib && !plexOnly(t) ? searchButton('title', t.title) : '',
+      lib && !plexOnly(t) ? searchButtons('title', t, titleScope(t)) : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
@@ -259,7 +281,7 @@
   function overviewBand(t) {
     const people = keyPeople(t);
     const stars = (t.cast || []).slice(0, 6);
-    return band('overview', 'Asset details', html`<div class="mq-asset-layout"><aside>${t.collection?.id ? html`<a class="mq-collection mq-collection--title" href="${MQ.link(t.collection.id)}">${t.collection.backdrop || t.backdrop ? html`<img src="${MQ.img(t.collection.backdrop || t.backdrop, 'w500')}" alt="" loading="lazy">` : ''}<b>${t.collection.name}</b><span>View ${icon('right', 'mq-icon--sm')}</span></a>` : ''}${detailsPanel(t)}</aside>
+    return band('overview', 'Overview', html`<div class="mq-asset-layout"><aside>${t.collection?.id ? html`<a class="mq-collection mq-collection--title" href="${MQ.link(t.collection.id)}">${t.collection.backdrop || t.backdrop ? html`<img src="${MQ.img(t.collection.backdrop || t.backdrop, 'w500')}" alt="" loading="lazy">` : ''}<b>${t.collection.name}</b><span>View ${icon('right', 'mq-icon--sm')}</span></a>` : ''}${detailsPanel(t)}</aside>
       <div>
         <p class="mq-overview">${t.overview || 'No overview'}</p>
         ${people.length ? html`<dl class="mq-crewgrid">${people.map(([job, list]) => html`<div><dt>${job}</dt><dd>${MQ.join(list.slice(0, 3).map(p => html`<a href="${MQ.link(p.id)}">${p.name}</a>`), ', ')}</dd></div>`)}</dl>` : ''}
@@ -393,12 +415,12 @@
         title: [f.edition, qualityName(f)].filter(Boolean).join(' · ') || 'File details', sub: t.title, wide: true, onClose: () => el.removeAttribute('data-open'),
         body: html`${fileDetails(f)}<h4>Library details</h4>${libraryDetails(t.library)}
             ${mine.length ? html`<h4>Processing</h4><div class="mq-list mq-list--framed">${mine.map(r => html`<button type="button" class="mq-list-row" data-run="${r.id}" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${r.flowLabel || r.flow}</b><small>${MQ.join([fmt.datetime(r.at), r.trigger?.label, String(MQ.proc.change(r)).replace(/<[^>]+>/g, '')], ' · ')}</small></div><span>${MQ.proc.mark(r)}</span></button>`)}</div>` : ''}`,
-        foot: html`${searchButton('file', f.fileName || f.edition)}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`,
+        foot: html`${searchButtons('file', t, [fileScope(f)])}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process="${f.id}">${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`,
       });
       d.el.addEventListener('click', e => {
         const run = e.target.closest('[data-run]'); if (run) { openRun(run.dataset.run); return; }
         const search = e.target.closest('[data-title-search="file"]');
-        if (search) { searchMenu(search, t, [fileScope(f)]); return; }
+        if (search) { runSearch(search, t, [fileScope(f)]); return; }
         if (e.target.closest('[data-process]')) MQ.proc.send(t, f);
       });
     };
@@ -555,8 +577,9 @@
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
         <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
-        <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButton('episode', fmt.ep(s.number, e.number), true) : ''}</td></tr>`;
+        <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}</td></tr>`;
     };
+    const pickedScopes = () => seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
     const seasonBlock = (s, only) => {
       const have = haveOf(s); const total = totalOf(s);
       const isOpen = only ? true : open.has(s.number);
@@ -572,7 +595,7 @@
           <span class="hide-md" style="inline-size:190px">${tracksEpisodes ? MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`) : ''}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fileSize(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
-          <span class="mq-season-actions">${tracksEpisodes ? searchButton('season', s.name, true) : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
+          <span class="mq-season-actions">${tracksEpisodes ? searchButtons('season', t, [seasonScope(s)], true) : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
         ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"><span class="sr">Select</span></th><th>Episode</th><th>Status</th><th>Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th><span class="sr">Actions</span></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;
@@ -597,7 +620,7 @@
         ${filtering ? html`<div class="mq-active-filters">${F.chips(efacets, ch)}</div>` : ''}
         ${hits ? (hits.length ? hits.map(([s, eps]) => seasonBlock(s, eps)) : html`<div class="mq-season">${MQ.empty('No results', '', 'filter', html`<button type="button" class="mq-btn mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>`)}</div>`) : seasons.map(s => seasonBlock(s))}
         <div class="mq-bulk"${raw(picked.size ? '' : ' hidden')}><span><b>${picked.size}</b> selected</span><span class="muted">${picked.size ? MQ.what(asWhat()) : ''}</span>
-          <button class="mq-btn mq-btn--sm mq-btn--primary" data-reqsel>${icon('plus', 'mq-icon--sm')}Request</button>${tracksEpisodes ? searchButton('picked', 'selected episodes', true) : ''}${MQ.act('Unmonitor', { sm: true, icon: 'eyeoff', needs: 'manager', kind })}
+          <button class="mq-btn mq-btn--sm mq-btn--primary" data-reqsel>${icon('plus', 'mq-icon--sm')}Request</button>${tracksEpisodes ? searchButtons('picked', t, pickedScopes()) : ''}${MQ.act('Unmonitor', { sm: true, icon: 'eyeoff', needs: 'manager', kind })}
           <button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>Clear</button></div>`);
       $$('[data-some]', host).forEach(c => (c.indeterminate = true));
       const box = $('[data-panel]', host);
@@ -642,15 +665,15 @@
       if (el.closest('[data-reqsel]')) { MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset: presetOf(picked.keys()) }); return; }
       const search = el.closest('[data-title-search]');
       if (search?.dataset.titleSearch === 'picked') {
-        const scopes = seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
-        searchMenu(search, t, scopes); return;
+        const scopes = pickedScopes();
+        runSearch(search, t, scopes); return;
       }
       const box = el.closest('.mq-season'); if (!box) return;
       const s = seasons.find(x => x.number === Number(box.dataset.s));
       if (search) {
         const row = search.closest('tr[data-e]');
         const scope = row ? episodeScope(s, s.eps.find(ep => ep.number === Number(row.dataset.e))) : seasonScope(s);
-        searchMenu(search, t, [scope]); return;
+        runSearch(search, t, [scope]); return;
       }
       if (el.closest('[data-reqseason]')) { await fill(s); MQ.request.open(t, { wholeSeasons: [s.number], preset: { [s.number]: s.eps.filter(askable).map(x => x.number) } }); return; }
       if (el.matches('[data-season]')) {
@@ -688,15 +711,15 @@
         ${ep.overview ? html`<h4>Episode overview</h4><p>${ep.overview}</p>` : ''}
         ${ep.still ? html`<img class="mq-episode-image" src="${MQ.img(ep.still, 'w780')}" alt="">` : ''}`,
       foot: f
-        ? html`${searchButton('episode', fmt.ep(s.number, ep.number))}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
-        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library && !plexOnly(t) ? searchButton('episode', fmt.ep(s.number, ep.number)) : ''}`,
+        ? html`${searchButtons('episode', t, [episodeScope(s, ep)])}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
+        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library && !plexOnly(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}`,
     });
     d.el.querySelector('[data-one]')?.addEventListener('click', () => MQ.request.open(t, { preset: { [s.number]: [ep.number] } }));
     d.el.addEventListener('click', e => {
       const run = e.target.closest('[data-run]');
       if (run) { const r = (t.processing?.runs || []).find(x => x.id === run.dataset.run); if (r) MQ.proc.drawer(r); return; }
       const search = e.target.closest('[data-title-search="episode"]');
-      if (search) { searchMenu(search, t, [episodeScope(s, ep)]); return; }
+      if (search) { runSearch(search, t, [episodeScope(s, ep)]); return; }
       if (e.target.closest('[data-process]')) MQ.proc.send(t, f);
     });
   }
@@ -881,10 +904,7 @@
         if (rq) { MQ.request.open(t, rq.dataset.request === '4K' ? { targets: ['4K'] } : {}); return; }
         if (e.target.closest('[data-credits]')) { fullCredits(t); return; }
         const search = e.target.closest('[data-title-search="title"]');
-        if (search) {
-          const held = !show && filesOf(t).some(f => f.manager === t.library.manager && Number.isSafeInteger(f.copyId));
-          searchMenu(search, t, [{ label: t.title, held }]); return;
-        }
+        if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');
         if (all) { const grid = $('#castgrid', root); delete grid.dataset.short; [...grid.children].forEach(el => { el.hidden = false; }); all.closest('.mq-row').remove(); return; }
         if (e.target.closest('[data-tocast]')) { go('cast', true); return; }

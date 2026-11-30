@@ -153,7 +153,7 @@ pub async fn home(state: &AppState) -> AppResult<Home> {
     let movies = catalog::kind_totals(pool, TitleKind::Movie).await?;
     let shows = catalog::kind_totals(pool, TitleKind::Show).await?;
     let queue = activity::queue(state, false).await?;
-    let page = requests::requests(state).await?;
+    let waiting = crate::requests::store::waiting_on_home(pool, requests::REQUEST_ROWS).await?;
     let integrations = engines::integrations(pool, &state.config, &state.engines.access).await?;
     let sessions = managers::sessions(state).await;
     let wanted = managers::wanted_total(state, WANTED_WAIT).await;
@@ -161,7 +161,6 @@ pub async fn home(state: &AppState) -> AppResult<Home> {
 
     let in_motion: Vec<_> = queue.iter().filter(|q| q.in_motion()).collect();
     let by_kind = |k: &str| in_motion.iter().filter(|q| q.row.kind == k).count() as i64;
-    let waiting: Vec<_> = requests::waiting(&page).collect();
 
     let mut stats = vec![
         Stat {
@@ -226,7 +225,7 @@ pub async fn home(state: &AppState) -> AppResult<Home> {
         .map(|r| HomeAttention {
             id: r.id.clone(),
             kind: "request".to_string(),
-            title: r.title.title.clone(),
+            title: r.title.clone(),
             reason: "Pending approval".to_string(),
             since: Some(r.at),
             tone: None,

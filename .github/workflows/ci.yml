@@ -84,6 +84,9 @@ jobs:
           python tools/test_plex_connection.py
           python tools/test_rating_marks.py
           python tools/test_title_files.py
+          python tools/test_title_search.py
+          python tools/test_requests_first_paint.py
+          python tools/test_integrations_layout.py
           python tools/test_guide_selection.py
           python tools/test_native_catalog_ui.py
           python tools/test_storage_check.py

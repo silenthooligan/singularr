@@ -555,6 +555,30 @@ fn the_groups_and_types_of_the_integrations_are_pinned() {
     assert!(kinds().iter().all(|k| ids.contains(&k.group)));
 }
 
+/// On the native management path the managers' group is Singularr's own, and no other group
+/// is. On the connected path, and where no path is named, no group is.
+#[test]
+fn the_native_path_marks_the_managers_group_as_its_own() {
+    let own = |path: &str| -> Vec<String> {
+        groups_on(path)
+            .into_iter()
+            .filter(|g| g.native)
+            .map(|g| g.id)
+            .collect()
+    };
+    assert_eq!(own("native"), ["managers"]);
+    assert!(own("connected").is_empty());
+    assert!(own("").is_empty());
+    assert!(groups().iter().all(|g| !g.native));
+    // The path changes the mark alone: ids, labels and descriptions stay the pinned ones.
+    let plain = |list: Vec<IntegrationGroup>| -> Vec<(String, String, String)> {
+        list.into_iter()
+            .map(|g| (g.id, g.label, g.description))
+            .collect()
+    };
+    assert_eq!(plain(groups_on("native")), plain(groups()));
+}
+
 /// A manifest is all a new type needs to be listed: its entry comes from it, beside the others.
 /// The types of this version are the pinned list.
 #[test]

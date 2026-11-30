@@ -231,14 +231,19 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
 /// without credentials, where they are configured, their health, the last contact and sync,
 /// latency, what their passes counted, what Singularr reads from each, and what it may do with
 /// each (`access`: `read`, or `act` for the `actions` the type has); the integration types
-/// this version knows and their groups, as data.
+/// this version knows and their groups, as data. A group Singularr fills itself says so
+/// (`native`): the managers' group while the management path is `native`.
 #[utoipa::path(get, path = "/api/v1/integrations", tag = "system",
     responses((status = 200, body = IntegrationPanels), (status = 401, body = ProblemDoc)))]
 async fn integrations(State(state): State<AppState>) -> ApiResult<IntegrationPanels> {
+    let management_path = state
+        .settings
+        .text("general.managementPath")
+        .unwrap_or_else(|| state.config.management_path.to_owned());
     Ok(Json(IntegrationPanels {
         editable: false,
         file: state.config.bootstrap.instance_path.clone(),
-        groups: panels::groups(),
+        groups: panels::groups_on(&management_path),
         types: panels::kinds(),
         integrations: integration_panels(&state).await?,
     }))

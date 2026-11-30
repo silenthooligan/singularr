@@ -3,42 +3,50 @@
     {
       "description": "Libraries, sessions and music",
       "id": "server",
-      "label": "Media server"
+      "label": "Media server",
+      "native": false
     },
     {
       "description": "Import earlier plays, devices and delivery details into Statistics.",
       "id": "playback",
-      "label": "Playback history"
+      "label": "Playback history",
+      "native": false
     },
     {
       "description": "Manage your movie and show libraries through their existing services.",
       "id": "managers",
-      "label": "Managers"
+      "label": "Managers",
+      "native": false
     },
     {
       "description": "Follow transfers in your torrent or Usenet client.",
       "id": "downloads",
-      "label": "Download clients"
+      "label": "Download clients",
+      "native": false
     },
     {
       "description": "Keep track of the services that supply your release searches.",
       "id": "indexers",
-      "label": "Indexers"
+      "label": "Indexers",
+      "native": false
     },
     {
       "description": "Track workers and processing flows for imported files.",
       "id": "processing",
-      "label": "Processing"
+      "label": "Processing",
+      "native": false
     },
     {
       "description": "Bring requests from another service into the workspace.",
       "id": "requests",
-      "label": "Request sources"
+      "label": "Request sources",
+      "native": false
     },
     {
       "description": "Look up titles, artwork, ratings and episode order.",
       "id": "metadata",
-      "label": "Metadata providers"
+      "label": "Metadata providers",
+      "native": false
     }
   ],
   "types": [

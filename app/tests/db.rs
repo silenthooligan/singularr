@@ -71,6 +71,8 @@ const RADARR4K: &str = "http://192.0.2.61:7978";
 mod episode_workflow;
 #[path = "db_cases/native_catalog.rs"]
 mod native_catalog;
+#[path = "db_cases/requests_speed.rs"]
+mod requests_speed;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 const SONARR: &str = "http://192.0.2.61:8989";

@@ -48,6 +48,22 @@ pub async fn all(pool: &PgPool) -> Result<Vec<Download>, sqlx::Error> {
     qb.build_query_as::<Download>().fetch_all(pool).await
 }
 
+/// Only the download fields rendered in the request inbox, for its requested titles.
+pub async fn request_queue(
+    pool: &PgPool,
+    titles: &[i64],
+) -> Result<Vec<(i64, String, f64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT title_id, hash, progress FROM downloads
+        WHERE absent_since IS NULL AND title_id = ANY($1)
+          AND (progress < 1 OR queue_state IS NOT NULL OR stuck)
+        ORDER BY title_id, hash, client",
+    )
+    .bind(titles)
+    .fetch_all(pool)
+    .await
+}
+
 /// Every stored download of one client. Its pass compares the client's list against this.
 pub async fn of_client(pool: &PgPool, client: &str) -> Result<Vec<Download>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(SELECT);

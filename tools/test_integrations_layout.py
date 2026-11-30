@@ -1,0 +1,86 @@
+"""Navigate the integration roles using the shipped Settings page and its API fixture."""
+import os
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+from integrations_fixture import replies
+from test_management_paths import QuietFiles
+
+
+def check(browser, base, width):
+    page = browser.new_page(viewport={"width": width, "height": 900}, reduced_motion="reduce")
+    answers = replies(native=True)
+    calls, errors = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    def route_api(route):
+        key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if route.request.method == "POST":
+            calls.append(key)
+            return route.fulfill(json={"ok": True, "ms": 12})
+        return route.fulfill(json=answers.get(key, {}))
+    def capture(view):
+        folder = os.environ.get("SINGULARR_REVIEW_SCREENSHOTS")
+        if folder and width in (390, 1440, 1600):
+            dest = Path(folder)
+            dest.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(dest / f"integrations-{view}-{width}.png"))
+    page.route("**/api/v1/**", route_api)
+    page.goto(base + "/settings#tab=integrations")
+    main = page.locator("[data-role-main]")
+    nav = page.get_by_role("navigation", name="Integration roles")
+    expect(main.get_by_role("heading", name="Overview")).to_be_visible()
+    expect(main.locator("tbody tr")).to_have_count(len(answers["integrations"]["groups"]))
+    expect(main.get_by_text("Singularr", exact=True)).to_be_visible()
+    capture("overview")
+    search = main.get_by_role("searchbox").first
+    search.fill("Radarr")
+    expect(main.locator("tbody tr")).to_have_count(1)
+    search.fill("")
+    expect(main.get_by_text("Not connected", exact=True).first).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    nav.locator("[data-role-nav=downloads]").press("Enter")
+    expect(main.get_by_role("heading", name="Download clients")).to_be_visible()
+    capture("downloads")
+    page.reload()
+    expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
+    service = next(i for i in answers["integrations"]["integrations"] if i["group"] == "downloads" and i["configured"])
+    name, ident = service["name"], service["id"]
+    main.get_by_role("button", name=f"Test {name}", exact=True).press("Enter")
+    expect(main.locator("[data-result]")).to_contain_text("Test passed")
+    main.get_by_role("button", name=f"Sync {name}", exact=True).press("Enter")
+    assert calls == [f"integrations/{ident}/test", f"integrations/{ident}/sync"]
+    main.get_by_role("link", name=name, exact=True).press("Enter")
+    expect(page.get_by_role("dialog")).to_contain_text(name)
+    capture("drawer")
+    page.keyboard.press("Escape")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.get_by_role("button", name="Add integration").press("Enter")
+    expect(page.get_by_role("dialog")).to_contain_text("qBittorrent")
+    expect(page.get_by_role("dialog")).not_to_contain_text("Radarr")
+    page.keyboard.press("Escape")
+    nav.locator("[data-role-nav=indexers]").press("Enter")
+    expect(main).to_contain_text("No connected services")
+    capture("indexers")
+    page.go_back()
+    expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
+    page.goto(base + f"/settings#tab=integrations&role=downloads&open={ident}")
+    expect(page.get_by_role("dialog")).to_contain_text(name)
+    assert not errors, errors
+    page.close()
+
+
+if __name__ == "__main__":
+    web = Path(__file__).resolve().parents[1] / "web"
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+            for width in (320, 390, 768, 1100, 1440, 1600, 2011):
+                check(browser, f"http://127.0.0.1:{server.server_port}", width)
+                print(f"{width}px: integration roles, test, sync, deep links and add passed", flush=True)
+            browser.close()
+        server.shutdown()
