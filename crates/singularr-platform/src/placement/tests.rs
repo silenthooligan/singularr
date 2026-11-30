@@ -314,6 +314,59 @@ fn restart_rechecks_a_published_file_and_its_retained_original_before_certifying
 }
 
 #[test]
+fn a_substitute_with_identical_bytes_cannot_reconstruct_a_receipt() {
+    let (area, roots, job) = fixture();
+    let download = area.0.join("download.mkv");
+    fs::hard_link(&job.original, &download).unwrap();
+    place(&roots, &job).unwrap();
+    let journal = roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string());
+    fs::remove_file(journal.join("placed")).unwrap();
+    fs::remove_file(journal.join("original")).unwrap();
+    fs::hard_link(&download, journal.join("original")).unwrap();
+
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!journal.join("placed").exists());
+    assert!(place(&roots, &job).is_err());
+    fs::write(download, b"changed download").unwrap();
+    assert_eq!(
+        digest(&journal.join("original.verified")),
+        *job.expected.as_ref().unwrap()
+    );
+    assert_eq!(digest(&job.destination), job.output);
+}
+
+#[test]
+fn restart_between_pinning_and_promoting_finishes_with_the_verified_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let (area, roots, job) = fixture();
+    let download = area.0.join("download.mkv");
+    fs::hard_link(&job.original, &download).unwrap();
+    let receipt = place(&roots, &job).unwrap();
+    let journal = roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string());
+    fs::remove_file(journal.join("placed")).unwrap();
+    fs::rename(journal.join("original"), journal.join("original.snapshot")).unwrap();
+    fs::hard_link(&download, journal.join("original")).unwrap();
+    let verified = fs::metadata(journal.join("original.verified"))
+        .unwrap()
+        .ino();
+
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(
+        fs::metadata(journal.join("original")).unwrap().ino(),
+        verified
+    );
+    assert!(!journal.join("original.snapshot").exists());
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
 fn unsuccessful_copies_release_partial_files_on_failure_and_worker_restart() {
     let (_area, roots, job) = fixture();
     fs::write(&job.staged, b"unapproved output").unwrap();
