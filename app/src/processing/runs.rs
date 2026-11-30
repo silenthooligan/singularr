@@ -278,8 +278,15 @@ pub fn toolkit_folder() -> PathBuf {
 /// A source's fingerprint as the ledger takes it: `sha256:` and the SHA-256 of its size in
 /// decimal, then its sixteen sample blocks (`flow_run::sample_offsets`).
 pub fn fingerprint(path: &Path, size: u64) -> std::io::Result<String> {
+    fingerprint_file(&std::fs::File::open(path)?, size)
+}
+
+fn fingerprint_file(mut file: &std::fs::File, size: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() != size {
+        return Err(std::io::Error::other("File size or type changed"));
+    }
     let mut hash = Sha256::new();
     hash.update(size.to_string().as_bytes());
     let mut buf = vec![0u8; flow_run::SAMPLE_BLOCK as usize];
@@ -290,13 +297,27 @@ pub fn fingerprint(path: &Path, size: u64) -> std::io::Result<String> {
             let want = left.min(buf.len() as u64) as usize;
             let got = file.read(&mut buf[..want])?;
             if got == 0 {
-                break;
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
             }
             hash.update(&buf[..got]);
             left -= got as u64;
         }
     }
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(std::io::Error::other(
+            "File changed during fingerprint read",
+        ));
+    }
     Ok(format!("sha256:{}", hex::encode(hash.finalize())))
+}
+
+pub async fn source_print(path: &str, size: i64) -> std::io::Result<String> {
+    let path = PathBuf::from(path);
+    let size = u64::try_from(size).map_err(std::io::Error::other)?;
+    tokio::task::spawn_blocking(move || fingerprint(&path, size))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// What a run is started with: its plan and everything `run.json` says beside it.
@@ -314,6 +335,7 @@ pub struct Ask<'a> {
     pub chosen: &'a Value,
     pub source_path: &'a str,
     pub source_size: i64,
+    pub planned_print: Option<&'a str>,
     pub root: &'a Root,
     pub title_id: Option<i64>,
     pub season: Option<i32>,
@@ -327,10 +349,14 @@ pub struct Ask<'a> {
 /// How a start ended.
 #[derive(Debug, Clone)]
 pub enum Started {
+    SourceChanged,
     /// Stored queued.
     Queued(Box<Run>),
     /// An open run holds the source already: Singularr's (`run`) or a service's.
-    Held { run: Option<String>, by: String },
+    Held {
+        run: Option<String>,
+        by: String,
+    },
 }
 
 /// The run folder of a run: `<queue root>/<flow key>/<run id>`.
@@ -351,6 +377,30 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
             by: open.integration.clone(),
         });
     }
+    let Some(sample) = a.planned_print.map(str::to_owned) else {
+        return Ok(Started::SourceChanged);
+    };
+    let path = PathBuf::from(a.source_path);
+    let size = a.source_size;
+    let checked = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use singularr_platform::placement::{Content, same_version};
+        use std::io::Seek;
+        let mut opened = std::fs::File::open(&path)?;
+        let initial = opened.metadata()?;
+        let size = u64::try_from(size).map_err(std::io::Error::other)?;
+        if fingerprint_file(&opened, size)? != sample {
+            return Ok(None);
+        }
+        opened.rewind()?;
+        let content = Content::read(&opened)?;
+        Ok((same_version(&initial, &opened.metadata()?)?
+            && same_version(&initial, &std::fs::metadata(path)?)?)
+        .then_some(content))
+    })
+    .await;
+    let Ok(Ok(Some(content))) = checked else {
+        return Ok(Started::SourceChanged);
+    };
     let run = new_run_id(Utc::now());
     let id = super::model::run_id(a.service, &run);
     let folder = run_folder(a.root, a.flow_key, &run);
@@ -360,7 +410,7 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
     // ids, the title's original language, the steps hash.
     let mut plan = serde_json::to_value(a.plan).unwrap_or(Value::Null);
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
-                         "steps_hash": a.steps_hash});
+                         "source_fingerprint": a.planned_print, "source_content": content, "steps_hash": a.steps_hash});
     let mut tx = journal.begin(pool).await?;
     let stored = store::insert_controller_run(
         tx.conn(),
@@ -421,6 +471,18 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
 
 /// The member of a stored plan that holds what run.json says beside the plan.
 pub const FRAME: &str = "frame";
+
+/// A saved plan can predate the guarded writer and its verification requirement.
+pub fn placement_plan_issue(plan: &Plan) -> Option<&'static str> {
+    use singularr_core::flow::StepKind;
+    if plan.steps.iter().any(|step| step.kind == StepKind::Place) {
+        Some("Reapply this processing flow and start a new plan for the placement worker.")
+    } else if !plan.steps.iter().any(|step| step.kind == StepKind::Verify) {
+        Some("Add a Verify step, reapply this flow, and start a new plan.")
+    } else {
+        None
+    }
+}
 
 /// A journal event of a run: on its title when it has one, else on the run.
 pub fn run_event(kind: &str, run: &Run, actor: &str, extra: Value) -> NewEvent {
@@ -551,12 +613,24 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
     // Staged runs with no act on its way go to Tdarr: just staged, waiting for write access, or a
     // retry whose record goes first. A paused class waits; a cancel asked waits for nothing more.
     for run in store::controller_open(&deps.pool).await.map_err(db)? {
-        if run.integration != processor.id()
-            || run.state != STAGED
-            || run.act_id.is_some()
-            || run.cancel_asked_at.is_some()
-            || q.paused(run.class.as_deref().unwrap_or(HAND))
-        {
+        if run.integration != processor.id() || run.state != STAGED {
+            continue;
+        }
+        if let Some(id) = run.act_id {
+            // Tdarr can acknowledge an enqueue before its file record becomes readable.
+            // Adopt the original queue entry when seen, including after the reads timed out.
+            if let Some(act) = outbox::act(&deps.pool, id).await.map_err(db)?
+                && act.action == ENQUEUE
+                && act.state == outbox::UNKNOWN
+                && act.request["run"].as_str() == Some(run.id.as_str())
+            {
+                deps.outbox()
+                    .confirm(id, act.attempts, outbox::READS)
+                    .await?;
+            }
+            continue;
+        }
+        if run.cancel_asked_at.is_some() || q.paused(run.class.as_deref().unwrap_or(HAND)) {
             continue;
         }
         match hand_over(deps, &run).await {
@@ -683,26 +757,65 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         }
         tx.commit().await.map_err(db)?;
     }
-    let written = match kept {
-        // A retry writes nothing again: the run keeps the run.json it ran with.
+    let size = run.source_size.unwrap_or_default();
+    if let Some(reason) = placement_plan_issue(&plan) {
+        fail_stage(deps, run, reason).await?;
+        return Ok(false);
+    }
+    let fp = match source_print(&source, size).await {
+        Ok(v) => v,
+        Err(_) => {
+            fail_stage(deps, run, "Source changed or unreadable").await?;
+            return Ok(false);
+        }
+    };
+    if frame["source_fingerprint"].as_str() != Some(fp.as_str())
+        || kept
+            .as_ref()
+            .is_some_and(|j| j["source"]["fingerprint"].as_str() != Some(fp.as_str()))
+    {
+        fail_stage(
+            deps,
+            run,
+            "Source changed. Review the file and start a new run.",
+        )
+        .await?;
+        return Ok(false);
+    }
+    if let Some(manager) = frame["manager"]["integration"].as_str() {
+        let Some(engine) = deps.engines.arr(manager) else {
+            fail_stage(deps, run, "Manager unavailable").await?;
+            return Ok(false);
+        };
+        if plan.output.recycles()
+            && !deps
+                .engines
+                .access
+                .allows(manager, crate::engines::arr::IMPORT_FILE)
+        {
+            fail_stage(
+                deps,
+                run,
+                "Manager write access required to replace this file",
+            )
+            .await?;
+            return Ok(false);
+        }
+        let snapshot = json!({"path": source, "size": size, "fingerprint": fp});
+        let verdict = super::handback::identity(engine, &frame, &snapshot, None).await;
+        if !matches!(verdict, Ok(ref v) if v.verdict == super::handback::MATCH) {
+            fail_stage(
+                deps,
+                run,
+                "Manager source changed or unavailable. Review a new plan.",
+            )
+            .await?;
+            return Ok(false);
+        }
+    }
+    let mut written = match kept {
         Some(j) => j,
         None => {
-            // The source as it is now: its size and its fingerprint from a read of the file.
-            let src = PathBuf::from(&source);
-            let read = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, String)> {
-                let size = std::fs::metadata(&src)?.len();
-                Ok((size, fingerprint(&src, size)?))
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-            let (size, fp) = match read {
-                Ok(read) => read,
-                Err(e) => {
-                    tracing::warn!(run = %run.id, error = %e, "a run's source could not be read at its stage");
-                    fail_stage(deps, run, "Source not readable").await?;
-                    return Err(format!("the source could not be read: {e}"));
-                }
-            };
             let toolkit = toolkit_current(&toolkit_folder());
             // The day of the stage: the prune empties `_discard/<day>` a week after.
             let recycle = recycle_of(&root.path, Utc::now());
@@ -721,7 +834,7 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
                     toolkit: toolkit.as_deref(),
                     source: Source {
                         path: &source,
-                        size,
+                        size: size as u64,
                         fingerprint: Some(&fp),
                         root: &root.id,
                     },
@@ -734,6 +847,15 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             )
         }
     };
+    if plan.output.to != singularr_core::flow::To::Manager {
+        // An older node graph must never be given permission to place a processed file.
+        written["output"]["to"] = json!("manager");
+        if let Some(output) = written["output"].as_object_mut() {
+            for key in ["folder", "remove_source", "recycle"] {
+                output.remove(key);
+            }
+        }
+    }
     let (top, dir, link, src, doc) = (
         PathBuf::from(&root.path),
         PathBuf::from(&folder),
@@ -741,16 +863,39 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         PathBuf::from(&source),
         written.clone(),
     );
-    let wrote =
-        tokio::task::spawn_blocking(move || write_run_folder(&top, &dir, &link, &src, &doc))
-            .await
-            .map_err(|e| e.to_string())?;
-    if let Err(e) = wrote {
-        tracing::warn!(run = %run.id, error = %e, "a run folder could not be written");
-        fail_stage(deps, run, "Run folder not written").await?;
-        return Err(format!("the run folder could not be written: {e}"));
-    }
+    let expected = serde_json::from_value::<singularr_platform::placement::Content>(
+        frame["source_content"].clone(),
+    )
+    .ok();
+    let wrote = tokio::task::spawn_blocking(move || {
+        write_run_folder(&top, &dir, &link, &src, &doc, expected.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let file = match wrote {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "a run folder could not be written");
+            fail_stage(deps, run, "Cannot stage the approved source. Check queue space and permissions or review a new plan.").await?;
+            return Err(format!("the run folder could not be written: {e}"));
+        }
+    };
+    // Read the approved staged copy in the background, before enqueueing it for conversion.
+    let staged_path = Path::new(&queue_path);
+    let runtime = crate::core::media::primary_video_seconds(&file, staged_path).await;
+    let Ok(runtime) = runtime else {
+        fail_stage(
+            deps,
+            run,
+            "Cannot measure the source video. The queued file was kept for review.",
+        )
+        .await?;
+        return Ok(false);
+    };
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    store::set_source_video_seconds(tx.conn(), &run.id, runtime)
+        .await
+        .map_err(db)?;
     store::set_run_json(tx.conn(), &run.id, &written)
         .await
         .map_err(db)?;
@@ -782,7 +927,8 @@ fn write_run_folder(
     link: &Path,
     source: &Path,
     doc: &Value,
-) -> std::io::Result<()> {
+    expected: Option<&singularr_platform::placement::Content>,
+) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
         return Err(std::io::Error::new(
@@ -822,10 +968,20 @@ fn write_run_folder(
         set_mode(&tmp, 0o664);
         std::fs::rename(&tmp, &run_json)?;
     }
-    if std::fs::symlink_metadata(link).is_err() {
-        symlink(source, link)?;
+    #[cfg(target_os = "linux")]
+    if let Some(content) = expected {
+        return singularr_platform::placement::stage_input(root, link, source, content);
     }
-    Ok(())
+    if doc["output"]["to"] == "check_only" {
+        if std::fs::symlink_metadata(link).is_err() {
+            symlink(source, link)?;
+        }
+        return std::fs::File::open(link);
+    }
+    let _ = expected;
+    Err(std::io::Error::other(
+        "a verified processing input requires a new source plan on Linux",
+    ))
 }
 
 #[cfg(unix)]
@@ -1055,12 +1211,38 @@ fn closing(run: &Run, result: Option<&Value>, jobs: &[String]) -> Value {
     })
 }
 
-/// A place a pass left half done in a run folder: its moves record is there and result.json says
-/// nothing was placed.
-fn place_half_done(dir: &Path) -> bool {
-    dir.join("place.moves.json").exists()
-        && !read_json(&dir.join("result.json"))
-            .is_some_and(|r| r.get("placed").is_some_and(|p| !p.is_null()))
+enum RecoveryEvidence {
+    PendingPlacement,
+    WorkerOutput(Value),
+}
+
+/// The worker may have finished between the last database read and a cancellation.
+/// Inspect its durable result under the same directory handle used for cleanup.
+fn recovery_evidence(dir: &Path, incomplete: bool) -> std::io::Result<Option<RecoveryEvidence>> {
+    let moves = dir.join("place.moves.json").try_exists()?;
+    if !moves && !incomplete {
+        return Ok(None);
+    }
+    let result_path = dir.join("result.json");
+    let result: Value = match result_path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => {
+            serde_json::from_slice(&std::fs::read(result_path)?)?
+        }
+        Ok(_) => return Err(std::io::Error::other("unexpected worker result file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(e) => return Err(e),
+    };
+    if moves && result["placed"].is_null() {
+        return Ok(Some(RecoveryEvidence::PendingPlacement));
+    }
+    if incomplete
+        && result["output"]["path"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty())
+    {
+        return Ok(Some(RecoveryEvidence::WorkerOutput(result)));
+    }
+    Ok(None)
 }
 
 /// Close a run in Tdarr and on disk: its folder removed (only a run folder under one of the
@@ -1070,75 +1252,83 @@ fn place_half_done(dir: &Path) -> bool {
 /// at: its moves record is what finishes or undoes the place. Each part is done once; the sweep
 /// tries again what is left.
 pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
-    {
-        let mut conn = deps.pool.acquire().await.map_err(db)?;
-        store::touch_run(&mut conn, &run.id).await.map_err(db)?;
+    let roots = deps.roots().await;
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    let Some(current) = store::lock_cleanup(tx.conn(), &run.id).await.map_err(db)? else {
+        return Ok(());
+    };
+    if current.state != run.state || current.finished_at != run.finished_at {
+        return Ok(());
     }
+    let run = &current;
+    store::touch_run(tx.conn(), &run.id).await.map_err(db)?;
     if run.folder_removed_at.is_none()
-        && let Some(folder) = run.run_folder.as_deref()
+        && let (Some(folder), Some(flow)) = (&run.run_folder, &run.flow_key)
     {
-        let dir = PathBuf::from(folder);
-        let half = tokio::task::spawn_blocking(move || place_half_done(&dir))
+        let root = roots.iter().find(|r| {
+            Some(r.id.as_str()) == run.root.as_deref()
+                && Path::new(folder) == Path::new(&r.path).join(flow).join(&run.job_id)
+        });
+        if let Some(root) = root {
+            let (root, flow, job) = (PathBuf::from(&root.path), flow.clone(), run.job_id.clone());
+            let incomplete = matches!(
+                run.state.as_str(),
+                FAILED | CANCELLED | super::model::REFUSED
+            );
+            let removed = tokio::task::spawn_blocking(move || {
+                singularr_platform::queue_directory::remove_unless(&root, &flow, &job, |dir| {
+                    recovery_evidence(dir, incomplete)
+                })
+            })
             .await
             .map_err(|e| e.to_string())?;
-        if half {
-            let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
-            if let Some(f) = store::fail_closed(tx.conn(), &run.id, PLACE, "Place not finished")
-                .await
-                .map_err(db)?
-            {
-                tx.append_one(run_event(
-                    CLOSED,
-                    &f,
-                    "sync",
-                    json!({"place": "not finished"}),
-                ))
-                .await
-                .map_err(db)?;
-            }
-            tx.commit().await.map_err(db)?;
-            return Ok(());
-        }
-    }
-    let roots = deps.roots().await;
-    if run.folder_removed_at.is_none()
-        && let Some(folder) = run.run_folder.as_deref()
-    {
-        let owned = roots.iter().any(|r| {
-            let under = format!(
-                "{}/{}",
-                r.path.trim_end_matches('/'),
-                run.flow_key.as_deref().unwrap_or("")
-            );
-            lies_in(folder, &under)
-                && Path::new(folder).parent() == Some(Path::new(&under))
-                && file_name(folder) == run.job_id
-        });
-        if owned {
-            let dir = PathBuf::from(folder);
-            let removed =
-                tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&dir) {
-                    // A link where the folder was is no run folder: it is left alone.
-                    Ok(m) if !m.file_type().is_dir() => Err(std::io::Error::other("not a folder")),
-                    Ok(_) => std::fs::remove_dir_all(&dir),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e),
-                })
-                .await
-                .map_err(|e| e.to_string())?;
             match removed {
-                Ok(()) => {
-                    let mut conn = deps.pool.acquire().await.map_err(db)?;
-                    store::folder_removed(&mut conn, &run.id)
+                Ok(None) => {
+                    store::folder_removed(tx.conn(), &run.id)
                         .await
                         .map_err(db)?;
+                }
+                Ok(Some(RecoveryEvidence::PendingPlacement)) => {
+                    if let Some(f) =
+                        store::fail_closed(tx.conn(), &run.id, PLACE, "Place not finished")
+                            .await
+                            .map_err(db)?
+                    {
+                        tx.append_one(run_event(
+                            CLOSED,
+                            &f,
+                            "sync",
+                            json!({"place": "not finished"}),
+                        ))
+                        .await
+                        .map_err(db)?;
+                    }
+                    tx.commit().await.map_err(db)?;
+                    return Ok(());
+                }
+                Ok(Some(RecoveryEvidence::WorkerOutput(result))) => {
+                    // Capture the worker receipt for future sweeps. Only name a local output
+                    // if it resolves inside the run; the receipt itself still prevents cleanup.
+                    let output = result["output"]["path"].as_str().and_then(|p| {
+                        super::handback::output_at(run, p).map(|(_, size)| (p, size))
+                    });
+                    store::set_result(tx.conn(), &run.id, &result, output)
+                        .await
+                        .map_err(db)?;
+                    store::note_run(
+                        tx.conn(),
+                        &run.id,
+                        Some("Worker output retained for recovery"),
+                    )
+                    .await
+                    .map_err(db)?;
                 }
                 Err(e) => {
                     tracing::warn!(run = %run.id, error = %e, "a run folder could not be removed")
                 }
             }
         } else {
-            tracing::warn!(run = %run.id, folder, "a run folder outside the queue roots is left alone");
+            tracing::warn!(run = %run.id, folder, "a run folder outside its queue root is left alone");
         }
     }
     if run.record_removed_at.is_none()
@@ -1153,7 +1343,6 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
             Some(&run.id),
             "sync",
         );
-        let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
         match deps.outbox().enqueue(&mut tx, act).await {
             Ok(enqueued) => {
                 store::set_run_act(tx.conn(), &run.id, Some(enqueued.act().id))
@@ -1163,8 +1352,8 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
             Err(EnqueueError::Mismatch(_)) => {}
             Err(EnqueueError::Db(e)) => return Err(db(e)),
         }
-        tx.commit().await.map_err(db)?;
     }
+    tx.commit().await.map_err(db)?;
     Ok(())
 }
 
@@ -1299,10 +1488,11 @@ pub async fn cancel(
             .await?
             .filter(|a| outbox::HOLDING.contains(&a.state.as_str()))
     {
-        if a.state == outbox::PENDING
+        let cancel_pending_import = a.state == outbox::PENDING
             && a.kind == super::handback::KIND
             && a.action == crate::engines::arr::IMPORT_FILE
-        {
+            && a.request["phase"] != "rescan";
+        if cancel_pending_import {
             let need = crate::core::model::Need::act(
                 crate::core::model::Area::Processing,
                 &a.integration,
@@ -1315,15 +1505,14 @@ pub async fn cancel(
         let mut conn = deps.pool.acquire().await?;
         store::cancel_asked(&mut conn, id).await?;
         // A profile change follows an import that went through: it still goes, the run says so.
-        if a.kind == super::handback::KIND && a.action == crate::engines::arr::EDIT {
+        if a.kind == super::handback::KIND
+            && (a.action == crate::engines::arr::EDIT || a.request["phase"] == "rescan")
+        {
             store::note_run(&mut conn, id, Some(super::handback::CANCEL_NOTE)).await?;
         }
         drop(conn);
         // A hand-back's import not sent yet goes no further: its cancel closes the run.
-        if a.state == outbox::PENDING
-            && a.kind == super::handback::KIND
-            && a.action == crate::engines::arr::IMPORT_FILE
-        {
+        if cancel_pending_import {
             deps.outbox().cancel(a.id, actor).await?;
         }
         return Ok(store::one(&deps.pool, id).await?.unwrap_or(run));
@@ -1743,10 +1932,7 @@ pub fn decide(
 /// and its bitrate, the file's bitrate, the audio tracks' languages and the default track's.
 pub fn probe_facts(p: &crate::core::media::Probe, f: &mut flow_run::Facts) {
     let bits = |text: Option<&str>| text.and_then(|b| b.trim().parse::<u64>().ok());
-    let video = p.streams.iter().find(|s| {
-        s.codec_type.as_deref() == Some("video")
-            && s.disposition.get("attached_pic").copied().unwrap_or(0) == 0
-    });
+    let video = p.primary_video();
     if let Some(v) = video {
         f.width = v.width;
         f.height = v.height;

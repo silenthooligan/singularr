@@ -159,6 +159,8 @@ check "healthz" 200 "ok" "$BASE/healthz"
 check "readyz" 200 "ready" "$BASE/readyz"
 check "metrics, engine gauge" 200 "singularr_engine_up" "$BASE/metrics"
 check "metrics, http requests" 200 "axum_http_requests_total" "$BASE/metrics"
+check "missing API route" 404 "" "${OWNER[@]}" "$BASE/api/v1/smoke-missing-route"
+check "metrics, fallback route" 200 'endpoint="unmatched"' "$BASE/metrics"
 check "api health, no sign-in" 200 '"database":true' "$BASE/api/v1/health"
 check "api titles, no sign-in" 401 "singularr.unauthorized" "$BASE/api/v1/titles"
 check "identity header without the edge token" 401 "" -H "x-auth-request-email: owner@example.com" "$BASE/api/v1/whoami"
@@ -447,3 +449,7 @@ if [ "$fail" != 0 ]; then
   exit 1
 fi
 echo "smoke: every check passed"
+
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  bash "$ROOT/tools/smoke-placement.sh"
+fi

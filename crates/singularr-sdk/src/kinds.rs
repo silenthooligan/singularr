@@ -336,15 +336,27 @@ impl ImportMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ManagerAct {
     /// Grab a release a search found, by its guid and its indexer.
-    Grab { guid: String, indexer_id: i64 },
+    Grab {
+        guid: String,
+        indexer_id: i64,
+    },
     /// Search for these movies.
-    SearchMovies { movies: Vec<i64> },
+    SearchMovies {
+        movies: Vec<i64>,
+    },
     /// Search for these episodes, by the manager's ids.
-    SearchEpisodes { episodes: Vec<i64> },
+    SearchEpisodes {
+        episodes: Vec<i64>,
+    },
     /// Search for one season of a series.
-    SearchSeason { series: i64, season: i32 },
+    SearchSeason {
+        series: i64,
+        season: i32,
+    },
     /// Search for a whole series.
-    SearchSeries { series: i64 },
+    SearchSeries {
+        series: i64,
+    },
     /// Import files of a download the manager refused, as they are.
     Import {
         files: Vec<ImportFile>,
@@ -352,11 +364,24 @@ pub enum ManagerAct {
     },
     /// Take a download out of the queue and the download client, and with `blocklist` keep
     /// its release from being grabbed again.
-    Remove { queue_id: i64, blocklist: bool },
+    Remove {
+        queue_id: i64,
+        blocklist: bool,
+    },
     /// Import one processed file into its title (the processing controller's hand-back): the
     /// manual import of one path with the title's ids, its quality, languages and release group,
     /// as the manager takes one file of a manual import (`file`), moved or copied.
-    ImportFile { file: Value, mode: ImportMode },
+    ImportFile {
+        file: Value,
+        mode: ImportMode,
+    },
+    /// Re-read exactly one library title after the dedicated writer placed its file.
+    RescanMovie {
+        movie: i64,
+    },
+    RescanSeries {
+        series: i64,
+    },
     /// Change a movie: its record as the manager holds it with the changes laid over it, and
     /// whether the manager moves its files to the record's path.
     Edit {
@@ -377,7 +402,9 @@ impl ManagerAct {
             | ManagerAct::SearchSeries { .. } => "search",
             ManagerAct::Import { .. } => "import",
             ManagerAct::Remove { .. } => "remove",
-            ManagerAct::ImportFile { .. } => "import-file",
+            ManagerAct::ImportFile { .. }
+            | ManagerAct::RescanMovie { .. }
+            | ManagerAct::RescanSeries { .. } => "import-file",
             ManagerAct::Edit { .. } => "edit",
         }
     }
@@ -538,6 +565,10 @@ pub trait LibraryEngine: Send + Sync {
     /// The quality profiles as the manager writes them (`/qualityprofile`). `None`: not offered.
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
         Ok(None)
+    }
+    /// The current catalog record for this movie or series, including its library directory.
+    async fn title_record(&self, title: i64) -> Result<Option<Value>, EngineError> {
+        self.movie_record(title).await
     }
     /// One movie's record as the manager writes it (`/movie/{id}`). `None`: not offered, or no
     /// such movie.

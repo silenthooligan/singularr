@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 /// Where the image puts ffmpeg.
@@ -102,6 +102,37 @@ pub async fn run(
     dir: Option<&Path>,
     limits: Limits,
 ) -> Result<Output, MediaError> {
+    run_with_stdin(program, args, dir, limits, Stdio::null()).await
+}
+
+async fn run_with_stdin(
+    program: &Path,
+    args: &[OsString],
+    dir: Option<&Path>,
+    limits: Limits,
+    stdin: Stdio,
+) -> Result<Output, MediaError> {
+    let (code, (stdout, cut_out), stderr, cut_err) =
+        run_reading(program, args, dir, limits, stdin, |stdout| {
+            capped(Some(stdout), limits.stdout)
+        })
+        .await?;
+    Ok(Output {
+        code,
+        stdout,
+        stderr,
+        cut: cut_out || cut_err,
+    })
+}
+
+async fn run_reading<T, F: std::future::Future<Output = T>>(
+    program: &Path,
+    args: &[OsString],
+    dir: Option<&Path>,
+    limits: Limits,
+    stdin: Stdio,
+    read_stdout: impl FnOnce(tokio::process::ChildStdout) -> F,
+) -> Result<(Option<i32>, T, Vec<u8>, bool), MediaError> {
     let name = program.display().to_string();
     if !program.is_file() {
         return Err(MediaError::Missing(name));
@@ -110,7 +141,7 @@ pub async fn run(
     command
         .args(args)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -126,13 +157,13 @@ pub async fn run(
     let stderr = child.stderr.take();
     let finished = tokio::time::timeout(limits.time, async {
         tokio::join!(
-            capped(stdout, limits.stdout),
+            read_stdout(stdout.expect("piped stdout")),
             capped(stderr, limits.stderr),
             child.wait()
         )
     })
     .await;
-    let Ok(((stdout, cut_out), (stderr, cut_err), status)) = finished else {
+    let Ok((stdout, (stderr, cut_err), status)) = finished else {
         // The kill is sent. The wait for it is bounded: a process stuck in the kernel (on a hung
         // network mount, say) may not end at once. kill_on_drop sends it again when `child` goes.
         let _ = child.start_kill();
@@ -147,12 +178,7 @@ pub async fn run(
         program: name,
         error,
     })?;
-    Ok(Output {
-        code: status.code(),
-        stdout,
-        stderr,
-        cut: cut_out || cut_err,
-    })
+    Ok((status.code(), stdout, stderr, cut_err))
 }
 
 /// Reads a stream to its end, keeping at most `limit` bytes.
@@ -282,6 +308,8 @@ pub struct Stream {
     #[serde(default)]
     pub duration: Option<String>,
     #[serde(default)]
+    pub avg_frame_rate: Option<String>,
+    #[serde(default)]
     pub bit_rate: Option<String>,
     /// Flags such as `default` and `forced`, 0 or 1 each.
     #[serde(default)]
@@ -295,6 +323,178 @@ pub struct Stream {
     pub side_data_list: Vec<serde_json::Value>,
 }
 
+impl Probe {
+    /// Prefer the default playable picture track, preserving file order for ties.
+    pub fn primary_video(&self) -> Option<&Stream> {
+        let mut video = self.streams.iter().filter(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && ["attached_pic", "timed_thumbnails", "still_image"]
+                    .iter()
+                    .all(|flag| s.disposition.get(*flag).copied().unwrap_or(0) == 0)
+        });
+        video
+            .clone()
+            .find(|s| s.disposition.get("default") == Some(&1))
+            .or_else(|| video.next())
+    }
+}
+
+/// Coalesce picture intervals in presentation order even when B-frames arrive out of order.
+/// Matroska commonly rounds timestamps to milliseconds. Bridge only that rounding error.
+#[derive(Default)]
+struct VideoCoverage {
+    ranges: BTreeMap<i64, i64>,
+    packets: usize,
+}
+
+impl VideoCoverage {
+    fn record(&mut self, pts: f64, duration: f64) -> std::io::Result<()> {
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(std::io::Error::other("no video packet duration"));
+        }
+        let mut start = (pts * 1e6).round() as i64;
+        let mut end = ((pts + duration) * 1e6).round() as i64;
+        if let Some((&lo, &hi)) = self.ranges.range(..=start).next_back()
+            && hi.saturating_add(1000) >= start
+        {
+            start = lo;
+            end = end.max(hi);
+            self.ranges.remove(&lo);
+        }
+        while let Some((&lo, &hi)) = self.ranges.range(start..).next() {
+            if lo > end.saturating_add(1000) {
+                break;
+            }
+            self.ranges.remove(&lo);
+            end = end.max(hi);
+        }
+        self.ranges.insert(start, end);
+        if self.ranges.len() > 4096 {
+            return Err(std::io::Error::other(
+                "video timing is too fragmented to verify",
+            ));
+        }
+        self.packets += 1;
+        Ok(())
+    }
+
+    fn seconds(&self) -> Option<f64> {
+        let micros: f64 = self
+            .ranges
+            .iter()
+            .map(|(start, end)| end.saturating_sub(*start) as f64)
+            .sum();
+        (self.packets > 1 && micros > 0.0).then_some(micros / 1e6)
+    }
+}
+
+/// Measure the packet timeline of the chosen video track without decoding or retaining packets.
+/// ffprobe reads the already opened inode on Linux. Audio, attachments and copied duration tags
+/// cannot extend the measured picture. Overlapping presentation intervals count once.
+pub async fn primary_video_seconds(file: &std::fs::File, path: &Path) -> Result<f64, MediaError> {
+    let before = file
+        .metadata()
+        .map_err(|e| MediaError::Unreadable(e.to_string()))?;
+    #[cfg(target_os = "linux")]
+    let probed = probe_open(
+        file.try_clone()
+            .map_err(|e| MediaError::Unreadable(e.to_string()))?,
+    )
+    .await?;
+    #[cfg(not(target_os = "linux"))]
+    let probed = probe(path).await?;
+    let video = probed
+        .primary_video()
+        .ok_or_else(|| MediaError::Unreadable("no playable video stream".into()))?;
+    let index = video.index;
+    let nominal_seconds = video.avg_frame_rate.as_deref().and_then(|rate| {
+        let (n, d) = rate.split_once('/')?;
+        let seconds = d.parse::<f64>().ok()? / n.parse::<f64>().ok()?;
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+    });
+    #[cfg(target_os = "linux")]
+    let (input, stdin) = {
+        let _ = path;
+        (
+            Path::new("/proc/self/fd/0"),
+            Stdio::from(
+                file.try_clone()
+                    .map_err(|e| MediaError::Unreadable(e.to_string()))?,
+            ),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (input, stdin) = {
+        let _ = file;
+        (path, Stdio::null())
+    };
+    let mut args = words(&[
+        "-v",
+        "error",
+        "-select_streams",
+        &index.to_string(),
+        "-show_packets",
+        "-show_entries",
+        "packet=pts_time,duration_time:packet_side_data=",
+        "-of",
+        "compact=p=0:nk=0",
+    ]);
+    args.extend(input_args(input)?);
+    let limits = Limits {
+        time: Duration::from_secs(3600),
+        ..Limits::default()
+    };
+    let (status, span, errors, _) = run_reading(
+        Path::new(FFPROBE),
+        &args,
+        None,
+        limits,
+        stdin,
+        |out| async move {
+            let mut lines = BufReader::new(out).lines();
+            let mut coverage = VideoCoverage::default();
+            while let Some(line) = lines.next_line().await? {
+                if line.trim_matches('|').trim().is_empty() {
+                    continue;
+                }
+                let mut pts = None;
+                let mut duration = None;
+                for field in line.split('|') {
+                    if let Some(time) = field.strip_prefix("pts_time=") {
+                        pts = time.parse::<f64>().ok().filter(|n| n.is_finite());
+                    } else if let Some(time) = field.strip_prefix("duration_time=") {
+                        duration = time
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite() && *n > 0.0);
+                    }
+                }
+                let pts =
+                    pts.ok_or_else(|| std::io::Error::other("missing video packet timestamp"))?;
+                coverage.record(pts, duration.or(nominal_seconds).unwrap_or(0.0))?;
+            }
+            Ok::<_, std::io::Error>(coverage.seconds())
+        },
+    )
+    .await?;
+    if status != Some(0) || !errors.is_empty() {
+        return Err(MediaError::Unreadable(
+            "could not read the video packet timeline".into(),
+        ));
+    }
+    let stable = file
+        .metadata()
+        .and_then(|after| crate::placement::same_version(&before, &after))
+        .map_err(|e| MediaError::Unreadable(e.to_string()))?;
+    if !stable {
+        return Err(MediaError::Unreadable(
+            "file changed during video measurement".into(),
+        ));
+    }
+    span.map_err(|e| MediaError::Unreadable(e.to_string()))?
+        .ok_or_else(|| MediaError::Unreadable("no timed video sequence".into()))
+}
+
 /// Probes a file with ffprobe at [`FFPROBE`].
 pub async fn probe(path: &Path) -> Result<Probe, MediaError> {
     probe_with(Path::new(FFPROBE), path, Limits::default()).await
@@ -302,6 +502,27 @@ pub async fn probe(path: &Path) -> Result<Probe, MediaError> {
 
 /// Probes a file, an absolute path without `..` ([`input_args`]).
 pub async fn probe_with(ffprobe: &Path, path: &Path, limits: Limits) -> Result<Probe, MediaError> {
+    probe_input(ffprobe, path, limits, Stdio::null()).await
+}
+
+/// Probe an already opened regular file. The child reopens its own descriptor as a seekable file.
+#[cfg(target_os = "linux")]
+pub async fn probe_open(file: std::fs::File) -> Result<Probe, MediaError> {
+    probe_input(
+        Path::new(FFPROBE),
+        Path::new("/proc/self/fd/0"),
+        Limits::default(),
+        Stdio::from(file),
+    )
+    .await
+}
+
+async fn probe_input(
+    ffprobe: &Path,
+    path: &Path,
+    limits: Limits,
+    stdin: Stdio,
+) -> Result<Probe, MediaError> {
     let mut args = words(&[
         "-hide_banner",
         "-v",
@@ -312,7 +533,7 @@ pub async fn probe_with(ffprobe: &Path, path: &Path, limits: Limits) -> Result<P
         "-show_streams",
     ]);
     args.extend(input_args(path)?);
-    let out = run(ffprobe, &args, None, limits).await?;
+    let out = run_with_stdin(ffprobe, &args, None, limits, stdin).await?;
     if out.code != Some(0) {
         return Err(MediaError::Failed {
             program: ffprobe.display().to_string(),
@@ -555,6 +776,35 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(e, MediaError::Missing(_)), "{e}");
+    }
+
+    #[test]
+    fn video_coverage_counts_gaps_duplicates_and_reordered_frames_once() {
+        let mut coverage = VideoCoverage::default();
+        for pts in [0.08, 0.0, 0.04, 0.08, 0.96, 0.92] {
+            coverage.record(pts, 0.04).unwrap();
+        }
+        assert_eq!(coverage.seconds(), Some(0.2));
+        assert!(coverage.record(1.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn cover_art_is_never_primary_video() {
+        let mut probe: Probe = serde_json::from_value(serde_json::json!({
+            "format":{"format_name":"mov"},
+            "streams":[{"index":0,"codec_type":"video","disposition":{"default":1,"attached_pic":1}},
+                       {"index":1,"codec_type":"audio"}]
+        })).unwrap();
+        assert!(probe.primary_video().is_none());
+        for (index, default) in [(2, 0), (3, 1)] {
+            probe.streams.push(
+                serde_json::from_value(serde_json::json!({
+                    "index":index,"codec_type":"video","disposition":{"default":default}
+                }))
+                .unwrap(),
+            );
+        }
+        assert_eq!(probe.primary_video().unwrap().index, 3);
     }
 
     #[test]

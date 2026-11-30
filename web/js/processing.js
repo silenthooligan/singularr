@@ -188,7 +188,8 @@
       ['Identity check', id ? html`${IDENTITY[id.verdict] || fmt.cap(id.verdict)}${id.detail ? html` <span class="muted">${id.detail}</span>` : ''}` : ''],
       ['File', imp ? (file ? html`${stateMark('Imported', 'ok')} <code>${file.name || ''}</code>${file.size ? html` <span class="muted">${fmt.size(file.size)}</span>` : ''}` : stateMark('Awaiting import', 'proc')) : ''],
       ['Import mode', imp?.mode ? fmt.cap(imp.mode) : ''],
-      ['Quality profile', after ? html`${after.profile}${after.root ? html` <span class="muted">${after.root}</span>` : ''} ${afterMark(after)}` : ''],
+      ['Quality profile', after ? html`${after.profile} ${afterMark(after)}` : ''],
+      ['Suggested library root', after?.record?.suggested_root ? html`<code>${after.record.suggested_root}</code> <span class="muted">Move the title separately to use this folder.</span>` : ''],
       ['Placed', h.placed ? html`<code>${h.placed.path || ''}</code>` : ''],
       ['Kept in', h.kept?.folder ? html`<code>${h.kept.folder}</code>` : ''],
     ])}`;

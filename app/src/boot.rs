@@ -88,7 +88,12 @@ async fn serve_owner() -> Result<(), String> {
     init_logging();
     // /metrics: HTTP requests by route and status from the layer, the rest from the app.
     // The pair installs the recorder, so it comes before anything records a metric.
-    let (prometheus_layer, metric_handle) = axum_prometheus::PrometheusMetricLayer::pair();
+    let (prometheus_layer, metric_handle) = axum_prometheus::PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(axum_prometheus::EndpointLabel::MatchedPathWithFallbackFn(
+            |_| "unmatched".to_owned(),
+        ))
+        .with_default_metrics()
+        .build_pair();
     let config = Config::from_env().map_err(|e| e.to_string())?;
     // The whole configuration, with every secret replaced.
     println!("{config}");

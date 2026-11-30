@@ -271,6 +271,8 @@ impl ArrClient {
                 | ManagerAct::SearchSeries { .. }
                 | ManagerAct::Import { .. }
                 | ManagerAct::ImportFile { .. }
+                | ManagerAct::RescanMovie { .. }
+                | ManagerAct::RescanSeries { .. }
         )
         .then(|| serde_json::from_slice::<Value>(&res.body).ok())
         .flatten()
@@ -314,9 +316,13 @@ impl ArrClient {
             .await
     }
 
-    /// One movie's record as Radarr writes it. `None` for one it does not know: a 404.
-    async fn movie_record(&self, movie: i64) -> Result<Option<Value>, EngineError> {
-        let url = format!("{}/api/v3/movie/{movie}", self.base);
+    /// A single movie or series record. `None` for one it does not know: a 404.
+    async fn title_record(
+        &self,
+        resource: &'static str,
+        id: i64,
+    ) -> Result<Option<Value>, EngineError> {
+        let url = format!("{}/api/v3/{resource}/{id}", self.base);
         let res = self
             .out
             .send(OutRequest::get(&url).header("X-Api-Key", self.api_key.clone()))
@@ -329,7 +335,7 @@ impl ArrClient {
             .map(Some)
             .map_err(|e| EngineError::Decode {
                 engine: self.engine.id.clone(),
-                what: "movie",
+                what: resource,
                 message: e.to_string(),
             })
     }
@@ -1410,6 +1416,10 @@ pub fn calls(kind: ArrKind) -> Calls {
         .one_of("/name", &[MANUAL_IMPORT])
         .one_of("/importMode", &HANDBACK_MODES)
         .each("/files", 1, processed_file_rule(kind));
+    let rescan = match kind {
+        ArrKind::Radarr => search_command("RescanMovie", &["movieId"]).id("/movieId"),
+        ArrKind::Sonarr => search_command("RescanSeries", &["seriesId"]).id("/seriesId"),
+    };
     let calls = searches
         .into_iter()
         .fold(
@@ -1418,6 +1428,7 @@ pub fn calls(kind: ArrKind) -> Calls {
         )
         .act_with("import", Method::Post, COMMAND_PATH, import)
         .act_with(IMPORT_FILE, Method::Post, COMMAND_PATH, import_file)
+        .act_with(IMPORT_FILE, Method::Post, COMMAND_PATH, rescan)
         .act_query(
             "remove",
             Method::Delete,
@@ -1488,6 +1499,8 @@ fn import_file_body(kind: ArrKind, f: &ImportFile) -> Value {
 /// The name of the manager's command an act sends, for a search or an import.
 pub fn command_name(act: &ManagerAct) -> Option<&'static str> {
     match act {
+        ManagerAct::RescanMovie { .. } => Some("RescanMovie"),
+        ManagerAct::RescanSeries { .. } => Some("RescanSeries"),
         ManagerAct::SearchMovies { .. } => Some("MoviesSearch"),
         ManagerAct::SearchEpisodes { .. } => Some("EpisodeSearch"),
         ManagerAct::SearchSeason { .. } => Some("SeasonSearch"),
@@ -1503,6 +1516,12 @@ pub fn command_name(act: &ManagerAct) -> Option<&'static str> {
 fn act_call(kind: ArrKind, act: &ManagerAct) -> Option<(Method, String, Option<Value>)> {
     let command = |body: Value| Some((Method::Post, COMMAND_PATH.to_string(), Some(body)));
     match (act, kind) {
+        (ManagerAct::RescanMovie { movie }, ArrKind::Radarr) => {
+            command(json!({"name": "RescanMovie", "movieId": movie}))
+        }
+        (ManagerAct::RescanSeries { series }, ArrKind::Sonarr) => {
+            command(json!({"name": "RescanSeries", "seriesId": series}))
+        }
         (ManagerAct::Grab { guid, indexer_id }, _) => Some((
             Method::Post,
             RELEASE_PATH.to_string(),
@@ -2094,7 +2113,7 @@ impl LibraryEngine for Radarr {
     }
 
     async fn movie_record(&self, movie: i64) -> Result<Option<Value>, EngineError> {
-        self.client.movie_record(movie).await
+        self.client.title_record("movie", movie).await
     }
 }
 
@@ -2323,6 +2342,10 @@ impl LibraryEngine for Sonarr {
 
     async fn parse_record(&self, name: &str) -> Result<Option<Value>, EngineError> {
         self.0.parse_record(name).await.map(Some)
+    }
+
+    async fn title_record(&self, series: i64) -> Result<Option<Value>, EngineError> {
+        self.0.title_record("series", series).await
     }
 
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {

@@ -165,6 +165,7 @@ struct Planned {
     root: Option<Root>,
     source_path: String,
     source_size: i64,
+    planned_print: Option<String>,
     title_id: i64,
     season: Option<i32>,
     episode: Option<i32>,
@@ -201,6 +202,7 @@ struct FileRead {
     copy: catalog_store::CopyRow,
     name: String,
     facts: Facts,
+    planned_print: Option<String>,
     probe: Option<crate::core::media::Probe>,
     kind: Kind,
     /// The title's original language as the manager names it, and the manager's media info.
@@ -210,7 +212,12 @@ struct FileRead {
 
 /// One file of a title, read for its plans: the probe is the image's ffprobe over the read-only
 /// mount.
-async fn read_file(state: &AppState, title: &str, file: &str) -> AppResult<FileRead> {
+async fn read_file(
+    state: &AppState,
+    title: &str,
+    file: &str,
+    capture: bool,
+) -> AppResult<FileRead> {
     let (title_ref, held, path) = title_file(state, title.trim(), file.trim()).await?;
     let copy_id = held.copy_id.ok_or_else(|| {
         AppError::bad_request("The file is no manager's: folder libraries come later.")
@@ -265,6 +272,11 @@ async fn read_file(state: &AppState, title: &str, file: &str) -> AppResult<FileR
         kind: Some(kind),
         ..Facts::default()
     };
+    let planned_print = if capture {
+        runs::source_print(&path, copy.size_bytes).await.ok()
+    } else {
+        None
+    };
     let probe = match crate::core::media::probe(Path::new(&path)).await {
         Ok(p) => {
             runs::probe_facts(&p, &mut facts);
@@ -282,6 +294,7 @@ async fn read_file(state: &AppState, title: &str, file: &str) -> AppResult<FileR
         copy,
         name,
         facts,
+        planned_print,
         probe,
         kind,
         original,
@@ -346,15 +359,10 @@ async fn standing(
     let apply = store::last_apply(&state.pool, &flow.key)
         .await?
         .filter(|a| a.integration == service);
-    let applied_hash = match &apply {
-        Some(a) => store::flow_versions(&state.pool, &flow.key)
-            .await?
-            .into_iter()
-            .find(|v| v.version == a.version)
-            .map(|v| v.steps_hash),
-        None => None,
-    };
-    let applied = apply.is_some() && applied_hash.as_deref() == Some(flow.steps_hash().as_str());
+    let expected = singularr_core::flow::compile::description(&flow.key, &flow.steps_hash());
+    let applied = apply
+        .as_ref()
+        .is_some_and(|a| a.flow["description"].as_str() == Some(expected.as_str()));
     let served: Vec<String> = flow
         .served_roots(&installed.root_ids)
         .into_iter()
@@ -452,6 +460,10 @@ fn value_words(value: &str) -> String {
 }
 
 /// Why a flow does not take a file, in a few words, with the problem a start answers then.
+const CONNECT_WRITER: &str = "Connect the library placement worker and set SINGULARR_PLACEMENT_SOCKET before starting a conversion.";
+const CROSS_SEASON_FILE: &str =
+    "This file spans multiple seasons. Review its episode mapping in Sonarr.";
+
 type Misfit = (String, StatusCode, &'static str);
 
 /// A misfit a start refuses with 422.
@@ -494,11 +506,14 @@ fn misfit(plan: &Plan, manager: Option<&str>) -> Option<Misfit> {
 /// words: its version not recorded, the worker not holding its steps, no queue root for the file
 /// that the worker holds, the file not readable here.
 fn unready(
+    plan: &Plan,
     version: Option<i32>,
     standing: &Standing,
     probed: bool,
 ) -> Option<(&'static str, &'static str)> {
-    if version.is_none() {
+    if let Some(reason) = runs::placement_plan_issue(plan) {
+        Some(("flow_needs_update", reason))
+    } else if version.is_none() {
         Some(("not_recorded", NOT_RECORDED))
     } else if !standing.applied {
         Some(("not_applied", NEEDS_APPLY))
@@ -520,7 +535,7 @@ async fn planned(
     key: &str,
     chosen: &Chosen,
 ) -> AppResult<Planned> {
-    let read = read_file(state, title, file).await?;
+    let read = read_file(state, title, file, true).await?;
     let installed = installed(state).await?;
     let in_force = installed
         .flows
@@ -543,28 +558,22 @@ async fn planned(
     // is not handed to it.
     let mut episode_map: Option<Result<Vec<crate::engines::ManagerEpisode>, String>> = None;
     if manager_type.as_deref() == Some("sonarr")
-        && plan.output.to == singularr_core::flow::To::Manager
         && let Some(engine) = &manager_engine
     {
-        episode_map = Some(
-            match engine
-                .episodes(copy.engine_title_id, copy.season_number)
-                .await
-            {
-                Ok(all) => {
-                    let mut held: Vec<_> = all
-                        .into_iter()
-                        .filter(|e| e.file_id == Some(copy.engine_file_id))
-                        .collect();
-                    held.sort_by_key(|e| (e.season, e.number));
-                    Ok(held)
-                }
-                Err(e) => {
-                    tracing::warn!(path = %path, error = %e, "a file's episodes were not read from Sonarr");
-                    Err(e.to_string())
-                }
-            },
-        );
+        episode_map = Some(match engine.episodes(copy.engine_title_id, None).await {
+            Ok(all) => {
+                let mut held: Vec<_> = all
+                    .into_iter()
+                    .filter(|e| e.file_id == Some(copy.engine_file_id))
+                    .collect();
+                held.sort_by_key(|e| (e.season, e.number));
+                Ok(held)
+            }
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "a file's episodes were not read from Sonarr");
+                Err(e.to_string())
+            }
+        });
     }
     let mapped: &[crate::engines::ManagerEpisode] = match &episode_map {
         Some(Ok(held)) => held,
@@ -677,36 +686,45 @@ async fn planned(
         None
     };
     let conflict = (StatusCode::CONFLICT, "singularr.conflict");
-    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) =
-        if let Some(tag) = protected {
-            (
-                Some(super::processing::protected_words(tag)),
-                Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
-            )
-        } else if held_by.is_some() {
-            (
-                Some(OPEN_RUN.to_string()),
-                Some((StatusCode::CONFLICT, "singularr.already_staged")),
-            )
-        } else if let Some((words, status, code)) = manager_misfit {
-            (Some(words), Some((status, code)))
-        } else if let Some((_, words)) = unready(in_force.version, &standing, probed) {
-            (Some(words.to_string()), Some(conflict))
-        } else if naming_failed || episodes_unread {
-            (
-                Some(format!("Couldn't reach {manager_word}")),
-                Some(conflict),
-            )
-        } else if no_episodes {
-            (
-                Some(format!("No episodes in {manager_word}")),
-                Some(conflict),
-            )
-        } else if let Some((words, status, code)) = misfit(&plan, None) {
-            (Some(words), Some((status, code)))
-        } else {
-            (None, None)
-        };
+    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) = if let Some(tag) =
+        protected
+    {
+        (
+            Some(super::processing::protected_words(tag)),
+            Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
+        )
+    } else if held_by.is_some() {
+        (
+            Some(OPEN_RUN.to_string()),
+            Some((StatusCode::CONFLICT, "singularr.already_staged")),
+        )
+    } else if let Some((words, status, code)) = manager_misfit {
+        (Some(words), Some((status, code)))
+    } else if let Some((_, words)) = unready(&plan, in_force.version, &standing, probed) {
+        (Some(words.to_string()), Some(conflict))
+    } else if naming_failed || episodes_unread {
+        (
+            Some(format!("Couldn't reach {manager_word}")),
+            Some(conflict),
+        )
+    } else if no_episodes {
+        (
+            Some(format!("No episodes in {manager_word}")),
+            Some(conflict),
+        )
+    } else if mapped.iter().any(|e| Some(e.season) != season) {
+        (Some(CROSS_SEASON_FILE.into()), Some(conflict))
+    } else if !mapped.is_empty()
+        && !crate::processing::handback::consecutive_episodes(&episode_numbers)
+    {
+        (Some("This file contains nonconsecutive episodes. Its range filename would include other episodes.".into()), Some(conflict))
+    } else if let Some((words, status, code)) = misfit(&plan, None) {
+        (Some(words), Some((status, code)))
+    } else if state.engines.placement_socket.is_none() {
+        (Some(CONNECT_WRITER.into()), Some(conflict))
+    } else {
+        (None, None)
+    };
     let view = PlanView {
         service: service.to_string(),
         file: PlanFile {
@@ -763,6 +781,7 @@ async fn planned(
         root: standing.root,
         source_path: path.clone(),
         source_size: copy.size_bytes,
+        planned_print: read.planned_print,
         title_id: copy.title_id,
         season,
         episode: episode_numbers.first().copied(),
@@ -794,7 +813,7 @@ pub(super) async fn options(
             .unwrap_or_else(|| id.to_string())
     };
     let name = name_of(&service);
-    let read = read_file(state, title, file).await?;
+    let read = read_file(state, title, file, false).await?;
     let installed = installed(state).await?;
     if installed.flows.is_empty() {
         return Err(AppError::not_found(format!("{name} has no flows.")));
@@ -823,10 +842,12 @@ pub(super) async fn options(
         // run that would stop at staged is none: Tdarr's `enqueue` is the act that starts it.
         let blocked: Option<(&str, String)> = if held.is_some() {
             Some(("already_staged", OPEN_RUN.to_string()))
-        } else if let Some((code, words)) = unready(f.version, &at, probed) {
+        } else if let Some((code, words)) = unready(&plan, f.version, &at, probed) {
             Some((code, words.to_string()))
         } else if !enqueue {
             Some(("read_only", needs_access(&name)))
+        } else if state.engines.placement_socket.is_none() {
+            Some(("placement_worker", CONNECT_WRITER.into()))
         } else {
             None
         };
@@ -1077,9 +1098,6 @@ fn deps(state: &AppState) -> RunsDeps {
 
 /// Before creating work, check the external changes implied by the resolved output.
 fn handback_grants(caller: &Caller, plan: &Plan, manager: Option<&Value>) -> AppResult<()> {
-    if plan.output.to != singularr_core::flow::To::Manager {
-        return Ok(());
-    }
     let manager = manager.ok_or_else(|| AppError::bad_request("The plan has no manager."))?;
     let id = manager["integration"]
         .as_str()
@@ -1145,6 +1163,22 @@ pub(super) async fn start(
         crate::processing::controller_acts::ENQUEUE,
     ))?;
     handback_grants(caller, plan, p.manager.as_ref())?;
+    #[cfg(target_os = "linux")]
+    if let Some(socket) = state.engines.placement_socket.clone() {
+        let ready = tokio::task::spawn_blocking(move || {
+            singularr_platform::placement::socket::ping(&socket)
+        })
+        .await;
+        if !matches!(ready, Ok(Ok(()))) {
+            return Ok(problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "singularr.unavailable",
+                "Placement worker offline",
+                "Start the library placement worker and check its shared socket before running this conversion.",
+            ));
+        }
+    }
+
     let actor = caller.actor();
     let chosen_value = serde_json::to_value(&chosen).unwrap_or(Value::Null);
     let started = runs::start(
@@ -1161,6 +1195,7 @@ pub(super) async fn start(
             chosen: &chosen_value,
             source_path: &p.source_path,
             source_size: p.source_size,
+            planned_print: p.planned_print.as_deref(),
             root,
             title_id: Some(p.title_id),
             season: p.season,
@@ -1172,6 +1207,12 @@ pub(super) async fn start(
     )
     .await?;
     match started {
+        Started::SourceChanged => Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Source changed or unreadable",
+            "Refresh the library file and review a new plan.",
+        )),
         Started::Queued(run) => Ok((
             StatusCode::CREATED,
             Json(json!({"run": ControllerRunView::of(&run), "plan": p.view})),
