@@ -399,6 +399,11 @@ async fn native_poster_uses_current_typed_holdings_and_preserves_existing_artwor
     let shows = get_ok(&app(), &patch("show")).await;
     assert_eq!(table_rows(&movies)[0]["poster"], uri);
     assert_eq!(table_rows(&shows)[0]["poster"], show_uri);
+    for (kind, expected) in [("movie", uri), ("show", show_uri)] {
+        let page = get_ok(&app(), &format!("/api/v1/titles?kind={kind}")).await;
+        assert!(page["items"][0]["poster_url"].is_null());
+        assert_eq!(page["items"][0]["resolved_poster_url"], expected);
+    }
     let cache = format!("{}&language=fr-FR", title_path(TitleKind::Show, 42));
     singularr::metadata::store::put(
         pool,
@@ -418,7 +423,28 @@ async fn native_poster_uses_current_typed_holdings_and_preserves_existing_artwor
         table_rows(&get_ok(&refreshed, &patch("show")).await)[0]["poster"],
         "/provider.jpg"
     );
+    let catalog = get_ok(&refreshed, "/api/v1/titles?kind=movie").await;
+    assert_eq!(
+        catalog["items"][0]["poster_url"],
+        catalog["items"][0]["resolved_poster_url"]
+    );
+    let catalog = get_ok(&refreshed, "/api/v1/titles?kind=show").await;
+    assert!(catalog["items"][0]["poster_url"].is_null());
+    assert_eq!(
+        catalog["items"][0]["resolved_poster_url"],
+        "https://image.tmdb.org/t/p/w342/provider.jpg"
+    );
     listing(pool, "plex", &[show], true).await;
+    sqlx::query("UPDATE titles SET poster_url=NULL WHERE kind='movie'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let disconnected = get_ok(&refreshed, "/api/v1/titles?kind=movie").await;
+    assert!(
+        disconnected["items"][0]
+            .get("resolved_poster_url")
+            .is_none()
+    );
     let calls = recorded.calls_sent().len();
     let res = app().oneshot(owner(uri)).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
