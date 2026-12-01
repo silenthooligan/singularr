@@ -370,6 +370,7 @@
           modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
           availability: !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
         }));
+        list.replaceChildren();
         MQ.table(list, {
           id: 'indexers-' + id, rows, toolbar: rows.length > 5, sticky: false, pageSize: 0,
           sort: { key: 'name', dir: 'asc' }, searchPlaceholder: 'Filter indexers',

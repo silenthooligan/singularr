@@ -89,6 +89,7 @@ def check(browser, base, width):
     region = page.get_by_role("region", name="Prowlarr indexers")
     expect(region.get_by_text("Movie source", exact=True)).to_be_visible()
     expect(region.get_by_text("Season and episode search")).to_be_visible()
+    expect(region.get_by_text("Checking indexers…")).to_have_count(0)
     expect(region.get_by_text("Paused until", exact=False)).to_be_visible()
     assert region.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     search_indexers = region.get_by_role("searchbox")
