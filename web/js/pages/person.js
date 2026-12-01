@@ -22,8 +22,11 @@
     const m = new Map();
     (list || []).forEach((c, i) => {
       if (!c || !c.id) return;
-      const x = m.get(c.id);
-      if (x) { if (c[field] && !x.parts.includes(c[field])) x.parts.push(c[field]); } else m.set(c.id, { ...c, rank: i, parts: c[field] ? [c[field]] : [] });
+      if (!m.has(c.id)) m.set(c.id, { ...c, rank: i, parts: [] });
+      const { parts } = m.get(c.id);
+      // Older records have only the display label. New records preserve each provider job verbatim.
+      const values = field === 'role' ? [c.role] : (c.jobs?.length ? c.jobs : (c.job || '').split(', '));
+      for (const value of values) if (value && !parts.includes(value)) parts.push(value);
     });
     return [...m.values()];
   };
@@ -74,12 +77,24 @@
       empty: { title: 'No credits', icon: 'person' },
     });
     const paintKind = () => {
-      const byKind = list.filter(c => kindNow() === 'all' || c.kind === kindNow());
-      $('[data-kindseg]', host)?.replaceChildren(MQ.seg([{ id: 'all', label: 'All', count: list.length }, { id: 'movie', label: 'Movies', count: list.filter(c => c.kind === 'movie').length }, { id: 'show', label: 'Shows', count: list.filter(c => c.kind === 'show').length }], kindNow(), v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Type'));
+      const matching = table.matching(list);
+      const byLibrary = libNow() === 'all' ? matching : matching.filter(LIB[libNow()]);
+      const byKind = matching.filter(c => kindNow() === 'all' || c.kind === kindNow());
+      $('[data-kindseg]', host)?.replaceChildren(MQ.seg([{ id: 'all', label: 'All', count: byLibrary.length }, { id: 'movie', label: 'Movies', count: byLibrary.filter(c => c.kind === 'movie').length }, { id: 'show', label: 'Shows', count: byLibrary.filter(c => c.kind === 'show').length }], kindNow(), v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Type'));
       $('[data-libseg]', host)?.replaceChildren(MQ.seg([{ id: 'all', label: 'All' }, { id: 'in', label: 'In the library', count: byKind.filter(inLibrary).length }, { id: 'out', label: 'Not in the library', count: byKind.filter(c => !inLibrary(c)).length }], libNow(), v => MQ.hash.set({ lib: v === 'all' ? null : v }), 'Library'));
     };
-    let last = kindNow() + libNow();
-    const onHash = () => { if (kindNow() + libNow() !== last) { last = kindNow() + libNow(); table.update(ofKind()); paintKind(); } };
+    let scope = kindNow() + libNow();
+    const criteria = () => JSON.stringify([MQ.hash.get(set + '.q'), MQ.hash.get(set + '.f.job')]);
+    let lastCriteria = criteria();
+    const onHash = () => {
+      const nextScope = kindNow() + libNow();
+      const nextCriteria = criteria();
+      if (scope === nextScope && lastCriteria === nextCriteria) return;
+      if (scope !== nextScope) table.update(ofKind());
+      scope = nextScope;
+      lastCriteria = nextCriteria;
+      paintKind();
+    };
     addEventListener('mq:hash', onHash);
     paintKind();
     return () => removeEventListener('mq:hash', onHash);
@@ -100,7 +115,9 @@
       const all = new Map([...sets.cast, ...sets.crew].map(c => [c.id, c]));
       const have = [...all.values()].filter(inLibrary).length;
       const missing = [...all.values()].filter(askable);
-      const first = sets.cast.length >= sets.crew.length || p.knownFor === 'Acting' ? 'cast' : 'crew';
+      const requested = MQ.hash.get('tab');
+      const first = p.knownFor ? (p.knownFor === 'Acting' ? 'cast' : 'crew')
+        : (sets.cast.length >= sets.crew.length ? 'cast' : 'crew');
       const bio = (p.biography || '').trim();
       const life = p.born ? `${fmt.year(p.born)}${p.died ? ' to ' + fmt.year(p.died) : ''}` : '';
 
@@ -133,8 +150,8 @@
 
       const host = $('#credits', root);
       const tabs = [
-        sets.cast.length ? { id: 'cast', label: 'Cast', count: sets.cast.length } : null,
-        sets.crew.length ? { id: 'crew', label: 'Crew', count: sets.crew.length } : null,
+        sets.cast.length || requested === 'cast' ? { id: 'cast', label: 'Cast', count: sets.cast.length } : null,
+        sets.crew.length || requested === 'crew' ? { id: 'crew', label: 'Crew', count: sets.crew.length } : null,
       ].filter(Boolean).sort((a, b) => (a.id === first ? -1 : b.id === first ? 1 : 0));
       let stop = null;
       const show = set => { stop?.(); host.innerHTML = ''; stop = credits(host, set, sets[set]); };

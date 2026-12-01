@@ -577,6 +577,7 @@ pub fn card(v: &Value, default: Option<TitleKind>) -> Option<Card> {
         state: None,
         role: None,
         job: None,
+        jobs: Vec::new(),
     })
 }
 
@@ -1133,42 +1134,41 @@ pub fn season_record(tmdb: i64, number: i32, raw: &Value) -> Option<SeasonRecord
 /// A person's credit cards, once per title: the most popular first, then the newest (the page
 /// sorts by year or title itself; "popular" is the order given).
 fn credit_cards(list: &[Value], extra: &str) -> Vec<Card> {
-    let mut out: Vec<Card> = Vec::new();
-    let mut popularity: Vec<f64> = Vec::new();
+    let mut by_title = HashMap::new();
+    let mut ranked: Vec<(f64, Card, Vec<String>)> = Vec::new();
     for v in list {
-        let Some(mut c) = card(v, None) else {
+        let Some(c) = card(v, None) else {
             continue;
         };
-        let what = text(v, extra);
         let pop = v.get("popularity").and_then(Value::as_f64).unwrap_or(0.0);
-        if let Some(at) = out.iter().position(|o| o.id == c.id) {
-            popularity[at] = popularity[at].max(pop);
-            let existing = &mut out[at];
-            // One card per title; a second role or job joins the first.
-            let slot = if extra == "character" {
-                &mut existing.role
-            } else {
-                &mut existing.job
-            };
-            if let (Some(w), Some(have)) = (what, slot.as_mut())
-                && !have.split(", ").any(|x| x == w)
-            {
-                have.push_str(", ");
-                have.push_str(&w);
-            }
-            continue;
+        let index = *by_title.entry(c.id.clone()).or_insert_with(|| {
+            ranked.push((pop, c, Vec::new()));
+            ranked.len() - 1
+        });
+        let (popularity, _, parts) = &mut ranked[index];
+        *popularity = popularity.max(pop);
+        if let Some(credit) = text(v, extra)
+            && !parts.contains(&credit)
+        {
+            parts.push(credit);
         }
-        if extra == "character" {
-            c.role = what;
-        } else {
-            c.job = what;
-        }
-        out.push(c);
-        popularity.push(pop);
     }
-    let mut ranked: Vec<(f64, Card)> = popularity.into_iter().zip(out).collect();
-    ranked.sort_by(|(pa, a), (pb, b)| pb.total_cmp(pa).then_with(|| b.year.cmp(&a.year)));
-    ranked.into_iter().map(|(_, c)| c).collect()
+    ranked.sort_by(|(pa, a, _), (pb, b, _)| pb.total_cmp(pa).then_with(|| b.year.cmp(&a.year)));
+    ranked
+        .into_iter()
+        .map(|(_, mut c, parts)| {
+            if !parts.is_empty() {
+                let label = Some(parts.join(", "));
+                if extra == "character" {
+                    c.role = label;
+                } else {
+                    c.job = label;
+                    c.jobs = parts;
+                }
+            }
+            c
+        })
+        .collect()
 }
 
 pub fn person_record(raw: &Value) -> PersonRecord {
@@ -1466,6 +1466,28 @@ mod tests {
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(json["knownFor"], "Acting");
         assert_eq!(json["credits"]["cast"][0]["role"], "Neo");
+    }
+
+    #[test]
+    fn crew_cards_keep_each_exact_job_even_after_a_blank_first_credit() {
+        let raw = serde_json::json!({"combined_credits": {"crew": [
+            {"media_type":"movie","id":650,"title":"Boyz n the Hood"},
+            {"media_type":"movie","id":650,"title":"Boyz n the Hood","job":"Director"},
+            {"media_type":"movie","id":650,"title":"Boyz n the Hood","job":"Writer","popularity":9},
+            {"media_type":"movie","id":650,"title":"Boyz n the Hood","job":"Director"},
+            {"media_type":"tv","id":650,"name":"On Set","job":"Director of Photography","popularity":4},
+            {"media_type":"tv","id":650,"name":"On Set","job":"Assistant, Camera"}
+        ]}});
+        let credits = person_record(&raw).credits.crew;
+        assert_eq!(credits.len(), 2);
+        assert_eq!(credits[0].id, "movie-650");
+        assert_eq!(credits[0].jobs, ["Director", "Writer"]);
+        assert_eq!(credits[0].job.as_deref(), Some("Director, Writer"));
+        assert_eq!(credits[1].id, "show-650");
+        assert_eq!(
+            credits[1].jobs,
+            ["Director of Photography", "Assistant, Camera"]
+        );
     }
 
     #[test]

@@ -183,16 +183,16 @@
     const textOf = cfg.search || (r => cols.filter(c => !c.type || c.type === 'text').map(c => { const v = val(c, r); return Array.isArray(v) ? v.join(' ') : v ?? ''; }).join(' '));
 
     /* The rows a view and the words leave, before the facets: the Filter panel counts over them. */
-    function base(s) {
+    function base(s, candidates = rows) {
       const words = s.q.toLowerCase().split(/\s+/).filter(Boolean);
       const view = views.find(v => v.id === s.view);
-      return rows.filter(r => {
+      return candidates.filter(r => {
         if (view?.filter && !view.filter(r)) return false;
         if (words.length) { const t = textOf(r).toLowerCase(); if (!words.every(w => (cfg.terms?.has(w) ? atStart(t, w) : t.includes(w)))) return false; }
         return true;
       });
     }
-    const filtered = s => base(s).filter(r => passes(facets, s.f, r));
+    const filtered = (s, candidates) => base(s, candidates).filter(r => passes(facets, s.f, r));
 
     function cancelSelectionRequest() {
       selectionRequest?.abort();
@@ -514,6 +514,8 @@
     };
     const ctl = {
       el, state: st, visible: () => shown, selected: () => rows.filter(r => selected.has(rowId(r))), mode: () => mode, setMode(m) { if (cfg.grid && modeIn(m)) { mode = m; keep('mode', m); set({ mode: m }); } },
+      /** Apply this table's search and facets to rows before a page's own switches narrow them. */
+      matching(candidates) { return filtered(st(), candidates); },
       update(next) { rows = next; selected.clear(); draw(); },
       /** Redraws the live cells of one row in place; the rest of the table is not touched. */
       patch(r) {
@@ -539,7 +541,7 @@
     /* A table follows the address while it is on the page. core.js raises mq:hash for every change of the address
        (a hashchange too), so this is its one listener, and a table that has left the page stops listening: pages
        build new tables on every tab and kind, and the old ones must not keep drawing. */
-    let onPage = false;
+    let onPage = el.isConnected;
     const follow = () => {
       if (el.isConnected) onPage = true;
       else if (onPage) { removeEventListener('mq:hash', follow); return; }
