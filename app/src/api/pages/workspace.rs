@@ -61,6 +61,7 @@ pub fn sections(
                 .as_deref()
                 .and_then(|m| totals.iter().find(|t| t.library_id == m));
             let mut lib = WorkspaceLibrary {
+                owner_defined: false,
                 id: l.id.clone(),
                 kind: kind.to_string(),
                 name: l.name.clone(),
@@ -293,6 +294,27 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
             let mut items = sections(&libraries, &totals, music);
             for item in &mut items {
                 item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
+            }
+            for record in crate::catalog::defined::active(pool).await? {
+                let d = record.definition;
+                let c = d.choices;
+                items.push(WorkspaceLibrary {
+                    owner_defined: true,
+                    sidebar_hidden: !c.visible,
+                    id: record.id,
+                    kind: d.kind,
+                    name: c.display_name.unwrap_or_default(),
+                    plex_key: None,
+                    manager: c.manager,
+                    locations: vec![],
+                    titles: Some(0),
+                    have: Some(0),
+                    size: Some(0),
+                    episodes: None,
+                    albums: None,
+                    artists: None,
+                    tracks: None,
+                });
             }
             items
         },

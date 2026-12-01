@@ -77,7 +77,11 @@ episodes and their availability. Your request history shows the exact episode yo
   background. Scores and links to their publishers travel with each movie. The full observations
   are available in its details. In Settings → Libraries, configure a discovered Plex movie
   or show section to choose its workspace name, sidebar visibility, management mode and default
-  quality profile. Singularr remembers those choices across discovery runs.
+  quality profile. Singularr remembers those choices across discovery runs. **Add library** creates
+  an independent movie or show library. Choose its management mode and optional ordered folders
+  inside the configured movie or show mount. Storage observations identify the workspace. The
+  placement worker must verify a destination before import. Archiving retains the definition
+  and its revisions. You can read one with `GET /api/v1/libraries/{id}?revision=1`.
 - **Activity:** the download queue with each item's stage and the reason an item is stuck; the
   managers' history; the wanted list (missing titles and titles below the profile's cutoff).
 - **Search and grab:** interactive search through Radarr and Sonarr. Each release shows Singularr's

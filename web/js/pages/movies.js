@@ -30,7 +30,8 @@
       const data = MQ.live ? { columns: [], rows: [] } : await MQ.data('library-movies.json');
       const libs = (ws.libraries || []).filter(l => l.kind === 'movie');
       /* One library of several: ?library=<id>; a row names its library by id or by name. */
-      const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
+      const selectedLibrary = MQ.param('library');
+      const lib = selectedLibrary ? libs.find(l => l.id === selectedLibrary) : libs.length === 1 && !libs[0].ownerDefined ? libs[0] : null;
       const all = MQ.rows(data);
       for (const row of all) row.sortKey = Object.hasOwn(row, 'titleRank') ? row.titleRank : sortTitle(row.title);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */

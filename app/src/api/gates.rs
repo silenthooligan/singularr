@@ -248,6 +248,32 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of("post", "/guides/check", LIBRARY, Does::Change("jobs")),
     // Settings.
+    gate_of("post", "/libraries", LIBRARY, Does::Change("configuration")),
+    gate_of(
+        "get",
+        "/libraries/folders",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of(
+        "get",
+        "/libraries/options",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of("get", "/libraries/{id}", LIBRARY, Does::Read),
+    gate_of(
+        "patch",
+        "/libraries/{id}",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of(
+        "delete",
+        "/libraries/{id}",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
     gate_of("get", "/libraries/{id}/configuration", LIBRARY, Does::Read),
     gate_of(
         "patch",

@@ -16,6 +16,7 @@ pub mod compress;
 pub mod config;
 #[cfg(feature = "ssr")]
 pub mod connection;
+mod defined_libraries;
 #[cfg(feature = "ssr")]
 pub mod episode_requests;
 #[cfg(feature = "ssr")]

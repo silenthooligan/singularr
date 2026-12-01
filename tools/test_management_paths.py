@@ -175,6 +175,97 @@ def library_editor(browser, base, width):
     page.close()
 
 
+def exercise_defined_library(page, base, retry=False):
+    page.goto(base + "/settings#tab=libraries")
+    page.get_by_role("button", name="Add library", exact=True).click()
+    form = page.locator("#library-configuration")
+    kind = form.get_by_label("Media type")
+    kind.select_option("show")
+    expect(form.get_by_role("status")).to_contain_text("No show mount")
+    kind.select_option("movie")
+    form.get_by_label("Display name").fill("Fixture collection")
+    form.get_by_label("Management", exact=True).select_option("catalog")
+    form.get_by_label("Subfolder", exact=True).select_option("Family")
+    form.get_by_role("button", name="Use this folder").click()
+    expect(form.locator("[data-destinations] li")).to_have_count(1)
+    form.get_by_role("button", name="Up one folder").click()
+    expect(form.locator("[data-current]")).to_have_text("/media/fixture")
+    form.get_by_role("button", name="Use this folder").click()
+    form.get_by_role("button", name="Move /media/fixture earlier", exact=True).click()
+    expect(form.locator("[data-destinations] li code").first).to_have_text("/media/fixture")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.get_by_role("button", name="Create library", exact=True).click()
+    if retry:
+        expect(form.get_by_role("alert")).to_contain_text("Retry")
+        page.get_by_role("button", name="Create library", exact=True).click()
+    edit = page.get_by_role("button", name="Edit configuration", exact=True)
+    expect(edit).to_be_visible()
+    edit.click()
+    expect(form.get_by_label("Display name")).to_have_value("Fixture collection")
+    expect(form.locator("[data-destinations] li")).to_have_count(2)
+    form.get_by_label("Display name").fill("Family archive fixture")
+    page.get_by_role("button", name="Save library", exact=True).click()
+    expect(page.get_by_role("heading", name="Family archive fixture", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Archive library", exact=True).click()
+    dialog = page.get_by_role("dialog", name="Archive Family archive fixture?")
+    if not dialog.count():
+        dialog = page.locator("[role=dialog]").filter(has=page.locator("[data-confirm-archive]"))
+    expect(dialog).to_contain_text("Its media files and Plex sections stay in place")
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(edit).to_be_visible()
+    page.get_by_role("button", name="Archive library", exact=True).click()
+    page.locator("[data-confirm-archive]").click()
+    expect(page.get_by_role("button", name="Add library", exact=True)).to_be_visible()
+    expect(page.locator("[data-libs]")).not_to_contain_text("Family archive fixture")
+
+
+def library_creation(browser, base, width):
+    from urllib.parse import parse_qs
+    page = browser.new_page(viewport={"width": width, "height": 850})
+    errors, keys = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    record = None
+    def api(route):
+        nonlocal record
+        req = route.request
+        url = urlsplit(req.url)
+        name = url.path.removeprefix("/api/v1/")
+        section = []
+        if record and not record["archived"]:
+            d = record["definition"]
+            c = d["choices"]
+            section = [dict(id="lib-fixture",name=c["displayName"],kind=d["kind"],ownerDefined=True,
+                            canConfigure=True,configured=True,management=c["mode"],roots=[],locations=[])]
+        if name == "libraries" and req.method == "POST":
+            keys.append(req.headers["idempotency-key"])
+            if not record:
+                record = dict(id="lib-fixture",revision=1,archived=False,definition=req.post_data_json)
+                return route.fulfill(status=503,json={"detail":"Retry the creation request."})
+            assert keys[0]==keys[1] and req.post_data_json==record["definition"]
+            return route.fulfill(json=record)
+        if name == "libraries/lib-fixture":
+            if req.method == "PATCH":
+                assert req.post_data_json["revision"] == record["revision"]
+                record["revision"] += 1; record["definition"] = req.post_data_json["definition"]
+            if req.method == "DELETE":
+                assert parse_qs(url.query)["revision"] == [str(record["revision"])]
+                record["archived"] = True
+                return route.fulfill(status=204)
+            return route.fulfill(json=record)
+        if name == "libraries/folders":
+            q=parse_qs(url.query); movie=q["kind"]==["movie"]; relative=q.get("relative",[""])[0]
+            return route.fulfill(json=dict(root="/media/fixture" if movie else None,relative=relative,visible=movie,
+                workspaceWritable=False,availableBytes=1024,children=["Family"] if movie and not relative else [],more=False))
+        options=dict(managers=[],nativeProfiles=["film"])
+        data = {"libraries":{"libraries":section,"canCreate":True},"libraries/options":{"movie":options,"show":options},
+            "whoami":{"kind":"owner"},"workspace":{"name":"Test","libraries":section},
+            "settings":{"sections":[{"id":"libraries","label":"Libraries","groups":[],"panels":["libraries"]}]}}
+        route.fulfill(json=data.get(name,{}))
+    page.route("**/api/v1/**",api)
+    exercise_defined_library(page,base,retry=True)
+    assert record["archived"] and len(keys)==2 and not errors,errors
+    page.close()
+
 def onboarding(browser, base, width):
     sections = [
         {"id":"general", "label":"General", "groups":[]},
@@ -431,6 +522,7 @@ def run(browser):
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             for width in (390, 1440):
+                library_creation(browser, f"http://127.0.0.1:{server.server_port}", width)
                 library_editor(browser, f"http://127.0.0.1:{server.server_port}", width)
                 onboarding(browser, f"http://127.0.0.1:{server.server_port}", width)
                 for locked in (False, True):
