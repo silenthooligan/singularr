@@ -1,0 +1,154 @@
+//! The indexed route reads only its projection. Fixtures deliberately have no catalog backing.
+use super::{Journal, Recorded, StatusCode, TestDb, call, get_ok, routes, state_on, table_rows};
+use serde_json::{Value, json};
+
+const BROWSE: &str = "/api/v1/library/movies/browse";
+
+#[tokio::test]
+async fn movie_browse_pages_filters_counts_and_selection() {
+    let Some(db) = TestDb::new("movie_browse_queries").await else {
+        return;
+    };
+    let pool = &db.pool;
+    let app = routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    assert_eq!(get_ok(&app, BROWSE).await["ready"], false);
+    sqlx::query("INSERT INTO libraries(id,name) VALUES ('archive','Film Archive')")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (id, sort, item, facets, text) in [
+        (
+            1,
+            Some(1u8),
+            json!({"title":"The Echo","id":"movie-1","state":"available","files":1,"size":10,"nativeLibraries":["archive"],"library":"Road","editions":["Theatrical"],"cutoffMet":false,"added":chrono::Utc::now(),"ratingSources":[{"source":"imdb","scale":10,"score":8.1}]}),
+            json!({"library":["archive"],"genre":["Drama"],"video":["HEVC"],"imdb":["8.1"]}),
+            "the echo drama hevc x265",
+        ),
+        (
+            2,
+            Some(1u8),
+            json!({"title":"An Echo","id":"movie-2","state":"missing","files":0,"size":0,"nativeLibraries":[],"library":"Film Archive","editions":[],"monitored":false}),
+            json!({"library":["Film Archive"],"genre":["Drama","Comedy"]}),
+            "an echo drama comedy",
+        ),
+        (
+            3,
+            Some(2u8),
+            json!({"title":"Adventure","id":null,"state":"inPlex","files":null,"nativeLibraries":["road"],"library":"Film Archive","editions":[]}),
+            json!({"library":["road"],"genre":["Action"]}),
+            "adventure action",
+        ),
+        (
+            4,
+            None,
+            json!({"title":"!!!","id":"movie-4","state":"available","files":2,"size":42,"nativeLibraries":["archive","road"],"editions":["Cut","Final"],"ratingSources":[{"source":"rtCritics","scale":100,"score":86}]}),
+            json!({"library":["archive","road"],"genre":["Comedy"],"video":["HEVC","H.264"],"rt":["86"],"_terms":["dv"]}),
+            "!!! hevc h.264 x264 dv",
+        ),
+    ] {
+        sqlx::query("INSERT INTO movie_browse_titles(title_id,sort_title,sort_key,item,facets,search_text) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(i64::from(id)).bind(if id==1 { "b" } else { "a" }).bind(sort.map(|n| vec![n]))
+            .bind(item).bind(facets).bind(text).execute(pool).await.unwrap();
+    }
+    sqlx::query("UPDATE movie_browse_state SET ready=true,generation=1")
+        .execute(pool)
+        .await
+        .unwrap();
+    let query = |s: &str| format!("{BROWSE}?{s}");
+    let rows = |v: &Value| -> Vec<String> {
+        table_rows(v)
+            .iter()
+            .map(|r| r["selectionId"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let first = get_ok(&app, &query("size=1")).await;
+    assert_eq!(first["total"], 4);
+    assert_eq!(first["libraryBytes"], 52);
+    assert_eq!(
+        first["views"],
+        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"unmonitored":1,"editions":1})
+    );
+    assert_eq!(rows(&first), ["movie-2"]);
+    assert!(first.get("ids").is_none());
+    let second = get_ok(&app, &query("size=1&page=2&select=ids")).await;
+    assert_eq!(rows(&second), ["movie-1"]);
+    assert_eq!(
+        second["ids"],
+        json!(["movie-2", "movie-1", "local-movie-3", "movie-4"])
+    );
+    let last = get_ok(&app, &query("size=1&page=9223372036854775807")).await;
+    assert_eq!(rows(&last), ["movie-4"]);
+    assert_eq!(
+        rows(&get_ok(&app, &query("sort=title&dir=desc")).await),
+        ["local-movie-3", "movie-2", "movie-1", "movie-4"]
+    );
+    assert_eq!(
+        rows(&get_ok(&app, &query("sort=size&dir=desc")).await),
+        ["movie-4", "movie-1", "movie-2", "local-movie-3"]
+    );
+    let scoped = get_ok(&app, &query("library=archive&view=missing")).await;
+    assert_eq!(rows(&scoped), ["movie-2"]);
+    assert_eq!(scoped["libraryTotal"], 3);
+    assert_eq!(scoped["sources"], json!(["rtCritics", "imdb"]));
+    assert_eq!(scoped["facets"]["genre"], json!({"Comedy":1,"Drama":1}));
+    assert_eq!(rows(&get_ok(&app, &query("q=DV")).await), ["movie-4"]);
+    assert_eq!(
+        rows(&get_ok(&app, &query("q=x265%20echo")).await),
+        ["movie-1"]
+    );
+    let local = get_ok(&app, &query("q=dvent")).await;
+    assert_eq!(rows(&local), ["local-movie-3"]);
+    assert!(table_rows(&local)[0]["id"].is_null());
+    assert_eq!(get_ok(&app, &query("q=%25")).await["total"], 0);
+    let filtered = get_ok(
+        &app,
+        &query(concat!(
+            "filters=%7B%22genre%22%3A%5B%22Drama%22%5D%2C%22video%22%3A%5B%22HEVC%22%5D%7D",
+            "&select=ids"
+        )),
+    )
+    .await;
+    assert_eq!(filtered["ids"], json!(["movie-1"]));
+    // Genre counts consider the selected codec; codec counts consider the selected genre.
+    assert_eq!(filtered["facets"]["genre"], json!({"Comedy":1,"Drama":1}));
+    assert_eq!(filtered["facets"]["video"], json!({"HEVC":1}));
+    let rating = get_ok(
+        &app,
+        &query("filters=%7B%22imdb%22%3A%5B%22min%3D8%22%2C%22max%3D9%22%5D%7D"),
+    )
+    .await;
+    assert_eq!(rows(&rating), ["movie-1"]);
+    for invalid in [
+        "size=0",
+        "page=0",
+        "sort=unknown",
+        "view=unknown",
+        "select=all",
+        "filters=bad",
+        "filters=%7B%22rt%22%3A%5B%22max%3D101%22%5D%7D",
+    ] {
+        let (status, _, _) = call(
+            &app,
+            "GET",
+            &query(invalid),
+            &[("x-auth-request-email", "owner@example.com")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    let cached = get_ok(&app, BROWSE).await;
+    assert_eq!(cached["total"], 4);
+    sqlx::query("DELETE FROM movie_browse_titles WHERE title_id=4")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE movie_browse_state SET generation=2")
+        .execute(pool)
+        .await
+        .unwrap();
+    let changed = get_ok(&app, BROWSE).await;
+    assert_eq!(changed["total"], 3);
+    assert_eq!(changed["sources"], json!(["imdb"]));
+    db.drop_db().await;
+}

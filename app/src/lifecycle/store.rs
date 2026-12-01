@@ -268,6 +268,13 @@ pub struct TitleStage {
 /// The titles that have a download in motion or stuck. A usenet download that failed is
 /// neither downloading nor importing.
 pub async fn title_stages(pool: &PgPool) -> Result<Vec<TitleStage>, sqlx::Error> {
+    title_stages_for(pool, None).await
+}
+
+pub async fn title_stages_for(
+    pool: &PgPool,
+    ids: Option<&[i64]>,
+) -> Result<Vec<TitleStage>, sqlx::Error> {
     sqlx::query_as::<_, TitleStage>(concat!(
         "SELECT title_id,
                 bool_or(stuck) AS stuck,
@@ -279,10 +286,12 @@ pub async fn title_stages(pool: &PgPool) -> Result<Vec<TitleStage>, sqlx::Error>
         complete!(),
         " AS done
                FROM downloads d
-               WHERE d.absent_since IS NULL AND d.title_id IS NOT NULL) m
+               WHERE d.absent_since IS NULL AND d.title_id IS NOT NULL
+                 AND ($1::bigint[] IS NULL OR d.title_id = ANY($1))) m
          WHERE stuck OR moving OR queue_state IS NOT NULL
          GROUP BY title_id ORDER BY title_id",
     ))
+    .bind(ids)
     .fetch_all(pool)
     .await
 }

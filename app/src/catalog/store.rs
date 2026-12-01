@@ -2246,6 +2246,7 @@ pub async fn library_totals(pool: &PgPool) -> Result<Vec<LibraryTotals>, sqlx::E
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct LibraryRow {
     pub id: i64,
+    pub sort_title: String,
     pub tmdb_id: Option<i64>,
     pub title: String,
     pub year: Option<i32>,
@@ -2321,8 +2322,16 @@ pub async fn poster_index(pool: &PgPool, kind: &str) -> Result<Vec<PosterIndexRo
 
 /// Every title of one kind, in one query: the library tables.
 pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, sqlx::Error> {
-    sqlx::query_as::<_, LibraryRow>(
-        "SELECT t.id, t.tmdb_id, t.title, t.year, t.poster_url, t.rating, t.imdb_rating,
+    library_rows_for(pool, kind, None).await
+}
+
+/// A bounded projection refresh uses the same facts as the detailed API.
+pub async fn library_rows_for(
+    pool: &PgPool,
+    kind: &str,
+    ids: Option<&[i64]>,
+) -> Result<Vec<LibraryRow>, sqlx::Error> {
+    const SELECT: &str = "SELECT t.id, t.sort_title, t.tmdb_id, t.title, t.year, t.poster_url, t.rating, t.imdb_rating,
                 t.certification, t.runtime_minutes, t.genres, t.studio, t.network, t.collection,
                 t.collection_tmdb_id, t.status, t.in_cinemas, t.digital_release, t.next_airing,
                 CASE WHEN cardinality(srv.native_libraries) > 0 THEN e.monitored
@@ -2409,12 +2418,18 @@ pub async fn library_rows(pool: &PgPool, kind: &str) -> Result<Vec<LibraryRow>, 
                  GROUP BY 1
              ) p
          ) med ON true
-         WHERE t.kind = $1
-         ORDER BY t.sort_title, t.id",
-    )
-    .bind(kind)
-    .fetch_all(pool)
-    .await
+         WHERE t.kind = $1";
+    let filter = if ids.is_some() {
+        " AND t.id = ANY($2::bigint[])"
+    } else {
+        ""
+    };
+    let query = format!("{SELECT}{filter} ORDER BY t.sort_title, t.id");
+    let mut query = sqlx::query_as::<_, LibraryRow>(&query).bind(kind);
+    if let Some(ids) = ids {
+        query = query.bind(ids);
+    }
+    query.fetch_all(pool).await
 }
 
 /// One engine's word on a title, as a card needs it.

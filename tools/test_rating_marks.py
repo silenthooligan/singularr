@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from test_management_paths import QuietFiles
+from test_native_catalog_ui import browse_reply
 
 SCORES = [
     ("rtCritics", 0, 100), ("rtAudience", 83, 100), ("imdb", 7.4, 10),
@@ -44,7 +45,8 @@ def check(browser, base, width):
     tables_populated = True
 
     def api(route):
-        key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        url = urlsplit(route.request.url)
+        key = url.path.removeprefix("/api/v1/")
         if key.startswith("metadata/titles/"):
             kind, number = key.split("/")[-2:]
             publisher = "https://www.themoviedb.org/" + ("tv" if kind == "show" else "movie") + "/" + number
@@ -55,12 +57,12 @@ def check(browser, base, width):
                      for source, score, scale in SCORES] if number == "20" else []
             return route.fulfill(json={"kind": kind, "id": kind + "-" + number,
                                        "title": "Signal Coast", "year": 2025, "ratingSources": facts})
-        if key in ("library/movies", "library/shows"):
-            kind = "movie" if key.endswith("movies") else "show"
+        if key in ("library/movies/browse", "library/shows"):
+            kind = "show" if key.endswith("shows") else "movie"
             scores = [{"source": source, "score": score, "scale": scale} for source, score, scale in SCORES]
-            return route.fulfill(json={"columns": ["id", "title", "ratingSources"], "rows": [
-                [kind + "-20", "Signal Coast", scores if tables_populated else []], [kind + "-21", "Unrated Coast", []],
-            ]})
+            columns = ["id", "title", "ratingSources"]
+            rows = [[kind + "-20", "Signal Coast", scores if tables_populated else []], [kind + "-21", "Unrated Coast", []]]
+            return route.fulfill(json=browse_reply(url.query, columns, rows) if kind == "movie" else {"columns": columns, "rows": rows})
         replies = {"whoami": {"kind": "owner"}, "workspace": {"name": "Workspace", "integrations": [], "libraries": []},
                    "discover": {"rows": []}}
         return route.fulfill(status=200 if key in replies else 404, json=replies.get(key, {}))

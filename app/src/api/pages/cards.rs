@@ -11,8 +11,8 @@ use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
 /// Where every title's downloads are, by title id.
-pub async fn motions(pool: &PgPool) -> AppResult<HashMap<i64, Motion>> {
-    Ok(downloads_store::title_stages(pool)
+pub async fn motions(pool: &PgPool, ids: Option<&[i64]>) -> AppResult<HashMap<i64, Motion>> {
+    Ok(downloads_store::title_stages_for(pool, ids)
         .await?
         .into_iter()
         .map(|s: TitleStage| {
@@ -80,7 +80,7 @@ impl Cards {
         } else {
             HashMap::new()
         };
-        let motions = motions(pool).await?;
+        let motions = motions(pool, None).await?;
         let mut by_engine = HashMap::new();
         for r in &rows {
             for l in &r.links {

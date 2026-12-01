@@ -204,7 +204,7 @@
      status, auth, parse), `status` and `url`, for the page's words and its Details. */
   const TRANSIENT = [408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524];
   const fail = (kind, message, url, status) => Object.assign(new Error(message), { kind, url, status });
-  async function getJson(url, timeout = 30000, tries = 3, cacheMode = 'default') {
+  async function getJson(url, timeout = 30000, tries = 3, cacheMode = 'default', signal) {
     const api = url.startsWith('/api/');
     let last = null; let instant = 0;
     for (let i = 0; i < tries; i += 1) {
@@ -212,8 +212,10 @@
       const t0 = performance.now();
       let r;
       try {
-        r = await fetch(url, { cache: cacheMode, signal: AbortSignal.timeout(timeout), headers: { Accept: 'application/json' }, redirect: api ? 'manual' : 'follow' });
+        const deadline = AbortSignal.timeout(timeout);
+        r = await fetch(url, { cache: cacheMode, signal: signal && AbortSignal.any ? AbortSignal.any([signal, deadline]) : deadline, headers: { Accept: 'application/json' }, redirect: api ? 'manual' : 'follow' });
       } catch (e) {
+        if (signal?.aborted) throw e;
         if (e?.name === 'TimeoutError') { last = fail('timeout', `Timed out after ${Math.round(timeout / 1000)} s`, url); if (i) break; continue; }
         if (performance.now() - t0 < 40 && navigator.onLine !== false) instant += 1;
         last = instant === i + 1 && i + 1 === tries ? fail('blocked', 'Stopped in the browser (an extension or content blocker)', url) : fail('network', 'Network error', url);
@@ -233,7 +235,7 @@
   }
   /** GET under /api/v1, the way a page reads a part of a record: tried again on a brief failure; throws a typed error a page can show (MQ.failed).
       o.timeout (ms) and o.tries for a read known to take long: a manager's search asks every indexer. */
-  MQ.fetchJson = (path, o = {}) => getJson('/api/v1' + path, o.timeout, o.tries);
+  MQ.fetchJson = (path, o = {}) => getJson('/api/v1' + path, o.timeout, o.tries, o.cache, o.signal);
   /** The words of a failed read: {title, detail, auth}. The title is the visible line; the detail goes behind Details. */
   MQ.failure = (e, what) => ({
     auth: e?.kind === 'auth',
@@ -471,15 +473,25 @@
     const s = c.state && MQ.state(c.state);
     const mark = opts.flag ?? (s && MARKS[c.state] ? html`<span class="mq-card-mark" data-tone="${s.tone}" data-tip="${s.label}">${icon(MARKS[c.state])}</span>` : '');
     const meta = opts.meta ?? MQ.join([c.year, opts.noKind ? '' : c.kind === 'show' ? 'Show' : c.kind === 'movie' ? 'Movie' : ''], raw('<span class="faint">·</span>'));
-    return html`<a class="mq-card${opts.wide ? ' mq-card--wide' : ''}${opts.square ? ' mq-card--square' : ''}" href="${opts.href || MQ.link(c.id)}" data-id="${c.id}">
+    const tag = raw(opts.href === false ? 'span' : 'a');
+    const address = opts.href === false ? raw('tabindex="-1"') : raw(`href="${esc(opts.href || MQ.link(c.id))}"`);
+    return html`<${tag} class="mq-card${opts.wide ? ' mq-card--wide' : ''}${opts.square ? ' mq-card--square' : ''}" ${address} data-id="${c.selectionId || c.id}">
       <span class="mq-card-art">${MQ.art(opts.wide ? c.backdrop || c.poster : c.poster || c.cover, opts.wide ? 'w500' : 'w342', c.title)}${mark ? html`<span class="mq-card-flag">${mark}</span>` : ''}${opts.progress != null ? html`<span class="mq-card-bar"><span style="--p:${opts.progress}%"${raw(opts.progressTone ? ` data-tone="${opts.progressTone}"` : '')}></span></span>` : ''}${!c.state && opts.quick !== false && /^(movie|show)-\d+$/.test(c.id || '') ? html`<span class="mq-card-quick" role="button" tabindex="0" data-quickreq="${c.id}" data-tip="Request" aria-label="Request ${c.title}">${icon('plus')}</span>` : ''}</span>
-      <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span>${MQ.ratings(c, true)}</a>`;
+      <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span>${MQ.ratings(c, true)}</${tag}>`;
   };
   /** The first cell of a table row about a title: thumbnail, title with year, a second line. opts: href, mono, square, noYear, note (a red
       or amber line instead of sub), plain (the title is its own link inside a plain container, so the second line can hold links). */
-  MQ.titleCell = (c, sub, opts = {}) => opts.plain
-    ? html`<span class="mq-cell-title${opts.square ? ' mq-cell-title--square' : ''}"><a href="${opts.href || MQ.link(c.id)}" tabindex="-1" aria-hidden="true">${MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '')}</a><span><a class="mq-cell-name" href="${opts.href || MQ.link(c.id)}"><b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b></a>${sub ? html`<small>${sub}</small>` : ''}</span></span>`
-    : html`<a class="mq-cell-title${opts.square ? ' mq-cell-title--square' : ''}" href="${opts.href || MQ.link(c.id)}">${MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '')}<span><b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b>${opts.note ? html`<span class="mq-cell-note"${raw(opts.noteTone ? ` data-tone="${opts.noteTone}"` : '')}>${opts.note}</span>` : sub ? html`<small class="${opts.mono ? 'mono' : ''}">${sub}</small>` : ''}</span></a>`;
+  MQ.titleCell = (c, sub, opts = {}) => {
+    const art = MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '');
+    const title = html`<b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b>`;
+    const cls = 'mq-cell-title' + (opts.square ? ' mq-cell-title--square' : '');
+    if (opts.plain) {
+      const href = opts.href === false ? null : opts.href || MQ.link(c.id);
+      return html`<span class="${cls}">${href ? html`<a href="${href}" tabindex="-1" aria-hidden="true">${art}</a>` : art}<span>
+        ${href ? html`<a class="mq-cell-name" href="${href}">${title}</a>` : html`<span class="mq-cell-name">${title}</span>`}${sub ? html`<small>${sub}</small>` : ''}</span></span>`;
+    }
+    return html`<a class="${cls}" href="${opts.href || MQ.link(c.id)}">${art}<span>${title}${opts.note ? html`<span class="mq-cell-note"${raw(opts.noteTone ? ` data-tone="${opts.noteTone}"` : '')}>${opts.note}</span>` : sub ? html`<small class="${opts.mono ? 'mono' : ''}">${sub}</small>` : ''}</span></a>`;
+  };
   MQ.personCard = (p, sub) => html`<a class="mq-person" href="${MQ.link(p.id)}"><span class="mq-person-art">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}</span><b>${p.name}</b><small>${sub ?? p.role ?? p.job ?? ''}</small></a>`;
   let sliderSeq = 0;
   /** A titled row that scrolls sideways. items is a list of markup. opts: href and more (a link on the right), count. */
