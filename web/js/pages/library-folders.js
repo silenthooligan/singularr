@@ -6,8 +6,8 @@
     let kind = mediaKind, chosen = initial.slice(), folder = null, seq = 0;
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
-    host.innerHTML = String(html`<fieldset class="st-library-folders"><legend>Destination folders</legend>
-      <ol data-destinations></ol>
+    host.innerHTML = String(html`<fieldset class="st-library-folders"><legend tabindex="-1">Destination folders</legend>
+      <ol data-destinations aria-label="Destination order"></ol><span data-order-note class="sr" aria-live="polite" aria-atomic="true"></span>
       <div data-folder-status class="st-fine" role="status"></div>
       <div data-browser hidden>
         <code data-current></code>
@@ -21,18 +21,30 @@
     const selected = $('[data-destinations]', host), status = $('[data-folder-status]', host);
     const browser = $('[data-browser]', host), child = $('[data-child]', host), filter = $('[data-filter]', host);
     const prefix = $('[data-prefix]', host), pick = $('[data-pick]', host), retry = $('[data-retry]', host);
+    const orderNote = $('[data-order-note]', host);
+    function updatePick() {
+      pick.disabled = browser.getAttribute('aria-busy') === 'true' || !folder?.visible || chosen.length >= 16 || chosen.some(d => d.root === folder.root && d.relative === folder.relative);
+    }
     function drawSelected() {
-      selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>
+      selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code tabindex="-1">${pathOf(d)}</code>
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
       selected.hidden = !chosen.length;
-      pick.disabled = !folder?.visible || chosen.length >= 16 || chosen.some(d => d.root === folder.root && d.relative === folder.relative);
+      updatePick();
+    }
+    function focusDestination(index) {
+      const path = selected.children[index]?.querySelector('code');
+      if (path) path.focus();
+      else if (!browser.hidden && !pick.disabled) pick.focus();
+      else if (!retry.hidden) retry.focus();
+      else $('legend', host).focus();
     }
     let timer;
     async function browse(relative = '', search = '') {
       clearTimeout(timer);
       const ticket = ++seq;
       if (!search) prefix.value = '';
+      browser.setAttribute('aria-busy', 'true');
       pick.disabled = true;
       child.disabled = true;
       retry.hidden = true;
@@ -40,6 +52,7 @@
       const params = new URLSearchParams({kind, relative, prefix: search});
       const result = await MQ.send('GET','/libraries/folders?' + params,undefined,undefined,{cache:'no-store'});
       if (ticket !== seq || !host.isConnected) return;
+      browser.removeAttribute('aria-busy');
       folder = result.ok ? result.data : null;
       browser.hidden = !folder?.visible;
       if (!folder?.visible) {
@@ -56,7 +69,7 @@
       $('[data-child-field]', host).hidden = !folder.children.length;
       filter.hidden = !folder.more && !search;
       $('[data-parent]', host).disabled = !relative;
-      drawSelected();
+      updatePick();
     }
     child.addEventListener('change', () => {
       if (child.value) browse([folder.relative, child.value].filter(Boolean).join('/'));
@@ -74,16 +87,25 @@
       if (pick.disabled || !folder) return;
       chosen.push({root: folder.root, relative: folder.relative});
       drawSelected();
+      focusDestination(chosen.length - 1);
+      orderNote.textContent = 'Added at position ' + chosen.length + '.';
     });
     selected.addEventListener('click', event => {
       const remove = event.target.closest('[data-remove]');
       const up = event.target.closest('[data-up]');
-      if (remove) chosen.splice(Number(remove.dataset.remove), 1);
-      if (up) {
-        const index = Number(up.dataset.up);
+      if (!remove && !up) return;
+      let index = Number(remove ? remove.dataset.remove : up.dataset.up);
+      if (remove) {
+        const [removed] = chosen.splice(index, 1);
+        orderNote.textContent = 'Removed ' + pathOf(removed) + '. ' + chosen.length + ' remaining.';
+        index = Math.min(index, chosen.length - 1);
+      } else {
         [chosen[index - 1], chosen[index]] = [chosen[index], chosen[index - 1]];
+        index--;
+        orderNote.textContent = 'Moved to position ' + (index + 1) + ' of ' + chosen.length + '.';
       }
       drawSelected();
+      focusDestination(index);
     });
     drawSelected();
     browse();
@@ -95,6 +117,7 @@
         kind = next;
         chosen = selections.get(next) || [];
         folder = null;
+        orderNote.textContent = '';
         browser.hidden = true;
         drawSelected();
         browse();
