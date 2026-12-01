@@ -2745,6 +2745,21 @@ pub async fn name_counts(pool: &PgPool, field: &str) -> Result<Vec<(String, i64)
     query.fetch_all(pool).await
 }
 
+// Shared by the advertised poster URL and its retrieval. $1 lists this process's Plex connectors.
+const PLEX_POSTER: &str = "ts.native_holding AND ts.server_kind='plex' AND ts.server=ANY($1)
+    AND ts.rating_key ~ '^[0-9]{1,10}$'";
+
+pub async fn available_plex_posters(
+    pool: &PgPool,
+    ids: &[i64],
+    servers: &[String],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(&format!("SELECT t.id FROM titles t WHERE t.id=ANY($2)
+        AND NOT EXISTS (SELECT FROM titles other WHERE other.kind=t.kind AND other.tmdb_id=t.tmdb_id AND other.id<>t.id)
+        AND EXISTS (SELECT FROM title_server ts WHERE ts.title_id=t.id AND {PLEX_POSTER})"))
+        .bind(servers).bind(ids).fetch_all(pool).await
+}
+
 /// Current Plex observations of one unambiguous, typed owner catalog identity. A second
 /// configured server gets a turn before a second edition from the first server.
 pub async fn native_poster_sources(
@@ -2753,12 +2768,10 @@ pub async fn native_poster_sources(
     tmdb: i64,
     servers: &[String],
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as("WITH title AS (SELECT min(id) AS id FROM titles WHERE kind=$1 AND tmdb_id=$2 HAVING count(*)=1)
-        SELECT ts.server,ts.rating_key FROM title JOIN title_server ts ON ts.title_id=title.id
-        WHERE ts.native_holding AND ts.server_kind='plex' AND ts.server=ANY($3)
-        AND ts.rating_key ~ '^[0-9]{1,10}$'
-        ORDER BY row_number() OVER (PARTITION BY ts.server ORDER BY ts.rating_key),ts.server LIMIT 8")
-        .bind(kind.as_str()).bind(tmdb).bind(servers).fetch_all(pool).await
+    sqlx::query_as(&format!("WITH title AS (SELECT min(id) AS id FROM titles WHERE kind=$2 AND tmdb_id=$3 HAVING count(*)=1)
+        SELECT ts.server,ts.rating_key FROM title JOIN title_server ts ON ts.title_id=title.id WHERE {PLEX_POSTER}
+        ORDER BY row_number() OVER (PARTITION BY ts.server ORDER BY ts.rating_key),ts.server LIMIT 8"))
+        .bind(servers).bind(kind.as_str()).bind(tmdb).fetch_all(pool).await
 }
 
 /// Every movie of the library that belongs to a collection, by collection, then year.

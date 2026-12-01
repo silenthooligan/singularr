@@ -547,20 +547,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 
 // The describer ----------------------------------------------------------------------------------
 
-/// A poster's whole address: a TMDB path at the size a message shows, a whole address as it
-/// is. Anything else is no address a destination can fetch.
-fn image(poster: &str) -> Option<String> {
-    if poster.starts_with("https://") || poster.starts_with("http://") {
-        return Some(poster.to_string());
-    }
-    let tmdb = poster.starts_with('/')
-        && poster[1..].split_once('.').is_some_and(|(name, ext)| {
-            !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_alphanumeric())
-                && matches!(ext, "jpg" | "png" | "svg" | "webp")
-        });
-    tmdb.then(|| format!("https://image.tmdb.org/t/p/w342{poster}"))
-}
+use super::artwork::provider_url as image;
 
 /// The catalog id of the title an event is about.
 fn title_of(e: &Event) -> Option<i64> {

@@ -53,9 +53,9 @@ async fn titles(
     State(state): State<AppState>,
     ApiQuery(q): ApiQuery<TitleQuery>,
 ) -> ApiResult<Page<TitleSummary>> {
-    Ok(Json(
-        catalog::titles(&state.pool, &state.lane_slots(), &q).await?,
-    ))
+    let mut page = catalog::titles(&state.pool, &state.lane_slots(), &q).await?;
+    super::artwork::catalog_page(&state, &mut page.items).await?;
+    Ok(Json(page))
 }
 
 /// One title with its copies, verdicts, protections, what each engine says about it, and

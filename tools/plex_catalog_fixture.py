@@ -149,7 +149,8 @@ def exercise(phase):
         record = read(f"/metadata/titles/{kind}/{TMDB}")
         assert record["library"]["state"] == "inPlex" and record["title"] == name
         route = f"/api/v1/library/posters/{kind}/{TMDB}"
-        assert record["poster"] == row["poster"] == route
+        assert title["poster_url"] is None
+        assert title["resolved_poster_url"] == record["poster"] == row["poster"] == route
         cover(route, ("101", "303") if kind == "movie" else ("202",))
     # Create once; after restart the same request returns the saved identity and exact revision.
     sources = {s["binding"]["section"]: s for s in read("/libraries/options")["plexSources"]}

@@ -87,6 +87,10 @@ pub struct TitleSummary {
     pub title: String,
     pub year: Option<i32>,
     pub poster_url: Option<String>,
+    /// Display-ready artwork URL. A /api/v1 path uses the workspace origin and the caller's credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub resolved_poster_url: Option<String>,
     pub status: Option<String>,
     pub tmdb_id: Option<i64>,
     pub tvdb_id: Option<i64>,

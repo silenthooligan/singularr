@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn local_url(kind: TitleKind, tmdb: i64) -> String {
     format!("/api/v1/library/posters/{}/{tmdb}", kind.as_str())
@@ -52,6 +52,90 @@ pub(super) async fn fill<'a>(
     Ok(())
 }
 
+/// Resolve one page without altering the raw poster provided by the catalog.
+pub(super) async fn catalog_page(
+    state: &AppState,
+    items: &mut [crate::catalog::model::TitleSummary],
+) -> AppResult<()> {
+    for title in &mut *items {
+        title.resolved_poster_url = title
+            .poster_url
+            .as_deref()
+            .map(str::trim)
+            .and_then(provider_url);
+    }
+    fill(
+        &state.pool,
+        items
+            .iter_mut()
+            .filter(|r| r.native_holding)
+            .filter_map(|r| {
+                Some((
+                    TitleKind::parse(&r.kind)?,
+                    r.tmdb_id?,
+                    &mut r.resolved_poster_url,
+                ))
+            }),
+    )
+    .await?;
+    let local: Vec<_> = items
+        .iter()
+        .filter(|r| {
+            r.resolved_poster_url
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/api/v1/library/posters/"))
+        })
+        .map(|r| r.id)
+        .collect();
+    let eligible: HashSet<_> = if local.is_empty() {
+        HashSet::new()
+    } else {
+        store::available_plex_posters(&state.pool, &local, &plex_servers(state))
+            .await?
+            .into_iter()
+            .collect()
+    };
+    for row in items {
+        if let Some(path) = row.resolved_poster_url.as_deref() {
+            if path.starts_with("/api/v1/library/posters/") {
+                if !eligible.contains(&row.id) {
+                    row.resolved_poster_url = None;
+                }
+            } else if path.starts_with('/') {
+                row.resolved_poster_url = provider_url(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The catalog and notification payloads expose a fully qualified URL for a TMDB image path.
+pub(super) fn provider_url(poster: &str) -> Option<String> {
+    if poster.starts_with("https://") || poster.starts_with("http://") {
+        return Some(poster.to_owned());
+    }
+    let name = poster.strip_prefix('/')?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    (name.len() <= 246
+        && !stem.is_empty()
+        && stem.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && stem
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        && matches!(ext, "jpg" | "jpeg" | "png" | "svg" | "webp"))
+    .then(|| format!("https://image.tmdb.org/t/p/w342{poster}"))
+}
+
+fn plex_servers(state: &AppState) -> Vec<String> {
+    state
+        .engines
+        .media_servers
+        .iter()
+        .filter(|s| s.kind() == "plex")
+        .map(|s| s.id().to_owned())
+        .collect()
+}
+
 /// Artwork for a movie or show currently held by Native Plex. Only the configured
 /// connector sees its server item identifier or credential. A missing holding is a 404.
 #[utoipa::path(
@@ -79,13 +163,7 @@ pub(super) async fn poster(
     if tmdb <= 0 {
         return Err(AppError::bad_request("TMDB id must be positive."));
     }
-    let ids: Vec<_> = state
-        .engines
-        .media_servers
-        .iter()
-        .filter(|s| s.kind() == "plex")
-        .map(|s| s.id().to_owned())
-        .collect();
+    let ids = plex_servers(&state);
     let missing = || AppError::not_found("No poster is available for this title.");
     let candidates = store::native_poster_sources(&state.pool, kind, tmdb, &ids).await?;
     let mut failed = false;
