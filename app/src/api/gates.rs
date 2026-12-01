@@ -248,6 +248,13 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of("post", "/guides/check", LIBRARY, Does::Change("jobs")),
     // Settings.
+    gate_of("get", "/libraries/{id}/configuration", LIBRARY, Does::Read),
+    gate_of(
+        "patch",
+        "/libraries/{id}/configuration",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
     gate_of("patch", "/settings", SETTINGS, Does::Change("settings")),
     gate_of(
         "patch",
@@ -384,6 +391,7 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),
     (Area::Processing, "queue", "Change the queue"),
+    (Area::Library, "configuration", "Configure libraries"),
     (Area::Library, "scans", "Scan folders"),
     (Area::Library, "home-movies", "Annotate home movies"),
     (Area::Library, "jobs", "Run jobs"),

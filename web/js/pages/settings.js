@@ -551,43 +551,120 @@
 
       /* --------------------------------------------------------- libraries */
       PANELS.libraries = async slot => {
-        const [libsData, intData, rules] = await Promise.all([get('libraries.json'), integrationsData(), get('rules.json')]);
-        const libs = libsData?.libraries || [];
-        const intName = id => intData.integrations.find(i => i.id === id)?.name || id;
-        const profName = id => (rules?.profiles || []).find(p => p.id === id)?.label || id;
+        const libs = (await get('libraries.json'))?.libraries || [];
+        const intName = id => (ws.integrations || []).find(i => i.id === id)?.name || id;
+        const profName = id => (ws.profiles || []).find(p => p.id === id)?.label || id;
         slot.innerHTML = String(html`<div data-libs></div>`);
         MQ.table($('[data-libs]', slot), {
           id: 'libs', rows: libs, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
-            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}</small></span></span>` },
-            { key: 'manager', label: 'Manager', m: 'sub', value: l => (l.manager ? intName(l.manager) : ''), render: l => (l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : html`<span class="muted">None</span>`) },
+            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
+            { key: 'manager', label: 'Management', m: 'sub', value: l => l.manager ? intName(l.manager) : l.management || '', render: l => l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : l.management === 'native' ? 'Singularr Native' : l.management === 'catalog' ? 'Catalog only' : html`<span class="muted">Unassigned</span>` },
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-lg', value: l => (l.profile ? profName(l.profile) : ''), render: l => (l.profile ? profName(l.profile) : html`<span class="faint">None</span>`) },
             { key: 'locations', label: 'Folders', m: 'hide', sort: false, td: 'c-wrap', cls: 'hide-md', render: l => html`<span class="st-paths">${(l.locations || []).map(p => html`<code>${p}</code>`)}</span>` },
             { key: 'titles', label: 'Titles', type: 'num', m: 'hide', render: l => fmt.num(l.titles) },
             { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${l.kind === 'show' ? 'episodes' : l.kind === 'music' ? 'tracks' : 'files'}</small></span>` },
             { key: 'size', label: 'Size', type: 'size', m: 'hide' },
+            { key: 'configure', label: '', sort: false, render: l => MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--sm" data-configure-library="${l.id}" aria-label="${l.configured ? 'Edit' : 'Configure'} ${l.name}">${l.configured ? 'Edit' : 'Configure'}</button>` : '' },
           ],
           onRow: l => openLibrary(l.id),
         });
+        slot.addEventListener('click', e => { const b = e.target.closest('[data-configure-library]'); if (b) configure(libs.find(l => l.id === b.dataset.configureLibrary)); });
         openers.library = openLibrary;
+
+        async function configure(l) {
+          const route = '/libraries/' + encodeURIComponent(l.id) + '/configuration';
+          const result = await MQ.send('GET', route, undefined, undefined, {cache: 'no-store'});
+          if (!result.ok) { MQ.toast(result.data?.detail || 'Could not load this library.', 'bad'); return; }
+          if (!slot.isConnected) return;
+          const current = result.data;
+          const c = current.choices;
+          const dlg = MQ.dialog({
+            title: 'Configure ' + l.name, sub: (KIND[l.kind] || l.kind) + ' · Plex section ' + l.plexKey,
+            body: html`<form class="mq-stack" id="library-configuration">
+              <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName}"><small>Leave empty to use the Plex section name.</small></label>
+              <label class="mq-field"><span id="lc-mode-label">Management</span><select class="mq-input" aria-labelledby="lc-mode-label" name="mode"><option value="discovery">Follow discovery</option><option value="native">Singularr Native</option><option value="connected">Connected manager</option><option value="catalog">Catalog only</option></select></label>
+              <p class="st-fine" data-management-note></p>
+              <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
+              <label class="mq-field" data-profile-field><span id="lc-profile-label">Default quality profile</span><select class="mq-input" aria-labelledby="lc-profile-label" name="profile"></select></label>
+              <label><input type="checkbox" class="mq-check" name="visible"> Show in the workspace sidebar</label>
+              ${current.revision ? html`<button type="button" class="mq-btn mq-btn--ghost" data-library-defaults>Use discovery defaults</button>` : ''}
+              <div data-library-result role="alert"></div></form>`,
+            foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><span class="mq-spacer"></span><button type="submit" form="library-configuration" class="mq-btn mq-btn--primary" data-save-library>Save library</button>`,
+          });
+          const form = $('#library-configuration', dlg.el);
+          const {mode, manager, profile, visible, displayName} = form.elements;
+          mode.value = c.mode;
+          visible.checked = c.visible;
+          const populate = (select, items, chosen, placeholder) => {
+            select.replaceChildren(new Option(placeholder, ''), ...items.map(o => new Option(o.label, o.id)));
+            if (items.some(o => o.id === chosen)) select.value = chosen;
+          };
+          populate(manager, current.managers.map(m => ({id: m.id, label: m.name})), c.manager || current.discoveredManager, 'Choose a manager');
+          const note = $('[data-management-note]', form);
+          const fields = preferred => {
+            const connected = mode.value === 'connected';
+            const usesProfile = connected || mode.value === 'native';
+            $('[data-manager-field]', form).hidden = !connected;
+            $('[data-profile-field]', form).hidden = !usesProfile;
+            manager.disabled = !connected; manager.required = connected;
+            profile.disabled = !usesProfile; profile.required = usesProfile;
+            const profiles = connected ? current.managers.find(m => m.id === manager.value)?.profiles || [] : current.nativeProfiles;
+            populate(profile, profiles.map(id => ({id, label: profName(id)})), preferred, 'Choose a profile');
+            const description = {
+              discovery: current.discoveredManager ? 'Discovery currently matches ' + intName(current.discoveredManager) + '.' : 'Discovery has no matching manager for this section.',
+              catalog: 'Track the titles in this section without assigning a manager.',
+              native: 'Use a Singularr quality profile for this library. Native acquisition is still in development.',
+              connected: current.managers.length ? 'Choose which integration and profile this library uses in Singularr.' : 'Configure a compatible manager in Settings → Integrations first.',
+            };
+            note.textContent = usesProfile && !profiles.length && (!connected || manager.value) ? 'No compatible quality profiles are available. Configure a quality profile or choose another management mode.' : description[mode.value];
+          };
+          fields(c.profile || l.profile);
+          $('[data-library-defaults]', form)?.addEventListener('click', () => {
+            displayName.value = '';
+            mode.value = 'discovery';
+            manager.value = current.discoveredManager || '';
+            visible.checked = true;
+            fields(null);
+          });
+          mode.addEventListener('change', () => fields(null));
+          manager.addEventListener('change', () => fields(null));
+          form.addEventListener('submit', async e => {
+            e.preventDefault();
+            const save = $('[data-save-library]', dlg.el);
+            if (save.disabled || !form.reportValidity()) return;
+            save.disabled = true;
+            const choices = {displayName: displayName.value.trim() || null, mode: mode.value, manager: mode.value === 'connected' ? manager.value : null, profile: profile.disabled ? null : profile.value, visible: visible.checked};
+            const r = await MQ.send('PATCH', route, {revision: current.revision, binding: current.binding, choices});
+            if (!dlg.el.isConnected) return;
+            if (r.ok) { dlg.close(); location.reload(); return; }
+            const box = $('[data-library-result]', form);
+            box.textContent = r.data?.detail || 'Could not save this library.';
+            if (r.status === 409) {
+              const reload = MQ.el(html`<button type="button" class="mq-btn mq-btn--sm">Reload configuration</button>`);
+              box.append(' ', reload);
+              reload.addEventListener('click', () => { dlg.close(); configure(l); });
+            } else { save.disabled = false; }
+          });
+        }
+
         async function openLibrary(id) {
           const l = libs.find(x => x.id === id); if (!l) return;
           const roots = l.roots || [];
-          const tail = p => String(p).split('/').filter(Boolean).pop();
-          const pairs = (l.locations || []).map(loc => ({ loc, root: roots.find(r => tail(r) === tail(loc)) || (roots.length === 1 ? roots[0] : null) }));
-          const page = { movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }];
-          MQ.drawer({
+          const page = { movie: ['movies', { library: l.id }], show: ['shows', { library: l.id }], music: ['music'] }[l.kind] || ['library', { id: l.id }];
+          const drawer = MQ.drawer({
             title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
-            body: html`<h4>Folder mapping</h4>
-              <div class="st-map"><div class="st-map-head"><span>Media server folder</span><span></span><span>${l.manager ? `${intName(l.manager)} root folder` : 'Root folder'}</span></div>
-                ${pairs.length ? pairs.map(p => html`<div class="st-map-row"><code>${p.loc}</code>${icon('right', 'mq-icon--sm')}${l.manager ? (p.root ? html`<code>${p.root}</code>` : html`<span class="tone-warn">No matching root folder</span>`) : html`<span class="muted">Not managed</span>`}</div>`) : html`<p class="muted">No folders</p>`}</div>
-              ${l.manager ? html`<p class="st-fine">Matched by folder name</p>` : ''}
+            body: html`<h4>Plex folders</h4>
+              <div class="st-paths">${(l.locations || []).length ? l.locations.map(p => html`<code>${p}</code>`) : 'No folders reported'}</div>
+              ${l.manager ? html`<h4>${intName(l.manager)} root folders</h4><div class="st-paths">${roots.length ? roots.map(p => html`<code>${p}</code>`) : 'No folders reported'}</div>
+              <p class="st-fine">${l.management === 'connected' ? 'Manager selected in Singularr' : 'Manager matched by discovery'}</p>` : ''}
               <h4>Details</h4>${MQ.facts([['Type', KIND[l.kind] || l.kind], ['Manager', l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : 'None'], ['Quality profile', l.profile ? profName(l.profile) : ''], ['Allowed profiles', (l.profiles || []).map(profName).join(', ')], ['Titles', fmt.num(l.titles)], [l.kind === 'show' ? 'Episodes' : l.kind === 'music' ? 'Tracks' : 'Files', fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)], ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']], 'mq-facts--wide')}`,
-            foot: html`<a class="mq-btn mq-btn--primary" href="${MQ.to(page[0], page[1])}">${icon(l.kind, 'mq-icon--sm')}Open ${l.name}</a>${l.profile ? html`<a class="mq-btn" href="${MQ.to('rules', null, { tab: 'profiles', profile: l.profile })}">${icon('rules', 'mq-icon--sm')}Quality profile</a>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+            foot: html`${MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--primary" data-edit-library>${l.configured ? 'Edit configuration' : 'Configure library'}</button>` : ''}<a class="mq-btn" href="${MQ.to(page[0], page[1])}">${icon(l.kind, 'mq-icon--sm')}Open ${l.name}</a>${l.profile ? html`<a class="mq-btn" href="${MQ.to('rules', null, { tab: 'profiles', profile: l.profile })}">${icon('rules', 'mq-icon--sm')}Quality profile</a>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
             onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
           });
+          $('[data-edit-library]', drawer.el)?.addEventListener('click', () => configure(l));
           if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
         }
       };

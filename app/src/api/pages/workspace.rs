@@ -9,7 +9,6 @@ use super::model::{
 };
 use crate::api::state::AppState;
 use crate::catalog::model::Library;
-use crate::catalog::service as catalog;
 use crate::catalog::store::{self as catalog_store, LibraryTotals};
 use crate::core::auth::Caller;
 use crate::core::config::{Config, IntegrationType};
@@ -66,6 +65,7 @@ pub fn sections(
                 kind: kind.to_string(),
                 name: l.name.clone(),
                 plex_key: l.section_key.clone(),
+                sidebar_hidden: false,
                 manager: l.managed_by.clone(),
                 locations: l.locations.clone(),
                 titles: None,
@@ -264,7 +264,7 @@ async fn server(state: &AppState) -> AppResult<Option<ServerName>> {
 pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace> {
     let pool = &state.pool;
     let who = caller.whoami();
-    let libraries = catalog::libraries(pool).await?;
+    let (libraries, configurations) = crate::catalog::configuration::presentation(pool).await?;
     let totals = catalog_store::library_totals(pool).await?;
     let music = music_store::server_totals(pool).await?;
     let integrations = engines::integrations(pool, &state.config, &state.engines.access).await?;
@@ -289,7 +289,13 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
             name: who.name,
             role: who.kind,
         },
-        libraries: sections(&libraries, &totals, music),
+        libraries: {
+            let mut items = sections(&libraries, &totals, music);
+            for item in &mut items {
+                item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
+            }
+            items
+        },
         counts: WorkspaceCounts {
             attention: bell.len() as i64,
             queue: queue.iter().filter(|q| q.in_motion()).count() as i64,

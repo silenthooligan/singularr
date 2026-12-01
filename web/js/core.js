@@ -1074,7 +1074,7 @@
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
       { group: 'Library' },
-      ...(ws.libraries || []).map(l => {
+      ...(ws.libraries || []).filter(l => !l.sidebarHidden).map(l => {
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
         const many = twins.length > 1 && ['movie', 'show'].includes(l.kind);

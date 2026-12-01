@@ -298,7 +298,7 @@ fn order(key: &str) -> AppResult<String> {
             "CASE b.item->>'state' WHEN 'inPlex' THEN 'In Plex' WHEN 'unreleased' THEN 'Not released' WHEN 'attention' THEN 'Needs attention' ELSE b.item->>'state' END"
         }
         "library" => {
-            "(SELECT string_agg(COALESCE(l.name,k.value), ', ' ORDER BY k.ord) FROM jsonb_array_elements_text(b.facets->'library') WITH ORDINALITY k(value,ord) LEFT JOIN libraries l ON l.id=k.value)"
+            "(SELECT string_agg(COALESCE(l.name,k.value), ', ' ORDER BY k.ord) FROM jsonb_array_elements_text(b.facets->'library') WITH ORDINALITY k(value,ord) LEFT JOIN workspace_library_sources l ON l.id=k.value)"
         }
         "studio" | "certification" | "collection" | "profile" | "group" => {
             return Ok(format!(
@@ -549,10 +549,11 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
         return Ok(result);
     }
     if let Some(id) = &q.library {
-        q.library_name = sqlx::query_scalar("SELECT name FROM libraries WHERE id=$1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        q.library_name =
+            sqlx::query_scalar("SELECT name FROM workspace_library_sources WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
     }
     // Media names without aliases can vary with the indexed files. A name is a prefix-only
     // search term when the library actually uses it, just like the table's media.terms.

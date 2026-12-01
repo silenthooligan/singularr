@@ -69,6 +69,8 @@ const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
 #[path = "db_cases/episode_workflow.rs"]
 mod episode_workflow;
+#[path = "db_cases/library_configuration.rs"]
+mod library_configuration;
 #[path = "db_cases/movie_browse.rs"]
 mod movie_browse;
 #[path = "db_cases/movie_browse_index.rs"]
