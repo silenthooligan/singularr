@@ -259,6 +259,7 @@ def check_person_credits(browser, base, width):
     expect(grid).to_have_text(["Sound Work"])
     profile["credits"]["crew"] = []
     page.goto(f"{base}/person?id=person-6482#tab=crew&crew.f.job=Director")
+    page.reload()
     expect(selected).to_have_attribute("data-tab", "crew")
     expect(page.locator("#credits")).to_contain_text("No credits")
     expect(grid).to_have_count(0)
