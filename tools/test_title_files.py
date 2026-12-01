@@ -22,9 +22,16 @@ def check(browser, base, width):
         "kind": "movie", "id": "movie-42", "title": "Last Crossing", "year": 2026,
         "status": "Released", "language": "en", "countries": ["JP", "US"],
         "watch": [{"name": "Disney+", "logo": "/disney.png"}, {"name": "Apple TV+"}],
+        "watchServices": [
+            {"name":"Paramount+", "logo":"/paramount.png", "offers":[
+                {"name":"Paramount Plus Premium","access":["subscription"]},
+                {"name":"Paramount+ Amazon Channel","access":["subscription"]}]},
+            {"name":"Apple TV+", "logo":None, "offers":[{"name":"Apple TV+","access":["free","adSupported"]}]},
+        ],
         "collection": {"id": "collection-9", "name": "Crossing Collection"}, "links": {"tmdb": "https://www.themoviedb.org/movie/42", "watch": "https://www.themoviedb.org/movie/42/watch?locale=US"},
         "dates": {"theatrical": "2026-10-16", "digital": "2026-12-01"},
-        "studios": [{"name": "Studio West"}], "budget": 82000000, "revenue": 102369567,
+        "studios": [{"name": "Studio West", "browse":"studio-1"}, {"name":"Studio East","browse":"studio-2"},
+                    {"name":"The Long Name Production Company"}], "budget": 82000000, "revenue": 102369567,
         "library": {"state": "available", "library": "Cinema", "profile": "Archive", "monitored": True,
                     "manager": "movies", "editions": [{"key": "regular", "label": "Theatrical", "default": True, "files": [
                         {"fileName": "Last.Crossing.2026.1080p.mkv", "size": 5001000000, "resolution": 1080,
@@ -64,8 +71,27 @@ def check(browser, base, width):
     expect(page.locator("#secnav a").nth(1)).to_have_text("Overview")
     providers = page.get_by_role("region", name="Currently streaming on")
     expect(providers.get_by_role("link", name="Watch options")).to_have_attribute("href", "https://www.themoviedb.org/movie/42/watch?locale=US")
-    expect(providers.get_by_text("Disney+")).to_be_visible()
-    expect(providers.get_by_text("Apple TV+")).to_be_visible()
+    expect(providers.get_by_role("button")).to_have_count(2)
+    service = providers.get_by_role("button", name="Paramount+", exact=True)
+    offer = providers.get_by_text("Paramount+ Amazon Channel", exact=True)
+    expect(offer).to_be_hidden()
+    service.press("Enter")
+    expect(offer).to_be_visible()
+    other = providers.get_by_role("button", name="Apple TV+", exact=True)
+    expect(other.locator(".mq-provider-fallback")).to_be_visible()
+    other.click()
+    expect(offer).to_be_hidden()
+    expect(providers.get_by_text("Free · With ads")).to_be_visible()
+    other.press("Escape")
+    expect(other).to_be_focused()
+    expect(other).to_have_attribute("aria-expanded", "false")
+    studios = page.locator(".mq-studios")
+    expect(studios.get_by_role("link", name="Studio West")).to_be_visible()
+    expect(studios.get_by_role("link", name="Studio East")).to_have_count(0)
+    studios.get_by_role("button", name="Show more").press("Enter")
+    expect(studios.get_by_role("link", name="Studio East")).to_have_attribute("href", "/browse?key=studio-2")
+    expect(studios.get_by_text("The Long Name Production Company")).to_be_visible()
+    studios.get_by_role("button", name="Show less").click()
     assert providers.evaluate("el => el.parentElement.matches('.media-facts') && el.previousElementSibling.tagName === 'DL'")
     expect(page.get_by_role("link", name="Crossing Collection View")).to_have_count(1)
     files = page.locator("#files .mq-file-row")
@@ -116,9 +142,11 @@ def check(browser, base, width):
     long_name = "Last Crossing (2026) {imdb-tt1234567} {edition-Theatrical} [WEBDL-1080p][AAC 5.1][x265]-Example.mkv"
     record["library"]["editions"][0]["files"][0]["fileName"] = long_name
     record["dates"] = {"release": "2026-10-16", "digital": "2026-12-01"}
+    record["studios"] = [{"name":"Studio West"}]
     page.reload()
     filename = page.locator(".mq-copy-filename").filter(has_text=long_name)
     expect(filename).to_be_visible()
+    expect(studios.get_by_role("button")).to_have_count(0)
     assert filename.text_content() == long_name
     assert filename.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1")
     if width == 2011:
