@@ -254,9 +254,10 @@
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
+  MQ.newRequestKey = freshKey;
   MQ.send = async (method, path, body, signal, transport = {}) => {
     try {
-      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -1077,8 +1078,8 @@
       ...(ws.libraries || []).filter(l => !l.sidebarHidden).map(l => {
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
-        const many = twins.length > 1 && ['movie', 'show'].includes(l.kind);
-        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: many ? { library: l.id } : libPage(l)[1], library: many ? l.id : null, first: twins[0] === l };
+        const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
+        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l };
       }),
       { group: 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' })] },

@@ -268,3 +268,180 @@ async fn library_configuration_downgrade_keeps_owner_choices_for_the_next_upgrad
     assert_eq!(name, "Saved");
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn owned_libraries_round_trip_without_changing_files_or_discovered_sections() {
+    let Some(db) = TestDb::new("defined_libraries").await else {
+        return;
+    };
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let family = root.join("Family");
+    std::fs::create_dir_all(&family).unwrap();
+    std::fs::write(family.join("held.mkv"), b"held").unwrap();
+    let root_name = root.to_str().unwrap();
+    let state = state_on(
+        &db.pool,
+        Journal::new(),
+        &[("SINGULARR_NATIVE_MOVIE_ROOT", root_name)],
+        Recorded::new(),
+    );
+    let (reader, _) = granted(
+        &state,
+        "Library reader",
+        vec![Grant::only(Area::Library, &[])],
+    )
+    .await;
+    let app = routes::router(state);
+    let base = "/api/v1/libraries";
+    let folder = get_ok(&app, "/api/v1/libraries/folders?kind=movie").await;
+    assert_eq!(folder["children"], json!(["Family"]));
+    assert_eq!(folder["visible"], true);
+    assert!(folder["availableBytes"].is_number());
+    let headers = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "library-fixture"),
+    ];
+    let mut d = json!({"kind":"movie","choices":{"displayName":"Weekend","mode":"catalog","visible":true},"destinations":[{"root":root_name,"relative":"Family"}]});
+    let bad = json!({"kind":"movie","choices":d["choices"],"destinations":[{"root":root_name,"relative":".."}]});
+    assert_eq!(
+        call(&app, "POST", base, &headers, Some(&bad.to_string()))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let unavailable = json!({"kind":"movie","choices":d["choices"],"destinations":[{"root":root_name,"relative":"Absent"}]});
+    assert_eq!(
+        call(&app, "POST", base, &headers, Some(&unavailable.to_string()))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            base,
+            &[("authorization", &reader), ("idempotency-key", "read")],
+            Some(&d.to_string())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/api/v1/libraries/folders?kind=movie",
+            &[("authorization", &reader)],
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let payload = d.to_string();
+    let (a, b) = tokio::join!(
+        call(&app, "POST", base, &headers, Some(&payload)),
+        call(&app, "POST", base, &headers, Some(&payload))
+    );
+    assert!(
+        (a.0 == StatusCode::CREATED && b.0 == StatusCode::OK)
+            || (b.0 == StatusCode::CREATED && a.0 == StatusCode::OK)
+    );
+    assert_eq!(a.2["id"], b.2["id"]);
+    let id = a.2["id"].as_str().unwrap();
+    let path = format!("{base}/{id}");
+    let listed = get_ok(&app, base).await;
+    assert_eq!(listed["canCreate"], true);
+    assert!(
+        listed["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == id && r["ownerDefined"] == true)
+    );
+    d["choices"]["displayName"] = json!("Weekend renamed");
+    assert_eq!(
+        call(&app, "POST", base, &headers, Some(&d.to_string()))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let edit = json!({"revision":1,"definition":d}).to_string();
+    let saved = call(&app, "PATCH", &path, OWNER, Some(&edit)).await;
+    assert_eq!(saved.0, StatusCode::OK);
+    assert_eq!(saved.2["revision"], 2);
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut show = d.clone();
+    show["kind"] = json!("show");
+    show["destinations"] = json!([]);
+    let created = call(
+        &app,
+        "POST",
+        base,
+        &[OWNER[0], ("idempotency-key", "show")],
+        Some(&show.to_string()),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED);
+    assert_ne!(created.2["id"], id);
+    assert_eq!(
+        call(&app, "DELETE", &format!("{path}?revision=1"), OWNER, None)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(&app, "DELETE", &format!("{path}?revision=2"), OWNER, None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let again = call(&app, "POST", base, &headers, Some(&payload)).await;
+    assert_eq!(again.2["archived"], true);
+    assert_eq!(
+        get_ok(&app, &path).await["definition"]["choices"]["displayName"],
+        "Weekend renamed"
+    );
+    for url in [base, "/api/v1/workspace"] {
+        let v = get_ok(&app, url).await;
+        let rows = v["libraries"].as_array().unwrap();
+        assert!(rows.iter().all(|r| r["id"] != id));
+        assert!(rows.iter().any(|r| r["id"] == created.2["id"]));
+    }
+    let original = get_ok(&app, &format!("{path}?revision=1")).await;
+    assert_eq!(original["definition"]["choices"]["displayName"], "Weekend");
+    assert_eq!(original["archived"], false);
+    assert_eq!(std::fs::read(family.join("held.mkv")).unwrap(), b"held");
+    std::fs::remove_dir_all(root).unwrap();
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn defined_library_revision_history_survives_the_0052_rollback() {
+    let Some(db) = TestDb::bare("defined_library_rollback").await else {
+        return;
+    };
+    let p = &db.pool;
+    singularr::core::db::MIGRATOR.run_to(52, p).await.unwrap();
+    sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition) VALUES('sample','one',$1)")
+        .bind(json!({"kind":"movie","choices":{"displayName":"Saved","mode":"catalog","visible":true},"destinations":[]})).execute(p).await.unwrap();
+    sqlx::query("UPDATE defined_libraries SET archived=true,revision=2 WHERE id='sample'")
+        .execute(p)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0052_defined_libraries.sql"))
+        .execute(p)
+        .await
+        .unwrap();
+    singularr::core::db::MIGRATOR.run_to(52, p).await.unwrap();
+    let history:Vec<(i64,bool)>=sqlx::query_as("SELECT revision,archived FROM defined_library_revisions WHERE library_id='sample' ORDER BY revision").fetch_all(p).await.unwrap();
+    assert_eq!(history, vec![(1, false), (2, true)]);
+    db.drop_db().await;
+}

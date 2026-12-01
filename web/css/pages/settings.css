@@ -218,3 +218,13 @@
     .st-mtable td:first-child { min-inline-size: 200px; }
   }
 }
+
+.st-folder-actions, .st-library-folders li { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
+.st-folder-actions { margin-block:.5rem; }
+.st-library-folders { min-inline-size:0; padding:.65rem .8rem; border:1px solid var(--line); border-radius:.4rem; }
+.st-library-folders legend { padding-inline:.25rem; font-weight:600; }
+.st-library-folders ol { margin:.3rem 0; padding:0; }
+.st-library-folders li { margin-block:.25rem; }
+.st-library-folders li code { flex:1 1 12rem; }
+.st-library-folders code { overflow-wrap:anywhere; }
+.st-library-folders [data-browser] > code { display:block; margin-block:.5rem; }

@@ -34,6 +34,13 @@ pub(super) struct Configuration {
     observed_name: String,
     discovered_manager: Option<String>,
     choices: Choices,
+    #[serde(flatten)]
+    options: LibraryManagementOptions,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LibraryManagementOptions {
     managers: Vec<Manager>,
     native_profiles: Vec<String>,
 }
@@ -46,9 +53,9 @@ pub(super) struct Update {
     choices: Choices,
 }
 
-fn model(state: &AppState, s: &Section) -> Configuration {
+pub(super) fn options(state: &AppState, media_kind: &str) -> LibraryManagementOptions {
     let active = state.policy.current();
-    let kind = if s.kind == "movie" {
+    let kind = if media_kind == "movie" {
         IntegrationType::Radarr
     } else {
         IntegrationType::Sonarr
@@ -64,7 +71,7 @@ fn model(state: &AppState, s: &Section) -> Configuration {
             profiles: profiles_of(&active.policy, &i.id),
         })
         .collect();
-    let title_kind = if s.kind == "movie" {
+    let title_kind = if media_kind == "movie" {
         TitleKind::Movie
     } else {
         TitleKind::Show
@@ -77,6 +84,13 @@ fn model(state: &AppState, s: &Section) -> Configuration {
         .filter(|l| kind_of(l) == title_kind)
         .map(|l| l.id.clone())
         .collect();
+    LibraryManagementOptions {
+        managers,
+        native_profiles,
+    }
+}
+
+fn model(state: &AppState, s: &Section) -> Configuration {
     Configuration {
         configuration_id: s.configuration_id.clone(),
         revision: s.revision,
@@ -84,12 +98,11 @@ fn model(state: &AppState, s: &Section) -> Configuration {
         observed_name: s.observed_name.clone(),
         discovered_manager: s.discovered_manager.clone(),
         choices: s.choices(),
-        managers,
-        native_profiles,
+        options: options(state, &s.kind),
     }
 }
 
-fn validate(c: &mut Choices, options: &Configuration) -> AppResult<()> {
+pub(super) fn validate(c: &mut Choices, options: &LibraryManagementOptions) -> AppResult<()> {
     c.display_name = c
         .display_name
         .as_deref()
@@ -171,7 +184,7 @@ pub(super) async fn update(
     if input.revision != current.revision || input.binding != current.binding {
         return Ok((StatusCode::CONFLICT,Json(json!({"detail":"This library changed. Reload its configuration before saving.","revision":current.revision}))).into_response());
     }
-    validate(&mut input.choices, &current)?;
+    validate(&mut input.choices, &current.options)?;
     if current.revision == 0 || input.choices != current.choices {
         let (key, revision) = store::put(tx.conn(), &section, &input.choices).await?;
         tx.append_one(event(

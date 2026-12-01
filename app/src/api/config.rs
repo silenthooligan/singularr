@@ -166,7 +166,7 @@ async fn settings_patch(
 // The panels ---------------------------------------------------------------------------------------
 
 /// A problem document for a request that conflicts with how things are now.
-fn conflict_of(title: &str, why: &str) -> Response {
+pub(super) fn conflict_of(title: &str, why: &str) -> Response {
     let mut p = crate::core::http::Problem::new(StatusCode::CONFLICT, "singularr.conflict", title);
     p.detail = Some(why.to_string());
     p.into_response()
@@ -859,7 +859,45 @@ async fn libraries(
             }
         }
     }
+    let can_create = caller.allows(Need::change(Area::Library, "configuration"));
+    for record in crate::catalog::defined::active(&state.pool).await? {
+        let d = record.definition;
+        let c = d.choices;
+        libraries.push(super::panels::LibraryPanel {
+            owner_defined: true,
+            can_configure: can_create,
+            configured: true,
+            sidebar_hidden: !c.visible,
+            management: Some(c.mode),
+            id: record.id,
+            name: c.display_name.unwrap_or_default(),
+            kind: d.kind,
+            manager: c.manager,
+            profiles: c.profile.clone().into_iter().collect(),
+            profile: c.profile,
+            roots: d
+                .destinations
+                .iter()
+                .map(|p| {
+                    std::path::Path::new(&p.root)
+                        .join(&p.relative)
+                        .display()
+                        .to_string()
+                })
+                .collect(),
+            locations: vec![],
+            plex_key: None,
+            titles: Some(0),
+            have: Some(0),
+            episodes: None,
+            albums: None,
+            tracks: None,
+            size: Some(0),
+            scanned: None,
+        });
+    }
     Ok(Json(LibraryPanels {
+        can_create,
         total: libraries.len() as i64,
         libraries,
     }))
@@ -1319,7 +1357,24 @@ pub fn router() -> Router<AppState> {
         )
         .route("/integrations/{id}/test", post(integration_test))
         .route("/integrations/{id}/sync", post(integration_sync))
-        .route("/libraries", get(libraries))
+        .route(
+            "/libraries",
+            get(libraries).post(super::defined_libraries::create_library),
+        )
+        .route(
+            "/libraries/options",
+            get(super::defined_libraries::library_editor_options),
+        )
+        .route(
+            "/libraries/folders",
+            get(super::defined_libraries::library_folders),
+        )
+        .route(
+            "/libraries/{id}",
+            get(super::defined_libraries::read_defined_library)
+                .patch(super::defined_libraries::update_defined_library)
+                .delete(super::defined_libraries::archive_library),
+        )
         .route(
             "/libraries/{id}/configuration",
             get(super::library_configuration::read).patch(super::library_configuration::update),
@@ -1334,7 +1389,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         settings_view, settings_patch, integrations, integration_one, integration_patch,
-        integration_test, integration_sync, libraries, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
+        integration_test, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
     ),
     tags((name = "settings", description = "Every setting with its value and its source, and saving them"))
 )]

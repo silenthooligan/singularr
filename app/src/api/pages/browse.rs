@@ -549,6 +549,16 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
         return Ok(result);
     }
     if let Some(id) = &q.library {
+        // An independent definition has no source binding yet. Its display name cannot confer catalog membership.
+        let unbound: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM defined_libraries WHERE id=$1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if unbound {
+            tx.commit().await?;
+            return Ok(result);
+        }
         q.library_name =
             sqlx::query_scalar("SELECT name FROM workspace_library_sources WHERE id=$1")
                 .bind(id)

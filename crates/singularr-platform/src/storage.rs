@@ -3,6 +3,7 @@
 use serde::Serialize;
 use std::path::Path;
 use utoipa::ToSchema;
+pub mod folders;
 mod mappings;
 pub use mappings::download_host;
 
