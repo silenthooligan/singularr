@@ -2,12 +2,46 @@
 #![forbid(unsafe_code)]
 
 use serde::Deserialize;
-use singularr_sdk::http::{Calls, QueryEndpoint};
+use singularr_sdk::http::{Calls, HttpProfile, QueryEndpoint};
 use singularr_sdk::indexers::{Indexer, IndexerInventory, IndexerSource};
 use singularr_sdk::kinds::EngineError;
+use singularr_sdk::manifest::{Group, Kind, Manifest, Maturity, SecretSpec};
 use singularr_sdk::{DateTime, Utc, async_trait};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Indexer inventory, sync profiles and provider availability.
+pub const MANIFEST: Manifest = Manifest {
+    type_id: "prowlarr",
+    name: "Prowlarr",
+    label: "Prowlarr",
+    kinds: &[Kind::Indexer],
+    group: Group::Indexers,
+    role: "indexers",
+    description: "Movie and episode indexers",
+    reads: &[
+        "Movie and TV search capabilities",
+        "Sync profiles",
+        "Indexer availability",
+    ],
+    env_prefixes: &["PROWLARR"],
+    secret: SecretSpec {
+        key: "apiKey",
+        label: "API key",
+        env_suffix: "API_KEY",
+        optional: false,
+        help: None,
+    },
+    takes_user: false,
+    web_url: false,
+    default_address: "http://prowlarr:9696",
+    max_instances: None,
+    actions: &[],
+    passes: &[],
+    counts: &[],
+    maturity: Maturity::Stable,
+    http: HttpProfile::DEFAULT,
+};
 
 pub const INDEXERS: &str = "/api/v1/indexer";
 pub const PROFILES: &str = "/api/v1/appprofile";

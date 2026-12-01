@@ -72,7 +72,8 @@ def check(browser, base, width):
     # A configured Prowlarr can be used with Native. Exercise a real drawer with a synthetic inventory.
     template = next(i for i in answers["integrations"]["integrations"] if i["group"] == "downloads")
     source = dict(template, id="media-indexers", type="prowlarr", group="indexers", name="Media indexers",
-                  role="indexers", configured=True, writes=[], actions=[], jobs=[])
+                  role="indexers", configured=True, detail="Indexers configured", version=None, counts={},
+                  reads=["Movie and TV search capabilities", "Sync profiles", "Indexer availability"], writes=[], actions=[], jobs=[])
     answers["integrations"]["integrations"].append(source)
     answers["integrations/media-indexers"] = dict(source, settings=[], log=[])
     api_path = "integrations/media-indexers/indexers"
@@ -81,6 +82,8 @@ def check(browser, base, width):
                      "shows":False,"episodes":False,"automatic":False,"interactive":True,"unavailableUntil":None},
                     {"id":7,"name":"TV source","protocol":"usenet","enabled":True,"profileKnown":True,"movies":False,
                      "shows":True,"episodes":True,"automatic":False,"interactive":False,"unavailableUntil":"2070-01-01T00:00:00Z"}]}
+    for i in range(8, 13):
+        answers[api_path]["indexers"].append(dict(answers[api_path]["indexers"][0], id=i, name="Archive " + str(i)))
     page.goto(base + "/settings#tab=integrations&role=indexers&open=media-indexers")
     page.reload()
     region = page.get_by_role("region", name="Prowlarr indexers")
@@ -88,6 +91,12 @@ def check(browser, base, width):
     expect(region.get_by_text("Season and episode search")).to_be_visible()
     expect(region.get_by_text("Paused until", exact=False)).to_be_visible()
     assert region.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    search_indexers = region.get_by_role("searchbox")
+    search_indexers.fill("Paused")
+    expect(region.get_by_text("TV source", exact=True)).to_be_visible()
+    expect(region.get_by_text("Movie source", exact=True)).to_have_count(0)
+    search_indexers.fill("")
+    expect(region.get_by_text("Movie source", exact=True)).to_be_visible()
     capture("indexer-inventory")
     answers[api_path]["indexers"] = []
     region.get_by_role("button", name="Refresh indexers").press("Enter")

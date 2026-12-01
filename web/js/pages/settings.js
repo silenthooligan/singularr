@@ -359,13 +359,28 @@
           }
           return [first && a, second && b].filter(Boolean).join(' · ') || 'None';
         };
-        const rows = inventory.indexers.map(row => {
-          const availability = !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled';
-          const search = pair(row.interactive, 'Interactive', row.automatic, 'Automatic');
-          const media = pair(row.movies, 'Movies', row.shows, 'TV');
-          return html`<li class="st-indexer-row"><div><strong>${row.name}</strong><small>${row.protocol || 'Protocol unknown'}</small></div><div><span>${media}</span>${row.shows ? html`<small>${row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown'}</small>` : ''}</div><div><span>${search}</span><small>${availability}</small></div></li>`;
+        if (!inventory.indexers.length) {
+          list.textContent = 'No indexers configured in Prowlarr.';
+          return;
+        }
+        const rows = inventory.indexers.map(row => ({
+          ...row,
+          media: pair(row.movies, 'Movies', row.shows, 'TV'),
+          episodeDetail: row.shows ? row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown' : '',
+          modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
+          availability: !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
+        }));
+        MQ.table(list, {
+          id: 'indexers-' + id, rows, toolbar: rows.length > 5, sticky: false, pageSize: 0,
+          sort: { key: 'name', dir: 'asc' }, searchPlaceholder: 'Filter indexers',
+          search: row => [row.name, row.protocol, row.media, row.episodeDetail, row.modes, row.availability].join(' '),
+          empty: { title: 'No matching indexers', text: '', icon: 'search' },
+          columns: [
+            { key: 'name', label: 'Indexer', m: 'main', render: row => html`<strong>${row.name}</strong><small>${row.protocol || 'Protocol unknown'}</small>` },
+            { key: 'media', label: 'Media', m: 'sub', render: row => html`<span>${row.media}</span>${row.episodeDetail ? html`<small>${row.episodeDetail}</small>` : ''}` },
+            { key: 'modes', label: 'Search modes', m: 'side', render: row => html`<span>${row.modes}</span><small>${row.availability}</small>` },
+          ],
         });
-        list.innerHTML = String(inventory.indexers.length ? html`<div class="st-indexer-head" aria-hidden="true"><span>Indexer</span><span>Media</span><span>Search modes</span></div><ul class="st-indexer-list">${rows}</ul>` : html`<p>No indexers configured in Prowlarr.</p>`);
       }
       async function integrationDetail(id) {
         if (MQ.live) { const j = await MQ.api('/integrations/' + encodeURIComponent(id)); return j && Array.isArray(j.settings) ? j : null; }
