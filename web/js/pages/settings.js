@@ -561,12 +561,12 @@
           id: 'libs', rows: libs, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
-            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? ' · Singularr library' : l.plexKey ? ` · Section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
+            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : ' · Singularr library') : l.plexKey ? ` · Section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
             { key: 'manager', label: 'Management', m: 'sub', value: l => l.manager ? intName(l.manager) : l.management || '', render: l => l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : l.management === 'native' ? 'Singularr Native' : l.management === 'catalog' ? 'Catalog only' : html`<span class="muted">Unassigned</span>` },
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-lg', value: l => (l.profile ? profName(l.profile) : ''), render: l => (l.profile ? profName(l.profile) : html`<span class="faint">None</span>`) },
             { key: 'locations', label: 'Folders', m: 'hide', sort: false, td: 'c-wrap', cls: 'hide-md', render: l => html`<span class="st-paths">${((l.ownerDefined ? l.roots : l.locations) || []).map(p => html`<code>${p}</code>`)}</span>` },
             { key: 'titles', label: 'Titles', type: 'num', m: 'hide', render: l => fmt.num(l.titles) },
-            { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${l.kind === 'show' ? 'episodes' : l.kind === 'music' ? 'tracks' : 'files'}</small></span>` },
+            { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => l.have == null && l.tracks == null ? html`<span class="faint">—</span>` : html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${l.kind === 'show' ? 'episodes' : l.kind === 'music' ? 'tracks' : 'files'}</small></span>` },
             { key: 'size', label: 'Size', type: 'size', m: 'hide' },
             { key: 'configure', label: '', sort: false, render: l => MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--sm" data-configure-library="${l.id}" aria-label="${l.configured ? 'Edit' : 'Configure'} ${l.name}">${l.configured ? 'Edit' : 'Configure'}</button>` : '' },
           ],
@@ -597,6 +597,8 @@
             body: html`<form class="mq-stack" id="library-configuration">
               ${creating ? html`<label class="mq-field"><span id="lc-kind-label">Media type</span><select name="kind" class="mq-input" aria-labelledby="lc-kind-label"><option value="movie">Movies</option><option value="show">Shows</option></select></label>` : ''}
               <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName || ''}">${owned ? '' : html`<small>Leave empty to use the Plex section name.</small>`}</label>
+              ${owned ? html`<label class="mq-field"><span id="lc-source-label">Plex source</span><select class="mq-input" name="plexSource" aria-labelledby="lc-source-label" aria-describedby="lc-source-help"></select>
+                <small id="lc-source-help">Choose the Plex section whose titles appear in this library.</small></label>` : ''}
               <label class="mq-field"><span id="lc-mode-label">Management</span><select class="mq-input" aria-labelledby="lc-mode-label" name="mode">${owned ? '' : html`<option value="discovery">Follow discovery</option>`}<option value="native">Singularr Native</option><option value="connected">Connected manager</option><option value="catalog">Catalog only</option></select></label>
               <p class="st-fine" data-management-note></p>
               <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
@@ -617,6 +619,27 @@
             select.replaceChildren(new Option(placeholder, ''), ...items.map(o => new Option(o.label, o.id)));
             if (items.some(o => o.id === chosen)) select.value = chosen;
           };
+          const savedSource = current.definition?.plexSource;
+          const sources = options?.data?.plexSources || [];
+          const sourceKey = b => JSON.stringify([b.source, b.machine, b.section, b.kind]);
+          const sourceSelect = form.elements.plexSource;
+          const populateSources = saved => {
+            if (!sourceSelect) return;
+            sourceSelect.replaceChildren(new Option('No linked section', ''));
+            for (const {name, binding, linkedLibrary} of sources.filter(o => o.binding.kind === kind)) {
+              const claimed = linkedLibrary && linkedLibrary !== l?.id;
+              const option = new Option(`${name} · ${intName(binding.source)} · Section ${binding.section}${claimed ? ' (already linked)' : ''}`, sourceKey(binding));
+              option.disabled = !!claimed;
+              sourceSelect.add(option);
+            }
+            if (saved) {
+              const key = sourceKey(saved);
+              if (![...sourceSelect.options].some(o => o.value === key))
+                sourceSelect.add(new Option(`Unavailable · ${intName(saved.source)} · Section ${saved.section}`, key));
+              sourceSelect.value = key;
+            }
+          };
+          populateSources(savedSource);
           const managers = chosen => populate(manager, available.managers.map(m => ({id:m.id,label:m.name})), chosen, 'Choose a manager');
           managers(c.manager || current.discoveredManager || (creating && available.managers.length === 1 ? available.managers[0].id : null));
           const note = $('[data-management-note]', form);
@@ -641,6 +664,7 @@
           form.elements.kind?.addEventListener('change', e => {
             kind = e.target.value;
             available = options.data[kind];
+            populateSources(null);
             managers(available.managers.length === 1 ? available.managers[0].id : null); fields(null); folderPicker.setKind(kind);
           });
           $('[data-library-defaults]', form)?.addEventListener('click', () => {
@@ -659,7 +683,11 @@
             save.disabled = true;
             const choices = {displayName: displayName.value.trim() || null, mode: mode.value, manager: mode.value === 'connected' ? manager.value : null, profile: profile.disabled ? null : profile.value, visible: visible.checked};
             const definition = owned ? {kind, choices, destinations: folderPicker.value()} : null;
+            if (sourceSelect?.value) {
+              definition.plexSource = sources.find(o => sourceKey(o.binding) === sourceSelect.value)?.binding || savedSource;
+            }
             const body = creating ? definition : owned ? {revision:current.revision,definition} : {revision:current.revision,binding:current.binding,choices};
+            if (!creating && savedSource && !sourceSelect.value) body.unlinkPlexSource = true;
             const r = await MQ.send(creating ? 'POST' : 'PATCH', route, body, undefined, creating ? {headers:{'Idempotency-Key':requestKey}} : {});
             if (!dlg.el.isConnected) return;
             if (r.ok) { dlg.close(); if (creating && r.data?.id) MQ.hash.set({open:r.data.id}); location.reload(); return; }

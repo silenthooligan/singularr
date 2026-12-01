@@ -181,8 +181,16 @@ def exercise_defined_library(page, base, retry=False):
     form = page.locator("#library-configuration")
     kind = form.get_by_label("Media type")
     kind.select_option("show")
+    source = form.get_by_label("Plex source", exact=True)
+    if retry:
+        expect(source.locator("option")).to_have_count(2)
+        source.select_option(label="TV · plex · Section 2")
     expect(form.get_by_role("status")).to_contain_text("No show mount")
     kind.select_option("movie")
+    if retry:
+        expect(source).to_have_value("")
+        expect(source.get_by_role("option", name="Archive · plex · Section 3 (already linked)")).to_have_js_property("disabled", True)
+        source.select_option(label="Films · plex · Section 1")
     form.get_by_label("Display name").fill("Fixture collection")
     form.get_by_label("Management", exact=True).select_option("catalog")
     form.get_by_label("Subfolder", exact=True).select_option("Family")
@@ -227,6 +235,9 @@ def exercise_defined_library(page, base, retry=False):
     edit.click()
     expect(form.get_by_label("Display name")).to_have_value("Fixture collection")
     expect(form.locator("[data-destinations] li")).to_have_count(2)
+    if retry:
+        expect(source.locator("option:checked")).to_have_text("Films · plex · Section 1")
+        source.select_option("")
     form.get_by_label("Display name").fill("Family archive fixture")
     page.get_by_role("button", name="Save library", exact=True).click()
     expect(page.get_by_role("heading", name="Family archive fixture", exact=True)).to_be_visible()
@@ -270,6 +281,8 @@ def library_creation(browser, base, width):
         if name == "libraries/lib-fixture":
             if req.method == "PATCH":
                 assert req.post_data_json["revision"] == record["revision"]
+                assert record["definition"]["plexSource"]["section"] == "1"
+                assert req.post_data_json["unlinkPlexSource"] is True
                 record["revision"] += 1; record["definition"] = req.post_data_json["definition"]
             if req.method == "DELETE":
                 assert parse_qs(url.query)["revision"] == [str(record["revision"])]
@@ -281,7 +294,10 @@ def library_creation(browser, base, width):
             return route.fulfill(json=dict(root="/media/fixture" if movie else None,relative=relative,visible=movie,
                 workspaceWritable=False,availableBytes=1024,children=["Family"] if movie and not relative else [],more=False))
         options=dict(managers=[],nativeProfiles=["film"])
-        data = {"libraries":{"libraries":section,"canCreate":True},"libraries/options":{"movie":options,"show":options},
+        sources = [{"name":n, "binding":{"source":"plex","machine":"fixture-1","section":k,"kind":media},
+                    "linkedLibrary": "other" if k == "3" else None} for k, n, media in
+                   (("1","Films","movie"),("2","TV","show"),("3","Archive","movie"))]
+        data = {"libraries":{"libraries":section,"canCreate":True},"libraries/options":{"movie":options,"show":options,"plexSources":sources},
             "whoami":{"kind":"owner"},"workspace":{"name":"Test","libraries":section},
             "settings":{"sections":[{"id":"libraries","label":"Libraries","groups":[],"panels":["libraries"]}]}}
         route.fulfill(json=data.get(name,{}))

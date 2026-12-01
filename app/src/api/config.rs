@@ -861,6 +861,9 @@ async fn libraries(
     }
     let can_create = caller.allows(Need::change(Area::Library, "configuration"));
     for record in crate::catalog::defined::active(&state.pool).await? {
+        if let Some(source) = &record.section_library {
+            libraries.retain(|row| row.id != *source);
+        }
         let d = record.definition;
         let c = d.choices;
         libraries.push(super::panels::LibraryPanel {
@@ -886,13 +889,13 @@ async fn libraries(
                 })
                 .collect(),
             locations: vec![],
-            plex_key: None,
-            titles: Some(0),
-            have: Some(0),
+            plex_key: record.section_key,
+            titles: Some(record.titles),
+            have: None,
             episodes: None,
             albums: None,
             tracks: None,
-            size: Some(0),
+            size: None,
             scanned: None,
         });
     }

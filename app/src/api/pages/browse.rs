@@ -321,6 +321,7 @@ struct Search {
     terms: Vec<(String, bool)>,
     library: Option<String>,
     library_name: Option<String>,
+    owner_defined: bool,
     view: String,
     sort: String,
     descending: bool,
@@ -371,6 +372,7 @@ impl Search {
             view: view.to_owned(),
             library: q.library.filter(|s| !s.is_empty()),
             library_name: None,
+            owner_defined: false,
             sort: order(q.sort.as_deref().unwrap_or(if view == "recent" {
                 "added"
             } else {
@@ -387,6 +389,12 @@ impl Search {
 
     fn scope(&self, b: &mut Builder) {
         if let Some(id) = &self.library {
+            if self.owner_defined {
+                b.push(" AND b.title_id IN (SELECT title_id FROM defined_plex_titles WHERE id=")
+                    .push_bind(id.clone())
+                    .push(")");
+                return;
+            }
             b.push(" AND (b.facets @> ")
                 .push_bind(json!({"library": [id]}));
             if let Some(name) = &self.library_name {
@@ -549,21 +557,18 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
         return Ok(result);
     }
     if let Some(id) = &q.library {
-        // An independent definition has no source binding yet. Its display name cannot confer catalog membership.
-        let unbound: bool =
+        q.owner_defined =
             sqlx::query_scalar("SELECT EXISTS(SELECT FROM defined_libraries WHERE id=$1)")
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
-        if unbound {
-            tx.commit().await?;
-            return Ok(result);
+        if !q.owner_defined {
+            q.library_name =
+                sqlx::query_scalar("SELECT name FROM workspace_library_sources WHERE id=$1")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
         }
-        q.library_name =
-            sqlx::query_scalar("SELECT name FROM workspace_library_sources WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
     }
     // Media names without aliases can vary with the indexed files. A name is a prefix-only
     // search term when the library actually uses it, just like the table's media.terms.
@@ -595,13 +600,18 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
     let cache = &state.pages.movie_browse;
     let at = q.since + TimeDelta::days(30);
     let scope = (q.library.clone(), q.library_name.clone());
-    let summary = match cache.libraries.get(generation, scope.clone(), at) {
-        Some(summary) => summary,
-        None => {
-            let summary = library_summary(&mut tx, &q).await?;
-            cache
-                .libraries
-                .put(generation, scope, at, summary.expires, summary)
+    // Link edits and inventory removal become visible at commit, independently of the movie index generation.
+    let summary = if q.owner_defined {
+        std::sync::Arc::new(library_summary(&mut tx, &q).await?)
+    } else {
+        match cache.libraries.get(generation, scope.clone(), at) {
+            Some(summary) => summary,
+            None => {
+                let summary = library_summary(&mut tx, &q).await?;
+                cache
+                    .libraries
+                    .put(generation, scope, at, summary.expires, summary)
+            }
         }
     };
     result.library_bytes = summary.bytes;

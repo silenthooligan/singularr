@@ -52,6 +52,8 @@ fn title_filters(
     if let Some(library) = q.library.as_deref().filter(|v| !v.is_empty()) {
         qb.push(" AND (EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding AND ts.library_id = ")
             .push_bind(library.to_string())
+            .push(") OR EXISTS (SELECT 1 FROM defined_plex_titles linked WHERE linked.title_id=t.id AND linked.id=")
+            .push_bind(library.to_string())
             .push(") OR EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id AND te.library_id = ")
             .push_bind(library.to_string())
             .push("))");

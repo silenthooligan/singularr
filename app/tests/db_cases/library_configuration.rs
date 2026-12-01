@@ -445,3 +445,136 @@ async fn defined_library_revision_history_survives_the_0052_rollback() {
     assert_eq!(history, vec![(1, false), (2, true)]);
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn plex_links_follow_typed_server_identity_and_release_the_section_on_archive() {
+    let Some(db) = TestDb::new("plex_library_link").await else {
+        return;
+    };
+    let pool = &db.pool;
+    sqlx::raw_sql("INSERT INTO engine_state(engine,kind) VALUES ('source-a','plex'),('source-b','plex'),('other','sonarr');
+        INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES
+        ('s1','Cinema','movie','source-a','1','original'),('s2','Cinema','movie','source-b','1','second'),
+        ('s3','Cinema','show','source-a','2','original'),('s4','Cinema','movie','other','1','second');
+        INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id) VALUES
+        ('m1','movie','First','First',1),('m2','movie','Second','Second',2);
+        INSERT INTO title_server(server,rating_key,library_id,title_id,edition)
+          SELECT i.server,i.rkey,i.lib,t.id,i.edition FROM
+          (VALUES ('source-a','1','s1','m1','Theatrical'),('source-a','2','s1','m1','Extended'),
+                  ('source-b','1','s2','m2','Theatrical')) i(server,rkey,lib,key,edition)
+          JOIN titles t ON t.ext_key=i.key;
+        INSERT INTO movie_browse_titles(title_id,item,facets,search_text)
+          SELECT id,jsonb_build_object('title',title,'id','movie-'||tmdb_id),'{}',title FROM titles WHERE ext_key IN ('m1','m2');
+        UPDATE movie_browse_state SET ready=true;")
+        .execute(pool).await.unwrap();
+    let app = routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    let options = get_ok(&app, "/api/v1/libraries/options").await;
+    let options = options["plexSources"].as_array().unwrap();
+    assert_eq!(options.len(), 3);
+    let source = options
+        .iter()
+        .find(|x| x["binding"]["source"] == "source-a" && x["binding"]["section"] == "1")
+        .unwrap()["binding"]
+        .clone();
+    let d = json!({"kind":"movie","choices":{"displayName":"My Cinema","mode":"catalog","visible":true},"destinations":[],"plexSource":source});
+    let payload = d.to_string();
+    let a = [OWNER[0], ("idempotency-key", "a")];
+    let b = [OWNER[0], ("idempotency-key", "b")];
+    let (left, right) = tokio::join!(
+        call(&app, "POST", "/api/v1/libraries", &a, Some(&payload)),
+        call(&app, "POST", "/api/v1/libraries", &b, Some(&payload))
+    );
+    let (winner, other_key) = if left.0 == StatusCode::CREATED {
+        assert_eq!(right.0, StatusCode::CONFLICT);
+        (&left.2, b)
+    } else {
+        assert_eq!(left.0, StatusCode::CONFLICT);
+        assert_eq!(right.0, StatusCode::CREATED);
+        (&right.2, a)
+    };
+    let id = winner["id"].as_str().unwrap();
+    let path = format!("/api/v1/libraries/{id}");
+    let browse = format!("/api/v1/library/movies/browse?library={id}");
+    let verify = get_ok(&app, &browse).await;
+    assert_eq!(verify["total"], 1);
+    assert_eq!(super::table_rows(&verify)[0]["title"], "First");
+    let listing = get_ok(&app, "/api/v1/workspace").await;
+    let entries = listing["libraries"].as_array().unwrap();
+    assert!(entries.iter().any(|r| r["id"] == "s2"));
+    assert!(!entries.iter().any(|r| r["id"] == "s1"));
+    assert_eq!(entries.iter().find(|r| r["id"] == id).unwrap()["titles"], 1);
+    // A legacy editor can rename a linked definition without clearing its source.
+    let mut legacy = d.clone();
+    legacy.as_object_mut().unwrap().remove("plexSource");
+    legacy["choices"]["displayName"] = json!("New name");
+    let edit = json!({"revision":1,"definition":legacy}).to_string();
+    let updated = call(&app, "PATCH", &path, OWNER, Some(&edit)).await;
+    assert_eq!(updated.0, StatusCode::OK);
+    assert_eq!(updated.2["definition"]["plexSource"], source);
+    sqlx::query("UPDATE libraries SET machine_id='replacement' WHERE id='s1'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(&app, &browse).await["libraryTotal"], 0);
+    assert_eq!(
+        get_ok(&app, &format!("{browse}&select=ids")).await["ids"],
+        json!([])
+    );
+    sqlx::query("UPDATE libraries SET machine_id='original',name='New Plex name' WHERE id='s1'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(&app, &browse).await["total"], 1);
+    let wrong = json!({"revision":2,"definition":{"plexSource":{"kind":"show", "source":"source-a","machine":"original","section":"2"},
+                  "kind":"movie","choices":d["choices"],"destinations":[]}});
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&wrong.to_string()))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let unlink = json!({"revision":2,"definition":legacy,"unlinkPlexSource":true});
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&unlink.to_string()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(get_ok(&app, &browse).await["total"], 0);
+    assert_eq!(
+        get_ok(&app, &format!("{path}?revision=2")).await["definition"]["plexSource"],
+        source
+    );
+    let next = call(
+        &app,
+        "POST",
+        "/api/v1/libraries",
+        &other_key,
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(next.0, StatusCode::CREATED);
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!(
+                "/api/v1/libraries/{}?revision=1",
+                next.2["id"].as_str().unwrap()
+            ),
+            OWNER,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        get_ok(&app, "/api/v1/workspace").await["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "s1")
+    );
+    db.drop_db().await;
+}

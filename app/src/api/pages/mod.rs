@@ -73,7 +73,7 @@ async fn library_answer(
             let table = if query.posters {
                 library::poster_index(&state.pool, kind, query.first_page).await?
             } else {
-                library::table(&state.pool, kind, &state.policy.current().policy).await?
+                library::table(&state.pool, kind, &state.policy.current().policy, None).await?
             };
             let body = serde_json::to_vec(&table)
                 .map_err(|e| AppError::Internal(format!("the table could not be written: {e}")))?;
@@ -142,15 +142,42 @@ async fn browse_movies(
     Ok(Json(browse::answer(&state, query).await?))
 }
 
+#[derive(serde::Deserialize)]
+struct ShowLibraryQuery {
+    library: Option<String>,
+}
+
 /// Every show as one row of `{columns, rows}`: facts, status, seasons, episodes and what the
 /// library has of them, the next airing, state, profile, size, plays. Cacheable: `ETag` and
 /// 30 seconds.
 #[utoipa::path(get, path = "/api/v1/library/shows", tag = "pages",
+    params(("library" = Option<String>, Query, description = "Limit to observed Plex holdings of this library ID.")),
     responses((status = 200, body = LibraryTable), (status = 304, description = "The tag sent is current"), (status = 401, body = ProblemDoc)))]
 async fn library_shows(
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ShowLibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    if let Some(id) = query.library {
+        // A scoped read never reuses the global show-table cache or falls back to a display name.
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT title_id FROM defined_plex_titles WHERE id=$1
+            UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
+              ON s.library=t.library_id AND s.source=t.server
+            WHERE s.library=$1 AND s.kind='show'",
+        )
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await?;
+        let table = library::table(
+            &state.pool,
+            TitleKind::Show,
+            &state.policy.current().policy,
+            Some(&ids),
+        )
+        .await?;
+        return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(table)).into_response());
+    }
     library_answer(&state, &headers, TitleKind::Show, MoviesQuery::default()).await
 }
 
