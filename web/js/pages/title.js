@@ -239,7 +239,7 @@
       <ul class="mq-provider-icons">${services.map((s,i) => {
         const alternate = s.offers.find(o => o.logo && o.logo !== s.logo)?.logo;
         return html`<li><button type="button" class="mq-provider-icon" aria-label="${s.name}" data-tip="${s.name}" aria-expanded="false" aria-controls="watch-offers-${i}">
-          <span class="mq-provider-fallback" aria-hidden="true">${fmt.initials(s.name)}</span>${s.logo ? html`<img src="${MQ.img(s.logo,'w92')}" data-alternate="${alternate ? MQ.img(alternate,'w92') : ''}" alt="" loading="lazy" width="40" height="40">` : ''}
+          <span class="mq-provider-fallback" aria-hidden="true">${fmt.initials(s.name)}</span>${s.logo ? html`<img src="${MQ.img(s.logo,'w92')}" data-keep="1" data-alternate="${alternate ? MQ.img(alternate,'w92') : ''}" alt="" loading="lazy" width="40" height="40">` : ''}
         </button></li>`;
       })}</ul>
       ${services.map((s,i) => html`<div class="mq-provider-offers" id="watch-offers-${i}" hidden>

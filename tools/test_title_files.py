@@ -79,6 +79,7 @@ def check(browser, base, width):
     service = providers.get_by_role("button", name="Paramount+", exact=True)
     service.scroll_into_view_if_needed()
     expect(service.locator("img")).to_have_attribute("src", re.compile(r"/plan\.png$"))
+    assert service.locator("img").evaluate("async img => { await img.decode(); return img.naturalWidth > 0 }")
     offer = providers.get_by_text("Paramount+ Amazon Channel", exact=True)
     expect(offer).to_be_hidden()
     service.press("Enter")
