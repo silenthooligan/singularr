@@ -189,7 +189,7 @@ def exercise_defined_library(page, base, retry=False):
     kind.select_option("movie")
     if retry:
         expect(source).to_have_value("")
-        expect(source.get_by_role("option", name="Archive · plex · Section 3 (already linked)")).to_be_disabled()
+        expect(source.get_by_role("option", name="Archive · plex · Section 3 (already linked)")).to_have_js_property("disabled", True)
         source.select_option(label="Films · plex · Section 1")
     form.get_by_label("Display name").fill("Fixture collection")
     form.get_by_label("Management", exact=True).select_option("catalog")
