@@ -1,5 +1,5 @@
 //! Owner-defined library records. Archiving retires an identity while preserving it for old jobs.
-use super::configuration::Choices;
+use super::configuration::{Binding, Choices};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, types::Json};
 use utoipa::ToSchema;
@@ -19,6 +19,13 @@ pub struct LibraryDefinition {
     pub kind: String,
     pub choices: Choices,
     pub destinations: Vec<LibraryDestination>,
+    /// Verified Plex integration, server identity, section key and media type.
+    #[serde(
+        default,
+        rename = "plexSource",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plex_source: Option<Binding>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]
@@ -30,9 +37,58 @@ pub struct DefinedLibrary {
     pub definition: LibraryDefinition,
 }
 
-pub async fn active(pool: &PgPool) -> Result<Vec<DefinedLibrary>, sqlx::Error> {
-    sqlx::query_as("SELECT id,revision,archived,definition FROM defined_libraries WHERE NOT archived ORDER BY lower(definition->'choices'->>'displayName'),id")
-        .fetch_all(pool).await
+#[derive(Debug, sqlx::FromRow)]
+pub struct ActiveLibrary {
+    pub id: String,
+    #[sqlx(json)]
+    pub definition: LibraryDefinition,
+    pub section_library: Option<String>,
+    pub section_key: Option<String>,
+    pub titles: i64,
+}
+
+pub async fn active(pool: &PgPool) -> Result<Vec<ActiveLibrary>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id,d.definition,s.library AS section_library,s.section AS section_key,
+        (SELECT count(*) FROM defined_plex_titles t WHERE t.id=d.id) AS titles
+        FROM defined_libraries d LEFT JOIN defined_plex_sections s ON s.id=d.id
+        WHERE NOT d.archived ORDER BY lower(d.definition->'choices'->>'displayName'),d.id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct PlexSourceOption {
+    pub name: String,
+    #[sqlx(json)]
+    pub binding: Binding,
+    pub linked_library: Option<String>,
+}
+
+pub async fn source_options(pool: &PgPool) -> Result<Vec<PlexSourceOption>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.observed_name AS name, jsonb_build_object('source',s.source,
+        'machine',s.machine,'section',s.section,'kind',s.kind) AS binding, d.id AS linked_library
+        FROM linkable_plex_sections s LEFT JOIN defined_plex_sections d ON d.library=s.library
+        ORDER BY lower(s.observed_name),s.source,s.section",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn observed(conn: &mut PgConnection, binding: &Binding) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM linkable_plex_sections
+        WHERE (source,machine,section,kind)=($1,$2,$3,$4))",
+    )
+    .bind(&binding.source)
+    .bind(&binding.machine)
+    .bind(&binding.section)
+    .bind(&binding.kind)
+    .fetch_one(conn)
+    .await
 }
 
 pub async fn read(

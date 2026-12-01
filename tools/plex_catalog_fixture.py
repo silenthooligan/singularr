@@ -151,6 +151,27 @@ def exercise(phase):
         route = f"/api/v1/library/posters/{kind}/{TMDB}"
         assert record["poster"] == row["poster"] == route
         cover(route, ("101", "303") if kind == "movie" else ("202",))
+    # Create once; after restart the same request returns the saved identity and exact revision.
+    sources = {s["binding"]["section"]: s for s in read("/libraries/options")["plexSources"]}
+    linked = {}
+    def movies_for(library):
+        return read("/library/movies/browse?" + urlencode({"library": library}))
+    for section, kind in (("3", "movie"), ("2", "show")):
+        definition = {"kind": kind, "choices": {"displayName": "Family collection", "visible": True, "mode": "catalog"},
+                      "destinations": [], "plexSource": sources[section]["binding"]}
+        status, saved = api("/libraries", "POST", definition, "linked-" + kind)
+        assert status == (201 if phase == "install" else 200), (status, saved)
+        linked[kind] = saved["id"]
+        assert read("/libraries/" + saved["id"] + "?revision=1")["definition"]["plexSource"] == definition["plexSource"]
+        matching = read("/titles?" + urlencode({"kind": kind, "library": saved["id"]}))["items"]
+        assert [r["id"] for r in matching] == [by_kind[kind]["id"]]
+    workspace = read("/workspace")["libraries"]
+    assert {entry["id"] for entry in workspace if entry["name"] == "Family collection"} == set(linked.values())
+    assert not {"plex-2", "plex-3"}.intersection(entry["id"] for entry in workspace)
+    assert all(entry["titles"] == 1 for entry in workspace if entry["id"] in linked.values())
+    eventually("linked movie in the browse index", lambda: movies_for(linked["movie"])["total"] == 1)
+    scoped = read("/library/shows?library=" + linked["show"])
+    assert [row[scoped["columns"].index("id")] for row in scoped["rows"]] == [f"show-{TMDB}"]
     if phase == "install":
         return
 
@@ -192,6 +213,7 @@ def exercise(phase):
     assert len(remaining) == 1 and remaining[0]["id"] == by_kind["movie"]["id"]
     assert remaining[0]["libraries"] == ["plex-1"]
     cover(movie_art, ("101",))
+    assert movies_for(linked["movie"])["total"] == 0, "An edition held only in another section leaked into the linked library"
     ART_STATE.write_text("malformed")
     cover(show_art, error=502)
     ART_STATE.unlink()
@@ -213,6 +235,8 @@ def exercise(phase):
     assert read(search)["library"] == [], "The old Plex credential's search hits survived rotation"
     cover(movie_art, error=404)
     cover(show_art, error=404)
+    assert movies_for(linked["movie"])["total"] == 0
+    assert read("/library/shows?library=" + linked["show"])["rows"] == []
 
 
 if __name__ == "__main__":

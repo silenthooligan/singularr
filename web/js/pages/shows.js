@@ -22,12 +22,17 @@
       const libs = (ws.libraries || []).filter(l => l.kind === 'show');
       const selectedLibrary = MQ.param('library');
       const lib = selectedLibrary ? libs.find(l => l.id === selectedLibrary) : libs.length === 1 && !libs[0].ownerDefined ? libs[0] : null;
-      const unbound = selectedLibrary && (!lib || lib.ownerDefined);
-      const data = unbound ? {columns: [], rows: []} : await MQ.data('library-shows.json');
+      const linked = MQ.live && lib?.ownerDefined && lib.plexKey;
+      const unbound = selectedLibrary && (!lib || (lib.ownerDefined && !linked));
+      let data;
+      if (linked) {
+        data = await MQ.fetchJson('/library/shows?library=' + encodeURIComponent(lib.id), {cache: 'no-store'});
+        if (!Array.isArray(data?.rows)) throw new Error('Incomplete show library response');
+      } else data = unbound ? {columns: [], rows: []} : await MQ.data('library-shows.json');
       const all = MQ.rows(data);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
       const words = data?.words || {};
-      const rows = lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
+      const rows = !linked && lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
       const libraries = [...new Set(rows.flatMap(MQ.libraryKeys))];
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
       const eps = rows.reduce((n, r) => n + (r.episodes || 0), 0);
@@ -117,8 +122,8 @@
           /* A show with every episode in the library carries an olive bar. */
           return raw(complete(r) ? card.replace('<span style="--p:', '<span data-tone="ok" style="--p:') : card);
         },
-        api: `GET /api/v1/library/shows${lib && libs.length > 1 ? `?library=${lib.id}` : ''}`,
-        empty: { title: 'No shows', icon: 'show' },
+        api: `GET /api/v1/library/shows${linked ? `?library=${encodeURIComponent(lib.id)}` : ''}`,
+        empty: { title: 'No shows', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available Plex source in Settings → Libraries to browse its titles here.' : '', icon: 'show' },
       });
 
       host.addEventListener('click', e => {

@@ -317,8 +317,13 @@ pub async fn poster_index(
 }
 
 /// The whole table of one kind.
-pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult<LibraryTable> {
-    let rows = library_cells(pool, kind, policy, None).await?;
+pub async fn table(
+    pool: &PgPool,
+    kind: TitleKind,
+    policy: &Policy,
+    ids: Option<&[i64]>,
+) -> AppResult<LibraryTable> {
+    let rows = library_cells(pool, kind, policy, ids).await?;
     let columns: &[&str] = match kind {
         TitleKind::Movie => &MOVIE_COLUMNS,
         TitleKind::Show => &SHOW_COLUMNS,
@@ -377,7 +382,8 @@ pub(super) async fn library_cells(
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let mut ratings = json!(readings);
-            if ids.is_some()
+            if kind == TitleKind::Movie
+                && ids.is_some()
                 && let Some(values) = ratings.as_array_mut()
             {
                 for reading in values {

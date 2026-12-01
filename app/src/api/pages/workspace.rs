@@ -296,6 +296,9 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                 item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
             }
             for record in crate::catalog::defined::active(pool).await? {
+                if let Some(source) = &record.section_library {
+                    items.retain(|row| row.id != *source);
+                }
                 let d = record.definition;
                 let c = d.choices;
                 items.push(WorkspaceLibrary {
@@ -304,12 +307,12 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                     id: record.id,
                     kind: d.kind,
                     name: c.display_name.unwrap_or_default(),
-                    plex_key: None,
+                    plex_key: record.section_key,
                     manager: c.manager,
                     locations: vec![],
-                    titles: Some(0),
-                    have: Some(0),
-                    size: Some(0),
+                    titles: Some(record.titles),
+                    have: None,
+                    size: None,
                     episodes: None,
                     albums: None,
                     artists: None,

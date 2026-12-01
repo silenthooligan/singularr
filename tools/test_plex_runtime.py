@@ -82,10 +82,12 @@ def eventually(label, observe, seconds=90):
     raise RuntimeError(f"Timed out waiting for {label}")
 
 
-def api(path, method="GET", body=None):
+def api(path, method="GET", body=None, key=None):
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json", "X-Edge-Token": os.environ["FIXTURE_EDGE"],
                "X-Auth-Request-Email": "owner@example.com"}
+    if key:
+        headers["Idempotency-Key"] = key
     req = Request("http://workspace:3000/api/v1" + path, data=data, headers=headers, method=method)
     try:
         with urlopen(req, timeout=40 if method in ("PUT", "DELETE") else 6) as response:

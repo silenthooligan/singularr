@@ -28,15 +28,18 @@ use utoipa::{IntoParams, ToSchema};
 pub(super) struct LibraryCreationOptions {
     movie: LibraryManagementOptions,
     show: LibraryManagementOptions,
+    #[serde(rename = "plexSources")]
+    plex_sources: Vec<defined::PlexSourceOption>,
 }
 #[utoipa::path(get,path="/api/v1/libraries/options",tag="catalog",responses((status=200,body=LibraryCreationOptions)))]
 pub(super) async fn library_editor_options(
     State(s): State<AppState>,
-) -> Json<LibraryCreationOptions> {
-    Json(LibraryCreationOptions {
+) -> AppResult<Json<LibraryCreationOptions>> {
+    Ok(Json(LibraryCreationOptions {
         movie: library_configuration::options(&s, "movie"),
         show: library_configuration::options(&s, "show"),
-    })
+        plex_sources: defined::source_options(&s.pool).await?,
+    }))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -141,6 +144,11 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
             "Choose a movie or show library and its management mode.",
         ));
     }
+    if d.plex_source.as_ref().is_some_and(|b| b.kind != d.kind) {
+        return Err(AppError::bad_request(
+            "Choose a Plex section with the same media type as this library.",
+        ));
+    }
     if d.destinations.len() > 16 {
         return Err(AppError::bad_request(
             "Choose up to 16 destination folders.",
@@ -173,6 +181,10 @@ async fn validate(
     Ok(())
 }
 
+fn link_collision(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(|db| db.constraint()) == Some("defined_library_plex_source")
+}
+
 fn conflict(reason: &str) -> Response {
     super::config::conflict_of("Library changed", reason)
 }
@@ -195,12 +207,28 @@ pub(super) async fn create_library(
     let key = super::acts::key_of(&headers, &actor, "")?;
     normalize(&mut d)?;
     let mut tx = s.journal.begin(&s.pool).await?;
-    let Some(rec) = defined::insert(tx.conn(), &key, &d).await? else {
+    if d.plex_source.is_some() {
+        crate::catalog::store::lock_inventory(tx.conn()).await?;
+    }
+    let inserted = match defined::insert(tx.conn(), &key, &d).await {
+        Err(e) if link_collision(&e) => {
+            return Ok(conflict("Another library already uses this Plex section."));
+        }
+        result => result?,
+    };
+    let Some(rec) = inserted else {
         return Ok(match defined::replay(tx.conn(), &key, &d).await? {
             Some(saved) => Json(saved).into_response(),
             None => conflict("This creation key already belongs to another library definition."),
         });
     };
+    if let Some(binding) = &d.plex_source
+        && !defined::observed(tx.conn(), binding).await?
+    {
+        return Ok(conflict(
+            "This Plex section has changed or is unavailable. Reload the library editor.",
+        ));
+    }
     validate(&s, &mut d, &[]).await?;
     tx.append_one(event(
         "library_created",
@@ -241,6 +269,9 @@ pub(super) async fn read_defined_library(
 pub(super) struct UpdateLibraryDefinition {
     revision: i64,
     definition: LibraryDefinition,
+    /// Explicitly remove the existing source. Omitting plexSource preserves links for older clients.
+    #[serde(default, rename = "unlinkPlexSource")]
+    unlink_plex_source: bool,
 }
 #[utoipa::path(patch,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path)),request_body=UpdateLibraryDefinition,responses((status=200,body=DefinedLibrary),(status=409,description="Library changed or archived")))]
 pub(super) async fn update_defined_library(
@@ -264,11 +295,37 @@ pub(super) async fn update_defined_library(
             "The media type of an existing library is fixed.",
         ));
     }
+    if u.unlink_plex_source && u.definition.plex_source.is_some() {
+        return Err(AppError::bad_request(
+            "Choose either a Plex section or unlink.",
+        ));
+    }
+    if u.definition.plex_source.is_none() && !u.unlink_plex_source {
+        u.definition
+            .plex_source
+            .clone_from(&current.definition.plex_source);
+    }
+    if current.definition.plex_source != u.definition.plex_source {
+        crate::catalog::store::lock_inventory(tx.conn()).await?;
+        if let Some(binding) = &u.definition.plex_source
+            && !defined::observed(tx.conn(), binding).await?
+        {
+            return Ok(conflict(
+                "This Plex section has changed or is unavailable. Reload the library editor.",
+            ));
+        }
+    }
     if current.definition == u.definition {
         return Ok(Json(current).into_response());
     }
     validate(&s, &mut u.definition, &current.definition.destinations).await?;
-    let Some(saved) = defined::change(tx.conn(), &id, u.revision, &u.definition).await? else {
+    let changed = match defined::change(tx.conn(), &id, u.revision, &u.definition).await {
+        Err(e) if link_collision(&e) => {
+            return Ok(conflict("Another library already uses this Plex section."));
+        }
+        result => result?,
+    };
+    let Some(saved) = changed else {
         return Ok(conflict(
             "This library changed. Reopen its configuration before saving.",
         ));
