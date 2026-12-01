@@ -414,8 +414,8 @@
       "writes": []
     },
     {
-      "available": false,
-      "description": "Indexers",
+      "available": true,
+      "description": "Movie and episode indexers",
       "fields": [
         {
           "help": "As reached from the server",
@@ -437,7 +437,11 @@
       "group": "indexers",
       "label": "Prowlarr",
       "max": null,
-      "reads": [],
+      "reads": [
+        "Movie and TV search capabilities",
+        "Sync profiles",
+        "Indexer availability"
+      ],
       "type": "prowlarr",
       "writes": []
     },

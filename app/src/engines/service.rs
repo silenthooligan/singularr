@@ -67,6 +67,7 @@ pub struct EngineSet {
     pub processors: Vec<Arc<dyn Processor>>,
     /// The play history plays are imported from (Tautulli), when it is configured.
     pub play_history: Option<Arc<dyn PlayHistory>>,
+    pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
     pub access: AccessBook,
@@ -206,6 +207,15 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     for c in config.downloads.iter().filter(|c| c.configured()) {
         if let Some(url) = &c.url {
             allow.allow_integration(&c.id, url, clients::calls(c.kind))?;
+        }
+    }
+    for i in config
+        .integrations
+        .iter()
+        .filter(|i| i.kind == IntegrationType::Prowlarr && i.configured())
+    {
+        if let Some(url) = &i.url {
+            allow.allow_integration(&i.id, url, singularr_connector_prowlarr::calls())?;
         }
     }
     for site in config.seerr.iter().filter(|s| s.configured()) {
@@ -356,6 +366,32 @@ impl EngineSet {
             });
             history
         });
+        let mut indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>> = Vec::new();
+        for i in config
+            .integrations
+            .iter()
+            .filter(|i| i.kind == IntegrationType::Prowlarr)
+        {
+            let configured = i.configured();
+            slots.push(EngineSlot {
+                id: i.id.clone(),
+                kind: i.kind.as_str().to_owned(),
+                library: None,
+                configured,
+            });
+            if let (Some(base), Some(key)) = (&i.url, &i.secret) {
+                use singularr_connector_prowlarr::{INDEXERS, PROFILES, Prowlarr, STATUS};
+                let endpoint = |path: &str| {
+                    out.api_key_endpoint(format!("{}{path}", base.trim_end_matches('/')), key)
+                };
+                indexers.push(Arc::new(Prowlarr::new(
+                    i.id.clone(),
+                    endpoint(INDEXERS),
+                    endpoint(PROFILES),
+                    endpoint(STATUS),
+                )));
+            }
+        }
         let mut set = EngineSet::new(arrs, download_clients, slots)
             .with_request_sites(request_sites)
             .with_processors(processors);
@@ -365,6 +401,7 @@ impl EngineSet {
             .map(std::path::PathBuf::from);
         set.media_servers = media_servers;
         set.play_history = play_history;
+        set.indexers = indexers;
         // The book shares the switches of the allowlist the adapters call through, so what it
         // says is what `core::outbound` enforces.
         set.access = super::access::access_book(config, out.allowlist());
@@ -385,6 +422,7 @@ impl EngineSet {
             media_servers: Vec::new(),
             processors: Vec::new(),
             play_history: None,
+            indexers: Vec::new(),
             slots,
             access: AccessBook::default(),
             searches: Searches::default(),
@@ -1445,11 +1483,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(Method::Post, "/stage")]
         );
+        for path in [
+            "/api/v1/indexer",
+            "/api/v1/appprofile",
+            "/api/v1/indexerstatus",
+        ] {
+            assert!(
+                allow
+                    .check_call(
+                        Method::Get,
+                        &format!("http://10.0.0.62:9696{path}"),
+                        &Body::None
+                    )
+                    .is_ok()
+            );
+        }
         assert!(
-            !allow
-                .hosts()
-                .any(|(h, _)| h.as_str() == "http://10.0.0.62:9696"),
-            "a type this version does not read is not listed"
+            allow
+                .check_call(
+                    Method::Post,
+                    "http://10.0.0.62:9696/api/v1/indexer",
+                    &Body::None
+                )
+                .is_err()
         );
         let out = Outbound::new(allow, Duration::from_secs(5)).unwrap();
         let set = EngineSet::from_config(&config, &out);
@@ -1498,12 +1554,12 @@ mod tests {
             crate::core::outbound::Access::Read
         );
         assert!(set.access.acting().is_empty());
-        let unread = integration_view(
+        let indexer = integration_view(
             config.integration("prowlarr").unwrap(),
             None,
             &set.access.of("prowlarr"),
         );
-        assert_eq!(unread.detail, "Not supported");
+        assert_eq!(indexer.detail, "Not contacted");
         // Listed without an address: a slot, and nothing to ask.
         let e = BTreeMap::from([
             ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),

@@ -2356,6 +2356,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "singularr-connector-prowlarr",
  "singularr-connector-tautulli",
  "singularr-core",
  "singularr-platform",
@@ -2372,6 +2373,16 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "singularr-connector-prowlarr"
+version = "0.3.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
 ]
 
 [[package]]

@@ -296,7 +296,7 @@ pub const NZBGET: Manifest = Manifest {
     ..SABNZBD
 };
 
-/// Listed with its configuration and not read.
+/// Indexer inventory, sync profiles and provider availability.
 pub const PROWLARR: Manifest = Manifest {
     type_id: "prowlarr",
     name: "Prowlarr",
@@ -304,8 +304,12 @@ pub const PROWLARR: Manifest = Manifest {
     kinds: &[Kind::Indexer],
     group: Group::Indexers,
     role: "indexers",
-    description: "Indexers",
-    reads: &[],
+    description: "Movie and episode indexers",
+    reads: &[
+        "Movie and TV search capabilities",
+        "Sync profiles",
+        "Indexer availability",
+    ],
     env_prefixes: &["PROWLARR"],
     secret: API_KEY,
     takes_user: false,

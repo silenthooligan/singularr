@@ -69,6 +69,29 @@ def check(browser, base, width):
     expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
     page.goto(base + f"/settings#tab=integrations&role=downloads&open={ident}")
     expect(page.get_by_role("dialog")).to_contain_text(name)
+    # A configured Prowlarr can be used with Native. Exercise a real drawer with a synthetic inventory.
+    template = next(i for i in answers["integrations"]["integrations"] if i["group"] == "downloads")
+    source = dict(template, id="media-indexers", type="prowlarr", group="indexers", name="Media indexers",
+                  role="indexers", configured=True, writes=[], actions=[], jobs=[])
+    answers["integrations"]["integrations"].append(source)
+    answers["integrations/media-indexers"] = dict(source, settings=[], log=[])
+    api_path = "integrations/media-indexers/indexers"
+    answers[api_path] = {"connectorId":"media-indexers","statusAvailable":True,"profilesAvailable":True,
+        "indexers":[{"id":5,"name":"Movie source","protocol":"torrent","enabled":True,"profileKnown":True,"movies":True,
+                     "shows":False,"episodes":False,"automatic":False,"interactive":True,"unavailableUntil":None},
+                    {"id":7,"name":"TV source","protocol":"usenet","enabled":True,"profileKnown":True,"movies":False,
+                     "shows":True,"episodes":True,"automatic":False,"interactive":False,"unavailableUntil":"2070-01-01T00:00:00Z"}]}
+    page.goto(base + "/settings#tab=integrations&role=indexers&open=media-indexers")
+    page.reload()
+    region = page.get_by_role("region", name="Prowlarr indexers")
+    expect(region.get_by_text("Movie source", exact=True)).to_be_visible()
+    expect(region.get_by_text("Season and episode search")).to_be_visible()
+    expect(region.get_by_text("Paused until", exact=False)).to_be_visible()
+    assert region.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    capture("indexer-inventory")
+    answers[api_path]["indexers"] = []
+    region.get_by_role("button", name="Refresh indexers").press("Enter")
+    expect(region.get_by_text("No indexers configured in Prowlarr.")).to_be_visible()
     assert not errors, errors
     page.close()
 

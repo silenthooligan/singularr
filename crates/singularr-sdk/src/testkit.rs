@@ -383,11 +383,11 @@ pub fn check_manifest(m: &crate::manifest::Manifest) -> Result<(), String> {
             return Err(format!("the {what} `{key}` is listed twice"));
         }
     }
-    match (m.read(), m.passes.is_empty()) {
-        (true, true) => Err("the type is read and has no pass".to_string()),
-        (false, false) => Err("the type is not read and has passes".to_string()),
-        _ => Ok(()),
+    if !m.read() && !m.passes.is_empty() {
+        return Err("the type is not read and has passes".to_string());
     }
+    // A connector can serve on-demand reads without running a scheduled pass.
+    Ok(())
 }
 
 /// The check of declared calls, at its place in the test kit.

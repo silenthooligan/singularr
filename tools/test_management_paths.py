@@ -38,7 +38,7 @@ def check(browser, base, width, locked):
         {"type": "radarr", "label": "Radarr", "group": "manager"},
         {"type": "tdarr", "label": "Tdarr", "group": "worker"},
         {"type": "tautulli", "label": "Tautulli", "group": "playback"},
-        {"type": "prowlarr", "label": "Prowlarr", "group": "indexers", "available": False},
+        {"type": "prowlarr", "label": "Prowlarr", "group": "indexers", "available": True},
     ]
 
     def api(route):

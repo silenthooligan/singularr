@@ -64,7 +64,7 @@
 
       const pathField = fields.find(f => f.key === 'general.managementPath');
       const pathNames = { native: 'Singularr Native', connected: 'Connected stack' };
-      const managerTypes = new Set(['radarr', 'sonarr', 'seerr', 'prowlarr']);
+      const managerTypes = new Set(['radarr', 'sonarr', 'seerr']);
       const installedManagers = () => integrations().filter(i => managerTypes.has(i.type) && i.configured !== false);
       const currentPath = () => pathField?.value || (installedManagers().length ? 'connected' : 'native');
       let picked = currentPath();

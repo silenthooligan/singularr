@@ -115,10 +115,7 @@ impl IntegrationType {
 
     /// Services that own management work outside the native workspace.
     pub fn external_manager(self) -> bool {
-        matches!(
-            self,
-            Self::Radarr | Self::Sonarr | Self::Seerr | Self::Prowlarr
-        )
+        matches!(self, Self::Radarr | Self::Sonarr | Self::Seerr)
     }
 
     /// The download client of this type, for a type that is one.
@@ -2275,6 +2272,9 @@ mod tests {
             ("TDARR_URL", "http://worker:8266"),
             ("SINGULARR_MANAGEMENT_PATH", "native"),
         ]);
+        assert_eq!(Config::from(&basic).unwrap().management_path, "native");
+        basic.insert("PROWLARR_URL", "http://indexers:9696");
+        basic.insert("PROWLARR_API_KEY", "test-indexers");
         assert_eq!(Config::from(&basic).unwrap().management_path, "native");
         basic.insert("MOVIES_API_KEY", "test-connector");
         let toml = "[[integration]]\nid='movies'\ntype='radarr'\nurl='http://movies:7878'";

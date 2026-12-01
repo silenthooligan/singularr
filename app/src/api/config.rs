@@ -45,6 +45,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde_json::json;
+use singularr_sdk::indexers::IndexerInventory;
 use singularr_sdk::manifest::{Kind, Manifest};
 use utoipa::OpenApi;
 
@@ -417,6 +418,46 @@ async fn integration_one(
     Ok(Json(integration_detail(&state, &caller, &id).await?))
 }
 
+/// The configured indexers, their movie and episode capabilities, and current readiness.
+#[utoipa::path(get, path = "/api/v1/integrations/{id}/indexers", tag = "system", params(("id" = String, Path)),
+    responses((status = 200, body = IndexerInventory), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 400, body = ProblemDoc)))]
+async fn integration_indexers(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<IndexerInventory> {
+    if !state
+        .config
+        .integration(&id)
+        .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
+    {
+        return Err(AppError::not_found(
+            "There is no indexer connector with this ID.",
+        ));
+    }
+    let source = state
+        .engines
+        .indexers
+        .iter()
+        .find(|s| s.id() == id)
+        .ok_or_else(|| AppError::bad_request("Configure the indexer address and API key first."))?;
+    source
+        .inventory()
+        .await
+        .map(Json)
+        .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
+}
+
+fn indexer_failure(error: &singularr_sdk::kinds::EngineError) -> &'static str {
+    use singularr_sdk::{error::OutboundError, kinds::EngineError};
+    match error {
+        EngineError::Outbound(OutboundError::Status {
+            status: 401 | 403, ..
+        }) => "Prowlarr refused the API key.",
+        EngineError::Decode { .. } => "Prowlarr returned an unreadable indexer inventory.",
+        _ => "The Prowlarr indexer inventory is unavailable.",
+    }
+}
+
 /// One integration's record: what `GET /api/v1/integrations/{id}` answers.
 async fn integration_detail(
     state: &AppState,
@@ -688,6 +729,19 @@ async fn integration_test(
                         })
                         .map_err(|e| e.to_string()),
                     None => Err("Not configured".to_string()),
+                },
+                Some(Kind::Indexer) => match state.engines.indexers.iter().find(|s| s.id() == id) {
+                    Some(source) => source
+                        .inventory()
+                        .await
+                        .map(|v| {
+                            (
+                                None,
+                                units::counted(v.indexers.len() as i64, "indexer", "indexers"),
+                            )
+                        })
+                        .map_err(|e| indexer_failure(&e).to_owned()),
+                    None => Err("Not configured".into()),
                 },
                 Some(Kind::PlayHistory) => match &state.engines.play_history {
                     Some(history) if history.id() == id => history
@@ -1358,6 +1412,7 @@ pub fn router() -> Router<AppState> {
             "/integrations/{id}",
             get(integration_one).patch(integration_patch),
         )
+        .route("/integrations/{id}/indexers", get(integration_indexers))
         .route("/integrations/{id}/test", post(integration_test))
         .route("/integrations/{id}/sync", post(integration_sync))
         .route(
@@ -1392,7 +1447,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         settings_view, settings_patch, integrations, integration_one, integration_patch,
-        integration_test, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
+        integration_test, integration_indexers, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
     ),
     tags((name = "settings", description = "Every setting with its value and its source, and saving them"))
 )]
@@ -1414,7 +1469,7 @@ mod tests {
         assert_eq!(test_route(&SAMPLE), Some(Kind::PlayHistory));
         assert_eq!(test_route(&TAUTULLI), Some(Kind::PlayHistory));
         assert_eq!(test_route(&PLEX), Some(Kind::MediaServer));
-        assert_eq!(test_route(&PROWLARR), None);
+        assert_eq!(test_route(&PROWLARR), Some(Kind::Indexer));
         let unread = Manifest {
             reads: &[],
             passes: &[],

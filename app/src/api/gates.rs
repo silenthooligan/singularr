@@ -281,6 +281,7 @@ pub const GATES: &[Gate] = &[
         LIBRARY,
         Does::Change("configuration"),
     ),
+    gate_of("get", "/integrations/{id}/indexers", SETTINGS, Does::Read),
     gate_of("patch", "/settings", SETTINGS, Does::Change("settings")),
     gate_of(
         "patch",

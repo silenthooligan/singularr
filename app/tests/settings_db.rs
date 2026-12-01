@@ -691,8 +691,7 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
         return;
     };
     let journal = Journal::new();
-    // Radarr is listed without a key, so it is not asked; Prowlarr is a type this version
-    // does not read.
+    // Both connections have an address but no API key.
     let state = state(
         &t.pool,
         journal.clone(),
@@ -729,6 +728,11 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
             "Change a movie's profile and folder"
         ])
     );
+    let inventory = "/api/v1/integrations/prowlarr/indexers";
+    let (status, _) = call(&app, "GET", inventory, &[OWNER], None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, "GET", inventory, &[("authorization", &reader)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, one) = call(&app, "GET", "/api/v1/integrations/radarr", &[OWNER], None).await;
     assert_eq!(status, StatusCode::OK, "{one}");
     let secret = one["settings"]

@@ -228,3 +228,11 @@
 .st-library-folders li code { flex:1 1 12rem; }
 .st-library-folders code { overflow-wrap:anywhere; }
 .st-library-folders [data-browser] > code { display:block; margin-block:.5rem; }
+
+.st-indexers { margin-block: 1rem; }
+.st-indexers header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.st-indexer-head, .st-indexer-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .85fr) minmax(0, 1.2fr); gap: .6rem; }
+.st-indexer-head { color: var(--muted); font-size: .75rem; margin-top: .5rem; }
+.st-indexer-list { list-style: none; padding: 0; margin: 0; }
+.st-indexer-row { border-top: 1px solid var(--line); padding: .45rem 0; overflow-wrap: anywhere; font-size: .85rem; }
+.st-indexer-row small { display: block; color: var(--muted); font-size: .75rem; }

@@ -19,6 +19,7 @@ singularr-sdk = { workspace = true, features = ["testkit"] }
 # jobs, ffmpeg runs, the settings mechanism, the access book, the integrations' rows and the
 # metrics' names. `core`, `settings` and `engines` re-export its modules.
 singularr-platform = { workspace = true, optional = true }
+singularr-connector-prowlarr = { workspace = true, optional = true }
 singularr-connector-tautulli = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -81,6 +82,7 @@ ssr = [
     "dep:regex",
     "dep:image",
     "dep:singularr-platform",
+    "dep:singularr-connector-prowlarr",
     "dep:singularr-connector-tautulli",
     "dep:axum",
     "dep:tower",

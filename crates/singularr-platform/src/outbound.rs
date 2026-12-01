@@ -210,6 +210,7 @@ pub use singularr_sdk::http::encode_component;
 
 struct BoundQuery {
     endpoint: String,
+    api_key: Option<String>,
     outbound: Outbound,
 }
 
@@ -223,7 +224,14 @@ impl singularr_sdk::http::QueryEndpoint for BoundQuery {
             url.push('=');
             url.push_str(&encode_component(value));
         }
-        let reply = self.outbound.send(OutRequest::get(&url)).await?;
+        let request = OutRequest::get(&url);
+        let reply = if let Some(key) = &self.api_key {
+            self.outbound
+                .send_limited(request.header("X-Api-Key", key), 8 * 1024 * 1024)
+                .await?
+        } else {
+            self.outbound.send(request).await?
+        };
         expect_ok(&url, &reply)?;
         Ok(reply)
     }
@@ -476,6 +484,20 @@ impl Outbound {
     pub fn query_endpoint(&self, endpoint: String) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
         Arc::new(BoundQuery {
             endpoint,
+            api_key: None,
+            outbound: self.clone(),
+        })
+    }
+
+    /// A fixed, allowlisted read endpoint with a host-owned API key sent in a header.
+    pub fn api_key_endpoint(
+        &self,
+        endpoint: String,
+        key: &str,
+    ) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
+        Arc::new(BoundQuery {
+            endpoint,
+            api_key: Some(key.to_owned()),
             outbound: self.clone(),
         })
     }
