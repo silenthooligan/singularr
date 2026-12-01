@@ -31,10 +31,13 @@ struct Brand {
     direct: &'static [i64],
     editions: &'static [i64],
     aliases: &'static [&'static str],
+    // The base provider's published TMDB artwork for channel-only listings.
+    logo: &'static str,
 }
 const BRANDS: &[Brand] = &[
     Brand {
         name: "Paramount+",
+        logo: "/pkx3klJlwW5JdtaulvDx6hDNtch.png",
         direct: &[531],
         editions: &[582, 633, 1853, 2303, 2304, 2616],
         aliases: &[
@@ -46,30 +49,35 @@ const BRANDS: &[Brand] = &[
     },
     Brand {
         name: "STARZ",
+        logo: "/h25xjouKmiSmFiiqw0aDXbxGZo7.png",
         direct: &[43],
         editions: &[634, 1794, 1855],
         aliases: &[],
     },
     Brand {
         name: "Netflix",
+        logo: "/rK1KljqmbvO9HQa1PBFLILWah72.png",
         direct: &[8],
         editions: &[1796],
         aliases: &["Netflix Standard with Ads"],
     },
     Brand {
         name: "Prime Video",
+        logo: "/gMZdpavHmxFNnLpMHwVxfqeux2g.png",
         direct: &[9, 119],
         editions: &[2100],
         aliases: &["Amazon Prime Video", "Amazon Prime Video with Ads"],
     },
     Brand {
         name: "Disney+",
+        logo: "/5eZ872CghnHFLB1j8grszbrx0dx.png",
         direct: &[122, 337],
         editions: &[],
         aliases: &["Disney Plus"],
     },
     Brand {
         name: "HBO Max",
+        logo: "/skypuy7SXuugIQeYg0IglmzoKaS.png",
         direct: &[1899],
         editions: &[1825, 2284],
         aliases: &[],
@@ -114,6 +122,7 @@ fn logo(service: &WatchService, regions: &serde_json::Map<String, Value>) -> Opt
         {
             return Some(logo);
         }
+        return Some(brand.logo.to_owned());
     }
     service
         .offers
@@ -239,6 +248,11 @@ mod tests {
         assert_eq!(groups[0].offers[2].provider_id, Some(2616));
         assert_eq!(groups[2].logo.as_deref(), Some("/cinema.png"));
         assert!(availability(&raw, "CA").1.is_empty());
+        let only_channel = json!({"watch/providers":{"results":{"US":{"flatrate":[channel]}}}});
+        let one = availability(&only_channel, "US").1;
+        assert_eq!(one[0].logo.as_deref(), Some(BRANDS[0].logo));
+        assert_eq!(one[0].offers.len(), 1);
+        assert_eq!(one[0].offers[0].provider_id, Some(582));
         assert_eq!(service_name(Some(1796), "Localized ad tier"), "Netflix");
         assert_eq!(service_name(Some(175), "Netflix Kids"), "Netflix Kids");
         assert_eq!(service_name(None, "Cinema Plus"), "Cinema Plus");

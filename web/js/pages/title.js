@@ -236,9 +236,12 @@
     if (!services.length) return '';
     const access = {subscription:'Subscription', free:'Free', adSupported:'With ads'};
     return html`<section class="mq-asset-watch" aria-label="Currently streaming on"><h3>Currently streaming on</h3>
-      <ul class="mq-provider-icons">${services.map((s,i) => html`<li><button type="button" class="mq-provider-icon" aria-label="${s.name}" data-tip="${s.name}" aria-expanded="false" aria-controls="watch-offers-${i}">
-        <span class="mq-provider-fallback" aria-hidden="true">${fmt.initials(s.name)}</span>${s.logo ? html`<img src="${MQ.img(s.logo,'w92')}" alt="" loading="lazy" width="40" height="40">` : ''}
-      </button></li>`)}</ul>
+      <ul class="mq-provider-icons">${services.map((s,i) => {
+        const alternate = s.offers.find(o => o.logo && o.logo !== s.logo)?.logo;
+        return html`<li><button type="button" class="mq-provider-icon" aria-label="${s.name}" data-tip="${s.name}" aria-expanded="false" aria-controls="watch-offers-${i}">
+          <span class="mq-provider-fallback" aria-hidden="true">${fmt.initials(s.name)}</span>${s.logo ? html`<img src="${MQ.img(s.logo,'w92')}" data-alternate="${alternate ? MQ.img(alternate,'w92') : ''}" alt="" loading="lazy" width="40" height="40">` : ''}
+        </button></li>`;
+      })}</ul>
       ${services.map((s,i) => html`<div class="mq-provider-offers" id="watch-offers-${i}" hidden>
         <strong>${s.name}</strong><ul>${s.offers.map(o => html`<li><span>${o.name}</span>${o.access?.length ? html`<small>${o.access.map(a=>access[a] || a).join(' · ')}</small>` : ''}</li>`)}</ul>
       </div>`)}
@@ -274,10 +277,16 @@
       selected.focus();
       selected = null;
     });
-    const fallback = img => { img.hidden = true; };
     region.querySelectorAll('.mq-provider-icon img').forEach(img => {
-      img.addEventListener('error', () => fallback(img), {once:true});
-      if (img.complete && !img.naturalWidth) fallback(img);
+      const fallback = () => {
+        const alternate = img.dataset.alternate;
+        if (alternate) {
+          delete img.dataset.alternate;
+          img.src = alternate;
+        } else img.hidden = true;
+      };
+      img.addEventListener('error', fallback);
+      if (img.complete && !img.naturalWidth) fallback();
     });
   }
   function detailsPanel(t) {

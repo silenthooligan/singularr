@@ -1,5 +1,6 @@
 """Check files-first title navigation and formatting with multiple file copies."""
 import os
+import re
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -18,13 +19,16 @@ def check(browser, base, width):
         localStorage.setItem('mq:table:title-copies:hidden', '["filename","actions"]');""")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/paramount.png", lambda route: route.abort())
+    page.route("**/plan.png", lambda route: route.fulfill(content_type="image/svg+xml",
+               body='<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40"/></svg>'))
     record = {
         "kind": "movie", "id": "movie-42", "title": "Last Crossing", "year": 2026,
         "status": "Released", "language": "en", "countries": ["JP", "US"],
         "watch": [{"name": "Disney+", "logo": "/disney.png"}, {"name": "Apple TV+"}],
         "watchServices": [
             {"name":"Paramount+", "logo":"/paramount.png", "offers":[
-                {"name":"Paramount Plus Premium","access":["subscription"]},
+                {"name":"Paramount Plus Premium","logo":"/plan.png","access":["subscription"]},
                 {"name":"Paramount+ Amazon Channel","access":["subscription"]}]},
             {"name":"Apple TV+", "logo":None, "offers":[{"name":"Apple TV+","access":["free","adSupported"]}]},
         ],
@@ -73,6 +77,8 @@ def check(browser, base, width):
     expect(providers.get_by_role("link", name="Watch options")).to_have_attribute("href", "https://www.themoviedb.org/movie/42/watch?locale=US")
     expect(providers.get_by_role("button")).to_have_count(2)
     service = providers.get_by_role("button", name="Paramount+", exact=True)
+    service.scroll_into_view_if_needed()
+    expect(service.locator("img")).to_have_attribute("src", re.compile(r"/plan\.png$"))
     offer = providers.get_by_text("Paramount+ Amazon Channel", exact=True)
     expect(offer).to_be_hidden()
     service.press("Enter")
