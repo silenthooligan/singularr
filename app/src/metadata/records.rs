@@ -14,6 +14,7 @@
 //! The library state of each card is not TMDB's to say; the API layer fills it from the
 //! catalog and the requests.
 
+mod streaming;
 use super::MetadataError;
 use super::record::{
     Billboard, BrowseList, BrowseTile, Card, CastCredit, CollectionCard, CollectionRecord,
@@ -678,36 +679,6 @@ fn videos(raw: &Value) -> Vec<Video> {
         .collect()
 }
 
-fn watch(raw: &Value, region: &str) -> (Vec<WatchProvider>, Option<String>) {
-    let Some(entry) = raw
-        .get("watch/providers")
-        .and_then(|w| w.get("results"))
-        .and_then(Value::as_object)
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(region))
-                .map(|(_, v)| v)
-        })
-    else {
-        return (Vec::new(), None);
-    };
-    let mut out: Vec<WatchProvider> = Vec::new();
-    for key in ["flatrate", "free", "ads"] {
-        for p in arr(entry, key) {
-            if let Some(name) = text(p, "provider_name")
-                && !out.iter().any(|o| o.name == name)
-            {
-                out.push(WatchProvider {
-                    name,
-                    logo: image(p, "logo_path"),
-                });
-            }
-        }
-    }
-    let link = text(entry, "link").filter(|s| s.starts_with("https://www.themoviedb.org/"));
-    (out, link)
-}
-
 /// A show's credits over all its seasons (`aggregate_credits`), when TMDB gave them; else the
 /// title's `credits` (a movie, or a stored answer from before).
 fn credit_list<'v>(raw: &'v Value, part: &str) -> (&'v [Value], bool) {
@@ -978,7 +949,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
     let mut crew_list = crew(raw);
     let crew_total = crew_list.len();
     crew_list.truncate(CREW_MAX);
-    let (watch, watch_link) = watch(raw, region);
+    let (watch, watch_services, watch_link) = streaming::availability(raw, region);
     TitleRecord {
         id: title_id(kind, tmdb),
         kind: kind.as_str().to_string(),
@@ -1057,6 +1028,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         logo: logo(raw),
         videos: videos(raw),
         watch,
+        watch_services,
         crew: crew_list,
         crew_total,
         cast: cast_list,

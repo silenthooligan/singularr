@@ -220,12 +220,80 @@
     (t.crew || []).forEach(p => KEY_JOBS.includes(p.job) && add(p.job, p));
     return [...by.entries()].sort((a, b) => KEY_JOBS.indexOf(a[0]) - KEY_JOBS.indexOf(b[0])).slice(0, 6);
   }
+  function companyLink(company) {
+    const key = company.browse || company.key;
+    return key ? html`<a href="${MQ.to('browse', {key})}">${company.name}</a>` : company.name;
+  }
+  function studioList(studios = []) {
+    const [first, ...rest] = studios || [];
+    if (!first) return '';
+    return html`<div class="mq-studios"><div class="mq-studios-line"><span class="mq-first-studio" title="${first.name}">${companyLink(first)}</span>
+      ${rest.length ? html`<button type="button" class="mq-studio-toggle" aria-expanded="false" aria-controls="title-other-studios"><span>Show more</span>${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
+      ${rest.length ? html`<div id="title-other-studios" class="mq-fact-stack" hidden>${rest.map(s => html`<span>${companyLink(s)}</span>`)}</div>` : ''}</div>`;
+  }
+  function streamingPanel(t, watchLink) {
+    const services = t.watchServices ?? (t.watch || []).map(w => ({...w, offers:[w]}));
+    if (!services.length) return '';
+    const access = {subscription:'Subscription', free:'Free', adSupported:'With ads'};
+    return html`<section class="mq-asset-watch" aria-label="Currently streaming on"><h3>Currently streaming on</h3>
+      <ul class="mq-provider-icons">${services.map((s,i) => {
+        const alternate = s.offers.find(o => o.logo && o.logo !== s.logo)?.logo;
+        return html`<li><button type="button" class="mq-provider-icon" aria-label="${s.name}" data-tip="${s.name}" aria-expanded="false" aria-controls="watch-offers-${i}">
+          <span class="mq-provider-fallback" aria-hidden="true">${fmt.initials(s.name)}</span>${s.logo ? html`<img src="${MQ.img(s.logo,'w92')}" data-keep="1" data-alternate="${alternate ? MQ.img(alternate,'w92') : ''}" alt="" loading="lazy" width="40" height="40">` : ''}
+        </button></li>`;
+      })}</ul>
+      ${services.map((s,i) => html`<div class="mq-provider-offers" id="watch-offers-${i}" hidden>
+        <strong>${s.name}</strong><ul>${s.offers.map(o => html`<li><span>${o.name}</span>${o.access?.length ? html`<small>${o.access.map(a=>access[a] || a).join(' · ')}</small>` : ''}</li>`)}</ul>
+      </div>`)}
+      <div class="mq-watch-credit"><small>Availability from JustWatch</small>${watchLink?.startsWith('https://www.themoviedb.org/') ? html`<a class="mq-link" href="${watchLink}" target="_blank" rel="noopener noreferrer">Watch options ${icon('external', 'mq-icon--sm')}</a>` : ''}</div>
+      </section>`;
+  }
+  function wireTitleFacts(root) {
+    const toggle = $('.mq-studio-toggle', root);
+    toggle?.addEventListener('click', () => {
+      const studios = $('#title-other-studios', root);
+      const open = studios.hidden;
+      studios.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      $('span', toggle).textContent = open ? 'Show less' : 'Show more';
+    });
+    const region = $('.mq-asset-watch', root);
+    if (!region) return;
+    let selected;
+    const showOffers = (button, open) => {
+      button.setAttribute('aria-expanded', String(open));
+      root.querySelector('#' + button.getAttribute('aria-controls')).hidden = !open;
+    };
+    region.addEventListener('click', e => {
+      const button = e.target.closest('.mq-provider-icon');
+      if (!button) return;
+      if (selected) showOffers(selected, false);
+      selected = button === selected ? null : button;
+      if (selected) showOffers(selected, true);
+    });
+    region.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || !selected) return;
+      showOffers(selected, false);
+      selected.focus();
+      selected = null;
+    });
+    region.querySelectorAll('.mq-provider-icon img').forEach(img => {
+      const fallback = () => {
+        const alternate = img.dataset.alternate;
+        if (alternate) {
+          delete img.dataset.alternate;
+          img.src = alternate;
+        } else img.hidden = true;
+      };
+      img.addEventListener('error', fallback);
+      if (img.complete && !img.naturalWidth) fallback();
+    });
+  }
   function detailsPanel(t) {
     // Port of Seerr MovieDetails, TvDetails and ExternalLinkBlock (v3.5.2).
     const dates = t.dates || {};
     const stack = values => values.length ? html`<span class="mq-fact-stack">${values.map(value => html`<span>${value}</span>`)}</span>` : '';
-    const names = list => stack((list || []).map(x => x.browse || x.key
-      ? html`<a href="${MQ.to('browse', { key: x.browse || x.key })}">${x.name}</a>` : x.name));
+    const names = list => stack((list || []).map(companyLink));
     const dateLabel = value => {
       if (!value) return '';
       const date = new Date(value);
@@ -245,7 +313,7 @@
       ...(show ? [['First aired', dateLabel(dates.first)], ['Last aired', dateLabel(dates.last)], ['Next episode', dateLabel(dates.next)],
         ['Network', names(t.networks)], ['Episodes', episodes ? `${fmt.num(episodes)} in ${MQ.plural(t.seasons.length, 'season')}` : '']]
         : [[releases.length > 1 ? 'Release dates' : 'Release date', releases.length ? stack(releases) : dateLabel(dates.release)], ['Revenue', money(t.revenue)], ['Budget', money(t.budget)]]),
-      ['Original language', fmt.lang(t.language)], ['Production countries', countries], ['Studios', names(t.studios)],
+      ['Original language', fmt.lang(t.language)], ['Production countries', countries], ['Studios', studioList(t.studios)],
     ];
     const scores = MQ.ratings(t);
     const readings = MQ.ratingDetails(t);
@@ -269,10 +337,7 @@
     return html`<section class="mq-panel mq-asset-record media-facts" aria-label="Asset metadata">
       ${scores ? html`<div class="mq-asset-ratings media-ratings">${scores}</div>` : ''}
       <dl>${facts.filter(([, v]) => String(v ?? '') !== '').map(([label, value]) => html`<div class="media-fact"><dt>${label}</dt><dd class="media-fact-value">${value}</dd></div>`)}</dl>
-      ${t.watch?.length ? html`<section class="mq-asset-watch" aria-label="Currently streaming on"><h3>Currently streaming on</h3>
-        <ul>${t.watch.map(w => html`<li>${w.logo ? html`<img src="${MQ.img(w.logo, 'w92')}" alt="" loading="lazy" width="40" height="40">` : ''}<span>${w.name}</span></li>`)}</ul>
-        <div class="mq-watch-credit"><small>Availability from JustWatch</small>${links.watch?.startsWith('https://www.themoviedb.org/') ? html`<a class="mq-link" href="${links.watch}" target="_blank" rel="noopener noreferrer">Watch options ${icon('external', 'mq-icon--sm')}</a>` : ''}</div>
-        </section>` : ''}
+      ${streamingPanel(t, links.watch)}
       ${external.length ? html`<nav class="mq-asset-links" aria-label="External title links">${external.map(([label, logo, url]) => html`<a href="${url}" aria-label="${label}" title="${label}" target="_blank" rel="noopener noreferrer"><img class="mq-service-${logo}" src="${artRoot}${logo}.svg" alt=""></a>`)}</nav>` : ''}
       </section>
 
@@ -896,6 +961,7 @@
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
       wireHistory(t, root);
+      wireTitleFacts(root);
       fitCast(root);
       const go = sectionBar(root);
       const m = /^(movie|show)-(\d+)$/.exec(id);

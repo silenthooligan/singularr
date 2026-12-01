@@ -168,6 +168,35 @@ pub struct WatchProvider {
     pub logo: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum WatchAccess {
+    Subscription,
+    Free,
+    AdSupported,
+}
+
+/// One actual regional offer. A retailer channel and a direct subscription have distinct IDs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WatchOffer {
+    pub provider_id: Option<i64>,
+    pub name: String,
+    pub logo: Option<String>,
+    pub access: Vec<WatchAccess>,
+}
+
+/// A service represented once on the title card, with its regional offers intact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+pub struct WatchService {
+    pub name: String,
+    pub logo: Option<String>,
+    pub offers: Vec<WatchOffer>,
+}
+
 /// One person and one job of a title's crew.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
@@ -552,6 +581,8 @@ pub struct TitleRecord {
     pub logo: Option<String>,
     pub videos: Vec<Video>,
     pub watch: Vec<WatchProvider>,
+    #[serde(default)]
+    pub watch_services: Vec<WatchService>,
     /// Up to 40 of the crew, the key jobs first: directing, writing, creating, producing,
     /// music, photography, editing. `GET .../credits` has everyone.
     pub crew: Vec<CrewCredit>,
