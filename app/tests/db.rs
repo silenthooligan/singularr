@@ -9120,6 +9120,14 @@ async fn rows_of_an_integration_the_configuration_no_longer_lists_are_removed() 
         ("radarr", "Movies HD", Some("movie"), Some("radarr"))
     );
     // An empty configuration removes nothing: it is more likely a missing .env.
+    let indexers = config(&[
+        ("PROWLARR_URL", "http://indexers:9696"),
+        ("PROWLARR_API_KEY", "test-indexers"),
+    ]);
+    let unchanged = singularr::api::state::prune_unconfigured(&t.pool, &journal, &indexers)
+        .await
+        .unwrap();
+    assert!(unchanged.is_empty());
     let empty = singularr::api::state::prune_unconfigured(&t.pool, &journal, &config(&[]))
         .await
         .unwrap();

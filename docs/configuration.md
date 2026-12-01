@@ -37,10 +37,10 @@ Open **Setup → Management** or **Settings → General → Library management**
 
 | Path | Configure |
 |---|---|
-| Singularr Native | Connect Plex. Add TMDB for discovery, or optional download clients and a Tdarr worker. Leave the Radarr, Sonarr, Seerr and Prowlarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
+| Singularr Native | Connect Plex. Add TMDB for discovery, or optional download clients and a Tdarr worker. Prowlarr can supply an indexer inventory. Leave Radarr, Sonarr and Seerr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
 | Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
 
-Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. The Connected path lists Prowlarr as configuration only. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
+Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
 ### Check storage before an import
 
@@ -201,7 +201,7 @@ and libraries, whose ids begin with `singularr-`.
 | `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
-| `PROWLARR_URL`, `PROWLARR_API_KEY` | listed as an integration. Not read yet |
+| `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
 | `<TYPE>_ACCESS` | `read`, `act` (every action of that integration) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
 The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `access` take:

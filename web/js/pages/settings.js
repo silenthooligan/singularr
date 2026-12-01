@@ -324,7 +324,7 @@
               { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]) },
               { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${i.lastSync ? ago(i.lastSync) : '—'}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
-              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${['test', 'sync'].map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
+              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(i.type === 'prowlarr' ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
             ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(g); } });
         };
         section.addEventListener('click', e => {
@@ -338,6 +338,51 @@
         renderRole();
       };
       PANELS.integrations.place = 'top';
+      async function showIndexers(host, id) {
+        const list = host.querySelector('[data-indexer-list]');
+        const refresh = host.querySelector('button');
+        refresh.disabled = true;
+        list.setAttribute('aria-busy', 'true');
+        list.textContent = 'Checking indexers…';
+        const result = await MQ.send('GET', '/integrations/' + encodeURIComponent(id) + '/indexers');
+        if (!host.isConnected) return;
+        refresh.disabled = false;
+        list.removeAttribute('aria-busy');
+        if (!result.ok || !Array.isArray(result.data?.indexers)) {
+          list.innerHTML = String(MQ.callout('Couldn’t load indexers', result.data?.detail || 'Check the connection and try again.', 'warn'));
+          return;
+        }
+        const inventory = result.data;
+        const pair = (first, a, second, b) => {
+          if (first === null || second === null) {
+            return [first === true ? a : first == null ? a + ' unknown' : '', second === true ? b : second == null ? b + ' unknown' : ''].filter(Boolean).join(' · ') || 'None';
+          }
+          return [first && a, second && b].filter(Boolean).join(' · ') || 'None';
+        };
+        if (!inventory.indexers.length) {
+          list.textContent = 'No indexers configured in Prowlarr.';
+          return;
+        }
+        const rows = inventory.indexers.map(row => ({
+          ...row,
+          media: pair(row.movies, 'Movies', row.shows, 'TV'),
+          episodeDetail: row.shows ? row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown' : '',
+          modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
+          availability: !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
+        }));
+        list.replaceChildren();
+        MQ.table(list, {
+          id: 'indexers-' + id, rows, toolbar: rows.length > 5, sticky: false, pageSize: 0,
+          sort: { key: 'name', dir: 'asc' }, searchPlaceholder: 'Filter indexers',
+          search: row => [row.name, row.protocol, row.media, row.episodeDetail, row.modes, row.availability].join(' '),
+          empty: { title: 'No matching indexers', text: '', icon: 'search' },
+          columns: [
+            { key: 'name', label: 'Indexer', m: 'main', render: row => html`<strong>${row.name}</strong><small>${row.protocol || 'Protocol unknown'}</small>` },
+            { key: 'media', label: 'Media', m: 'sub', render: row => html`<span>${row.media}</span>${row.episodeDetail ? html`<small>${row.episodeDetail}</small>` : ''}` },
+            { key: 'modes', label: 'Search modes', m: 'side', render: row => html`<span>${row.modes}</span><small>${row.availability}</small>` },
+          ],
+        });
+      }
       async function integrationDetail(id) {
         if (MQ.live) { const j = await MQ.api('/integrations/' + encodeURIComponent(id)); return j && Array.isArray(j.settings) ? j : null; }
         return MQ.maybe(`integrations/${id}.json`);
@@ -365,6 +410,7 @@
           body: html`<div data-result></div>
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
+            ${i.type === 'prowlarr' && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="Prowlarr indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
             ${accessBlock(i)}
             <div class="st-dgroups">${conn.fields.length ? group(conn, { flush: true }) : ''}${sched.fields.length ? group(sched, { flush: true }) : ''}</div>
             ${!conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
@@ -374,13 +420,19 @@
             </div>
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button><button type="button" class="mq-btn" data-sync="${i.id}"${checkAvailability}>${icon('refresh', 'mq-icon--sm')}Sync now</button><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${i.type === 'prowlarr' ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${checkAvailability}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
         });
         if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
         $('[data-pc-manage]', dr.el)?.addEventListener('click', e => {
           e.preventDefault(); dr.close(); MQ.hash.set({ tab: 'general', open: null, panel: 'plex' });
         });
+        const indexers = dr.el.querySelector('[data-indexers]');
+        if (indexers) {
+          const refresh = () => showIndexers(indexers, i.id);
+          indexers.querySelector('button').addEventListener('click', refresh);
+          refresh();
+        }
         wire(dr.el, [conn, sched], { flush: true });
         const acc = accessOf(i);
         if (acc) {
@@ -430,7 +482,7 @@
           ],
         });
         $('[data-test]', dr.el).addEventListener('click', e => runCheck(e.currentTarget, i, 'test', dr.el));
-        $('[data-sync]', dr.el).addEventListener('click', e => runCheck(e.currentTarget, i, 'sync', dr.el));
+        $('[data-sync]', dr.el)?.addEventListener('click', e => runCheck(e.currentTarget, i, 'sync', dr.el));
       }
       /* Test and Sync now: real calls when live; in the demo both buttons are drawn as controls that cannot act. */
       async function runCheck(btn, i, what, el) {

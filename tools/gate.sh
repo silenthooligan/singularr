@@ -95,6 +95,7 @@ fi
 step "tests (singularr-sdk, no features)" \
   cargo test --locked -p singularr-sdk
 step "tests (standalone Tautulli connector)" \
+  cargo test --locked -p singularr-connector-prowlarr
   cargo test --locked -p singularr-connector-tautulli
 # The platform alone, against the same server: its database tests (keys, the journal, the
 # migration runner, the settings, the access book, the job runtime) build and pass without the

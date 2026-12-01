@@ -38,7 +38,7 @@ def check(browser, base, width, locked):
         {"type": "radarr", "label": "Radarr", "group": "manager"},
         {"type": "tdarr", "label": "Tdarr", "group": "worker"},
         {"type": "tautulli", "label": "Tautulli", "group": "playback"},
-        {"type": "prowlarr", "label": "Prowlarr", "group": "indexers", "available": False},
+        {"type": "prowlarr", "label": "Prowlarr", "group": "indexers", "available": True},
     ]
 
     def api(route):
@@ -95,7 +95,7 @@ def check(browser, base, width, locked):
     page.get_by_role("link", name="Integrations", exact=True).click()
     expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
     expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
-    expect(page.get_by_text("Configuration only", exact=False)).to_contain_text("Prowlarr")
+    expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=prowlarr")
     info = page.get_by_text("Indexer helpers", exact=True)
     info.click()
     group = info.locator("..")
@@ -111,8 +111,8 @@ def check(browser, base, width, locked):
         expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_count(0)
         expect(page.get_by_role("link", name="Tdarr", exact=True)).to_be_visible()
         expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
-        expect(page.get_by_text("Indexer helpers", exact=True)).to_have_count(0)
-        expect(page.get_by_text("Prowlarr", exact=True)).to_have_count(0)
+        expect(page.get_by_text("Indexer helpers", exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=prowlarr")
     assert not errors, errors
     page.close()
 

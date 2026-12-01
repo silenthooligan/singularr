@@ -228,3 +228,8 @@
 .st-library-folders li code { flex:1 1 12rem; }
 .st-library-folders code { overflow-wrap:anywhere; }
 .st-library-folders [data-browser] > code { display:block; margin-block:.5rem; }
+
+.st-indexers { margin-block: 1rem; }
+.st-indexers header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.st-indexers .mq-table td { white-space: normal; overflow-wrap: anywhere; }
+.st-indexers .mq-table small { display: block; color: var(--dim); font-size: .75rem; }

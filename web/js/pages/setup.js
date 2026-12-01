@@ -64,7 +64,7 @@
 
       const pathField = fields.find(f => f.key === 'general.managementPath');
       const pathNames = { native: 'Singularr Native', connected: 'Connected stack' };
-      const managerTypes = new Set(['radarr', 'sonarr', 'seerr', 'prowlarr']);
+      const managerTypes = new Set(['radarr', 'sonarr', 'seerr']);
       const installedManagers = () => integrations().filter(i => managerTypes.has(i.type) && i.configured !== false);
       const currentPath = () => pathField?.value || (installedManagers().length ? 'connected' : 'native');
       let picked = currentPath();
@@ -189,7 +189,7 @@
         body.innerHTML = String(html`<p class="su-note">${connected ? 'Choose the services you already use. You can add others later in Settings.' : 'Plex is enough to get started. Choose any extra capabilities you want to use.'}</p>
           <div class="su-types">${groups.map(g => html`<section class="su-typegroup"><h2>${g.label}</h2>
             <p>${g.description || ''}</p><div class="su-options">${choices.filter(t => t.group === g.id).map(service)}</div>
-            ${g.id === 'indexers' && connected ? html`<details class="su-helpers"><summary>Indexer helpers</summary><p>Byparr and FlareSolverr are optional services managed in your indexer stack. Singularr has no direct connector for either.</p></details>` : ''}
+            ${g.id === 'indexers' ? html`<details class="su-helpers"><summary>Indexer helpers</summary><p>Byparr and FlareSolverr are optional services managed in your indexer stack. Singularr has no direct connector for either.</p></details>` : ''}
           </section>`)}</div>
           ${list.length ? html`<div data-ints></div>` : ''}`);
         if (!list.length) return [];

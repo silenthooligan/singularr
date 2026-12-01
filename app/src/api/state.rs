@@ -270,17 +270,22 @@ impl PruneReport {
 /// ([`crate::lifecycle::store::set_aside`]). A variable lost or an id renamed takes nothing
 /// away: the client's return finds them as they were.
 ///
-/// Nothing is removed when the configuration lists no integration at all. That is more likely
-/// a missing `.env` than a choice.
+/// An empty or indexer-only configuration declares no source of media, downloads or requests.
+/// Discovering search capabilities must preserve holdings and history from disconnected services.
 pub async fn prune_unconfigured(
     pool: &PgPool,
     journal: &Journal,
     config: &Config,
 ) -> Result<PruneReport, sqlx::Error> {
-    let keep = config.integration_ids();
-    if keep.is_empty() {
+    if config.integrations.iter().all(|i| {
+        matches!(
+            i.kind.manifest().kinds,
+            [singularr_sdk::manifest::Kind::Indexer]
+        )
+    }) {
         return Ok(PruneReport::default());
     }
+    let keep = config.integration_ids();
     let mut tx = journal.begin(pool).await?;
     let mut report = PruneReport {
         catalog: catalog_store::prune_engines(tx.conn(), &keep).await?,

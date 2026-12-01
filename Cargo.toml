@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "app"]
+members = ["crates/singularr-connector-prowlarr", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "app"]
 
 [workspace.package]
 version = "0.3.0-dev.1"
@@ -14,6 +14,7 @@ serde_json = "1"
 toml = "1.0"
 regex = "1"
 thiserror = "2"
+singularr-connector-prowlarr = { path = "crates/singularr-connector-prowlarr" }
 singularr-connector-tautulli = { path = "crates/singularr-connector-tautulli" }
 singularr-core = { path = "crates/singularr-core" }
 singularr-sdk = { path = "crates/singularr-sdk" }

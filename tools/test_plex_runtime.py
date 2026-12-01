@@ -105,6 +105,10 @@ def exercise(phase):
 
     state = eventually("the owner connection API", connection)
     if phase == "ready":
+        if Path("/prowlarr_inventory_fixture.py").exists():
+            from prowlarr_inventory_fixture import exercise as verify_indexers
+            verify_indexers(api)
+            print("Packaged Prowlarr indexers passed capability, cooldown, profile, empty and invalid-key checks.")
         for query in ("requiredBytes=0", "requiredBytes=-1", "path=/unassigned"):
             assert api("/storage/preflight?" + query)[0] == 400
         status, check = api("/storage/preflight?requiredBytes=128")
@@ -191,6 +195,8 @@ def run(image, catalog=False, ratings=False):
             docker("cp", str(Path(__file__).with_name("plex_catalog_fixture.py")), fixture + ":/plex_catalog_fixture.py")
         if ratings:
             docker("cp", str(Path(__file__).with_name("publisher_ratings_fixture.py")), fixture + ":/publisher_ratings_fixture.py")
+        if not catalog and not ratings:
+            docker("cp", str(Path(__file__).with_name("prowlarr_inventory_fixture.py")), fixture + ":/prowlarr_inventory_fixture.py")
         docker("start", fixture)
         peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", fixture)
         eventually("PostgreSQL", lambda: "accepting connections" in docker(
@@ -205,6 +211,8 @@ def run(image, catalog=False, ratings=False):
                "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_SYNC_ENABLED=true",
                "-e", "SINGULARR_SYNC_JITTER_SECS=0", "-e", "SINGULARR_GEOIP_DOWNLOAD=off",
                "-e", "SINGULARR_GUIDES_DOWNLOAD=off",
+               *(["-e", "PROWLARR_URL=http://plex-fixture:9696/indexers", "-e", "PROWLARR_API_KEY=" + limited]
+                 if not catalog and not ratings else []),
                *(["-e", "SEERR_URL=http://plex-fixture:32400", "-e", "SEERR_API_KEY=" + token] if ratings else []), image)
         def sql(statement):
             return docker("exec", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "singularr", "-c", statement)
@@ -258,6 +266,10 @@ def run(image, catalog=False, ratings=False):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--serve":
+        if Path("/prowlarr_inventory_fixture.py").exists():
+            from prowlarr_inventory_fixture import Prowlarr
+            from threading import Thread
+            Thread(target=ThreadingHTTPServer(("0.0.0.0", 9696), Prowlarr).serve_forever, daemon=True).start()
         ThreadingHTTPServer(("0.0.0.0", 32400), Plex).serve_forever()
     elif sys.argv[1] == "--exercise":
         exercise(sys.argv[2])

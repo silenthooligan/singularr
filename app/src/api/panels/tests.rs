@@ -166,10 +166,7 @@ fn an_integration_says_where_it_comes_from_and_what_is_read() {
     assert_eq!(json["writes"], serde_json::json!(["Send a file to a flow"]));
     assert_eq!(p.group, "processing");
     let prowlarr = c.integration("prowlarr").unwrap();
-    assert!(
-        reads(prowlarr.kind).is_empty(),
-        "this version does not read it"
-    );
+    assert!(!reads(prowlarr.kind).is_empty());
 }
 
 #[test]
@@ -195,7 +192,7 @@ fn the_types_and_groups_are_data() {
         );
     }
     let prowlarr = kinds.iter().find(|k| k.kind == "prowlarr").unwrap();
-    assert!(!prowlarr.available && prowlarr.reads.is_empty());
+    assert!(prowlarr.available && !prowlarr.reads.is_empty());
     assert!(!prowlarr.fields.iter().any(|f| f.key == "syncEvery"));
     // The processing services are read: a worker and a bridge, any number of each.
     for id in ["tdarr", "hush"] {

@@ -353,7 +353,7 @@ fn kind_of(m: &Manifest) -> IntegrationKind {
         m.secret.help.unwrap_or("Read from an environment variable"),
         "connection",
     ));
-    if m.read() {
+    if !m.passes.is_empty() {
         fields.push(type_field(
             "syncEvery",
             "Sync interval",

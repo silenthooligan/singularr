@@ -20,6 +20,7 @@
 
 pub mod error;
 pub mod http;
+pub mod indexers;
 pub mod kinds;
 pub mod manifest;
 pub mod model;

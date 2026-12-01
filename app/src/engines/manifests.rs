@@ -296,28 +296,7 @@ pub const NZBGET: Manifest = Manifest {
     ..SABNZBD
 };
 
-/// Listed with its configuration and not read.
-pub const PROWLARR: Manifest = Manifest {
-    type_id: "prowlarr",
-    name: "Prowlarr",
-    label: "Prowlarr",
-    kinds: &[Kind::Indexer],
-    group: Group::Indexers,
-    role: "indexers",
-    description: "Indexers",
-    reads: &[],
-    env_prefixes: &["PROWLARR"],
-    secret: API_KEY,
-    takes_user: false,
-    web_url: false,
-    default_address: "http://prowlarr:9696",
-    max_instances: None,
-    actions: &[],
-    passes: &[],
-    counts: &[],
-    maturity: Maturity::Stable,
-    http: HttpProfile::DEFAULT,
-};
+pub use singularr_connector_prowlarr::MANIFEST as PROWLARR;
 
 /// Tdarr can run without a key.
 pub const TDARR: Manifest = Manifest {
