@@ -88,9 +88,10 @@ def check(browser, base, width, locked):
         go.press("Enter")
         expect(page.get_by_role("alert")).to_have_text("Please retry")
         go.press("Enter")
-        assert writes == [{"general.managementPath": "connected"}] * 2
     heading = page.get_by_role("heading", name="Connect the media server")
     expect(heading).to_be_focused()
+    if not locked:
+        assert writes == [{"general.managementPath": "connected"}] * 2
     page.get_by_role("link", name="Integrations", exact=True).click()
     expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
     expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()

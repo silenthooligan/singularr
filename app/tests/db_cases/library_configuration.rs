@@ -205,5 +205,66 @@ async fn discovered_library_configuration_survives_sync_conflicts_and_machine_ch
         .await
         .unwrap();
     assert_eq!(count, 1);
+    // A complete rediscovery can recreate the observation with the same bound identity.
+    use singularr::catalog::store::{self, ServerLibraryWrite};
+    let mut tx = p.begin().await.unwrap();
+    store::lock_inventory(&mut tx).await.unwrap();
+    store::write_server_libraries(&mut tx, "plex", &[])
+        .await
+        .unwrap();
+    store::write_server_libraries(
+        &mut tx,
+        "plex",
+        &[ServerLibraryWrite {
+            id: "one".into(),
+            name: "Returned".into(),
+            kind: "movie".into(),
+            integration: "plex".into(),
+            section_key: "1".into(),
+            managed_by: None,
+            locations: vec![],
+        }],
+    )
+    .await
+    .unwrap();
+    store::write_server_machine(&mut tx, "plex", Some("A"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let returned = get_ok(&app, ROUTE).await;
+    assert_eq!(returned["configurationId"], saved["configurationId"]);
+    assert_eq!(returned["revision"], 3);
+    assert_eq!(returned["observedName"], "Returned");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn library_configuration_downgrade_keeps_owner_choices_for_the_next_upgrade() {
+    let Some(db) = TestDb::bare("library_editor_rollback").await else {
+        return;
+    };
+    let p = &db.pool;
+    singularr::core::db::MIGRATOR.run_to(51, p).await.unwrap();
+    sqlx::query("INSERT INTO owner_library_configurations(source,machine,section,kind,mode,visible,display_name)
+        VALUES('plex','server','1','movie','catalog',true,'Saved')").execute(p).await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../rollback/0051_library_configuration.sql"
+    ))
+    .execute(p)
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(p)
+            .await
+            .unwrap(),
+        50
+    );
+    singularr::core::db::MIGRATOR.run_to(51, p).await.unwrap();
+    let name: String = sqlx::query_scalar("SELECT display_name FROM owner_library_configurations")
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert_eq!(name, "Saved");
     db.drop_db().await;
 }

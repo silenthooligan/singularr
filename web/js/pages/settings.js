@@ -551,10 +551,9 @@
 
       /* --------------------------------------------------------- libraries */
       PANELS.libraries = async slot => {
-        const [libsData, intData, rules] = await Promise.all([get('libraries.json'), integrationsData(), get('rules.json')]);
-        const libs = libsData?.libraries || [];
-        const intName = id => intData.integrations.find(i => i.id === id)?.name || id;
-        const profName = id => (rules?.profiles || []).find(p => p.id === id)?.label || id;
+        const libs = (await get('libraries.json'))?.libraries || [];
+        const intName = id => (ws.integrations || []).find(i => i.id === id)?.name || id;
+        const profName = id => (ws.profiles || []).find(p => p.id === id)?.label || id;
         slot.innerHTML = String(html`<div data-libs></div>`);
         MQ.table($('[data-libs]', slot), {
           id: 'libs', rows: libs, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
@@ -585,11 +584,12 @@
             title: 'Configure ' + l.name, sub: (KIND[l.kind] || l.kind) + ' · Plex section ' + l.plexKey,
             body: html`<form class="mq-stack" id="library-configuration">
               <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName}"><small>Leave empty to use the Plex section name.</small></label>
-              <label class="mq-field">Management<select class="mq-input" name="mode"><option value="discovery">Follow discovery</option><option value="native">Singularr Native</option><option value="connected">Connected manager</option><option value="catalog">Catalog only</option></select></label>
+              <label class="mq-field"><span id="lc-mode-label">Management</span><select class="mq-input" aria-labelledby="lc-mode-label" name="mode"><option value="discovery">Follow discovery</option><option value="native">Singularr Native</option><option value="connected">Connected manager</option><option value="catalog">Catalog only</option></select></label>
               <p class="st-fine" data-management-note></p>
-              <label class="mq-field" data-manager-field>Manager<select class="mq-input" name="manager"></select></label>
-              <label class="mq-field" data-profile-field>Default quality profile<select class="mq-input" name="profile"></select></label>
+              <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
+              <label class="mq-field" data-profile-field><span id="lc-profile-label">Default quality profile</span><select class="mq-input" aria-labelledby="lc-profile-label" name="profile"></select></label>
               <label><input type="checkbox" class="mq-check" name="visible"> Show in the workspace sidebar</label>
+              ${current.revision ? html`<button type="button" class="mq-btn mq-btn--ghost" data-library-defaults>Use discovery defaults</button>` : ''}
               <div data-library-result role="alert"></div></form>`,
             foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><span class="mq-spacer"></span><button type="submit" form="library-configuration" class="mq-btn mq-btn--primary" data-save-library>Save library</button>`,
           });
@@ -621,6 +621,13 @@
             note.textContent = usesProfile && !profiles.length && (!connected || manager.value) ? 'No compatible quality profiles are available. Configure a quality profile or choose another management mode.' : description[mode.value];
           };
           fields(c.profile || l.profile);
+          $('[data-library-defaults]', form)?.addEventListener('click', () => {
+            displayName.value = '';
+            mode.value = 'discovery';
+            manager.value = current.discoveredManager || '';
+            visible.checked = true;
+            fields(null);
+          });
           mode.addEventListener('change', () => fields(null));
           manager.addEventListener('change', () => fields(null));
           form.addEventListener('submit', async e => {

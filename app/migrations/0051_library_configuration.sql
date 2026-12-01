@@ -1,6 +1,7 @@
 -- A Plex section key is only unique within one server. Configuration lives independently
 -- of the observations that discovery replaces and never owns a media file.
-CREATE TABLE owner_library_configurations (
+-- A downgrade retains a populated table so the owner's choices return on upgrade.
+CREATE TABLE IF NOT EXISTS owner_library_configurations (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     source text NOT NULL,
     machine text NOT NULL CHECK (machine <> ''),
