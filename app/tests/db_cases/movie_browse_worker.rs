@@ -70,3 +70,43 @@ async fn movie_browse_worker_resumes_committed_edits_and_removals_after_restart(
     let _ = worker.await;
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn bad_browse_record_does_not_block_healthy_changes_and_a_repair_retries_immediately() {
+    let Some(db) = TestDb::new("browse_retry_single").await else {
+        return;
+    };
+    let pool = &db.pool;
+    let state = state_on(pool, Journal::new(), &[], Recorded::new());
+    let app = routes::router(state.clone());
+    let worker = singularr::api::pages::spawn_movie_browse(state);
+    wait_for_titles(&app, &[]).await;
+    sqlx::query("ALTER TABLE movie_browse_titles ADD CHECK (item->>'title' <> 'Needs repair')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+        VALUES ('m1','movie',301,'Needs repair','bad'), ('m2','movie',302,'Healthy','healthy')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    wait_for_titles(&app, &["Healthy"]).await;
+    let deferred: bool = sqlx::query_scalar(
+        "SELECT queued_at>now() FROM movie_browse_dirty d
+        JOIN titles t ON t.id=d.title_id WHERE t.ext_key='m1'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(deferred);
+    sqlx::query("UPDATE titles SET title='Fixed' WHERE ext_key='m1'")
+        .execute(pool)
+        .await
+        .unwrap();
+    wait_for_titles(&app, &["Fixed", "Healthy"]).await;
+    worker.abort();
+    let _ = worker.await;
+    db.drop_db().await;
+}

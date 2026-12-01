@@ -27,14 +27,14 @@ async fn movie_browse_pages_filters_counts_and_selection() {
         (
             2,
             Some(1u8),
-            json!({"title":"An Echo","id":"movie-2","state":"missing","files":0,"size":0,"nativeLibraries":[],"library":"Film Archive","editions":[],"monitored":false}),
+            json!({"title":"An Echo","id":"movie-1","state":"missing","files":0,"size":0,"nativeLibraries":[],"library":"Film Archive","editions":[],"monitored":false,"added":"2000-01-01T00:00:00Z"}),
             json!({"library":["Film Archive"],"genre":["Drama","Comedy"]}),
             "an echo drama comedy",
         ),
         (
             3,
             Some(2u8),
-            json!({"title":"Adventure","id":null,"state":"inPlex","files":null,"nativeLibraries":["road"],"library":"Film Archive","editions":[]}),
+            json!({"title":"Adventure","id":null,"state":"inPlex","files":null,"nativeLibraries":["road"],"library":"Film Archive","editions":[],"added":"2000-01-01T00:00:00.500Z"}),
             json!({"library":["road"],"genre":["Action"]}),
             "adventure action",
         ),
@@ -46,8 +46,14 @@ async fn movie_browse_pages_filters_counts_and_selection() {
             "!!! hevc h.264 x264 dv",
         ),
     ] {
+        // A shared prefix must never hide the remaining key or the provider tie-break.
+        let key = sort.map(|suffix| {
+            let mut key = vec![23u8; 256];
+            key.push(suffix);
+            key
+        });
         sqlx::query("INSERT INTO movie_browse_titles(title_id,sort_title,sort_key,item,facets,search_text) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(i64::from(id)).bind(if id==1 { "b" } else { "a" }).bind(sort.map(|n| vec![n]))
+            .bind(i64::from(id)).bind(if id==1 { "b" } else { "a" }).bind(key)
             .bind(item).bind(facets).bind(text).execute(pool).await.unwrap();
     }
     sqlx::query("UPDATE movie_browse_state SET ready=true,generation=1")
@@ -68,33 +74,58 @@ async fn movie_browse_pages_filters_counts_and_selection() {
         first["views"],
         json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"unmonitored":1,"editions":1})
     );
-    assert_eq!(rows(&first), ["movie-2"]);
+    assert_eq!(rows(&first), ["local-movie-2"]);
     assert!(first.get("ids").is_none());
     let second = get_ok(&app, &query("size=1&page=2&select=ids")).await;
-    assert_eq!(rows(&second), ["movie-1"]);
+    assert_eq!(rows(&second), ["local-movie-1"]);
+    assert_eq!(table_rows(&first)[0]["id"], table_rows(&second)[0]["id"]);
     assert_eq!(
         second["ids"],
-        json!(["movie-2", "movie-1", "local-movie-3", "movie-4"])
+        json!([
+            "local-movie-2",
+            "local-movie-1",
+            "local-movie-3",
+            "local-movie-4"
+        ])
     );
     let last = get_ok(&app, &query("size=1&page=9223372036854775807")).await;
-    assert_eq!(rows(&last), ["movie-4"]);
+    assert_eq!(rows(&last), ["local-movie-4"]);
     assert_eq!(
         rows(&get_ok(&app, &query("sort=title&dir=desc")).await),
-        ["local-movie-3", "movie-2", "movie-1", "movie-4"]
+        [
+            "local-movie-3",
+            "local-movie-2",
+            "local-movie-1",
+            "local-movie-4"
+        ]
     );
     assert_eq!(
         rows(&get_ok(&app, &query("sort=size&dir=desc")).await),
-        ["movie-4", "movie-1", "movie-2", "local-movie-3"]
+        [
+            "local-movie-4",
+            "local-movie-1",
+            "local-movie-2",
+            "local-movie-3"
+        ]
+    );
+    assert_eq!(
+        rows(&get_ok(&app, &query("sort=added&dir=desc")).await),
+        [
+            "local-movie-1",
+            "local-movie-3",
+            "local-movie-2",
+            "local-movie-4"
+        ]
     );
     let scoped = get_ok(&app, &query("library=archive&view=missing")).await;
-    assert_eq!(rows(&scoped), ["movie-2"]);
+    assert_eq!(rows(&scoped), ["local-movie-2"]);
     assert_eq!(scoped["libraryTotal"], 3);
     assert_eq!(scoped["sources"], json!(["rtCritics", "imdb"]));
     assert_eq!(scoped["facets"]["genre"], json!({"Comedy":1,"Drama":1}));
-    assert_eq!(rows(&get_ok(&app, &query("q=DV")).await), ["movie-4"]);
+    assert_eq!(rows(&get_ok(&app, &query("q=DV")).await), ["local-movie-4"]);
     assert_eq!(
         rows(&get_ok(&app, &query("q=x265%20echo")).await),
-        ["movie-1"]
+        ["local-movie-1"]
     );
     let local = get_ok(&app, &query("q=dvent")).await;
     assert_eq!(rows(&local), ["local-movie-3"]);
@@ -108,7 +139,7 @@ async fn movie_browse_pages_filters_counts_and_selection() {
         )),
     )
     .await;
-    assert_eq!(filtered["ids"], json!(["movie-1"]));
+    assert_eq!(filtered["ids"], json!(["local-movie-1"]));
     // Genre counts consider the selected codec; codec counts consider the selected genre.
     assert_eq!(filtered["facets"]["genre"], json!({"Comedy":1,"Drama":1}));
     assert_eq!(filtered["facets"]["video"], json!({"HEVC":1}));
@@ -117,7 +148,7 @@ async fn movie_browse_pages_filters_counts_and_selection() {
         &query("filters=%7B%22imdb%22%3A%5B%22min%3D8%22%2C%22max%3D9%22%5D%7D"),
     )
     .await;
-    assert_eq!(rows(&rating), ["movie-1"]);
+    assert_eq!(rows(&rating), ["local-movie-1"]);
     for invalid in [
         "size=0",
         "page=0",

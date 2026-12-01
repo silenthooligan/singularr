@@ -25,10 +25,12 @@ BEGIN
         EXECUTE format('DROP TRIGGER browse_truncate ON %I',rel);
     END LOOP;
 END $$;
+DROP TRIGGER browse_clock ON title_server;
 DROP FUNCTION movie_browse_motion(downloads), movie_browse_title_changed(), movie_browse_child_changed(),
     movie_browse_provider_changed(), movie_browse_library_changed(), movie_browse_policy_changed(),
     movie_browse_expand_sources(integer), movie_browse_enqueue_sources(text,text[]), movie_browse_enqueue(bigint[]),
     movie_browse_truncated();
+DROP FUNCTION movie_browse_plex_competes(bigint);
 DROP INDEX titles_movie_browse_cursor, title_server_browse_library, downloads_movie_browse_title;
 DROP TABLE movie_browse_dirty, movie_browse_source_dirty, movie_browse_state, movie_browse_titles;
 DROP SEQUENCE movie_browse_revision_seq;

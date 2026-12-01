@@ -1,20 +1,20 @@
 //! Paged movie reads over the persistent, incrementally maintained title projection.
 
-use super::cache::Slot;
+mod cache;
 use super::{labels, library::MOVIE_COLUMNS};
 use crate::api::state::AppState;
 use crate::core::error::{AppError, AppResult};
+pub(super) use cache::BrowseCache;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::LazyLock;
 use utoipa::{IntoParams, ToSchema};
 
 const PAGE_SIZE: i64 = 24;
-const SELECTION_ID: &str = "COALESCE(b.item->>'id','local-movie-' || b.title_id::text)";
+const SELECTION_ID: &str = "'local-movie-' || b.title_id::text";
 const VIEWS: [&str; 7] = [
     "all",
     "missing",
@@ -216,7 +216,7 @@ impl MovieBrowse {
     }
 }
 
-type Builder = QueryBuilder<'static, Postgres>;
+type Builder = QueryBuilder<Postgres>;
 type Choices = BTreeMap<String, Vec<String>>;
 type SummaryRow = (
     i64,
@@ -286,7 +286,8 @@ fn order(key: &str) -> AppResult<String> {
         "runtime" | "files" | "size" | "score" | "plays" | "year" => {
             return Ok(format!("(b.item->>'{key}')::bigint"));
         }
-        "added" | "released" => return Ok(format!("b.item->>'{key}'")),
+        "added" => r#"rtrim(b.item->>'added','Z') COLLATE "C""#,
+        "released" => "b.item->>'released'",
         "video" => {
             "concat_ws(' · ', b.item#>>'{media,0,video}', (b.item#>>'{media,0,bitDepth}')||'-bit', b.item#>>'{media,0,range}')"
         }
@@ -449,10 +450,21 @@ impl Search {
     }
 
     fn ordered(&self, b: &mut Builder) {
-        b.push(" ORDER BY ")
-            .push(&self.sort)
-            .push(if self.descending { " DESC" } else { " ASC" })
-            .push(" NULLS LAST,b.sort_title,b.title_id");
+        let direction = if self.descending {
+            " DESC NULLS LAST"
+        } else {
+            " ASC NULLS LAST"
+        };
+        b.push(" ORDER BY ");
+        if self.sort == "b.sort_key" {
+            // Match the bounded index, then compare the complete ICU keys inside each prefix.
+            b.push("substring(b.sort_key FROM 1 FOR 256)")
+                .push(direction)
+                .push(",");
+        }
+        b.push(&self.sort)
+            .push(direction)
+            .push(",b.sort_title,b.title_id");
     }
 
     fn cached(&self) -> bool {
@@ -480,22 +492,11 @@ fn view_predicate(b: &mut Builder, view: &str, since: DateTime<Utc>) {
     };
 }
 
-/// A generation change makes the old slots unreachable. There are three saved views
-/// and five page sizes eligible for this cache, and only their first unfiltered page.
-type Slots = BTreeMap<(i64, String, i64), Arc<Slot<MovieBrowse>>>;
-
-#[derive(Default)]
-pub(super) struct BrowseCache(Mutex<Slots>);
-
-impl BrowseCache {
-    fn slot(&self, generation: i64, q: &Search) -> Arc<Slot<MovieBrowse>> {
-        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        slots.retain(|(g, _, _), _| *g == generation);
-        slots
-            .entry((generation, q.view.clone(), q.size))
-            .or_default()
-            .clone()
-    }
+struct LibrarySummary {
+    bytes: i64,
+    views: BTreeMap<String, i64>,
+    sources: Vec<String>,
+    expires: DateTime<Utc>,
 }
 
 const STATE: &str = "SELECT generation,ready FROM movie_browse_state WHERE singleton";
@@ -521,23 +522,31 @@ pub(super) async fn answer(state: &AppState, query: BrowseQuery) -> AppResult<Mo
         if !ready {
             return Ok(MovieBrowse::empty(false, false));
         }
-        let slot = state.pages.movie_browse.slot(generation, &q);
-        return Ok((*slot.get(|| read(state, q)).await?).clone());
+        let at = q.since + TimeDelta::days(30);
+        if let Some(page) =
+            state
+                .pages
+                .movie_browse
+                .pages
+                .get(generation, (q.view.clone(), q.size), at)
+        {
+            return Ok((*page).clone());
+        }
     }
-    Ok(read(state, q).await?.0)
+    read(state, q).await
 }
 
 /// All metadata, IDs and page rows in an answer belong to the same committed projection.
-async fn read(state: &AppState, mut q: Search) -> AppResult<(MovieBrowse, Duration)> {
+async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
     let mut tx = state.pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let (_, ready): (i64, bool) = sqlx::query_as(STATE).fetch_one(&mut *tx).await?;
+    let (generation, ready): (i64, bool) = sqlx::query_as(STATE).fetch_one(&mut *tx).await?;
     let mut result = MovieBrowse::empty(q.ids, ready);
     if !ready {
         tx.commit().await?;
-        return Ok((result, Duration::ZERO));
+        return Ok(result);
     }
     if let Some(id) = &q.library {
         q.library_name = sqlx::query_scalar("SELECT name FROM libraries WHERE id=$1")
@@ -547,18 +556,47 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<(MovieBrowse, Durati
     }
     // Media names without aliases can vary with the indexed files. A name is a prefix-only
     // search term when the library actually uses it, just like the table's media.terms.
-    for i in 0..q.terms.len() {
-        if !q.terms[i].1 {
-            let mut b = Builder::new(
-                "SELECT EXISTS(SELECT 1 FROM movie_browse_titles b WHERE b.facets @> ",
-            );
-            b.push_bind(json!({"_terms": [&q.terms[i].0]}));
-            q.scope(&mut b);
-            b.push(")");
-            q.terms[i].1 = b.build_query_scalar().fetch_one(&mut *tx).await?;
+    let unknown: Vec<_> = q
+        .terms
+        .iter()
+        .filter(|(_, known)| !known)
+        .map(|(term, _)| term.clone())
+        .collect();
+    if !unknown.is_empty() {
+        let mut b = Builder::new("SELECT DISTINCT words.term FROM unnest(");
+        b.push_bind(unknown).push(
+            "::text[]) AS words(term) WHERE EXISTS (
+            SELECT 1 FROM movie_browse_titles b
+            WHERE b.facets @> jsonb_build_object('_terms',jsonb_build_array(words.term))",
+        );
+        q.scope(&mut b);
+        b.push(")");
+        let found: BTreeSet<String> = b
+            .build_query_scalar()
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+        for (term, known) in &mut q.terms {
+            *known |= found.contains(term);
         }
     }
-    let keep = library_summary(&mut tx, &q, &mut result).await?;
+    let cache = &state.pages.movie_browse;
+    let at = q.since + TimeDelta::days(30);
+    let scope = (q.library.clone(), q.library_name.clone());
+    let summary = match cache.libraries.get(generation, scope.clone(), at) {
+        Some(summary) => summary,
+        None => {
+            let summary = library_summary(&mut tx, &q).await?;
+            cache
+                .libraries
+                .put(generation, scope, at, summary.expires, summary)
+        }
+    };
+    result.library_bytes = summary.bytes;
+    result.library_total = summary.views["all"];
+    result.views.clone_from(&summary.views);
+    result.sources.clone_from(&summary.sources);
     if result.library_total > 0 {
         facet_counts(&mut tx, &q, &mut result).await?;
         result.total = if q.terms.is_empty() && q.filters.is_empty() {
@@ -605,14 +643,19 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<(MovieBrowse, Durati
         }
     }
     tx.commit().await?;
-    Ok((result, keep))
+    if q.cached() {
+        cache.pages.put(
+            generation,
+            (q.view, q.size),
+            at,
+            summary.expires,
+            result.clone(),
+        );
+    }
+    Ok(result)
 }
 
-async fn library_summary(
-    db: &mut PgConnection,
-    q: &Search,
-    result: &mut MovieBrowse,
-) -> AppResult<Duration> {
+async fn library_summary(db: &mut PgConnection, q: &Search) -> AppResult<LibrarySummary> {
     let mut b = Builder::new(
         "SELECT COALESCE(sum((b.item->>'size')::bigint),0)::bigint, jsonb_build_object(",
     );
@@ -639,19 +682,18 @@ async fn library_summary(
     q.scope(&mut b);
     let (bytes, sqlx::types::Json(views), sources, oldest_recent): SummaryRow =
         b.build_query_as().fetch_one(db).await?;
-    result.library_bytes = bytes;
-    result.library_total = views["all"];
-    result.views = views;
-    result.sources = sources;
-    // A movie can leave Recently added without a catalog write or generation change.
-    Ok(oldest_recent
-        .map(|added| {
-            (added + TimeDelta::days(30) - Utc::now())
-                .to_std()
-                .unwrap_or_default()
-        })
-        .unwrap_or(Duration::from_secs(86400))
-        .min(Duration::from_secs(86400)))
+    // An absolute deadline includes the time still spent on facets, page rows and IDs.
+    let tomorrow = q.since + TimeDelta::days(31);
+    let expires = oldest_recent
+        .map(|added| added + TimeDelta::days(30))
+        .unwrap_or(tomorrow)
+        .min(tomorrow);
+    Ok(LibrarySummary {
+        bytes,
+        views,
+        sources,
+        expires,
+    })
 }
 
 async fn facet_counts(

@@ -2425,7 +2425,7 @@ pub async fn library_rows_for(
         ""
     };
     let query = format!("{SELECT}{filter} ORDER BY t.sort_title, t.id");
-    let mut query = sqlx::query_as::<_, LibraryRow>(&query).bind(kind);
+    let mut query = sqlx::query_as::<_, LibraryRow>(sqlx::AssertSqlSafe(query)).bind(kind);
     if let Some(ids) = ids {
         query = query.bind(ids);
     }

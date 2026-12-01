@@ -2,7 +2,7 @@
 use super::{browse, library};
 use crate::api::state::AppState;
 use crate::catalog::model::TitleKind;
-use crate::core::error::AppResult;
+use crate::core::error::{AppError, AppResult};
 use serde_json::{Map, Value, json};
 use singularr_core::Policy;
 use sqlx::PgPool;
@@ -60,39 +60,40 @@ async fn refresh_batch(
         .fetch_one(pool)
         .await?;
     let pending: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT title_id,revision FROM movie_browse_dirty ORDER BY queued_at,title_id LIMIT $1",
+        "SELECT title_id,revision FROM movie_browse_dirty WHERE queued_at <= now() ORDER BY queued_at,title_id LIMIT $1",
     )
     .bind(BATCH)
     .fetch_all(pool)
     .await?;
+    let count = pending.len();
     let (ids, revisions): (Vec<i64>, Vec<i64>) = pending.into_iter().unzip();
     if !ids.is_empty() {
-        let cells = library::library_cells(pool, TitleKind::Movie, policy, Some(&ids)).await?;
-        let mut entries = Vec::with_capacity(cells.len());
-        let mut present = Vec::with_capacity(cells.len());
-        for (id, sort_title, row) in cells {
-            let item = Value::Object(
-                library::MOVIE_COLUMNS
-                    .iter()
-                    .map(|key| (*key).to_owned())
-                    .zip(row)
-                    .collect::<Map<_, _>>(),
-            );
-            let (facets, search_text) = browse::projection_fields(&item);
-            let key = library::movie_sort_key(item["title"].as_str().unwrap_or_default())
-                .map(hex::encode);
-            entries.push(json!({"title_id":id,"sort_title":sort_title,"sort_hex":key,"item":item,"facets":facets,"search_text":search_text}));
-            present.push(id);
+        let mut batches = vec![(ids.as_slice(), revisions.as_slice())];
+        while let Some((ids, revisions)) = batches.pop() {
+            match refresh_titles(pool, policy, version, ids, revisions).await {
+                Ok(()) => {}
+                Err(error) if row_data_error(&error) => {
+                    if ids.len() == 1 {
+                        // Keep the last good summary. New source data makes this row eligible
+                        // immediately; a durable deadline also retries it without another edit.
+                        sqlx::query(
+                            "UPDATE movie_browse_dirty SET queued_at=now()+interval '1 minute'
+                            WHERE title_id=$1 AND revision=$2",
+                        )
+                        .bind(ids[0])
+                        .bind(revisions[0])
+                        .execute(pool)
+                        .await?;
+                        tracing::warn!(title_id=ids[0], %error, "movie browse could not index this revision");
+                    } else {
+                        let mid = ids.len() / 2;
+                        batches.push((&ids[mid..], &revisions[mid..]));
+                        batches.push((&ids[..mid], &revisions[..mid]));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
-        publish(
-            pool,
-            version,
-            &ids,
-            &revisions,
-            &present,
-            Value::Array(entries),
-        )
-        .await?;
     }
     // Empty installations also become ready. A later policy rescan continues serving its
     // last completed index and replaces each affected title atomically.
@@ -105,10 +106,58 @@ async fn refresh_batch(
             .fetch_one(pool)
             .await?;
     Ok((
-        seeding || expanded > 0 || ids.len() == BATCH as usize,
+        seeding || expanded > 0 || count == BATCH as usize,
         ready,
         generation,
     ))
+}
+
+// Data/constraint errors can belong to a single source record. An unavailable pool,
+// failed transaction or incompatible schema must retry as a group.
+fn row_data_error(error: &AppError) -> bool {
+    match error {
+        AppError::Db(sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)) => true,
+        AppError::Db(sqlx::Error::Database(db)) => db
+            .code()
+            .is_some_and(|s| s.starts_with("22") || s == "23514"),
+        _ => false,
+    }
+}
+
+async fn refresh_titles(
+    pool: &PgPool,
+    policy: &Policy,
+    version: &str,
+    ids: &[i64],
+    revisions: &[i64],
+) -> AppResult<()> {
+    let cells = library::library_cells(pool, TitleKind::Movie, policy, Some(ids)).await?;
+    let mut entries = Vec::with_capacity(cells.len());
+    let mut present = Vec::with_capacity(cells.len());
+    for (id, sort_title, row) in cells {
+        let item = Value::Object(
+            library::MOVIE_COLUMNS
+                .iter()
+                .map(|key| (*key).to_owned())
+                .zip(row)
+                .collect::<Map<_, _>>(),
+        );
+        let (facets, search_text) = browse::projection_fields(&item);
+        let key =
+            library::movie_sort_key(item["title"].as_str().unwrap_or_default()).map(hex::encode);
+        entries.push(json!({"title_id":id,"sort_title":sort_title,"sort_hex":key,"item":item,"facets":facets,"search_text":search_text}));
+        present.push(id);
+    }
+    publish(
+        pool,
+        version,
+        ids,
+        revisions,
+        &present,
+        Value::Array(entries),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn seed_batch(pool: &PgPool, version: &str) -> AppResult<bool> {
@@ -134,7 +183,7 @@ async fn seed_batch(pool: &PgPool, version: &str) -> AppResult<bool> {
     .await?;
     sqlx::query(
         "INSERT INTO movie_browse_dirty(title_id) SELECT unnest($1::bigint[])
-                 ON CONFLICT(title_id) DO UPDATE SET revision=EXCLUDED.revision",
+                 ON CONFLICT(title_id) DO UPDATE SET revision=EXCLUDED.revision,queued_at=LEAST(movie_browse_dirty.queued_at,now())",
     )
     .bind(&ids)
     .execute(&mut *tx)

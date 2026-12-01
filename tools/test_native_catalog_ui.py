@@ -101,9 +101,10 @@ def check_paged_browse(browser, base):
     page.on("pageerror", lambda error: errors.append(str(error)))
     columns = ["id", "title", "genres", "files", "ratingSources", "selectionId"]
     # The off-page match carries the only genre and rating source of their kind.
-    rows = [[f"movie-{n}", f"The Film {n}", ["Drama"], 1, [], f"movie-{n}"] for n in range(1, 61)]
+    rows = [[f"movie-{n}", f"The Film {n}", ["Drama"], 1, [], f"local-movie-{800+n}"] for n in range(1, 61)]
+    rows[24][0] = rows[0][0]  # Independent catalog records can share a TMDB detail link.
     rows[-2] = [None, "The Film 59", ["Drama"], 1, [], "local-movie-859"]
-    rows[-1] = ["movie-60", "Wharf Lights", ["Maritime"], 0, [{"source": "imdb", "score": 8.1, "scale": 10}], "movie-60"]
+    rows[-1] = ["movie-60", "Wharf Lights", ["Maritime"], 0, [{"source": "imdb", "score": 8.1, "scale": 10}], "local-movie-860"]
     failures = {"try again"}
 
     def routes(route):
@@ -136,14 +137,14 @@ def check_paged_browse(browser, base):
     expect(library.get_by_text("Preparing the movie index…")).to_be_visible()
     expect(cards).to_have_count(24)
     expect(search).to_be_focused()
-    assert cards.evaluate_all("(nodes) => nodes.map(n => n.dataset.id)") == [r[0] for r in rows[:24]]
+    assert cards.evaluate_all("(nodes) => nodes.map(n => n.dataset.id)") == [r[-1] for r in rows[:24]]
     expect(library.locator('[data-view="missing"] .mq-tab-count')).to_have_text("1")
     expect(library.locator('[data-sortsel] option[value="imdb"]')).to_have_count(1)
     expect(library.locator('[data-sortsel] option[value="rt"]')).to_have_count(0)
 
     search.fill("Wharf")
     expect(cards).to_have_count(1)
-    expect(cards.first).to_have_attribute("data-id", "movie-60")
+    expect(cards.first).to_have_attribute("data-id", "local-movie-860")
     expect(library.locator("[data-count]")).to_have_text("1 of 60")
     search.fill("")
     expect(cards).to_have_count(24)
@@ -152,14 +153,14 @@ def check_paged_browse(browser, base):
     expect(maritime.locator("..").locator("small")).to_have_text("1")
     maritime.check()
     expect(cards).to_have_count(1)
-    expect(cards.first).to_have_attribute("data-id", "movie-60")
+    expect(cards.first).to_have_attribute("data-id", "local-movie-860")
     maritime.uncheck()
     expect(cards).to_have_count(24)
     maritime.press("Escape")
     expect(library.locator("[data-filters]")).to_be_focused()
     library.locator('[data-view="missing"]').click()
     expect(cards).to_have_count(1)
-    expect(cards.first).to_have_attribute("data-id", "movie-60")
+    expect(cards.first).to_have_attribute("data-id", "local-movie-860")
     library.locator('[data-view="all"]').click()
     expect(cards).to_have_count(24)
 
@@ -167,7 +168,9 @@ def check_paged_browse(browser, base):
     table_rows = library.locator("tbody tr[data-i]")
     table_rows.first.locator("[data-sel]").check()
     library.get_by_role("button", name="Next page").click()
-    expect(table_rows.first).to_have_attribute("data-id", "movie-25")
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-825")
+    expect(table_rows.first.locator("[data-sel]")).not_to_be_checked()
+    expect(table_rows.first.locator("a.mq-cell-name")).to_have_attribute("href", "/title?id=movie-1")
     table_rows.first.locator("[data-sel]").check()
     bulk = library.locator("div[data-bulk]")
     expect(bulk).to_contain_text("2 selected")
@@ -177,7 +180,7 @@ def check_paged_browse(browser, base):
         bulk.get_by_role("button", name="Select all 60 matches").click()
     expect(bulk).to_contain_text("60 selected")
     library.get_by_role("button", name="Next page").click()
-    expect(table_rows.first).to_have_attribute("data-id", "movie-25")
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-825")
     expect(library.locator("[data-all]")).to_be_checked()
     library.get_by_role("button", name="Next page").click()
     local = library.locator('tr[data-id="local-movie-859"]')
@@ -207,9 +210,9 @@ def check_paged_browse(browser, base):
     library.locator("[data-clear]").first.click()
     expect(table_rows).to_have_count(24)
     library.locator('[data-sort="title"]').click()
-    expect(table_rows.first).to_have_attribute("data-id", "movie-60")
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-860")
     library.locator('[data-sort="title"]').click()
-    expect(table_rows.first).to_have_attribute("data-id", "movie-1")
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-801")
     library.get_by_role("button", name="Posters", exact=True).click()
     cards.nth(22).focus()
     page.keyboard.press("ArrowDown")
@@ -226,10 +229,13 @@ def check_sample_movies(browser, base):
     requests = []
     page.on("request", lambda request: requests.append(urlsplit(request.url).path))
     page.route("**/api/v1/**", lambda route: route.fulfill(status=404, json={}))
+    page.route("**/data/workspace.json", lambda route: route.fulfill(json={"name": "Sample", "libraries": [], "integrations": []}))
+    page.route("**/data/library-movies.json", lambda route: route.fulfill(json={
+        "columns": ["id", "title"], "rows": [["movie-100", "Sample Harbour"], ["movie-200", "Sample Orbit"]]}))
     page.goto(base + "/movies")
     expect(page.locator("body")).to_have_attribute("data-source", "sample")
     library = page.locator("#lib")
-    library.get_by_role("searchbox").fill("Two Smoking Barrels")
+    library.get_by_role("searchbox").fill("Harbour")
     card = library.locator("[data-grid] a.mq-card")
     expect(card).to_have_count(1)
     expect(card).to_have_attribute("data-id", "movie-100")

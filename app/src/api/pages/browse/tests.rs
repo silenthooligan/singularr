@@ -2,6 +2,35 @@ use super::projection_fields;
 use serde_json::json;
 
 #[test]
+fn browse_cache_reuses_one_generation_and_scope_until_the_absolute_expiry() {
+    use super::cache::Entries;
+    use chrono::{TimeDelta, Utc};
+
+    let cache = Entries::<&str, i64, 2>::default();
+    let at = Utc::now();
+    let end = at + TimeDelta::minutes(10);
+    cache.put(1, "all", at, end, 7);
+    assert_eq!(
+        *cache.get(1, "all", end - TimeDelta::seconds(1)).unwrap(),
+        7
+    );
+    assert!(cache.get(1, "another section", at).is_none());
+    assert!(cache.get(1, "all", end).is_none());
+    assert!(cache.get(2, "all", at).is_none());
+    cache.put(2, "all", at, end, 8);
+    cache.put(1, "all", at, end, 7);
+    assert_eq!(*cache.get(2, "all", at).unwrap(), 8);
+    assert!(cache.get(1, "all", at).is_none());
+    cache.put(2, "one", at + TimeDelta::seconds(1), end, 2);
+    cache.put(2, "two", at + TimeDelta::seconds(2), end, 3);
+    assert!(cache.get(2, "all", at).is_none());
+    assert_eq!(
+        *cache.get(2, "one", end - TimeDelta::seconds(1)).unwrap(),
+        2
+    );
+}
+
+#[test]
 fn movie_projection_facets_count_titles_once_and_keep_publisher_identity() {
     let item = json!({
         "title":"A Film", "year":1998, "studio":"Studio", "group":"Group", "resolution":2160,
