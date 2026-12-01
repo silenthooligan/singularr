@@ -6,7 +6,7 @@
     let kind = mediaKind, chosen = initial.slice(), folder = null, seq = 0;
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
-    host.innerHTML = String(html`<fieldset class="st-library-folders"><legend tabindex="-1">Destination folders</legend>
+    host.innerHTML = String(html`<fieldset class="st-library-folders"><legend>Destination folders</legend>
       <ol data-destinations aria-label="Destination order"></ol><span data-order-note class="sr" aria-live="polite" aria-atomic="true"></span>
       <div data-folder-status class="st-fine" role="status"></div>
       <div data-browser hidden>
@@ -26,18 +26,23 @@
       pick.disabled = browser.getAttribute('aria-busy') === 'true' || !folder?.visible || chosen.length >= 16 || chosen.some(d => d.root === folder.root && d.relative === folder.relative);
     }
     function drawSelected() {
-      selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code tabindex="-1">${pathOf(d)}</code>
+      selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
       selected.hidden = !chosen.length;
       updatePick();
     }
     function focusDestination(index) {
-      const path = selected.children[index]?.querySelector('code');
-      if (path) path.focus();
-      else if (!browser.hidden && !pick.disabled) pick.focus();
-      else if (!retry.hidden) retry.focus();
-      else $('legend', host).focus();
+      let target = selected.children[index]?.querySelector('code');
+      if (!target && !browser.hidden && !pick.disabled) target = pick;
+      if (!target && !retry.hidden) target = retry;
+      if (!target) target = $('legend', host);
+      if (target.matches('code, legend')) {
+        // Let the dialog advance from this position, then return the label to ordinary text.
+        target.tabIndex = 0;
+        target.addEventListener('blur', () => target.removeAttribute('tabindex'), {once:true});
+      }
+      target.focus();
     }
     let timer;
     async function browse(relative = '', search = '') {
