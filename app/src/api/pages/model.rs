@@ -110,6 +110,8 @@ pub struct WorkspaceUser {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceLibrary {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sidebar_hidden: bool,
     pub id: String,
     /// `movie`, `show`, `music` or `homevideo` (a video section no manager looks after).
     pub kind: String,

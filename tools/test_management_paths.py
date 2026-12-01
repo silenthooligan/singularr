@@ -116,6 +116,64 @@ def check(browser, base, width, locked):
     page.close()
 
 
+def library_editor(browser, base, width):
+    page = browser.new_page(viewport={"width": width, "height": 850})
+    errors, writes = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    binding = dict(source="plex", machine="one", section="2", kind="movie")
+    choices = dict(mode="discovery", manager=None, profile=None, displayName=None, visible=True)
+    revision = 0
+
+    def api(route):
+        nonlocal choices, revision
+        name = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        lib = dict(id="cinema", name=choices["displayName"] or "Cinema", kind="movie", plexKey="2",
+                   roots=[], locations=[], canConfigure=True, configured=revision>0, management=choices["mode"],
+                   sidebarHidden=not choices["visible"])
+        if name == "libraries/cinema/configuration":
+            if route.request.method == "PATCH":
+                body = route.request.post_data_json
+                writes.append(body)
+                if len(writes) == 1:
+                    revision = 1
+                    return route.fulfill(status=409, json={"detail":"Library changed.","revision":1})
+                assert body["binding"] == binding and body["revision"] == revision
+                choices = body["choices"]
+                revision += 1
+            return route.fulfill(json=dict(binding=binding,revision=revision,observedName="Cinema",
+                choices=choices,discoveredManager=None,nativeProfiles=["film"],
+                managers=[dict(id="radarr",name="Film manager", profiles=["hd"])]))
+        answers = {"whoami":{"kind":"owner"},"workspace":{"name":"Test","libraries":[lib]},
+                   "settings":{"sections":[{"id":"libraries","label":"Libraries","groups":[],"panels":["libraries"]}]},
+                   "libraries":{"libraries":[lib]},"integrations":{"integrations":[],"types":[],"groups":[]},
+                   "rules":{"profiles":[{"id":"film","label":"Film quality"},{"id":"hd","label":"HD"}]}}
+        route.fulfill(json=answers.get(name, {}))
+
+    page.route("**/api/v1/**", api)
+    page.goto(base + "/settings.html#tab=libraries")
+    table = page.locator("[data-libs]")
+    table.get_by_text("Cinema", exact=True).click()
+    page.get_by_role("button", name="Configure library", exact=True).click()
+    form = page.locator("#library-configuration")
+    form.get_by_label("Management", exact=True).select_option("connected")
+    form.get_by_label("Manager", exact=True).select_option("radarr")
+    form.get_by_label("Default quality profile").select_option("hd")
+    page.get_by_role("button", name="Save library").click()
+    expect(form.get_by_role("alert")).to_contain_text("Library changed")
+    page.get_by_role("button", name="Reload configuration").click()
+    form.get_by_label("Management", exact=True).select_option("native")
+    form.get_by_label("Default quality profile").select_option("film")
+    form.get_by_label("Display name", exact=False).fill("Weekend movies")
+    form.get_by_label("Show in the workspace sidebar").uncheck()
+    page.get_by_role("button", name="Save library").click()
+    expect(table.get_by_text("Weekend movies", exact=True)).to_be_visible()
+    expect(table.get_by_text("Singularr Native", exact=True)).to_be_visible()
+    expect(page.locator(".mq-nav a").filter(has_text="Weekend movies")).to_have_count(0)
+    assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=False)
+    assert len(writes) == 2 and not errors, errors
+    page.close()
+
+
 def onboarding(browser, base, width):
     sections = [
         {"id":"general", "label":"General", "groups":[]},
@@ -372,6 +430,7 @@ def run(browser):
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             for width in (390, 1440):
+                library_editor(browser, f"http://127.0.0.1:{server.server_port}", width)
                 onboarding(browser, f"http://127.0.0.1:{server.server_port}", width)
                 for locked in (False, True):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width, locked)

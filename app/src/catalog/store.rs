@@ -16,6 +16,11 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 // Reads for the API ------------------------------------------------------------------------------
 
 pub async fn libraries(pool: &PgPool) -> Result<Vec<Library>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    libraries_on(&mut conn).await
+}
+
+pub(super) async fn libraries_on(conn: &mut PgConnection) -> Result<Vec<Library>, sqlx::Error> {
     sqlx::query_as::<_, Library>(
         "SELECT l.id, l.name, l.kind, l.integration, l.section_key, l.managed_by, l.locations,
                 l.root_folders,
@@ -30,7 +35,7 @@ pub async fn libraries(pool: &PgPool) -> Result<Vec<Library>, sqlx::Error> {
                           WHERE c.library_id = l.id), 0)::bigint AS size_bytes
          FROM libraries l ORDER BY (l.section_key IS NULL), l.kind NULLS LAST, l.name, l.id",
     )
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
 }
 
@@ -2362,7 +2367,7 @@ pub async fn library_rows_for(
              FROM title_engines te
              LEFT JOIN libraries l ON l.id = te.library_id
              LEFT JOIN LATERAL (
-                 SELECT sl.name FROM libraries sl
+                 SELECT sl.name FROM workspace_library_sources sl
                  WHERE sl.managed_by = te.engine AND sl.section_key IS NOT NULL
                  ORDER BY sl.section_key LIMIT 1
              ) s ON true
@@ -2376,7 +2381,7 @@ pub async fn library_rows_for(
                          FILTER (WHERE sl.name IS NOT NULL))[1] AS library,
                     max(CASE WHEN ts.server_kind = 'plex' AND ts.critic_image IN ('rottentomatoes://image.rating.ripe','rottentomatoes://image.rating.rotten','rottentomatoes://image.rating.certified') AND ts.critic_rating BETWEEN 0 AND 10
                              THEN round(ts.critic_rating * 10)::int END) AS critics
-             FROM title_server ts LEFT JOIN libraries sl ON sl.id = ts.library_id
+             FROM title_server ts LEFT JOIN workspace_library_sources sl ON sl.id = ts.library_id
              WHERE ts.title_id = t.id
          ) srv ON true
          LEFT JOIN LATERAL (

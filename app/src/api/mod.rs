@@ -24,6 +24,7 @@ pub mod gates;
 pub mod guides;
 #[cfg(feature = "ssr")]
 pub mod journal;
+mod library_configuration;
 #[cfg(feature = "ssr")]
 pub mod metadata;
 pub mod naming;

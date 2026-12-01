@@ -361,10 +361,11 @@ async fn browse_library_moves_and_policy_changes_schedule_only_the_required_refr
 
 #[tokio::test]
 async fn browse_schema_rollback_preserves_catalog_and_previous_migration_history() {
-    let Some(db) = TestDb::new("browse_revert").await else {
+    let Some(db) = TestDb::bare("browse_revert").await else {
         return;
     };
     let p = &db.pool;
+    singularr::core::db::MIGRATOR.run_to(50, p).await.unwrap();
     let movie = title(p, "retained", "movie", 551).await;
     // Full binary ICU keys and provider ties can jointly exceed PostgreSQL's btree tuple limit.
     sqlx::query(

@@ -817,8 +817,11 @@ async fn integration_sync(
 /// library that no section stands for.
 #[utoipa::path(get, path = "/api/v1/libraries", tag = "catalog",
     responses((status = 200, body = LibraryPanels), (status = 401, body = ProblemDoc)))]
-async fn libraries(State(state): State<AppState>) -> ApiResult<LibraryPanels> {
-    let rows = crate::catalog::service::libraries(&state.pool).await?;
+async fn libraries(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<LibraryPanels> {
+    let (rows, configurations) = crate::catalog::configuration::presentation(&state.pool).await?;
     let holdings = catalog_store::library_holdings(&state.pool).await?;
     let albums = crate::music::store::server_albums(&state.pool).await?;
     let music = (!albums.is_empty()).then(|| {
@@ -833,7 +836,7 @@ async fn libraries(State(state): State<AppState>) -> ApiResult<LibraryPanels> {
         .into_iter()
         .filter_map(|r| r.last_ok_at.map(|at| (r.engine, at)))
         .collect();
-    let libraries = libraries_panel(
+    let mut libraries = libraries_panel(
         &rows,
         &LibraryFacts {
             holdings: &holdings,
@@ -842,6 +845,20 @@ async fn libraries(State(state): State<AppState>) -> ApiResult<LibraryPanels> {
             last_ok: &last_ok,
         },
     );
+    for library in &mut libraries {
+        if let Some(section) = configurations.get(&library.id) {
+            library.can_configure = caller.allows(Need::change(Area::Library, "configuration"));
+            library.management = Some(section.mode);
+            library.configured = section.revision > 0;
+            library.sidebar_hidden = !section.visible;
+            if let Some(profile) = &section.profile {
+                library.profile = Some(profile.clone());
+                if section.mode == crate::catalog::configuration::Mode::Native {
+                    library.profiles = vec![profile.clone()];
+                }
+            }
+        }
+    }
     Ok(Json(LibraryPanels {
         total: libraries.len() as i64,
         libraries,
@@ -1303,6 +1320,10 @@ pub fn router() -> Router<AppState> {
         .route("/integrations/{id}/test", post(integration_test))
         .route("/integrations/{id}/sync", post(integration_sync))
         .route("/libraries", get(libraries))
+        .route(
+            "/libraries/{id}/configuration",
+            get(super::library_configuration::read).patch(super::library_configuration::update),
+        )
         .route("/people", get(people))
         .route("/jobs", get(jobs_list))
         .route("/jobs/{id}/run", post(job_run))
@@ -1313,7 +1334,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         settings_view, settings_patch, integrations, integration_one, integration_patch,
-        integration_test, integration_sync, libraries, people, jobs_list, job_run, system
+        integration_test, integration_sync, libraries, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
     ),
     tags((name = "settings", description = "Every setting with its value and its source, and saving them"))
 )]

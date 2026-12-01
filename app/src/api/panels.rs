@@ -525,6 +525,14 @@ pub fn provider_panel(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryPanel {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_configure: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sidebar_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<crate::catalog::configuration::Mode>,
     pub id: String,
     pub name: String,
     /// `movie`, `show`, `music`, `homevideo` or `photo`.
@@ -613,6 +621,10 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
         let manager = l.integration.clone().unwrap_or_else(|| l.id.clone());
         let profiles = profiles_of(facts.policy, &manager);
         LibraryPanel {
+            can_configure: false,
+            configured: false,
+            sidebar_hidden: false,
+            management: None,
             id: section
                 .map(|s| s.id.clone())
                 .unwrap_or_else(|| l.id.clone()),
@@ -653,6 +665,10 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                     .then_some(facts.albums)
                     .flatten();
                 out.push(LibraryPanel {
+                    can_configure: false,
+                    configured: false,
+                    sidebar_hidden: false,
+                    management: None,
                     id: s.id.clone(),
                     name: s.name.clone(),
                     plex_key: s.section_key.clone(),

@@ -3,6 +3,9 @@
 pub mod model;
 
 #[cfg(feature = "ssr")]
+pub mod configuration;
+
+#[cfg(feature = "ssr")]
 pub mod ingest;
 #[cfg(feature = "ssr")]
 pub mod scan;
