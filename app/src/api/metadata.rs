@@ -1272,6 +1272,7 @@ async fn collections(State(state): State<AppState>) -> ApiResult<CollectionMap> 
                             state: None,
                             role: None,
                             job: None,
+                            jobs: Vec::new(),
                         })
                         .collect(),
                     rich: false,
@@ -1324,6 +1325,7 @@ async fn recent_requests(pool: &sqlx::PgPool, limit: i64) -> AppResult<Vec<Card>
                 state: None,
                 role: None,
                 job: None,
+                jobs: Vec::new(),
             })
         })
         .collect())

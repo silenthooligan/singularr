@@ -116,6 +116,7 @@ fn card(d: &SearchDoc) -> Card {
         state: None,
         role: None,
         job: None,
+        jobs: Vec::new(),
     }
 }
 

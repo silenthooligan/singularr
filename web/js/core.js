@@ -493,7 +493,7 @@
     }
     return html`<a class="${cls}" href="${opts.href || MQ.link(c.id)}">${art}<span>${title}${opts.note ? html`<span class="mq-cell-note"${raw(opts.noteTone ? ` data-tone="${opts.noteTone}"` : '')}>${opts.note}</span>` : sub ? html`<small class="${opts.mono ? 'mono' : ''}">${sub}</small>` : ''}</span></a>`;
   };
-  MQ.personCard = (p, sub) => html`<a class="mq-person" href="${MQ.link(p.id)}"><span class="mq-person-art">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}</span><b>${p.name}</b><small>${sub ?? p.role ?? p.job ?? ''}</small></a>`;
+  MQ.personCard = (p, sub, href = MQ.link(p.id)) => html`<a class="mq-person" href="${href}"><span class="mq-person-art">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}</span><b>${p.name}</b><small>${sub ?? p.role ?? p.job ?? ''}</small></a>`;
   let sliderSeq = 0;
   /** A titled row that scrolls sideways. items is a list of markup. opts: href and more (a link on the right), count. */
   MQ.slider = (title, items, opts = {}) => {

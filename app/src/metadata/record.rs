@@ -35,6 +35,9 @@ pub struct Card {
     /// On a person's crew credits: the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// Individual jobs on this crew credit, in provider order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
 }
 
 impl Card {

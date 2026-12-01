@@ -213,6 +213,11 @@
 
   /* ---------------------------------------------------------------- overview */
   /* The people a title is known by: creators and directors first, then writers, producers and the heads of camera, music and editing. */
+  function personCredit(p, tab, job) {
+    const filters = { tab };
+    if (job) filters['crew.f.job'] = MQ.table.filters.pack([job]);
+    return MQ.to('person', { id: p.id }, filters);
+  }
   function keyPeople(t) {
     const by = new Map();
     const add = (job, p) => { if (!by.has(job)) by.set(job, []); if (!by.get(job).some(x => x.id === p.id)) by.get(job).push(p); };
@@ -349,8 +354,8 @@
     return band('overview', 'Overview', html`<div class="mq-asset-layout"><aside>${t.collection?.id ? html`<a class="mq-collection mq-collection--title" href="${MQ.link(t.collection.id)}">${t.collection.backdrop || t.backdrop ? html`<img src="${MQ.img(t.collection.backdrop || t.backdrop, 'w500')}" alt="" loading="lazy">` : ''}<b>${t.collection.name}</b><span>View ${icon('right', 'mq-icon--sm')}</span></a>` : ''}${detailsPanel(t)}</aside>
       <div>
         <p class="mq-overview">${t.overview || 'No overview'}</p>
-        ${people.length ? html`<dl class="mq-crewgrid">${people.map(([job, list]) => html`<div><dt>${job}</dt><dd>${MQ.join(list.slice(0, 3).map(p => html`<a href="${MQ.link(p.id)}">${p.name}</a>`), ', ')}</dd></div>`)}</dl>` : ''}
-        ${stars.length ? html`<div class="mq-starring"><h3>Starring</h3><div class="mq-stars">${stars.map(p => html`<a class="mq-star" href="${MQ.link(p.id)}">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}<span><b>${p.name}</b><small>${p.role || ''}</small></span></a>`)}</div></div>` : ''}
+        ${people.length ? html`<dl class="mq-crewgrid">${people.map(([job, list]) => html`<div><dt>${job}</dt><dd>${MQ.join(list.slice(0, 3).map(p => html`<a href="${personCredit(p, 'crew', job)}">${p.name}</a>`), ', ')}</dd></div>`)}</dl>` : ''}
+        ${stars.length ? html`<div class="mq-starring"><h3>Starring</h3><div class="mq-stars">${stars.map(p => html`<a class="mq-star" href="${personCredit(p, 'cast')}">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}<span><b>${p.name}</b><small>${p.role || ''}</small></span></a>`)}</div></div>` : ''}
         ${t.keywords?.length ? html`<div class="mq-tags mt-5">${t.keywords.slice(0, 14).map(k => html`<span class="mq-tag">${k}</span>`)}</div>` : ''}
       </div>
       </div>`);
@@ -793,7 +798,7 @@
   function castBand(t) {
     const cast = t.cast || []; if (!cast.length) return '';
     const total = t.castTotal || cast.length;
-    return band('cast', 'Cast', html`<div class="mq-people" id="castgrid" data-short="1">${cast.map(p => MQ.personCard(p, p.role ? (p.episodes ? html`${p.role}<br>${MQ.plural(p.episodes, 'episode')}` : p.role) : ''))}</div>
+    return band('cast', 'Cast', html`<div class="mq-people" id="castgrid" data-short="1">${cast.map(p => MQ.personCard(p, p.role ? (p.episodes ? html`${p.role}<br>${MQ.plural(p.episodes, 'episode')}` : p.role) : '', personCredit(p, 'cast')))}</div>
       <div class="mq-row mt-5" hidden><button class="mq-btn" data-castall>Show all ${fmt.num(cast.length)}</button></div>`,
       { count: total, tools: html`<button class="mq-link" data-credits>Full cast and crew</button>` });
   }
@@ -820,21 +825,22 @@
        A department shows its first people; past that it says how many more, and Full cast and crew lists everyone. */
     const SHOWN = 8;
     const more = n => (n > 0 ? html`<li class="mq-crew-more"><button type="button" class="mq-link" data-credits>${fmt.num(n)} more</button><span></span></li>` : '');
-    return band('crew', 'Crew', html`<div class="mq-crew${sorted.length < 3 ? ' mq-crew--flat' : ''}">${sorted.map(([name, list]) => html`<div><h3>${name}</h3><ul>${list.slice(0, SHOWN).map(p => html`<li><a href="${MQ.link(p.id)}">${p.name}</a><span>${p.job || ''}</span></li>`)}${more(list.length - SHOWN)}</ul></div>`)}</div>`,
+    return band('crew', 'Crew', html`<div class="mq-crew${sorted.length < 3 ? ' mq-crew--flat' : ''}">${sorted.map(([name, list]) => html`<div><h3>${name}</h3><ul>${list.slice(0, SHOWN).map(p => html`<li><a href="${personCredit(p, 'crew', p.job)}">${p.name}</a><span>${p.job || ''}</span></li>`)}${more(list.length - SHOWN)}</ul></div>`)}</div>`,
       { count: t.crewTotal || crew.length, tools: html`<button class="mq-link" data-credits>Full cast and crew</button>` });
   }
   async function fullCredits(t) {
     let cast = t.cast || []; let crew = t.crew || [];
     const m = /^(movie|show)-(\d+)$/.exec(id);
     const all = m ? await MQ.api(`/metadata/titles/${m[1]}/${m[2]}/credits`) : null;
-    if (all?.cast?.length) { cast = all.cast; crew = all.crew || crew; }
+    if (Array.isArray(all?.cast)) cast = all.cast;
+    if (Array.isArray(all?.crew)) crew = all.crew;
     const groups = new Map();
     for (const p of crew) { const d = departmentOf(p); if (!groups.has(d)) groups.set(d, []); groups.get(d).push(p); }
-    const row = (p, sub) => html`<a class="mq-list-row" href="${MQ.link(p.id)}" style="grid-template-columns:auto minmax(0,1fr)">${MQ.art(p.photo, 'w92', fmt.initials(p.name), 'mq-thumb')}<div><b>${p.name}</b><small>${sub || ''}</small></div></a>`;
+    const row = (p, tab) => html`<a class="mq-list-row" href="${personCredit(p, tab, tab === 'crew' ? p.job : null)}" style="grid-template-columns:auto minmax(0,1fr)">${MQ.art(p.photo, 'w92', fmt.initials(p.name), 'mq-thumb')}<div><b>${p.name}</b><small>${(tab === 'crew' ? p.job : p.role) || ''}</small></div></a>`;
     MQ.drawer({
       title: 'Cast and crew', sub: t.title, wide: true,
-      body: html`<h4>Cast (${fmt.num(cast.length)})</h4><div class="mq-list">${cast.map(p => row(p, p.role))}</div>
-        ${[...groups.entries()].map(([name, list]) => html`<h4>${name} (${fmt.num(list.length)})</h4><div class="mq-list">${list.map(p => row(p, p.job))}</div>`)}`,
+      body: html`<h4>Cast (${fmt.num(cast.length)})</h4><div class="mq-list">${cast.map(p => row(p, 'cast'))}</div>
+        ${[...groups.entries()].map(([name, list]) => html`<h4>${name} (${fmt.num(list.length)})</h4><div class="mq-list">${list.map(p => row(p, 'crew'))}</div>`)}`,
     });
   }
 

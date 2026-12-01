@@ -191,6 +191,81 @@ def check(browser, base, width):
     page.close()
 
 
+def check_person_credits(browser, base, width):
+    page = browser.new_page(viewport={"width": width, "height": 900})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    person = {"id": "person-6482", "name": "John Singleton"}
+    directing = dict(person, job="Director", dept="Directing")
+    acting = dict(person, role="Driver")
+    unusual = "Sound | Mix, 100%"
+    sound = dict(person, job=unusual, dept="Sound")
+    title = {"id": "movie-584", "kind": "movie", "title": "2 Fast 2 Furious",
+             "cast": [acting], "crew": [directing, sound]}
+    def credit(id_, title_, **fields):
+        return {"id": id_, "kind": id_.split("-")[0], "title": title_, **fields}
+    crew = [
+        credit("movie-584", title["title"], jobs=["Director"], job="Director", state="inPlex"),
+        credit("movie-650", "Boyz n the Hood", jobs=["Director", "Writer"], job="Director, Writer"),
+        credit("show-98", "City Stories", job="Writer, Director"),
+        credit("movie-90", "Camera Work", jobs=["Director of Photography"], job="Director of Photography"),
+        credit("movie-91", "Sound Work", jobs=[unusual], job=unusual),
+    ]
+    cast = [credit(f"movie-{n}", f"Appearance {n}", role="Guest") for n in range(6)]
+    profile = dict(person, knownFor="Directing", credits={"cast": cast, "crew": crew})
+    payload = {"metadata/titles/movie/584": title, "metadata/people/6482": profile,
+               "metadata/titles/movie/584/credits": {"cast": [], "crew": [sound]},
+               "whoami": {"kind": "owner", "name": "Owner", "grants": []},
+               "workspace": {"name": "Workspace", "user": {}, "libraries": [], "integrations": [], "server": {}}}
+    def api(route):
+        key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        route.fulfill(json=payload.get(key, {}))
+    page.route("**/api/v1/**", api)
+    page.goto(f"{base}/title?id=movie-584")
+    director = page.locator(".mq-crewgrid").get_by_role("link", name=person["name"], exact=True)
+    director.click()
+    selected = page.locator('#tabs [aria-selected="true"]')
+    expect(selected).to_have_attribute("data-tab", "crew")
+    grid = page.locator("#credits [data-grid] .mq-card-title")
+    chip = page.locator('#credits [data-drop="job"]')
+    expect(chip).to_have_text("Job: Director")
+    expect(grid).to_have_count(3)
+    for name in (title["title"], "Boyz n the Hood", "City Stories"):
+        expect(grid.filter(has_text=name)).to_be_visible()
+    page.reload()
+    expect(chip).to_have_text("Job: Director")
+    types = page.get_by_role("group", name="Type", exact=True)
+    expect(types.locator('[data-v="movie"] small')).to_have_text("2")
+    expect(types.locator('[data-v="show"] small')).to_have_text("1")
+    types.locator('[data-v="show"]').click()
+    expect(grid).to_have_text(["City Stories"])
+    types.locator('[data-v="all"]').click()
+    chip.click()
+    expect(grid).to_have_count(5)
+    expect(grid.filter(has_text="Camera Work")).to_be_visible()
+    page.go_back()
+    page.locator("#castgrid a").first.click()
+    expect(selected).to_have_attribute("data-tab", "cast")
+    expect(grid).to_have_count(6)
+    page.goto(f"{base}/person?id=person-6482")
+    expect(selected).to_have_attribute("data-tab", "crew")
+    expect(grid).to_have_count(5)
+    page.goto(f"{base}/title?id=movie-584")
+    page.get_by_role("button", name="Full cast and crew").first.click()
+    dlg = page.get_by_role("dialog")
+    expect(dlg).to_contain_text("Cast (0)")
+    dlg.get_by_role("link", name=re.compile("Sound")).click()
+    expect(chip).to_have_attribute("data-v", unusual)
+    expect(grid).to_have_text(["Sound Work"])
+    profile["credits"]["crew"] = []
+    page.goto(f"{base}/person?id=person-6482#tab=crew&crew.f.job=Director")
+    expect(selected).to_have_attribute("data-tab", "crew")
+    expect(page.locator("#credits")).to_contain_text("No credits")
+    expect(grid).to_have_count(0)
+    assert not errors, errors
+    page.close()
+
+
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
@@ -201,6 +276,9 @@ if __name__ == "__main__":
                 for width in (320, 390, 768, 1024, 1440, 2011):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width)
                     print(f"{width}px files-first title record passed", flush=True)
+                for width in (390, 1440):
+                    check_person_credits(browser, f"http://127.0.0.1:{server.server_port}", width)
+                    print(f"{width}px director, cast, and exact crew-job navigation passed", flush=True)
                 browser.close()
         finally:
             server.shutdown()
