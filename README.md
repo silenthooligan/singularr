@@ -72,7 +72,10 @@ episodes and their availability. Your request history shows the exact episode yo
 ## Features
 
 - **Library:** movies, shows, music and home videos. Editions of one title (a theatrical cut and an
-  open matte copy) appear side by side.
+  open matte copy) appear side by side. Movies searches, filters and sorts across the entire library
+  and sends one page of results at a time. PostgreSQL keeps the browse index current in the
+  background. Scores and links to their publishers travel with each movie. The full observations
+  are available in its details.
 - **Activity:** the download queue with each item's stage and the reason an item is stuck; the
   managers' history; the wanted list (missing titles and titles below the profile's cutoff).
 - **Search and grab:** interactive search through Radarr and Sonarr. Each release shows Singularr's

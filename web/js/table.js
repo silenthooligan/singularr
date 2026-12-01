@@ -39,6 +39,8 @@
                 are drawn as cards (a sort menu replaces the column heads). mode: 'grid' | 'table' is the first choice
      sticky     'tabs' when the page has sticky tabs above the table
      pageTotal  () -> filtered total for an externally sorted, already paged slice
+     remote     { page(state, signal), ids(state, signal), loaded(result) } for server-side
+                rows, totals, view and facet counts, available rating sources and selection by ID
      onSize     () -> page size changed, including while already on page one
      onShow     (rows) -> void, called after each draw with the rows now on screen (a page loads what only those rows need)
    returns { el, update(rows), patch(row), state, visible(), selected(), mode(), setMode(m) } */
@@ -77,25 +79,25 @@
      facets' choices; the chosen values first among their facet's own order. A facet with more values shows the first
      eight and "N more". `rows` are the rows before the facets (after a view and the words); `more` the keys of the
      facets showing all of them. */
-  function panelOf(facets, rows, chosen, more) {
+  function panelOf(facets, rows, chosen, more, facetCounts, pending = false) {
     const blocks = facets.map(fc => {
       if (fc.range) {
         return html`<fieldset class="mq-facet"><legend>${fc.label}</legend><div class="mq-rating-range">
           ${['min', 'max'].map(edge => html`<label>${edge === 'min' ? 'At least' : 'At most'}<input class="mq-input" type="number" inputmode="decimal" min="0" max="${fc.range}" step="0.1" placeholder="${edge === 'min' ? 0 : fc.range}" data-range="${fc.key}" data-edge="${edge}" value="${boundValue(chosen[fc.key], edge)}" aria-label="${fc.label} ${edge === 'min' ? 'minimum' : 'maximum'}"></label>`)}
           </div></fieldset>`;
       }
-      const counts = new Map();
-      for (const r of rows) if (passes(facets, chosen, r, fc.key)) for (const v of new Set(facetVals(fc, r))) counts.set(v, (counts.get(v) || 0) + 1);
+      const counts = new Map(Object.entries(facetCounts?.[fc.key] || {}));
+      if (!facetCounts) for (const r of rows) if (passes(facets, chosen, r, fc.key)) for (const v of new Set(facetVals(fc, r))) counts.set(v, (counts.get(v) || 0) + 1);
       const picked = chosen[fc.key] || [];
       for (const v of picked) if (!counts.has(v)) counts.set(v, 0);
       if (!counts.size) return '';
-      const order = fc.order ? [...counts.keys()].sort((a, b) => (fc.order.indexOf(a) + 1 || 999) - (fc.order.indexOf(b) + 1 || 999) || cmp(a, b))
+      const order = fc.descending ? [...counts.keys()].sort((a, b) => cmp(b, a)) : fc.order ? [...counts.keys()].sort((a, b) => (fc.order.indexOf(a) + 1 || 999) - (fc.order.indexOf(b) + 1 || 999) || cmp(a, b))
         : [...counts.keys()].sort((a, b) => (fc.sort === 'count' ? counts.get(b) - counts.get(a) : 0) || cmp(labelOf(fc, a), labelOf(fc, b)));
       const all = more.has(fc.key);
       const shown = all ? order : order.filter((v, i) => i < SHOWN || picked.includes(v));
       const rest = order.length - shown.length;
       return html`<fieldset class="mq-fgroup" data-fgroup="${fc.key}"><legend>${fc.label}</legend>
-        ${shown.map(v => html`<label class="mq-fopt"><input type="checkbox" class="mq-check" data-opt="${fc.key}" data-v="${v}"${raw(picked.includes(v) ? ' checked' : '')}><span>${labelOf(fc, v)}</span><small>${fmt.num(counts.get(v))}</small></label>`)}
+        ${shown.map(v => html`<label class="mq-fopt"><input type="checkbox" class="mq-check" data-opt="${fc.key}" data-v="${v}"${raw(picked.includes(v) ? ' checked' : '')}><span>${labelOf(fc, v)}</span><small>${pending ? '' : fmt.num(counts.get(v))}</small></label>`)}
         ${rest > 0 ? html`<button type="button" class="mq-link mq-fmore" data-more="${fc.key}">${fmt.num(rest)} more</button>` : all && order.length > SHOWN ? html`<button type="button" class="mq-link mq-fmore" data-more="${fc.key}">Fewer</button>` : ''}</fieldset>`;
     }).filter(b => b !== '');
     return blocks.length ? html`<div class="mq-fpanel-grid">${blocks}</div>` : html`<div class="mq-search-empty">No values</div>`;
@@ -132,6 +134,10 @@
     const modeIn = v => (v === 'grid' || v === 'table' ? v : null);
     let mode = cfg.grid ? modeIn(MQ.hash.get(key('mode'))) || modeIn(store('mode')) || cfg.mode || 'grid' : 'table';
     const selected = new Set();
+    const remote = cfg.remote;
+    let queryKey, criteriaKey, lastSearch, readTimer, pageRequest, selectionRequest;
+    let result, metadata, readError, indexing = false;
+    const available = field => !field.ratingSource || !remote || !metadata || metadata.sources.includes(field.ratingSource);
     let cursor = -1;
     let shown = [];
     /* The Filter panel: open or closed, and the facets showing all their values (this page's, not the address's). */
@@ -188,32 +194,114 @@
     }
     const filtered = s => base(s).filter(r => passes(facets, s.f, r));
 
+    function cancelSelectionRequest() {
+      selectionRequest?.abort();
+      selectionRequest = null;
+    }
+
+    function readPage(s) {
+      const query = JSON.stringify(s);
+      if (query === queryKey) return;
+      const criteria = JSON.stringify([s.q, s.view, s.f]);
+      if (criteria !== criteriaKey) { cancelSelectionRequest(); selected.clear(); }
+      const debounce = lastSearch != null && s.q !== lastSearch;
+      queryKey = query;
+      criteriaKey = criteria;
+      lastSearch = s.q;
+      clearTimeout(readTimer);
+      pageRequest?.abort();
+      const request = pageRequest = new AbortController();
+      result = null;
+      readError = null;
+      indexing = false;
+      rows = [];
+      cursor = -1;
+      const load = async () => {
+        if (request.signal.aborted || !el.isConnected) return;
+        try {
+          const next = await remote.page(s, request.signal);
+          if (request.signal.aborted || !el.isConnected) return;
+          if (next.ready === false) {
+            indexing = true;
+            readTimer = setTimeout(load, 2000);
+          } else {
+            indexing = false;
+            metadata = next;
+            const lastPage = Math.max(1, Math.ceil(next.total / s.size));
+            if (s.page > lastPage) { set({ page: lastPage > 1 ? lastPage : null }); return; }
+            result = next;
+            rows = next.rows;
+            remote.loaded?.(next);
+          }
+        } catch (error) {
+          if (request.signal.aborted || !el.isConnected) return;
+          readError = error;
+        }
+        draw();
+      };
+      if (debounce) readTimer = setTimeout(load, 180);
+      else load();
+    }
+
+    async function selectMatches() {
+      if (selectionRequest || !result) return;
+      const request = selectionRequest = new AbortController();
+      draw();
+      try {
+        const ids = await remote.ids(st(), request.signal);
+        if (request.signal.aborted || !el.isConnected) return;
+        selected.clear();
+        ids.forEach(id => selected.add(id));
+      } catch {
+        if (!request.signal.aborted) MQ.toast("Couldn't select all matches. Try again.", 'bad');
+      } finally {
+        if (selectionRequest === request) { selectionRequest = null; if (el.isConnected) draw(); }
+      }
+    }
+
     function draw() {
       if (cfg.grid) mode = modeIn(MQ.hash.get(key('mode'))) || mode;
+      const focus = document.activeElement;
+      const focusAttr = remote && el.contains(focus) && ['data-view', 'data-sort', 'data-sel', 'data-card-select', 'data-all', 'data-filters', 'data-page'].find(attr => focus.hasAttribute(attr));
+      const focusRow = focusAttr && focus.closest('[data-id]')?.dataset.id;
       const s = st();
-      const visible = cols.filter(c => c.always || !hidden.has(c.key));
-      let list = filtered(s);
-      if (!cfg.pageTotal && s.sort) { const c = cols.find(x => x.key === s.sort.key); if (c) { const sv = c.sortValue || (r => val(c, r)); const d = s.sort.dir === 'desc' ? -1 : 1; list = [...list].sort((a, b) => { const x = sv(a); const y = sv(b); const e = (x == null || x === '') - (y == null || y === ''); return e || d * cmp(x, y); }); } }
-      const total = cfg.pageTotal ? cfg.pageTotal() : list.length;
+      if (remote) readPage(s);
+      const visible = cols.filter(c => available(c) && (c.always || !hidden.has(c.key)));
+      let list = remote ? rows : filtered(s);
+      if (!remote && !cfg.pageTotal && s.sort) { const c = cols.find(x => x.key === s.sort.key); if (c) { const sv = c.sortValue || (r => val(c, r)); const d = s.sort.dir === 'desc' ? -1 : 1; list = [...list].sort((a, b) => { const x = sv(a); const y = sv(b); const e = (x == null || x === '') - (y == null || y === ''); return e || d * cmp(x, y); }); } }
+      const total = remote ? result?.total ?? 0 : cfg.pageTotal ? cfg.pageTotal() : list.length;
+      const libraryTotal = remote ? metadata?.libraryTotal : rows.length;
       const pages = s.size ? Math.max(1, Math.ceil(total / s.size)) : 1;
       const page = Math.min(s.page, pages);
-      shown = s.size && !cfg.pageTotal ? list.slice((page - 1) * s.size, page * s.size) : list;
+      shown = s.size && !cfg.pageTotal && !remote ? list.slice((page - 1) * s.size, page * s.size) : list;
       table.dataset.density = density;
 
       /* views */
       const vn = $('[data-views]', el);
-      if (vn) vn.innerHTML = String(MQ.join(views.map(v => { const n = rows.filter(r => !v.filter || v.filter(r)).length; return html`<a class="mq-tab" role="tab" href="#" data-view="${v.id}" aria-selected="${v.id === s.view}">${v.label}<span class="mq-tab-count"${raw(v.tone && n ? ` data-tone="${v.tone}"` : '')}>${fmt.num(n)}</span></a>`; })));
+      if (vn) vn.innerHTML = String(MQ.join(views.map(v => {
+        const n = remote ? metadata?.views?.[v.id] : rows.filter(r => !v.filter || v.filter(r)).length;
+        if (remote && metadata && !n && v !== views[0] && v.id !== s.view) return '';
+        return html`<a class="mq-tab" role="tab" href="#" data-view="${v.id}" aria-selected="${v.id === s.view}">${v.label}<span class="mq-tab-count"${raw(v.tone && n ? ` data-tone="${v.tone}"` : '')}>${n == null ? '' : fmt.num(n)}</span></a>`;
+      })));
 
       /* the Filter button, its panel and the chosen values */
       const fn = $('[data-facets]', el);
       /* Anything that narrows the list (words, a filter, a view other than the first) can be cleared in one press. */
       const narrowed = !!(s.q || Object.keys(s.f).length || (s.view && s.view !== (views[0] || {}).id));
+      const empty = () => {
+        if (remote && !result) {
+          if (readError) return MQ.failed(readError, cfg.nouns || cfg.noun + 's');
+          return html`<div role="status" class="mq-empty">${indexing ? 'Preparing the movie index…' : 'Loading movies…'}</div>`;
+        }
+        const filteredOut = remote ? narrowed : !!rows.length;
+        return MQ.empty(filteredOut ? 'No results' : cfg.empty?.title || 'No items', filteredOut ? '' : cfg.empty?.text || '', filteredOut ? 'filter' : cfg.empty?.icon || 'check', filteredOut && narrowed ? clearBtn : '');
+      };
       const picked = Object.values(s.f).reduce((n, l) => n + l.length, 0);
       if (fn) fn.innerHTML = String(html`${facets.length ? filterBtn(picked, panelOpen) : ''}${narrowed ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}`);
       const pn = $('[data-panel]', el);
       if (pn) {
         pn.hidden = !(panelOpen && facets.length);
-        if (!pn.hidden) keepFocus(pn, () => { pn.innerHTML = String(panelOf(facets, base(s), s.f, more)); });
+        if (!pn.hidden) keepFocus(pn, () => { pn.innerHTML = String(panelOf(facets.filter(f => available(f) || s.f[f.key]), remote ? [] : base(s), s.f, more, remote ? metadata?.facets || {} : undefined, remote && !result)); });
         else pn.innerHTML = '';
       }
       const an = $('[data-chosen]', el);
@@ -224,11 +312,11 @@
       }
       const cn = $('[data-count]', el);
       if (cn && cfg.toolbar === 'mini') cn.textContent = fmt.num(total);
-      else if (cn) cn.textContent = total === rows.length ? `${fmt.num(total)} ${total === 1 ? cfg.noun || 'row' : cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}` : `${fmt.num(total)} of ${fmt.num(rows.length)}`;
+      else if (cn) cn.textContent = remote && !result ? '' : total === libraryTotal ? `${fmt.num(total)} ${total === 1 ? cfg.noun || 'row' : cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}` : `${fmt.num(total)} of ${fmt.num(libraryTotal)}`;
       if (q && document.activeElement !== q) q.value = s.q;
 
       /* head */
-      const allSel = shown.length && shown.every(r => selected.has(rowId(r)));
+      const allSel = shown.length > 0 && shown.every(r => selected.has(rowId(r)));
       const gridMode = cfg.grid && mode === 'grid';
       $('thead', table).innerHTML = gridMode ? '' : String(html`<tr>${cfg.selectable ? html`<th class="c-check"><input type="checkbox" class="mq-check" data-all aria-label="Select all on this page"${raw(allSel ? ' checked' : '')}></th>` : ''}${visible.map(c => {
         const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
@@ -251,12 +339,12 @@
       if (gridMode) {
         tb.replaceChildren();
       } else if (!shown.length) {
-        tb.innerHTML = String(html`<tr><td class="m-main m-wide" colspan="${visible.length + (cfg.selectable ? 1 : 0)}" style="white-space:normal">${MQ.empty(rows.length ? 'No results' : cfg.empty?.title || 'No items', rows.length ? '' : cfg.empty?.text || '', rows.length ? 'filter' : cfg.empty?.icon || 'check', rows.length && narrowed ? clearBtn : '')}</td></tr>`);
+        tb.innerHTML = String(html`<tr><td class="m-main m-wide" colspan="${visible.length + (cfg.selectable ? 1 : 0)}" style="white-space:normal">${empty()}</td></tr>`);
       } else {
         tb.innerHTML = shown.map((r, i) => {
           const rid = rowId(r);
           const href = cfg.rowHref?.(r);
-          return String(html`<tr data-i="${i}" data-id="${rid}"${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
+          return String(html`<tr data-i="${i}" data-id="${rid}"${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
         }).join('');
       }
 
@@ -264,15 +352,22 @@
         const pinned = cfg.pinnedRow();
         if (pinned) tb.insertAdjacentHTML('afterbegin', String(html`<tr data-pinned>${cells(pinned)}</tr>`));
       }
+      const pageCheck = $('[data-all]', table);
+      if (remote && pageCheck) {
+        pageCheck.disabled = !shown.length;
+        pageCheck.indeterminate = !allSel && shown.some(r => selected.has(rowId(r)));
+      }
 
       const box = $('[data-sortbox]', el);
-      if (box) { box.classList.toggle('mq-sort-stacked', !!cfg.grid && mode !== 'grid'); $('[data-sortsel]', el).innerHTML = String(MQ.join(cols.filter(c => c.label && c.sort !== false).map(c => html`<option value="${c.key}"${raw(s.sort?.key === c.key ? ' selected' : '')}>${c.label}</option>`))); $('[data-sortdir] svg', el).style.transform = s.sort?.dir === 'desc' ? 'rotate(180deg)' : ''; }
+      if (box) { box.classList.toggle('mq-sort-stacked', !!cfg.grid && mode !== 'grid'); $('[data-sortsel]', el).innerHTML = String(MQ.join(cols.filter(c => c.label && c.sort !== false && (available(c) || s.sort?.key === c.key)).map(c => html`<option value="${c.key}"${raw(s.sort?.key === c.key ? ' selected' : '')}>${c.label}</option>`))); $('[data-sortdir] svg', el).style.transform = s.sort?.dir === 'desc' ? 'rotate(180deg)' : ''; }
 
       /* posters instead of the table */
       if (cfg.grid) {
         const g = mode === 'grid'; const gridEl = $('[data-grid]', el);
         table.hidden = g; gridEl.hidden = !g; $('.mq-tablewrap', el).classList.toggle('mq-tablewrap--bare', g);
-        if (g) gridEl.innerHTML = shown.length ? shown.map(r => String(cfg.grid(r))).join('') : String(html`<div style="grid-column:1/-1">${MQ.empty(rows.length ? 'No results' : cfg.empty?.title || 'No items', rows.length ? '' : cfg.empty?.text || '', 'filter', rows.length && narrowed ? clearBtn : '')}</div>`);
+        if (g) gridEl.innerHTML = shown.length ? shown.map(r => String(remote && cfg.selectable
+          ? html`<div class="mq-pick-card" data-id="${rowId(r)}">${cfg.grid(r)}<input type="checkbox" class="mq-check" data-card-select aria-label="Select ${r.title}"${raw(selected.has(rowId(r)) ? ' checked' : '')}></div>`
+          : cfg.grid(r))).join('') : String(html`<div style="grid-column:1/-1">${empty()}</div>`);
         else gridEl.replaceChildren();
         $$('[data-mode]', el).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
         $$('button[data-columns], button[data-density]', el).forEach(b => (b.hidden = g));
@@ -290,10 +385,16 @@
       /* bulk */
       const bulk = $('[data-bulk]', el);
       bulk.hidden = !selected.size;
-      if (selected.size) bulk.innerHTML = String(html`<span><b>${fmt.num(selected.size)}</b> selected</span>${(cfg.bulk || []).map((b, i) => (b.onClick
+      if (selected.size) bulk.innerHTML = String(html`<span><b>${fmt.num(selected.size)}</b> selected</span>
+        ${remote && result && selected.size < total ? html`<button class="mq-btn mq-btn--sm" data-matches${raw(selectionRequest ? ' disabled' : '')}>${selectionRequest ? 'Selecting…' : 'Select all ' + fmt.num(total) + ' matches'}</button>` : ''}
+        ${(cfg.bulk || []).map((b, i) => ((remote ? b.onIds : b.onClick)
         ? html`<button class="mq-btn mq-btn--sm${b.tone === 'bad' ? ' mq-btn--danger' : ''}${b.primary ? ' mq-btn--primary' : ''}" data-bulk="${i}">${b.icon ? icon(b.icon, 'mq-icon--sm') : ''}${b.label}</button>`
         : MQ.act(b.label, { sm: true, icon: b.icon, danger: b.tone === 'bad', needs: b.needs, kind: b.kind, action: b.action })))}<button class="mq-btn mq-btn--ghost mq-btn--sm" data-none>Clear</button>`);
       cursor = Math.min(cursor, shown.length - 1);
+      if (focusAttr && !focus.isConnected) {
+        const item = focusRow ? `[data-id="${CSS.escape(focusRow)}"] ` : '';
+        $(`${item}[${focusAttr}="${CSS.escape(focus.getAttribute(focusAttr))}"]`, el)?.focus({ preventScroll: true });
+      }
       cfg.onShow?.(shown);
     }
 
@@ -314,10 +415,17 @@
       if (t.closest('[data-sortdir]')) { const s = st(); if (s.sort) set({ sort: `${s.sort.key}:${s.sort.dir === 'asc' ? 'desc' : 'asc'}`, page: null }); return; }
       if (t.closest('button[data-density]')) { density = density === 'compact' ? 'comfortable' : 'compact'; keep('density', density); draw(); return; }
       if (t.closest('button[data-api]')) { apiMenu(t.closest('button[data-api]')); return; }
-      if (t.closest('[data-none]')) { selected.clear(); draw(); return; }
-      const bk = t.closest('button[data-bulk]'); if (bk) { const picked = rows.filter(r => selected.has(rowId(r))); if (!cfg.bulk[bk.dataset.bulk].keepSelection) selected.clear(); cfg.bulk[bk.dataset.bulk].onClick(picked); draw(); return; }
-      if (t.matches('[data-all]')) { shown.forEach(r => (t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)))); draw(); return; }
-      if (t.matches('[data-sel]')) { const r = shown[t.closest('tr').dataset.i]; t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)); draw(); return; }
+      if (remote && t.closest('[data-retry]')) { queryKey = null; draw(); return; }
+      if (t.closest('[data-matches]')) { selectMatches(); return; }
+      if (t.closest('[data-none]')) { cancelSelectionRequest(); selected.clear(); draw(); return; }
+      const bk = t.closest('button[data-bulk]'); if (bk) { const b = cfg.bulk[bk.dataset.bulk]; const picked = remote ? [...selected] : rows.filter(r => selected.has(rowId(r))); if (!b.keepSelection) selected.clear(); (remote ? b.onIds : b.onClick)(picked); draw(); return; }
+      if (t.matches('[data-all]')) { cancelSelectionRequest(); shown.forEach(r => (t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)))); draw(); return; }
+      if (t.matches('[data-sel], [data-card-select]')) {
+        cancelSelectionRequest();
+        const id = t.matches('[data-card-select]') ? t.closest('.mq-pick-card').dataset.id : rowId(shown[t.closest('tr').dataset.i]);
+        t.checked ? selected.add(id) : selected.delete(id);
+        draw(); return;
+      }
       const tr = t.closest('tbody tr[data-i]');
       if (tr && !t.closest('a, button, input, select, label')) open(tr);
     });
@@ -348,7 +456,7 @@
       if (cfg.onRow) { $$('tr[data-open]', table).forEach(x => x.removeAttribute('data-open')); tr.dataset.open = '1'; cfg.onRow(r, tr); }
     }
     function columnMenu(btn, focusKey) {
-      const selectable = cols.filter(c => c.label && !c.always);
+      const selectable = cols.filter(c => c.label && !c.always && available(c));
       const menu = MQ.menu(btn, [{ heading: 'Columns' }, ...selectable.map(c => ({
         label: c.label, checked: !hidden.has(c.key), keepOpen: true,
         onClick() {
@@ -390,17 +498,17 @@
       m?.el.querySelector('[data-copy]')?.addEventListener('click', () => MQ.copy(curl, 'curl command'));
     }
     const inGrid = () => cfg.grid && mode === 'grid';
-    const rowElements = () => inGrid() ? Array.from($('[data-grid]', el).children) : $$('tbody tr[data-i]', table);
+    const rowElements = () => inGrid() ? (remote && cfg.selectable ? $$('[data-grid] .mq-card', el) : Array.from($('[data-grid]', el).children)) : $$('tbody tr[data-i]', table);
     const move = delta => {
       if (!shown.length) return;
       const items = rowElements();
-      const focused = inGrid() ? items.indexOf(document.activeElement?.closest('.mq-card')) : -1;
+      const focused = items.indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
       cursor = Math.max(0, Math.min(shown.length - 1, (focused >= 0 ? focused : cursor) + delta));
       items.forEach((item, index) => {
         item.style.outline = index === cursor ? '1px solid var(--accent)' : '';
         if (index !== cursor) return;
         item.style.outlineOffset = '-1px';
-        if (inGrid()) item.focus({preventScroll:true});
+        if (inGrid() || remote) item.focus({preventScroll:true});
         item.scrollIntoView({block:'nearest'});
       });
     };
@@ -419,7 +527,13 @@
           const item = rowElements()[cursor];
           if (item) { e.preventDefault(); if (inGrid()) item.click(); else open(item); }
         }
-        else if (e.key === 'x' && cfg.selectable && cursor >= 0) { const r = shown[cursor]; selected.has(rowId(r)) ? selected.delete(rowId(r)) : selected.add(rowId(r)); draw(); move(0); }
+        else if (e.key === 'x' && cfg.selectable) {
+          const index = rowElements().indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
+          if (index >= 0) cursor = index;
+          if (cursor < 0) return;
+          cancelSelectionRequest();
+          const r = shown[cursor]; selected.has(rowId(r)) ? selected.delete(rowId(r)) : selected.add(rowId(r)); draw(); move(0);
+        }
       },
     };
     /* A table follows the address while it is on the page. core.js raises mq:hash for every change of the address
@@ -441,9 +555,9 @@
       (panel(facets, rows, chosen, more)), the chips of the chosen values (chips(facets, chosen)), the Filter
       button (button(count, open, small)) and keepFocus(panelBox, draw). The page keeps the state and draws. */
   // Keep saved column keys for the original TMDB, IMDb and RT critics columns.
-  MQ.table.ratings = rows => {
+  MQ.table.ratings = (rows, sources) => {
     const display = MQ.ratingDisplay;
-    const scales = new Map(rows.flatMap(r => display.scores(r).map(f => [f.source, f.scale])));
+    const scales = new Map(sources ? sources.map(source => [source, display.sources[source].scale]) : rows.flatMap(r => display.scores(r).map(f => [f.source, f.scale])));
     const columns = [], facets = [];
     for (const [source, spec] of Object.entries(display.sources)) {
       const scale = scales.get(source);
@@ -453,7 +567,7 @@
       const value = r => { const f = fact(r); return f ? f.score * scale / f.scale : null; };
       columns.push({ key, label: spec.short || spec.label, type: 'num', optional: source !== 'tmdb' && source !== 'rtCritics', value, ratingSource: source,
         tip: spec.label, render: r => { const f = fact(r); return f ? display.value(f) : ''; } });
-      facets.push({ key, label: `${spec.short || spec.label} (0 to ${scale})`, value, range: scale });
+      facets.push({ key, label: `${spec.short || spec.label} (0 to ${scale})`, value, range: scale, ratingSource: source });
     }
     return { columns, facets };
   };

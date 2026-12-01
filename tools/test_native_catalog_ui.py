@@ -1,10 +1,12 @@
 """Exercise native Plex library membership and episode requests in the packaged UI."""
+import json
 import os
+from collections import Counter
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -20,9 +22,41 @@ MOVIE = "Night Ferry"
 SHOW = "Ferry Diaries"
 COLUMNS = ["id", "title", "library", "nativeLibraries", "state", "monitored", "files", "episodes", "have", "genres", "poster"]
 
+def browse_reply(query, columns, rows):
+    """Implement the paged fixture independently of the table's client-side operations."""
+    params = {key: values[0] for key, values in parse_qs(query).items()}
+    records = [dict(zip(columns, row)) for row in rows]
+    scope = [r for r in records if not params.get("library") or params["library"] in
+             [r.get("library"), *(r.get("nativeLibraries") or [])]]
+    sources = {fact["source"] for r in scope for fact in r.get("ratingSources", [])}
+    missing = [r for r in scope if r.get("files") == 0 and not r.get("nativeLibraries")]
+    matches = missing if params.get("view") == "missing" else scope
+    matches = [r for r in matches if params.get("q", "").casefold() in r["title"].casefold()]
+    genres = Counter(genre for r in matches for genre in r.get("genres", []))
+    filters = json.loads(params.get("filters", "{}"))
+    if "genre" in filters:
+        matches = [r for r in matches if set(filters["genre"]).intersection(r["genres"])]
+    if params.get("sort") == "rt":
+        def score(r):
+            return next((f["score"] for f in r.get("ratingSources", []) if f["source"] == "rtCritics"), None)
+        rated = sorted((r for r in matches if score(r) is not None), key=score, reverse=params.get("dir") == "desc")
+        matches = rated + [r for r in matches if score(r) is None]
+    elif params.get("dir") == "desc":
+        matches = list(reversed(matches))
+    size, page = int(params["size"]), int(params["page"])
+    result = {"ready": True, "columns": columns, "words": {}, "sources": sorted(sources),
+              "total": len(matches), "libraryTotal": len(scope), "libraryBytes": 0,
+              "views": {"all": len(scope), "missing": len(missing)}, "facets": {"genre": dict(genres)},
+              "rows": [[r[c] for c in columns] for r in matches[(page-1)*size:page*size]]}
+    if params.get("select") == "ids":
+        result["ids"] = [r.get("selectionId") or r["id"] for r in matches]
+        result["rows"] = []
+    return result
+
 
 def api(route):
-    key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+    url = urlsplit(route.request.url)
+    key = url.path.removeprefix("/api/v1/")
     if key.startswith("library/posters/"):
         payload = (Path(__file__).resolve().parents[1] / "app/tests/fixtures/native_poster.png").read_bytes()
         route.fulfill(status=200, content_type="image/png", body=payload)
@@ -36,10 +70,10 @@ def api(route):
              "poster": f"/api/v1/library/posters/{kind}/42"}
             for kind, title in (("movie", MOVIE), ("show", SHOW))
         ], "titles": [], "people": [], "collections": [], "albums": [], "artists": []},
-        "library/movies": {"columns": COLUMNS, "rows": [
+        "library/movies/browse": lambda: browse_reply(url.query, COLUMNS, [
             ["movie-42", MOVIE, "plex-a", ["plex-a", "plex-b"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/movie/42"],
             ["movie-43", "Another Film", "plex-a", ["plex-a"], "inPlex", None, None, None, None, [], None],
-        ]},
+        ]),
         "library/shows": {"columns": COLUMNS, "rows": [
             ["show-42", SHOW, "plex-tv", ["plex-tv"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/show/42"],
         ]},
@@ -57,48 +91,155 @@ def api(route):
                         "nativeHoldings": holdings, "plex": {"url": "https://app.plex.tv/desktop/"}},
             "seasons": [{"number": 1, "total": 1}] if kind == "show" else [],
         }
-    route.fulfill(status=200 if key in replies else 404, json=replies.get(key, {}))
+    reply = replies.get(key, {})
+    route.fulfill(status=200 if key in replies else 404, json=reply() if callable(reply) else reply)
 
 
-def check_first_paint(browser, base):
-    page = browser.new_page()
-    held = []
-    requests = []
-    ids = [f"movie-{n}" for n in range(1, 29)]
-    names = [f"The Film {n}" for n in range(1, 29)]
-    names[21:24] = ["The Fílm 22", "“A Film 23", "Film 024"]
-    totals = len(ids)
-    preview_rows = [[key, name, 2026, None] for key, name in zip(ids[:24], names[:24])]
+def check_paged_browse(browser, base):
+    page = browser.new_page(reduced_motion="reduce")
+    requests, held, errors = [], [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    columns = ["id", "title", "genres", "files", "ratingSources", "selectionId"]
+    # The off-page match carries the only genre and rating source of their kind.
+    rows = [[f"movie-{n}", f"The Film {n}", ["Drama"], 1, [], f"local-movie-{800+n}"] for n in range(1, 61)]
+    rows[24][0] = rows[0][0]  # Independent catalog records can share a TMDB detail link.
+    rows[-2] = [None, "The Film 59", ["Drama"], 1, [], "local-movie-859"]
+    rows[-1] = ["movie-60", "Wharf Lights", ["Maritime"], 0, [{"source": "imdb", "score": 8.1, "scale": 10}], "local-movie-860"]
+    failures = {"try again"}
 
     def routes(route):
         url = urlsplit(route.request.url)
-        requests.append(url.path)
-        if url.path == "/api/v1/library/movies":
-            if url.query == "posters=true&firstPage=true":
-                route.fulfill(json={"columns": ["id","title","year","poster"], "rows": preview_rows, "total": totals})
-            else:
-                held.append(route)
-        else:
-            api(route)
+        requests.append(url)
+        if url.path != "/api/v1/library/movies/browse":
+            return api(route)
+        query = parse_qs(url.query)
+        if len([u for u in requests if u.path == url.path]) == 1:
+            held.append(route)
+            return
+        if query.get("q", [""])[0] in failures:
+            failures.clear()
+            return route.fulfill(status=503, json={})
+        return route.fulfill(json=browse_reply(url.query, columns, rows))
 
     page.route("**/api/v1/**", routes)
-    page.goto(base + "/movies", wait_until="domcontentloaded")
-    preview = page.locator("[data-movie-preview] .mq-card")
-    expect(preview).to_have_count(24)
-    expect(page.get_by_text("28 movies", exact=True)).to_be_visible()
-    assert preview.evaluate_all("(nodes) => nodes.map(n => n.dataset.id)") == ids[:24]
-    preview.nth(22).focus()
-    assert held, "full library not requested"
-    full = [[ids[n], names[n], 2026, n+1] for n in reversed(range(totals))]
-    held.pop().fulfill(json={"columns": ["id", "title", "year", "titleRank"], "rows": full})
-    cards = page.locator("#lib [data-grid] .mq-card")
-    expect(cards.nth(22)).to_be_focused()
-    assert cards.evaluate_all("(nodes) => nodes.slice(0,24).map(n => n.dataset.id)") == ids[:24]
+    with page.expect_request(lambda r: "/library/movies/browse?" in r.url):
+        page.goto(base + "/movies", wait_until="domcontentloaded")
+    library = page.locator("#lib")
+    search = library.get_by_role("searchbox", name="Search")
+    cards = library.locator("[data-grid] a.mq-card")
+    expect(search).to_be_enabled()
+    expect(library.get_by_text("Loading movies…")).to_be_visible()
+    library.get_by_role("button", name="Filter", exact=True).click()
+    expect(library.locator("[data-panel]")).to_be_visible()
+    library.get_by_role("button", name="Filter", exact=True).click()
+    search.focus()
+    held.pop().fulfill(json={"ready": False})
+    expect(library.get_by_text("Preparing the movie index…")).to_be_visible()
+    expect(cards).to_have_count(24)
+    expect(search).to_be_focused()
+    assert cards.evaluate_all("(nodes) => nodes.map(n => n.dataset.id)") == [r[-1] for r in rows[:24]]
+    expect(library.locator('[data-view="missing"] .mq-tab-count')).to_have_text("1")
+    expect(library.locator('[data-sortsel] option[value="imdb"]')).to_have_count(1)
+    expect(library.locator('[data-sortsel] option[value="rt"]')).to_have_count(0)
+
+    search.fill("Wharf")
+    expect(cards).to_have_count(1)
+    expect(cards.first).to_have_attribute("data-id", "local-movie-860")
+    expect(library.locator("[data-count]")).to_have_text("1 of 60")
+    search.fill("")
+    expect(cards).to_have_count(24)
+    library.locator("[data-filters]").click()
+    maritime = library.locator('[data-opt="genre"][data-v="Maritime"]')
+    expect(maritime.locator("..").locator("small")).to_have_text("1")
+    maritime.check()
+    expect(cards).to_have_count(1)
+    expect(cards.first).to_have_attribute("data-id", "local-movie-860")
+    maritime.uncheck()
+    expect(cards).to_have_count(24)
+    maritime.press("Escape")
+    expect(library.locator("[data-filters]")).to_be_focused()
+    library.locator('[data-view="missing"]').click()
+    expect(cards).to_have_count(1)
+    expect(cards.first).to_have_attribute("data-id", "local-movie-860")
+    library.locator('[data-view="all"]').click()
+    expect(cards).to_have_count(24)
+
+    library.get_by_role("button", name="Table", exact=True).click()
+    table_rows = library.locator("tbody tr[data-i]")
+    table_rows.first.locator("[data-sel]").check()
+    library.get_by_role("button", name="Next page").click()
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-825")
+    expect(table_rows.first.locator("[data-sel]")).not_to_be_checked()
+    expect(table_rows.first.locator("a.mq-cell-name")).to_have_attribute("href", "/title?id=movie-1")
+    table_rows.first.locator("[data-sel]").check()
+    bulk = library.locator("div[data-bulk]")
+    expect(bulk).to_contain_text("2 selected")
+    library.get_by_role("button", name="Previous page").click()
+    expect(table_rows.first.locator("[data-sel]")).to_be_checked()
+    with page.expect_request(lambda r: "select=ids" in r.url):
+        bulk.get_by_role("button", name="Select all 60 matches").click()
+    expect(bulk).to_contain_text("60 selected")
+    library.get_by_role("button", name="Next page").click()
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-825")
+    expect(library.locator("[data-all]")).to_be_checked()
+    library.get_by_role("button", name="Next page").click()
+    local = library.locator('tr[data-id="local-movie-859"]')
+    expect(local.locator("[data-sel]")).to_be_checked()
+    expect(local.locator("a.mq-cell-name, a[href='#']")).to_have_count(0)
+    expect(local).not_to_have_attribute("data-href", "#")
+    library.get_by_role("button", name="Posters", exact=True).click()
+    local_card = library.locator('.mq-card[data-id="local-movie-859"]')
+    expect(local_card).not_to_have_attribute("href", "#")
+    assert local_card.get_attribute("href") is None
+    local_card.focus()
+    page.keyboard.press("x")
+    expect(bulk).to_contain_text("59 selected")
+    page.keyboard.press("x")
+    expect(bulk).to_contain_text("60 selected")
+    library.get_by_role("button", name="Table", exact=True).click()
+    bulk.get_by_role("button", name="Clear", exact=True).click()
+    expect(bulk).to_be_hidden()
+    table_rows.first.locator("[data-sel]").check()
+    search.fill("Wharf")
+    expect(table_rows).to_have_count(1)
+    expect(bulk).to_be_hidden()
+
+    search.fill("try again")
+    library.get_by_role("button", name="Retry", exact=True).click()
+    expect(library.get_by_text("No results", exact=True)).to_be_visible()
+    library.locator("[data-clear]").first.click()
+    expect(table_rows).to_have_count(24)
+    library.locator('[data-sort="title"]').click()
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-860")
+    library.locator('[data-sort="title"]').click()
+    expect(table_rows.first).to_have_attribute("data-id", "local-movie-801")
+    library.get_by_role("button", name="Posters", exact=True).click()
+    cards.nth(22).focus()
     page.keyboard.press("ArrowDown")
     expect(cards.nth(23)).to_be_focused()
     page.keyboard.press("Enter")
     page.wait_for_url("**/title?id=movie-24")
-    assert "/api/v1/discover" not in requests
+    assert all(u.path not in {"/api/v1/library/movies", "/api/v1/discover"} for u in requests)
+    assert not errors, errors
+    page.close()
+
+
+def check_sample_movies(browser, base):
+    page = browser.new_page()
+    requests = []
+    page.on("request", lambda request: requests.append(urlsplit(request.url).path))
+    page.route("**/api/v1/**", lambda route: route.fulfill(status=404, json={}))
+    page.route("**/data/workspace.json", lambda route: route.fulfill(json={"name": "Sample", "libraries": [], "integrations": []}))
+    page.route("**/data/library-movies.json", lambda route: route.fulfill(json={
+        "columns": ["id", "title"], "rows": [["movie-100", "Sample Harbour"], ["movie-200", "Sample Orbit"]]}))
+    page.goto(base + "/movies")
+    expect(page.locator("body")).to_have_attribute("data-source", "sample")
+    library = page.locator("#lib")
+    library.get_by_role("searchbox").fill("Harbour")
+    card = library.locator("[data-grid] a.mq-card")
+    expect(card).to_have_count(1)
+    expect(card).to_have_attribute("data-id", "movie-100")
+    assert "/data/library-movies.json" in requests and "/api/v1/library/movies/browse" not in requests
     page.close()
 
 
@@ -196,7 +337,8 @@ if __name__ == "__main__":
         try:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
-                check_first_paint(browser, f"http://127.0.0.1:{server.server_port}")
+                check_sample_movies(browser, f"http://127.0.0.1:{server.server_port}")
+                check_paged_browse(browser, f"http://127.0.0.1:{server.server_port}")
                 for width in (390, 1440):
                     check(browser, f"http://127.0.0.1:{server.server_port}", width)
                     print(f"{width}px native movie and show artwork, search, sections, and episode details passed", flush=True)

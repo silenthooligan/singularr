@@ -8,6 +8,7 @@
 //! GET through the engine ports, kept a short time in [`PageCache`].
 
 mod activity;
+mod browse;
 mod cache;
 mod calendar;
 pub(in crate::api) mod cards;
@@ -17,8 +18,10 @@ pub(in crate::api) mod labels;
 mod library;
 mod managers;
 pub mod model;
+mod projection;
 mod requests;
 mod workspace;
+pub use projection::spawn_movie_browse;
 
 pub use cache::PageCache;
 
@@ -127,6 +130,16 @@ async fn library_movies(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     library_answer(&state, &headers, TitleKind::Movie, query).await
+}
+
+/// A page from the movie browse index, with counts for the library, saved views and filters.
+#[utoipa::path(get, path = "/api/v1/library/movies/browse", tag = "pages", params(browse::BrowseQuery),
+    responses((status = 200, body = browse::MovieBrowse), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn browse_movies(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<browse::BrowseQuery>,
+) -> ApiResult<browse::MovieBrowse> {
+    Ok(Json(browse::answer(&state, query).await?))
 }
 
 /// Every show as one row of `{columns, rows}`: facts, status, seasons, episodes and what the
@@ -260,6 +273,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/workspace", get(workspace_route))
         .route("/library/movies", get(library_movies))
+        .route("/library/movies/browse", get(browse_movies))
         .route("/library/shows", get(library_shows))
         .route("/activity/queue", get(activity_queue))
         .route("/activity/history", get(activity_history))
@@ -272,7 +286,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        workspace_route, library_movies, library_shows, activity_queue, activity_history,
+        workspace_route, library_movies, browse_movies, library_shows, activity_queue, activity_history,
         activity_wanted, requests_route, calendar_route, home_route
     ),
     tags((name = "pages", description = "What the workspace's pages read, in the shapes of the web client's data"))
@@ -293,6 +307,7 @@ mod tests {
         for path in [
             "/api/v1/workspace",
             "/api/v1/library/movies",
+            "/api/v1/library/movies/browse",
             "/api/v1/library/shows",
             "/api/v1/activity/queue",
             "/api/v1/activity/history",
@@ -310,6 +325,7 @@ mod tests {
         for name in [
             "Workspace",
             "LibraryTable",
+            "MovieBrowse",
             "Activity",
             "QueueRow",
             "HistoryRow",

@@ -381,6 +381,7 @@ async fn effective_connection(
 /// One complete set of consumers of the same immutable configuration and transport.
 struct Generation {
     router: Router,
+    browse: tokio::task::JoinHandle<()>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -404,6 +405,8 @@ impl Generation {
     }
 
     async fn stop(self) {
+        self.browse.abort();
+        let _ = self.browse.await;
         if let Some(sync) = &self.sync {
             sync.stop();
         }
@@ -804,11 +807,13 @@ async fn owner_generation(
     let admission = plex_id
         .clone()
         .zip(lease.as_ref().map(|lease| lease.authority));
+    let browse = singularr::api::pages::spawn_movie_browse(state.clone());
     let router = routes::router_with_plex_authority(state, admission)
         .layer(metrics)
         .fallback_service(singularr::client::router(web_dir));
     Ok(Generation {
         router,
+        browse,
         jobs,
         sync,
         lease,

@@ -5,11 +5,17 @@
   .lib-rating { display: inline-flex; align-items: center; gap: 4px; }
   .lib-rating .mq-icon { inline-size: 11px; block-size: 11px; fill: var(--warn); stroke: none; }
   td[data-k="network"] .lib-filter { color: inherit; }
+  .mq-pick-card { position: relative; min-inline-size: 0; }
+  .mq-pick-card > .mq-check { position: absolute; inset-block-start: 8px; inset-inline-start: 8px; background-color: var(--raised); }
+  @media (hover: hover) {
+    .mq-pick-card:not(:hover):not(:focus-within) > .mq-check:not(:checked) { opacity: 0; }
+  }
+  #lib .mq-bulk { flex-wrap: wrap; }
 }
 
 @layer utilities {
   @media (max-width: 480px) {
-    #lib .mq-grid, [data-movie-preview] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #lib .mq-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     #lib .mq-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
     #lib .mq-toolbar .mq-inputwrap { min-inline-size: 0; inline-size: 100%; }
     #lib .mq-toolbar [data-facets] { inline-size: auto; padding: 0; }

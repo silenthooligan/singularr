@@ -108,6 +108,7 @@ type CalendarSlots = HashMap<(NaiveDate, NaiveDate), Arc<Slot<Calendars>>>;
 /// Everything the page routes keep.
 #[derive(Default)]
 pub struct PageCache {
+    pub(super) movie_browse: super::browse::BrowseCache,
     pub movies: Slot<Built>,
     pub movie_posters: Slot<Built>,
     pub movie_poster_window: Slot<Built>,

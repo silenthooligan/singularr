@@ -15,43 +15,19 @@
   const none = (text = 'None') => html`<span class="faint">${text}</span>`;
   /* A link that sets a filter on this page without losing the rest of the address. */
   const filterLink = (key, value, label) => html`<a class="lib-filter" href="#f.${key}=${encodeURIComponent(value)}" data-f="${key}" data-v="${value}">${label ?? value}</a>`;
-  const postersFirst = () => !location.hash && !MQ.param('library') && (() => {
-    try { return JSON.parse(localStorage.getItem(`mq:table:${location.pathname}:mode`)) !== 'table'; }
-    catch { return true; }
-  })();
-  const index = document.body.dataset.source !== 'sample' && postersFirst()
-    ? MQ.fetchJson('/library/movies?posters=true&firstPage=true', { tries: 1 }).catch(() => null) : null;
-  const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
-  function showIndex(root, data, failed = false) {
-    if (!Array.isArray(data?.columns) || !Array.isArray(data?.rows)) return false;
-    const rows = MQ.rows(data);
-    const bounded = Number.isSafeInteger(data.total);
-    if (!bounded) {
-      for (const row of rows) row.sortKey = sortTitle(row.title);
-      rows.sort((a, b) => Number(!a.sortKey) - Number(!b.sortKey) || collator.compare(a.sortKey, b.sortKey));
-    }
-    const status = failed ? html`File details and filters couldn’t load. <button type="button" class="mq-btn mq-btn--sm" data-retry-library>Retry</button>` : 'Loading library filters and file details…';
-    const message = root.querySelector('.mq-movie-loading');
-    if (message) message.innerHTML = String(status);
-    else root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({title:'Movies', meta:MQ.plural(bounded ? data.total : rows.length, 'movie')})}
-      <div class="mq-muted mq-movie-loading" role="status">${status}</div>
-      <div class="mq-grid" data-movie-preview>${rows.slice(0, 24).map(r => MQ.card(r, { quick:false, meta:r.year || '' }))}</div></div>`);
-    root.querySelector('[data-retry-library]')?.addEventListener('click', () => location.reload());
-    return true;
+  function browsePath(s, library, ids = false) {
+    const params = new URLSearchParams({ view: s.view, sort: s.sort.key, dir: s.sort.dir, page: s.page, size: s.size });
+    if (s.q) params.set('q', s.q);
+    if (library) params.set('library', library);
+    if (Object.keys(s.f).length) params.set('filters', JSON.stringify(s.f));
+    if (ids) params.set('select', 'ids');
+    return '/library/movies/browse?' + params;
   }
 
   MQ.page({
     id: 'movies', title: 'Movies',
     async render(root, ws) {
-      let pending = true;
-      if (MQ.live && index) index.then(data => { if (pending && data && postersFirst() && root.isConnected) showIndex(root, data); });
-      let data;
-      try { data = await MQ.data('library-movies.json'); }
-      catch (error) {
-        if (MQ.live && index && postersFirst() && showIndex(root, await index, true)) return;
-        throw error;
-      } finally { pending = false; }
-      const focused = root.querySelector('[data-movie-preview] a:focus')?.dataset.id;
+      const data = MQ.live ? { columns: [], rows: [] } : await MQ.data('library-movies.json');
       const libs = (ws.libraries || []).filter(l => l.kind === 'movie');
       /* One library of several: ?library=<id>; a row names its library by id or by name. */
       const lib = libs.find(l => l.id === MQ.param('library')) || (libs.length === 1 ? libs[0] : null);
@@ -82,9 +58,10 @@
         return e[0] === 'Theatrical' ? none('Theatrical') : e[0];
       };
 
-      const ratings = MQ.table.ratings(rows);
+      const ratings = MQ.table.ratings(rows, MQ.live ? Object.keys(MQ.ratingDisplay.sources) : undefined);
+      const multipleLibraries = MQ.live ? libs.length > 1 : libraries.length > 1;
       const columns = [
-        { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => r.sortKey, render: r => MQ.titleCell(r, genres(r), { plain: true }) },
+        { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => r.sortKey, render: r => MQ.titleCell(r, genres(r), { plain: true, href: r.id ? MQ.link(r.id) : false }) },
         ...ratings.columns,
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
         { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : r.files == null ? none('Unknown') : none('No file')) },
@@ -98,7 +75,7 @@
         { key: 'certification', label: 'Certification', optional: true, render: r => (r.certification ? html`<span class="mq-cert">${r.certification}</span>` : '') },
         { key: 'studio', label: 'Studio', optional: true, render: studioLink },
         { key: 'collection', label: 'Collection', optional: true, render: collectionLink },
-        { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => MQ.libraryKeys(r).map(id => libs.find(l => l.id === id)?.name || id).join(', ') },
+        { key: 'library', label: 'Library', optional: !multipleLibraries, cls: 'c-dim', value: r => MQ.libraryKeys(r).map(id => libs.find(l => l.id === id)?.name || id).join(', ') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'group', label: 'Release group', optional: true, cls: 'c-dim' },
         { key: 'score', label: 'Score', type: 'num', optional: true, tip: 'Quality profile score' },
@@ -115,47 +92,68 @@
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
         { id: 'unreleased', label: 'Not released', filter: r => r.state === 'unreleased' },
         { id: 'unmonitored', label: 'Unmonitored', filter: r => r.monitored === false },
-      ].filter((v, i) => !i || rows.some(v.filter) || MQ.hash.get('view') === v.id);
+      ].filter((v, i) => MQ.live || !i || rows.some(v.filter) || MQ.hash.get('view') === v.id);
       const facets = [
         ...ratings.facets,
         { key: 'resolution', label: 'Resolution', value: resKey, order: ['4K', '1080p', '720p', 'SD'] },
         { key: 'source', label: 'Source', sort: 'count' },
         ...MQ.media.facets(r => r.media),
         { key: 'genre', label: 'Genre', value: r => r.genres },
-        { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades },
+        { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades, descending: MQ.live },
         { key: 'certification', label: 'Certification', sort: 'count' },
         { key: 'profile', label: 'Quality profile', sort: 'count' },
         { key: 'edition', label: 'Edition', value: r => r.editions, sort: 'count' },
-        libraries.length > 1 && { key: 'library', label: 'Library', value: MQ.libraryKeys, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
+        multipleLibraries && { key: 'library', label: 'Library', value: MQ.libraryKeys, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
       ].filter(Boolean);
 
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: lib?.name || 'Movies',
-        meta: MQ.join([MQ.plural(rows.length, 'movie'), fmt.size(total || lib?.size)], ' · '),
+        meta: MQ.live ? '' : MQ.join([MQ.plural(rows.length, 'movie'), fmt.size(total || lib?.size)], ' · '),
         actions: html`<a class="mq-btn" href="${MQ.to('discover', null, { kind: 'movie' })}">${icon('plus', 'mq-icon--sm')}Add movie</a><button class="mq-btn mq-btn--icon" data-more aria-label="More actions" data-tip="More actions">${icon('more')}</button>`,
       })}<div id="lib"></div></div>`);
 
       const host = $('#lib', root);
+      const library = MQ.param('library');
+      const remote = MQ.live && {
+        async page(s, signal) {
+          const reply = await MQ.fetchJson(browsePath(s, library), { tries: 1, cache: 'no-store', signal });
+          if (reply?.ready === false) return { ready: false };
+          if (reply?.ready !== true || !Array.isArray(reply.rows) || !Array.isArray(reply.columns)
+              || !Array.isArray(reply.sources) || !Number.isSafeInteger(reply.total) || !Number.isSafeInteger(reply.libraryTotal))
+            throw new Error('Incomplete movie browse response');
+          return { ...reply, rows: MQ.rows(reply) };
+        },
+        loaded(reply) {
+          $('.mq-head-meta', root).textContent = [MQ.plural(reply.libraryTotal, 'movie'), fmt.size(reply.libraryBytes)].filter(Boolean).join(' · ');
+        },
+        async ids(s, signal) {
+          const reply = await MQ.fetchJson(browsePath(s, library, true), { tries: 1, cache: 'no-store', signal });
+          if (!reply?.ready || !Array.isArray(reply.ids) || reply.ids.length !== reply.total)
+            throw new Error('Incomplete movie selection');
+          return reply.ids;
+        },
+      };
       /* Bulk actions need write access to the movie manager: without onClick the table draws them as controls that cannot act. */
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' },
+        remote, pageSize: MQ.live ? 24 : undefined,
         searchPlaceholder: 'Filter by title, studio, release group, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${(r.genres || []).join(' ')} ${r.studio || ''} ${r.collection || ''} ${r.group || ''} ${(r.editions || []).join(' ')} ${MQ.media.text(r.media, words)}`,
         bulk: [
           { ...bulk('Search for upgrade'), icon: 'search' }, { ...bulk('Refresh metadata'), icon: 'refresh' },
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete movies'), icon: 'trash', tone: 'bad' },
         ],
-        rowHref: r => MQ.link(r.id),
+        rowId: r => r.selectionId || r.id,
+        rowHref: r => r.id ? MQ.link(r.id) : null,
         grid: r => MQ.card({ ...r, kind: 'movie' }, {
+          href: r.id ? MQ.link(r.id) : false,
           flag: r.state === 'available' ? '' : undefined,
           meta: MQ.join([r.year, hasFile(r) ? MQ.quality(r) : html`<span>${MQ.state(r.state).label}</span>`], dot),
         }),
-        api: `GET /api/v1/library/movies${lib && libs.length > 1 ? `?library=${lib.id}` : ''}`,
+        api: MQ.live ? s => ({ req: 'GET /api/v1' + browsePath(s, library) }) : 'GET /api/v1/library/movies',
         empty: { title: 'No movies', icon: 'movie' },
       });
-
-      if (focused) host.querySelector(`.mq-card[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll:true});
 
       /* Genre, studio and collection links inside a row filter this page instead of opening the row. */
       host.addEventListener('click', async e => {

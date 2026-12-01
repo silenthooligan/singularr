@@ -203,7 +203,7 @@ pub fn show_row(r: &LibraryRow, motion: Motion, requested: bool, now: DateTime<U
 }
 
 // Keep the established provider sort and row id as stable ties for identical display keys.
-fn movie_order<'a>(titles: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<Option<usize>>) {
+pub(super) fn movie_sort_key(title: &str) -> Option<Vec<u8>> {
     use icu_collator::{
         Collator, CollatorBorrowed,
         options::{CollatorOptions, Strength},
@@ -219,14 +219,22 @@ fn movie_order<'a>(titles: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<Op
             "en-u-kn-true".parse().expect("English numeric locale");
         Collator::try_new(locale.into(), options).expect("compiled English collation data")
     });
-    let keys: Vec<_> = titles
-        .map(|t| PREFIX.replace(t, "").to_lowercase())
-        .collect();
+    let display = PREFIX.replace(title, "").to_lowercase();
+    if display.is_empty() {
+        return None;
+    }
+    let mut key = Vec::new();
+    let Ok(()) = COLLATOR.write_sort_key_to(&display, &mut key);
+    Some(key)
+}
+
+fn movie_order<'a>(titles: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<Option<usize>>) {
+    let keys: Vec<_> = titles.map(movie_sort_key).collect();
     let cmp = |a: usize, b: usize| {
         keys[a]
-            .is_empty()
-            .cmp(&keys[b].is_empty())
-            .then_with(|| COLLATOR.compare(&keys[a], &keys[b]))
+            .is_none()
+            .cmp(&keys[b].is_none())
+            .then_with(|| keys[a].cmp(&keys[b]))
     };
     let mut order: Vec<_> = (0..keys.len()).collect();
     order.sort_by(|&a, &b| cmp(a, b));
@@ -234,7 +242,7 @@ fn movie_order<'a>(titles: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<Op
     let mut last = None;
     let mut rank = 0;
     for &i in &order {
-        if keys[i].is_empty() {
+        if keys[i].is_none() {
             break;
         }
         if last.is_none_or(|j| !cmp(i, j).is_eq()) {
@@ -310,7 +318,27 @@ pub async fn poster_index(
 
 /// The whole table of one kind.
 pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult<LibraryTable> {
-    let mut titles = catalog_store::library_rows(pool, kind.as_str()).await?;
+    let rows = library_cells(pool, kind, policy, None).await?;
+    let columns: &[&str] = match kind {
+        TitleKind::Movie => &MOVIE_COLUMNS,
+        TitleKind::Show => &SHOW_COLUMNS,
+    };
+    Ok(LibraryTable {
+        total: None,
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        rows: rows.into_iter().map(|(_, _, cells)| cells).collect(),
+        words: labels::media_words(),
+    })
+}
+
+/// Build display cells for a complete legacy table or for just the movies being reindexed.
+pub(super) async fn library_cells(
+    pool: &PgPool,
+    kind: TitleKind,
+    policy: &Policy,
+    ids: Option<&[i64]>,
+) -> AppResult<Vec<(i64, String, Vec<Value>)>> {
+    let mut titles = catalog_store::library_rows_for(pool, kind.as_str(), ids).await?;
     crate::api::artwork::fill(
         pool,
         titles
@@ -319,7 +347,7 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
             .filter_map(|r| Some((kind, r.tmdb_id?, &mut r.poster_url))),
     )
     .await?;
-    let motions: HashMap<i64, Motion> = cards::motions(pool).await?;
+    let motions: HashMap<i64, Motion> = cards::motions(pool, ids).await?;
     let tmdb: Vec<i64> = titles.iter().filter_map(|r| r.tmdb_id).collect();
     let requested: HashSet<(String, i64)> = cards::requested(pool, &tmdb).await?;
     let now = Utc::now();
@@ -328,44 +356,50 @@ pub async fn table(pool: &PgPool, kind: TitleKind, policy: &Policy) -> AppResult
             .is_some_and(|t| requested.contains(&(kind.as_str().to_string(), t)))
     };
     let motion = |r: &LibraryRow| motions.get(&r.id).copied().unwrap_or_default();
-    let columns: &[&str] = match kind {
-        TitleKind::Movie => MOVIE_COLUMNS.as_slice(),
-        TitleKind::Show => SHOW_COLUMNS.as_slice(),
-    };
     let keys: Vec<_> = tmdb
         .iter()
         .map(|id| (kind.as_str().to_string(), *id))
         .collect();
     let sources = crate::requests::store::face_ratings(pool, &keys).await?;
-    let ranks =
-        (kind == TitleKind::Movie).then(|| movie_order(titles.iter().map(|r| r.title.as_str())).1);
+    let ranks = (kind == TitleKind::Movie && ids.is_none())
+        .then(|| movie_order(titles.iter().map(|r| r.title.as_str())).1);
     let rows = titles
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, r)| {
             let mut row = match kind {
-                TitleKind::Movie => movie_row(r, motion(r), is_requested(r), policy),
-                TitleKind::Show => show_row(r, motion(r), is_requested(r), now),
+                TitleKind::Movie => movie_row(&r, motion(&r), is_requested(&r), policy),
+                TitleKind::Show => show_row(&r, motion(&r), is_requested(&r), now),
             };
             let readings = r
                 .tmdb_id
                 .and_then(|id| sources.get(&(kind.as_str().to_string(), id)))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            row.push(json!(readings));
-            row.push(json!(r.native_libraries));
-            if let Some(ranks) = &ranks {
-                row.push(json!(ranks[index]));
+            let mut ratings = json!(readings);
+            if ids.is_some()
+                && let Some(values) = ratings.as_array_mut()
+            {
+                for reading in values {
+                    if let Some(fact) = reading.as_object_mut() {
+                        fact.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "source" | "score" | "scale" | "classification" | "url"
+                            )
+                        });
+                    }
+                }
             }
-            row
+            row.push(ratings);
+            row.push(json!(r.native_libraries));
+            if kind == TitleKind::Movie {
+                row.push(json!(ranks.as_ref().and_then(|ranks| ranks[index])));
+            }
+            (r.id, r.sort_title, row)
         })
         .collect();
-    Ok(LibraryTable {
-        total: None,
-        columns: columns.iter().map(|c| c.to_string()).collect(),
-        rows,
-        words: labels::media_words(),
-    })
+    Ok(rows)
 }
 
 #[cfg(test)]
