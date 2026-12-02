@@ -34,6 +34,18 @@ class EditionTest(unittest.TestCase):
                 "Theatrical", ["A Movie (2010) {edition-Extended}"], "A Movie", 2010
             )
 
+    def test_event_source_requires_the_matching_radarr_history_file(self):
+        src = "/incoming/A Movie (2010) {edition-Festival}.mkv"
+        path = Path("/library/A Movie.mkv")
+        data = dict(fileId="9", importedPath=str(path), droppedPath=src)
+
+        def history(route):
+            self.assertEqual(route, "history/movie?movieId=1&eventType=3")
+            return [dict(movieId=1, data=data)]
+
+        self.assertIsNone(editions.verified_event_source(history, 1, 5, path, src))
+        self.assertEqual(editions.verified_event_source(history, 1, 9, path, src), src)
+
     def test_title_alias_and_custom_edition_survive_a_rescan(self):
         self.assertEqual(
             editions.choose(

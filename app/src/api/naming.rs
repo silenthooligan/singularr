@@ -404,7 +404,12 @@ fn names(
         if kind == NameKind::MovieFile
             && let Some(label) = facts.edition.as_deref()
         {
-            result = singularr_core::naming::LibraryNaming::Plex.mark_movie_stem(&result, label);
+            let naming = singularr_core::naming::LibraryNaming::Plex;
+            if !naming.file_has_edition(&result, label) {
+                let mut plain = facts.clone();
+                plain.edition = None;
+                result = naming.mark_movie_stem(&convention::render(template, &plain), label);
+            }
         }
         out.push(Named {
             title: f.title.clone(),
@@ -592,6 +597,15 @@ mod tests {
             facts_of(&movie, &BTreeSet::new()).edition.as_deref(),
             Some("Unrated Extended")
         );
+        let files = [movie];
+        for template in [
+            "{Title} ({Year})",
+            "{Title} ({Year}) - {Edition}",
+            "{Title} ({Year}) {edition-{Edition}}",
+        ] {
+            let named = names(NameKind::MovieFile, template, &files, &BTreeSet::new());
+            assert_eq!(named[0].result, "Signal (2016) {edition-Unrated Extended}");
+        }
     }
 
     #[test]

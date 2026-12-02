@@ -218,7 +218,23 @@ def client(base, key):
     return call
 
 
-def reconcile(call, movie_id, file_id, expected_path=None):
+def verified_event_source(call, movie_id, file_id, path, event_source):
+    # The webhook identifies a candidate. Radarr's import history must associate that source
+    # with this exact file before it can influence a library rename.
+    history = call(f"history/movie?movieId={movie_id}&eventType=3")
+    for row in history:
+        data = row.get("data") or {}
+        if (
+            row.get("movieId") == movie_id
+            and str(data.get("fileId")) == str(file_id)
+            and data.get("droppedPath") == event_source
+            and data.get("importedPath") == str(path)
+        ):
+            return event_source
+    return None
+
+
+def reconcile(call, movie_id, file_id, expected_path=None, event_source=None):
     """Scope every write to the exact movie file in the import event. Radarr owns the disk move."""
     movie = call(f"movie/{movie_id}")
     file = call(f"moviefile/{file_id}")
@@ -238,12 +254,16 @@ def reconcile(call, movie_id, file_id, expected_path=None):
     identity = p.stat()
     if not stat.S_ISREG(identity.st_mode) or identity.st_size != file["size"]:
         raise ValueError("Imported file changed")
+    source = None
+    if evidence(event_source, movie["title"], movie.get("year")):
+        source = verified_event_source(call, movie_id, file_id, p, event_source)
     label = choose(
         file.get("edition"),
         [
             p.name,
             file.get("sceneName"),
             file.get("originalFilePath"),
+            source,
             container_title(p),
         ],
         movie["title"],
@@ -344,7 +364,15 @@ def main():
             config.findtext("UrlBase") or ""
         )
         key = key or config.findtext("ApiKey")
-    print(reconcile(client(url, key), mid, fid, env["radarr_moviefile_path"]))
+    print(
+        reconcile(
+            client(url, key),
+            mid,
+            fid,
+            env["radarr_moviefile_path"],
+            env.get("radarr_moviefile_sourcepath"),
+        )
+    )
 
 
 if __name__ == "__main__":
