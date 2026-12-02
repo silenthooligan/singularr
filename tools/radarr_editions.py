@@ -17,7 +17,7 @@ ANNIVERSARY = re.compile(
     r"\b(?:(\d{1,3})(?:st|nd|rd|th)?\s*(?:years?\s*)?)?anniv(?:ersary)?\b", re.I
 )
 CUTS = (
-    (r"\b(?:director['’]?s (?:cut|edition|version)|DC)\b", "Director's Cut"),
+    (r"\b(?:director['’ ]?s (?:cut|edition|version)|DC)\b", "Director's Cut"),
     (r"\bfinal cut\b", "Final Cut"),
     (r"\bopen ?matte\b", "Open Matte"),
     (r"\bimax\b", "IMAX"),
@@ -83,7 +83,9 @@ def evidence(name, title, year):
         return None
     name = re.split(r"[/\\]", name)[-1]
     explicit = MARKER.findall(name)
-    prefix = re.split(r"\{|\[", name, maxsplit=1)[0]
+    # A library ID can precede an old, unbracketed cut. Keep that suffix for recovery.
+    without_ids = re.sub(r"\{(?:tmdb|imdb|tvdb)-[a-z0-9]+\}", " ", name, flags=re.I)
+    prefix = re.split(r"\{|\[", without_ids, maxsplit=1)[0]
     words = normal(prefix)
     t = normal(title)
     if not t or (words != t and not words.startswith(t + " ")):

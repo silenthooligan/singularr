@@ -34,6 +34,14 @@ class EditionTest(unittest.TestCase):
                 "Theatrical", ["A Movie (2010) {edition-Extended}"], "A Movie", 2010
             )
 
+    def test_legacy_names_keep_cuts_after_ids_and_punctuation(self):
+        for name, label in [
+            ("A Movie (2010) Director's Cut [1080p].mkv", "Director's Cut"),
+            ("A Movie (2010) {tmdb-1} Extended [BluRay].mkv", "Extended"),
+            ("A.Movie.2010.Directors.Cut.mkv", "Director's Cut"),
+        ]:
+            self.assertEqual(editions.evidence(name, "A Movie", 2010), label)
+
     def test_event_source_requires_the_matching_radarr_history_file(self):
         src = "/incoming/A Movie (2010) {edition-Festival}.mkv"
         path = Path("/library/A Movie.mkv")
