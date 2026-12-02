@@ -22,6 +22,46 @@ function edition(stem) {
   return labels[0];
 }
 
+function normalized(text) {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join(' ');
+}
+
+function releaseCut(text) {
+  const unrated = /\bunrated\b/.test(text), extended = /\bextended\b/.test(text);
+  if (unrated && extended) return 'Unrated Extended';
+  if (unrated || extended) return unrated ? 'Unrated' : 'Extended';
+  const anniversary = text.match(/\b(\d{1,3})(?:st|nd|rd|th)?\s*(?:years?\s*)?anniv(?:ersary)?\b/);
+  if (anniversary) {
+    const n = Number(anniversary[1]);
+    const ordinal = n % 100 >= 11 && n % 100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+    return n + ordinal + ' Anniversary';
+  }
+  return undefined;
+}
+
+function observedCut(file, libraryStem) {
+  // A container's title is free text. An exact movie title and year anchors its release suffix.
+  const match = libraryStem.match(/^(.+?)\s*\(((?:19|20)\d{2})\)/) ||
+    libraryStem.match(/^(.+?)[._ -]+((?:19|20)\d{2})(?:[._ -]|$)/);
+  if (!match) return undefined;
+  const prefix = normalized(match[1]) + ' ' + match[2] + ' ';
+  const tags = file.ffProbeData?.format?.tags || {};
+  const title = tags.title || tags.TITLE;
+  if (typeof title !== 'string') return undefined;
+  const words = normalized(title);
+  return words.startsWith(prefix) ? releaseCut(words.slice(prefix.length)) : undefined;
+}
+
+function selectedLabel(labels) {
+  const byKey = new Map(labels.filter(Boolean).map(label => [label.toLowerCase(), label]));
+  if (byKey.has('unrated extended')) {
+    for (const cut of ['unrated', 'extended', 'extended cut']) byKey.delete(cut);
+  }
+  if ([...byKey.keys()].some(key => /^\d+(?:st|nd|rd|th) anniversary$/.test(key))) byKey.delete('anniversary');
+  if (byKey.size > 1) throw Error('The encoded movie and library file name different editions. Placement stopped.');
+  return byKey.values().next().value;
+}
+
 function marked(stem, label) {
   const stripped = stem.replace(/\s*\{edition-[^{}]+\}/gi, '').trim();
   const quality = stripped.indexOf('[');
@@ -41,14 +81,11 @@ async function plugin(args) {
   const result = outputFileObj => ({ outputFileObj, outputNumber: 1, variables: args.variables });
   const src = path.parse(original._id);
   const out = path.parse(working._id);
-  const sourceLabel = edition(src.name);
-  const outputLabel = edition(out.name);
-  if (!sourceLabel && !outputLabel) return result(working);
-  if (sourceLabel && outputLabel && sourceLabel.toLowerCase() !== outputLabel.toLowerCase()) {
-    throw Error('The encoded movie and library file name different editions. Placement stopped.');
-  }
+  const label = selectedLabel([edition(src.name), edition(out.name),
+    observedCut(original, src.name), observedCut(working, src.name)]);
+  if (!label) return result(working);
   const generic = /^(?:tdarr[-_]|tdarrcachefile|output(?:$|[-_]\d)|temp(?:$|[-_]\d))/i.test(out.name);
-  const stem = marked(generic ? src.name : out.name, sourceLabel || outputLabel);
+  const stem = marked(generic ? src.name : out.name, label);
   const filename = stem + out.ext;
   const destination = path.resolve(src.dir, filename);
   if (destination !== path.resolve(original._id) && await statIfPresent(destination)) {
