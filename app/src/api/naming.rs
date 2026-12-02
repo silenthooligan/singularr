@@ -399,10 +399,17 @@ fn names(
                 segments[segments.len() - 2].to_string()
             }
         };
+        let facts = facts_of(f, named);
+        let mut result = convention::render(template, &facts);
+        if kind == NameKind::MovieFile
+            && let Some(label) = facts.edition.as_deref()
+        {
+            result = singularr_core::naming::LibraryNaming::Plex.mark_movie_stem(&result, label);
+        }
         out.push(Named {
             title: f.title.clone(),
             title_id: title_id(f),
-            result: convention::render(template, &facts_of(f, named)),
+            result,
             current,
         });
     }
@@ -579,6 +586,7 @@ mod tests {
         let mut movie = file("movie", "Signal", "Signal (2016).mkv", "Signal (2016).mkv");
         movie.edition_marked = true;
         movie.edition_label = "Unrated Extended".into();
+        movie.arr_quality = Some("Bluray-1080p".into());
         movie.arr_edition = Some("Unrated".into());
         assert_eq!(
             facts_of(&movie, &BTreeSet::new()).edition.as_deref(),

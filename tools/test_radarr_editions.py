@@ -34,6 +34,28 @@ class EditionTest(unittest.TestCase):
                 "Theatrical", ["A Movie (2010) {edition-Extended}"], "A Movie", 2010
             )
 
+    def test_title_alias_and_custom_edition_survive_a_rescan(self):
+        self.assertEqual(
+            editions.choose(
+                None,
+                [],
+                "Signal",
+                2010,
+                verified_filename="Le Signal (2010) {edition-Festival Print}.mkv",
+            ),
+            "Festival Print",
+        )
+        self.assertEqual(
+            editions.choose(
+                "Theatrical Cut", ["Signal (2010) Theatrical"], "Signal", 2010
+            ),
+            "Theatrical Cut",
+        )
+        self.assertEqual(
+            editions.choose(None, ["Signal 40th Anniversary"], "Signal", 2010),
+            "40th Anniversary",
+        )
+
     def test_radarr_renames_only_the_selected_file_and_refuses_collisions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -17,12 +17,12 @@ ANNIVERSARY = re.compile(
     r"\b(?:(\d{1,3})(?:st|nd|rd|th)?\s*(?:years?\s*)?)?anniv(?:ersary)?\b", re.I
 )
 CUTS = (
-    (r"\bdirector'?s cut\b", "Director's Cut"),
+    (r"\b(?:director['’]?s (?:cut|edition|version)|DC)\b", "Director's Cut"),
     (r"\bfinal cut\b", "Final Cut"),
-    (r"\bopen matte\b", "Open Matte"),
+    (r"\bopen ?matte\b", "Open Matte"),
     (r"\bimax\b", "IMAX"),
     (r"\btheatrical(?: cut)?\b", "Theatrical"),
-    (r"\bspecial edition\b", "Special Edition"),
+    (r"\b(?:special edition|SE)\b", "Special Edition"),
     (r"\bcriterion(?: collection)?\b", "Criterion"),
     (r"\bremastered\b", "Remastered"),
     (r"\buncut\b", "Uncut"),
@@ -70,13 +70,20 @@ def cut(text):
     )
 
 
+def explicit_edition(name):
+    markers = {clean(marker) for marker in MARKER.findall(name)}
+    if len(markers) > 1:
+        raise ValueError("Conflicting edition markers in one filename")
+    return next(iter(markers), None)
+
+
 def evidence(name, title, year):
     """Only inspect the suffix of the same movie. A title can itself contain 'Unrated'."""
     if not isinstance(name, str) or not name or not title:
         return None
     name = re.split(r"[/\\]", name)[-1]
     explicit = MARKER.findall(name)
-    prefix = re.split(r"\{|\[", name, 1)[0]
+    prefix = re.split(r"\{|\[", name, maxsplit=1)[0]
     words = normal(prefix)
     t = normal(title)
     if not t or (words != t and not words.startswith(t + " ")):
@@ -88,26 +95,40 @@ def evidence(name, title, year):
             if year and first != str(year):
                 return None
         elif not re.match(
-            r"^(?:unrated|extended|director|directors|final|imax|theatrical|special|criterion|remastered|uncut|open matte|anniv|\d+(?:st|nd|rd|th)? (?:year[s]? )?anniv)\b",
+            r"^(?:unrated|extended|director|directors|final|imax|theatrical|special|criterion|remastered|uncut|open matte|anniv(?:ersary)?|\d+(?:st|nd|rd|th)? (?:years? )?anniv(?:ersary)?)\b",
             suffix,
         ):
             return None
     if explicit:
-        labels = {clean(s) for s in explicit}
-        if len(labels) != 1:
-            raise ValueError("Conflicting edition markers in one filename")
-        return labels.pop()
+        return explicit_edition(name)
     return cut(suffix + " " + " ".join(re.findall(r"\[([^\]]+)\]", name)))
 
 
-def choose(recorded, names, title, year):
-    candidates = [clean(recorded)] + [evidence(name, title, year) for name in names]
-    labels = {s.casefold(): s for s in candidates if s}
+def choose(recorded, names, title, year, *, verified_filename=None):
+    candidates = [clean(recorded), explicit_edition(verified_filename or "")] + [
+        evidence(name, title, year) for name in names
+    ]
+    aliases = {
+        "extended cut": "extended",
+        "extended edition": "extended",
+        "extended version": "extended",
+        "unrated cut": "unrated",
+        "unrated edition": "unrated",
+        "unrated version": "unrated",
+        "theatrical cut": "theatrical",
+        "theatrical release": "theatrical",
+        "directors cut": "director's cut",
+        "director’s cut": "director's cut",
+        "criterion collection": "criterion",
+        "anniversary edition": "anniversary",
+    }
+    labels = {}
+    for label in filter(None, candidates):
+        key = aliases.get(label.casefold(), label.casefold())
+        labels.setdefault(key, label)
     if "unrated extended" in labels:
         for k in ("extended", "extended cut", "unrated"):
             labels.pop(k, None)
-    if "extended" in labels:
-        labels.pop("extended cut", None)
     if any(re.fullmatch(r"\d+(?:st|nd|rd|th) anniversary", k) for k in labels):
         labels.pop("anniversary", None)
     if len(labels) > 1:
@@ -227,6 +248,7 @@ def reconcile(call, movie_id, file_id, expected_path=None):
         ],
         movie["title"],
         movie.get("year"),
+        verified_filename=p.name,
     )
     if not label:
         return "No marked edition"
