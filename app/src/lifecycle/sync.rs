@@ -1008,6 +1008,8 @@ pub struct FolderScan {
     pub journal: Journal,
     pub editions: Arc<singularr_core::EditionList>,
     pub roots: Vec<String>,
+    pub assess: Option<Arc<dyn Assess>>,
+    pub cursor: std::sync::atomic::AtomicI64,
 }
 
 #[async_trait]
@@ -1016,6 +1018,18 @@ impl Handler for FolderScan {
         let journal = self.journal.fenced(Arc::new(cx.lease));
         match crate::catalog::scan::scan(&self.pool, &journal, &self.editions, &self.roots).await {
             Ok(r) => {
+                if r.folders > 0
+                    && let Some(assess) = &self.assess
+                {
+                    crate::catalog::edition_tags::warm(
+                        &self.pool,
+                        &self.roots,
+                        assess,
+                        &self.cursor,
+                    )
+                    .await
+                    .map_err(|e| Failed::from(e.to_string()))?;
+                }
                 tracing::info!(
                     folders = r.folders,
                     untracked = r.untracked,

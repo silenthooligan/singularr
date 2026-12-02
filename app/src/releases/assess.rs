@@ -63,6 +63,42 @@ pub fn parse_named(name: &str, source: &str) -> ParsedRelease {
     }
 }
 
+/// A container title can retain the full release name after a file was renamed.
+fn apply_container_editions(held: &mut ParsedRelease, tag: &str) {
+    use singularr_core::edition::normalize;
+    let Some(title) = held.title.as_deref() else {
+        return;
+    };
+    let parsed = release::parse(tag);
+    let words = if parsed
+        .title
+        .as_deref()
+        .is_some_and(|s| normalize(s) == normalize(title))
+        && parsed.year.zip(held.year).is_none_or(|(a, b)| a == b)
+    {
+        parsed.editions
+    } else if let Some((prefix, label)) = tag.split_once(':')
+        && normalize(prefix) == normalize(title)
+    {
+        editions_from_text(label)
+    } else {
+        return;
+    };
+    // A tag may add detail to an existing marker. A conflicting cut cannot replace it.
+    if !held
+        .editions
+        .iter()
+        .all(|old| words.iter().any(|e| e.eq_ignore_ascii_case(old)))
+    {
+        return;
+    }
+    for word in words {
+        if !held.has_edition(&word) {
+            held.editions.push(word);
+        }
+    }
+}
+
 /// The release as the arr holds it: the parsed name with the arr's recorded group, quality,
 /// revision and edition in place of the name's. What the record does not say stays as parsed.
 pub fn as_recorded(parsed: &ParsedRelease, file: &FileFacts) -> ParsedRelease {
@@ -291,11 +327,23 @@ impl Assess for Assessor {
     }
 
     fn assess(&self, file: &FileFacts, title: &TitleContext<'_>) -> Assessment {
+        self.assess_with_tag(file, title, None)
+    }
+
+    fn assess_with_tag(
+        &self,
+        file: &FileFacts,
+        title: &TitleContext<'_>,
+        tag: Option<&str>,
+    ) -> Assessment {
         let active = self.policy.current();
         let policy = &active.policy;
         let (release_name, name_source) = pick_name(file);
         let parsed = parse_named(&release_name, name_source);
-        let held = as_recorded(&parsed, file);
+        let mut held = as_recorded(&parsed, file);
+        if let Some(tag) = tag {
+            apply_container_editions(&mut held, tag);
+        }
         let ctx = held_context(
             file.size_bytes,
             title.tags,
@@ -389,6 +437,25 @@ mod tests {
     }
 
     const LIBRARY: &str = "10 Cloverfield Lane (2016) {imdb-tt1179933} [Bluray-1080p Proper][DV HDR10][EAC3 Atmos 5.1][x265]-SM737.mkv";
+
+    #[test]
+    fn a_container_title_can_complete_the_same_movies_edition() {
+        let mut held = release::parse("Signal Hill (2010) {edition-Unrated} [BluRay-1080p].mkv");
+        apply_container_editions(&mut held, "Other.Film.2010.UNRATED.EXTENDED.1080p");
+        assert!(!held.has_edition("Extended"));
+        apply_container_editions(&mut held, "Signal.Hill.2010.UNRATED.EXTENDED.1080p.BluRay");
+        let list = singularr_core::EditionList::shipped();
+        assert_eq!(list.read_release(&held).label, "Unrated Extended");
+        let movie = release::parse("Signal Hill 1974 40th Anniv (1080p BluRay)");
+        assert_eq!(list.read_release(&movie).label, "40th Anniversary");
+        assert_eq!(
+            list.read_text("40 Year Anniversary Edition").unwrap().key,
+            "other:40th-anniversary"
+        );
+        let mut plain = release::parse("Signal Hill (1974) [BluRay-1080p].mkv");
+        apply_container_editions(&mut plain, "Signal Hill: 40th Anniversary");
+        assert_eq!(list.read_release(&plain).label, "40th Anniversary");
+    }
 
     #[test]
     fn the_scene_name_wins_then_the_original_path_then_the_library_name() {

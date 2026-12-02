@@ -40,6 +40,14 @@ def run_case(browser, base, width):
                         "asked_at":"2026-01-03T10:00:00Z","requested_by":"Taylor","episodeState":stage})
             return route.fulfill(json={"requests":movies,"people":[],"window":{"episodes":episodes,"counts":counts,
                 "order":[r["id"] for r in movies]+[f"episode-{r['id']}" for r in episodes]}})
+        if name == "activity/queue/two-cuts/import-options":
+            return route.fulfill(json=[
+                {"selection":"extended","edition":"Extended","fileName":"Signal.Movie.Extended.mkv","replaces":"Extended","sizeBytes":1000},
+                {"selection":"unrated","edition":"Unrated","fileName":"Signal.Movie.Unrated.mkv","unavailableReason":"Radarr tracks another edition (Extended).","sizeBytes":2000}])
+        if name == "activity/queue/two-cuts/import":
+            assert request.method == "POST" and parse_qs(url.query) == {"selection":["extended"]}
+            writes.append("selected-cut")
+            return route.fulfill(status=409, json={"detail":"The selected file changed. Review the import again."})
         if name == "requests/intents":
             q = parse_qs(url.query)
             assert q["scope"] == ["episode"]
@@ -84,10 +92,14 @@ def run_case(browser, base, width):
             "metadata/titles/show/42": {"kind": "show", "id":"show-42", "tmdb":42, "title":"Signal Coast", "seasons":seasons},
 
             "whoami": {"kind": "owner", "name": "Owner", "grants": []},
-            "workspace": {"name": "Workspace", "portal": {"url": "https://requests.example.org"}, "user": {}, "integrations": [], "libraries": [], "server": {}},
+            "workspace": {"name": "Workspace", "portal": {"url": "https://requests.example.org"}, "user": {}, "integrations": [
+                {"id":"radarr","name":"Radarr","type":"radarr","actions":[{"id":"import","access":"act"}]}], "libraries": [], "server": {}},
             "requests": {"requests": [{"id":"movie-request", "title":{"id":"movie-9","kind":"movie","title":"Signal Movie"},
                 "status":"requested","what":{"type":"movie"},"at":"2026-01-02T10:00:00Z"}],"people":[]},
-            "activity/queue": {"queue": []}, "activity/history": {"history": []}, "activity/wanted": {"wanted": []},
+            "activity/queue": {"queue": [{
+                "id":"two-cuts","kind":"movie","title":{"id":"movie-9","kind":"movie","title":"Signal Movie"},
+                "release":"Signal Movie Edition Collection", "manager":"Radarr","stage":"importing","attention":{"reason":"Review import"},"progress":100,
+                "size":2000000,"refusal":{"reason":"Requires manual import"}}]}, "activity/history": {"history": []}, "activity/wanted": {"wanted": []},
             "people": {"people": []}, "processing": {"runs": [], "flows": [], "services": [], "counts": {}},
         }
         return route.fulfill(status=200 if name in replies else 404, json=replies.get(name, {}))
@@ -203,6 +215,23 @@ def run_case(browser, base, width):
     page.goto(base + "/activity#kind=movie")
     expect(panel).to_be_hidden()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator("tr[data-row]").filter(has_text="Signal Movie").click()
+    import_button = page.get_by_role("button", name="Import anyway")
+    import_button.click()
+    choices = page.get_by_role("dialog", name="Choose a movie file to import")
+    expect(choices.get_by_text("Signal.Movie.Extended.mkv")).to_be_visible()
+    expect(choices.get_by_role("radio", name="Unrated", exact=False)).to_be_disabled()
+    confirm = choices.get_by_role("button", name="Import selected file")
+    expect(confirm).to_be_disabled()
+    expect(choices).to_contain_text("Replaces Extended")
+    choices.get_by_role("radio", name="Extended Signal.Movie.Extended.mkv", exact=False).check()
+    choices.get_by_role("button", name="Cancel").click()
+    assert "selected-cut" not in writes
+    import_button.click()
+    choices.get_by_role("radio", name="Extended Signal.Movie.Extended.mkv", exact=False).check()
+    confirm.click()
+    expect(page.get_by_text("The selected file changed. Review the import again.")).to_be_visible()
+    assert writes.count("selected-cut") == 1
     # Opening a terminal receipt must keep its list badge after the detail refresh.
     state["state"] = "declined"
     page.goto(base + "/requests#kind=show")

@@ -14,7 +14,7 @@ use singularr_core::release::{self, ParsedRelease};
 use std::cmp::Reverse;
 
 /// The outcome of a decision, by its code, with the interface's label.
-const OUTCOMES: [(&str, &str); 13] = [
+const OUTCOMES: [(&str, &str); 14] = [
     ("no_file", "No file held"),
     ("better_quality", "Better quality"),
     ("better_score", "Better score"),
@@ -28,6 +28,7 @@ const OUTCOMES: [(&str, &str); 13] = [
     ("cutoff_met", "Cutoff met"),
     ("not_better", "Not an upgrade"),
     ("other_episode", "Other episode"),
+    ("other_edition", "Different edition"),
 ];
 /// The rules that took points away, as chips after the outcome: at most this many.
 const TRAIT_CHIPS: usize = 2;
@@ -65,6 +66,7 @@ pub struct Held {
 /// language, the files it holds now for what was searched, and what was searched for (a
 /// show's season and episode).
 pub struct Judge<'a> {
+    pub editions: &'a singularr_core::edition::EditionList,
     pub policy: &'a Policy,
     pub lane: &'a Lane,
     pub tags: &'a [String],
@@ -153,9 +155,15 @@ impl Judge<'_> {
     /// The held file a release competes with: for an episode, the file that holds it; for a
     /// season pack, the weakest file of its season (it would replace them all); for a movie,
     /// the file held. `None`: nothing is held for it.
-    fn against(&self, r: &FoundRelease) -> Option<&Held> {
+    fn against(&self, r: &FoundRelease, edition_key: &str) -> Option<&Held> {
         if self.held.iter().all(|h| h.season.is_none()) {
-            return self.held.first();
+            return self.held.iter().find(|h| {
+                self.editions
+                    .read_text(&h.edition)
+                    .unwrap_or_else(|| self.editions.unmarked())
+                    .key
+                    == edition_key
+            });
         }
         let season = r.season?;
         match r.episodes.first() {
@@ -181,7 +189,11 @@ impl Judge<'_> {
         );
         // The languages the manager read are known beyond the name, as for a held file.
         ctx.languages = r.languages.clone();
-        let against = self.against(r);
+        let edition = self.editions.read_copy(&parsed, r.edition.as_deref());
+        let against = self.against(r, &edition.key);
+        let different_cut = against.is_none()
+            && !self.held.is_empty()
+            && self.held.iter().all(|h| h.season.is_none());
         let decision = decide(
             self.policy,
             self.lane,
@@ -199,6 +211,8 @@ impl Judge<'_> {
                 .is_some_and(|e| !r.episodes.is_empty() && !r.episodes.contains(&e));
         let (code, accepted) = if other {
             ("other_episode", false)
+        } else if different_cut {
+            ("other_edition", false)
         } else {
             outcome(&decision, self.lane, &parsed)
         };
@@ -215,7 +229,7 @@ impl Judge<'_> {
             label: t.label.clone(),
         }));
         let action = match decision.action {
-            _ if other => "hold",
+            _ if other || different_cut => "hold",
             Action::Grab => "grab",
             Action::Upgrade => "upgrade",
             Action::Hold => "hold",
@@ -243,10 +257,17 @@ impl Judge<'_> {
                 score: decision.candidate.score,
                 quality: decision.candidate.quality.clone(),
                 group: r.group.clone().or_else(|| parsed.group.clone()),
-                edition: parsed.editions.first().cloned(),
+                edition: edition.marked.then_some(edition.label),
                 rank: decision.candidate.rank,
                 chips,
-                reasons: decision.reasons.clone(),
+                reasons: if different_cut {
+                    vec![
+                        "This release is a different edition from the file held for this search."
+                            .into(),
+                    ]
+                } else {
+                    decision.reasons.clone()
+                },
                 trace: trace(&decision.candidate.trace),
                 against: against.map(|h| h.copy_id),
             },
@@ -349,6 +370,7 @@ mod tests {
             .expect("the built-in policy has movies-hd");
         let h = [held("Movie.2004.720p.WEB-DL.x264-GRP", None, Vec::new())];
         let judge = Judge {
+            editions: singularr_core::edition::EditionList::shipped(),
             policy,
             lane,
             tags: &[],
@@ -372,6 +394,23 @@ mod tests {
         assert!(!worse.singularr.reasons.is_empty());
         let unknown = judge.release(&found("Movie 2004"));
         assert_eq!(unknown.singularr.chips[0].code, "unknown_quality");
+        let extended = found("Movie.2004.UNRATED.EXTENDED.1080p.BluRay.x264-GRP");
+        let different = judge.release(&extended).singularr;
+        assert_eq!(different.chips[0].code, "other_edition");
+        assert!(!different.accepted);
+        assert_eq!(different.against, None);
+        let mut own_cut = h[0].clone();
+        own_cut.copy_id = 19;
+        own_cut.edition = "Unrated Extended".into();
+        let both = [h[0].clone(), own_cut];
+        let matched = Judge {
+            held: &both,
+            ..judge
+        }
+        .release(&extended)
+        .singularr;
+        assert_eq!(matched.against, Some(19));
+        assert_eq!(matched.edition.as_deref(), Some("Unrated Extended"));
         // Nothing held: any release the profile takes is taken.
         let none = Judge { held: &[], ..judge };
         let first = none.release(&found("Movie.2004.1080p.BluRay.x264-GRP"));
@@ -411,6 +450,7 @@ mod tests {
         two.copy_id = 2;
         let h = [one, two];
         let judge = Judge {
+            editions: singularr_core::edition::EditionList::shipped(),
             policy,
             lane,
             tags: &[],
@@ -494,6 +534,7 @@ mod tests {
         let h = [file];
         let tags = ["open-matte".to_string()];
         let judge = Judge {
+            editions: singularr_core::edition::EditionList::shipped(),
             policy,
             lane,
             tags: &tags,
@@ -533,7 +574,10 @@ mod tests {
                     .iter()
                     .any(|(code, _)| *code == v.singularr.chips[0].code)
             );
-            assert_eq!(v.singularr.against, Some(7), "one file is held");
+            assert_eq!(
+                v.singularr.against,
+                (v.singularr.chips[0].code != "other_edition").then_some(7)
+            );
         }
         // The ones Singularr would take come first.
         let first_refused = views.iter().position(|v| !v.singularr.accepted).unwrap();
@@ -584,6 +628,7 @@ mod tests {
         file.manager = manager("HDTV-1080p", 150, &["x264"]);
         let h = [file];
         let judge = Judge {
+            editions: singularr_core::edition::EditionList::shipped(),
             policy,
             lane,
             tags: &[],

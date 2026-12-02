@@ -246,3 +246,15 @@ pub struct SearchManyAnswer {
     /// How many titles and episodes were searched for.
     pub count: usize,
 }
+
+/// One movie file the manager currently offers for a download.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MovieImportOption {
+    pub selection: String,
+    pub file_name: String,
+    pub size_bytes: Option<i64>,
+    pub edition: String,
+    pub replaces: Option<String>,
+    pub unavailable_reason: Option<String>,
+}

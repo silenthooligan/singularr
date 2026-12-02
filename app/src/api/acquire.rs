@@ -142,7 +142,7 @@ fn not_asked(state: &AppState) -> Option<Response> {
 
 fn asker<'a>(
     state: &'a AppState,
-    policy: &'a ActivePolicy,
+    policy: &'a std::sync::Arc<ActivePolicy>,
     caller: &'a Caller,
     actor: &'a str,
 ) -> Asker<'a> {
@@ -647,12 +647,35 @@ async fn title_search(
     }
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+struct MovieImportQuery {
+    /// The exact file and current library state returned by import-options.
+    selection: Option<String>,
+}
+
+#[utoipa::path(get, path = "/api/v1/activity/queue/{id}/import-options", tag = "acquire",
+    params(("id" = String, Path)), responses((status = 200, body = Vec<crate::acquire::model::MovieImportOption>),
+    (status = 403, body = ProblemDoc), (status = 409, body = ProblemDoc)))]
+async fn movie_import_options(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<String>,
+) -> Response {
+    let actor = caller.actor();
+    let policy = state.policy.current();
+    answer(
+        asker(&state, &policy, &caller, &actor)
+            .movie_import_options(hash_of(&id))
+            .await,
+    )
+}
+
 /// Import a download its manager refused, as it is: the files its manual import offers, in the
 /// import mode its download client allows. An act of the outbox, confirmed when its command
 /// completed and the title holds the file. While `import` has write access on the manager that
 /// owns the download.
 #[utoipa::path(post, path = "/api/v1/activity/queue/{id}/import", tag = "acquire",
-    params(("id" = String, Path, description = "The queue row's id: `q-<hash>`"),
+    params(MovieImportQuery, ("id" = String, Path, description = "The queue row's id: `q-<hash>`"),
         ("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same import")),
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The manager has not answered within 30 s: the act goes on", body = ActView),
@@ -662,6 +685,7 @@ async fn title_search(
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn queue_import(
+    ApiQuery(query): ApiQuery<MovieImportQuery>,
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
@@ -678,14 +702,14 @@ async fn queue_import(
         &actor,
         None,
         manager_acts::IMPORT,
-        &manager_acts::import_ask(hash_of(&id)),
+        &manager_acts::import_ask(hash_of(&id), query.selection.as_deref()),
     )
     .await
     {
         return r;
     }
     let ask = asker(&state, &policy, &caller, &actor);
-    match ask.import(hash_of(&id)).await {
+    match ask.import(hash_of(&id), query.selection.as_deref()).await {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
     }
@@ -841,6 +865,10 @@ pub fn router() -> Router<AppState> {
         .route("/titles/{id}/releases", get(title_releases))
         .route("/titles/{id}/grab", post(title_grab))
         .route("/titles/{id}/search", post(title_search))
+        .route(
+            "/activity/queue/{id}/import-options",
+            get(movie_import_options),
+        )
         .route("/activity/queue/{id}/import", post(queue_import))
         .route("/activity/queue/{id}", delete(queue_remove))
         .route("/search", post(search_many))
@@ -848,7 +876,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(title_releases, title_grab, title_search, queue_import, queue_remove, search_many),
+    paths(title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
     tags((name = "acquire", description = "Search, grab and import through the managers: the releases of a search with Singularr's verdict beside the manager's, and the acts, each by permission"))
 )]
 struct AcquireDoc;

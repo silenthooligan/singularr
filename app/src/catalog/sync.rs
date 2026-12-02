@@ -794,7 +794,11 @@ pub async fn reassess(
                         tags: &tags,
                         original_language: row.original_language.as_deref(),
                     };
-                    let a = assessor.assess(&row.file_facts(), &title);
+                    let a = assessor.assess_with_tag(
+                        &row.file_facts(),
+                        &title,
+                        row.edition_tag.as_deref(),
+                    );
                     (row, a)
                 })
                 .collect()
@@ -832,6 +836,13 @@ pub async fn reassess(
                     );
             if unchanged {
                 same.push(row.id);
+                continue;
+            }
+            // Source sync or a container probe can change the file while this batch is assessed.
+            // Keep the newer assessment; a subsequent pass can pick up a still-stale policy.
+            let current: Option<i64> = sqlx::query_scalar("SELECT id FROM copies WHERE id=$1 AND updated_at=$2 AND edition_tag IS NOT DISTINCT FROM $3 FOR UPDATE")
+                .bind(row.id).bind(row.updated_at).bind(&row.edition_tag).fetch_optional(tx.conn()).await?;
+            if current.is_none() {
                 continue;
             }
             store::update_assessment(tx.conn(), row.id, a, &stamp).await?;

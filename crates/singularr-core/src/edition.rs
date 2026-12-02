@@ -229,7 +229,12 @@ impl EditionList {
         if t.starts_with(OTHER) {
             return Some(t.to_string());
         }
-        self.lookup(t).map(|e| e.key.clone())
+        self.lookup(t).map(|e| e.key.clone()).or_else(|| {
+            let names = release::editions_from_text(t);
+            self.pick(names.into_iter().map(|s| (s, None)).collect())
+                .filter(|read| normalize(&read.label) == normalize(t))
+                .map(|read| read.key)
+        })
     }
 
     /// Pick the edition from names found in order, each with the text that named it: the one
@@ -250,6 +255,42 @@ impl EditionList {
             }
         }
         found.sort_by_key(|f| (f.0, f.1));
+        // One physical cut can carry both descriptors. Keep the numbered anniversary
+        // distinct from other releases of the same film and keep its family for rules.
+        if let Some(first) = found.first() {
+            let variant = match first.2.as_str() {
+                "extended" | "unrated"
+                    if found.iter().any(|x| x.2 == "extended")
+                        && found.iter().any(|x| x.2 == "unrated") =>
+                {
+                    Some((
+                        "other:unrated-extended".to_string(),
+                        "Unrated Extended".to_string(),
+                    ))
+                }
+                "anniversary" => found
+                    .iter()
+                    .find(|x| {
+                        x.3.ends_with(" Anniversary")
+                            && x.3.starts_with(|c: char| c.is_ascii_digit())
+                    })
+                    .map(|x| (x.2.clone(), x.3.clone())),
+                _ => None,
+            };
+            if let Some((key, label)) = variant {
+                return Some(EditionRead {
+                    also: found
+                        .iter()
+                        .map(|x| x.2.clone())
+                        .filter(|k| k != &key)
+                        .collect(),
+                    evidence: found.iter().find(|x| x.2 == key).unwrap_or(first).4.clone(),
+                    key,
+                    label,
+                    marked: true,
+                });
+            }
+        }
         let mut rest = found.into_iter();
         let (_, _, key, label, evidence) = rest.next()?;
         Some(EditionRead {
@@ -324,6 +365,16 @@ impl EditionList {
         })
     }
 
+    /// Prefer an explicit Plex edition tag, including custom labels; otherwise read the release name.
+    pub fn read_file(&self, name: &str) -> EditionRead {
+        let named = crate::naming::parse_library_name(name);
+        named
+            .edition
+            .as_deref()
+            .and_then(|label| self.read_text(label))
+            .unwrap_or_else(|| self.read_release(&release::parse(name)))
+    }
+
     /// The edition of a held copy: its release as held (the arr's record and the name
     /// together), and the arr's edition text where that names something the reader does not
     /// turn into an edition name.
@@ -376,6 +427,29 @@ mod tests {
         ] {
             assert!(l.get(key).is_some(), "{key} is missing");
         }
+    }
+
+    #[test]
+    fn imported_files_keep_custom_and_combined_plex_editions() {
+        let l = list();
+        for (file, key) in [
+            (
+                "Film (2010) {edition-Archive Print}.mkv",
+                "other:archive-print",
+            ),
+            (
+                "Film.2010.UNRATED.EXTENDED.1080p.mkv",
+                "other:unrated-extended",
+            ),
+            ("Film.2010.40th.Anniv.1080p.mkv", "other:40th-anniversary"),
+            ("Film (2010).mkv", "theatrical"),
+        ] {
+            assert_eq!(l.read_file(file).key, key);
+        }
+        assert_eq!(
+            l.key_for("40th Anniversary").as_deref(),
+            Some("other:40th-anniversary")
+        );
     }
 
     #[test]
@@ -463,7 +537,7 @@ aliases = ["Directors.Cut"]
             ),
             (
                 "Ted.2.2015.Unrated.Extended.1080p.BluRay.DDP.5.1.x265-edge2020",
-                "extended",
+                "other:unrated-extended",
             ),
             (
                 "Movie.2004.Open.Matte.1080p.AMZN.WEB-DL.x265-MONOLITH",
@@ -483,7 +557,7 @@ aliases = ["Directors.Cut"]
             ),
             (
                 "Pinocchio (1940) 70th Anniversary Platinum Edition (1080p BDRip x265 10bit EAC3 5.1 - Goki)",
-                "anniversary",
+                "other:70th-anniversary",
             ),
             (
                 "Dune.2021.IMAX.Enhanced.2160p.WEB-DL.DDP5.1.Atmos.HDR.HEVC-GRP",
@@ -578,7 +652,10 @@ aliases = ["Directors.Cut"]
             t("4K Remastered - Director's Cut").as_deref(),
             Some("directors-cut")
         );
-        assert_eq!(t("Extended UNRATED").as_deref(), Some("extended"));
+        assert_eq!(
+            t("Extended UNRATED").as_deref(),
+            Some("other:unrated-extended")
+        );
         assert_eq!(t("Coppola Restoration").as_deref(), Some("restored"));
         assert_eq!(
             t("Eagle Pictures Release").as_deref(),

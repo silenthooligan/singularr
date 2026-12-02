@@ -20,6 +20,9 @@ docker run --rm -i --network none --user 0:0 --entrypoint sh \
   "$SMOKE_IMAGE" -ec '
     printf original >/library/Film.mkv
     printf verified >/staging/output.mkv
+    printf unrated >/staging/unrated.mkv
+    printf extended >/staging/extended.mkv
+    printf both >/staging/both.mkv
     dd if=/dev/zero of=/staging/large.mkv bs=1048576 count=2 2>/dev/null
     cat >/config/roots.json
     chown -R 12001:12001 /library /staging
@@ -78,6 +81,7 @@ import json
 import pathlib
 import socket
 import sys
+import uuid
 
 phase = sys.argv[1]
 path = pathlib.Path("/library/Film.mkv")
@@ -118,6 +122,20 @@ assert call("place" if phase == "initial" else "status", recovery) == call("stat
 assert missing.read_bytes() == b"verified"
 restored = missing.stat()
 assert (restored.st_uid, restored.st_gid, restored.st_mode & 0o777) == (12001, 12001, 0o640)
+# Independent cuts of a single movie keep distinct Plex filenames and receipts.
+for label, source, payload in [("Unrated", "unrated", b"unrated"), ("Extended", "extended", b"extended"),
+                               ("Unrated Extended", "both", b"both")]:
+    slot = path.with_name(f"Film (2010) {{edition-{label}}}.mkv")
+    placement = dict(recovery, id=str(uuid.uuid5(uuid.NAMESPACE_DNS, "editions." + source)),
+                     original=str(slot), destination=str(slot), staged=f"/staging/{source}.mkv", output=digest(payload))
+    receipt_for_cut = call("place" if phase == "initial" else "status", placement)
+    assert call("place", placement) == call("status", placement) == receipt_for_cut
+    assert receipt_for_cut["path"] == str(slot) and slot.read_bytes() == payload
+    if phase == "initial":
+        collision = dict(placement, id=str(uuid.uuid5(uuid.NAMESPACE_DNS, "collision." + source)),
+                         staged="/staging/output.mkv", output=digest(b"verified"))
+        call("place", collision, status="review")
+        assert slot.read_bytes() == payload
 bounded = dict(intent, id="73b4310b-d739-4e48-ad24-deef91e42cb2", original="/limited/Film.mkv",
                destination="/limited/Film.mkv", expected=digest(bytes(384 * 1024)))
 assert call("place" if phase == "initial" else "status", bounded)["output"] == intent["output"]

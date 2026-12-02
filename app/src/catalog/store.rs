@@ -87,11 +87,24 @@ fn title_filters(
     }
     if let Some(key) = edition_key {
         // An edition the title holds: a copy of it, or a file on disk no engine tracks.
-        qb.push(" AND (EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id AND c.edition_key = ")
-            .push_bind(key.to_string())
-            .push(") OR EXISTS (SELECT 1 FROM untracked_files u WHERE u.title_id = t.id AND u.edition_key = ")
-            .push_bind(key.to_string())
-            .push("))");
+        for (prefix, table) in [(" AND (", "copies"), (" OR ", "untracked_files")] {
+            qb.push(prefix)
+                .push("EXISTS (SELECT 1 FROM ")
+                .push(table)
+                .push(" f WHERE f.title_id=t.id AND (f.edition_key=")
+                .push_bind(key.to_string());
+            match key {
+                "unrated" | "extended" => {
+                    qb.push(" OR f.edition_key='other:unrated-extended'");
+                }
+                "anniversary" => {
+                    qb.push(" OR f.edition_key ~ '^other:[0-9]+(st|nd|rd|th)-anniversary$'");
+                }
+                _ => {}
+            }
+            qb.push("))");
+        }
+        qb.push(")");
     } else if let Some(edition) = q
         .edition
         .as_deref()
@@ -233,7 +246,7 @@ pub async fn lead_copies(
                 c.id AS copy_id, c.title_id, c.library_id AS library, c.lane,
                 COALESCE(c.verdict ->> 'quality', c.arr_quality) AS quality,
                 COALESCE(c.held ->> 'group', c.arr_group) AS \"group\",
-                COALESCE(c.held -> 'editions' ->> 0, NULLIF(c.arr_edition, '')) AS edition,
+                CASE WHEN c.edition_marked THEN c.edition_label END AS edition,
                 c.mq_score AS score, c.size_bytes, c.date_added, c.protections
          FROM copies c
          WHERE c.title_id = ANY($1)
@@ -572,6 +585,7 @@ pub struct CopyRow {
     /// The title's original language.
     pub original_language: Option<String>,
     pub assessed_with: String,
+    pub edition_tag: Option<String>,
     pub first_seen_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub edition_key: String,
@@ -697,7 +711,7 @@ const COPY_SELECT: &str =
         c.size_bytes, c.date_added, c.arr_quality, c.arr_group, c.arr_edition,
         c.arr_custom_formats, c.arr_score, c.languages, c.media_info, c.parsed, c.verdict,
         c.mq_quality, c.mq_group, c.mq_edition, c.mq_score, c.diff_quality, c.diff_group,
-        c.diff_edition, c.diff_score, c.protections, c.assessed_with, c.first_seen_at, c.updated_at,
+        c.diff_edition, c.diff_score, c.protections, c.assessed_with, c.edition_tag, c.first_seen_at, c.updated_at,
         c.held, c.arr_only_formats, c.mq_only_traits, c.arr_proper, c.arr_repack,
         t.original_language, c.edition_key, c.edition_label, c.edition_marked, c.edition_rank
      FROM copies c JOIN titles t ON t.id = c.title_id";
@@ -1321,6 +1335,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
              diff_edition = EXCLUDED.diff_edition, diff_score = EXCLUDED.diff_score,
              protections = EXCLUDED.protections, assessed_with = EXCLUDED.assessed_with,
              facts_hash = EXCLUDED.facts_hash, held = EXCLUDED.held,
+             edition_tag = NULL, edition_probe_path = NULL, edition_probe_mtime = NULL,
              arr_only_formats = EXCLUDED.arr_only_formats,
              mq_only_traits = EXCLUDED.mq_only_traits, arr_proper = EXCLUDED.arr_proper,
              arr_repack = EXCLUDED.arr_repack, edition_key = EXCLUDED.edition_key,

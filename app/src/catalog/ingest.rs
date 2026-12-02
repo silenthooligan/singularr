@@ -132,6 +132,14 @@ pub trait Assess: Send + Sync {
     fn default_edition(&self) -> String;
 
     fn assess(&self, file: &FileFacts, title: &TitleContext<'_>) -> Assessment;
+    fn assess_with_tag(
+        &self,
+        file: &FileFacts,
+        title: &TitleContext<'_>,
+        _tag: Option<&str>,
+    ) -> Assessment {
+        self.assess(file, title)
+    }
 }
 
 #[cfg(test)]

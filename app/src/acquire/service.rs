@@ -7,7 +7,8 @@
 
 use super::acts;
 use super::model::{
-    ActAnswer, ManagerScore, ProfileRef, ReleaseList, SearchManager, SearchScope, SearchTitle,
+    ActAnswer, ManagerScore, MovieImportOption, ProfileRef, ReleaseList, SearchManager,
+    SearchScope, SearchTitle,
 };
 use super::verdict::{Held, Judge, counts};
 use crate::catalog::model::{CopyQuery, TitleKind};
@@ -16,6 +17,7 @@ use crate::core::auth::Caller;
 use crate::core::config::Config;
 use crate::core::model::{Area, Need, Paging};
 use crate::core::outbox::NewAct;
+use crate::engines::ImportMode;
 use crate::engines::access::read_only_words;
 use crate::engines::arr::{self, SEARCH_MAX};
 use crate::engines::service::{EngineSet, SearchHold};
@@ -26,7 +28,6 @@ use crate::policy::{ActivePolicy, first_lane_of_arr, held_context};
 use chrono::Utc;
 use serde_json::Value;
 use sqlx::PgPool;
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -160,8 +161,8 @@ fn held_of(row: CopyRow, tags: &[String]) -> Held {
 }
 
 /// The files of a download to import as they are: those the manager matched to a title (a
-/// movie, or a show's episodes) and gave a quality, never a sample. A movie takes its largest
-/// file alone. A file without the download's id gets it as the manager wrote it.
+/// movie, or a show's episodes) and gave a quality, never a sample. A movie takes one
+/// file only after it is selected. A file without the download's id gets it as the manager wrote it.
 pub fn files_to_import(
     kind: TitleKind,
     download_id: &str,
@@ -184,10 +185,18 @@ pub fn files_to_import(
         })
         .collect();
     if kind == TitleKind::Movie {
-        usable.sort_by_key(|f| Reverse(f.size.unwrap_or(0)));
-        usable.truncate(1);
+        usable.sort_by(|a, b| a.path.cmp(&b.path));
     }
     usable
+}
+
+struct ImportOffer {
+    d: Download,
+    owner: String,
+    files: Vec<ImportFile>,
+    options: Vec<MovieImportOption>,
+    kind: TitleKind,
+    mode: ImportMode,
 }
 
 /// An ask of a manager, ready for the outbox: its act and the answer the route gives once the
@@ -203,7 +212,7 @@ pub struct Asker<'a> {
     pub pool: &'a PgPool,
     pub engines: &'a EngineSet,
     pub config: &'a Config,
-    pub policy: &'a ActivePolicy,
+    pub policy: &'a Arc<ActivePolicy>,
     /// Who asks: the owner, or a key whose grants cover each act it asks.
     pub caller: &'a Caller,
     /// Who asks, as the journal names actors: `user:<address>`, `key:<id>:<name>`.
@@ -463,7 +472,11 @@ impl<'a> Asker<'a> {
             .ok_or_else(|| {
                 NotFound(format!("No quality profile in force for {}.", t.card.title))
             })?;
+        let editions = crate::policy::load_editions(&self.config.editions_path)
+            .map_err(|e| BadRequest(e.to_string()))?
+            .0;
         let judge = Judge {
+            editions: &editions.list,
             policy,
             lane,
             tags: &t.tags,
@@ -667,7 +680,7 @@ impl<'a> Asker<'a> {
     /// its manual import offers, in the import mode its download client allows. The manager is
     /// asked by the download id its queue entry carries, in the manager's own case: its lookups
     /// match the id exactly.
-    pub async fn import(&self, hash: &str) -> Result<Ask, AcquireError> {
+    async fn import_offer(&self, hash: &str) -> Result<ImportOffer, AcquireError> {
         let (d, owner) = self.owned(hash, acts::IMPORT).await?;
         let engine = self.manager(&owner)?;
         let name = self.name(&owner);
@@ -683,27 +696,162 @@ impl<'a> Asker<'a> {
             .import_offer(written)
             .await
             .map_err(self.upstream(&owner))?;
-        let files = files_to_import(engine.engine().kind, written, offer);
+        let kind = engine.engine().kind;
+        let mut files = files_to_import(kind, written, offer);
+        if kind == TitleKind::Movie {
+            if let Some(id) = entry.engine_title_id {
+                files.retain(|f| f.title_id == Some(id));
+            }
+            files.retain(|f| f.download_id.as_deref() == Some(written));
+        }
         if files.is_empty() {
             return Err(NotOffered(format!(
                 "No file of this download for {name} to import."
             )));
         }
-        let mode = arr::import_mode(entry);
+        let mut options = Vec::new();
+        if kind == TitleKind::Movie {
+            let editions = crate::policy::load_editions(&self.config.editions_path)
+                .map_err(|e| BadRequest(e.to_string()))?
+                .0;
+            let mut holdings = std::collections::BTreeMap::new();
+            for file in &files {
+                let title = file
+                    .title_id
+                    .ok_or_else(|| NotOffered("The manager did not identify this movie.".into()))?;
+                if let std::collections::btree_map::Entry::Vacant(entry) = holdings.entry(title) {
+                    if !self.config.movie_folders.roots.is_empty() {
+                        let catalog_id: Option<i64> = sqlx::query_scalar("SELECT title_id FROM title_engines WHERE engine=$1 AND engine_title_id=$2")
+                            .bind(&owner).bind(title).fetch_optional(self.pool).await?;
+                        if let Some(id) = catalog_id {
+                            crate::catalog::edition_tags::refresh(
+                                self.pool,
+                                id,
+                                &self.config.movie_folders.roots,
+                                self.policy,
+                                &self.config.editions_path,
+                            )
+                            .await?;
+                        }
+                    }
+                    let rows = acts::movie_holdings(self.pool, engine.as_ref(), &owner, title)
+                        .await
+                        .map_err(NotOffered)?;
+                    entry.insert(rows);
+                }
+                let held = &holdings[&title];
+                let name = file_name(&file.path);
+                let edition = editions.list.read_file(&name);
+                let blocked = held.iter().find(|h| h.key != edition.key);
+                let selection = acts::movie_file_selection(&owner, written, file, held);
+                let unavailable_reason = blocked.map(|h| {
+                    format!(
+                        "{} tracks another edition ({}). This import could replace it.",
+                        self.name(&owner),
+                        h.label
+                    )
+                });
+                options.push(MovieImportOption {
+                    selection,
+                    file_name: name,
+                    size_bytes: file.size,
+                    edition: if edition.marked {
+                        edition.label
+                    } else {
+                        "Unspecified".into()
+                    },
+                    replaces: held.first().map(|h| {
+                        if h.marked {
+                            h.label.clone()
+                        } else {
+                            "Unspecified edition".into()
+                        }
+                    }),
+                    unavailable_reason,
+                });
+            }
+        }
+        Ok(ImportOffer {
+            d,
+            owner,
+            files,
+            options,
+            kind,
+            mode: arr::import_mode(entry),
+        })
+    }
+
+    pub async fn movie_import_options(
+        &self,
+        hash: &str,
+    ) -> Result<Vec<MovieImportOption>, AcquireError> {
+        let offer = self.import_offer(hash).await?;
+        if offer.kind != TitleKind::Movie {
+            return Err(BadRequest(
+                "File selection applies to movie downloads.".into(),
+            ));
+        }
+        Ok(offer.options)
+    }
+
+    pub async fn import(&self, hash: &str, selection: Option<&str>) -> Result<Ask, AcquireError> {
+        let ImportOffer {
+            d,
+            owner,
+            mut files,
+            options,
+            kind,
+            mode,
+        } = self.import_offer(hash).await?;
+        let name = self.name(&owner);
+        let mut chosen = None;
+        if kind == TitleKind::Movie {
+            let index = match selection {
+                Some(token) => options
+                    .iter()
+                    .position(|o| o.selection == token)
+                    .ok_or_else(|| {
+                        NotOffered("The import choices changed. Review the files again.".into())
+                    })?,
+                None if options.len() == 1 => 0,
+                None => {
+                    return Err(NotOffered(
+                        "Choose the movie file and edition to import.".into(),
+                    ));
+                }
+            };
+            if let Some(reason) = &options[index].unavailable_reason {
+                return Err(NotOffered(reason.clone()));
+            }
+            chosen = Some(&options[index]);
+            files = vec![files.swap_remove(index)];
+        } else if selection.is_some() {
+            return Err(BadRequest(
+                "File selection applies to movie downloads.".into(),
+            ));
+        }
         let (card, title) = self.title_of(d.title_id).await?;
         Ok(Ask {
-            act: acts::import(
-                &owner,
-                &name,
-                title,
-                acts::DownloadRef {
-                    hash: &d.hash,
-                    name: &d.name,
-                },
-                &files,
-                mode,
-                self.actor,
-            ),
+            act: {
+                let mut act = acts::import(
+                    &owner,
+                    &name,
+                    title,
+                    acts::DownloadRef {
+                        hash: &d.hash,
+                        name: &d.name,
+                    },
+                    &files,
+                    mode,
+                    self.actor,
+                );
+                act.ask = Some(acts::import_ask(hash, selection));
+                if let Some(opt) = chosen {
+                    act.request["edition"] = serde_json::json!(opt.edition);
+                    act.request["movie_selection"] = serde_json::json!(opt.selection);
+                }
+                act
+            },
             answer: ActAnswer {
                 act: acts::IMPORT.to_string(),
                 manager: owner,
@@ -930,7 +1078,7 @@ mod tests {
             hash,
             vec![small, sample, file.clone(), unmatched],
         );
-        assert_eq!(picked.len(), 1);
+        assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].path, "/downloads/The Devil Wears Prada.mkv");
         assert_eq!(picked[0].download_id.as_deref(), Some(hash));
         assert_eq!(picked[0].title_id, Some(4806));
