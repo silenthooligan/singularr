@@ -725,6 +725,7 @@ async fn planned(
         Err(e) => {
             tracing::warn!(path = %path, error = %e, "a file's output could not be named");
             plan.output.to == singularr_core::flow::To::Manager
+                || (read.kind == Kind::Movie && copy.edition_marked)
         }
     };
     let runtime = read

@@ -523,24 +523,39 @@ pub fn from_streams(planned: &NameFacts, streams: &[Value]) -> NameFacts {
     f
 }
 
+impl NameFacts {
+    fn movie_edition(&self) -> Option<String> {
+        // Older approved plans did not store kind. Their show files carry episode coordinates.
+        let movie = self
+            .kind
+            .map_or(self.season.is_none() && self.episodes.is_empty(), |k| {
+                k == Kind::Movie
+            });
+        if !movie {
+            return None;
+        }
+        match self.editions.as_slice() {
+            [] => None,
+            [label] => Some(label.clone()),
+            many => crate::EditionList::shipped()
+                .read_text(&many.join(" "))
+                .map(|e| e.label),
+        }
+    }
+
+    /// A plan and its final or recovered filename must agree before a writer can take it.
+    pub fn accepts_filename(&self, file: &str) -> bool {
+        self.movie_edition()
+            .is_none_or(|label| crate::naming::LibraryNaming::Plex.file_has_edition(file, &label))
+    }
+}
+
 /// A template with its tokens replaced. A token with no value leaves its bracket empty: the
 /// bracket goes, with a ` - ` or `-` right before it; then a ` - ` that leads to nothing, and
 /// what a file name cannot hold.
 pub fn render(template: &str, f: &NameFacts, group: Option<&str>) -> String {
-    // Runs saved before kind was recorded carry seasons and episode numbers for shows.
-    let movie = f
-        .kind
-        .map_or(f.season.is_none() && f.episodes.is_empty(), |kind| {
-            kind == Kind::Movie
-        });
-    let label = match f.editions.as_slice() {
-        [one] => Some(one.clone()),
-        [] => None,
-        many => crate::EditionList::shipped()
-            .read_text(&many.join(" "))
-            .map(|e| e.label),
-    };
-    let editions: String = if movie {
+    let label = f.movie_edition();
+    let editions: String = if label.is_some() {
         String::new()
     } else {
         f.editions.iter().map(|e| format!("[{e}]")).collect()
@@ -585,7 +600,7 @@ pub fn render(template: &str, f: &NameFacts, group: Option<&str>) -> String {
     }
     out.push_str(rest);
     let stem = tidy(&out);
-    if movie && let Some(label) = label {
+    if let Some(label) = label {
         return crate::naming::LibraryNaming::Plex.mark_movie_stem(&stem, &label);
     }
     stem
@@ -985,6 +1000,9 @@ import_mode = "copy"
                 "{title} ({year}) {edition}[{quality}]",
             ] {
                 let n = render(template, &f, None);
+                assert!(f.accepts_filename(&n));
+                assert!(!f.accepts_filename("cache-output.mkv"));
+                assert!(!f.accepts_filename("Signal {edition-Theatrical}.mkv"));
                 assert_eq!(n.matches("{edition-").count(), 1, "{n}");
                 assert_eq!(parse_library_name(&n).edition.as_deref(), Some(cut), "{n}");
                 assert_eq!(
