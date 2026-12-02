@@ -34,6 +34,10 @@ jobs:
       IMAGE: singularr-ci:${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check movie edition import and Tdarr filenames
+        run: |
+          python3 tools/test_radarr_editions.py
+          node --test tools/test_tdarr_editions.cjs
       - name: Verify the standard Compose installation
         run: python3 tools/check_compose.py
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

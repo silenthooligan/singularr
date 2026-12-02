@@ -714,6 +714,7 @@ impl<'a> Asker<'a> {
             let editions = crate::policy::load_editions(&self.config.editions_path)
                 .map_err(|e| BadRequest(e.to_string()))?
                 .0;
+            let mut naming_enabled = None;
             let mut holdings = std::collections::BTreeMap::new();
             for file in &files {
                 let title = file
@@ -744,13 +745,23 @@ impl<'a> Asker<'a> {
                 let edition = editions.list.read_file(&name);
                 let blocked = held.iter().find(|h| h.key != edition.key);
                 let selection = acts::movie_file_selection(&owner, written, file, held);
+                if edition.marked && naming_enabled.is_none() {
+                    let config = engine.naming().await.map_err(self.upstream(&owner))?;
+                    naming_enabled = Some(config.is_some_and(|c| {
+                        c.rename
+                            && c.movie_file.is_some_and(|s| {
+                                s.to_ascii_lowercase().contains("{edition-{edition tags}}")
+                            })
+                    }));
+                }
                 let unavailable_reason = blocked.map(|h| {
                     format!(
                         "{} tracks another edition ({}). This import could replace it.",
                         self.name(&owner),
                         h.label
                     )
-                });
+                }).or_else(|| (edition.marked && naming_enabled == Some(false)).then(||
+                    "Enable Rename Movies in Radarr and include {edition-{Edition Tags}} in Standard Movie Format.".into()));
                 options.push(MovieImportOption {
                     selection,
                     file_name: name,

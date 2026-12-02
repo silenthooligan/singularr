@@ -21617,6 +21617,12 @@ async fn a_key_granted_acquire_imports_and_removes_a_download() {
     assert_eq!(acts_count().await, 0);
 
     recorded.answer(Method::Get, &radarr("/moviefile?movieId=4806"), 200, "[]");
+    recorded.answer(
+        Method::Get,
+        &radarr("/config/naming"),
+        200,
+        &fixture("radarr_naming.json"),
+    );
     let mut candidates: serde_json::Value =
         serde_json::from_str(&fixture("radarr_manualimport.json")).unwrap();
     let mut extended = candidates[0].clone();

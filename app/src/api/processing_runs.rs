@@ -222,6 +222,16 @@ async fn read_file(
     let copy_id = held.copy_id.ok_or_else(|| {
         AppError::bad_request("The file is no manager's: folder libraries come later.")
     })?;
+    if title_ref.kind == "movie" {
+        crate::catalog::edition_tags::refresh(
+            &state.pool,
+            title_ref.id,
+            &state.config.movie_folders.roots,
+            &state.policy.current(),
+            &state.config.editions_path,
+        )
+        .await?;
+    }
     let copy = catalog_store::copy(&state.pool, copy_id)
         .await?
         .ok_or_else(|| AppError::not_found("The file is no longer in the library."))?;
@@ -655,7 +665,14 @@ async fn planned(
     let language_code = read.original.as_deref().and_then(flow_run::language_code);
     // The output's name and group: the manager's parse of each name tried against the source's
     // own score (part P5). A manager that does not answer leaves an output it imports unnamed.
-    let editions = facts.release.editions.clone();
+    let editions = if read.kind == Kind::Movie {
+        copy.edition_marked
+            .then(|| copy.edition_label.clone())
+            .into_iter()
+            .collect()
+    } else {
+        facts.release.editions.clone()
+    };
     let dynamic_range = read
         .media_info
         .as_ref()

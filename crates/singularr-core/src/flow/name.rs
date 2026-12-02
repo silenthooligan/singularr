@@ -60,6 +60,8 @@ pub const REMUX_KBPS_2160: u32 = 40_000;
 /// What a name is made of.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
     /// The title as the library file names it: a movie's before its year, an episode's series
     /// before its `SxxEyy`.
     pub title: String,
@@ -396,9 +398,14 @@ pub fn facts(i: &NameInputs<'_>, plan: &Plan) -> NameFacts {
         .filter(|t| !t.is_empty())
         .or(from_name);
     NameFacts {
+        kind,
         title,
         year: lib.year.map(i32::from).or(i.year),
-        editions: i.editions.iter().map(|e| file_safe(e)).collect(),
+        editions: if kind == Some(Kind::Movie) && i.editions.is_empty() {
+            lib.edition.clone().into_iter().collect()
+        } else {
+            i.editions.iter().map(|e| file_safe(e)).collect()
+        },
         quality,
         hdr,
         audio,
@@ -520,7 +527,24 @@ pub fn from_streams(planned: &NameFacts, streams: &[Value]) -> NameFacts {
 /// bracket goes, with a ` - ` or `-` right before it; then a ` - ` that leads to nothing, and
 /// what a file name cannot hold.
 pub fn render(template: &str, f: &NameFacts, group: Option<&str>) -> String {
-    let editions: String = f.editions.iter().map(|e| format!("[{e}]")).collect();
+    // Runs saved before kind was recorded carry seasons and episode numbers for shows.
+    let movie = f
+        .kind
+        .map_or(f.season.is_none() && f.episodes.is_empty(), |kind| {
+            kind == Kind::Movie
+        });
+    let label = match f.editions.as_slice() {
+        [one] => Some(one.clone()),
+        [] => None,
+        many => crate::EditionList::shipped()
+            .read_text(&many.join(" "))
+            .map(|e| e.label),
+    };
+    let editions: String = if movie {
+        String::new()
+    } else {
+        f.editions.iter().map(|e| format!("[{e}]")).collect()
+    };
     let episodes = match f.episodes.as_slice() {
         [] => String::new(),
         [one] => format!("{one:02}"),
@@ -560,7 +584,11 @@ pub fn render(template: &str, f: &NameFacts, group: Option<&str>) -> String {
         }
     }
     out.push_str(rest);
-    tidy(&out)
+    let stem = tidy(&out);
+    if movie && let Some(label) = label {
+        return crate::naming::LibraryNaming::Plex.mark_movie_stem(&stem, &label);
+    }
+    stem
 }
 
 /// Empty brackets and the separator before each, a separator that leads to nothing, doubled
@@ -935,6 +963,36 @@ import_mode = "copy"
             render(template, &f, Some("SHH")),
             "Dune (2021) [BluRay-2160p][HDR10][Opus 7.1][HEVC 10bit HUSH]-[SHH]"
         );
+    }
+
+    #[test]
+    fn movie_editions_survive_templates_and_repeated_rendering() {
+        for cut in ["40th Anniversary", "Unrated Extended", "Archive Print"] {
+            let source = "Signal (2010) {tmdb-9} {edition-Unrated} [1080p]-Group";
+            let f = NameFacts {
+                kind: Some(Kind::Movie),
+                title: "Signal".into(),
+                year: Some(2010),
+                name: source.into(),
+                editions: vec![cut.into()],
+                quality: "1080p".into(),
+                ..Default::default()
+            };
+            for template in [
+                "{name}",
+                "{title} ({year}) [{quality}]",
+                "{name} {edition}",
+                "{title} ({year}) {edition}[{quality}]",
+            ] {
+                let n = render(template, &f, None);
+                assert_eq!(n.matches("{edition-").count(), 1, "{n}");
+                assert_eq!(parse_library_name(&n).edition.as_deref(), Some(cut), "{n}");
+                assert_eq!(
+                    crate::naming::LibraryNaming::Plex.mark_movie_stem(&n, cut),
+                    n
+                );
+            }
+        }
     }
 
     #[test]

@@ -359,7 +359,11 @@ fn facts_of(f: &HeldFile, named: &BTreeSet<String>) -> Facts {
         proper: f.arr_proper,
         repack: f.arr_repack,
         group: f.arr_group.as_deref(),
-        edition: f.arr_edition.as_deref(),
+        edition: if f.edition_marked {
+            Some(f.edition_label.as_str())
+        } else {
+            f.arr_edition.as_deref()
+        },
         media_info: f.media_info.as_ref(),
         custom_formats: &formats,
     })
@@ -568,6 +572,18 @@ mod tests {
         assert_eq!(folders[0].result, folders[0].current);
         let v = named_json(&named[1]);
         assert_eq!(v["matches"], false);
+    }
+
+    #[test]
+    fn a_shortened_manager_edition_keeps_the_verified_compound_label_in_preview() {
+        let mut movie = file("movie", "Signal", "Signal (2016).mkv", "Signal (2016).mkv");
+        movie.edition_marked = true;
+        movie.edition_label = "Unrated Extended".into();
+        movie.arr_edition = Some("Unrated".into());
+        assert_eq!(
+            facts_of(&movie, &BTreeSet::new()).edition.as_deref(),
+            Some("Unrated Extended")
+        );
     }
 
     #[test]

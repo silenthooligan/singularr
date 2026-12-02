@@ -311,7 +311,9 @@ pub async fn name_output(
     {
         Some(t) => t.to_string(),
         // An output a manager imports carries a name of its own: the source's, with nothing added.
-        None if to_manager => "{name}".to_string(),
+        None if to_manager || (s.kind == Kind::Movie && !s.editions.is_empty()) => {
+            "{name}".to_string()
+        }
         None => return Ok(None),
     };
     let mut quality = s.quality.map(str::to_string);
