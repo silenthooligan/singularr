@@ -7427,6 +7427,121 @@ async fn the_pages_read_totals_leads_seasons_and_the_new_filters() {
 // Editions ---------------------------------------------------------------------------------------
 
 #[tokio::test]
+async fn mounted_movie_editions_are_warmed_cached_and_filterable() {
+    use singularr::catalog::edition_tags;
+    use singularr::core::media::FFMPEG;
+    if !std::path::Path::new(FFMPEG).is_file() {
+        assert_ne!(
+            std::env::var("SINGULARR_TEST_MEDIA").as_deref(),
+            Ok("required")
+        );
+        return;
+    }
+    let Some(t) = TestDb::new("edition_tags").await else {
+        return;
+    };
+    recorded_catalog(&t.pool, &Journal::new(), &Recorded::new()).await;
+    let title = title_with_tmdb(&t.pool, 333_371).await;
+    let root = Folder::new("editions");
+    let dir = root.0.join("film");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("10 Cloverfield Lane (2016).mkv");
+    sqlx::query("UPDATE title_engines SET path=$1 WHERE title_id=$2")
+        .bind(dir.to_str().unwrap())
+        .bind(title)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let active = Arc::new(ActivePolicy::builtin());
+    let assessor: Arc<dyn Assess> =
+        Arc::new(Assessor::new(active.clone(), env!("SINGULARR_BUILD_ID")));
+    let roots = vec![root.root()];
+    for (tag, label, family) in [
+        (
+            "10 Cloverfield Lane: 40th Anniversary",
+            "40th Anniversary",
+            "anniversary",
+        ),
+        (
+            "10.Cloverfield.Lane.2016.UNRATED.EXTENDED.1080p",
+            "Unrated Extended",
+            "unrated",
+        ),
+    ] {
+        let output = std::process::Command::new(FFMPEG)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:rate=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "ffv1",
+                "-metadata",
+                &format!("title={tag}"),
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = i64::try_from(path.metadata().unwrap().len()).unwrap();
+        sqlx::query("UPDATE copies SET relative_path=$1,size_bytes=$2,scene_name='10.Cloverfield.Lane.2016.1080p',arr_edition=NULL WHERE title_id=$3")
+            .bind(path.file_name().unwrap().to_str().unwrap()).bind(bytes).bind(title).execute(&t.pool).await.unwrap();
+        if family == "anniversary" {
+            edition_tags::warm(&t.pool, &roots, &assessor, &Default::default())
+                .await
+                .unwrap();
+        } else {
+            edition_tags::refresh(&t.pool, title, &roots, &active, "")
+                .await
+                .unwrap();
+        }
+        let editions = catalog::title_editions(&t.pool, title).await.unwrap();
+        let cut = editions.iter().find(|e| !e.held.is_empty()).unwrap();
+        assert_eq!(cut.label, label);
+        assert_eq!(cut.held.len(), 1);
+        for filter in [label, family] {
+            let query = TitleQuery {
+                edition: Some(filter.into()),
+                ..Default::default()
+            };
+            assert!(
+                catalog::titles(&t.pool, &lanes(), &query)
+                    .await
+                    .unwrap()
+                    .items
+                    .iter()
+                    .any(|r| r.id == title),
+                "{filter}"
+            );
+        }
+        let cached = || {
+            sqlx::query_as::<_, (Option<String>, chrono::DateTime<chrono::Utc>)>(
+                "SELECT edition_tag,updated_at FROM copies WHERE title_id=$1",
+            )
+            .bind(title)
+            .fetch_one(&t.pool)
+        };
+        let before = cached().await.unwrap();
+        assert_eq!(before.0.as_deref(), Some(tag));
+        edition_tags::refresh(&t.pool, title, &roots, &active, "")
+            .await
+            .unwrap();
+        assert_eq!(cached().await.unwrap(), before);
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn editions_come_from_the_record_the_name_and_the_folders() {
     let Some(t) = TestDb::new("editions").await else {
         return;
@@ -18274,6 +18389,12 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
         r#"[{"id": 16846, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 1, "hasFile": true, "monitored": true},
             {"id": 16847, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 2, "hasFile": false, "monitored": true}]"#,
     );
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/moviefile?movieId=4806"),
+        200,
+        "[]",
+    );
     let queue = format!(
         r#"{{"page": 1, "pageSize": 500, "totalRecords": 1, "records": {}}}"#,
         fixture("radarr_queue_import_refused.json")
@@ -21524,6 +21645,13 @@ async fn a_key_granted_acquire_imports_and_removes_a_download() {
         assert_eq!(status, StatusCode::CONFLICT);
     }
     assert_eq!(acts_count().await, 0);
+    // A file changed in Radarr after preview. No command may use the old choice.
+    recorded.answer(Method::Get, &radarr("/moviefile?movieId=4806"), 200,
+        r#"[{"id":991,"movieId":4806,"relativePath":"Film (2006) {edition-Unrated}.mkv","size":3000}]"#);
+    let (status, _, _) = call(&app, "POST", &chosen, &auth, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(acts_count().await, 0);
+    recorded.answer(Method::Get, &radarr("/moviefile?movieId=4806"), 200, "[]");
     let acts_running = acts_runtime(&st);
     let (status, _, imported) = call(
         &app,

@@ -380,7 +380,7 @@ fn read_all(list: &EditionList, roots: &[String], folders: Vec<MovieFolder>) -> 
             .into_iter()
             .map(|f| {
                 let release = parse_library_name(&f.name).to_release();
-                let edition = list.read_release(&release);
+                let edition = list.read_file(&f.name);
                 UntrackedWrite {
                     engine: folder.engine.clone(),
                     library_id: folder.library_id.clone(),

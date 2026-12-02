@@ -101,6 +101,23 @@ pub async fn refresh(
     policy: &Arc<ActivePolicy>,
     editions_path: &str,
 ) -> Result<(), sqlx::Error> {
+    refresh_with(pool, title_id, roots, || {
+        let (editions, _) = load_editions(editions_path).ok()?;
+        Some(Arc::new(Assessor::with_editions(
+            policy.clone(),
+            Arc::new(editions),
+            env!("SINGULARR_BUILD_ID"),
+        )) as Arc<dyn Assess>)
+    })
+    .await
+}
+
+async fn refresh_with(
+    pool: &PgPool,
+    title_id: i64,
+    roots: &[String],
+    assessor: impl Fn() -> Option<Arc<dyn Assess>>,
+) -> Result<(), sqlx::Error> {
     if roots.is_empty() {
         return Ok(());
     }
@@ -143,14 +160,7 @@ pub async fn refresh(
         }) else {
             continue;
         };
-        let Ok((editions, _)) = load_editions(editions_path) else {
-            continue;
-        };
-        let assessor = Assessor::with_editions(
-            policy.clone(),
-            Arc::new(editions),
-            env!("SINGULARR_BUILD_ID"),
-        );
+        let Some(assessor) = assessor() else { continue };
         let context = TitleContext {
             engine: &row.engine,
             lane: row.lane.as_deref(),
@@ -180,6 +190,38 @@ pub async fn refresh(
             store::refresh_editions(&mut tx, title_id, &assessor.default_edition()).await?;
         }
         tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Reuse the folder scan to enrich a bounded batch before anyone opens the title.
+pub async fn warm(
+    pool: &PgPool,
+    roots: &[String],
+    assessor: &Arc<dyn Assess>,
+    cursor: &std::sync::atomic::AtomicI64,
+) -> Result<(), sqlx::Error> {
+    use std::sync::atomic::Ordering;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT c.title_id FROM copies c JOIN titles t ON t.id=c.title_id
+         WHERE t.kind='movie' AND c.edition_probe_path IS NULL AND c.title_id>$1
+         ORDER BY c.title_id LIMIT 24",
+    )
+    .bind(cursor.load(Ordering::Relaxed))
+    .fetch_all(pool)
+    .await?;
+    if ids.is_empty() {
+        cursor.store(0, Ordering::Relaxed);
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for id in ids {
+        cursor.store(id, Ordering::Relaxed);
+        let read = refresh_with(pool, id, roots, || Some(assessor.clone()));
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(result) => result?,
+            Err(_) => break,
+        }
     }
     Ok(())
 }

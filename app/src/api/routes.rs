@@ -89,7 +89,16 @@ async fn title_editions(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
 ) -> ApiResult<Listing<TitleEdition>> {
-    catalog::title_kind(&state.pool, id).await?;
+    if catalog::title_kind(&state.pool, id).await? == "movie" {
+        crate::catalog::edition_tags::refresh(
+            &state.pool,
+            id,
+            &state.config.movie_folders.roots,
+            &state.policy.current(),
+            &state.config.editions_path,
+        )
+        .await?;
+    }
     Ok(Json(Listing::new(
         catalog::title_editions(&state.pool, id).await?,
     )))

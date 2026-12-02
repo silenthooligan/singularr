@@ -636,6 +636,8 @@ pub async fn start_with(
                 journal: deps.journal.clone(),
                 editions: deps.editions.clone(),
                 roots: config.movie_folders.roots.clone(),
+                assess: deps.sync.as_ref().map(|s| s.deps.assess.clone()),
+                cursor: Default::default(),
             }),
         )
         .handle(
