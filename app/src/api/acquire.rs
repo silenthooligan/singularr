@@ -142,7 +142,7 @@ fn not_asked(state: &AppState) -> Option<Response> {
 
 fn asker<'a>(
     state: &'a AppState,
-    policy: &'a ActivePolicy,
+    policy: &'a std::sync::Arc<ActivePolicy>,
     caller: &'a Caller,
     actor: &'a str,
 ) -> Asker<'a> {

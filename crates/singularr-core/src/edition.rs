@@ -365,6 +365,16 @@ impl EditionList {
         })
     }
 
+    /// Prefer an explicit Plex edition tag, including custom labels; otherwise read the release name.
+    pub fn read_file(&self, name: &str) -> EditionRead {
+        let named = crate::naming::parse_library_name(name);
+        named
+            .edition
+            .as_deref()
+            .and_then(|label| self.read_text(label))
+            .unwrap_or_else(|| self.read_release(&release::parse(name)))
+    }
+
     /// The edition of a held copy: its release as held (the arr's record and the name
     /// together), and the arr's edition text where that names something the reader does not
     /// turn into an edition name.
@@ -417,6 +427,29 @@ mod tests {
         ] {
             assert!(l.get(key).is_some(), "{key} is missing");
         }
+    }
+
+    #[test]
+    fn imported_files_keep_custom_and_combined_plex_editions() {
+        let l = list();
+        for (file, key) in [
+            (
+                "Film (2010) {edition-Archive Print}.mkv",
+                "other:archive-print",
+            ),
+            (
+                "Film.2010.UNRATED.EXTENDED.1080p.mkv",
+                "other:unrated-extended",
+            ),
+            ("Film.2010.40th.Anniv.1080p.mkv", "other:40th-anniversary"),
+            ("Film (2010).mkv", "theatrical"),
+        ] {
+            assert_eq!(l.read_file(file).key, key);
+        }
+        assert_eq!(
+            l.key_for("40th Anniversary").as_deref(),
+            Some("other:40th-anniversary")
+        );
     }
 
     #[test]

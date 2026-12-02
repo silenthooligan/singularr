@@ -2,7 +2,7 @@
 use super::ingest::{Assess, TitleContext};
 use super::store;
 use crate::core::media;
-use crate::policy::{PolicyHandle, load_editions};
+use crate::policy::{ActivePolicy, load_editions};
 use crate::releases::assess::Assessor;
 use sqlx::PgPool;
 use std::path::{Component, Path, PathBuf};
@@ -98,7 +98,7 @@ pub async fn refresh(
     pool: &PgPool,
     title_id: i64,
     roots: &[String],
-    policy: &PolicyHandle,
+    policy: &Arc<ActivePolicy>,
     editions_path: &str,
 ) -> Result<(), sqlx::Error> {
     if roots.is_empty() {
@@ -146,7 +146,7 @@ pub async fn refresh(
         let Ok((editions, _)) = load_editions(editions_path) else {
             continue;
         };
-        let assessor = Assessor::live(
+        let assessor = Assessor::with_editions(
             policy.clone(),
             Arc::new(editions),
             env!("SINGULARR_BUILD_ID"),

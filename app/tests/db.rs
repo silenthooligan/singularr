@@ -18495,13 +18495,14 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     )
     .await;
     assert_eq!(selected["held"], list["held"]);
-    assert!(
-        selected["releases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["singularr"]["against"] == copy)
-    );
+    assert!(selected["releases"].as_array().unwrap().iter().all(|r| {
+        let v = &r["singularr"];
+        if v["chips"][0]["code"] == "other_edition" {
+            v["against"].is_null() && v["accepted"] == false && v["action"] == "hold"
+        } else {
+            v["against"] == copy
+        }
+    }));
     let (status, _, _) = call(
         &app,
         "GET",
@@ -18959,6 +18960,12 @@ async fn a_refused_usenet_download_is_imported_under_the_id_its_manager_wrote() 
         &format!("{RADARR}/api/v3/queue"),
         200,
         &queue.to_string(),
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/moviefile?movieId=4806"),
+        200,
+        "[]",
     );
     // The offer names no download: the import gives its files the queue entry's id.
     let mut offer: serde_json::Value =
@@ -19953,6 +19960,8 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
         );
     };
     // A second Import anyway from another tab while the first is open: that act.
+    // Each independent import starts with an empty destination.
+    files(&[]);
     let acts_running = acts_runtime(&st);
     let (status, _, first) = call(&app, "POST", &path, &keyed("i-1"), None).await;
     let (second_status, _, second) = call(&app, "POST", &path, &keyed("i-2"), None).await;
@@ -19988,6 +19997,7 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
     );
     assert_eq!(forced().await.len(), 1);
     // An import whose command the manager no longer knows: its file decides.
+    files(&[]);
     let acts_running = acts_runtime(&st);
     let (status, _, gone) = call(&app, "POST", &path, &keyed("i-3"), None).await;
     acts_running.stop().await;
@@ -20010,6 +20020,7 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
         201,
         r#"{"id": 901, "status": "queued"}"#,
     );
+    files(&[]);
     let acts_running = acts_runtime(&st);
     let (status, _, refused) = call(&app, "POST", &path, &keyed("i-4"), None).await;
     acts_running.stop().await;
@@ -20039,6 +20050,7 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
         &radarr("/command"),
         "connection reset by peer",
     );
+    files(&[]);
     let acts_running = acts_runtime(&st);
     let (status, _, lost) = call(&app, "POST", &path, &keyed("i-5"), None).await;
     acts_running.stop().await;
@@ -20083,6 +20095,7 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
         200,
         r#"{"id": 902, "name": "ManualImport", "status": "completed"}"#,
     );
+    files(&[]);
     let acts_running = acts_runtime(&st);
     let (status, _, done) = call(&app, "POST", &path, &keyed("i-6"), None).await;
     acts_running.stop().await;
@@ -20105,6 +20118,7 @@ async fn an_import_is_confirmed_by_its_own_file_alone() {
         200,
         r#"{"id": 903, "name": "ManualImport", "status": "started"}"#,
     );
+    files(&[]);
     let acts_running = acts_runtime(&st);
     let (status, _, running) = call(&app, "POST", &path, &keyed("i-7"), None).await;
     acts_running.stop().await;
@@ -21481,11 +21495,40 @@ async fn a_key_granted_acquire_imports_and_removes_a_download() {
     }
     assert_eq!(acts_count().await, 0);
 
+    recorded.answer(Method::Get, &radarr("/moviefile?movieId=4806"), 200, "[]");
+    let mut candidates: serde_json::Value =
+        serde_json::from_str(&fixture("radarr_manualimport.json")).unwrap();
+    let mut extended = candidates[0].clone();
+    extended["path"] = json!("/downloads/The.Devil.Wears.Prada.2006.Unrated.Extended.mkv");
+    candidates.as_array_mut().unwrap().push(extended);
+    recorded.answer(
+        Method::Get,
+        &radarr("/manualimport"),
+        200,
+        &candidates.to_string(),
+    );
+    let auth = [("authorization", acquire.as_str())];
+    let options_path = format!("{import}-options");
+    let (status, _, choices) = call(&app, "GET", &options_path, &auth, None).await;
+    assert_eq!(status, StatusCode::OK, "{choices}");
+    let choices = choices.as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    let cut = choices
+        .iter()
+        .find(|o| o["edition"] == "Unrated Extended")
+        .unwrap();
+    assert!(cut["fileName"].as_str().unwrap().ends_with(".Extended.mkv"));
+    let chosen = format!("{import}?selection={}", cut["selection"].as_str().unwrap());
+    for ambiguous in [&import, &format!("{import}?selection=stale")] {
+        let (status, _, _) = call(&app, "POST", ambiguous, &auth, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert_eq!(acts_count().await, 0);
     let acts_running = acts_runtime(&st);
     let (status, _, imported) = call(
         &app,
         "POST",
-        &import,
+        &chosen,
         &[("authorization", acquire.as_str())],
         None,
     )

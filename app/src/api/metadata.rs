@@ -1021,7 +1021,7 @@ async fn title_record(
                 pool,
                 id,
                 &state.config.movie_folders.roots,
-                &state.policy,
+                &state.policy.current(),
                 &state.config.editions_path,
             )
             .await?;

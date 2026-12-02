@@ -87,11 +87,24 @@ fn title_filters(
     }
     if let Some(key) = edition_key {
         // An edition the title holds: a copy of it, or a file on disk no engine tracks.
-        qb.push(" AND (EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id AND c.edition_key = ")
-            .push_bind(key.to_string())
-            .push(") OR EXISTS (SELECT 1 FROM untracked_files u WHERE u.title_id = t.id AND u.edition_key = ")
-            .push_bind(key.to_string())
-            .push("))");
+        for (prefix, table) in [(" AND (", "copies"), (" OR ", "untracked_files")] {
+            qb.push(prefix)
+                .push("EXISTS (SELECT 1 FROM ")
+                .push(table)
+                .push(" f WHERE f.title_id=t.id AND (f.edition_key=")
+                .push_bind(key.to_string());
+            match key {
+                "unrated" | "extended" => {
+                    qb.push(" OR f.edition_key='other:unrated-extended'");
+                }
+                "anniversary" => {
+                    qb.push(" OR f.edition_key ~ '^other:[0-9]+(st|nd|rd|th)-anniversary$'");
+                }
+                _ => {}
+            }
+            qb.push("))");
+        }
+        qb.push(")");
     } else if let Some(edition) = q
         .edition
         .as_deref()

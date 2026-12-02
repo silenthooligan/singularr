@@ -212,7 +212,7 @@ pub struct Asker<'a> {
     pub pool: &'a PgPool,
     pub engines: &'a EngineSet,
     pub config: &'a Config,
-    pub policy: &'a ActivePolicy,
+    pub policy: &'a Arc<ActivePolicy>,
     /// Who asks: the owner, or a key whose grants cover each act it asks.
     pub caller: &'a Caller,
     /// Who asks, as the journal names actors: `user:<address>`, `key:<id>:<name>`.
@@ -720,6 +720,20 @@ impl<'a> Asker<'a> {
                     .title_id
                     .ok_or_else(|| NotOffered("The manager did not identify this movie.".into()))?;
                 if let std::collections::btree_map::Entry::Vacant(entry) = holdings.entry(title) {
+                    if !self.config.movie_folders.roots.is_empty() {
+                        let catalog_id: Option<i64> = sqlx::query_scalar("SELECT title_id FROM title_engines WHERE engine=$1 AND engine_title_id=$2")
+                            .bind(&owner).bind(title).fetch_optional(self.pool).await?;
+                        if let Some(id) = catalog_id {
+                            crate::catalog::edition_tags::refresh(
+                                self.pool,
+                                id,
+                                &self.config.movie_folders.roots,
+                                self.policy,
+                                &self.config.editions_path,
+                            )
+                            .await?;
+                        }
+                    }
                     let rows = acts::movie_holdings(self.pool, engine.as_ref(), &owner, title)
                         .await
                         .map_err(NotOffered)?;
@@ -727,9 +741,7 @@ impl<'a> Asker<'a> {
                 }
                 let held = &holdings[&title];
                 let name = file_name(&file.path);
-                let edition = editions
-                    .list
-                    .read_release(&singularr_core::release::parse(&name));
+                let edition = editions.list.read_file(&name);
                 let blocked = held.iter().find(|h| h.key != edition.key);
                 let selection = acts::movie_file_selection(&owner, written, file, held);
                 let unavailable_reason = blocked.map(|h| {
