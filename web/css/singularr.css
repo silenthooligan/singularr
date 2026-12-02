@@ -1038,15 +1038,15 @@
   .mq-copy-table .mq-th-sort .mq-icon { position: absolute; inset-inline-end: 0; }
   .mq-copy-table .mq-table td {
     height: auto; padding: 4px 8px; max-inline-size: none; vertical-align: middle;
-    text-align: center; white-space: normal; overflow-wrap: anywhere;
+    text-align: center; white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
   }
   .mq-copy-table .mq-table td[data-k="filename"] { text-align: start; padding-inline-start: 10px; }
-  .mq-copy-table .mq-copy-video { width: clamp(8.1rem, 11%, 12rem); }
-  .mq-copy-table .mq-copy-audio { width: clamp(5.6rem, 8%, 8rem); }
+  .mq-copy-table .mq-copy-video { width: 8.3rem; }
+  .mq-copy-table .mq-copy-audio { width: 6rem; }
   .mq-copy-table .mq-copy-size { width: 4.8rem; }
-  .mq-copy-table .mq-formats-col { width: clamp(9rem, 16%, 16rem); }
-  .mq-copy-table .mq-target-col { width: clamp(7.6rem, 10%, 10rem); }
-  .mq-copy-table .mq-detail-col { width: 4.6rem; }
+  .mq-copy-table .mq-formats-col { width: 15%; }
+  .mq-copy-table .mq-target-col { width: 8.2rem; }
+  .mq-copy-table .mq-detail-col { width: 5rem; }
   .mq-copy-table td[data-k="size"] { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .mq-copy-filename { display: block; color: var(--text); font-size: var(--fs-sm); line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
   .mq-copy-context { display: block; margin-block-start: 2px; }
