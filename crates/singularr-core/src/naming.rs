@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 static ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{(tmdb|imdb|tvdb)-([A-Za-z0-9]+)\}").unwrap());
-static EDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{edition-([^}]+)\}").unwrap());
+static EDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\{edition-([^}]+)\}").unwrap());
 static BRACKET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]").unwrap());
 static TITLE_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*?)\s*\((\d{4})\)").unwrap());
 static EPISODE: LazyLock<Regex> =
@@ -47,10 +47,22 @@ impl LibraryNaming {
         let clean: String = label
             .chars()
             .filter(|c| {
-                !matches!(
-                    c,
-                    '{' | '}' | '[' | ']' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-                )
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '{' | '}'
+                            | '['
+                            | ']'
+                            | '/'
+                            | '\\'
+                            | ':'
+                            | '*'
+                            | '?'
+                            | '"'
+                            | '<'
+                            | '>'
+                            | '|'
+                    )
             })
             .collect();
         let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -60,6 +72,34 @@ impl LibraryNaming {
         match self {
             LibraryNaming::Plex => format!(" {{edition-{clean}}}"),
         }
+    }
+
+    /// Whether this movie filename carries exactly the selected edition.
+    pub fn file_has_edition(self, name: &str, label: &str) -> bool {
+        let mut markers = EDITION.captures_iter(name);
+        markers
+            .next()
+            .is_some_and(|m| m[1].trim().eq_ignore_ascii_case(label))
+            && markers.next().is_none()
+    }
+
+    /// Keep one Plex edition marker on a movie stem, including when a flow uses the original name.
+    pub fn mark_movie_stem(self, stem: &str, label: &str) -> String {
+        let part = self.edition_part(label);
+        if part.is_empty() {
+            return stem.to_owned();
+        }
+        let marker = part.trim();
+        if EDITION.find_iter(stem).count() == 1 && stem.contains(marker) {
+            return stem.to_owned();
+        }
+        let clean = EDITION.replace_all(stem, "");
+        let (prefix, suffix) = clean.split_at(clean.find('[').unwrap_or(clean.len()));
+        [prefix.trim(), marker, suffix.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// The start of a movie file name: `Title (Year)` with the ids Plex keeps (`{imdb-tt..}`)
@@ -274,6 +314,14 @@ mod tests {
             " {edition-Director's Cut}"
         );
         assert_eq!(plex.edition_part(""), "");
+        assert!(
+            plex.file_has_edition("A Movie {edition-Unrated Extended}.mkv", "Unrated Extended")
+        );
+        assert!(!plex.file_has_edition(
+            "A Movie {edition-Unrated} {edition-Extended}.mkv",
+            "Unrated"
+        ));
+        assert!(!plex.file_has_edition("A Movie [Unrated].mkv", "Unrated"));
         assert_eq!(plex.edition_part("Odd {Cut}/x"), " {edition-Odd Cutx}");
         assert_eq!(
             plex.movie_stem(

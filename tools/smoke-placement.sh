@@ -23,6 +23,7 @@ docker run --rm -i --network none --user 0:0 --entrypoint sh \
     printf unrated >/staging/unrated.mkv
     printf extended >/staging/extended.mkv
     printf both >/staging/both.mkv
+    printf anniversary >/staging/anniversary.mkv
     dd if=/dev/zero of=/staging/large.mkv bs=1048576 count=2 2>/dev/null
     cat >/config/roots.json
     chown -R 12001:12001 /library /staging
@@ -124,7 +125,8 @@ restored = missing.stat()
 assert (restored.st_uid, restored.st_gid, restored.st_mode & 0o777) == (12001, 12001, 0o640)
 # Independent cuts of a single movie keep distinct Plex filenames and receipts.
 for label, source, payload in [("Unrated", "unrated", b"unrated"), ("Extended", "extended", b"extended"),
-                               ("Unrated Extended", "both", b"both")]:
+                               ("Unrated Extended", "both", b"both"),
+                               ("40th Anniversary", "anniversary", b"anniversary")]:
     slot = path.with_name(f"Film (2010) {{edition-{label}}}.mkv")
     placement = dict(recovery, id=str(uuid.uuid5(uuid.NAMESPACE_DNS, "editions." + source)),
                      original=str(slot), destination=str(slot), staged=f"/staging/{source}.mkv", output=digest(payload))

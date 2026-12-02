@@ -390,6 +390,10 @@ fn mode_of(word: &str) -> ImportMode {
         .unwrap_or(ImportMode::Auto)
 }
 
+fn file_has_edition(path: &str, label: &str) -> bool {
+    singularr_core::naming::LibraryNaming::Plex.file_has_edition(file_name(path), label)
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -844,6 +848,15 @@ impl ManagerActs {
     /// one the manager no longer knows. An act that names no command waits.
     async fn imported(&self, act: &Act) -> Result<Confirmation, String> {
         if let Some(file) = self.own_file(act).await? {
+            if let Some(label) = act.request["edition"]
+                .as_str()
+                .filter(|l| *l != "Unspecified")
+                && !file_has_edition(&file, label)
+            {
+                return Ok(Confirmation::Differs(format!(
+                    "Radarr imported the file but its filename is missing {{edition-{label}}}. Check movie naming and the edition on that file."
+                )));
+            }
             return Ok(Confirmation::Done(
                 json!({"command": command_of(act), "file": file}),
             ));

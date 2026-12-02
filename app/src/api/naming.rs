@@ -359,7 +359,11 @@ fn facts_of(f: &HeldFile, named: &BTreeSet<String>) -> Facts {
         proper: f.arr_proper,
         repack: f.arr_repack,
         group: f.arr_group.as_deref(),
-        edition: f.arr_edition.as_deref(),
+        edition: if f.edition_marked {
+            Some(f.edition_label.as_str())
+        } else {
+            f.arr_edition.as_deref()
+        },
         media_info: f.media_info.as_ref(),
         custom_formats: &formats,
     })
@@ -395,10 +399,22 @@ fn names(
                 segments[segments.len() - 2].to_string()
             }
         };
+        let facts = facts_of(f, named);
+        let mut result = convention::render(template, &facts);
+        if kind == NameKind::MovieFile
+            && let Some(label) = facts.edition.as_deref()
+        {
+            let naming = singularr_core::naming::LibraryNaming::Plex;
+            if !naming.file_has_edition(&result, label) {
+                let mut plain = facts.clone();
+                plain.edition = None;
+                result = naming.mark_movie_stem(&convention::render(template, &plain), label);
+            }
+        }
         out.push(Named {
             title: f.title.clone(),
             title_id: title_id(f),
-            result: convention::render(template, &facts_of(f, named)),
+            result,
             current,
         });
     }
@@ -568,6 +584,28 @@ mod tests {
         assert_eq!(folders[0].result, folders[0].current);
         let v = named_json(&named[1]);
         assert_eq!(v["matches"], false);
+    }
+
+    #[test]
+    fn a_shortened_manager_edition_keeps_the_verified_compound_label_in_preview() {
+        let mut movie = file("movie", "Signal", "Signal (2016).mkv", "Signal (2016).mkv");
+        movie.edition_marked = true;
+        movie.edition_label = "Unrated Extended".into();
+        movie.arr_quality = Some("Bluray-1080p".into());
+        movie.arr_edition = Some("Unrated".into());
+        assert_eq!(
+            facts_of(&movie, &BTreeSet::new()).edition.as_deref(),
+            Some("Unrated Extended")
+        );
+        let files = [movie];
+        for template in [
+            "{Title} ({Year})",
+            "{Title} ({Year}) - {Edition}",
+            "{Title} ({Year}) {edition-{Edition}}",
+        ] {
+            let named = names(NameKind::MovieFile, template, &files, &BTreeSet::new());
+            assert_eq!(named[0].result, "Signal (2016) {edition-Unrated Extended}");
+        }
     }
 
     #[test]

@@ -311,7 +311,9 @@ pub async fn name_output(
     {
         Some(t) => t.to_string(),
         // An output a manager imports carries a name of its own: the source's, with nothing added.
-        None if to_manager => "{name}".to_string(),
+        None if to_manager || (s.kind == Kind::Movie && !s.editions.is_empty()) => {
+            "{name}".to_string()
+        }
         None => return Ok(None),
     };
     let mut quality = s.quality.map(str::to_string);
@@ -384,6 +386,9 @@ pub async fn name_output(
         s.own,
     );
     let mut naming = choose(manager, &candidates, &source, &facts, s.kind, s.title_id).await?;
+    if !facts.accepts_filename(&naming.name) {
+        return Err("No output filename preserved the selected movie edition".into());
+    }
     naming.template = template;
     // The languages the import names: the manager's of the name, else the source's as it holds
     // them.
@@ -1420,6 +1425,19 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
             .unwrap_or_else(|| file_for(name.as_deref(), &output));
     if Path::new(&file).file_name().and_then(|n| n.to_str()) != Some(file.as_str()) {
         return fail(deps, run, &p.hb, IMPORT, "Invalid output filename").await;
+    }
+    if naming
+        .as_ref()
+        .is_some_and(|n| !n.facts.accepts_filename(&file))
+    {
+        return fail(
+            deps,
+            run,
+            &p.hb,
+            IMPORT,
+            "The final filename lost the approved movie edition. Review a new plan.",
+        )
+        .await;
     }
     let target = output.with_file_name(&file);
     let recovery = target.with_file_name(".singularr-recovery");
