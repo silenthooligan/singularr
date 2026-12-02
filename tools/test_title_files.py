@@ -12,6 +12,59 @@ from playwright.sync_api import expect, sync_playwright
 from test_management_paths import QuietFiles
 
 
+def check_file_alignment(table):
+    # Measure the text, including a sorted header whose arrow sits beside the label.
+    # A centered flex wrapper alone does not guarantee that a wrapped line is centered.
+    offsets = table.evaluate("""table => {
+        const bounds = el => el.getBoundingClientRect();
+        const middle = box => (box.left + box.right) / 2;
+        const textBox = node => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return bounds(range);
+        };
+        const errors = [];
+        const check = (cell, box, label) => {
+            const delta = Math.abs(middle(bounds(cell)) - middle(box));
+            if (delta > 1.5) errors.push([label, Math.round(delta)]);
+        };
+        for (const th of table.querySelectorAll('th')) {
+            if (!th.offsetWidth || !th.textContent.trim()) continue;
+            check(th, textBox((th.querySelector('button') || th).firstChild), th.textContent);
+        }
+        for (const row of table.tBodies[0].rows) {
+            for (const cell of row.cells) {
+                const key = cell.dataset.k;
+                if (key === 'filename') {
+                    const file = cell.querySelector('code');
+                    const left = bounds(file).left;
+                    if (Math.abs(textBox(file.firstChild).left - left) > 1.5) errors.push([key, 'indent']);
+                    continue;
+                }
+                for (const line of cell.querySelectorAll('b, small, .mq-mobile-label')) {
+                    if (line.offsetWidth) check(cell, textBox(line), key);
+                }
+                for (const node of cell.childNodes) {
+                    if (node.nodeType === Node.TEXT_NODE && node.textContent.trim()) check(cell, textBox(node), key);
+                }
+                const button = cell.querySelector('button');
+                if (button) check(cell, bounds(button), key);
+                const lines = new Map();
+                for (const chip of cell.querySelectorAll('.mq-copy-formats > span')) {
+                    const box = bounds(chip);
+                    const top = Math.round(box.top);
+                    const group = lines.get(top) || {left: box.left, right: box.right};
+                    group.right = box.right;
+                    lines.set(top, group);
+                }
+                for (const line of lines.values()) check(cell, line, 'format tags');
+            }
+        }
+        return errors;
+    }""")
+    assert not offsets, offsets
+
+
 def check(browser, base, width):
     page = browser.new_page(viewport={"width": width, "height": 900})
     page.add_init_script("""localStorage.setItem('mq:files:show-names', 'false');
@@ -114,6 +167,7 @@ def check(browser, base, width):
     else:
         page.get_by_label("Sort files").select_option("size:desc")
         expect(files.first.get_by_role("cell", name="Audio AC3 5.1 English")).to_be_visible()
+    check_file_alignment(page.get_by_role("table", name="Movie files"))
     expect(files.first).to_contain_text("Extended")
     expect(files.first).to_contain_text("AC3 5.1")
     expect(files.first).to_contain_text("Can be upgraded")
@@ -148,12 +202,16 @@ def check(browser, base, width):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     long_name = "Last Crossing (2026) {imdb-tt1234567} {edition-Theatrical} [WEBDL-1080p][AAC 5.1][x265]-Example.mkv"
     record["library"]["editions"][0]["files"][0]["fileName"] = long_name
+    record["library"]["editions"][0]["files"][0]["formats"] = ["5.1 Surround", "Bluray", "QxR", "x265 (HD)"]
+    second_edition = record["library"]["editions"].pop()
     record["dates"] = {"release": "2026-10-16", "digital": "2026-12-01"}
     record["studios"] = [{"name":"Studio West"}]
     page.reload()
     filename = page.locator(".mq-copy-filename").filter(has_text=long_name)
     expect(filename).to_be_visible()
     expect(studios.get_by_role("button")).to_have_count(0)
+    check_file_alignment(page.get_by_role("table", name="Movie files"))
+    record["library"]["editions"].append(second_edition)
     assert filename.text_content() == long_name
     assert filename.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1")
     if width == 2011:

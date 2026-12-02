@@ -544,7 +544,7 @@
           column('formats', 'Formats', f => f.formats?.length ? html`<span class="mq-copy-formats">${f.formats.map(name => html`<span>${name}</span>`)}</span>` : '—',
             f => f.formats?.join(', ') || '', { cls: 'mq-formats-col' }),
           column('target', 'Quality target', f => twoLines(qualityTarget(f) || (f.score == null ? 'Unscored' : 'Unknown'), points(f.score)), f => f.score, { cls: 'mq-target-col' }),
-          { key: 'actions', label: '', sort: false, always: true, cls: 'mq-detail-col', render: f => html`<button type="button" class="mq-file-details-btn" data-file-open aria-label="File details for ${f.fileName || f.edition}">Details</button>` },
+          { key: 'actions', label: '', sort: false, always: true, cls: 'mq-detail-col', render: f => html`<button type="button" class="mq-file-details-btn" data-file-open aria-label="File details for ${f.fileName || f.edition}">Details${icon('right')}</button>` },
         ],
       });
       $('table', table).setAttribute('aria-label', 'Movie files');

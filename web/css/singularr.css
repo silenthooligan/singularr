@@ -1030,25 +1030,37 @@
   .mq-copy-total, .mq-copy-context { color: var(--text-2); font-size: var(--fs-sm); }
   .mq-copy-table { container-type: inline-size; }
   .mq-copy-table .mq-table { table-layout: fixed; font-size: var(--fs-sm); line-height: 1.3; }
-  .mq-copy-table .mq-table thead th { height: 26px; padding: 3px 8px; }
-  .mq-copy-table .mq-table td { height: auto; padding: 3px 7px; max-inline-size: none; white-space: normal; overflow-wrap: anywhere; }
-  .mq-copy-table .mq-copy-video { width: 8.1rem; }
-  .mq-copy-table .mq-copy-audio { width: 5.6rem; }
+  .mq-copy-table .mq-table thead th {
+    height: 28px; padding: 3px 8px; text-align: center;
+    background: color-mix(in srgb, var(--head) 65%, var(--panel));
+  }
+  .mq-copy-table .mq-th-sort { position: relative; justify-content: center; padding-inline: 14px; }
+  .mq-copy-table .mq-th-sort .mq-icon { position: absolute; inset-inline-end: 0; }
+  .mq-copy-table .mq-table td {
+    height: auto; padding: 4px 8px; max-inline-size: none; vertical-align: middle;
+    text-align: center; white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
+  }
+  .mq-copy-table .mq-table td[data-k="filename"] { text-align: start; padding-inline-start: 10px; }
+  .mq-copy-table .mq-copy-video { width: 8.3rem; }
+  .mq-copy-table .mq-copy-audio { width: 6rem; }
   .mq-copy-table .mq-copy-size { width: 4.8rem; }
-  .mq-copy-table .mq-formats-col { width: 17%; }
-  .mq-copy-table .mq-target-col { width: 7.6rem; }
-  .mq-copy-table .mq-detail-col { width: 4rem; text-align: end; }
+  .mq-copy-table .mq-formats-col { width: 15%; }
+  .mq-copy-table .mq-target-col { width: 8.2rem; }
+  .mq-copy-table .mq-detail-col { width: 5rem; }
   .mq-copy-table td[data-k="size"] { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .mq-copy-filename { display: block; color: var(--text); font-size: var(--fs-sm); line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
   .mq-copy-context { display: block; margin-block-start: 2px; }
   .mq-copy-context:empty { display: none; }
-  .mq-file-details-btn { padding: 2px; min-height: 24px; white-space: nowrap; color: var(--accent-2); font-size: var(--fs-sm); text-decoration: underline; text-underline-offset: 2px; }
+  .mq-file-details-btn { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-height: 24px; padding: 2px 3px; border-radius: var(--r-sm); white-space: nowrap; color: var(--accent-2); font-size: var(--fs-sm); }
+  .mq-file-details-btn:hover { background: var(--select); }
+  .mq-file-details-btn .mq-icon { inline-size: 12px; block-size: 12px; }
   .mq-file-details-btn:focus-visible, [data-retry-files]:focus-visible, .mq-episode-inventory summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .mq-copy-value { display: grid; min-inline-size: 0; gap: 1px; }
   .mq-copy-value b { font-weight: 550; }
   .mq-copy-value small { color: var(--text-2); font-size: var(--fs-sm); }
-  .mq-copy-formats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; }
-  .mq-copy-formats > span { border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: var(--fs-xs); line-height: 1.5; }
+  .mq-copy-table .mq-copy-value small, .mq-copy-context { font-size: var(--fs-xs); }
+  .mq-copy-formats { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 3px 4px; }
+  .mq-copy-formats > span { max-inline-size: 100%; border-radius: 4px; padding: 1px 5px; background: var(--head); color: var(--text); font-size: var(--fs-xs); line-height: 1.35; }
   .mq-copy-missing { display: flex; align-items: baseline; flex-wrap: wrap; gap: .75rem; padding: .65rem .75rem; }
   .mq-copy-details .mq-kv { grid-template-columns: minmax(6rem, 1fr) minmax(0, 2fr); }
   .mq-copy-details dd { overflow-wrap: anywhere; }
@@ -1139,20 +1151,17 @@
     .mq-copy-sort { display: flex; }
     .mq-copy-table .mq-table, .mq-copy-table .mq-table tbody { display: block; }
     .mq-copy-table .mq-table thead { display: none; }
-    .mq-copy-table .mq-table tbody tr { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) auto; gap: 5px 8px; padding: 7px 8px; align-items: start; }
+    .mq-copy-table .mq-table tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 8px; padding: 8px 10px; align-items: start; }
     .mq-copy-table .mq-table tbody tr + tr { border-block-start: 1px solid var(--line); }
-    .mq-copy-table .mq-table td { display: block; width: auto; min-inline-size: 0; padding: 0; border: 0; text-align: start; }
-    .mq-copy-table .mq-table td[data-k="filename"] { grid-area: 1 / 1 / 2 / -1; }
+    .mq-copy-table .mq-table td { display: block; width: auto; min-inline-size: 0; padding: 0; border: 0; }
+    .mq-copy-table .mq-table td[data-k="filename"] { grid-area: 1 / 1 / 2 / -1; padding: 0 0 5px; border-block-end: 1px solid var(--line); }
     .mq-copy-table td[data-k="picture"] { grid-area: 2 / 1; }
     .mq-copy-table td[data-k="audio"] { grid-area: 2 / 2; }
     .mq-copy-table td[data-k="size"] { grid-area: 2 / 3; }
     .mq-copy-table td[data-k="formats"] { grid-area: 3 / 1 / 4 / -1; }
     .mq-copy-table td[data-k="target"] { grid-area: 4 / 1 / 5 / 3; align-self: center; }
-    .mq-copy-table .mq-table td[data-k="actions"] { grid-area: 4 / 3; text-align: end; }
-    .mq-copy-table .mq-mobile-label { display: block; color: var(--text-2); font-size: var(--fs-xs); }
-    .mq-copy-table td:is([data-k="formats"], [data-k="target"]) .mq-mobile-label { display: inline; margin-inline-end: 5px; }
-    .mq-copy-table td[data-k="formats"] .mq-copy-formats { display: inline-flex; }
-    .mq-copy-table td[data-k="target"] .mq-copy-value { display: inline-flex; flex-wrap: wrap; gap: 0 .5rem; }
+    .mq-copy-table .mq-table td[data-k="actions"] { grid-area: 4 / 3; align-self: center; }
+    .mq-copy-table .mq-mobile-label { display: block; margin-block-end: 2px; color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; }
   }
   @media (pointer: coarse) { .mq-file-details-btn, .mq-companion-list .mq-btn, [data-retry-files] { min-block-size: 36px; } }
   @media (max-width: 700px) {
