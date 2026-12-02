@@ -536,7 +536,7 @@
         },
         columns: [
           column('filename', 'File name', f => html`<code class="mq-copy-filename">${f.fileName ? filenameText(f.fileName) : 'Filename unavailable'}</code>
-            ${copies.length > 1 || !f.fileName ? html`<small class="mq-copy-context">${[f.edition, f.isDefault && severalEditions ? 'Default' : '', uniqueLibraries ? f.library : '', f.group].filter(Boolean).join(' · ')}</small>` : ''}`,
+            ${copies.length > 1 || !f.fileName || (f.edition && f.editionKey !== 'theatrical') ? html`<small class="mq-copy-context">${[f.edition, f.isDefault && severalEditions ? 'Default' : '', uniqueLibraries ? f.library : '', f.group].filter(Boolean).join(' · ')}</small>` : ''}`,
             f => f.fileName, { m: 'main', always: true }),
           column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0, { cls: 'mq-copy-video' }),
           column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f), { cls: 'mq-copy-audio' }),

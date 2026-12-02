@@ -585,14 +585,33 @@ fn read_edition(c: &Ctx, o: &mut Out, i: usize) -> usize {
             o.edition(c, i, 1, "Criterion");
             1
         }
-        "anniversary" => {
+        "anniversary" | "anniv" => {
             let from = if i > 0 && o.kind[i - 1] == UNREAD && ORDINAL.is_match(c.lower(i - 1)) {
                 i - 1
+            } else if i >= 2
+                && matches!(c.lower(i - 1), "year" | "years")
+                && c.lower(i - 2).parse::<u8>().is_ok_and(|n| n > 0)
+                && o.kind[i - 2..i].iter().all(|&kind| kind == UNREAD)
+            {
+                i - 2
             } else {
                 i
             };
             let k = i - from + with_close(n1);
             o.edition(c, from, k, "Anniversary");
+            if from < i {
+                let ordinal = c.lower(from);
+                let n = ordinal.trim_end_matches(|ch: char| ch.is_ascii_alphabetic());
+                let suffix = match n.parse::<usize>().unwrap_or_default() {
+                    x if (11..=13).contains(&(x % 100)) => "th",
+                    x if x % 10 == 1 => "st",
+                    x if x % 10 == 2 => "nd",
+                    x if x % 10 == 3 => "rd",
+                    _ => "th",
+                };
+                let label = format!("{n}{suffix} Anniversary");
+                o.edition(c, from, k, &label);
+            }
             k - (i - from)
         }
         "rm4k" => {

@@ -572,6 +572,7 @@ pub struct CopyRow {
     /// The title's original language.
     pub original_language: Option<String>,
     pub assessed_with: String,
+    pub edition_tag: Option<String>,
     pub first_seen_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub edition_key: String,
@@ -697,7 +698,7 @@ const COPY_SELECT: &str =
         c.size_bytes, c.date_added, c.arr_quality, c.arr_group, c.arr_edition,
         c.arr_custom_formats, c.arr_score, c.languages, c.media_info, c.parsed, c.verdict,
         c.mq_quality, c.mq_group, c.mq_edition, c.mq_score, c.diff_quality, c.diff_group,
-        c.diff_edition, c.diff_score, c.protections, c.assessed_with, c.first_seen_at, c.updated_at,
+        c.diff_edition, c.diff_score, c.protections, c.assessed_with, c.edition_tag, c.first_seen_at, c.updated_at,
         c.held, c.arr_only_formats, c.mq_only_traits, c.arr_proper, c.arr_repack,
         t.original_language, c.edition_key, c.edition_label, c.edition_marked, c.edition_rank
      FROM copies c JOIN titles t ON t.id = c.title_id";
@@ -1321,6 +1322,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
              diff_edition = EXCLUDED.diff_edition, diff_score = EXCLUDED.diff_score,
              protections = EXCLUDED.protections, assessed_with = EXCLUDED.assessed_with,
              facts_hash = EXCLUDED.facts_hash, held = EXCLUDED.held,
+             edition_tag = NULL, edition_probe_path = NULL, edition_probe_mtime = NULL,
              arr_only_formats = EXCLUDED.arr_only_formats,
              mq_only_traits = EXCLUDED.mq_only_traits, arr_proper = EXCLUDED.arr_proper,
              arr_repack = EXCLUDED.arr_repack, edition_key = EXCLUDED.edition_key,

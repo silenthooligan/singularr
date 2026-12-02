@@ -179,8 +179,12 @@ pub fn search_ask(title_id: i64, season: Option<i32>, episodes: &[i32]) -> Value
 }
 
 /// What an import asks: the download.
-pub fn import_ask(hash: &str) -> Value {
-    json!({"download": hash.to_ascii_uppercase()})
+pub fn import_ask(hash: &str, selection: Option<&str>) -> Value {
+    let mut ask = json!({"download": hash.to_ascii_uppercase()});
+    if let Some(token) = selection {
+        ask["selection"] = json!(token);
+    }
+    ask
 }
 
 /// What a search of the wanted list asks: its items as given.
@@ -326,7 +330,7 @@ pub fn search(
 }
 
 /// One file of an import as its request keeps it.
-fn file_json(f: &ImportFile) -> Value {
+pub(super) fn file_json(f: &ImportFile) -> Value {
     json!({
         "path": f.path,
         "size": f.size,
@@ -405,7 +409,7 @@ pub fn import(
         kind: KIND.to_string(),
         action: IMPORT.to_string(),
         key: String::new(),
-        ask: Some(import_ask(download.hash)),
+        ask: Some(import_ask(download.hash, None)),
         open_key: Some(format!(
             "import:{manager}:{}",
             download.hash.to_ascii_uppercase()

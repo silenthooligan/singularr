@@ -1016,6 +1016,16 @@ async fn title_record(
     }
     let catalog_id = catalog_title(pool, kind, tmdb, r.tvdb).await?;
     if let Some(id) = catalog_id {
+        if kind == TitleKind::Movie {
+            crate::catalog::edition_tags::refresh(
+                pool,
+                id,
+                &state.config.movie_folders.roots,
+                &state.policy,
+                &state.config.editions_path,
+            )
+            .await?;
+        }
         let detail = catalog::title(pool, &state.lane_slots(), id).await?;
         let libs = Libraries::load(pool).await?;
         let server = catalog_store::title_server(pool, id).await?;

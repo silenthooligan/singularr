@@ -88,6 +88,12 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of("post", "/search", ACQUIRE, Does::Act(&["search"])),
     gate_of(
+        "get",
+        "/activity/queue/{id}/import-options",
+        ACQUIRE,
+        Does::Read,
+    ),
+    gate_of(
         "post",
         "/activity/queue/{id}/import",
         ACQUIRE,

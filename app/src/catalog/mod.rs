@@ -8,6 +8,8 @@ pub mod configuration;
 pub mod defined;
 
 #[cfg(feature = "ssr")]
+pub mod edition_tags;
+#[cfg(feature = "ssr")]
 pub mod ingest;
 #[cfg(feature = "ssr")]
 pub mod scan;

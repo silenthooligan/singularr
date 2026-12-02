@@ -40,9 +40,40 @@
     if (!answers.every(a => MQ.managerReceipt(a.data))) return unclear;
     return answers.length === 1 ? answers[0] : { ok:true, data:{ acts:answers.map(a => a.data) } };
   }
+  function chooseMovieFile(options) {
+    return new Promise(resolve => {
+      const only = options.length === 1 && !options[0].unavailableReason;
+      const dialog = MQ.dialog({
+        title: 'Choose a movie file to import',
+        body: html`<fieldset class="mq-import-choices"><legend>File and edition</legend>${options.map((o, i) => html`
+          <label><input type="radio" name="movie-import-file" value="${i}" ${raw(o.unavailableReason ? 'disabled' : only ? 'checked' : '')}>
+            <span><b>${o.edition}</b><small>${o.fileName}</small>
+            <small>${[o.sizeBytes ? fmt.size(o.sizeBytes) : '', o.unavailableReason || (o.replaces ? 'Replaces ' + o.replaces + ' in this manager' : 'First file in this manager')].filter(Boolean).join(' · ')}</small></span></label>`)}</fieldset>`,
+        foot: html`<button class="mq-btn" data-close>Cancel</button><button class="mq-btn mq-btn--primary" data-import-file ${raw(only ? '' : 'disabled')}>Import selected file</button>`,
+        onClose: () => resolve(null),
+      });
+      const go = dialog.el.querySelector('[data-import-file]');
+      dialog.el.addEventListener('change', () => { go.disabled = !dialog.el.querySelector('input:checked'); });
+      go.onclick = () => {
+        const picked = options[Number(dialog.el.querySelector('input:checked').value)];
+        if (picked && !picked.unavailableReason) { resolve(picked.selection); dialog.close(); }
+      };
+    });
+  }
+
   async function importAnyway(q, d) {
-    if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;
-    const r = await rested(await MQ.send('POST', `/activity/queue/${encodeURIComponent(q.id)}/import`), d?.el);
+    const base = `/activity/queue/${encodeURIComponent(q.id)}/import`;
+    let url = base;
+    if (kindOf(q) === 'movie') {
+      const result = await MQ.send('GET', base + '-options');
+      if (!result.ok || !Array.isArray(result.data) || !result.data.length) {
+        MQ.toast(result.data?.detail || 'No movie files available to import.', 'warn'); return;
+      }
+      const token = await chooseMovieFile(result.data);
+      if (!token) return;
+      url += '?selection=' + encodeURIComponent(token);
+    } else if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;
+    const r = await rested(await MQ.send('POST', url), d?.el);
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't import", 'bad'); return; }
     MQ.toast(`${r.data?.state === 'confirmed' ? 'Imported by' : 'Import requested from'} ${q.manager || 'the manager'}`, 'ok');
     d?.close(); reread();

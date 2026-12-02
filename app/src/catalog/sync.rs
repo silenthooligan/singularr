@@ -794,7 +794,11 @@ pub async fn reassess(
                         tags: &tags,
                         original_language: row.original_language.as_deref(),
                     };
-                    let a = assessor.assess(&row.file_facts(), &title);
+                    let a = assessor.assess_with_tag(
+                        &row.file_facts(),
+                        &title,
+                        row.edition_tag.as_deref(),
+                    );
                     (row, a)
                 })
                 .collect()
