@@ -229,7 +229,12 @@ impl EditionList {
         if t.starts_with(OTHER) {
             return Some(t.to_string());
         }
-        self.lookup(t).map(|e| e.key.clone())
+        self.lookup(t).map(|e| e.key.clone()).or_else(|| {
+            let names = release::editions_from_text(t);
+            self.pick(names.into_iter().map(|s| (s, None)).collect())
+                .filter(|read| normalize(&read.label) == normalize(t))
+                .map(|read| read.key)
+        })
     }
 
     /// Pick the edition from names found in order, each with the text that named it: the one

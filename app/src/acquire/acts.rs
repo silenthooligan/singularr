@@ -429,6 +429,58 @@ pub fn import(
     }
 }
 
+/// The manager and the catalog must agree on the existing file before an edition can replace it.
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub(super) struct MovieHolding {
+    engine_file_id: i64,
+    relative_path: String,
+    size_bytes: i64,
+    pub key: String,
+    pub label: String,
+    pub marked: bool,
+}
+
+pub(super) async fn movie_holdings(
+    pool: &sqlx::PgPool,
+    engine: &dyn LibraryEngine,
+    manager: &str,
+    title: i64,
+) -> Result<Vec<MovieHolding>, String> {
+    let held: Vec<MovieHolding> = sqlx::query_as("SELECT engine_file_id,relative_path,size_bytes,edition_key AS key,edition_label AS label,edition_marked AS marked FROM copies WHERE engine=$1 AND engine_title_id=$2 ORDER BY engine_file_id")
+        .bind(manager).bind(title).fetch_all(pool).await.map_err(|_|"Could not verify the library edition.".to_string())?;
+    let current = engine
+        .title_files(title)
+        .await
+        .map_err(|_| "Could not verify the manager's current file.".to_string())?;
+    if held.len() != current.len()
+        || !current.iter().all(|f| {
+            held.iter().any(|c| {
+                c.engine_file_id == f.engine_file_id
+                    && c.relative_path == f.relative_path
+                    && c.size_bytes == f.size_bytes
+            })
+        })
+    {
+        return Err(
+            "The manager's files changed. Refresh the library and review the import again.".into(),
+        );
+    }
+    Ok(held)
+}
+
+pub(super) fn movie_file_selection(
+    manager: &str,
+    download: &str,
+    file: &ImportFile,
+    held: &[MovieHolding],
+) -> String {
+    crate::core::outbox::request_hash(
+        manager,
+        IMPORT,
+        &json!({"download":download, "file":file_json(file),"held":held}),
+    )
+}
+
 /// Immutable native and catalog identity for an import attached to a viewer's exact intent.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct EpisodeTarget {
@@ -1010,6 +1062,41 @@ impl Deliver for ManagerActs {
         let Some(engine) = self.engines.arr(&act.integration) else {
             return no("Not configured", UNAVAILABLE);
         };
+        if let Some(token) = act.request.get("movie_selection").and_then(Value::as_str) {
+            let Some(file) = act.request["files"]
+                .as_array()
+                .filter(|f| f.len() == 1)
+                .and_then(|f| file_of(&f[0]))
+            else {
+                return no("Invalid stored movie file selection", BROKEN);
+            };
+            let (Some(title), Some(download)) = (file.title_id, file.download_id.as_deref()) else {
+                return no("Missing movie or download identity", BROKEN);
+            };
+            let held =
+                match movie_holdings(&self.pool, engine.as_ref(), &act.integration, title).await {
+                    Ok(held) => held,
+                    Err(reason) => return no(&reason, NOT_OFFERED),
+                };
+            let offer = match engine.import_offer(download).await {
+                Ok(o) => super::service::files_to_import(
+                    crate::catalog::model::TitleKind::Movie,
+                    download,
+                    o,
+                ),
+                Err(_) => return no("Could not recheck the movie file offer", UNAVAILABLE),
+            };
+            if !offer.iter().any(|f| {
+                f.download_id.as_deref() == Some(download)
+                    && file_json(f) == file_json(&file)
+                    && movie_file_selection(&act.integration, download, f, &held) == token
+            }) {
+                return no(
+                    "The selected file or held edition changed. Review the movie import again.",
+                    NOT_OFFERED,
+                );
+            }
+        }
         let permit = match episode_target(act) {
             Err(_) => return no("Invalid stored episode selection", BROKEN),
             Ok(None) => None,

@@ -472,7 +472,11 @@ impl<'a> Asker<'a> {
             .ok_or_else(|| {
                 NotFound(format!("No quality profile in force for {}.", t.card.title))
             })?;
+        let editions = crate::policy::load_editions(&self.config.editions_path)
+            .map_err(|e| BadRequest(e.to_string()))?
+            .0;
         let judge = Judge {
+            editions: &editions.list,
             policy,
             lane,
             tags: &t.tags,
@@ -710,29 +714,49 @@ impl<'a> Asker<'a> {
             let editions = crate::policy::load_editions(&self.config.editions_path)
                 .map_err(|e| BadRequest(e.to_string()))?
                 .0;
+            let mut holdings = std::collections::BTreeMap::new();
             for file in &files {
-                let held: Vec<(i64, String, String, bool)> = sqlx::query_as(
-                    "SELECT id,edition_key,edition_label,edition_marked FROM copies
-                     WHERE engine=$1 AND engine_title_id=$2 ORDER BY id",
-                )
-                .bind(&owner)
-                .bind(file.title_id)
-                .fetch_all(self.pool)
-                .await?;
+                let title = file
+                    .title_id
+                    .ok_or_else(|| NotOffered("The manager did not identify this movie.".into()))?;
+                if let std::collections::btree_map::Entry::Vacant(entry) = holdings.entry(title) {
+                    let rows = acts::movie_holdings(self.pool, engine.as_ref(), &owner, title)
+                        .await
+                        .map_err(NotOffered)?;
+                    entry.insert(rows);
+                }
+                let held = &holdings[&title];
                 let name = file_name(&file.path);
                 let edition = editions
                     .list
                     .read_release(&singularr_core::release::parse(&name));
-                let blocked = held.iter().find(|(_, key, _, _)| key != &edition.key);
-                let selection = crate::core::outbox::request_hash(
-                    &owner,
-                    acts::IMPORT,
-                    &serde_json::json!({"download":d.hash, "file":acts::file_json(file),"held":held,"edition":edition.key}),
-                );
-                options.push(MovieImportOption {selection, file_name:name, size_bytes:file.size,
-                    edition: if edition.marked {edition.label} else {"Unspecified".into()},
-                    replaces:held.first().map(|(_,_,label,marked)| if *marked {label.clone()} else {"Unspecified edition".into()}),
-                    unavailable_reason:blocked.map(|(_,_,label,_)|format!("{name} tracks another edition ({label}). Importing here could replace it.",name=self.name(&owner))) });
+                let blocked = held.iter().find(|h| h.key != edition.key);
+                let selection = acts::movie_file_selection(&owner, written, file, held);
+                let unavailable_reason = blocked.map(|h| {
+                    format!(
+                        "{} tracks another edition ({}). This import could replace it.",
+                        self.name(&owner),
+                        h.label
+                    )
+                });
+                options.push(MovieImportOption {
+                    selection,
+                    file_name: name,
+                    size_bytes: file.size,
+                    edition: if edition.marked {
+                        edition.label
+                    } else {
+                        "Unspecified".into()
+                    },
+                    replaces: held.first().map(|h| {
+                        if h.marked {
+                            h.label.clone()
+                        } else {
+                            "Unspecified edition".into()
+                        }
+                    }),
+                    unavailable_reason,
+                });
             }
         }
         Ok(ImportOffer {
@@ -812,6 +836,7 @@ impl<'a> Asker<'a> {
                 act.ask = Some(acts::import_ask(hash, selection));
                 if let Some(opt) = chosen {
                     act.request["edition"] = serde_json::json!(opt.edition);
+                    act.request["movie_selection"] = serde_json::json!(opt.selection);
                 }
                 act
             },

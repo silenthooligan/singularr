@@ -233,7 +233,7 @@ pub async fn lead_copies(
                 c.id AS copy_id, c.title_id, c.library_id AS library, c.lane,
                 COALESCE(c.verdict ->> 'quality', c.arr_quality) AS quality,
                 COALESCE(c.held ->> 'group', c.arr_group) AS \"group\",
-                COALESCE(c.held -> 'editions' ->> 0, NULLIF(c.arr_edition, '')) AS edition,
+                CASE WHEN c.edition_marked THEN c.edition_label END AS edition,
                 c.mq_score AS score, c.size_bytes, c.date_added, c.protections
          FROM copies c
          WHERE c.title_id = ANY($1)
