@@ -108,7 +108,7 @@
   const availableChoices = (providers, rows) => providers.map(p=>({...p,added:rows.some(r=>r.endpoint===p.endpoint)}));
   async function add(refresh) {
     const [feeds, accounts] = await Promise.all(['/indexers',accountsPath].map(path=>MQ.send('GET',path,undefined,undefined,{cache:'no-store'})));
-    const choices = accounts.ok && feeds.ok ? availableChoices(accounts.data,feeds.data) : [];
+    const choices = Array.isArray(accounts.data) && Array.isArray(feeds.data) ? availableChoices(accounts.data,feeds.data) : [];
     edit(null, refresh, null, choices);
   }
 

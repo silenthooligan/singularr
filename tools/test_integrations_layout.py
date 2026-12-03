@@ -17,8 +17,26 @@ def check(browser, base, width):
     calls, errors = [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
     feeds = []
+    provider = dict(route="private", adapter="torrenting", origin="https://tracker.example",
+                    endpoint="http://worker.example/providers/private", revision=0,
+                    authentication="sessionCookie", credentialSet=False, inherited=False, freeleechOnly=False)
     def route_api(route):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if key == "indexer-accounts":
+            return route.fulfill(json=[provider])
+        if key in ("indexer-accounts/private", "indexer-accounts/private/test"):
+            write = route.request.post_data_json
+            assert write["revision"] == provider["revision"]
+            if write.get("cookie") == "session=expired":
+                return route.fulfill(status=422, json={"detail":"Tracker session expired"})
+            if key.endswith("/test"):
+                assert write.get("cookie") == "session=fixture" or provider["credentialSet"]
+            else:
+                if "cookie" in write:
+                    assert write["cookie"] == "session=fixture"
+                provider.update(revision=provider["revision"]+1, credentialSet=not write.get("clearCookie",False),
+                                freeleechOnly=write["freeleechOnly"])
+            return route.fulfill(json=provider)
         if key == "indexers" and route.request.method == "POST":
             write = route.request.post_data_json
             assert write["protocol"] == "torznab" and write["enabled"]
@@ -103,6 +121,31 @@ def check(browser, base, width):
     page.get_by_role("dialog").get_by_role("button",name="Remove indexer").press("Enter")
     expect(main.get_by_text("No direct indexers", exact=True)).to_be_visible()
     capture("indexers")
+    main.get_by_role("button", name="Add indexer", exact=True).press("Enter")
+    editor = page.get_by_role("dialog", name="Add direct indexer")
+    editor.get_by_label("Provider", exact=True).select_option("private")
+    editor.get_by_label("Name", exact=True).fill("Torrenting")
+    expect(editor.get_by_label("API key", exact=True)).not_to_be_visible()
+    editor.get_by_role("button", name="Save indexer").press("Enter")
+    account = page.get_by_role("dialog", name="Tracker account · Torrenting")
+    cookie = account.get_by_label("Session cookie", exact=True)
+    expect(cookie).to_have_attribute("type", "password")
+    cookie.fill("session=expired")
+    account.get_by_role("button", name="Test login").press("Enter")
+    expect(account).to_contain_text("Tracker session expired")
+    cookie.fill("session=fixture")
+    account.get_by_role("button", name="Test login").press("Enter")
+    expect(account).to_contain_text("Torrenting confirmed your login")
+    account.get_by_label("Search freeleech releases only").check()
+    account.get_by_role("button", name="Save account").press("Enter")
+    main.get_by_role("button", name="Edit Torrenting").press("Enter")
+    expect(cookie).to_have_value("")
+    expect(account.get_by_label("Search freeleech releases only")).to_be_checked()
+    account.get_by_label("Remove saved session").check()
+    expect(account.get_by_role("button", name="Test login")).to_be_disabled()
+    account.get_by_role("button", name="Save account").press("Enter")
+    expect(account).not_to_be_visible()
+    assert not provider["credentialSet"]
     page.go_back()
     expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
     page.goto(base + f"/settings#tab=integrations&role=downloads&open={ident}")
