@@ -389,6 +389,7 @@ impl EngineSet {
                     endpoint(INDEXERS),
                     endpoint(PROFILES),
                     endpoint(STATUS),
+                    endpoint(singularr_connector_prowlarr::SEARCH),
                 )));
             }
         }

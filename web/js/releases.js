@@ -189,5 +189,95 @@
     MQ.toast(`${finished ? 'Searched by' : 'Search accepted by'} ${nameOf(r.data?.manager)}`, 'ok');
     return true;
   }
-  MQ.releases = { open, button, search };
+
+  function nativeLibraries(t) {
+    return MQ.live ? (MQ.workspace?.libraries || []).filter(l => l.kind === t.kind && Number.isSafeInteger(l.nativeSearchRevision)) : [];
+  }
+
+  function openNative(t, scope = {}) {
+    const libraries = nativeLibraries(t);
+    const show = t.kind === 'show';
+    const seasons = t.seasons || [];
+    const drawer = MQ.drawer({ title: 'Native interactive search', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
+    const body = $('.mq-drawer-body', drawer.el);
+    body.innerHTML = String(html`<form class="mq-native-search">
+      <label>Library<select name="library" class="mq-select">${libraries.map(l => html`<option value="${l.id}">${l.name}</option>`)}</select></label>
+      ${show ? html`<label>Season<select class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></label>
+      <label>Episode<select name="episode" class="mq-select"></select></label>` : html`<label>Edition (optional)<input class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></label>`}
+      <button class="mq-btn mq-btn--primary" type="submit">${icon('search')}Search indexers</button>
+      </form><div data-native-results aria-live="polite"></div>`);
+    const form = $('form', body), out = $('[data-native-results]', body);
+    const submit = $('button[type=submit]', form);
+    let version = 0, seasonVersion = 0;
+    async function episodes(selected) {
+      ++version;
+      const token = ++seasonVersion;
+      const number = Number(form.elements.season.value);
+      const season = seasons.find(s => s.number === number);
+      const control = form.elements.episode;
+      control.replaceChildren(); submit.disabled = true;
+      if (!season) { out.textContent = 'No seasons are listed for this show.'; return; }
+      out.textContent = 'Loading episodes…';
+      let rows = season.episodes;
+      if (!rows?.length) {
+        try { rows = (await MQ.season(t.id, number))?.episodes; } catch { rows = null; }
+      }
+      if (!drawer.el.isConnected || token !== seasonVersion) return;
+      for (const e of rows || []) if (e.number > 0 && !e.placeholder) {
+        control.add(new Option(`${fmt.ep(number, e.number)}${e.title ? ' · ' + e.title : ''}`, e.number));
+      }
+      if (selected != null) control.value = selected;
+      submit.disabled = !control.value;
+      out.textContent = submit.disabled ? 'Episode information is unavailable for this season.' : '';
+    }
+    if (show) {
+      form.elements.season.value = scope.season ?? seasons.find(s => s.number > 0)?.number ?? seasons[0]?.number ?? '';
+      episodes(scope.episode);
+    }
+    form.addEventListener('input', e => {
+      if (e.target.name === 'season') { episodes(); return; }
+      ++version;
+      out.replaceChildren();
+      submit.disabled = show && !form.elements.episode.value;
+    });
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const lib = libraries.find(l => l.id === form.elements.library.value);
+      if (!lib) return;
+      const params = new URLSearchParams({ library: lib.id, revision: lib.nativeSearchRevision });
+      if (show) { params.set('season', form.elements.season.value); params.set('episode', form.elements.episode.value); }
+      else if (form.elements.edition.value.trim()) params.set('edition', form.elements.edition.value.trim());
+      const token = ++version;
+      submit.disabled = true; out.textContent = 'Searching indexers…';
+      try {
+        const data = await MQ.fetchJson(`/titles/${encodeURIComponent(t.id)}/native-releases?${params}`, { timeout: 90000, tries: 1 });
+        if (!drawer.el.isConnected || token !== version) return;
+        const { sources, offers } = data.results;
+        const answered = sources.filter(s => s.status === 'Answered');
+        const omitted = sources.reduce((n, s) => n + s.omitted, 0);
+        out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}</span></div>
+          ${sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
+          <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
+          : html`<p>Connect an indexer in Settings to search this library.</p>`}
+          <div data-native-offers></div>`);
+        if (sources.length) MQ.table($('[data-native-offers]', out), {
+          id:'native-releases',rows:offers,pageSize:25,mobileSort:true,
+          searchPlaceholder:'Filter releases or sources',search:r=>[r.name,r.source,r.quality,r.identity,r.edition].filter(Boolean).join(' '),
+          sort:{key:'score',dir:'desc'},columns:[
+            {key:'name',label:'Release',always:true,td:'c-wrap',m:'main',render:r=>html`<div class="mq-release-name"><code>${r.name}</code><small>${[r.quality,r.edition,r.size && fmt.size(r.size)].filter(Boolean).join(' · ')}</small></div>`},
+            {key:'source',label:'Source',m:'sub'},
+            {key:'identity',label:'Match',m:'sub'},
+            {key:'score',label:'Profile score',m:'sub',value:r=>r.score,render:r=>html`<span>${r.score ?? '—'}</span><small class="mq-copy-context">${r.profileResult || ''}</small>`},
+          ],empty:{title:answered.length ? 'The responding indexers returned no releases' : 'No indexer could complete this search'},
+        });
+      } catch (error) {
+        if (drawer.el.isConnected && token === version) out.innerHTML = String(MQ.failed(error, 'indexer results'));
+      } finally {
+        if (token === version) submit.disabled = false;
+      }
+    });
+    out.addEventListener('click', e => { if (e.target.closest('[data-retry]:not([data-signin])')) form.requestSubmit(); });
+  }
+
+  MQ.releases = { open, button, search, nativeLibraries, openNative };
 })();

@@ -1,9 +1,12 @@
 //! Prowlarr's indexer inventory, sync profiles and temporary failures.
 #![forbid(unsafe_code)]
 
+mod search;
 use serde::Deserialize;
 use singularr_sdk::http::{Calls, HttpProfile, QueryEndpoint};
-use singularr_sdk::indexers::{Indexer, IndexerInventory, IndexerSource};
+use singularr_sdk::indexers::{
+    Indexer, IndexerInventory, IndexerPage, IndexerQuery, IndexerSource,
+};
 use singularr_sdk::kinds::EngineError;
 use singularr_sdk::manifest::{Group, Kind, Manifest, Maturity, SecretSpec};
 use singularr_sdk::{DateTime, Utc, async_trait};
@@ -23,6 +26,7 @@ pub const MANIFEST: Manifest = Manifest {
         "Movie and TV search capabilities",
         "Sync profiles",
         "Indexer availability",
+        "Movie and episode release search",
     ],
     env_prefixes: &["PROWLARR"],
     secret: SecretSpec {
@@ -45,10 +49,20 @@ pub const MANIFEST: Manifest = Manifest {
 
 pub const INDEXERS: &str = "/api/v1/indexer";
 pub const PROFILES: &str = "/api/v1/appprofile";
+pub const SEARCH: &str = "/api/v1/search";
 pub const STATUS: &str = "/api/v1/indexerstatus";
 
 pub fn calls() -> Calls {
-    Calls::default().get(INDEXERS).get(PROFILES).get(STATUS)
+    Calls::default()
+        .get(INDEXERS)
+        .get(PROFILES)
+        .get(STATUS)
+        .get_only(
+            SEARCH,
+            "type",
+            &["search"],
+            &["query", "indexerIds", "limit", "categories"],
+        )
 }
 
 pub struct Prowlarr {
@@ -56,6 +70,7 @@ pub struct Prowlarr {
     indexers: Arc<dyn QueryEndpoint>,
     profiles: Arc<dyn QueryEndpoint>,
     status: Arc<dyn QueryEndpoint>,
+    search: Arc<dyn QueryEndpoint>,
 }
 
 impl Prowlarr {
@@ -64,12 +79,14 @@ impl Prowlarr {
         indexers: Arc<dyn QueryEndpoint>,
         profiles: Arc<dyn QueryEndpoint>,
         status: Arc<dyn QueryEndpoint>,
+        search: Arc<dyn QueryEndpoint>,
     ) -> Self {
         Self {
             id,
             indexers,
             profiles,
             status,
+            search,
         }
     }
 }
@@ -134,6 +151,10 @@ fn eligible(flags: [Option<bool>; 4]) -> Option<bool> {
 impl IndexerSource for Prowlarr {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError> {
+        search::lookup(self.search.as_ref(), query).await
     }
 
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {

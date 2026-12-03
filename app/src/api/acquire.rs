@@ -128,7 +128,7 @@ pub(super) fn refused(e: AcquireError) -> Response {
 
 /// Why an ask is not made: the integrations are not read. `None`: it may be. Who asks is the
 /// gates' (`acquire`) and each act's (`Asker::may_act`).
-fn not_asked(state: &AppState) -> Option<Response> {
+pub(super) fn not_asked(state: &AppState) -> Option<Response> {
     if !state.config.sync.enabled {
         return Some(problem(
             StatusCode::CONFLICT,
@@ -862,6 +862,10 @@ async fn search_many(
 /// The routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/titles/{id}/native-releases",
+            get(super::native_search::releases),
+        )
         .route("/titles/{id}/releases", get(title_releases))
         .route("/titles/{id}/grab", post(title_grab))
         .route("/titles/{id}/search", post(title_search))
@@ -876,7 +880,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
+    paths(super::native_search::releases,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
     tags((name = "acquire", description = "Search, grab and import through the managers: the releases of a search with Singularr's verdict beside the manager's, and the acts, each by permission"))
 )]
 struct AcquireDoc;

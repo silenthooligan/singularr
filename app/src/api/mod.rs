@@ -29,6 +29,7 @@ mod library_configuration;
 #[cfg(feature = "ssr")]
 pub mod metadata;
 pub mod naming;
+mod native_search;
 #[cfg(feature = "ssr")]
 pub mod notifications;
 #[cfg(feature = "ssr")]

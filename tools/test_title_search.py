@@ -183,6 +183,36 @@ def check_episode_release_decisions(page):
     assert grabs == ["Single episode"]
 
 
+def check_native_search(page):
+    from urllib.parse import parse_qs
+    calls = []
+    library = {"name": "Home series", "id": "home-shows", "kind": "show",
+               "ownerDefined": True, "nativeSearchRevision": 7}
+    page.route("**/api/v1/workspace", lambda r: r.fulfill(json={"name": "Native", "server": {},
+               "user": {"name": "Tester", "role": "owner"}, "libraries": [library], "integrations": []}))
+    page.route("**/api/v1/metadata/titles/show/20", lambda r: r.fulfill(json={**SHOW, "library": None}))
+    def releases(route):
+        calls.append(parse_qs(urlparse(route.request.url).query))
+        route.fulfill(json={"profile":"HD","results":{"sources":[{"name":"Fixture","status":"Answered","returned":3,"omitted":1}],
+            "offers":[{"name": name, "source":"Fixture","identity":identity,"score":score,"profileResult":verdict}
+                      for name, identity, score, verdict in [("Single episode","Matched by release name",5,"Meets profile"),
+                                                             ("Season pack","Includes other episodes",None,None)]]}})
+    page.route("**/api/v1/titles/show-20/native-releases?*", releases)
+    page.goto("http://singularr.test/title.html?id=show-20")
+    page.get_by_role("button", name="Native interactive search", exact=True).press("Enter")
+    drawer = page.get_by_role("dialog", name="Native interactive search")
+    drawer.get_by_label("Season", exact=True).select_option("2")
+    drawer.get_by_label("Episode", exact=True).select_option("2")
+    drawer.get_by_role("button", name="Search indexers").press("Enter")
+    expect(drawer.get_by_text("Season pack", exact=True)).to_be_visible()
+    expect(drawer.get_by_text("Includes other episodes", exact=True)).to_be_visible()
+    expect(drawer.locator("summary")).to_contain_text("1 offer omitted")
+    assert calls == [{"library":["home-shows"],"revision":["7"],"season":["2"],"episode":["2"]}]
+    assert drawer.get_by_role("button", name="Grab", exact=True).count()==0
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.keyboard.press("Escape")
+
+
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
@@ -192,6 +222,7 @@ if __name__ == "__main__":
             try:
                 run(page)
                 check_episode_release_decisions(page)
+                check_native_search(page)
                 print(f"{width}px: named search actions, keyboard, manager access and bulk limits passed", flush=True)
             finally:
                 page.close()

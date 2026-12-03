@@ -33,6 +33,7 @@ fn adapter(
         Arc::new(Endpoint(rows)),
         Arc::new(Endpoint(profiles)),
         Arc::new(Endpoint(status)),
+        Arc::new(Endpoint(None)),
     )
 }
 

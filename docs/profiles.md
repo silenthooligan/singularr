@@ -6,6 +6,10 @@ This document describes how a person states what they want from a file in Singul
 
 Open **Rules → Guides** and choose **Movies** or **Shows**. Under **Custom formats**, check one or more rows, choose a score set, then select **Add selected**. The **Add to** menu lets you create reusable rules or attach the selection to an existing profile. Review the points and confirm. The selection can span table pages. Repeating the same import leaves matching rules and scores in place.
 
+For an owner-defined Native movie or show library, open a title and choose **Native interactive search**. Select the library and, for a show, one episode. An optional movie edition restricts which cuts receive a score. The results show each source’s response, the evidence for the title match and how the offer scores in the selected profile. Open the source summary to see empty responses, unavailable sources and result limits. A profile score alone does not compare an offer with a held file.
+
+Scripts can make the same read with `GET /api/v1/titles/{id}/native-releases`. Supply `library` and its `nativeSearchRevision` from `GET /api/v1/workspace` as `revision`. Include `season` and `episode` for a show, or optionally `edition` for a movie. A changed library requires a new revision. Direct download submission is still in development.
+
 **FreeLeech** and **P2P Internal** use the flags reported by the indexer. The movie format **126811** also checks the group and release name. In **Interactive search**, open a release to see its flags or filter the list by a flag name. A missing report earns no flag points. Existing library copies use the flags supplied during manager sync.
 
 To start with a guide’s complete quality ladder, select one or more rows under **Quality profiles**. Review the included format counts and confirm. The new profiles appear under **Rules → Quality profiles**. Existing manager assignments stay in place. A policy pinned to a file can be imported into the editor before making changes.

@@ -228,6 +228,12 @@ def run(image, catalog=False, ratings=False):
             docker("exec", fixture, "python", "/plex_catalog_fixture.py", "restart")
             print("Packaged Native catalog passed fresh setup, typed identity, library and detail views, restart, incomplete sync and withdrawal.")
             return
+        sql("""INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,year) VALUES
+            ('movie:tmdb:65001','movie',65001,'North Road','north road',2020),
+            ('show:tmdb:65002','show',65002,'Northern Road','northern road',2021);
+            INSERT INTO metadata_cache(key,body) VALUES
+            ('/tv/65002/season/1','{"season_number":1,"episodes":[{"episode_number":2,"id":65003,"name":"Home"}]}')""")
+        docker("exec",fixture,"python","-c","from fixture import api; from prowlarr_inventory_fixture import exercise_search; exercise_search(api)")
         assert not docker("exec", app, "ls", "-A", "/storage-fixture-movies").strip(), "Storage checks wrote to the import folder"
         docker("stop", "--time", "20", app)
         # Seed the rows a pre-0.3 deployment leaves when the owner removes its pinned

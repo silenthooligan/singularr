@@ -78,6 +78,7 @@ const ACTS: &[Area] = &[Area::Acquire, Area::Processing];
 /// Every route that is not a plain read, with its area and what it does.
 pub const GATES: &[Gate] = &[
     // Acquire: the managers' interactive search and acts.
+    gate_of("get", "/titles/{id}/native-releases", ACQUIRE, Does::Read),
     gate_of("get", "/titles/{id}/releases", ACQUIRE, Does::Read),
     gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
     gate_of(
