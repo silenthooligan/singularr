@@ -1,5 +1,15 @@
 # Use with docker-compose.yml and compose.acquisition-vpn.yml.
 services:
+  singularr:
+    environment:
+      SINGULARR_PROVIDER_FEEDS_URL: http://acquisition-vpn:8790/providers
+    volumes:
+      - type: volume
+        source: provider-control
+        target: /run/singularr-provider-admin
+        read_only: true
+        volume:
+          nocopy: true
   acquisition-vpn:
     environment:
       FIREWALL_INPUT_PORTS: "8787,8790"
@@ -12,7 +22,10 @@ services:
         restart: true
     environment:
       PROVIDER_BIND: 0.0.0.0
+      PROVIDER_ACCOUNT_SOCKET: /run/singularr-provider-admin/accounts.sock
     volumes:
+      - provider-control:/run/singularr-provider-admin
+      - provider-accounts:/var/lib/provider-feeds
       - type: bind
         source: ${SINGULARR_PROVIDER_CONFIG:-./instance/providers.json}
         target: /config/providers.json
@@ -29,3 +42,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
+
+volumes:
+  provider-control:
+  provider-accounts:
