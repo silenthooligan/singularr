@@ -289,10 +289,10 @@
             if (next) cell.title = fmt.datetime(next);
           });
         };
-        renderRole = () => {
+        renderRole = (refresh = false) => {
           const g = groups.find(g => g.id === MQ.hash.get('role'));
           const id = g?.id || '';
-          if (id === shown) return;
+          if (id === shown && !refresh) return;
           shown = id;
           const body = slot.closest('.st-body');
           if (body) $$(':scope > [data-group]', body).forEach(el => {
@@ -534,7 +534,7 @@
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
-          body: html`${pinnedNote}<div class="st-catalog">${MQ.live && (!groupId || groupId === 'indexers') ? html`<button type="button" class="st-cat" data-direct-indexer><span><b>Direct indexer</b><small>Newznab or Torznab endpoint</small></span></button>` : ''}${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
+          body: html`${pinnedNote}<div class="st-catalog">${MQ.live && (!groupId || groupId === 'indexers') ? html`<button type="button" class="st-cat" data-direct-indexer><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
             const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
             const full = t.max && count >= t.max;
             const off = t.available === false || full;
@@ -543,7 +543,11 @@
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
         dlg.el.querySelector('[data-direct-indexer]')?.addEventListener('click', () => {
-          dlg.close(); MQ.nativeIndexers.add(() => {location.hash = roleHref('indexers'); location.reload();});
+          dlg.close();
+          MQ.nativeIndexers.add(() => {
+            if (MQ.hash.get('role') === 'indexers') renderRole?.(true);
+            else MQ.hash.set({role:'indexers', open:null});
+          });
         });
         dlg.el.addEventListener('click', e => { const b = e.target.closest('[data-type]'); if (!b || b.disabled) return; dlg.close(); integrationForm(d, d.typeMap.get(b.dataset.type)); });
       }

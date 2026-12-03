@@ -121,7 +121,11 @@ def check(browser, base, width):
     page.get_by_role("dialog").get_by_role("button",name="Remove indexer").press("Enter")
     expect(main.get_by_text("No direct indexers", exact=True)).to_be_visible()
     capture("indexers")
-    main.get_by_role("button", name="Add indexer", exact=True).press("Enter")
+    if width in (390, 1440):
+        page.get_by_role("button", name="Add integration").press("Enter")
+        page.get_by_role("dialog").get_by_role("button", name="Direct indexer", exact=False).press("Enter")
+    else:
+        main.get_by_role("button", name="Add indexer", exact=True).press("Enter")
     editor = page.get_by_role("dialog", name="Add direct indexer")
     editor.get_by_label("Provider", exact=True).select_option("private")
     editor.get_by_label("Name", exact=True).fill("Torrenting")
