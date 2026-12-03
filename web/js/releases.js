@@ -201,13 +201,17 @@
     const drawer = MQ.drawer({ title: 'Native interactive search', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
     const body = $('.mq-drawer-body', drawer.el);
     body.innerHTML = String(html`<form class="mq-native-search">
-      <label>Library<select name="library" class="mq-select">${libraries.map(l => html`<option value="${l.id}">${l.name}</option>`)}</select></label>
-      ${show ? html`<label>Season<select class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></label>
-      <label>Episode<select name="episode" class="mq-select"></select></label>` : html`<label>Edition (optional)<input class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></label>`}
+      <div class="mq-native-field"><label for="native-search-library">Library</label><select id="native-search-library" name="library" class="mq-select">${libraries.length > 1 ? html`<option value="">Choose a library</option>` : ''}${libraries.map(l => html`<option value="${l.id}">${l.name}</option>`)}</select></div>
+      ${show ? html`<div class="mq-native-field"><label for="native-search-season">Season</label><select id="native-search-season" class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></div>
+      <div class="mq-native-field"><label for="native-search-episode">Episode</label><select id="native-search-episode" name="episode" class="mq-select"></select></div>` : html`<div class="mq-native-field"><label for="native-search-edition">Edition (optional)</label><input id="native-search-edition" class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></div>`}
       <button class="mq-btn mq-btn--primary" type="submit">${icon('search')}Search indexers</button>
       </form><div data-native-results aria-live="polite"></div>`);
     const form = $('form', body), out = $('[data-native-results]', body);
     const submit = $('button[type=submit]', form);
+    const selectedLibrary = new URLSearchParams(location.search).get('library');
+    if (libraries.some(l => l.id === selectedLibrary)) form.elements.library.value = selectedLibrary;
+    const ready = () => !!form.elements.library.value && (!show || !!form.elements.episode.value);
+    submit.disabled = !ready();
     let version = 0, seasonVersion = 0;
     async function episodes(selected) {
       ++version;
@@ -227,8 +231,8 @@
         control.add(new Option(`${fmt.ep(number, e.number)}${e.title ? ' · ' + e.title : ''}`, e.number));
       }
       if (selected != null) control.value = selected;
-      submit.disabled = !control.value;
-      out.textContent = submit.disabled ? 'Episode information is unavailable for this season.' : '';
+      submit.disabled = !ready();
+      out.textContent = !control.value ? 'Episode information is unavailable for this season.' : '';
     }
     if (show) {
       form.elements.season.value = scope.season ?? seasons.find(s => s.number > 0)?.number ?? seasons[0]?.number ?? '';
@@ -238,7 +242,7 @@
       if (e.target.name === 'season') { episodes(); return; }
       ++version;
       out.replaceChildren();
-      submit.disabled = show && !form.elements.episode.value;
+      submit.disabled = !ready();
     });
     form.addEventListener('submit', async e => {
       e.preventDefault();

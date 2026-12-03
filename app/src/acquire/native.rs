@@ -26,6 +26,7 @@ pub struct Target {
     pub tvdb: Option<i64>,
     pub imdb: Option<i64>,
     pub year: Option<i32>,
+    pub namesake_years: Vec<Option<i32>>,
     pub episode: Option<(i32, i32)>,
     pub language: Option<String>,
     pub edition: Option<String>,
@@ -113,6 +114,18 @@ impl Target {
                 .is_some_and(|(a, b)| a != i32::from(b))
             {
                 return ("Different release year", false);
+            }
+            if !self.namesake_years.is_empty() {
+                let year = parsed.year.map(i32::from);
+                if year.is_none()
+                    || year != self.year
+                    || self
+                        .namesake_years
+                        .iter()
+                        .any(|y| y.is_none() || *y == year)
+                {
+                    return ("Title shared by multiple catalog records", false);
+                }
             }
             if self.episode.is_none() && (self.year.is_none() || parsed.year.is_none()) {
                 return ("Release year unconfirmed", false);
@@ -381,6 +394,7 @@ mod tests {
             imdb: Some(33),
             tvdb: None,
             year: Some(2020),
+            namesake_years: vec![],
             episode: Some((1, 2)),
             edition: None,
             language: None,
@@ -404,6 +418,13 @@ mod tests {
             t.identity(&candidate, &release::parse(&candidate.name)),
             ("Conflicting title ID", false)
         );
+        t.namesake_years.push(Some(2018));
+        let same = offer("North.Road.S01E02.1080p.WEB-DL");
+        assert_eq!(
+            t.identity(&same, &release::parse(&same.name)),
+            ("Title shared by multiple catalog records", false)
+        );
+        t.namesake_years.clear();
         t.episode = None;
         for (name, expected) in [
             ("North.Road.2020.1080p.BluRay", "Matched by release name"),

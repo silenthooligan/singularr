@@ -93,7 +93,9 @@ async fn target(
             ));
         }
     }
+    let namesake_years = store::namesake_years(&s.pool, kind.as_str(), tmdb, &title).await?;
     Ok(Target {
+        namesake_years,
         title,
         year,
         tmdb,
