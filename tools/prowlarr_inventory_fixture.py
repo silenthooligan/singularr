@@ -86,7 +86,7 @@ def exercise_search(api):
                         "profile":profile,"visible":True},"destinations":[]}
             code, library=api("/libraries","POST",definition,"search-fixture-"+kind)
             assert code==201,(code,library)
-            params={"library":library["id"],"revision":library["revision"]}
+            params={"library":library["id"],"revision":library["revision"],"source":"prowlarr"}
             path=f"/titles/{kind}-{tmdb}/native-releases?"
             if kind=="show": params.update(season=1,episode=2)
             code, view=api(path+urlencode(params))

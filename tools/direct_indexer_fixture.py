@@ -1,0 +1,95 @@
+"""An isolated protocol fixture. It serves only capabilities and typed movie/episode searches."""
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
+from xml.sax.saxutils import escape
+
+
+class DirectFeed(BaseHTTPRequestHandler):
+    def do_GET(self):
+        address = urlsplit(self.path)
+        params = parse_qs(address.query)
+        query = params.get("t", [""])[0]
+        if address.path not in ("/usenet/api", "/torrent/api", "/public/api"):
+            self.send_error(404)
+            return
+        if address.path != "/public/api" and params.get("apikey") != [os.environ["FIXTURE_LIMITED"]]:
+            body = '<error code="100" description="Incorrect credentials"/>'
+        elif query == "caps":
+            body = ('<caps><limits max="25"/><searching><movie-search available="yes" supportedParams="tmdbid"/>'
+                    '<tv-search available="yes" supportedParams="tmdbid,season,ep"/></searching></caps>')
+        elif query in ("movie", "tvsearch") and params.get("tmdbid"):
+            movie = query == "movie"
+            id_value = params["tmdbid"][0]
+            if not id_value.isdigit() or (not movie and (not params.get("season") or not params.get("ep"))):
+                self.send_error(400)
+                return
+            name = "North.Road.2020" if movie else "Northern.Road.S%02dE%02d" % (int(params["season"][0]), int(params["ep"][0]))
+            ns = "torznab" if address.path.startswith("/torrent") else "newznab"
+            item = (f'<item><title>{escape(name)}.1080p.WEB-DL</title><guid>fixture-private-guid</guid>'
+                    f'<{ns}:attr name="tmdbid" value="{id_value}"/><enclosure url="https://example.org/private-download" length="4194304"/></item>')
+            body = f'<rss xmlns:{ns}="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>{item}{item}</channel></rss>'
+        else:
+            self.send_error(400)
+            return
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/xml")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+def exercise(api):
+    base = "http://plex-fixture:9777"
+    template = {"name":"Direct Usenet","protocol":"newznab","endpoint":base+"/usenet/api","enabled":True}
+    key = os.environ["FIXTURE_LIMITED"]
+    assert not any(i["type"]=="prowlarr" and i.get("configured") for i in api("/integrations")[1]["integrations"])
+    code, usenet = api("/indexers","POST",{**template,"apiKey":key})
+    assert code==201 and usenet["keySet"], (code,usenet)
+    code, torrent = api("/indexers","POST",{**template,"protocol":"torznab","name":"Torrents","endpoint":base+"/torrent/api","apiKey":key})
+    assert code==201 and torrent["keySet"], (code,torrent)
+    code, public = api("/indexers","POST",{**template,"name":"Public feed","endpoint":base+"/public/api","enabled":False})
+    assert code==201 and not public["keySet"], (code,public)
+    route="/indexers/"+usenet["id"]
+    for feed in (usenet,torrent,public):
+        code,caps=api("/indexers/"+feed["id"]+"/capabilities")
+        assert code==200 and caps["indexers"][0]["episodes"] and caps["indexers"][0]["movies"],(code,caps)
+    assert api("/indexers","POST",template)[0]==409
+    assert api(route,"PUT",{**template,"revision":1,"endpoint":base+"/new/api"})[0]==400
+    code,current=api(route,"PUT",{**template,"name":"Renamed source","revision":1})
+    assert code==200 and current["keySet"] and current["revision"]==2
+    assert api(route,"PUT",{**template,"revision":1})[0]==409
+    options=api("/libraries/options")[1]
+    for kind,tmdb in (("movie",65001),("show",65002)):
+        body={"kind":kind,"choices":{"displayName":"Direct search "+kind,"mode":"native","manager":None,
+              "profile":options[kind]["nativeProfiles"][0],"visible":False},"destinations":[]}
+        code,library=api("/libraries","POST",body,"direct-fixture-"+kind)
+        assert code==201,(code,library)
+        params={"library":library["id"],"revision":library["revision"]}
+        if kind=="show": params.update(season=1,episode=2)
+        url=f"/titles/{kind}-{tmdb}/native-releases?"+urlencode(params)
+        code,result=api(url)
+        assert code==200,(code,result)
+        assert "private-guid" not in json.dumps(result) and "private-download" not in json.dumps(result)
+        sources,offers=result["results"]["sources"],result["results"]["offers"]
+        assert {s["name"] for s in sources if s["status"]=="Answered"}=={"Renamed source","Torrents"},sources
+        assert len(offers)==2 and all(o["score"] is not None for o in offers), offers
+        assert api(url+"&source=prowlarr")[1]["results"]["sources"]==[]
+        if kind=="show":
+            assert api(route,"PUT",{**template,"revision":2,"apiKey":"refused"})[0]==200
+            sources=api(url)[1]["results"]["sources"]
+            assert sorted(s["status"] for s in sources)==["Access refused","Answered"],sources
+        assert api("/libraries/"+library["id"]+"?revision=1","DELETE")[0] in (200,204)
+    assert api(route+"?revision=1","DELETE")[0]==409
+    for feed,rev in ((usenet,3),(torrent,1),(public,1)):
+        assert api("/indexers/"+feed["id"]+"?revision="+str(rev),"DELETE")[0]==204
+    assert api("/indexers")== (200,[])
+
+
+if __name__=="__main__":
+    ThreadingHTTPServer(("0.0.0.0",9777),DirectFeed).serve_forever()

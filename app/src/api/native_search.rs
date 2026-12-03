@@ -26,6 +26,8 @@ use utoipa::{IntoParams, ToSchema};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[into_params(parameter_in=Query)]
 pub(super) struct SearchQuery {
+    /// Direct Torznab/Newznab by default. Select prowlarr explicitly to use a connected broker.
+    source: Option<String>,
     library: String,
     revision: i64,
     season: Option<i32>,
@@ -188,7 +190,19 @@ pub(super) async fn releases(
     let wanted = target(&s, kind, tmdb, episode, edition.clone()).await?;
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
-    let results = native::lookup(&s.engines, &wanted, &policy.policy, lane, &editions.list).await;
+    let (sources, unavailable) = match q.source.as_deref().unwrap_or("direct") {
+        "direct" => s.engines.feeds.active(&s.pool, &s.config).await?,
+        "prowlarr" => (s.engines.indexers.clone(), Vec::new()),
+        _ => {
+            return Err(AppError::bad_request(
+                "Choose direct or prowlarr as the indexer source.",
+            ));
+        }
+    };
+    let mut results = native::lookup(&sources, &wanted, &policy.policy, lane, &editions.list).await;
+    for (id, name) in unavailable {
+        results.report(&id, None, name, "Connection settings unavailable");
+    }
     if !read()
         .await?
         .is_some_and(|l| !l.archived && l.revision == q.revision)

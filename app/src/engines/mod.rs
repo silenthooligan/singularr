@@ -24,6 +24,7 @@ pub mod clients;
 pub mod connection;
 #[cfg(feature = "ssr")]
 pub mod deluge;
+pub mod feeds;
 #[cfg(feature = "ssr")]
 pub mod hush;
 // The processing bridge's worker flows, read for the parity of the controller's flows. Its

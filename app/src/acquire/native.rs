@@ -1,5 +1,5 @@
 //! Read-only candidate discovery. Library configuration and title identity are resolved by the caller.
-use crate::engines::service::EngineSet;
+
 use futures::future::join_all;
 use serde::Serialize;
 use singularr_core::{
@@ -160,7 +160,9 @@ impl Target {
 
 fn failure(err: &EngineError) -> &'static str {
     match err {
-        EngineError::Outbound(OutboundError::Status { status: 429, .. }) => "Rate limited",
+        EngineError::Login { .. } => "Access refused",
+        EngineError::RateLimited { .. }
+        | EngineError::Outbound(OutboundError::Status { status: 429, .. }) => "Rate limited",
         EngineError::Outbound(OutboundError::Status {
             status: 401 | 403, ..
         }) => "Access refused",
@@ -175,7 +177,13 @@ fn failure(err: &EngineError) -> &'static str {
 
 type SourceJob = (Arc<dyn IndexerSource>, i64, String);
 impl Results {
-    fn report(&mut self, connector: &str, indexer: Option<i64>, name: String, status: &str) {
+    pub(crate) fn report(
+        &mut self,
+        connector: &str,
+        indexer: Option<i64>,
+        name: String,
+        status: &str,
+    ) {
         self.sources.push(SourceResult {
             connector: connector.into(),
             indexer,
@@ -188,7 +196,7 @@ impl Results {
 }
 
 pub async fn lookup(
-    engines: &EngineSet,
+    sources: &[Arc<dyn IndexerSource>],
     target: &Target,
     policy: &Policy,
     lane: &Lane,
@@ -196,7 +204,7 @@ pub async fn lookup(
 ) -> Results {
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut inventories = Vec::new();
-    for group in engines.indexers.chunks(4) {
+    for group in sources.chunks(4) {
         let mut reads = Vec::new();
         for source in group {
             reads.push(async move {
@@ -219,7 +227,7 @@ pub async fn lookup(
                 result.report(
                     source.id(),
                     None,
-                    source.id().into(),
+                    source.name().into(),
                     other
                         .ok()
                         .and_then(Result::err)
@@ -268,6 +276,12 @@ pub async fn lookup(
                 let q = IndexerQuery {
                     indexer: *indexer,
                     text: target.query(),
+                    title: target.title.clone(),
+                    year: target.year,
+                    episode: target.episode,
+                    tmdb: target.tmdb,
+                    tvdb: target.tvdb,
+                    imdb: target.imdb,
                     movie: target.episode.is_none(),
                     limit: PER_SOURCE,
                 };

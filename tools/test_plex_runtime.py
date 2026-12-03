@@ -192,6 +192,7 @@ def run(image, catalog=False, ratings=False):
                "-e", "FIXTURE_RATINGS=" + ("1" if ratings else "0"), PYTHON, "python", "/fixture.py", "--serve")
         docker("cp", str(Path(__file__).resolve()), fixture + ":/fixture.py")
         if catalog:
+            docker("cp", str(Path(__file__).with_name("direct_indexer_fixture.py")), fixture + ":/direct_indexer_fixture.py")
             docker("cp", str(Path(__file__).with_name("plex_catalog_fixture.py")), fixture + ":/plex_catalog_fixture.py")
         if ratings:
             docker("cp", str(Path(__file__).with_name("publisher_ratings_fixture.py")), fixture + ":/publisher_ratings_fixture.py")
@@ -222,17 +223,21 @@ def run(image, catalog=False, ratings=False):
             exercise(docker, sql, fixture)
             return
         docker("exec", fixture, "python", "/fixture.py", "--exercise", "ready")
-        if catalog:
-            docker("exec", fixture, "python", "/plex_catalog_fixture.py", "install")
-            docker("restart", "--time", "20", app)
-            docker("exec", fixture, "python", "/plex_catalog_fixture.py", "restart")
-            print("Packaged Native catalog passed fresh setup, typed identity, library and detail views, restart, incomplete sync and withdrawal.")
-            return
         sql("""INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,year) VALUES
             ('movie:tmdb:65001','movie',65001,'North Road','north road',2020),
             ('show:tmdb:65002','show',65002,'Northern Road','northern road',2021);
             INSERT INTO metadata_cache(key,body) VALUES
             ('/tv/65002/season/1','{"season_number":1,"episodes":[{"episode_number":2,"id":65003,"name":"Home"}]}')""")
+        if catalog:
+            docker("exec", fixture, "python", "-c", "from fixture import api; from direct_indexer_fixture import exercise; exercise(api)")
+            sql("DELETE FROM titles WHERE ext_key IN ('movie:tmdb:65001','show:tmdb:65002'); DELETE FROM metadata_cache WHERE key='/tv/65002/season/1'")
+            print("Packaged direct Newznab and Torznab lookup passed without Prowlarr.")
+            docker("exec", fixture, "python", "/plex_catalog_fixture.py", "install")
+            docker("restart", "--time", "20", app)
+            docker("exec", fixture, "python", "/plex_catalog_fixture.py", "restart")
+            print("Packaged Native catalog passed fresh setup, typed identity, library and detail views, restart, incomplete sync and withdrawal.")
+            return
+
         docker("exec",fixture,"python","-c","from fixture import api; from prowlarr_inventory_fixture import exercise_search; exercise_search(api)")
         assert not docker("exec", app, "ls", "-A", "/storage-fixture-movies").strip(), "Storage checks wrote to the import folder"
         docker("stop", "--time", "20", app)
@@ -272,6 +277,10 @@ def run(image, catalog=False, ratings=False):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--serve":
+        if Path("/direct_indexer_fixture.py").exists():
+            from direct_indexer_fixture import DirectFeed
+            from threading import Thread
+            Thread(target=ThreadingHTTPServer(("0.0.0.0", 9777), DirectFeed).serve_forever, daemon=True).start()
         if Path("/prowlarr_inventory_fixture.py").exists():
             from prowlarr_inventory_fixture import Prowlarr
             from threading import Thread

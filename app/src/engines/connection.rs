@@ -5,6 +5,7 @@ mod resolver;
 use crate::core::config::{Config, MediaServerConfig, MediaServerKind};
 use crate::core::error::{AppError, AppResult};
 pub use overlay::with_saved_plex;
+pub(crate) use resolver::SavedEndpointDns;
 pub use resolver::outbound;
 use serde::Serialize;
 use singularr_platform::credentials::{CredentialError, CredentialKey};

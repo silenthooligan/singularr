@@ -316,6 +316,12 @@
               ], onRow: r => { location.hash = roleHref(r.id); } });
             return;
           }
+          if (id === 'indexers' && MQ.live) {
+            const direct = document.createElement('section');
+            host.before(direct); MQ.nativeIndexers.mount(direct);
+            if (!g.services.some(i => i.configured !== false)) return;
+            const heading = document.createElement('h3'); heading.textContent='Connected indexer managers'; host.before(heading);
+          }
           if (!g.services.length) { host.innerHTML = String(MQ.empty(g.native ? 'Managed by Singularr' : 'No connected services', '', 'plug')); return; }
           MQ.table(host, { id: 'int-' + id, rows: g.services, pageSize: 0, noun: 'integration', api: 'GET /api/v1/integrations', searchPlaceholder: 'Filter services',
             columns: [
@@ -522,13 +528,16 @@
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
-          body: html`${pinnedNote}<div class="st-catalog">${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
+          body: html`${pinnedNote}<div class="st-catalog">${MQ.live && (!groupId || groupId === 'indexers') ? html`<button type="button" class="st-cat" data-direct-indexer><span><b>Direct indexer</b><small>Newznab or Torznab endpoint</small></span></button>` : ''}${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
             const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
             const full = t.max && count >= t.max;
             const off = t.available === false || full;
             return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
           })}</div>`)}</div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
+        });
+        dlg.el.querySelector('[data-direct-indexer]')?.addEventListener('click', () => {
+          dlg.close(); MQ.nativeIndexers.edit(null, () => {location.hash = roleHref('indexers'); location.reload();});
         });
         dlg.el.addEventListener('click', e => { const b = e.target.closest('[data-type]'); if (!b || b.disabled) return; dlg.close(); integrationForm(d, d.typeMap.get(b.dataset.type)); });
       }
