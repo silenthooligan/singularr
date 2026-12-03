@@ -138,6 +138,8 @@ def check(browser, base, width):
     expect(account).to_contain_text("Torrenting confirmed your login")
     account.get_by_label("Search freeleech releases only").check()
     account.get_by_role("button", name="Save account").press("Enter")
+    expect(account).not_to_be_visible()
+    expect(main.get_by_text("Session saved", exact=True)).to_be_visible()
     main.get_by_role("button", name="Edit Torrenting").press("Enter")
     expect(cookie).to_have_value("")
     expect(account.get_by_label("Search freeleech releases only")).to_be_checked()
