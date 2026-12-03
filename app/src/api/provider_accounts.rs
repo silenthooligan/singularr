@@ -21,6 +21,10 @@ pub(super) struct Account {
     endpoint: String,
     revision: i64,
     authentication: String,
+    #[serde(default)]
+    supports_recent: bool,
+    #[serde(default)]
+    supports_announce: bool,
     credential_set: bool,
     inherited: bool,
     freeleech_only: bool,
@@ -100,17 +104,22 @@ pub(super) async fn list() -> Result<Response, AppError> {
     Ok(response(StatusCode::OK, worker_routes().await?))
 }
 
-pub(super) async fn supported_collection(endpoint: &str) -> Result<Option<bool>, AppError> {
+pub(super) async fn supported_collection(
+    endpoint: &str,
+    method: &str,
+) -> Result<Option<bool>, AppError> {
     let Some(base) = base()? else { return Ok(None) };
     if !endpoint.starts_with(&format!("{base}/")) {
         return Ok(None);
     }
-    Ok(Some(
-        worker_routes()
-            .await?
-            .iter()
-            .any(|r| r.endpoint == endpoint && r.adapter == "nyaasi"),
-    ))
+    Ok(Some(worker_routes().await?.iter().any(|r| {
+        r.endpoint == endpoint
+            && if method == "announce" {
+                r.supports_announce
+            } else {
+                r.supports_recent
+            }
+    })))
 }
 
 async fn worker_routes() -> Result<Vec<Account>, AppError> {

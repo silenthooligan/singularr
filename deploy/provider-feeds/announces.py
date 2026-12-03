@@ -13,7 +13,7 @@ from providers import Candidate, byte_size
 
 CHANNEL = "#nyaannounce"
 # Format and announcer from autobrr's Nyaa definition. Match the publisher and item URL.
-EVENT = re.compile(r"^\[[^\]]+\]\s*-\s*(.+?)\s*-\s*\(([.\d]+\s*[KMGT]?i?B)\)\s*-\s*\(https?://nyaa\.si/view/(\d+)(?:/torrent)?\)", re.I)
+EVENT = re.compile(r"^\[[^\]]+\]\s*-\s*(.+?)\s*-\s*\(([.\d]+\s*[KMGT]?i?B)\)\s*-\s*\(?https?://nyaa\.si/view/(\d+)(?:/torrent)?\)?(?=\s|$)", re.I)
 STYLE = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|[\x02\x0f\x1d\x1f\x16]")
 
 
@@ -39,7 +39,11 @@ class Announcements:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS metadata(epoch TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT, name TEXT, size INTEGER, seen INTEGER NOT NULL);
-                CREATE UNIQUE INDEX IF NOT EXISTS item_key ON events(item) WHERE item IS NOT NULL;
+                DROP INDEX IF EXISTS item_key;
+                CREATE INDEX IF NOT EXISTS announce_item ON events(item);
+                CREATE TABLE IF NOT EXISTS latest(item TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER);
+                INSERT OR IGNORE INTO latest SELECT item,name,size FROM events WHERE item IS NOT NULL ORDER BY seq DESC;
+                CREATE TABLE IF NOT EXISTS subscription(id INTEGER PRIMARY KEY);
             """)
             if not db.execute("SELECT 1 FROM metadata").fetchone():
                 db.execute("INSERT INTO metadata VALUES (?)", (secrets.token_hex(16),))
@@ -64,12 +68,24 @@ class Announcements:
 
     def record(self, entry):
         with closing(sqlite3.connect(self.db)) as db:
-            db.execute("INSERT OR IGNORE INTO events(item,name,size,seen) VALUES(?,?,?,unixepoch())",
+            if entry:
+                changed = db.execute("""INSERT INTO latest VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET name=excluded.name,size=excluded.size
+                    WHERE latest.name IS NOT excluded.name OR latest.size IS NOT excluded.size""",
+                    (entry.provider_id,entry.name,entry.size)).rowcount
+                if not changed:
+                    return
+            db.execute("INSERT INTO events(item,name,size,seen) VALUES(?,?,?,unixepoch())",
                        (entry.provider_id, entry.name, entry.size) if entry else (None, None, None))
-            db.execute("DELETE FROM events WHERE seen<unixepoch()-2592000")
+            if db.execute("DELETE FROM events WHERE seen<unixepoch()-2592000").rowcount:
+                db.execute("DELETE FROM latest WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.item=latest.item)")
             db.commit()
 
     def listen(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            first = db.execute("INSERT OR IGNORE INTO subscription VALUES(1)").rowcount
+            db.commit()
+        if not first:
+            self.record(None)
         nick = "sg" + secrets.token_hex(5)
         delay = 4
         while time.monotonic() - self.last_read < 600:

@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
+from providers import RECENT
 from Cryptodome.Cipher import AES
 from bs4 import BeautifulSoup
 
@@ -97,6 +98,7 @@ class Accounts:
         auth = route["adapter"] == "torrenting"
         rev, mode, cookie, free = self.settings(name) if auth else (0, "none", None, False)
         return {"route": name, "adapter": route["adapter"], "origin": route["origin"], "revision": rev,
+                "supportsRecent": route["adapter"] in RECENT, "supportsAnnounce": route["adapter"]=="nyaasi",
                 "authentication": "sessionCookie" if auth else "none", "credentialSet": bool(cookie),
                 "inherited": bool(cookie) and mode == "file", "freeleechOnly": free}
 

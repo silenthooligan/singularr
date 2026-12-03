@@ -109,7 +109,8 @@ pub(super) async fn configure_collector(
 ) -> AppResult<Response> {
     if body.mode != "off" {
         let row = feeds::one(&s.pool, &id).await?.view();
-        let capability = super::provider_accounts::supported_collection(&row.endpoint).await?;
+        let capability =
+            super::provider_accounts::supported_collection(&row.endpoint, &body.mode).await?;
         if (body.mode == "announce" && capability != Some(true)) || capability == Some(false) {
             return Err(AppError::bad_request(
                 "This provider does not support that collection method.",

@@ -214,6 +214,13 @@
     const ready = () => !!form.elements.library.value && (!show || !!form.elements.episode.value);
     submit.disabled = !ready();
     let version = 0, seasonVersion = 0;
+    let timer;
+    function readCollected() {
+      clearTimeout(timer);
+      if (form.elements.source.value==='collected' && ready()) timer=setTimeout(()=>{
+        if(drawer.el.isConnected && form.elements.source.value==='collected' && ready()) form.requestSubmit();
+      },180);
+    }
     async function episodes(selected) {
       ++version;
       const token = ++seasonVersion;
@@ -234,6 +241,7 @@
       if (selected != null) control.value = selected;
       submit.disabled = !ready();
       out.textContent = !control.value ? 'Episode information is unavailable for this season.' : '';
+      readCollected();
     }
     if (show) {
       form.elements.season.value = scope.season ?? seasons.find(s => s.number > 0)?.number ?? seasons[0]?.number ?? '';
@@ -245,6 +253,7 @@
       submit.textContent=form.elements.source.value==='collected'?'Show collected releases':'Search indexers';
       out.replaceChildren();
       submit.disabled = !ready();
+      readCollected();
     });
     form.addEventListener('submit', async e => {
       e.preventDefault();
@@ -285,6 +294,7 @@
       }
     });
     out.addEventListener('click', e => { if (e.target.closest('[data-retry]:not([data-signin])')) form.requestSubmit(); });
+    readCollected();
   }
 
   MQ.releases = { open, button, search, nativeLibraries, openNative };

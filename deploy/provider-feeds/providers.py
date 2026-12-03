@@ -31,6 +31,12 @@ PAGES = {
     "torrentqq": Page("search?q={q}", 'ul#searchresult li:has(a[href$=".html"][title])', 'a[href$=".html"][title]', "div.wr-size", "title", "검색된"),
     "uindex": Page("search.php?search={q}&c=0", 'table.sr-table tr:has(a[href^="/details.php?id="])', 'a[href^="/details.php?id="]', "td.sr-col-size", empty="no results"),
 }
+# These endpoints return an actual newest-first snapshot in one upstream request.
+RECENT = {
+    "nyaasi": "?page=rss",
+    "knaben": "v1",
+    "yts": "api/v2/list_movies.json?sort_by=date_added&order_by=desc&limit=25",
+}
 ADAPTERS = set(PAGES) | {"knaben", "thepiratebay", "nyaasi", "yts"}
 
 

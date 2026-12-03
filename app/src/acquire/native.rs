@@ -283,7 +283,11 @@ pub async fn lookup(
                     tvdb: target.tvdb,
                     imdb: target.imdb,
                     movie: target.episode.is_none(),
-                    limit: PER_SOURCE,
+                    limit: if source.id() == "prowlarr" {
+                        15
+                    } else {
+                        PER_SOURCE
+                    },
                 };
                 let answer = timeout_at(
                     deadline.min(Instant::now() + Duration::from_secs(18)),

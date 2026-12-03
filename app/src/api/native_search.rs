@@ -26,7 +26,7 @@ use utoipa::{IntoParams, ToSchema};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[into_params(parameter_in=Query)]
 pub(super) struct SearchQuery {
-    /// Direct Torznab/Newznab by default. Select prowlarr explicitly to use a connected broker.
+    /// Collected releases by default. Select direct or prowlarr to spend upstream queries.
     source: Option<String>,
     library: String,
     revision: i64,
@@ -190,17 +190,18 @@ pub(super) async fn releases(
     let wanted = target(&s, kind, tmdb, episode, edition.clone()).await?;
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
-    let (sources, unavailable) = match q.source.as_deref().unwrap_or("direct") {
+    let source = q.source.as_deref().unwrap_or("collected");
+    let (sources, unavailable) = match source {
         "collected" => (Vec::new(), Vec::new()),
         "direct" => s.engines.feeds.active(&s.pool, &s.config).await?,
         "prowlarr" => (s.engines.indexers.clone(), Vec::new()),
         _ => {
             return Err(AppError::bad_request(
-                "Choose direct or prowlarr as the indexer source.",
+                "Choose collected, direct or prowlarr as the indexer source.",
             ));
         }
     };
-    let mut results = if q.source.as_deref() == Some("collected") {
+    let mut results = if source == "collected" {
         crate::acquire::inbox::scored(&s.pool, &wanted, &policy.policy, lane, &editions.list)
             .await?
     } else {

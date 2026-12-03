@@ -46,18 +46,26 @@ pub(crate) async fn reserve(
         bg: bool,
     ) -> Result<Result<Option<String>, OutboundError>, sqlx::Error> {
         let mut tx = pool.begin().await?;
-        let row = sqlx::query(
-            "SELECT account_key,mode FROM release_collectors WHERE source_id::text=$1 FOR SHARE",
-        )
-        .bind(source)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row =
+            sqlx::query("SELECT account_key FROM release_collectors WHERE source_id::text=$1")
+                .bind(source)
+                .fetch_optional(&mut *tx)
+                .await?;
         let Some(r) = row else { return Ok(Ok(None)) };
         let key: String = r.get("account_key");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,41))")
             .bind(&key)
             .execute(&mut *tx)
             .await?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT account_key FROM release_collectors WHERE source_id::text=$1 FOR SHARE",
+        )
+        .bind(source)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_deref() != Some(&key) {
+            return Ok(Err(OutboundError::AuthorityUnavailable));
+        }
         let available:bool=sqlx::query_scalar("SELECT (SELECT count(*) FROM release_query_usage WHERE account_key=$1 AND requested_at>now()-interval '24 hours') < (SELECT min(daily_limit-CASE WHEN $2 THEN manual_reserve ELSE 0 END) FROM release_collectors WHERE account_key=$1) AND NOT EXISTS(SELECT 1 FROM release_cooldowns WHERE account_key=$1 AND until_at>now())").bind(&key).bind(bg).fetch_one(&mut *tx).await?;
         if !available {
             return Ok(Err(throttled()));

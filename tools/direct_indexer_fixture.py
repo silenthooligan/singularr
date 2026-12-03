@@ -32,7 +32,7 @@ class DirectFeed(BaseHTTPRequestHandler):
                 return
             name = "North.Road.2020" if movie else "Northern.Road.S%02dE%02d" % (int(params["season"][0]), int(params["ep"][0]))
             ns = "torznab" if address.path.startswith("/torrent") else "newznab"
-            item = (f'<item><title>{escape(name)}.1080p.WEB-DL</title><guid>fixture-private-guid</guid>'
+            item = (f'<item><title>{escape(name)}.1080p.WEB-DL</title><guid>fixture-private-guid-{name}</guid>'
                     f'<{ns}:attr name="tmdbid" value="{id_value}"/><enclosure url="https://example.org/private-download" length="4194304"/></item>')
             body = f'<rss xmlns:{ns}="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>{item}{item}</channel></rss>'
         else:
@@ -78,14 +78,14 @@ def exercise(api):
         params={"library":library["id"],"revision":library["revision"]}
         if kind=="show": params.update(season=1,episode=2)
         url=f"/titles/{kind}-{tmdb}/native-releases?"+urlencode(params)
-        code,result=api(url)
+        code,result=api(url+"&source=direct")
         assert code==200,(code,result)
         assert "private-guid" not in json.dumps(result) and "private-download" not in json.dumps(result)
         sources,offers=result["results"]["sources"],result["results"]["offers"]
         assert {s["name"] for s in sources if s["status"]=="Answered"}=={"Renamed source","Torrents"},sources
         assert len(offers)==2 and all(o["score"] is not None for o in offers), offers
         assert api(url+"&source=prowlarr")[1]["results"]["sources"]==[]
-        code,replay=api(url+"&source=collected")
+        code,replay=api(url)
         assert code==200 and len(replay["results"]["offers"])==len(offers)
         assert sorted(o["score"] for o in replay["results"]["offers"])==sorted(o["score"] for o in offers)
         code,change_feed=api("/release-inbox/changes?after=0")
@@ -94,7 +94,7 @@ def exercise(api):
         assert api("/release-inbox/changes?after="+str(change_feed["next"]))[1]["changes"]==[]
         if kind=="show":
             assert api(route,"PUT",{**template,"revision":2,"apiKey":"refused"})[0]==200
-            sources=api(url)[1]["results"]["sources"]
+            sources=api(url+"&source=direct")[1]["results"]["sources"]
             assert sorted(s["status"] for s in sources)==["Access refused","Answered"],sources
         assert api("/libraries/"+library["id"]+"?revision=1","DELETE")[0] in (200,204)
     assert api(route+"?revision=1","DELETE")[0]==409

@@ -209,7 +209,7 @@ def check_native_search(page):
     expect(drawer.get_by_text("Season pack", exact=True)).to_be_visible()
     expect(drawer.get_by_text("Includes other episodes", exact=True)).to_be_visible()
     expect(drawer.locator("summary")).to_contain_text("1 offer omitted")
-    assert calls == [{"source":["direct"],"library":["home-shows"],"revision":["7"],"season":["2"],"episode":["2"]}]
+    assert [call for call in calls if call.get("source")!=["collected"]] == [{"source":["direct"],"library":["home-shows"],"revision":["7"],"season":["2"],"episode":["2"]}]
     assert drawer.get_by_role("button", name="Grab", exact=True).count()==0
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.keyboard.press("Escape")

@@ -79,6 +79,20 @@ For **Torrenting**, choose **Edit** on its indexer row. Sign in to Torrenting in
 
 The optional Compose overlay shares a local Unix socket between the workspace and the worker. Tracker credentials pass through that socket and reach the configured provider over HTTPS. The worker encrypts saved sessions. Back up the protected `provider-accounts` volume, including its encryption key, to preserve edits. The socket requires a shared Linux kernel. An existing `cookieFile` continues to supply the initial session until it is replaced or removed in Settings.
 
-**Native interactive search → Search with** defaults to **Direct indexers**. Choose **Prowlarr** there to compare the connected inventory for one search. Opening a new search starts with the direct sources again.
+**Native interactive search → Search with** opens **Collected releases** from PostgreSQL. Choose **Direct indexers · live** for a new provider query. Choose **Prowlarr** there to compare the connected inventory for one search. Opening another title starts with its collected releases.
 
 Gluetun documents the supported WireGuard configuration file and health endpoint. [Custom provider setup](https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/custom.md) · [Gluetun health checks](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md) · [Compose network settings](https://docs.docker.com/reference/compose-file/services/#gw_priority)
+
+### Release collection and account limits
+
+In **Settings → Integrations → Indexers**, open the collection control on the indexer row. Choose a delivery method, set the account’s rolling 24-hour allowance, and reserve queries for interactive use. Give sources that share an account the same budget group and limits. Allocate headroom for requests made by separate applications. Saving **Search only** keeps background reads off while applying the saved allowance to direct searches. The number shown counts Singularr requests.
+
+The optional provider worker can listen for Nyaa releases on Rizon using TLS. The acquisition VPN needs outbound TCP 6697 for this connection. The worker joins the announce channel when the collector reads it and keeps a private replay spool in its existing persistent volume. Singularr periodically reconciles announcements using Nyaa’s recent RSS. The worker also supports recent snapshots from Knaben and YTS. For a direct Torznab or Newznab endpoint, enable polling after confirming it returns recent items in newest-first order for an empty query. A provider’s title-search capability alone does not establish this.
+
+One collector serves every library. It keeps 30 days of observations since last seen. Duplicates reuse a source-scoped ID, including after restart. **Collected releases** in Integrations browses that history. On a title, Singularr runs the current quality profile and custom formats against the matching collected candidates before limiting the display. The optional Meilisearch index accelerates history browsing. PostgreSQL supplies the evidence for quality decisions.
+
+**Collection** reports the last successful check, next check, locally counted usage and gaps. A missing overlap, an interrupted IRC session or a reset spool can leave a coverage gap. A live search can find candidates for an affected title. Its results also become available locally. Streaming support and the depth of recoverable history depend on the provider.
+
+Automation clients can read `GET /api/v1/release-inbox/changes?after=0`, save the returned cursor and use it on the next read. Each page contains up to 250 committed changes. An out-of-retention cursor requires a fresh snapshot. `GET /api/v1/release-inbox?q=...` searches the collected names. `GET /api/v1/release-inbox/sources` returns collection health, and `PUT /api/v1/release-inbox/sources/{id}` saves settings with optimistic revision checking.
+
+[Nyaa announce definition](https://github.com/autobrr/autobrr/blob/develop/internal/indexer/definitions/nyaa.yaml) · [Knaben recent items](https://knaben.org/api/v1/) · [Torznab specification](https://torznab.github.io/spec-1.3-draft/torznab/Specification-v1.3.html)

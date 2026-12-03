@@ -117,11 +117,11 @@
   }
 
   function collection(row, provider, settings, refresh) {
-    const nyaa = provider?.adapter === 'nyaasi';
+    const nyaa=provider?.supportsAnnounce;
     const dlg = MQ.dialog({ title: 'Release collection · ' + row.name, body: html`<form id="feed-collection" class="mq-stack">
       <label class="mq-field"><span>Delivery method</span><select name="mode" class="mq-select">
         <option value="off">Search only</option>
-        ${!provider || nyaa ? html`<option value="recent">Poll recent releases</option>` : ''}
+        ${!provider || provider.supportsRecent ? html`<option value="recent">Poll recent releases</option>` : ''}
         ${nyaa ? html`<option value="announce">Nyaa IRC announcements</option>` : ''}</select></label>
       <label class="mq-field"><span>Account budget group</span><input class="mq-input" name="account" maxlength="100" pattern="[a-zA-Z0-9_-]*" placeholder="Use this source’s own allowance" value="${settings.account===row.id?'':settings.account}"></label>
       <label class="mq-field"><span>Queries per rolling 24 hours</span><input class="mq-input" name="dailyLimit" type="number" required min="1" max="100000" value="${settings.dailyLimit}"></label>
@@ -201,7 +201,8 @@
         {key:'collection',label:'Collection',m:'sub',sort:false,render:r=>{
           const s=collectors.get(r.id);
           if(!s) return 'Unavailable';
-          const desc=s.mode==='off'?'Search only':s.coverage;
+          const capability=byEndpoint.get(r.endpoint);
+          const desc=s.mode==='off'?(capability?.supportsAnnounce?'IRC available':capability?.supportsRecent?'Recent feed available':'Search only'):s.coverage;
           return html`<div class="mq-cell-two"><button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>
             ${s.mode!=='off'?html`<small>${s.used}/${s.dailyLimit} queries · ${s.lastSuccess?'Last checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small>
             <small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
