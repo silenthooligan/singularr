@@ -48,7 +48,7 @@
     const d = MQ.dialog({
       title: 'Release details', wide: true,
       body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
-        ${MQ.kv([['Indexer', r.indexer], ['Protocol', r.protocol], ['Age', r.age == null ? '' : `${r.age} d`], ['Published', fmt.datetime(r.published)], ['Size', fmt.size(r.size)], ['Availability', peers(r)], ['Quality', fmt.quality(r.quality)], ['Group', r.singularr.group], ['Languages', words(r.languages)], ['Episodes', episodes(r)], ['Compared with', held?.file], ['Score difference', signed(delta(r, held))]])}
+        ${MQ.kv([['Indexer', r.indexer], ['Indexer flags', r.indexerFlags == null ? 'Not reported' : (r.indexerFlags.join(', ') || 'None')], ['Protocol', r.protocol], ['Age', r.age == null ? '' : `${r.age} d`], ['Published', fmt.datetime(r.published)], ['Size', fmt.size(r.size)], ['Availability', peers(r)], ['Quality', fmt.quality(r.quality)], ['Group', r.singularr.group], ['Languages', words(r.languages)], ['Episodes', episodes(r)], ['Compared with', held?.file], ['Score difference', signed(delta(r, held))]])}
         <h4>Singularr</h4><div class="mq-release-chips">${chips(r)}</div>
         ${r.singularr.reasons?.length ? html`<ul>${r.singularr.reasons.map(x => html`<li>${x}</li>`)}</ul>` : ''}
         ${r.singularr.trace?.length ? MQ.trace(r.singularr.trace, r.singularr.score) : ''}
@@ -153,7 +153,7 @@
         pinnedRow: () => current && ({ ...current, held:true, name:current.file, quality:current.manager.quality, singularr:{ ...current.singularr, edition:current.edition } }),
         views: [{ id:'all', label:'All' }, { id:'accepted', label:'Accepted by Singularr', filter:r => r.singularr.accepted }, { id:'manager', label:`Accepted by ${list.manager.name}`, filter:r => r.manager.accepted }],
         facets:[{ key:'indexer', label:'Indexer', value:r => r.indexer }, { key:'protocol', label:'Protocol', value:r => r.protocol }],
-        searchPlaceholder:'Filter releases', search:r => [r.name,r.indexer,r.quality,r.protocol,r.singularr.group,words(r.languages),words(r.manager.formats),words(r.manager.rejections)].filter(Boolean).join(' '),
+        searchPlaceholder:'Filter releases', search:r => [r.name,r.indexer,r.quality,r.protocol,r.singularr.group,words(r.indexerFlags),words(r.languages),words(r.manager.formats),words(r.manager.rejections)].filter(Boolean).join(' '),
         onRow: r => details(r, list, current), empty: { title:'No releases' }, api: `GET /api/v1${endpoint}`,
       });
     }

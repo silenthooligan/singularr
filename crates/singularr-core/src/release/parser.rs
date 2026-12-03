@@ -1046,6 +1046,10 @@ fn is_cut_word(lower: &str) -> bool {
 }
 
 fn plausible_group(text: &str) -> bool {
+    // This registered release group consists entirely of digits.
+    if text == "126811" {
+        return true;
+    }
     text.len() >= 2
         && text.len() <= 24
         && text.chars().any(|c| c.is_ascii_alphabetic())

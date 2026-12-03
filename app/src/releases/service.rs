@@ -99,6 +99,7 @@ pub async fn score(
                 h.original_language.as_deref(),
                 &h.languages,
                 h.media_info.as_ref(),
+                h.indexer_flags.as_deref(),
             ),
         )
     });
@@ -253,6 +254,7 @@ pub async fn simulate(
                 r.original_language.as_deref(),
                 &r.languages,
                 r.media_info.as_ref(),
+                r.indexer_flags.as_deref(),
             );
             SimInput {
                 copy_id: r.id,

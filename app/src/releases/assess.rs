@@ -350,6 +350,7 @@ impl Assess for Assessor {
             title.original_language,
             &file.languages,
             file.media_info.as_ref(),
+            file.indexer_flags.as_deref(),
         );
         let lane = title.lane.and_then(|id| policy.lane(id));
         let verdict = lane.map(|l| evaluate(policy, l, &held, &ctx));
@@ -423,6 +424,7 @@ mod tests {
             arr_custom_formats: vec![],
             arr_score: None,
             languages: vec![],
+            indexer_flags: None,
             media_info: None,
         }
     }

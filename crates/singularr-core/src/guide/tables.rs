@@ -152,9 +152,13 @@ pub fn resolution(value: i64) -> Option<&'static str> {
 
 /// The name of an indexer flag. A specification names one flag.
 pub fn indexer_flag(app: App, value: i64) -> Option<&'static str> {
+    named(indexer_flags(app), value)
+}
+
+pub fn indexer_flags(app: App) -> &'static [(i64, &'static str)] {
     match app {
-        App::Radarr => named(RADARR_FLAGS, value),
-        App::Sonarr => named(SONARR_FLAGS, value),
+        App::Radarr => RADARR_FLAGS,
+        App::Sonarr => SONARR_FLAGS,
     }
 }
 

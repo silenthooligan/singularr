@@ -918,6 +918,38 @@ fn selected_guide_formats_and_profiles_become_executable_saved_policy() {
 }
 
 #[test]
+fn a_negated_flag_needs_a_report_from_the_indexer() {
+    use singularr_core::{guide::scoring::GuideMatch, policy::EvalContext, release::parse};
+    let guide = catalog();
+    let mut format = guide
+        .of(Some(App::Radarr), Kind::CustomFormat)
+        .find(|e| e.name == "FreeLeech")
+        .unwrap()
+        .format()
+        .unwrap()
+        .clone();
+    format.specifications[0].negate = true;
+    let rule = GuideMatch::from_format(App::Radarr, &format).unwrap();
+    let release = parse("Example.2020.1080p.BluRay-GRP");
+    for (flags, matches) in [
+        (None, false),
+        (Some(vec![]), true),
+        (Some(vec!["Freeleech".into()]), false),
+    ] {
+        assert_eq!(
+            rule.matches(
+                &release,
+                &EvalContext {
+                    indexer_flags: flags,
+                    ..Default::default()
+                }
+            ),
+            matches
+        );
+    }
+}
+
+#[test]
 fn catalog_imports_validate_every_definition_before_offering_a_save() {
     use singularr_core::{
         guide::{import::apply, scoring::GuideMatch},
@@ -928,10 +960,8 @@ fn catalog_imports_validate_every_definition_before_offering_a_save() {
         let mut formats = 0;
         for entry in guide.of(Some(app), Kind::CustomFormat) {
             let format = entry.format().unwrap();
-            match GuideMatch::from_format(app, format) {
-                Ok(_) => formats += 1,
-                Err(e) => assert!(e.contains("indexer flags"), "{}: {e}", format.name),
-            }
+            GuideMatch::from_format(app, format).unwrap_or_else(|e| panic!("{}: {e}", format.name));
+            formats += 1;
         }
         let mut profiles = 0;
         for entry in guide.profiles(app) {

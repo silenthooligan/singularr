@@ -263,6 +263,7 @@ async fn read_file(
         original.as_deref(),
         &languages,
         media_info.as_ref(),
+        copy.indexer_flags.as_deref(),
     );
     let kind = if title_ref.kind == "show" {
         Kind::Episode

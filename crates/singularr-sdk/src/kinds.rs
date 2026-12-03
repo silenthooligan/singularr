@@ -91,6 +91,8 @@ pub struct GrabPage {
 /// reads: the facts of the file it was said about (`key`), the formats and their score.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownFormats {
+    /// Canonical flag names. An empty list is an explicit report of no flags.
+    pub indexer_flags: Option<Vec<String>>,
     pub key: String,
     pub formats: Vec<String>,
     pub score: Option<i32>,
@@ -218,6 +220,8 @@ pub enum ReleaseScope {
 /// formats and score, and whether it would take it and why not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoundRelease {
+    /// Canonical flag names. An empty list is an explicit report of no flags.
+    pub indexer_flags: Option<Vec<String>>,
     /// Native torrent identity when the indexer supplies it.
     pub info_hash: Option<String>,
     /// The indexer's id of the release: with `indexer_id`, what a grab names.

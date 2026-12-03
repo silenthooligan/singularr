@@ -207,6 +207,7 @@ impl RuleFile {
             row.original_language.as_deref(),
             &row.languages,
             row.media_info.as_ref(),
+            row.indexer_flags.as_deref(),
         );
         let seconds = row
             .media_info
@@ -791,6 +792,7 @@ mod tests {
             relative_path: name.to_string(),
             size_bytes: size,
             held: serde_json::to_value(singularr_core::release::parse(name)).unwrap(),
+            indexer_flags: None,
             media_info: media,
             languages: Vec::new(),
             original_language: None,

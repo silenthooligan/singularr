@@ -284,12 +284,14 @@ mod loaded {
         original_language: Option<&str>,
         languages: &[String],
         media_info: Option<&serde_json::Value>,
+        indexer_flags: Option<&[String]>,
     ) -> EvalContext {
         EvalContext {
             size_bytes: u64::try_from(size_bytes).ok().filter(|n| *n > 0),
             title_tags: title_tags.to_vec(),
             original_language: original_language.map(str::to_string),
             languages: languages.to_vec(),
+            indexer_flags: indexer_flags.map(<[String]>::to_vec),
             media: media_info.and_then(media_from_arr),
         }
     }

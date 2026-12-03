@@ -2752,6 +2752,92 @@ async fn selected_formats_preview_apply_and_survive_reopening() {
                 .any(|r| r["key"] == item["id"] && r["points"] == item["points"])
         );
     }
+    // Preview and save the flag formats on both media types. Reopen the saved policy
+    // and run the same connector decoding and scoring path as Interactive search.
+    for (source, kind, flags, names) in [
+        (
+            App::Radarr,
+            "movie",
+            json!(["G_Internal", "G_Freeleech"]),
+            vec!["126811", "FreeLeech", "P2P Internal"],
+        ),
+        (
+            App::Sonarr,
+            "show",
+            json!(9),
+            vec!["FreeLeech", "P2P Internal"],
+        ),
+    ] {
+        let profiles = owner_get(&routes, "/api/v1/profiles").await;
+        let target = profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["target"]["kind"] == kind)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let items = owner_get(
+            &routes,
+            &format!(
+                "/api/v1/guides/items?app={}&kind=custom_format",
+                source.key()
+            ),
+        )
+        .await;
+        let keys: Vec<_> = items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| names.contains(&r["name"].as_str().unwrap()))
+            .map(|r| &r["key"])
+            .collect();
+        assert_eq!(keys.len(), names.len());
+        let mut batch = json!({"revision": C1, "app":source.key(), "kind":"custom_format", "keys":keys, "profile":target});
+        let (status, preview) = post(&routes, OWNER, &batch).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["changed"], names.len());
+        batch["apply"] = json!(true);
+        batch["policyVersion"] = preview["version"].clone();
+        let (status, applied) = post(&routes, OWNER, &batch).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let saved = singularr::policy::saved::latest(&t.pool)
+            .await
+            .unwrap()
+            .unwrap();
+        let policy = singularr_core::profile::compile(&saved.model, "test").unwrap();
+        let judge = singularr::acquire::verdict::Judge {
+            editions: singularr_core::edition::EditionList::shipped(),
+            policy: &policy,
+            lane: policy.lane(target).unwrap(),
+            tags: &[],
+            original_language: None,
+            held: &[],
+            season: None,
+            episode: None,
+        };
+        let release = json!({"guid":"r1","indexerId":1,"title":"Example.2020.1080p.BluRay-126811"});
+        let score = |flags: Value| {
+            let mut row = release.clone();
+            row["indexerFlags"] = flags;
+            let releases = singularr::engines::arr::found_releases(
+                &serde_json::to_vec(&[row]).unwrap(),
+                source,
+            )
+            .unwrap();
+            judge.release(&releases[0]).singularr.score
+        };
+        let points: i32 = applied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["points"].as_i64().unwrap() as i32)
+            .sum();
+        assert!(points > 0);
+        assert_eq!(score(flags) - score(Value::Null), points);
+        assert_eq!(score(json!(0)), score(Value::Null));
+    }
+
     let profiles = owner_get(
         &routes,
         "/api/v1/guides/items?app=radarr&kind=quality_profile",

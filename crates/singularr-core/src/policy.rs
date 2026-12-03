@@ -221,6 +221,8 @@ impl MediaInfo {
 /// What is known beyond the name.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer_flags: Option<Vec<String>>,
     pub size_bytes: Option<u64>,
     /// Tags on the title (protections can key on them).
     pub title_tags: Vec<String>,

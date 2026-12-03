@@ -181,7 +181,10 @@ impl Judge<'_> {
 
     /// One release with Singularr's verdict beside the manager's.
     pub fn release(&self, r: &FoundRelease) -> ReleaseView {
-        let parsed = release::parse(&r.name);
+        let mut parsed = release::parse(&r.name);
+        if parsed.group.is_none() {
+            parsed.group.clone_from(&r.group);
+        }
         let mut ctx = eval_context(
             r.size.and_then(|s| u64::try_from(s).ok()),
             self.tags.to_vec(),
@@ -189,6 +192,7 @@ impl Judge<'_> {
         );
         // The languages the manager read are known beyond the name, as for a held file.
         ctx.languages = r.languages.clone();
+        ctx.indexer_flags.clone_from(&r.indexer_flags);
         let edition = self.editions.read_copy(&parsed, r.edition.as_deref());
         let against = self.against(r, &edition.key);
         let different_cut = against.is_none()
@@ -235,6 +239,7 @@ impl Judge<'_> {
             Action::Hold => "hold",
         };
         ReleaseView {
+            indexer_flags: r.indexer_flags.clone(),
             guid: r.guid.clone(),
             indexer_id: r.indexer_id,
             indexer: r.indexer.clone(),
@@ -313,6 +318,7 @@ mod tests {
 
     fn found(name: &str) -> FoundRelease {
         FoundRelease {
+            indexer_flags: None,
             info_hash: None,
             guid: format!("g-{name}"),
             indexer_id: 1,
@@ -351,7 +357,7 @@ mod tests {
             size: 6_000_000_000,
             edition: "Theatrical".to_string(),
             parsed,
-            ctx: held_context(6_000_000_000, &[], Some("English"), &[], None),
+            ctx: held_context(6_000_000_000, &[], Some("English"), &[], None, None),
             manager: ManagerScore {
                 quality: Some("WEBDL-1080p".to_string()),
                 score: Some(600),
@@ -513,9 +519,10 @@ mod tests {
     /// against the file held now, a WEB-DL 1080p that Radarr scores 600.
     #[test]
     fn radarr_s_search_reads_with_both_verdicts() {
-        let found = crate::engines::arr::found_releases(include_bytes!(
-            "../../tests/fixtures/radarr_release.json"
-        ))
+        let found = crate::engines::arr::found_releases(
+            include_bytes!("../../tests/fixtures/radarr_release.json"),
+            singularr_core::guide::App::Radarr,
+        )
         .unwrap();
         assert_eq!(found.len(), 205);
         let active = ActivePolicy::builtin();
@@ -616,9 +623,10 @@ mod tests {
     /// taken by Sonarr. Releases of other episodes are other episodes for Singularr too.
     #[test]
     fn sonarr_s_search_reads_with_both_verdicts() {
-        let found = crate::engines::arr::found_releases(include_bytes!(
-            "../../tests/fixtures/sonarr_release.json"
-        ))
+        let found = crate::engines::arr::found_releases(
+            include_bytes!("../../tests/fixtures/sonarr_release.json"),
+            singularr_core::guide::App::Sonarr,
+        )
         .unwrap();
         assert_eq!(found.len(), 110);
         let active = ActivePolicy::builtin();

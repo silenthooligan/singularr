@@ -141,6 +141,7 @@ fn held_of(row: CopyRow, tags: &[String]) -> Held {
         row.original_language.as_deref(),
         &row.languages,
         row.media_info.as_ref(),
+        row.indexer_flags.as_deref(),
     );
     Held {
         copy_id: row.id,

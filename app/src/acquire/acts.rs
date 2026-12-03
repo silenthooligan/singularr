@@ -1473,6 +1473,7 @@ mod tests {
     #[test]
     fn each_act_s_request_gives_back_its_call() {
         let release = FoundRelease {
+            indexer_flags: None,
             info_hash: None,
             guid: "https://indexer.example.org/guid/9af2921d9d47".to_string(),
             indexer_id: 17,

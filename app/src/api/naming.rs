@@ -530,6 +530,7 @@ mod tests {
                 singularr_core::naming::parse_library_name(held).to_release(),
             )
             .unwrap(),
+            indexer_flags: None,
             media_info: None,
             languages: Vec::new(),
             original_language: None,
@@ -665,6 +666,7 @@ mod tests {
                 singularr_core::naming::parse_library_name(last_segment(path)).to_release(),
             )
             .unwrap(),
+            indexer_flags: None,
             media_info: Some(file["mediaInfo"].clone()),
             languages: Vec::new(),
             original_language: None,

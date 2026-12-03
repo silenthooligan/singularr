@@ -88,11 +88,8 @@ impl GuideTest {
             Test::ReleaseTitle(p) | Test::ReleaseGroup(p) | Test::Edition(p) => {
                 self.regex(p)?;
             }
-            Test::IndexerFlag(_) => {
-                return Err(
-                    "This format requires indexer flags that the scoring engine does not receive"
-                        .into(),
-                );
+            Test::IndexerFlag(n) if tables::indexer_flag(app, *n).is_none() => {
+                return Err(format!("Unknown indexer flag {n}"));
             }
             Test::Source(n) if tables::source(app, *n).is_none() => {
                 return Err(format!("Unknown source {n}"));
@@ -203,7 +200,10 @@ impl GuideTest {
             Test::Year { min, max } => r
                 .year
                 .is_some_and(|v| i64::from(v) >= *min && (*max == 0 || i64::from(v) <= *max)),
-            Test::IndexerFlag(_) => return None,
+            Test::IndexerFlag(n) => {
+                let flag = tables::indexer_flag(app, *n)?;
+                ctx.indexer_flags.as_ref()?.iter().any(|s| s == flag)
+            }
         };
         Some(matched != self.negate)
     }
