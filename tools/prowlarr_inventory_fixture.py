@@ -96,6 +96,7 @@ def exercise_search(api):
             assert "private-guid" not in json.dumps(view) and "private-provider-config" not in json.dumps(view)
             if kind=="movie":
                 assert len(offers)==60 and sum(s["omitted"] for s in sources)==30, sources
+                assert {o["indexer"] for o in offers}=={1,3,4,5,6}
                 assert any(s["indexer"]==7 and s["status"]=="Answered" and not s["returned"] for s in sources)
                 assert any(s["indexer"]==2 and s["status"]=="Unsupported" for s in sources)
             else:

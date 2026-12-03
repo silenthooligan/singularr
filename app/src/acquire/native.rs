@@ -268,7 +268,28 @@ pub async fn lookup(
         }
         answers.extend(join_all(reads).await);
     }
-    for (source, indexer, name, answer) in answers {
+    // Give every answering source a place before handing out a second result from any source.
+    // An alphabetically early indexer cannot consume the whole list.
+    let counts: Vec<usize> = answers
+        .iter()
+        .map(|(_, _, _, a)| {
+            a.as_ref()
+                .ok()
+                .and_then(|v| v.as_ref().ok())
+                .map_or(0, |p| p.offers.len().min(PER_SOURCE))
+        })
+        .collect();
+    let mut quotas = vec![0usize; counts.len()];
+    let mut remaining = OVERALL;
+    for position in 0..PER_SOURCE {
+        for (quota, count) in quotas.iter_mut().zip(&counts) {
+            if remaining > 0 && position < *count {
+                *quota += 1;
+                remaining -= 1
+            }
+        }
+    }
+    for ((source, indexer, name, answer), take) in answers.into_iter().zip(quotas) {
         let page = match answer {
             Ok(Ok(p)) => p,
             other => {
@@ -286,7 +307,6 @@ pub async fn lookup(
             }
         };
         let returned = page.offers.len();
-        let take = returned.min(OVERALL - result.offers.len()).min(PER_SOURCE);
         let omitted = page.omitted + returned - take;
         result.sources.push(SourceResult {
             connector: source.id().into(),
