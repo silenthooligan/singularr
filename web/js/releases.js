@@ -22,7 +22,7 @@
     const manager = list.manager.name;
     const canGrab = list.manager.canGrab;
     return [
-      { key: 'name', label: 'Release', always: true, td: 'c-wrap', m: 'main', render: r => html`<div class="mq-release-name"><span>${r.held ? html`<strong class="mq-release-current">Current file</strong>` : ''}${r.held ? html`<code>${r.name}</code>` : html`<button type="button" class="mq-release-detail" data-release-detail="${r.id}"><code>${r.name}</code></button>`}<small>${[r.singularr.group, r.singularr.edition, episodes(r)].filter(Boolean).join(' Ã‚Â· ')}</small><small class="mq-release-mobile">${[r.quality || r.singularr.quality, fmt.size(r.size), r.held ? words(r.manager.formats) : r.indexer, !r.held && signed(delta(r, baseline())) && `Difference ${signed(delta(r, baseline()))}`].filter(Boolean).join(' Ã‚Â· ')}</small></span>${copy(r)}</div>` },
+      { key: 'name', label: 'Release', always: true, td: 'c-wrap', m: 'main', render: r => html`<div class="mq-release-name"><span>${r.held ? html`<strong class="mq-release-current">Current file</strong>` : ''}${r.held ? html`<code>${r.name}</code>` : html`<button type="button" class="mq-release-detail" data-release-detail="${r.id}"><code>${r.name}</code></button>`}<small>${[r.singularr.group, r.singularr.edition, episodes(r)].filter(Boolean).join(' · ')}</small><small class="mq-release-mobile">${[r.quality || r.singularr.quality, fmt.size(r.size), r.held ? words(r.manager.formats) : r.indexer, !r.held && signed(delta(r, baseline())) && `Difference ${signed(delta(r, baseline()))}`].filter(Boolean).join(' · ')}</small></span>${copy(r)}</div>` },
       { key: 'quality', label: 'Quality', value: r => r.quality || r.singularr.quality || '', render: r => fmt.quality(r.quality || r.singularr.quality) },
       { key: 'size', label: 'Size', type: 'size' },
       { key: 'score', label: 'Singularr score', type: 'num', m: 'sub', value: r => r.singularr.score, render: r => number(r.singularr.score) },
@@ -119,7 +119,7 @@
 
   function open(t, scope = {}) {
     const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : scope.season != null ? `Season ${scope.season}` : t.year;
-    const d = MQ.drawer({ title: 'Interactive search', label: 'Interactive search', sub: [t.title, what].filter(Boolean).join(' Ã‚Â· '), wide: true, cls: 'mq-drawer--xl mq-release-drawer', onClose: MQ.table?.unmark });
+    const d = MQ.drawer({ title: 'Interactive search', label: 'Interactive search', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-drawer--xl mq-release-drawer', onClose: MQ.table?.unmark });
     const body = $('.mq-drawer-body', d.el);
     const endpoint = `/titles/${encodeURIComponent(t.id)}/releases${query(scope)}`;
     let rows = [], ctl, list, current;
@@ -145,7 +145,7 @@
       if (!alive()) return;
       rows = list.releases.map((r, id) => ({ ...r, id }));
       current = list.held[0];
-      body.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(rows.length, 'release')}</h3><span class="muted">${[list.manager.name, list.profile?.label, list.searched && fmt.datetime(list.searched)].filter(Boolean).join(' Ã‚Â· ')}</span></div>
+      body.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(rows.length, 'release')}</h3><span class="muted">${[list.manager.name, list.profile?.label, list.searched && fmt.datetime(list.searched)].filter(Boolean).join(' · ')}</span></div>
         ${list.held.length > 1 ? html`<label class="mq-release-baseline">Compare with <select class="mq-select" data-baseline>${list.held.map(h => html`<option value="${h.copyId}">${h.file}</option>`)}</select></label>` : current ? '' : html`<p class="muted">No file in the library for this search.</p>`}
         <div data-release-table></div>`);
       ctl = MQ.table($('[data-release-table]', body), {
