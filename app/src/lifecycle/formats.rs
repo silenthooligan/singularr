@@ -17,12 +17,13 @@ struct Row {
     key: String,
     formats: Vec<String>,
     score: Option<i32>,
+    indexer_flags: Option<Vec<String>>,
 }
 
 /// A manager's format book: its rows and its marker.
 pub async fn book(pool: &PgPool, manager: &str) -> Result<FormatBook, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT engine_file_id, key, formats, score FROM manager_file_formats WHERE manager = $1",
+        "SELECT engine_file_id, key, formats, score, indexer_flags FROM manager_file_formats WHERE manager = $1",
     )
     .bind(manager)
     .fetch_all(pool)
@@ -37,6 +38,7 @@ pub async fn book(pool: &PgPool, manager: &str) -> Result<FormatBook, sqlx::Erro
                         key: r.key,
                         formats: r.formats,
                         score: r.score,
+                        indexer_flags: r.indexer_flags,
                     },
                 )
             })
@@ -71,20 +73,27 @@ pub async fn write(
             .map(|k| Value::from(k.formats.clone()))
             .collect();
         let scores: Vec<Option<i32>> = changes.put.values().map(|k| k.score).collect();
+        let flags: Vec<Option<Value>> = changes
+            .put
+            .values()
+            .map(|k| k.indexer_flags.as_ref().map(|v| serde_json::json!(v)))
+            .collect();
         sqlx::query(
-            "INSERT INTO manager_file_formats (manager, engine_file_id, key, formats, score)
-             SELECT $1, f.id, f.key, ARRAY(SELECT jsonb_array_elements_text(f.formats)), f.score
-             FROM unnest($2::bigint[], $3::text[], $4::jsonb[], $5::integer[])
-                  AS f(id, key, formats, score)
+            "INSERT INTO manager_file_formats (manager, engine_file_id, key, formats, score, indexer_flags)
+             SELECT $1, f.id, f.key, ARRAY(SELECT jsonb_array_elements_text(f.formats)), f.score,
+                    CASE WHEN f.flags IS NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(f.flags)) END
+             FROM unnest($2::bigint[], $3::text[], $4::jsonb[], $5::integer[], $6::jsonb[])
+                  AS f(id, key, formats, score, flags)
              ON CONFLICT (manager, engine_file_id) DO UPDATE SET
                  key = EXCLUDED.key, formats = EXCLUDED.formats, score = EXCLUDED.score,
-                 updated_at = now()",
+                 indexer_flags = EXCLUDED.indexer_flags, updated_at = now()",
         )
         .bind(manager)
         .bind(&ids)
         .bind(&keys)
         .bind(&formats)
         .bind(&scores)
+        .bind(&flags)
         .execute(&mut *conn)
         .await?;
     }

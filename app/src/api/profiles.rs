@@ -622,6 +622,7 @@ fn held_release(f: &HeldFile) -> (ParsedRelease, EvalContext) {
         f.original_language.as_deref(),
         &f.languages,
         f.media_info.as_ref(),
+        f.indexer_flags.as_deref(),
     );
     (release, ctx)
 }

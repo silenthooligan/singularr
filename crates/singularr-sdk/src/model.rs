@@ -269,6 +269,9 @@ pub struct TitleFacts {
 /// One file as an engine reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FileFacts {
+    /// Canonical flag names. An empty list is an explicit report of no flags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexer_flags: Option<Vec<String>>,
     pub engine_file_id: i64,
     pub season_number: Option<i32>,
     /// Episodes the file holds, read from the library file name by the engine adapter.

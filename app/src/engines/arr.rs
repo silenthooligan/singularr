@@ -47,6 +47,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use singularr_core::guide::{App, tables};
 use singularr_core::naming::parse_library_name;
 use singularr_sdk::model::RatingSource;
 use std::collections::HashMap;
@@ -280,7 +281,14 @@ impl ArrClient {
             )
             .await?;
         expect_ok(&url, &res)?;
-        found_releases(&res.body).map_err(|e| EngineError::Decode {
+        found_releases(
+            &res.body,
+            match self.arr_kind() {
+                ArrKind::Radarr => App::Radarr,
+                ArrKind::Sonarr => App::Sonarr,
+            },
+        )
+        .map_err(|e| EngineError::Decode {
             engine: self.engine.id.clone(),
             what: "releases",
             message: e.to_string(),
@@ -677,6 +685,8 @@ struct RawQuality {
 #[serde(rename_all = "camelCase")]
 struct RawFile {
     id: i64,
+    #[serde(default)]
+    indexer_flags: Value,
     season_number: Option<i32>,
     relative_path: Option<String>,
     path: Option<String>,
@@ -1117,7 +1127,7 @@ fn episode_name(file_name: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn file_facts(raw: RawFile, has_edition: bool) -> FileFacts {
+fn file_facts(raw: RawFile, app: App) -> FileFacts {
     let relative_path = text(raw.relative_path)
         .or_else(|| text(raw.path))
         .unwrap_or_default();
@@ -1137,6 +1147,7 @@ fn file_facts(raw: RawFile, has_edition: bool) -> FileFacts {
         None => (None, None),
     };
     FileFacts {
+        indexer_flags: reported_flags(app, &raw.indexer_flags),
         engine_file_id: raw.id,
         season_number: raw.season_number.or(season.map(i32::from)),
         episode_numbers: episodes.into_iter().map(i32::from).collect(),
@@ -1151,7 +1162,7 @@ fn file_facts(raw: RawFile, has_edition: bool) -> FileFacts {
         arr_repack: revision.as_ref().and_then(|r| r.is_repack).unwrap_or(false),
         arr_quality: quality.and_then(|q| text(q.name)),
         arr_group: text(raw.release_group),
-        arr_edition: if has_edition {
+        arr_edition: if app == App::Radarr {
             Some(raw.edition.unwrap_or_default().trim().to_string())
         } else {
             None
@@ -1785,6 +1796,8 @@ pub fn import_mode(entry: &QueueEntry) -> ImportMode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawRelease {
+    #[serde(default)]
+    indexer_flags: Value,
     #[serde(default, deserialize_with = "lenient")]
     info_hash: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -1855,16 +1868,48 @@ fn rejection_words(list: Option<Vec<Value>>) -> Vec<String> {
         .collect()
 }
 
+/// Decode the manager's bitmask or list of enum names at the connector boundary.
+/// Keep malformed or unreported evidence unknown, including for negated rules.
+fn reported_flags(app: App, raw: &Value) -> Option<Vec<String>> {
+    let flags = tables::indexer_flags(app);
+    let bits = match raw {
+        Value::Number(n) => n.as_u64()?,
+        Value::Array(names) => {
+            let mut bits = 0;
+            for name in names {
+                let name = name.as_str()?;
+                let name = name.strip_prefix("G_").unwrap_or(name).replace('_', " ");
+                let (bit, _) = flags
+                    .iter()
+                    .find(|(_, label)| label.eq_ignore_ascii_case(&name))?;
+                bits |= *bit as u64;
+            }
+            bits
+        }
+        _ => return None,
+    };
+    Some(
+        flags
+            .iter()
+            .filter(|(bit, _)| bits & *bit as u64 != 0)
+            .map(|(_, label)| (*label).to_owned())
+            .collect(),
+    )
+}
+
 /// The releases of an interactive search's answer, each with the manager's word. A release
 /// without a guid, an indexer or a name cannot be grabbed and is left out.
-pub fn found_releases(answer: &[u8]) -> Result<Vec<FoundRelease>, serde_json::Error> {
+pub fn found_releases(answer: &[u8], app: App) -> Result<Vec<FoundRelease>, serde_json::Error> {
     let raw: Vec<RawRelease> = serde_json::from_slice(answer)?;
-    Ok(raw.into_iter().filter_map(found_release).collect())
+    Ok(raw
+        .into_iter()
+        .filter_map(|row| found_release(row, app))
+        .collect())
 }
 
 /// A release with a guid, an indexer and a name; one without any of them cannot be grabbed and
 /// is left out.
-fn found_release(raw: RawRelease) -> Option<FoundRelease> {
+fn found_release(raw: RawRelease, app: App) -> Option<FoundRelease> {
     let guid = text(raw.guid)?;
     let indexer_id = raw.indexer_id.filter(|n| *n > 0)?;
     let name = text(raw.title)?;
@@ -1874,6 +1919,7 @@ fn found_release(raw: RawRelease) -> Option<FoundRelease> {
         .or(raw.episode_numbers)
         .unwrap_or_default();
     Some(FoundRelease {
+        indexer_flags: reported_flags(app, &raw.indexer_flags),
         info_hash: text(raw.info_hash),
         guid,
         indexer_id,
@@ -2054,6 +2100,7 @@ impl Radarr {
                     .filter_map(|n| text(n.name.clone()))
                     .collect(),
                 score: raw.custom_format_score,
+                indexer_flags: reported_flags(App::Radarr, &raw.indexer_flags),
             });
             let entry = match told {
                 Some(told) => {
@@ -2067,6 +2114,7 @@ impl Radarr {
             if let Some(entry) = entry {
                 file.arr_custom_formats = entry.formats;
                 file.arr_score = entry.score;
+                file.indexer_flags = entry.indexer_flags.or_else(|| file.indexer_flags.take());
             }
         }
         // The entries of files that are gone go. A stale book keeps what this read was told.
@@ -2162,7 +2210,7 @@ impl LibraryEngine for Radarr {
                     .and_then(|id| profiles.get(&id).cloned());
                 let files: Vec<FileFacts> = m
                     .movie_file
-                    .map(|f| file_facts(f, true))
+                    .map(|f| file_facts(f, App::Radarr))
                     .into_iter()
                     .collect();
                 let ratings = m.ratings.unwrap_or_default();
@@ -2239,7 +2287,7 @@ impl LibraryEngine for Radarr {
             .movie_files(&[engine_title_id])
             .await?
             .into_values()
-            .map(|f| file_facts(f, true))
+            .map(|f| file_facts(f, App::Radarr))
             .collect())
     }
 
@@ -2458,7 +2506,10 @@ impl LibraryEngine for Sonarr {
                 &format!("/episodefile?seriesId={engine_title_id}"),
             )
             .await?;
-        Ok(files.into_iter().map(|f| file_facts(f, false)).collect())
+        Ok(files
+            .into_iter()
+            .map(|f| file_facts(f, App::Sonarr))
+            .collect())
     }
 
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
@@ -3894,6 +3945,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn indexer_flag_evidence_respects_the_reporting_manager() {
+        for (app, bits, named) in [
+            (
+                App::Radarr,
+                33,
+                json!(["G_Internal", "G_Freeleech", "G_Internal"]),
+            ),
+            (App::Sonarr, 9, json!(["Internal", "Freeleech"])),
+        ] {
+            let flags = Some(vec!["Freeleech".to_owned(), "Internal".to_owned()]);
+            assert_eq!(reported_flags(app, &named), flags);
+            assert_eq!(reported_flags(app, &json!(bits)), flags);
+            for empty in [json!(0), json!([])] {
+                assert_eq!(reported_flags(app, &empty), Some(vec![]));
+            }
+            for bad in [
+                Value::Null,
+                json!(-1),
+                json!("1"),
+                json!([123]),
+                json!(["typo"]),
+            ] {
+                assert_eq!(reported_flags(app, &bad), None);
+            }
+        }
+        assert_eq!(
+            reported_flags(App::Radarr, &json!(8)),
+            Some(vec!["PTP Golden".into()])
+        );
+        assert_eq!(
+            reported_flags(App::Sonarr, &json!(32)),
+            Some(vec!["Freeleech75".into()])
+        );
+    }
+
     /// The interactive search asks with GET and a limit of its own, and every release comes
     /// back with the manager's reading, formats, score and rejections.
     #[tokio::test]
@@ -3928,10 +4015,11 @@ mod tests {
         assert_eq!((first.score, first.approved), (Some(1750), false));
         assert_eq!(first.formats.len(), 5);
         assert!(first.rejections[0].contains("open[ ._-]?matte"));
+        assert_eq!(first.indexer_flags, Some(vec!["Freeleech".into()]));
         assert_eq!((first.seeders, first.age_days), (Some(4), Some(144)));
         assert_eq!(first.grabs, None);
         assert!(found.iter().any(|r| r.info_hash.is_some()));
-        let usenet = found_releases(br#"[{"guid":"release","title":"A movie","indexerId":9,"protocol":"usenet","grabs":0}]"#).unwrap();
+        let usenet = found_releases(br#"[{"guid":"release","title":"A movie","indexerId":9,"protocol":"usenet","grabs":0}]"#, App::Radarr).unwrap();
         assert_eq!((usenet[0].grabs, usenet[0].seeders), (Some(0), None));
         assert_eq!(first.group.as_deref(), Some("FraMeSToR"));
         assert!(
@@ -3960,6 +4048,8 @@ mod tests {
         assert_eq!(found.len(), 110);
         assert_eq!(found.iter().filter(|r| r.approved).count(), 20);
         let first = &found[0];
+        assert_eq!(first.indexer_flags, Some(vec![]));
+        assert_eq!(found[1].indexer_flags, Some(vec!["Freeleech".into()]));
         assert_eq!((first.season, first.episodes.clone()), (Some(2), vec![1]));
         assert_eq!(first.quality.as_deref(), Some("WEBDL-1080p"));
         assert!(first.approved && first.rejections.is_empty());

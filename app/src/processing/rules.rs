@@ -207,6 +207,7 @@ impl RuleFile {
             row.original_language.as_deref(),
             &row.languages,
             row.media_info.as_ref(),
+            row.indexer_flags.as_deref(),
         );
         let seconds = row
             .media_info

@@ -565,6 +565,7 @@ pub struct CopyRow {
     pub arr_custom_formats: Vec<String>,
     pub arr_score: Option<i32>,
     pub languages: Vec<String>,
+    pub indexer_flags: Option<Vec<String>>,
     pub media_info: Option<serde_json::Value>,
     pub parsed: serde_json::Value,
     pub held: serde_json::Value,
@@ -632,6 +633,7 @@ impl CopyRow {
             arr_proper: self.arr_proper,
             arr_repack: self.arr_repack,
             arr_custom_formats: self.arr_custom_formats.clone(),
+            indexer_flags: self.indexer_flags.clone(),
             arr_score: self.arr_score,
             languages: self.languages.clone(),
             media_info: self.media_info.clone(),
@@ -709,7 +711,7 @@ const COPY_SELECT: &str =
         c.engine_title_id, c.engine_file_id, c.lane, c.season_number, c.episode_numbers,
         c.relative_path, c.scene_name, c.original_path, c.release_name, c.name_source,
         c.size_bytes, c.date_added, c.arr_quality, c.arr_group, c.arr_edition,
-        c.arr_custom_formats, c.arr_score, c.languages, c.media_info, c.parsed, c.verdict,
+        c.arr_custom_formats, c.arr_score, c.languages, c.indexer_flags, c.media_info, c.parsed, c.verdict,
         c.mq_quality, c.mq_group, c.mq_edition, c.mq_score, c.diff_quality, c.diff_group,
         c.diff_edition, c.diff_score, c.protections, c.assessed_with, c.edition_tag, c.first_seen_at, c.updated_at,
         c.held, c.arr_only_formats, c.mq_only_traits, c.arr_proper, c.arr_repack,
@@ -862,6 +864,7 @@ pub struct SimRow {
     pub release_name: String,
     pub size_bytes: i64,
     pub held: serde_json::Value,
+    pub indexer_flags: Option<Vec<String>>,
     pub media_info: Option<serde_json::Value>,
     pub languages: Vec<String>,
     pub original_language: Option<String>,
@@ -871,7 +874,7 @@ pub struct SimRow {
 pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
     sqlx::query_as::<_, SimRow>(
         "SELECT c.id, c.title_id, t.title, c.library_id, c.lane, c.release_name, c.size_bytes,
-                c.held, c.media_info, c.languages, t.original_language,
+                c.held, c.indexer_flags, c.media_info, c.languages, t.original_language,
                 COALESCE(te.tags, '{}') AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
@@ -899,6 +902,7 @@ pub struct RuleFileRow {
     pub relative_path: String,
     pub size_bytes: i64,
     pub held: serde_json::Value,
+    pub indexer_flags: Option<Vec<String>>,
     pub media_info: Option<serde_json::Value>,
     pub languages: Vec<String>,
     pub original_language: Option<String>,
@@ -941,7 +945,7 @@ pub fn rule_file_rows<'p>(
 ) -> futures::stream::BoxStream<'p, Result<RuleFileRow, sqlx::Error>> {
     sqlx::query_as::<_, RuleFileRow>(
         "SELECT c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
-                te.path AS folder, c.relative_path, c.size_bytes, c.held, c.media_info,
+                te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
                 c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
@@ -1314,10 +1318,10 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
                              mq_edition, mq_score, diff_quality, diff_group, diff_edition,
                              diff_score, protections, assessed_with, facts_hash, held,
                              arr_only_formats, mq_only_traits, arr_proper, arr_repack,
-                             edition_key, edition_label, edition_marked, edition_rank)
+                             edition_key, edition_label, edition_marked, edition_rank, indexer_flags)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
                  $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
-                 $36, $37, $38, $39, $40, $41, $42, $43, $44)
+                 $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)
          ON CONFLICT (engine, engine_file_id) DO UPDATE SET
              title_id = EXCLUDED.title_id, engine_title_id = EXCLUDED.engine_title_id,
              lane = EXCLUDED.lane, season_number = EXCLUDED.season_number,
@@ -1327,7 +1331,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
              size_bytes = EXCLUDED.size_bytes, date_added = EXCLUDED.date_added,
              arr_quality = EXCLUDED.arr_quality, arr_group = EXCLUDED.arr_group,
              arr_edition = EXCLUDED.arr_edition, arr_custom_formats = EXCLUDED.arr_custom_formats,
-             arr_score = EXCLUDED.arr_score, languages = EXCLUDED.languages,
+             indexer_flags = EXCLUDED.indexer_flags, arr_score = EXCLUDED.arr_score, languages = EXCLUDED.languages,
              media_info = EXCLUDED.media_info, parsed = EXCLUDED.parsed, verdict = EXCLUDED.verdict,
              mq_quality = EXCLUDED.mq_quality, mq_group = EXCLUDED.mq_group,
              mq_edition = EXCLUDED.mq_edition, mq_score = EXCLUDED.mq_score,
@@ -1387,6 +1391,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
     .bind(&a.edition.label)
     .bind(a.edition.marked)
     .bind(a.edition_rank)
+    .bind(&f.indexer_flags)
     .fetch_one(conn)
     .await
 }
@@ -2988,6 +2993,7 @@ pub struct HeldFile {
     pub edition_label: String,
     pub edition_marked: bool,
     pub held: serde_json::Value,
+    pub indexer_flags: Option<Vec<String>>,
     pub media_info: Option<serde_json::Value>,
     pub languages: Vec<String>,
     pub original_language: Option<String>,
@@ -3012,7 +3018,7 @@ pub async fn held_files_of_title(
         "SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
-                c.edition_label, c.edition_marked, c.held, c.media_info, c.languages,
+                c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
                 t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM copies c
@@ -3044,7 +3050,7 @@ pub async fn held_files_sample(
         "SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
-                c.edition_label, c.edition_marked, c.held, c.media_info, c.languages,
+                c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
                 t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM copies c
@@ -3076,7 +3082,7 @@ pub async fn held_files_of_kind(
         "SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
-                c.edition_label, c.edition_marked, c.held, c.media_info, c.languages,
+                c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
                 t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM copies c

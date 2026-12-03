@@ -3637,11 +3637,14 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         return;
     };
     let recorded = Recorded::new();
+    let mut movie_files: serde_json::Value =
+        serde_json::from_str(&fixture("radarr_moviefile.json")).unwrap();
+    movie_files[0]["indexerFlags"] = serde_json::json!(33);
     record_radarr(
         &recorded,
         RADARR,
         &fixture("radarr_movie.json"),
-        &fixture("radarr_moviefile.json"),
+        &movie_files.to_string(),
     );
     record_sonarr(&recorded, &fixture("sonarr_episodefile.json"));
     recorded.answer(
@@ -3714,6 +3717,27 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         assert!(ended.ok(), "{key}: {ended:?}");
     }
 
+    let copy_id: i64 =
+        sqlx::query_scalar("SELECT id FROM copies WHERE engine = 'radarr' AND engine_file_id = $1")
+            .bind(movie_files[0]["id"].as_i64().unwrap())
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    let row = singularr::catalog::store::copy(&t.pool, copy_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.file_facts().indexer_flags,
+        Some(vec!["Freeleech".into(), "Internal".into()])
+    );
+    let book = singularr::lifecycle::formats::book(&t.pool, "radarr")
+        .await
+        .unwrap();
+    assert_eq!(
+        book.files[&movie_files[0]["id"].as_i64().unwrap()].indexer_flags,
+        row.indexer_flags
+    );
     // The claims: Radarr's queue and history, Sonarr's queue.
     let claimed: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT manager, source, count(*) FROM download_claims GROUP BY 1, 2 ORDER BY 1, 2",
@@ -20385,6 +20409,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
     // The grab of the pack: the first of its entries confirms it.
     let avatar = title_with_tvdb(&t.pool, 385925).await;
     let release = singularr::engines::FoundRelease {
+        indexer_flags: None,
         info_hash: None,
         guid: "https://indexer.example.org/guid/5e4a0c7d1b2f".to_string(),
         indexer_id: 18,
