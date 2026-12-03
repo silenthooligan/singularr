@@ -1,5 +1,6 @@
 """Serve provider-specific Native search as Torznab inside the acquisition VPN."""
 import gzip
+import hashlib
 import http.client
 import io
 import json
@@ -95,14 +96,17 @@ def caps(adapter):
     return root
 
 
-def feed(rows, limit):
+def feed(source, rows, limit):
     root = ET.Element("rss", version="2.0")
     channel = ET.SubElement(root, "channel")
     ET.SubElement(channel, f"{{{NAMESPACE}}}response", total=str(len(rows)), offset="0")
-    for title, size, imdb in rows[:limit]:
+    for title, size, imdb, provider_id in rows[:limit]:
         if not isinstance(title, str) or not title.strip():
             continue
         item = ET.SubElement(channel, "item")
+        identity = [source, str(provider_id)] if provider_id else [source, title, size, imdb]
+        digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        ET.SubElement(item, "guid", isPermaLink="false").text = "urn:singularr:" + digest
         ET.SubElement(item, "title").text = re.sub(r"[^\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010ffff]", "", title.strip())[:700]
         if size is not None:
             ET.SubElement(item, "size").text = str(size)
@@ -156,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(429)
         try:
             result = fetch(route, term, limit)
-            self.answer(200, feed(result, limit))
+            self.answer(200, feed(match[1], result, limit))
         except HTTPError as exc:
             self.answer(exc.code if exc.code in (401, 403, 429) else 502)
         except (TimeoutError, URLError, OSError, EOFError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):

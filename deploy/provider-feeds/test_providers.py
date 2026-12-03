@@ -15,6 +15,16 @@ import server
 
 
 class ProviderTests(unittest.TestCase):
+    def test_duplicate_titles_have_stable_source_scoped_ids(self):
+        rows = [providers.Candidate("Example", 42, provider_id="private-link-1"),
+                providers.Candidate("Example", 42, provider_id="private-link-2"),
+                providers.Candidate("Another", None)]
+        def ids(source):
+            return [g.text for g in server.feed(source, rows, 15).findall("./channel/item/guid")]
+        self.assertEqual(ids("first"), ids("first"))
+        self.assertEqual(len(set(ids("first") + ids("second"))), 6)
+        self.assertNotIn(b"private-link", ET.tostring(server.feed("first", rows, 15)))
+
     def test_compressed_page_and_expansion_limit(self):
         page = b"<html>Example</html>"
         response = io.BytesIO(gzip.compress(page))
@@ -26,13 +36,13 @@ class ProviderTests(unittest.TestCase):
             server.read_body(response)
 
     def test_document_formats(self):
-        self.assertEqual(providers.parse("knaben", b'{"hits":[{"title":"Example","bytes":45}]}'), [("Example", 45, None)])
+        self.assertEqual(providers.parse("knaben", b'{"hits":[{"id":"item-1","title":"Example","bytes":45}]}'), [("Example", 45, None, "item-1")])
         self.assertEqual(providers.parse("thepiratebay", b'[{"id":"0","name":"No results"}]'), [])
-        self.assertEqual(providers.parse("nyaasi", b'<rss><channel><item><title>Example</title><size>1.5 GiB</size></item></channel></rss>'), [("Example", 1610612736, None)])
+        self.assertEqual(providers.parse("nyaasi", b'<rss><channel><item><guid>entry-2</guid><title>Example</title><size>1.5 GiB</size></item></channel></rss>'), [("Example", 1610612736, None, "entry-2")])
         self.assertEqual(providers.parse("yts", b'{"status":"ok","data":{"movie_count":0}}'), [])
         movie = {"title_long": "Example (2020)", "imdb_code": "tt1234567", "torrents": [{"quality": "1080p", "size_bytes": 42}]}
         found = providers.parse("yts", json.dumps({"status": "ok", "data": {"movie_count": 1, "movies": [movie]}}))
-        self.assertEqual(found, [("Example (2020) 1080p YTS", 42, "tt1234567")])
+        self.assertEqual(found, [("Example (2020) 1080p YTS", 42, "tt1234567", None)])
         with self.assertRaises(ValueError):
             providers.parse("torrentbyte", b"<html>Sign in</html>")
 
@@ -52,7 +62,11 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(set(cases), set(providers.PAGES))
         for adapter, page in cases.items():
             with self.subTest(adapter=adapter):
-                self.assertEqual(providers.parse(adapter, page.encode()), [("Example", None, None)])
+                result = providers.parse(adapter, page.encode())
+                self.assertEqual([row.name for row in result], ["Example"])
+                guid = server.feed(adapter, result, 15).find("./channel/item/guid")
+                self.assertRegex(guid.text, r"^urn:singularr:[a-f0-9]{64}$")
+                self.assertEqual(guid.get("isPermaLink"), "false")
                 self.assertIn("A%2FB", providers.search_path(adapter, "A/B", 15))
 
     def test_origin_and_cookie_validation(self):
@@ -82,11 +96,12 @@ class SearchTests(unittest.TestCase):
             conn.close()
 
     def test_scope_and_refusal(self):
-        with patch("server.vpn_ready", return_value=True), patch("server.fetch", return_value=[("Example", 42, "tt1234567")]) as read:
+        with patch("server.vpn_ready", return_value=True), patch("server.fetch", return_value=[providers.Candidate("Example", 42, "tt1234567", "upstream-id")]) as read:
             status, body = self.get("t=tvsearch&q=Example&season=1&ep=2&limit=15")
             self.assertEqual(status, 200)
             self.assertEqual(read.call_args.args[1:], ("Example S01E02", 15))
             self.assertEqual(ET.fromstring(body).findtext("./channel/item/title"), "Example")
+            self.assertIsNotNone(ET.fromstring(body).findtext("./channel/item/guid"))
             read.side_effect = HTTPError("https://feed.example", 429, "limited", {}, None)
             self.assertEqual(self.get("t=movie&q=Example")[0], 429)
             self.assertEqual(self.get("t=tvsearch&q=Example&season=1")[0], 400)

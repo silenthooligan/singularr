@@ -3,6 +3,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from typing import NamedTuple
 from urllib.parse import quote, urlencode
 
 from bs4 import BeautifulSoup
@@ -31,6 +32,13 @@ PAGES = {
     "uindex": Page("search.php?search={q}&c=0", 'table.sr-table tr:has(a[href^="/details.php?id="])', 'a[href^="/details.php?id="]', "td.sr-col-size", empty="no results"),
 }
 ADAPTERS = set(PAGES) | {"knaben", "thepiratebay", "nyaasi", "yts"}
+
+
+class Candidate(NamedTuple):
+    name: str
+    size: int | None
+    imdb: str | None = None
+    provider_id: str | None = None
 
 
 def search_path(adapter, query, limit):
@@ -77,7 +85,9 @@ def html_rows(adapter, data):
             name = title.get_text(" ", strip=True)
         size = row.select_one(spec.size) if spec.size else None
         if name:
-            items.append((name, byte_size(size.get_text(" ", strip=True)) if size else None, None))
+            link = title if title.has_attr("href") else title.select_one("a[href]")
+            items.append(Candidate(name, byte_size(size.get_text(" ", strip=True)) if size else None,
+                                   provider_id=link.get("href") if link else None))
     if items:
         return items
     words = soup.get_text(" ", strip=True).casefold()
@@ -93,17 +103,18 @@ def parse(adapter, data):
         feed = ET.fromstring(data)
         if feed.tag != "rss" or feed.find("channel") is None:
             raise ValueError("Unrecognized RSS")
-        return [(r.findtext("title"), byte_size(r.findtext("{*}size")), None) for r in feed.findall("./channel/item")]
+        return [Candidate(r.findtext("title"), byte_size(r.findtext("{*}size")),
+                          provider_id=r.findtext("guid") or r.findtext("link")) for r in feed.findall("./channel/item")]
     doc = json.loads(data)
     if adapter == "knaben":
         hits = doc["hits"] if isinstance(doc, dict) else doc
         if not isinstance(hits, list):
             raise ValueError("Unrecognized hits")
-        return [(r["title"], byte_size(r.get("bytes")), None) for r in hits]
+        return [Candidate(r["title"], byte_size(r.get("bytes")), provider_id=r.get("id") or r.get("hash")) for r in hits]
     if adapter == "thepiratebay":
         if not isinstance(doc, list):
             raise ValueError("Unrecognized results")
-        return [(r["name"], byte_size(r.get("size")), r.get("imdb")) for r in doc if str(r["id"]) != "0"]
+        return [Candidate(r["name"], byte_size(r.get("size")), r.get("imdb"), str(r["id"])) for r in doc if str(r["id"]) != "0"]
     if doc.get("status") != "ok":
         raise ValueError("Movie provider unavailable")
     data = doc["data"]
@@ -112,5 +123,6 @@ def parse(adapter, data):
     for movie in movies:
         for release in movie.get("torrents", []):
             parts = [movie.get("title_long") or movie["title"], release.get("quality"), release.get("type"), release.get("video_codec"), release.get("edition"), "YTS"]
-            items.append((" ".join(str(p) for p in parts if p), byte_size(release.get("size_bytes")), movie.get("imdb_code")))
+            items.append(Candidate(" ".join(str(p) for p in parts if p), byte_size(release.get("size_bytes")),
+                                   movie.get("imdb_code"), release.get("hash")))
     return items
