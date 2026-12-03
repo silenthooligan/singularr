@@ -1,0 +1,31 @@
+# Use with docker-compose.yml and compose.acquisition-vpn.yml.
+services:
+  acquisition-vpn:
+    environment:
+      FIREWALL_INPUT_PORTS: "8787,8790"
+  provider-feeds:
+    build: ./deploy/provider-feeds
+    network_mode: service:acquisition-vpn
+    depends_on:
+      acquisition-vpn:
+        condition: service_healthy
+        restart: true
+    environment:
+      PROVIDER_BIND: 0.0.0.0
+    volumes:
+      - type: bind
+        source: ${SINGULARR_PROVIDER_CONFIG:-./instance/providers.json}
+        target: /config/providers.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SINGULARR_PROVIDER_SECRETS:-./secrets/provider-feeds}
+        target: /run/provider-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
