@@ -1914,13 +1914,15 @@ fn found_release(raw: RawRelease, app: App) -> Option<FoundRelease> {
     let indexer_id = raw.indexer_id.filter(|n| *n > 0)?;
     let name = text(raw.title)?;
     let mapped_episodes = raw.mapped_episode_numbers.filter(|n| !n.is_empty());
-    let (season, episodes) = match (raw.mapped_season_number, mapped_episodes) {
-        (Some(season), Some(episodes)) => (Some(season), episodes),
-        (Some(season), None) if Some(season) != raw.season_number => (Some(season), Vec::new()),
-        (None, Some(episodes)) if Some(&episodes) != raw.episode_numbers.as_ref() => {
-            (None, episodes)
-        }
-        _ => (raw.season_number, raw.episode_numbers.unwrap_or_default()),
+    // Even within one season, scene episode numbers may differ from the mapped numbers.
+    // A partial mapping is evidence for only the axis it actually supplies.
+    let (season, episodes) = if raw.mapped_season_number.is_some() || mapped_episodes.is_some() {
+        (
+            raw.mapped_season_number,
+            mapped_episodes.unwrap_or_default(),
+        )
+    } else {
+        (raw.season_number, raw.episode_numbers.unwrap_or_default())
     };
     Some(FoundRelease {
         indexer_flags: reported_flags(app, &raw.indexer_flags),
@@ -3993,7 +3995,8 @@ mod tests {
             (Value::Null, json!([9]), None, vec![9]),
             (json!(2), json!([9]), Some(2), vec![9]),
             (Value::Null, Value::Null, Some(1), vec![3]),
-            (json!(1), json!([]), Some(1), vec![3]),
+            (json!(1), json!([]), Some(1), vec![]),
+            (Value::Null, json!([3]), None, vec![3]),
         ] {
             let mut raw = record.clone();
             raw["mappedSeasonNumber"] = mapped_season;
