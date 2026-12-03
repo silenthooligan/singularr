@@ -46,6 +46,7 @@ fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, Engine
         page.offers.push(IndexerOffer {
             item_key: String::new(),
             published: None,
+            attributes: Default::default(),
             name,
             size: row.size.filter(|n| *n > 0),
             tmdb: row.tmdb_id.filter(|n| *n > 0),

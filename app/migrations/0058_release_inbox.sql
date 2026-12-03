@@ -8,6 +8,8 @@ CREATE TABLE release_collectors (
     interval_minutes integer NOT NULL CHECK(interval_minutes BETWEEN 1 AND 1440),
     next_at timestamptz NOT NULL DEFAULT now(),
     last_ok timestamptz,
+    rss_due timestamptz NOT NULL DEFAULT now(),
+    last_snapshot timestamptz,
     push_cursor bigint NOT NULL DEFAULT 0,
     push_epoch text,
     anchor text,

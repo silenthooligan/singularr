@@ -54,9 +54,6 @@ pub(crate) async fn reserve(
         .await?;
         let Some(r) = row else { return Ok(Ok(None)) };
         let key: String = r.get("account_key");
-        if bg && r.get::<String, _>("mode") == "announce" {
-            return Ok(Ok(None));
-        }
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,41))")
             .bind(&key)
             .execute(&mut *tx)
@@ -82,7 +79,14 @@ impl QueryEndpoint for Budgeted {
         let bg = params
             .iter()
             .any(|(key, _)| matches!(*key, "offset" | "since"));
-        let key = reserve(&self.pool, &self.source, bg).await?;
+        let spool = params
+            .iter()
+            .any(|(k, v)| *k == "t" && v == "announcements");
+        let key = if spool {
+            None
+        } else {
+            reserve(&self.pool, &self.source, bg).await?
+        };
         let res = self.endpoint.once(params).await?;
         if res.status == 429
             && let Some(key) = key
@@ -138,6 +142,13 @@ pub async fn configure(pool: &PgPool, id: &str, s: CollectorSettings) -> AppResu
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,41))")
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM release_collectors WHERE account_key=$1 AND source_id::text<>$2 AND (daily_limit<>$3 OR manual_reserve<>$4))").bind(key).bind(id).bind(s.daily_limit).bind(s.manual_reserve).fetch_one(&mut *tx).await?{
+        return Err(AppError::bad_request("Sources sharing an account must use the same allowance and manual reserve."))
+    }
     let rev: Option<i64> = sqlx::query_scalar(
         "SELECT revision FROM release_collectors WHERE source_id::text=$1 FOR UPDATE",
     )
@@ -180,7 +191,7 @@ async fn record(
         .execute(&mut **tx)
         .await?;
     } else {
-        sqlx::query("UPDATE release_observations SET last_seen=now() WHERE source_id::text=$1 AND item_key=$2").bind(id).bind(&offer.item_key).execute(&mut **tx).await?;
+        sqlx::query("UPDATE release_observations SET last_seen=now() WHERE source_id=$1::text::uuid AND item_key=$2").bind(id).bind(&offer.item_key).execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -288,7 +299,11 @@ impl Collector {
         let saved = feeds::one(&self.pool, id).await?;
         let source = self.sources.get(&self.pool, &self.config, &saved)?;
         let mode: String = row.get("mode");
-        let page = if mode == "announce" {
+        let rss_due: chrono::DateTime<chrono::Utc> = row.get("rss_due");
+        let push = mode == "announce"
+            && (row.get::<Option<String>, _>("push_epoch").is_none()
+                || rss_due > chrono::Utc::now());
+        let page = if push {
             source.announcements(row.get("push_cursor"), 200).await
         } else {
             source.recent(offset as usize, 50).await
@@ -301,12 +316,7 @@ impl Collector {
         let interval: i32 = row.get("interval_minutes");
         let budget =
             i64::from(row.get::<i32, _>("daily_limit") - row.get::<i32, _>("manual_reserve"));
-        let cadence = if mode == "announce" {
-            60
-        } else {
-            i64::from(interval) * 60
-        }
-        .max(if mode == "announce" {
+        let cadence = if push { 60 } else { i64::from(interval) * 60 }.max(if push {
             0
         } else {
             (86400 + budget - 1) / budget
@@ -321,7 +331,7 @@ impl Collector {
                     }) => "Allowance or tracker cooldown",
                     _ => "Feed unavailable",
                 };
-                sqlx::query("UPDATE release_collectors SET coverage=$2,next_at=now()+make_interval(secs=>$3) WHERE source_id::text=$1").bind(id).bind(state).bind(cadence as f64).execute(&mut *tx).await?;
+                sqlx::query("UPDATE release_collectors SET coverage=$2,next_at=CASE WHEN mode='announce' THEN now()+interval '60 seconds' ELSE now()+make_interval(secs=>$3) END,rss_due=CASE WHEN mode='announce' THEN now()+make_interval(secs=>$3) ELSE rss_due END WHERE source_id::text=$1").bind(id).bind(state).bind(cadence as f64).execute(&mut *tx).await?;
                 tx.commit().await?;
                 return Ok(false);
             }
@@ -337,7 +347,7 @@ impl Collector {
                     record(&mut tx, id, offer).await?;
                 }
             }
-            sqlx::query("UPDATE release_collectors SET push_epoch=$2,push_cursor=$3,coverage=$4,last_ok=now(),next_at=now()+interval '60 seconds',scan_started=NULL,gap_at=CASE WHEN $5 THEN coalesce(gap_at,now()) ELSE gap_at END WHERE source_id::text=$1").bind(id).bind(delivery.epoch).bind(if reset{0}else{delivery.cursor}).bind(delivery.state).bind(reset||delivery.gap).execute(&mut *tx).await?;
+            sqlx::query("UPDATE release_collectors SET push_epoch=$2,push_cursor=$3,coverage=$4,rss_due=CASE WHEN $5 AND (last_snapshot IS NULL OR last_snapshot < now()-make_interval(mins=>interval_minutes)) THEN now() ELSE rss_due END,last_ok=now(),next_at=now()+interval '60 seconds',scan_started=NULL,gap_at=CASE WHEN $5 THEN coalesce(gap_at,now()) ELSE gap_at END WHERE source_id::text=$1").bind(id).bind(delivery.epoch).bind(if reset{0}else{delivery.cursor}).bind(delivery.state).bind(reset||delivery.gap).execute(&mut *tx).await?;
             tx.commit().await?;
             return Ok(true);
         }
@@ -347,14 +357,14 @@ impl Collector {
         let overlap = old
             .as_ref()
             .is_some_and(|key| page.offers.iter().any(|o| &o.item_key == key));
-        let full = page.offers.len() >= 50;
+        let full = page.has_more.unwrap_or(page.offers.len() >= 50);
         let repeated = offset > 0
             && head
                 .as_ref()
                 .is_some_and(|key| page.offers.first().is_some_and(|o| &o.item_key == key));
         let recover =
             old.is_some() && !overlap && full && !repeated && offset < 5000 && page.omitted == 0;
-        let gap = old.is_some() && !overlap && !recover || page.omitted > 0;
+        let gap = old.is_some() && !overlap && !recover || page.omitted > 0 || page.malformed > 0;
         for offer in &page.offers {
             record(&mut tx, id, offer).await?
         }
@@ -367,9 +377,20 @@ impl Collector {
         } else {
             "Initial snapshot"
         };
-        let next = cadence;
-        sqlx::query("UPDATE release_collectors SET coverage=$2,last_ok=now(),next_at=now()+make_interval(secs=>$3),pending_head=CASE WHEN $4 THEN $5 END,anchor=CASE WHEN $4 THEN anchor ELSE coalesce($5,anchor) END,page_offset=CASE WHEN $4 THEN $6 ELSE 0 END,scan_started=CASE WHEN $4 THEN scan_started END,gap_at=CASE WHEN $7 THEN coalesce(gap_at,scan_started,now()) ELSE gap_at END WHERE source_id::text=$1")
-            .bind(id).bind(status).bind(next as f64).bind(recover).bind(head).bind(offset+page.offers.len() as i32).bind(gap).execute(&mut *tx).await?;
+        let fresh = old
+            .as_ref()
+            .and_then(|key| page.offers.iter().position(|o| &o.item_key == key));
+        let last: Option<chrono::DateTime<chrono::Utc>> = row.get("last_snapshot");
+        let next = match (fresh, last) {
+            (Some(n), Some(last)) if !recover => {
+                let elapsed = (chrono::Utc::now() - last).num_seconds().max(1);
+                (elapsed.saturating_mul(25) / i64::try_from(n.max(1)).unwrap_or(50))
+                    .clamp(cadence, cadence.saturating_mul(4))
+            }
+            _ => cadence,
+        };
+        sqlx::query("UPDATE release_collectors SET coverage=$2,last_ok=now(),last_snapshot=now(),rss_due=now()+make_interval(secs=>CASE WHEN $4 THEN $3 ELSE greatest($3,21600::float8) END),next_at=CASE WHEN mode='announce' THEN now()+interval '60 seconds' ELSE now()+make_interval(secs=>$3) END,pending_head=CASE WHEN $4 THEN $5 END,anchor=CASE WHEN $4 THEN anchor WHEN $8 THEN anchor ELSE coalesce($5,anchor) END,page_offset=CASE WHEN $4 THEN $6 ELSE 0 END,scan_started=CASE WHEN $4 THEN scan_started END,gap_at=CASE WHEN $7 THEN coalesce(gap_at,scan_started,now()) ELSE gap_at END WHERE source_id::text=$1")
+            .bind(id).bind(status).bind(next as f64).bind(recover).bind(head).bind(offset+page.offers.len() as i32).bind(gap).bind(page.malformed>0 || page.omitted>0).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
     }

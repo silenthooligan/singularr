@@ -416,6 +416,7 @@ mod tests {
         IndexerOffer {
             item_key: "fixture".into(),
             published: None,
+            attributes: Default::default(),
             name: name.into(),
             size: None,
             tmdb: None,
@@ -423,6 +424,36 @@ mod tests {
             imdb: None,
             flags: None,
         }
+    }
+    #[test]
+    fn a_qualifying_offer_after_the_display_cut_survives() {
+        let mut result = Results::default();
+        for n in 0..90 {
+            result.offers.push(Offer {
+                name: format!("release-{n:02}"),
+                source: "feed".into(),
+                connector: "feed-test".into(),
+                indexer: 1,
+                size: None,
+                quality: None,
+                edition: None,
+                identity: "Matched by provider ID".into(),
+                score: Some(if n == 89 { 1850 } else { 0 }),
+                profile_result: Some(
+                    if n == 89 {
+                        "Meets profile"
+                    } else {
+                        "Below minimum score"
+                    }
+                    .into(),
+                ),
+            });
+        }
+        result.report("feed-test", Some(1), "feed".into(), "Answered");
+        rank(&mut result, 60);
+        assert_eq!(result.offers[0].name, "release-89");
+        assert_eq!(result.offers.len(), 60);
+        assert_eq!(result.sources[0].omitted, 30);
     }
     #[test]
     fn title_identity_and_episode_scope_precede_scoring() {

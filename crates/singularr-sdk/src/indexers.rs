@@ -52,6 +52,8 @@ pub struct IndexerOffer {
     /// Opaque, source-scoped identity. Never store a download URL as evidence.
     pub item_key: String,
     pub published: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributes: std::collections::BTreeMap<String, String>,
     pub name: String,
     pub size: Option<u64>,
     pub tmdb: Option<i64>,
@@ -65,6 +67,8 @@ pub struct IndexerPage {
     pub offers: Vec<IndexerOffer>,
     pub omitted: usize,
     pub delivery: Option<Delivery>,
+    pub has_more: Option<bool>,
+    pub malformed: usize,
 }
 #[derive(Debug)]
 pub struct Delivery {

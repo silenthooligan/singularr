@@ -213,12 +213,14 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
         let Some(name) =
             field("title").filter(|s| s.len() <= 1000 && !s.chars().any(char::is_control))
         else {
+            page.malformed += 1;
             continue;
         };
         let Some(identity) = field("guid")
             .or_else(|| field("link"))
             .or_else(|| child(item, "enclosure").and_then(|n| n.attribute("url")))
         else {
+            page.malformed += 1;
             continue;
         };
         if !seen.insert(identity) {
@@ -247,7 +249,31 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
                     vec![]
                 }
             });
+        let attributes = [
+            "seeders",
+            "peers",
+            "grabs",
+            "minimumratio",
+            "minimumseedtime",
+            "downloadvolumefactor",
+            "uploadvolumefactor",
+            "category",
+            "releasegroup",
+            "language",
+            "indexerflags",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            let v = attr(key)?.trim();
+            (!v.is_empty()
+                && v.len() <= 160
+                && !v.chars().any(char::is_control)
+                && !v.contains("://"))
+            .then(|| (key.to_owned(), v.to_owned()))
+        })
+        .collect();
         page.offers.push(IndexerOffer {
+            attributes,
             item_key: hex::encode(Sha256::digest(identity.as_bytes())),
             published: field("pubDate")
                 .filter(|s| s.len() <= 80)
@@ -259,6 +285,18 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
             size,
             flags,
         });
+    }
+    if let Some(response) = child(channel, "response")
+        && let (Some(offset), Some(total)) = (
+            response
+                .attribute("offset")
+                .and_then(|v| v.parse::<usize>().ok()),
+            response
+                .attribute("total")
+                .and_then(|v| v.parse::<usize>().ok()),
+        )
+    {
+        page.has_more = Some(offset.saturating_add(seen.len()) < total)
     }
     Ok(page)
 }
@@ -374,7 +412,7 @@ impl IndexerSource for Feed {
             .params(q, true)
             .ok_or_else(|| invalid("search parameters for this title"))?;
         let reply = self.endpoint.get(&params).await?;
-        let page = offers(&reply.body, q.limit)?;
+        let page = offers(&reply.body, 2000)?;
         // Providers may advertise an ID selector without linking all releases to that ID.
         // A successful empty ID query gets one title lookup within the same source deadline.
         if page.offers.is_empty()
@@ -382,7 +420,7 @@ impl IndexerSource for Feed {
             && let Some(by_title) = caps.params(q, false)
         {
             let reply = self.endpoint.get(&by_title).await?;
-            return offers(&reply.body, q.limit);
+            return offers(&reply.body, 2000);
         }
         Ok(page)
     }
