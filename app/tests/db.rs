@@ -3895,6 +3895,47 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         started["jobs"],
         serde_json::json!(["radarr:titles", "radarr:queue", "radarr:history"])
     );
+    // An existing install may have a recent full-scan marker and only pre-upgrade file facts.
+    sqlx::query(
+        "UPDATE copies SET indexer_flags = NULL, facts_hash = 'legacy' WHERE engine = 'sonarr'",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query(include_str!(
+        "../migrations/0056_refresh_indexer_evidence.sql"
+    ))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert!(
+        claims::marked_at(&t.pool, "sonarr", claims::FILES_FULL_AT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        claims::loaded_id(&t.pool, "radarr")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let run = runtime::run_and_wait(&t.pool, "sonarr:titles", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run.ok(), "{run:?}");
+    let reports: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM copies WHERE engine = 'sonarr' AND indexer_flags = ARRAY[]::text[]",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert!(
+        reports > 0,
+        "the next ordinary sync recovered the reported zero from Sonarr"
+    );
+
     jobs.stop().await;
     sync.stop();
 

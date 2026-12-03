@@ -142,6 +142,47 @@ def run(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+def check_episode_release_decisions(page):
+    reason = "This search is for one episode. The release includes other episodes."
+    common = {"indexerId": 7, "indexer": "Fixture", "quality": "WEBDL-1080p", "size": 2048,
+              "protocol": "torrent", "season": 2, "indexerFlags": ["Internal"],
+              "manager": {"accepted": True, "score": 5, "formats": [], "rejections": []}}
+    def release(guid, code, label, explanation, pack):
+        return {**common, "name": guid, "guid": guid, "fullSeason": pack, "episodes": [] if pack else [1],
+                "singularr": {"accepted": not pack, "score": 8, "chips": [{"code": code, "label": label}],
+                              "reasons": [explanation], "trace": []}}
+    pack = release("Season bundle", "episode_bundle", "Includes other episodes", reason, True)
+    exact = release("Single episode", "no_file", "No file held", "Episode match", False)
+    grabs = []
+    def result(route):
+        return route.fulfill(json={"manager": {"name": "Sonarr", "canGrab": True}, "held": [],
+                                   "releases": [pack, exact]})
+    def grab(route):
+        grabs.append(route.request.post_data_json["guid"])
+        return route.fulfill(status=409, json={"detail": "Fixture complete"})
+    page.route("**/api/v1/titles/show-20/releases?*", result)
+    page.route("**/api/v1/titles/show-20/grab", grab)
+    page.goto("http://singularr.test/title.html?id=show-20")
+    expect(page.locator("body")).to_have_attribute("data-ready", "1")
+    page.evaluate("""() => { MQ.releases.open({id:'show-20', title:'Test Show'}, {season:2, episode:1}); }""")
+    drawer = page.get_by_role("dialog", name="Interactive search")
+    bundle = drawer.locator("[data-release-detail='0']")
+    bundle.press("Enter")
+    detail = page.get_by_role("dialog", name="Release details")
+    expect(detail).to_contain_text("Internal")
+    expect(detail).to_contain_text(reason)
+    page.keyboard.press("Escape")
+    expect(detail).to_have_count(0)
+    drawer.locator("[data-grab='0']").press("Enter")
+    confirm = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Grab release", exact=True))
+    expect(confirm).to_contain_text(reason)
+    confirm.get_by_role("button", name="Cancel").press("Enter")
+    assert not grabs
+    with page.expect_response(lambda response: response.url.endswith("/titles/show-20/grab")):
+        drawer.locator("[data-grab='1']").press("Enter")
+    assert grabs == ["Single episode"]
+
+
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
@@ -150,6 +191,7 @@ if __name__ == "__main__":
             page.route("**/*", serve)
             try:
                 run(page)
+                check_episode_release_decisions(page)
                 print(f"{width}px: named search actions, keyboard, manager access and bulk limits passed", flush=True)
             finally:
                 page.close()

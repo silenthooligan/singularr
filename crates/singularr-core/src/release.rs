@@ -207,6 +207,49 @@ pub enum MediaKind {
     Unknown,
 }
 
+/// How an offered release covers the requested season or single episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeCoverage {
+    Matches,
+    Different,
+    Unconfirmed,
+    IncludesOtherEpisodes,
+}
+
+impl EpisodeCoverage {
+    /// Numbers must come from the same numbering system. Season zero denotes specials.
+    pub fn compare(
+        requested_season: i32,
+        requested_episode: Option<i32>,
+        season: Option<i32>,
+        episodes: &[i32],
+        season_pack: bool,
+    ) -> Self {
+        let Some(season) = season.filter(|n| *n >= 0) else {
+            return Self::Unconfirmed;
+        };
+        if season != requested_season {
+            return Self::Different;
+        }
+        let Some(episode) = requested_episode else {
+            return Self::Matches;
+        };
+        if season_pack {
+            return Self::IncludesOtherEpisodes;
+        }
+        if episodes.is_empty() || episodes.iter().any(|n| *n < 1) {
+            return Self::Unconfirmed;
+        }
+        if !episodes.contains(&episode) {
+            return Self::Different;
+        }
+        if episodes.iter().any(|n| *n != episode) {
+            return Self::IncludesOtherEpisodes;
+        }
+        Self::Matches
+    }
+}
+
 /// One piece of evidence: which token of the name set which field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParseNote {

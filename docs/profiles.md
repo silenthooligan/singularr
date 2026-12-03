@@ -6,6 +6,8 @@ This document describes how a person states what they want from a file in Singul
 
 Open **Rules → Guides** and choose **Movies** or **Shows**. Under **Custom formats**, check one or more rows, choose a score set, then select **Add selected**. The **Add to** menu lets you create reusable rules or attach the selection to an existing profile. Review the points and confirm. The selection can span table pages. Repeating the same import leaves matching rules and scores in place.
 
+**FreeLeech** and **P2P Internal** use the flags reported by the indexer. The movie format **126811** also checks the group and release name. In **Interactive search**, open a release to see its flags or filter the list by a flag name. A missing report earns no flag points. Existing library copies use the flags supplied during manager sync.
+
 To start with a guide’s complete quality ladder, select one or more rows under **Quality profiles**. Review the included format counts and confirm. The new profiles appear under **Rules → Quality profiles**. Existing manager assignments stay in place. A policy pinned to a file can be imported into the editor before making changes.
 
 API clients can preview a selection with `POST /api/v1/profiles/guide-import`. Send the guide revision, app, kind and keys, and optionally a profile ID and score set. To save that selection, include `apply: true` and the preview’s `version` as `policyVersion`. A changed policy or guide revision requires another preview.
