@@ -6,10 +6,14 @@
 
   const accountsPath = '/indexer-accounts';
   const accountPath = p => accountsPath + '/' + encodeURIComponent(p.route);
+  const providerNames = {'1337x':'1337x',bitsearch:'BitSearch',glodls:'GloDLS',knaben:'Knaben',magnetcat:'Magnet Cat',
+    nyaasi:'Nyaa.si',thepiratebay:'The Pirate Bay',torrentbyte:'TorrentByte',torrentcore:'Torrent[CORE]',
+    torrentdownload:'TorrentDownload',torrenting:'Torrenting',torrentqq:'TorrentQQ',uindex:'Uindex',yts:'YTS'};
+  const providerName = p => providerNames[p.adapter] || p.adapter;
   function account(row, provider, refresh) {
     const dlg = MQ.dialog({title: 'Tracker account · ' + row.name,
       body: html`<form id="tracker-account" class="mq-stack">
-        <div><b>${row.name}</b><p class="muted">${provider.origin}</p></div>
+        <a href="${provider.origin}" target="_blank" rel="noopener noreferrer">Open ${providerName(provider)}</a>
         <label class="mq-field"><span>Session cookie</span><input class="mq-input" type="password" autocomplete="new-password" spellcheck="false" maxlength="8192" name="cookie" placeholder="${provider.credentialSet ? 'Leave blank to keep your saved session' : 'name=value; name=value'}" aria-describedby="tracker-session-help"></label>
         <p id="tracker-session-help">Sign in to Torrenting in your browser. Enter the cookie for your account as name=value pairs separated by semicolons.</p>
         ${provider.credentialSet ? html`<label><input type="checkbox" name="clear"> Remove saved session</label>` : ''}
@@ -51,7 +55,7 @@
     const dlg = MQ.dialog({
       title: row ? 'Edit direct indexer' : 'Add direct indexer',
       body: html`<form class="mq-stack" id="direct-indexer-form">
-        ${!row && choices.length ? html`<label class="mq-field"><span>Provider</span><select class="mq-select" name="provider"><option value="">Custom Newznab or Torznab feed</option>${choices.map(p=>html`<option value="${p.route}"${raw(p.added?' disabled':'')}>${p.adapter}${p.added?' · already added':''}</option>`)}</select></label>` : ''}
+        ${!row && choices.length ? html`<label class="mq-field"><span>Provider</span><select class="mq-select" name="provider"><option value="">Custom Newznab or Torznab feed</option>${choices.map(p=>html`<option value="${p.route}"${raw(p.added?' disabled':'')}>${p.label}${p.added?' · already added':''}</option>`)}</select></label>` : ''}
         <label class="mq-field"><span>Name</span><input class="mq-input" name="name" required maxlength="120" value="${row?.name || ''}"></label>
         <label class="mq-field"><span>Protocol</span><select class="mq-select" name="protocol"><option value="newznab">Newznab · Usenet</option><option value="torznab">Torznab · Torrents</option></select></label>
         <label class="mq-field"><span>API endpoint</span><input class="mq-input" name="endpoint" type="url" required placeholder="https://indexer.example/api" value="${row?.endpoint || ''}"></label>
@@ -69,7 +73,7 @@
     form.elements.provider?.addEventListener('change', () => {
       const f = form.elements, selected = choices.find(p=>p.route===f.provider.value);
       f.endpoint.readOnly = f.protocol.disabled = !!selected;
-      f.endpoint.value = selected?.endpoint || ''; f.name.value = selected?.adapter || '';
+      f.endpoint.value = selected?.endpoint || ''; f.name.value = selected?.label || '';
       f.protocol.value = selected ? 'torznab' : 'newznab';
       f.apiKey.value = ''; $('[data-api-key]',form).hidden = !!selected;
     });
@@ -105,7 +109,9 @@
     };
   }
 
-  const availableChoices = (providers, rows) => providers.map(p=>({...p,added:rows.some(r=>r.endpoint===p.endpoint)}));
+  const availableChoices = (providers, rows) => providers.map(p=>({...p,
+    label: providers.some(other=>other!==p && other.adapter===p.adapter) ? providerName(p)+' · '+p.route : providerName(p),
+    added: rows.some(r=>r.endpoint===p.endpoint)}));
   async function add(refresh) {
     const [feeds, accounts] = await Promise.all(['/indexers',accountsPath].map(path=>MQ.send('GET',path,undefined,undefined,{cache:'no-store'})));
     const choices = Array.isArray(accounts.data) && Array.isArray(feeds.data) ? availableChoices(accounts.data,feeds.data) : [];
