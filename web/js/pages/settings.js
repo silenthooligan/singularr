@@ -543,7 +543,7 @@
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
         dlg.el.querySelector('[data-direct-indexer]')?.addEventListener('click', () => {
-          dlg.close(); MQ.nativeIndexers.edit(null, () => {location.hash = roleHref('indexers'); location.reload();});
+          dlg.close(); MQ.nativeIndexers.add(() => {location.hash = roleHref('indexers'); location.reload();});
         });
         dlg.el.addEventListener('click', e => { const b = e.target.closest('[data-type]'); if (!b || b.disabled) return; dlg.close(); integrationForm(d, d.typeMap.get(b.dataset.type)); });
       }

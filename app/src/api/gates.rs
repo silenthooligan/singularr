@@ -79,6 +79,19 @@ const ACTS: &[Area] = &[Area::Acquire, Area::Processing];
 pub const GATES: &[Gate] = &[
     // Acquire: the managers' interactive search and acts.
     gate_of("get", "/indexers", SETTINGS, Does::Read),
+    gate_of("get", "/indexer-accounts", SETTINGS, Does::Read),
+    gate_of(
+        "put",
+        "/indexer-accounts/{id}",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
+    gate_of(
+        "post",
+        "/indexer-accounts/{id}/test",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
     gate_of("get", "/indexers/{id}/capabilities", SETTINGS, Does::Read),
     gate_of("post", "/indexers", SETTINGS, Does::Change("indexers")),
     gate_of("put", "/indexers/{id}", SETTINGS, Does::Change("indexers")),

@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from providers import ADAPTERS, parse, search_path
+from accounts import AccountError, Accounts, confirmed_login, inherited, serve
 
 CAPACITY = threading.BoundedSemaphore(8)
 MAX_BODY = 3 * 1024 * 1024
@@ -71,20 +72,32 @@ def read_body(response):
     return raw
 
 
-def fetch(route, term, limit):
-    adapter = route["adapter"]
+def provider_read(route, path, cookie):
     headers = {"User-Agent": "Singularr/Native-Indexer", "Accept": "*/*", "Accept-Encoding": "gzip, identity"}
-    if "cookieFile" in route:
-        cookie = (Path("/run/provider-secrets") / route["cookieFile"]).read_text().strip()
-        if not cookie or "\n" in cookie or "\r" in cookie:
-            raise ValueError("Invalid provider credential")
+    if cookie:
         headers["Cookie"] = cookie
-    url = route["origin"].rstrip("/") + "/" + search_path(adapter, term, limit)
+    url = route["origin"].rstrip("/") + "/" + path
     req = Request(url, headers=headers)
     opener = build_opener(ProxyHandler({}), SameOrigin())
     with opener.open(req, timeout=7) as response:
-        data = read_body(response)
-    return parse(adapter, data)
+        return read_body(response)
+
+
+def verify_account(route, cookie):
+    if not vpn_ready():
+        raise AccountError(503, "The acquisition VPN is unavailable.")
+    confirmed_login(provider_read(route, "t", cookie))
+
+
+def fetch(route, term, limit):
+    adapter = route["adapter"]
+    cookie = route["_cookie"] if "_cookie" in route else inherited(route)
+    if adapter == "torrenting" and not cookie:
+        raise AccountError(403, "Tracker session required.")
+    path = search_path(adapter, term, limit)
+    if adapter == "torrenting" and route.get("_freeleech"):
+        path += "&free=on"
+    return parse(adapter, provider_read(route, path, cookie))
 
 
 def caps(adapter):
@@ -159,8 +172,13 @@ class Handler(BaseHTTPRequestHandler):
         if not CAPACITY.acquire(blocking=False):
             return self.answer(429)
         try:
+            if getattr(self.server, "accounts", None) and route["adapter"] == "torrenting":
+                _, _, cookie, free = self.server.accounts.settings(match[1])
+                route = {**route, "_cookie": cookie, "_freeleech": free}
             result = fetch(route, term, limit)
             self.answer(200, feed(match[1], result, limit))
+        except AccountError as exc:
+            self.answer(exc.status)
         except HTTPError as exc:
             self.answer(exc.code if exc.code in (401, 403, 429) else 502)
         except (TimeoutError, URLError, OSError, EOFError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):
@@ -173,4 +191,7 @@ if __name__ == "__main__":
     routes = load_routes(os.environ.get("PROVIDER_CONFIG", "/config/providers.json"))
     server = ThreadingHTTPServer((os.environ.get("PROVIDER_BIND", "127.0.0.1"), 8790), Handler)
     server.routes = routes
+    if path := os.environ.get("PROVIDER_ACCOUNT_SOCKET"):
+        server.accounts = Accounts(os.environ.get("PROVIDER_ACCOUNT_STATE", "/var/lib/provider-feeds"), routes)
+        serve(path, server.accounts, verify_account)
     server.serve_forever()
