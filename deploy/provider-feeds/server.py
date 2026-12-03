@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from announces import Announcements
-from providers import ADAPTERS, RECENT, parse, search_path
+from providers import ADAPTERS, RECENT, parse, search_options, search_path
 from accounts import AccountError, Accounts, confirmed_login, inherited, serve
 
 CAPACITY = threading.BoundedSemaphore(8)
@@ -127,10 +127,11 @@ def fetch(route, term, limit):
     cookie = route["_cookie"] if "_cookie" in route else inherited(route)
     if adapter == "torrenting" and not cookie:
         raise AccountError(403, "Tracker session required.")
-    path = search_path(adapter, term, limit)
+    options=route.get("_options",{})
+    path = search_path(adapter, term, limit, options)
     if adapter == "torrenting" and route.get("_freeleech"):
         path += "&free=on"
-    return parse(adapter, provider_read(route, path, cookie))
+    return parse(adapter, provider_read(route, path, cookie),options)
 
 
 def caps(adapter):
@@ -146,7 +147,9 @@ def feed(source, rows, limit):
     root = ET.Element("rss", version="2.0")
     channel = ET.SubElement(root, "channel")
     ET.SubElement(channel, f"{{{NAMESPACE}}}response", total=str(len(rows)), offset="0")
-    for title, size, imdb, provider_id in rows[:limit]:
+    for entry in rows[:limit]:
+        title, size, imdb, provider_id = entry[:4]
+        seeders = getattr(entry,"seeders",None)
         if not isinstance(title, str) or not title.strip():
             continue
         item = ET.SubElement(channel, "item")
@@ -156,6 +159,8 @@ def feed(source, rows, limit):
         ET.SubElement(item, "title").text = re.sub(r"[^\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010ffff]", "", title.strip())[:700]
         if size is not None:
             ET.SubElement(item, "size").text = str(size)
+        if seeders is not None and re.fullmatch(r"[0-9]{1,9}",str(seeders)):
+            ET.SubElement(item,f"{{{NAMESPACE}}}attr",name="seeders",value=str(seeders))
         if imdb and re.fullmatch(r"(?:tt)?[0-9]{5,12}", str(imdb)):
             ET.SubElement(item, f"{{{NAMESPACE}}}attr", name="imdbid", value=str(imdb).removeprefix("tt"))
     return root
@@ -213,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError,ValueError,ET.ParseError):
                     return self.answer(502)
                 finally: CAPACITY.release()
-            if set(args) - {"t", "q", "limit", "season", "ep"} or any(len(v) != 1 for v in args.values()):
+            if set(args) - {"t", "q", "limit", "season", "ep", "sgopt"} or any(len(v) != 1 for v in args.values()):
                 return self.answer(400)
             mode = args["t"][0]
             if not vpn_ready():
@@ -222,6 +227,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(200, caps(route["adapter"]))
             if mode not in ("movie", "tvsearch") or (mode == "tvsearch" and route["adapter"] == "yts"):
                 return self.answer(400)
+            route = {**route,"_options":search_options(route["adapter"],args.get("sgopt",[""])[0])}
             term = args["q"][0].strip()
             limit = int(args.get("limit", ["30"])[0])
             if not term or len(term) > 400 or not 1 <= limit <= 50:

@@ -45,20 +45,79 @@ class Candidate(NamedTuple):
     size: int | None
     imdb: str | None = None
     provider_id: str | None = None
+    seeders: int | None = None
 
 
-def search_path(adapter, query, limit):
+def menu(key, label, pairs):
+    return {"key": key, "label": label, "choices": [{"value": k, "label": v} for k, v in pairs]}
+
+
+ORDER = menu("order", "Sort direction", [("desc", "Descending"), ("asc", "Ascending")])
+def sorting(created, extra=()):
+    return menu("sort", "Provider sort", [(created, "Date added"), ("seeders", "Seeders"), ("size", "Size"), *extra])
+
+
+UPLOADER = {"key": "uploader", "label": "Uploader name", "choices": []}
+SEARCH_FIELDS = {
+    "1337x": [sorting("time"), ORDER, UPLOADER],
+    "bitsearch": [sorting("created"), ORDER],
+    "glodls": [sorting("id", [("name", "Title")]), ORDER],
+    "magnetcat": [menu("sort","Provider sort",[("0","Relevance"),("1","Size"),("2","Date added")]),
+                  menu("category","Provider category",[("0","All"),("1","Movies and TV"),("2","Music"),("3","Images"),("4","Documents"),("5","Archives"),("6","Apps"),("7","Other")])],
+    "nyaasi": [sorting("id"), ORDER, menu("filter","Release filter",[("0","All releases"),("1","Exclude remakes"),("2","Trusted uploads")]),
+               menu("category","Provider category",[("0_0","All"),("1_0","Anime"),("1_1","Anime music videos"),("1_2","English-translated anime"),("1_3","Other translated anime"),("1_4","Raw anime"),("2_0","Audio"),("3_0","Literature"),("4_0","Live action"),("4_1","English-translated live action"),("4_2","Live-action idol videos"),("4_3","Other translated live action"),("4_4","Raw live action"),("5_0","Pictures"),("6_0","Software")])],
+    "torrentdownload": [menu("sort","Provider sort",[("d","Date added"),("_","Seeders")])],
+    "thepiratebay": [UPLOADER],
+    "yts": [menu("sort","Provider sort",[("date_added","Date added"),("year","Release year"),("rating","Rating"),("seeds","Seeders"),("title","Title")]), ORDER,
+            menu("quality","Release quality",[("720p","720p"),("1080p","1080p"),("2160p","2160p"),("3D","3D")])],
+}
+
+
+def search_options(adapter, raw):
+    allowed = {f["key"]: f for f in SEARCH_FIELDS.get(adapter, [])}
+    options = {}
+    for part in raw.split("|") if raw else ():
+        key, sep, value = part.partition("=")
+        field = allowed.get(key)
+        if not field or not sep or key in options:
+            raise ValueError("Unknown or duplicate search option")
+        if field["choices"]:
+            if value not in {c["value"] for c in field["choices"]}:
+                raise ValueError("Unknown search choice")
+        elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._~-]{0,79}", value):
+            raise ValueError("Invalid uploader name")
+        options[key] = value
+    return options
+
+
+def search_path(adapter, query, limit, options=None):
+    options = options or {}
     encoded = quote(query, safe="")
+    if adapter == "1337x" and ("sort" in options or "order" in options):
+        return f"sort-search/{encoded}/{options.get('sort','time')}/{options.get('order','desc')}/1/"
+    if adapter == "magnetcat" and options:
+        return f"search-{encoded}-{options.get('category','0')}-{options.get('sort','0')}-1.html"
+    if adapter == "torrentdownload" and options.get("sort")=="d":
+        return "searchd?q="+encoded
     if adapter in PAGES:
-        return PAGES[adapter].path.format(q=encoded)
+        path = PAGES[adapter].path.format(q=encoded)
+        if adapter in ("bitsearch","glodls") and options:
+            params={("sortBy" if adapter=="bitsearch" else "sort"):options.get("sort","created" if adapter=="bitsearch" else "id"),
+                    "order":options.get("order","desc")}
+            path+="&"+urlencode(params)
+        return path
     if adapter == "knaben":
         return "v2/search?" + urlencode({"q": query, "s": limit, "o": "seeders"})
     if adapter == "thepiratebay":
         return "q.php?" + urlencode({"q": query})
     if adapter == "nyaasi":
-        return "?" + urlencode({"page": "rss", "q": query})
+        params = {"page": "rss", "q": query}
+        params.update({wire:options[key] for key,wire in (("filter","f"),("category","c"),("sort","s"),("order","o")) if key in options})
+        return "?" + urlencode(params)
     if adapter == "yts":
-        return "api/v2/list_movies.json?" + urlencode({"query_term": query, "limit": min(limit, 50)})
+        params = {"query_term": query, "limit": min(limit, 50)}
+        params.update({wire:options[key] for key,wire in (("sort","sort_by"),("order","order_by"),("quality","quality")) if key in options})
+        return "api/v2/list_movies.json?" + urlencode(params)
     raise ValueError("Unknown adapter")
 
 
@@ -76,11 +135,15 @@ def byte_size(value):
     return None
 
 
-def html_rows(adapter, data):
+def html_rows(adapter, data, uploader=None):
     spec = PAGES[adapter]
     soup = BeautifulSoup(data, "html.parser")
     items = []
-    for row in soup.select(spec.rows, limit=200):
+    rows=soup.select(spec.rows, limit=200)
+    for row in rows:
+        if uploader:
+            author=row.select_one('td[class^="coll-5"] a')
+            if not author or author.get_text(strip=True).casefold()!=uploader.casefold():continue
         title = row.select_one(spec.title)
         if title is None:
             continue
@@ -94,7 +157,7 @@ def html_rows(adapter, data):
             link = title if title.has_attr("href") else title.select_one("a[href]")
             items.append(Candidate(name, byte_size(size.get_text(" ", strip=True)) if size else None,
                                    provider_id=link.get("href") if link else None))
-    if items:
+    if items or (rows and uploader):
         return items
     words = soup.get_text(" ", strip=True).casefold()
     if spec.empty and spec.empty in words:
@@ -102,25 +165,26 @@ def html_rows(adapter, data):
     raise ValueError("Unrecognized results page")
 
 
-def parse(adapter, data):
+def parse(adapter, data, options=None):
+    options = options or {}
     if adapter in PAGES:
-        return html_rows(adapter, data)
+        return html_rows(adapter, data, options.get("uploader"))
     if adapter == "nyaasi":
         feed = ET.fromstring(data)
         if feed.tag != "rss" or feed.find("channel") is None:
             raise ValueError("Unrecognized RSS")
         return [Candidate(r.findtext("title"), byte_size(r.findtext("{*}size")),
-                          provider_id=r.findtext("guid") or r.findtext("link")) for r in feed.findall("./channel/item")]
+                          provider_id=r.findtext("guid") or r.findtext("link"), seeders=r.findtext("{*}seeders")) for r in feed.findall("./channel/item")]
     doc = json.loads(data)
     if adapter == "knaben":
         hits = doc["hits"] if isinstance(doc, dict) else doc
         if not isinstance(hits, list):
             raise ValueError("Unrecognized hits")
-        return [Candidate(r["title"], byte_size(r.get("bytes")), provider_id=r.get("id") or r.get("hash")) for r in hits]
+        return [Candidate(r["title"], byte_size(r.get("bytes")), provider_id=r.get("id") or r.get("hash"),seeders=r.get("seeders")) for r in hits]
     if adapter == "thepiratebay":
         if not isinstance(doc, list):
             raise ValueError("Unrecognized results")
-        return [Candidate(r["name"], byte_size(r.get("size")), r.get("imdb"), str(r["id"])) for r in doc if str(r["id"]) != "0"]
+        return [Candidate(r["name"], byte_size(r.get("size")), r.get("imdb"), str(r["id"]),r.get("seeders")) for r in doc if str(r["id"]) != "0" and (not options.get("uploader") or str(r.get("username","")).casefold()==options["uploader"].casefold())]
     if doc.get("status") != "ok":
         raise ValueError("Movie provider unavailable")
     data = doc["data"]
@@ -130,5 +194,5 @@ def parse(adapter, data):
         for release in movie.get("torrents", []):
             parts = [movie.get("title_long") or movie["title"], release.get("quality"), release.get("type"), release.get("video_codec"), release.get("edition"), "YTS"]
             items.append(Candidate(" ".join(str(p) for p in parts if p), byte_size(release.get("size_bytes")),
-                                   movie.get("imdb_code"), release.get("hash")))
+                                   movie.get("imdb_code"), release.get("hash"),release.get("seeds")))
     return items

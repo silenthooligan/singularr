@@ -37,6 +37,7 @@ pub struct Target {
 pub struct Offer {
     pub name: String,
     pub source: String,
+    pub priority: u8,
     pub connector: String,
     pub indexer: i64,
     pub size: Option<u64>,
@@ -290,7 +291,12 @@ pub async fn lookup(
                     },
                 };
                 let answer = timeout_at(
-                    deadline.min(Instant::now() + Duration::from_secs(18)),
+                    deadline.min(
+                        Instant::now()
+                            + Duration::from_secs(
+                                source.preferences().timeout_seconds.unwrap_or(18).into(),
+                            ),
+                    ),
                     source.search(&q),
                 )
                 .await;
@@ -326,10 +332,11 @@ pub async fn lookup(
             returned: returned + page.omitted,
             omitted,
         });
+        let prefs = source.preferences();
         for offer in page.offers {
             result.offers.push(score_offer(
                 offer,
-                (&name, source.id(), indexer),
+                (&name, source.id(), indexer, &prefs),
                 target,
                 policy,
                 lane,
@@ -351,6 +358,7 @@ pub(super) fn rank(result: &mut Results, limit: usize) {
         };
         priority(b)
             .cmp(&priority(a))
+            .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.source.cmp(&b.source))
     });
@@ -367,13 +375,18 @@ pub(super) fn rank(result: &mut Results, limit: usize) {
 
 pub(super) fn score_offer(
     offer: IndexerOffer,
-    source: (&str, &str, i64),
+    source: (
+        &str,
+        &str,
+        i64,
+        &singularr_sdk::indexers::IndexerPreferences,
+    ),
     target: &Target,
     policy: &Policy,
     lane: &Lane,
     editions: &EditionList,
 ) -> Offer {
-    let (name, connector, indexer) = source;
+    let (name, connector, indexer, prefs) = source;
     let parsed = release::parse(&offer.name);
     let (mut identity, mut matches) = target.identity(&offer, &parsed);
     let edition = editions.read_release(&parsed);
@@ -385,7 +398,20 @@ pub(super) fn score_offer(
         identity = "Edition unconfirmed or different";
         matches = false;
     }
-    let verdict = matches.then(|| {
+    let seed_rejection = if matches && prefs.minimum_seeders > 0 {
+        match offer
+            .attributes
+            .get("seeders")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            Some(n) if n < prefs.minimum_seeders => Some("Below minimum seeders"),
+            None => Some("Seeder count unconfirmed"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let verdict = (matches && seed_rejection.is_none()).then(|| {
         let mut ctx = crate::policy::eval_context(offer.size, vec![], target.language.clone());
         ctx.indexer_flags = offer.flags;
         evaluate(policy, lane, &parsed, &ctx)
@@ -393,6 +419,7 @@ pub(super) fn score_offer(
     Offer {
         name: offer.name,
         source: name.to_owned(),
+        priority: prefs.priority,
         connector: connector.to_owned(),
         indexer,
         size: offer.size,
@@ -400,15 +427,17 @@ pub(super) fn score_offer(
         edition: edition.marked.then_some(edition.label),
         identity: identity.into(),
         score: verdict.as_ref().map(|v| v.score),
-        profile_result: verdict.map(|v| {
-            if v.rank.is_none() {
-                "Quality outside profile"
-            } else if v.score < lane.min_score {
-                "Below minimum score"
-            } else {
-                "Meets profile"
-            }
-            .into()
+        profile_result: seed_rejection.map(str::to_owned).or_else(|| {
+            verdict.map(|v| {
+                if v.rank.is_none() {
+                    "Quality outside profile"
+                } else if v.score < lane.min_score {
+                    "Below minimum score"
+                } else {
+                    "Meets profile"
+                }
+                .into()
+            })
         }),
     }
 }
@@ -436,6 +465,7 @@ mod tests {
             result.offers.push(Offer {
                 name: format!("release-{n:02}"),
                 source: "feed".into(),
+                priority: 25,
                 connector: "feed-test".into(),
                 indexer: 1,
                 size: None,

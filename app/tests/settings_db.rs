@@ -212,7 +212,8 @@ async fn settings_have_sources_checks_own_values_and_a_journal() {
         .iter()
         .map(|s| s["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 11);
+    assert!(ids.contains(&"indexers"));
     let name = field(&view, "general.name");
     assert_eq!(
         (&name["value"], &name["source"], &name["editable"]),

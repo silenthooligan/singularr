@@ -315,6 +315,13 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        id: "indexers",
+        label: "Indexers",
+        summary: "Native sources, search preferences and collection limits",
+        panels: &["native-indexers"],
+        groups: &[],
+    },
+    Section {
         id: "libraries",
         label: "Libraries",
         summary: "Media server libraries and folders",

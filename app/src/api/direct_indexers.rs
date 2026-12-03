@@ -86,8 +86,25 @@ pub(super) async fn test(
     ApiPath(id): ApiPath<String>,
 ) -> AppResult<Json<IndexerInventory>> {
     let r = feeds::one(&s.pool, &id).await?;
+    inventory(&s, &r).await
+}
+#[utoipa::path(post,path="/api/v1/indexers/{id}/test",tag="settings",params(("id"=String,Path)),request_body=DirectIndexerWrite,responses((status=200,body=IndexerInventory),(status=400,body=ProblemDoc),(status=409,body=ProblemDoc),(status=502,body=ProblemDoc)))]
+pub(super) async fn test_edit(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<DirectIndexerWrite>,
+) -> AppResult<Response> {
+    let Some(proposed) = feeds::preview(&s.pool, &s.config, &id, body).await? else {
+        return Ok(conflict_of(
+            "Indexer changed",
+            "Reopen the indexer before testing.",
+        ));
+    };
+    Ok(inventory(&s, &proposed).await?.into_response())
+}
+async fn inventory(s: &AppState, r: &feeds::Saved) -> AppResult<Json<IndexerInventory>> {
     // An explicit connection test always makes a fresh capabilities request.
-    let source = feeds::Sources::default().get(&s.pool, &s.config, &r)?;
+    let source = feeds::Sources::default().get(&s.pool, &s.config, r)?;
     source.inventory().await.map(Json).map_err(|e|AppError::Upstream(match e{
         singularr_sdk::kinds::EngineError::Login{..}=>"The indexer refused its API key.",
         singularr_sdk::kinds::EngineError::RateLimited{..}=>"The indexer is rate limited. Try again later.",
@@ -110,7 +127,8 @@ pub(super) async fn configure_collector(
     if body.mode != "off" {
         let row = feeds::one(&s.pool, &id).await?.view();
         let capability =
-            super::provider_accounts::supported_collection(&row.endpoint, &body.mode).await?;
+            crate::engines::provider_accounts::supported_collection(&row.endpoint, &body.mode)
+                .await?;
         if (body.mode == "announce" && capability != Some(true)) || capability == Some(false) {
             return Err(AppError::bad_request(
                 "This provider does not support that collection method.",

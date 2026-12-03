@@ -96,3 +96,5 @@ One collector serves every library. It keeps 30 days of observations since last 
 Automation clients can read `GET /api/v1/release-inbox/changes?after=0`, save the returned cursor and use it on the next read. Each page contains up to 250 committed changes. An out-of-retention cursor requires a fresh snapshot. `GET /api/v1/release-inbox?q=...` searches the collected names. `GET /api/v1/release-inbox/sources` returns collection health, and `PUT /api/v1/release-inbox/sources/{id}` saves settings with optimistic revision checking.
 
 [Nyaa announce definition](https://github.com/autobrr/autobrr/blob/develop/internal/indexer/definitions/nyaa.yaml) · [Knaben recent items](https://knaben.org/api/v1/) · [Torznab specification](https://torznab.github.io/spec-1.3-draft/torznab/Specification-v1.3.html)
+
+The workspace includes the operator guide at `/docs/indexers`. Open **Settings → Indexers** to edit a source.

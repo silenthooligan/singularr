@@ -6,8 +6,9 @@ use crate::core::{
 };
 use serde::{Deserialize, Serialize};
 use singularr_platform::credentials::CredentialKey;
-use singularr_sdk::indexers::IndexerSource;
+use singularr_sdk::indexers::{IndexerPreferences, IndexerSource};
 use sqlx::PgPool;
+use sqlx::types::Json;
 use std::{
     collections::HashMap,
     path::Path,
@@ -25,6 +26,7 @@ pub struct DirectIndexer {
     pub revision: i64,
     pub enabled: bool,
     pub key_set: bool,
+    pub preferences: IndexerPreferences,
 }
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -34,6 +36,7 @@ pub struct DirectIndexerWrite {
     endpoint: String,
     enabled: bool,
     revision: Option<i64>,
+    preferences: Option<IndexerPreferences>,
     /// Omit to retain the saved key. Supply an empty string to use a public feed.
     #[schema(write_only)]
     api_key: Option<String>,
@@ -47,6 +50,7 @@ pub struct Saved {
     enabled: bool,
     revision: i64,
     sealed_key: Option<Vec<u8>>,
+    preferences: Json<IndexerPreferences>,
 }
 
 fn key_error() -> AppError {
@@ -70,6 +74,7 @@ impl Saved {
             enabled: self.enabled,
             revision: self.revision,
             key_set: self.sealed_key.is_some(),
+            preferences: self.preferences.0.clone(),
         }
     }
     fn context(&self) -> String {
@@ -120,24 +125,23 @@ fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
     Ok(url)
 }
 pub async fn list(pool: &PgPool) -> AppResult<Vec<Saved>> {
-    Ok(sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key FROM native_indexers ORDER BY lower(name),id")
+    Ok(sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers ORDER BY lower(name),id")
         .fetch_all(pool)
         .await?)
 }
 pub async fn one(pool: &PgPool, id: &str) -> AppResult<Saved> {
-    sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key FROM native_indexers WHERE id::text=$1")
+    sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers WHERE id::text=$1")
         .bind(id)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| AppError::not_found("Indexer not found."))
 }
-/// None indicates a concurrent edit or an endpoint already in use.
-pub async fn save(
-    pool: &PgPool,
+async fn prepare<'p>(
+    pool: &'p PgPool,
     config: &Config,
     id: Option<&str>,
     input: DirectIndexerWrite,
-) -> AppResult<Option<DirectIndexer>> {
+) -> AppResult<Option<(sqlx::Transaction<'p, sqlx::Postgres>, Saved)>> {
     let name = input.name.trim();
     if name.is_empty()
         || name.len() > 120
@@ -161,9 +165,26 @@ pub async fn save(
         ));
     }
     let endpoint = address(config, &input.endpoint)?.to_string();
+    // Ask the worker before taking the configuration row lock. The revision check below
+    // fences edits that race with this read.
+    if let Some(prefs) = &input.preferences {
+        let existing = match id {
+            Some(id) => Some(one(pool, id).await?),
+            None => None,
+        };
+        super::provider_accounts::validate_preferences(
+            &endpoint,
+            prefs,
+            existing
+                .as_ref()
+                .filter(|r| r.endpoint == endpoint)
+                .map(|r| &r.preferences.0),
+        )
+        .await?;
+    }
     let mut tx = pool.begin().await?;
     let old: Option<Saved> = if let Some(id) = id {
-        let saved = sqlx::query_as::<_, Saved>("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key FROM native_indexers WHERE id::text=$1 FOR UPDATE")
+        let saved = sqlx::query_as::<_, Saved>("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers WHERE id::text=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
@@ -183,6 +204,55 @@ pub async fn save(
             "Enter a key for the new endpoint, or explicitly choose a public feed.",
         ));
     }
+    if input.preferences.is_none()
+        && old
+            .as_ref()
+            .is_some_and(|r| r.endpoint != endpoint && !r.preferences.provider_options.is_empty())
+    {
+        return Err(AppError::bad_request(
+            "Clear the previous provider options when changing its endpoint.",
+        ));
+    }
+    let mut prefs = input
+        .preferences
+        .or_else(|| old.as_ref().map(|r| r.preferences.0.clone()))
+        .unwrap_or_default();
+    let categories_valid =
+        |ids: &[u32]| ids.len() <= 32 && ids.iter().all(|n| (1..=999999).contains(n));
+    if !(1..=50).contains(&prefs.priority)
+        || prefs
+            .timeout_seconds
+            .is_some_and(|n| !(2..=45).contains(&n))
+        || prefs.minimum_seeders > 1000000
+        || (input.protocol != "torznab" && prefs.minimum_seeders != 0)
+        || !categories_valid(&prefs.movie_categories)
+        || !categories_valid(&prefs.episode_categories)
+        || prefs.tags.len() > 16
+        || prefs
+            .tags
+            .iter()
+            .any(|t| t.trim().is_empty() || t.len() > 40 || t.chars().any(char::is_control))
+        || prefs.provider_options.len() > 16
+        || prefs
+            .provider_options
+            .iter()
+            .any(|(k, v)| k.len() > 50 || v.len() > 120 || v.chars().any(char::is_control))
+    {
+        return Err(AppError::bad_request(
+            "Check priority (1–50), timeout (2–45 seconds), tags, categories and torrent requirements.",
+        ));
+    }
+    for ids in [&mut prefs.movie_categories, &mut prefs.episode_categories] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    prefs.tags = prefs
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_owned())
+        .collect();
+    prefs.tags.sort_by_key(|t| t.to_lowercase());
+    prefs.tags.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let key = match &old {
         Some(r) => r.key(config)?,
         None => None,
@@ -197,6 +267,7 @@ pub async fn save(
         endpoint,
         enabled: input.enabled,
         sealed_key: None,
+        preferences: Json(prefs),
     };
     if let Some(k) = input.api_key.or(key).filter(|k| !k.is_empty()) {
         saved.sealed_key = Some(
@@ -205,8 +276,34 @@ pub async fn save(
                 .map_err(|_| key_error())?,
         );
     }
-    let result=sqlx::query("INSERT INTO native_indexers(id,name,protocol,endpoint,enabled,revision,sealed_key) VALUES($1::text::uuid,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,endpoint=excluded.endpoint,enabled=excluded.enabled,revision=excluded.revision,sealed_key=excluded.sealed_key")
-        .bind(&saved.id).bind(&saved.name).bind(&saved.protocol).bind(&saved.endpoint).bind(saved.enabled).bind(saved.revision).bind(&saved.sealed_key).execute(&mut *tx).await;
+    Ok(Some((tx, saved)))
+}
+
+pub async fn preview(
+    pool: &PgPool,
+    config: &Config,
+    id: &str,
+    input: DirectIndexerWrite,
+) -> AppResult<Option<Saved>> {
+    let Some((tx, proposed)) = prepare(pool, config, Some(id), input).await? else {
+        return Ok(None);
+    };
+    tx.rollback().await?;
+    Ok(Some(proposed))
+}
+
+/// None indicates a concurrent edit or an endpoint already in use.
+pub async fn save(
+    pool: &PgPool,
+    config: &Config,
+    id: Option<&str>,
+    input: DirectIndexerWrite,
+) -> AppResult<Option<DirectIndexer>> {
+    let Some((mut tx, saved)) = prepare(pool, config, id, input).await? else {
+        return Ok(None);
+    };
+    let result=sqlx::query("INSERT INTO native_indexers(id,name,protocol,endpoint,enabled,revision,sealed_key,preferences) VALUES($1::text::uuid,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,endpoint=excluded.endpoint,enabled=excluded.enabled,revision=excluded.revision,sealed_key=excluded.sealed_key,preferences=excluded.preferences")
+        .bind(&saved.id).bind(&saved.name).bind(&saved.protocol).bind(&saved.endpoint).bind(saved.enabled).bind(saved.revision).bind(&saved.sealed_key).bind(&saved.preferences).execute(&mut *tx).await;
     if result
         .as_ref()
         .err()
@@ -255,20 +352,27 @@ impl Sources {
                 singularr_connector_znab::calls(url.path()),
             )
             .map_err(error)?;
-        let timeout = c.bootstrap.http_timeout;
+        let timeout = r
+            .preferences
+            .timeout_seconds
+            .map(|n| std::time::Duration::from_secs(n.into()))
+            .unwrap_or(c.bootstrap.http_timeout);
         let transport = Outbound::new(allow, timeout)
             .and_then(|o| o.with_direct_resolver(&id, timeout, super::connection::SavedEndpointDns))
             .map_err(error)?;
-        let source: Arc<dyn IndexerSource> = Arc::new(singularr_connector_znab::Feed::new(
-            id,
-            r.name.clone(),
-            r.protocol == "torznab",
-            Arc::new(crate::acquire::inbox::Budgeted {
-                pool: pool.clone(),
-                source: r.id.clone(),
-                endpoint: transport.feed_endpoint(url.to_string(), r.key(c)?),
-            }),
-        ));
+        let source: Arc<dyn IndexerSource> = Arc::new(
+            singularr_connector_znab::Feed::new(
+                id,
+                r.name.clone(),
+                r.protocol == "torznab",
+                Arc::new(crate::acquire::inbox::Budgeted {
+                    pool: pool.clone(),
+                    source: r.id.clone(),
+                    endpoint: transport.feed_endpoint(url.to_string(), r.key(c)?),
+                }),
+            )
+            .with_preferences(r.preferences.0.clone()),
+        );
         let source: Arc<dyn IndexerSource> = Arc::new(crate::acquire::inbox::Remember {
             pool: pool.clone(),
             id: r.id.clone(),
@@ -282,8 +386,13 @@ impl Sources {
         &self,
         pool: &PgPool,
         c: &Config,
-    ) -> AppResult<(Vec<Arc<dyn IndexerSource>>, Vec<(String, String)>)> {
-        let rows = list(pool).await?;
+        movie: bool,
+    ) -> AppResult<(
+        Vec<Arc<dyn IndexerSource>>,
+        Vec<(String, String, &'static str)>,
+    )> {
+        let mut rows = list(pool).await?;
+        rows.sort_by_key(|r| r.preferences.priority);
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -294,9 +403,26 @@ impl Sources {
         let mut sources = Vec::new();
         let mut errors = Vec::new();
         for r in rows.into_iter().filter(|r| r.enabled) {
+            let reason = if !r.preferences.interactive {
+                Some("Live search disabled")
+            } else if movie && !r.preferences.movies {
+                Some("Movie search disabled")
+            } else if !movie && !r.preferences.episodes {
+                Some("Episode search disabled")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                errors.push((format!("feed-{}", r.id), r.name, reason));
+                continue;
+            }
             match self.get(pool, c, &r) {
                 Ok(s) => sources.push(s),
-                Err(_) => errors.push((format!("feed-{}", r.id), r.name)),
+                Err(_) => errors.push((
+                    format!("feed-{}", r.id),
+                    r.name,
+                    "Connection settings unavailable",
+                )),
             }
         }
         Ok((sources, errors))

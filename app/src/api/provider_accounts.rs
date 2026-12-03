@@ -1,6 +1,9 @@
 //! The operator's local worker owns provider accounts. Only public metadata leaves its control socket.
 use super::routes::{ApiJson, ApiPath};
 use crate::core::{error::AppError, schema::ProblemDoc};
+use crate::engines::provider_accounts::{
+    Account, base, client, route_ok, unavailable, worker_routes,
+};
 use axum::{
     Json,
     http::StatusCode,
@@ -8,27 +11,7 @@ use axum::{
 };
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 use utoipa::ToSchema;
-
-#[derive(Deserialize, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Account {
-    route: String,
-    adapter: String,
-    origin: String,
-    #[serde(default)]
-    endpoint: String,
-    revision: i64,
-    authentication: String,
-    #[serde(default)]
-    supports_recent: bool,
-    #[serde(default)]
-    supports_announce: bool,
-    credential_set: bool,
-    inherited: bool,
-    freeleech_only: bool,
-}
 
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -43,53 +26,6 @@ pub(super) struct Edit {
     freeleech_only: Option<bool>,
 }
 
-fn unavailable() -> AppError {
-    AppError::Upstream("The provider worker's account service is unavailable.".into())
-}
-
-fn base() -> Result<Option<String>, AppError> {
-    let Ok(value) = std::env::var("SINGULARR_PROVIDER_FEEDS_URL") else {
-        return Ok(None);
-    };
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let url = reqwest::Url::parse(&value).map_err(|_| unavailable())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(unavailable());
-    }
-    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
-}
-
-fn route_ok(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
-}
-
-#[cfg(unix)]
-fn client() -> Result<reqwest::Client, AppError> {
-    reqwest::Client::builder()
-        .unix_socket("/run/singularr-provider-admin/accounts.sock")
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|_| unavailable())
-}
-#[cfg(not(unix))]
-fn client() -> Result<reqwest::Client, AppError> {
-    Err(unavailable())
-}
-
 fn response(code: StatusCode, value: impl Serialize) -> Response {
     (
         code,
@@ -102,48 +38,6 @@ fn response(code: StatusCode, value: impl Serialize) -> Response {
 #[utoipa::path(get,path="/api/v1/indexer-accounts",tag="settings",responses((status=200,body=[Account]),(status=502,body=ProblemDoc)))]
 pub(super) async fn list() -> Result<Response, AppError> {
     Ok(response(StatusCode::OK, worker_routes().await?))
-}
-
-pub(super) async fn supported_collection(
-    endpoint: &str,
-    method: &str,
-) -> Result<Option<bool>, AppError> {
-    let Some(base) = base()? else { return Ok(None) };
-    if !endpoint.starts_with(&format!("{base}/")) {
-        return Ok(None);
-    }
-    Ok(Some(worker_routes().await?.iter().any(|r| {
-        r.endpoint == endpoint
-            && if method == "announce" {
-                r.supports_announce
-            } else {
-                r.supports_recent
-            }
-    })))
-}
-
-async fn worker_routes() -> Result<Vec<Account>, AppError> {
-    let mut rows: Vec<Account> = Vec::new();
-    if let Some(base) = base()? {
-        let res = client()?
-            .get("http://localhost/accounts")
-            .send()
-            .await
-            .map_err(|_| unavailable())?;
-        rows = res
-            .error_for_status()
-            .map_err(|_| unavailable())?
-            .json()
-            .await
-            .map_err(|_| unavailable())?;
-        for row in &mut rows {
-            if !route_ok(&row.route) {
-                return Err(unavailable());
-            }
-            row.endpoint = format!("{base}/{}", row.route);
-        }
-    }
-    Ok(rows)
 }
 
 async fn change(

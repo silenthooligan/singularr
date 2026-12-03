@@ -193,7 +193,12 @@ pub(super) async fn releases(
     let source = q.source.as_deref().unwrap_or("collected");
     let (sources, unavailable) = match source {
         "collected" => (Vec::new(), Vec::new()),
-        "direct" => s.engines.feeds.active(&s.pool, &s.config).await?,
+        "direct" => {
+            s.engines
+                .feeds
+                .active(&s.pool, &s.config, wanted.episode.is_none())
+                .await?
+        }
         "prowlarr" => (s.engines.indexers.clone(), Vec::new()),
         _ => {
             return Err(AppError::bad_request(
@@ -207,8 +212,8 @@ pub(super) async fn releases(
     } else {
         native::lookup(&sources, &wanted, &policy.policy, lane, &editions.list).await
     };
-    for (id, name) in unavailable {
-        results.report(&id, None, name, "Connection settings unavailable");
+    for (id, name, reason) in unavailable {
+        results.report(&id, None, name, reason);
     }
     if !read()
         .await?

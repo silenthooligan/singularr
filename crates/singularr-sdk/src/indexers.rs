@@ -32,6 +32,39 @@ pub struct Indexer {
     pub automatic: Option<bool>,
 }
 
+/// Operator preferences for one direct source. Defaults preserve existing installations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct IndexerPreferences {
+    pub priority: u8,
+    pub interactive: bool,
+    pub movies: bool,
+    pub episodes: bool,
+    pub timeout_seconds: Option<u16>,
+    pub minimum_seeders: u32,
+    pub movie_categories: Vec<u32>,
+    pub episode_categories: Vec<u32>,
+    pub tags: Vec<String>,
+    pub provider_options: std::collections::BTreeMap<String, String>,
+}
+impl Default for IndexerPreferences {
+    fn default() -> Self {
+        Self {
+            priority: 25,
+            interactive: true,
+            movies: true,
+            episodes: true,
+            timeout_seconds: None,
+            minimum_seeders: 0,
+            movie_categories: vec![],
+            episode_categories: vec![],
+            tags: vec![],
+            provider_options: Default::default(),
+        }
+    }
+}
+
 /// A read-only lookup against one inventory entry. Identifiers stay scoped to its connector.
 pub struct IndexerQuery {
     pub indexer: i64,
@@ -83,6 +116,9 @@ pub trait IndexerSource: Send + Sync {
     fn id(&self) -> &str;
     fn name(&self) -> &str {
         self.id()
+    }
+    fn preferences(&self) -> IndexerPreferences {
+        IndexerPreferences::default()
     }
     /// One provider page, in its advertised delivery order.
     async fn recent(&self, _offset: usize, _limit: usize) -> Result<IndexerPage, EngineError> {
