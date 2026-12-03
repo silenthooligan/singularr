@@ -79,6 +79,8 @@ mod movie_browse_index;
 mod movie_browse_worker;
 #[path = "db_cases/native_catalog.rs"]
 mod native_catalog;
+#[path = "db_cases/release_inbox.rs"]
+mod release_inbox;
 #[path = "db_cases/requests_speed.rs"]
 mod requests_speed;
 #[path = "db_cases/viewer_access.rs"]

@@ -191,6 +191,7 @@ pub(super) async fn releases(
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let (sources, unavailable) = match q.source.as_deref().unwrap_or("direct") {
+        "collected" => (Vec::new(), Vec::new()),
         "direct" => s.engines.feeds.active(&s.pool, &s.config).await?,
         "prowlarr" => (s.engines.indexers.clone(), Vec::new()),
         _ => {
@@ -199,7 +200,12 @@ pub(super) async fn releases(
             ));
         }
     };
-    let mut results = native::lookup(&sources, &wanted, &policy.policy, lane, &editions.list).await;
+    let mut results = if q.source.as_deref() == Some("collected") {
+        crate::acquire::inbox::scored(&s.pool, &wanted, &policy.policy, lane, &editions.list)
+            .await?
+    } else {
+        native::lookup(&sources, &wanted, &policy.policy, lane, &editions.list).await
+    };
     for (id, name) in unavailable {
         results.report(&id, None, name, "Connection settings unavailable");
     }

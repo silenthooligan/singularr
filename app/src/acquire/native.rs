@@ -16,7 +16,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use utoipa::ToSchema;
 
-const PER_SOURCE: usize = 15;
+const PER_SOURCE: usize = 50;
 const OVERALL: usize = 60;
 const SOURCE_LIMIT: usize = 24;
 
@@ -61,7 +61,7 @@ pub struct Results {
     pub offers: Vec<Offer>,
 }
 
-fn words(s: &str) -> String {
+pub(super) fn words(s: &str) -> String {
     s.chars()
         .flat_map(char::to_lowercase)
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
@@ -295,28 +295,7 @@ pub async fn lookup(
         }
         answers.extend(join_all(reads).await);
     }
-    // Give every answering source a place before handing out a second result from any source.
-    // An alphabetically early indexer cannot consume the whole list.
-    let counts: Vec<usize> = answers
-        .iter()
-        .map(|(_, _, _, a)| {
-            a.as_ref()
-                .ok()
-                .and_then(|v| v.as_ref().ok())
-                .map_or(0, |p| p.offers.len().min(PER_SOURCE))
-        })
-        .collect();
-    let mut quotas = vec![0usize; counts.len()];
-    let mut remaining = OVERALL;
-    for position in 0..PER_SOURCE {
-        for (quota, count) in quotas.iter_mut().zip(&counts) {
-            if remaining > 0 && position < *count {
-                *quota += 1;
-                remaining -= 1
-            }
-        }
-    }
-    for ((source, indexer, name, answer), take) in answers.into_iter().zip(quotas) {
+    for (source, indexer, name, answer) in answers {
         let page = match answer {
             Ok(Ok(p)) => p,
             other => {
@@ -334,7 +313,7 @@ pub async fn lookup(
             }
         };
         let returned = page.offers.len();
-        let omitted = page.omitted + returned - take;
+        let omitted = page.omitted;
         result.sources.push(SourceResult {
             connector: source.id().into(),
             name: name.clone(),
@@ -343,48 +322,91 @@ pub async fn lookup(
             returned: returned + page.omitted,
             omitted,
         });
-        for offer in page.offers.into_iter().take(take) {
-            let parsed = release::parse(&offer.name);
-            let (mut identity, mut matches) = target.identity(&offer, &parsed);
-            let edition = editions.read_release(&parsed);
-            if matches
-                && target.edition.as_ref().is_some_and(|e| {
-                    editions.key_for(e).as_deref() != Some(&edition.key) || !edition.marked
-                })
-            {
-                identity = "Edition unconfirmed or different";
-                matches = false;
-            }
-            let verdict = matches.then(|| {
-                let mut ctx =
-                    crate::policy::eval_context(offer.size, vec![], target.language.clone());
-                ctx.indexer_flags = offer.flags;
-                evaluate(policy, lane, &parsed, &ctx)
-            });
-            result.offers.push(Offer {
-                name: offer.name,
-                source: name.clone(),
-                connector: source.id().into(),
-                indexer,
-                size: offer.size,
-                quality: parsed.quality().map(|q| q.label()),
-                edition: edition.marked.then_some(edition.label),
-                identity: identity.into(),
-                score: verdict.as_ref().map(|v| v.score),
-                profile_result: verdict.map(|v| {
-                    if v.rank.is_none() {
-                        "Quality outside profile"
-                    } else if v.score < lane.min_score {
-                        "Below minimum score"
-                    } else {
-                        "Meets profile"
-                    }
-                    .into()
-                }),
-            });
+        for offer in page.offers {
+            result.offers.push(score_offer(
+                offer,
+                (&name, source.id(), indexer),
+                target,
+                policy,
+                lane,
+                editions,
+            ));
         }
     }
+    rank(&mut result, OVERALL);
     result
+}
+
+pub(super) fn rank(result: &mut Results, limit: usize) {
+    result.offers.sort_by(|a, b| {
+        let priority = |o: &Offer| {
+            (
+                o.profile_result.as_deref() == Some("Meets profile"),
+                o.score,
+            )
+        };
+        priority(b)
+            .cmp(&priority(a))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    for omitted in result.offers.drain(limit.min(result.offers.len())..) {
+        if let Some(s) = result
+            .sources
+            .iter_mut()
+            .find(|s| s.connector == omitted.connector && s.indexer == Some(omitted.indexer))
+        {
+            s.omitted += 1;
+        }
+    }
+}
+
+pub(super) fn score_offer(
+    offer: IndexerOffer,
+    source: (&str, &str, i64),
+    target: &Target,
+    policy: &Policy,
+    lane: &Lane,
+    editions: &EditionList,
+) -> Offer {
+    let (name, connector, indexer) = source;
+    let parsed = release::parse(&offer.name);
+    let (mut identity, mut matches) = target.identity(&offer, &parsed);
+    let edition = editions.read_release(&parsed);
+    if matches
+        && target.edition.as_ref().is_some_and(|e| {
+            editions.key_for(e).as_deref() != Some(&edition.key) || !edition.marked
+        })
+    {
+        identity = "Edition unconfirmed or different";
+        matches = false;
+    }
+    let verdict = matches.then(|| {
+        let mut ctx = crate::policy::eval_context(offer.size, vec![], target.language.clone());
+        ctx.indexer_flags = offer.flags;
+        evaluate(policy, lane, &parsed, &ctx)
+    });
+    Offer {
+        name: offer.name,
+        source: name.to_owned(),
+        connector: connector.to_owned(),
+        indexer,
+        size: offer.size,
+        quality: parsed.quality().map(|q| q.label()),
+        edition: edition.marked.then_some(edition.label),
+        identity: identity.into(),
+        score: verdict.as_ref().map(|v| v.score),
+        profile_result: verdict.map(|v| {
+            if v.rank.is_none() {
+                "Quality outside profile"
+            } else if v.score < lane.min_score {
+                "Below minimum score"
+            } else {
+                "Meets profile"
+            }
+            .into()
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +414,8 @@ mod tests {
     use super::*;
     fn offer(name: &str) -> IndexerOffer {
         IndexerOffer {
+            item_key: "fixture".into(),
+            published: None,
             name: name.into(),
             size: None,
             tmdb: None,

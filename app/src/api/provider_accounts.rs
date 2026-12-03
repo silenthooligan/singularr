@@ -97,6 +97,23 @@ fn response(code: StatusCode, value: impl Serialize) -> Response {
 
 #[utoipa::path(get,path="/api/v1/indexer-accounts",tag="settings",responses((status=200,body=[Account]),(status=502,body=ProblemDoc)))]
 pub(super) async fn list() -> Result<Response, AppError> {
+    Ok(response(StatusCode::OK, worker_routes().await?))
+}
+
+pub(super) async fn supported_collection(endpoint: &str) -> Result<Option<bool>, AppError> {
+    let Some(base) = base()? else { return Ok(None) };
+    if !endpoint.starts_with(&format!("{base}/")) {
+        return Ok(None);
+    }
+    Ok(Some(
+        worker_routes()
+            .await?
+            .iter()
+            .any(|r| r.endpoint == endpoint && r.adapter == "nyaasi"),
+    ))
+}
+
+async fn worker_routes() -> Result<Vec<Account>, AppError> {
     let mut rows: Vec<Account> = Vec::new();
     if let Some(base) = base()? {
         let res = client()?
@@ -117,10 +134,15 @@ pub(super) async fn list() -> Result<Response, AppError> {
             row.endpoint = format!("{base}/{}", row.route);
         }
     }
-    Ok(response(StatusCode::OK, rows))
+    Ok(rows)
 }
 
-async fn change(id: String, edit: Edit, test: bool) -> Result<Response, AppError> {
+async fn change(
+    pool: &sqlx::PgPool,
+    id: String,
+    edit: Edit,
+    test: bool,
+) -> Result<Response, AppError> {
     let base = base()?.ok_or_else(unavailable)?;
     if !route_ok(&id) {
         return Err(AppError::bad_request("Unknown provider route."));
@@ -131,6 +153,24 @@ async fn change(id: String, edit: Edit, test: bool) -> Result<Response, AppError
         .is_some_and(|v| v.len() > 8192 || v.chars().any(char::is_control))
     {
         return Err(AppError::bad_request("Invalid session cookie."));
+    }
+    if test || edit.cookie.is_some() {
+        let source: Option<String> =
+            sqlx::query_scalar("SELECT id::text FROM native_indexers WHERE endpoint=$1")
+                .bind(format!("{base}/{id}"))
+                .fetch_optional(pool)
+                .await?;
+        if let Some(id) = source
+            && let Err(e) = crate::acquire::inbox::reserve(pool, &id, false).await
+        {
+            return match e {
+                singularr_sdk::error::OutboundError::Status { status: 429, .. } => Ok(response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({"detail":"Tracker account allowance is exhausted or cooling down."}),
+                )),
+                _ => Err(unavailable()),
+            };
+        }
     }
     let suffix = if test { "/test" } else { "" };
     let method = if test { Method::POST } else { Method::PUT };
@@ -167,16 +207,18 @@ async fn change(id: String, edit: Edit, test: bool) -> Result<Response, AppError
 
 #[utoipa::path(put,path="/api/v1/indexer-accounts/{id}",tag="settings",request_body=Edit,params(("id"=String,Path)),responses((status=200,body=Account),(status=409,body=ProblemDoc),(status=422,body=ProblemDoc)))]
 pub(super) async fn save(
+    axum::extract::State(s): axum::extract::State<super::state::AppState>,
     ApiPath(id): ApiPath<String>,
     ApiJson(edit): ApiJson<Edit>,
 ) -> Result<Response, AppError> {
-    change(id, edit, false).await
+    change(&s.pool, id, edit, false).await
 }
 
 #[utoipa::path(post,path="/api/v1/indexer-accounts/{id}/test",tag="settings",request_body=Edit,params(("id"=String,Path)),responses((status=200,body=Account),(status=422,body=ProblemDoc),(status=502,body=ProblemDoc)))]
 pub(super) async fn test(
+    axum::extract::State(s): axum::extract::State<super::state::AppState>,
     ApiPath(id): ApiPath<String>,
     ApiJson(edit): ApiJson<Edit>,
 ) -> Result<Response, AppError> {
-    change(id, edit, true).await
+    change(&s.pool, id, edit, true).await
 }

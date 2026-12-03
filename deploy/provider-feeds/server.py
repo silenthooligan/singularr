@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from announces import Announcements
 from providers import ADAPTERS, parse, search_path
 from accounts import AccountError, Accounts, confirmed_login, inherited, serve
 
@@ -132,11 +133,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def answer(self, status, body=None):
+    def answer(self, status, body=None, retry=None):
         raw = ET.tostring(body, encoding="utf-8", xml_declaration=True) if body is not None else b""
         self.send_response(status)
         self.send_header("Content-Type", "application/xml")
         self.send_header("Cache-Control", "no-store")
+        if retry and len(retry)<90 and retry.isascii() and not any(ord(c)<32 for c in retry):
+            self.send_header("Retry-After", retry)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -149,6 +152,33 @@ class Handler(BaseHTTPRequestHandler):
         route = self.server.routes[match[1]]
         try:
             args = parse_qs(target.query, strict_parsing=True, max_num_fields=8, keep_blank_values=True)
+            if args.get("t")==["announcements"] and route["adapter"]=="nyaasi" and hasattr(self.server,"announcements"):
+                if set(args)-{"t","since","limit"} or any(len(v)!=1 for v in args.values()):
+                    return self.answer(400)
+                since, limit = int(args.get("since", ["0"])[0]), int(args.get("limit", ["50"])[0])
+                if not 0 <= since < 2**63 or not 1 <= limit <= 200:
+                    return self.answer(400)
+                rows, cursor, epoch, state, gap = self.server.announcements.page(since, limit)
+                doc = feed(match[1],rows,limit)
+                ET.SubElement(doc.find("channel"), "delivery", cursor=str(cursor), epoch=epoch, state=state, gap=str(int(gap)))
+                return self.answer(200,doc)
+            if args.get("t")==["search"] and route["adapter"]=="nyaasi":
+                if set(args)-{"t","offset","limit"} or any(len(v)!=1 for v in args.values()):
+                    return self.answer(400)
+                offset, limit = int(args.get("offset",["0"])[0]), int(args.get("limit",["50"])[0])
+                if offset < 0 or not 1 <= limit <= 200:
+                    return self.answer(400)
+                if not vpn_ready(): return self.answer(503)
+                if offset: return self.answer(200,feed(match[1],[],limit))
+                if not CAPACITY.acquire(blocking=False): return self.answer(429)
+                try:
+                    result=parse("nyaasi",provider_read(route,"?page=rss",None))
+                    return self.answer(200,feed(match[1],result,200))
+                except HTTPError as exc:
+                    return self.answer(exc.code if exc.code in (401,403,429) else 502,retry=exc.headers.get("Retry-After") if exc.headers else None)
+                except (OSError,ValueError,ET.ParseError):
+                    return self.answer(502)
+                finally: CAPACITY.release()
             if set(args) - {"t", "q", "limit", "season", "ep"} or any(len(v) != 1 for v in args.values()):
                 return self.answer(400)
             mode = args["t"][0]
@@ -180,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         except AccountError as exc:
             self.answer(exc.status)
         except HTTPError as exc:
-            self.answer(exc.code if exc.code in (401, 403, 429) else 502)
+            self.answer(exc.code if exc.code in (401, 403, 429) else 502,retry=exc.headers.get("Retry-After") if exc.headers else None)
         except (TimeoutError, URLError, OSError, EOFError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):
             self.answer(502)
         finally:
@@ -194,4 +224,6 @@ if __name__ == "__main__":
     if path := os.environ.get("PROVIDER_ACCOUNT_SOCKET"):
         server.accounts = Accounts(os.environ.get("PROVIDER_ACCOUNT_STATE", "/var/lib/provider-feeds"), routes)
         serve(path, server.accounts, verify_account)
+        if any(route["adapter"] == "nyaasi" for route in routes.values()):
+            server.announcements = Announcements(os.environ.get("PROVIDER_ACCOUNT_STATE", "/var/lib/provider-feeds"), vpn_ready)
     server.serve_forever()

@@ -1,5 +1,6 @@
 //! Read a configured Torznab or Newznab feed directly. Only discovery and search calls are admitted.
 use roxmltree::{Document, Node, ParsingOptions};
+use sha2::{Digest, Sha256};
 use singularr_sdk::{
     async_trait,
     http::{Calls, QueryEndpoint},
@@ -16,12 +17,14 @@ use tokio::sync::Mutex;
 pub fn calls(path: &str) -> Calls {
     Calls::default()
         .get_only(path, "t", &["caps"], &["apikey"])
+        .get_only(path, "t", &["announcements"], &["since", "limit"])
         .get_only(
             path,
             "t",
             &["search", "movie", "tvsearch"],
             &[
-                "apikey", "q", "cat", "limit", "season", "ep", "imdbid", "tvdbid", "tmdbid", "year",
+                "apikey", "q", "cat", "limit", "offset", "season", "ep", "imdbid", "tvdbid",
+                "tmdbid", "year",
             ],
         )
 }
@@ -245,6 +248,10 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
                 }
             });
         page.offers.push(IndexerOffer {
+            item_key: hex::encode(Sha256::digest(identity.as_bytes())),
+            published: field("pubDate")
+                .filter(|s| s.len() <= 80)
+                .map(str::to_owned),
             name: name.into(),
             tmdb: number("tmdbid"),
             tvdb: number("tvdbid"),
@@ -293,6 +300,52 @@ impl IndexerSource for Feed {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    async fn recent(&self, offset: usize, limit: usize) -> Result<IndexerPage, EngineError> {
+        let params = [
+            ("t", "search".to_string()),
+            ("offset", offset.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        let reply = self.endpoint.get(&params).await?;
+        offers(&reply.body, 2000)
+    }
+    async fn announcements(&self, since: i64, limit: usize) -> Result<IndexerPage, EngineError> {
+        let reply = self
+            .endpoint
+            .get(&[
+                ("t", "announcements".into()),
+                ("since", since.to_string()),
+                ("limit", limit.to_string()),
+            ])
+            .await?;
+        let mut page = offers(&reply.body, 200)?;
+        let xml = std::str::from_utf8(&reply.body).map_err(|_| invalid("announcement response"))?;
+        let doc = Document::parse(xml).map_err(|_| invalid("announcement response"))?;
+        let d = doc
+            .descendants()
+            .find(|n| n.has_tag_name("delivery"))
+            .ok_or_else(|| invalid("announcement cursor"))?;
+        let cursor = d
+            .attribute("cursor")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| invalid("announcement cursor"))?;
+        let epoch = d
+            .attribute("epoch")
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| invalid("announcement epoch"))?;
+        let state = d
+            .attribute("state")
+            .filter(|s| matches!(*s, "Listening" | "Connecting" | "Disconnected"))
+            .ok_or_else(|| invalid("announcement state"))?;
+        page.delivery = Some(singularr_sdk::indexers::Delivery {
+            cursor,
+            epoch: epoch.into(),
+            state: state.into(),
+            gap: d.attribute("gap") == Some("1"),
+        });
+        Ok(page)
     }
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
         let c = self.capabilities().await?;

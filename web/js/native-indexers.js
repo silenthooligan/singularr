@@ -97,6 +97,60 @@
     });
   }
 
+  function browseReleases() {
+    const dlg=MQ.dialog({title:'Collected releases',wide:true,body:html`<div class="mq-stack"><label class="mq-field"><span>Search release history</span><input class="mq-input" type="search" maxlength="240" placeholder="Release title" autofocus></label><p role="status"></p><div data-releases></div></div>`,foot:html`<button type="button" class="mq-btn" data-close>Close</button>`});
+    const field=$('input',dlg.el), list=$('[data-releases]',dlg.el), status=$('[role=status]',dlg.el);
+    let generation=0, timer;
+    async function read(current) {
+      const reply=await MQ.send('GET','/release-inbox?q='+encodeURIComponent(field.value.trim()),undefined,undefined,{cache:'no-store'});
+      if(!dlg.el.isConnected || current!==generation) return;
+      if(!reply.ok){status.textContent=reason(reply);return;}
+      const rows=reply.data.releases || [];
+      status.textContent=rows.length===100?'Showing the first 100 releases. Refine your search for more specific results.':'';
+      MQ.table(list,{id:'release-inbox',rows,pageSize:20,columns:[
+        {key:'name',label:'Release',always:true,cls:'c-wrap'},
+        {key:'source',label:'Indexer',m:'sub'},{key:'seen',label:'Last seen',type:'rel',m:'sub'}
+      ],empty:{title:field.value?'No matching collected releases':'No releases collected yet',sub:'Use a live search or enable collection on a supported indexer.'}});
+    }
+    field.oninput=()=>{const current=++generation;clearTimeout(timer);timer=setTimeout(()=>read(current),180);};
+    read(++generation);
+  }
+
+  function collection(row, provider, settings, refresh) {
+    const nyaa = provider?.adapter === 'nyaasi';
+    const dlg = MQ.dialog({ title: 'Release collection · ' + row.name, body: html`<form id="feed-collection" class="mq-stack">
+      <label class="mq-field"><span>Delivery method</span><select name="mode" class="mq-select">
+        <option value="off">Search only</option>
+        ${!provider || nyaa ? html`<option value="recent">Poll recent releases</option>` : ''}
+        ${nyaa ? html`<option value="announce">Nyaa IRC announcements</option>` : ''}</select></label>
+      <label class="mq-field"><span>Account budget group</span><input class="mq-input" name="account" maxlength="100" pattern="[a-zA-Z0-9_-]*" placeholder="Use this source’s own allowance" value="${settings.account===row.id?'':settings.account}"></label>
+      <label class="mq-field"><span>Queries per rolling 24 hours</span><input class="mq-input" name="dailyLimit" type="number" required min="1" max="100000" value="${settings.dailyLimit}"></label>
+      <label class="mq-field"><span>Queries reserved for manual use</span><input class="mq-input" name="manualReserve" type="number" required min="0" value="${settings.manualReserve}"></label>
+      <label class="mq-field" data-interval><span>Minimum polling interval (minutes)</span><input class="mq-input" name="intervalMinutes" type="number" required min="1" max="1440" value="${settings.intervalMinutes}"></label>
+      <p data-info></p><p role="status" aria-live="polite"></p></form>`,
+      foot:html`<button type="button" data-close class="mq-btn">Cancel</button><button type="submit" form="feed-collection" class="mq-btn mq-btn--primary">Save collection</button>`});
+    const form=$('form',dlg.el), fields=form.elements;
+    fields.mode.value=settings.mode;
+    function explain() {
+      fields.manualReserve.max=String(Number(fields.dailyLimit.value)-1);
+      $('[data-interval]',form).hidden=fields.mode.value!=='recent';
+      $('[data-info]',form).textContent=fields.mode.value==='announce' ? 'Listen on Rizon through the acquisition VPN. Interruptions appear in coverage.' :
+        fields.mode.value==='recent' ? 'Use a newest-first feed that supports recent releases. Reads share this account’s allowance.' :
+        'Live searches remain available. Save matching budget groups on sources that share an account.';
+    }
+    form.oninput=explain; explain();
+    form.onsubmit=async ev=>{
+      ev.preventDefault();
+      const save=$('[type=submit]',dlg.el);save.disabled=true;
+      try {
+        const body={revision:settings.revision,mode:fields.mode.value,account:fields.account.value.trim(),dailyLimit:fields.dailyLimit.valueAsNumber,manualReserve:fields.manualReserve.valueAsNumber,intervalMinutes:fields.intervalMinutes.valueAsNumber};
+        const result=await MQ.send('PUT','/release-inbox/sources/'+encodeURIComponent(row.id),body);
+        if(!result.ok){$('[role=status]',form).textContent=reason(result);return;}
+        dlg.close();await refresh();
+      } finally { save.disabled=false; }
+    };
+  }
+
   function remove(row,refresh) {
     const dlg = MQ.dialog({title:'Remove ' + row.name + '?', body:html`<p>Singularr will remove this endpoint and its saved API key.</p><p role="status"></p>`,
       foot:html`<button type="button" data-close class="mq-btn">Cancel</button><button type="button" data-remove class="mq-btn">Remove indexer</button>`});
@@ -120,17 +174,19 @@
   }
 
   async function mount(host, onRows) {
-    host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><button type="button" class="mq-btn mq-btn--sm" data-add>Add indexer</button></div>
+    host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><div class="mq-row"><button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button><button type="button" class="mq-btn mq-btn--sm" data-add>Add indexer</button></div></div>
       <p class="mq-section-note">Native search queries these providers directly for movies and individual episodes.</p>
       <div data-table></div><p role="status" aria-live="polite"></p>`);
     const message = $('[role=status]',host);
     const refresh = () => mount(host, onRows);
-    const [result, catalog] = await Promise.all(['/indexers',accountsPath].map(path=>MQ.send('GET',path,undefined,undefined,{cache:'no-store'})));
+    $('[data-browse]',host).onclick=browseReleases;
+    const [result, catalog, sync] = await Promise.all(['/indexers',accountsPath,'/release-inbox/sources'].map(path=>MQ.send('GET',path,undefined,undefined,{cache:'no-store'})));
     if (!host.isConnected || !message.isConnected) return;
     if (!result.ok) { message.textContent = reason(result); return; }
     const rows = result.data;
     if (!Array.isArray(rows)) { message.textContent='Could not read the direct indexer list.'; return; }
     const providers = Array.isArray(catalog.data) ? catalog.data : [];
+    const collectors = new Map((Array.isArray(sync.data) ? sync.data : []).map(s=>[s.id,s]));
     const byEndpoint = new Map(providers.map(p=>[p.endpoint,p]));
     const choices = availableChoices(providers,rows);
     $('[data-add]',host).onclick = () => edit(null, refresh, null, choices);
@@ -142,6 +198,14 @@
         {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two"><b>${r.name}</b><small>${r.endpoint}</small></div>`},
         {key:'protocol',label:'Protocol',m:'sub',render:r=>r.protocol === 'torznab' ? 'Torznab · Torrents' : 'Newznab · Usenet'},
         {key:'authentication',label:'Account',m:'sub',value:r=>{const p=byEndpoint.get(r.endpoint);return p?.authentication==='sessionCookie' ? (p.credentialSet?'Session saved':'Session required') : r.keySet?'API key saved':p?'Public':'No API key';}},
+        {key:'collection',label:'Collection',m:'sub',sort:false,render:r=>{
+          const s=collectors.get(r.id);
+          if(!s) return 'Unavailable';
+          const desc=s.mode==='off'?'Search only':s.coverage;
+          return html`<div class="mq-cell-two"><button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>
+            ${s.mode!=='off'?html`<small>${s.used}/${s.dailyLimit} queries · ${s.lastSuccess?'Last checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small>
+            <small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
+        }},
         {key:'enabled',label:'Search',m:'side',render:r=>r.enabled ? 'Enabled' : 'Paused'},
         {key:'actions',label:'Actions',m:'sub',sort:false,render:r=>html`<div class="mq-row">${['Test','Edit','Remove'].map(a=>html`<button type="button" class="mq-btn mq-btn--sm" data-feed="${r.id}" data-action="${a}" aria-label="${a} ${r.name}">${a}</button>`)}</div>`},
       ],empty:{title:'No direct indexers',sub:'Add a Newznab or Torznab API endpoint to search from Singularr.'}});
@@ -149,6 +213,7 @@
       const btn = ev.target.closest('[data-feed]'); if (!btn) return;
       const row = rows.find(r=>r.id===btn.dataset.feed); if (!row) return;
       const provider=byEndpoint.get(row.endpoint);
+      if (btn.dataset.action==='Collection') {collection(row,provider,collectors.get(row.id),refresh);return;}
       if (btn.dataset.action==='Edit') {if(provider?.authentication==='sessionCookie') account(row,provider,refresh);else edit(row,refresh,provider);return;}
       if (btn.dataset.action==='Remove') {remove(row,refresh);return;}
       btn.disabled=true; message.textContent='Checking '+row.name+'…';

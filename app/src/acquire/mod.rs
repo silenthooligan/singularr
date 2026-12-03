@@ -14,6 +14,7 @@
 
 pub mod acts;
 pub mod episode;
+pub mod inbox;
 pub mod model;
 pub mod native;
 pub mod refusal;

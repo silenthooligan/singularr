@@ -87,10 +87,74 @@ pub(super) async fn test(
 ) -> AppResult<Json<IndexerInventory>> {
     let r = feeds::one(&s.pool, &id).await?;
     // An explicit connection test always makes a fresh capabilities request.
-    let source = feeds::Sources::default().get(&s.config, &r)?;
+    let source = feeds::Sources::default().get(&s.pool, &s.config, &r)?;
     source.inventory().await.map(Json).map_err(|e|AppError::Upstream(match e{
         singularr_sdk::kinds::EngineError::Login{..}=>"The indexer refused its API key.",
         singularr_sdk::kinds::EngineError::RateLimited{..}=>"The indexer is rate limited. Try again later.",
         _=>"The endpoint did not return readable indexer capabilities. Check its address and protocol.",
     }.into()))
+}
+
+#[utoipa::path(get,path="/api/v1/release-inbox/sources",tag="settings",responses((status=200,description="Collection health and locally counted allowances")))]
+pub(super) async fn collectors(
+    State(s): State<AppState>,
+) -> AppResult<Json<Vec<serde_json::Value>>> {
+    Ok(Json(crate::acquire::inbox::status(&s.pool).await?))
+}
+#[utoipa::path(put,path="/api/v1/release-inbox/sources/{id}",tag="settings",params(("id"=String,Path)),request_body=crate::acquire::inbox::CollectorSettings,responses((status=204),(status=409,body=ProblemDoc)))]
+pub(super) async fn configure_collector(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<crate::acquire::inbox::CollectorSettings>,
+) -> AppResult<Response> {
+    if body.mode != "off" {
+        let row = feeds::one(&s.pool, &id).await?.view();
+        let capability = super::provider_accounts::supported_collection(&row.endpoint).await?;
+        if (body.mode == "announce" && capability != Some(true)) || capability == Some(false) {
+            return Err(AppError::bad_request(
+                "This provider does not support that collection method.",
+            ));
+        }
+    }
+    Ok(
+        if crate::acquire::inbox::configure(&s.pool, &id, body).await? {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            conflict_of(
+                "Collection settings changed",
+                "Reopen the collector settings before saving.",
+            )
+        },
+    )
+}
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in=Query)]
+pub(super) struct Cursor {
+    pub after: Option<i64>,
+}
+#[utoipa::path(get,path="/api/v1/release-inbox/changes",tag="acquire",params(Cursor),responses((status=200,description="Replay committed observations after a cursor")))]
+pub(super) async fn changes(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<Cursor>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(
+        crate::acquire::inbox::changes(&s.pool, q.after.unwrap_or(0)).await?,
+    ))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in=Query)]
+pub(super) struct Browse {
+    pub q: Option<String>,
+}
+#[utoipa::path(get,path="/api/v1/release-inbox",tag="acquire",params(Browse),responses((status=200,description="Browse collected release evidence without contacting providers")))]
+pub(super) async fn browse(
+    State(s): State<AppState>,
+    ApiQuery(q): ApiQuery<Browse>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(
+        s.search
+            .browse_releases(q.q.as_deref().unwrap_or("").trim())
+            .await?,
+    ))
 }

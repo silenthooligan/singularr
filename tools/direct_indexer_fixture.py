@@ -85,6 +85,13 @@ def exercise(api):
         assert {s["name"] for s in sources if s["status"]=="Answered"}=={"Renamed source","Torrents"},sources
         assert len(offers)==2 and all(o["score"] is not None for o in offers), offers
         assert api(url+"&source=prowlarr")[1]["results"]["sources"]==[]
+        code,replay=api(url+"&source=collected")
+        assert code==200 and len(replay["results"]["offers"])==len(offers)
+        assert sorted(o["score"] for o in replay["results"]["offers"])==sorted(o["score"] for o in offers)
+        code,change_feed=api("/release-inbox/changes?after=0")
+        assert code==200 and change_feed["next"]>0
+        assert "private-guid" not in json.dumps(change_feed) and "private-download" not in json.dumps(change_feed)
+        assert api("/release-inbox/changes?after="+str(change_feed["next"]))[1]["changes"]==[]
         if kind=="show":
             assert api(route,"PUT",{**template,"revision":2,"apiKey":"refused"})[0]==200
             sources=api(url)[1]["results"]["sources"]

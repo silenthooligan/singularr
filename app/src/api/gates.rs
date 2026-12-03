@@ -78,6 +78,15 @@ const ACTS: &[Area] = &[Area::Acquire, Area::Processing];
 /// Every route that is not a plain read, with its area and what it does.
 pub const GATES: &[Gate] = &[
     // Acquire: the managers' interactive search and acts.
+    gate_of("get", "/release-inbox", ACQUIRE, Does::Read),
+    gate_of("get", "/release-inbox/sources", SETTINGS, Does::Read),
+    gate_of(
+        "put",
+        "/release-inbox/sources/{id}",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
+    gate_of("get", "/release-inbox/changes", ACQUIRE, Does::Read),
     gate_of("get", "/indexers", SETTINGS, Does::Read),
     gate_of("get", "/indexer-accounts", SETTINGS, Does::Read),
     gate_of(
