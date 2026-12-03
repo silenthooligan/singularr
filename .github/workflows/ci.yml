@@ -39,7 +39,7 @@ jobs:
           python3 tools/test_radarr_editions.py
           node --test tools/test_tdarr_editions.cjs
       - name: Verify the standard Compose installation
-        run: python3 tools/check_compose.py
+        run: python3 tools/check_compose.py --smoke-vpn
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the runtime image
         run: docker buildx build --target runtime --progress=plain --load -t "$IMAGE" .

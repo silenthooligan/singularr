@@ -1,0 +1,57 @@
+# Optional acquisition VPN
+
+Use this overlay when Native indexer searches should leave through a WireGuard VPN. The standard installation starts with `docker compose up -d`. Add the overlay only on installations that need it. Direct Native indexers are available on the 0.3.0 development line.
+
+The workspace reaches a private feed gateway by its Compose service name. The gateway and Gluetun share a network namespace. Each upstream request requires a tunnel interface and a healthy Gluetun response, and uses the TLS certificate for the configured provider hostname. The workspace, Plex integrations, PostgreSQL, Meilisearch and Requests continue to use their standard connections. Each installation supplies its own VPN and indexer accounts.
+
+## Configure the routes
+
+1. Use a Linux Docker host with `/dev/net/tun` and Docker Compose 2.33.1 or later. The overlay uses gateway priority to preserve the workspace's normal default route.
+2. Create `secrets/acquisition/` and `instance/` beside the base Compose file. Save your provider's full-tunnel WireGuard configuration as `secrets/acquisition/wg0.conf`. Restrict the file to the Docker operator, for example with `chmod 600 secrets/acquisition/wg0.conf`. Use the provider's IPv4 full-tunnel configuration and its DNS instructions. Both directories are ignored by Git.
+3. Copy `deploy/acquisition-vpn/feeds.map.example` to `instance/acquisition-feeds.map`. For each provider, choose a local route and enter its exact HTTPS Newznab or Torznab API URL, including a trailing slash if the provider requires one. Keep this file readable by the gateway's UID 101. Enter API keys in Singularr.
+4. Start the stack from the directory containing `docker-compose.yml`.
+
+```sh
+docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml config --quiet
+docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml up -d
+docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml ps
+```
+
+On an unreleased source checkout, add `--build` to `up` to use the workspace from that checkout. An installation using another Compose overlay can pass it with an additional `-f`.
+
+5. In **Settings → Integrations → Indexers → Add indexer**, enter the internal URL for that route. For the example route `/feeds/usenet`, use `http://acquisition-vpn:8787/feeds/usenet`. Select the matching protocol, enter the provider key if required, save, and choose **Test**. A Native library can then use **Native interactive search** on a movie or an individual episode.
+
+Singularr sends the provider key over the dedicated Compose bridge to the gateway, then the gateway sends it to the fixed HTTPS endpoint through the VPN. The helper publishes no host port and keeps request URLs out of its logs. A source saved with its public provider URL uses the workspace's direct connection. Save the internal gateway URL for **each** source that requires VPN routing.
+
+## Operate the connection
+
+- **Provider changes.** Edit the route map and recreate the feed service with `docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml up -d --force-recreate acquisition-feeds`. Use **Test** again after changing a route or rotating a provider key.
+- **Tunnel health.** Check the Gluetun container health with `docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml ps`. The gateway returns an unavailable response while the tunnel or its health service is unavailable. Singularr reports the affected source on the results screen. A Compose-managed replacement of Gluetun also restarts the dependent feed gateway. If you replace Gluetun outside Compose, recreate the namespace-sharing services with Compose.
+- **Verify isolation.** Stop only `acquisition-feeds` with the same two `-f` arguments and choose **Test** in Singularr. The routed source should become unavailable while the workspace stays accessible. Start `acquisition-feeds` again and repeat the test.
+- **Different host paths.** Set `SINGULARR_ACQUISITION_WG_FILE` or `SINGULARR_ACQUISITION_FEEDS_FILE` to change the two bind mounts. `SINGULARR_ACQUISITION_VPN_DNS` selects the resolver used inside the VPN namespace. Its default is Gluetun's local resolver at `127.0.0.1`.
+- **Remove the helper.** Pause the routed sources, then run `docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml rm --stop --force acquisition-feeds acquisition-vpn`. Return to the base command for subsequent starts.
+
+## Add a download client to the same VPN
+
+A separately configured acquisition client can share the same network namespace. In the client's own Compose service, use the following two settings. Keep the client's existing image, storage, authentication and port settings appropriate for that client.
+
+```yaml
+network_mode: service:acquisition-vpn
+depends_on:
+  acquisition-vpn:
+    condition: service_healthy
+    restart: true
+```
+
+Attach the client through `network_mode` alone. To reach its authenticated API from Singularr, include its listening port alongside `8787` in Gluetun's `FIREWALL_INPUT_PORTS` and use `http://acquisition-vpn:<client-port>` in the connector configuration. Each service sharing the namespace needs a distinct listening port. Compose checks dependency health when it starts services. Docker can restart clients independently after a host reboot. The supplied `deploy/acquisition-vpn/wait-for-vpn.sh` waits for both the tunnel interface and Gluetun health before starting a client. It requires `sh` and either `curl` or `wget`. The feed gateway checks these conditions on each request.
+
+For a LinuxServer.io acquisition client such as qBittorrent, add this entry to its existing volumes. The initialization script must be executable and owned by root on the Docker host. For an image with another entrypoint, run the hook with that image's original command and arguments. [LinuxServer.io initialization hooks](https://docs.linuxserver.io/general/container-customization/)
+
+```yaml
+volumes:
+  - ./deploy/acquisition-vpn/wait-for-vpn.sh:/custom-cont-init.d/05-wait-for-vpn.sh:ro
+```
+
+Native download submission is tracked separately from interactive search.
+
+Gluetun documents the supported WireGuard configuration file and health endpoint. [Custom provider setup](https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/custom.md) · [Gluetun health checks](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md) · [Compose network settings](https://docs.docker.com/reference/compose-file/services/#gw_priority)

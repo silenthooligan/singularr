@@ -1,0 +1,65 @@
+# Optional overlay for direct acquisition. See docs/acquisition-vpn.md.
+# docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml up -d
+services:
+  singularr:
+    networks:
+      default:
+        gw_priority: 1
+      acquisition: {}
+
+  acquisition-vpn:
+    image: ghcr.io/qdm12/gluetun:v3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      FIREWALL_INPUT_PORTS: "8787"
+      HEALTH_SERVER_ADDRESS: "127.0.0.1:9999"
+    volumes:
+      - type: bind
+        source: ${SINGULARR_ACQUISITION_WG_FILE:-./secrets/acquisition/wg0.conf}
+        target: /gluetun/wireguard/wg0.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - acquisition
+    restart: unless-stopped
+
+  acquisition-feeds:
+    image: nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    network_mode: service:acquisition-vpn
+    depends_on:
+      acquisition-vpn:
+        condition: service_healthy
+        restart: true
+    user: "101:101"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    environment:
+      VPN_DNS: ${SINGULARR_ACQUISITION_VPN_DNS:-127.0.0.1}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - >-
+        envsubst '$${VPN_DNS}' < /etc/nginx/feed.conf.template > /tmp/feed.conf
+        && exec nginx -c /tmp/feed.conf -g 'daemon off;'
+    volumes:
+      - type: bind
+        source: ./deploy/acquisition-vpn/nginx.conf.template
+        target: /etc/nginx/feed.conf.template
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SINGULARR_ACQUISITION_FEEDS_FILE:-./instance/acquisition-feeds.map}
+        target: /etc/nginx/feeds.map
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+
+networks:
+  acquisition: {}

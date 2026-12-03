@@ -1,0 +1,4 @@
+# One route and one fixed HTTPS provider API endpoint per line.
+# Replace the example URLs. Enter provider API keys in Singularr's Indexer settings.
+/feeds/usenet https://usenet.example.org/api;
+/feeds/torrents https://tracker.example.org/torznab/api;
