@@ -136,13 +136,12 @@ pub async fn one(pool: &PgPool, id: &str) -> AppResult<Saved> {
         .await?
         .ok_or_else(|| AppError::not_found("Indexer not found."))
 }
-/// None indicates a concurrent edit or an endpoint already in use.
-pub async fn save(
-    pool: &PgPool,
+async fn prepare<'p>(
+    pool: &'p PgPool,
     config: &Config,
     id: Option<&str>,
     input: DirectIndexerWrite,
-) -> AppResult<Option<DirectIndexer>> {
+) -> AppResult<Option<(sqlx::Transaction<'p, sqlx::Postgres>, Saved)>> {
     let name = input.name.trim();
     if name.is_empty()
         || name.len() > 120
@@ -166,6 +165,23 @@ pub async fn save(
         ));
     }
     let endpoint = address(config, &input.endpoint)?.to_string();
+    // Ask the worker before taking the configuration row lock. The revision check below
+    // fences edits that race with this read.
+    if let Some(prefs) = &input.preferences {
+        let existing = match id {
+            Some(id) => Some(one(pool, id).await?),
+            None => None,
+        };
+        super::provider_accounts::validate_preferences(
+            &endpoint,
+            prefs,
+            existing
+                .as_ref()
+                .filter(|r| r.endpoint == endpoint)
+                .map(|r| &r.preferences.0),
+        )
+        .await?;
+    }
     let mut tx = pool.begin().await?;
     let old: Option<Saved> = if let Some(id) = id {
         let saved = sqlx::query_as::<_, Saved>("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers WHERE id::text=$1 FOR UPDATE")
@@ -186,6 +202,15 @@ pub async fn save(
     {
         return Err(AppError::bad_request(
             "Enter a key for the new endpoint, or explicitly choose a public feed.",
+        ));
+    }
+    if input.preferences.is_none()
+        && old
+            .as_ref()
+            .is_some_and(|r| r.endpoint != endpoint && !r.preferences.provider_options.is_empty())
+    {
+        return Err(AppError::bad_request(
+            "Clear the previous provider options when changing its endpoint.",
         ));
     }
     let mut prefs = input
@@ -228,14 +253,6 @@ pub async fn save(
         .collect();
     prefs.tags.sort_by_key(|t| t.to_lowercase());
     prefs.tags.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    crate::api::provider_accounts::validate_preferences(
-        &endpoint,
-        &prefs,
-        old.as_ref()
-            .filter(|r| r.endpoint == endpoint)
-            .map(|r| &r.preferences.0),
-    )
-    .await?;
     let key = match &old {
         Some(r) => r.key(config)?,
         None => None,
@@ -259,6 +276,32 @@ pub async fn save(
                 .map_err(|_| key_error())?,
         );
     }
+    Ok(Some((tx, saved)))
+}
+
+pub async fn preview(
+    pool: &PgPool,
+    config: &Config,
+    id: &str,
+    input: DirectIndexerWrite,
+) -> AppResult<Option<Saved>> {
+    let Some((tx, proposed)) = prepare(pool, config, Some(id), input).await? else {
+        return Ok(None);
+    };
+    tx.rollback().await?;
+    Ok(Some(proposed))
+}
+
+/// None indicates a concurrent edit or an endpoint already in use.
+pub async fn save(
+    pool: &PgPool,
+    config: &Config,
+    id: Option<&str>,
+    input: DirectIndexerWrite,
+) -> AppResult<Option<DirectIndexer>> {
+    let Some((mut tx, saved)) = prepare(pool, config, id, input).await? else {
+        return Ok(None);
+    };
     let result=sqlx::query("INSERT INTO native_indexers(id,name,protocol,endpoint,enabled,revision,sealed_key,preferences) VALUES($1::text::uuid,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,endpoint=excluded.endpoint,enabled=excluded.enabled,revision=excluded.revision,sealed_key=excluded.sealed_key,preferences=excluded.preferences")
         .bind(&saved.id).bind(&saved.name).bind(&saved.protocol).bind(&saved.endpoint).bind(saved.enabled).bind(saved.revision).bind(&saved.sealed_key).bind(&saved.preferences).execute(&mut *tx).await;
     if result

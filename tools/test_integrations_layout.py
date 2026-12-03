@@ -45,6 +45,13 @@ def check(browser, base, width):
             return route.fulfill(status=201,json=feeds[0])
         if key == "indexers":
             return route.fulfill(json=feeds)
+        if key == "indexers/test-feed/test":
+            write=route.request.post_data_json
+            assert write["revision"]==1
+            if write.get("apiKey")=="bad-replacement":
+                return route.fulfill(status=502,json={"detail":"The indexer refused its API key."})
+            assert "apiKey" not in write
+            return route.fulfill(json={"indexers":[{"movies":True,"episodes":True}]})
         if key == "indexers/test-feed/capabilities":
             return route.fulfill(json={"indexers":[{"movies":True,"episodes":True}]})
         if key == "indexers/test-feed" and route.request.method == "PUT":
@@ -116,6 +123,13 @@ def check(browser, base, width):
     main.get_by_role("button",name="Edit Test feed").press("Enter")
     editor=page.get_by_role("dialog",name="Edit Test feed")
     expect(editor.get_by_label("API key",exact=True)).to_have_value("")
+    editor.get_by_label("API key",exact=True).fill("bad-replacement")
+    editor.get_by_role("button",name="Test connection",exact=True).click()
+    expect(editor).to_contain_text("refused its API key")
+    editor.get_by_label("API key",exact=True).fill("")
+    editor.get_by_role("button",name="Test connection",exact=True).click()
+    expect(editor).to_contain_text("Connection verified")
+    assert feeds[0]["revision"]==1
     editor.get_by_role("button",name="Live search",exact=True).click()
     editor.get_by_label("Search priority",exact=False).fill("4")
     editor.get_by_label("Tags",exact=False).fill("archive, manual")

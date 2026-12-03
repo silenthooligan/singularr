@@ -89,6 +89,10 @@ def exercise(api):
     code,current=api(route,"PUT",{**template,"name":"Renamed source","revision":1})
     assert code==200 and current["keySet"] and current["revision"]==2
     assert api(route,"PUT",{**template,"revision":1})[0]==409
+    assert api(route+"/test","POST",{**template,"revision":1})[0]==409
+    assert api(route+"/test","POST",{**template,"revision":2,"apiKey":"incorrect"})[0]==502
+    assert api(route+"/test","POST",{**template,"revision":2})[0]==200
+    assert next(x for x in api("/indexers")[1] if x["id"]==usenet["id"])["revision"]==2
     options=api("/libraries/options")[1]
     for kind,tmdb in (("movie",65001),("show",65002)):
         body={"kind":kind,"choices":{"displayName":"Direct search "+kind,"mode":"native","manager":None,

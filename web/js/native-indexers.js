@@ -124,7 +124,7 @@
           ${f.choices.length?html`<select class="mq-select" data-pref="${f.key}"><option value="">Provider default</option>${f.choices.map(c=>html`<option value="${c.value}">${c.label}</option>`)}</select>`:
           html`<input class="mq-input" data-pref="${f.key}" maxlength="80" placeholder="Any uploader">`}</label>`)}</div></div>`:''}
         <p data-message role="status"></p></form>`,
-      foot: html`<button type="button" data-close class="mq-btn">Cancel</button><button class="mq-btn mq-btn--primary" form="direct-indexer-form" type="submit">Save indexer</button>`,
+      foot: html`<button type="button" data-close class="mq-btn">Cancel</button>${row ? html`<button type="button" class="mq-btn" data-test-edit>Test connection</button>` : ''}<button class="mq-btn mq-btn--primary" form="direct-indexer-form" type="submit">Save indexer</button>`,
     });
     const form = $('form',dlg.el);
     form.elements.protocol.value = row?.protocol || 'newznab';
@@ -145,8 +145,7 @@
       f.apiKey.value = ''; $('[data-api-key]',form).hidden = !!selected;
     });
     form.elements.clearKey?.addEventListener('change', ev => { form.elements.apiKey.disabled = ev.target.checked; });
-    form.addEventListener('submit', async ev => {
-      ev.preventDefault();
+    async function submit(check) {
       const f = form.elements;
       const body = { name:f.name.value.trim(), protocol:f.protocol.value, endpoint:f.endpoint.value.trim(), enabled:f.enabled.checked };
       if (row) {
@@ -164,15 +163,24 @@
       }
       if (f.clearKey?.checked || f.apiKey.value || !row?.keySet) body.apiKey = f.clearKey?.checked ? '' : f.apiKey.value;
       const button = $('[type=submit]',dlg.el);
+      const test=$('[data-test-edit]',dlg.el);
+      if(test)test.disabled=true;
       button.disabled = true;button.dataset.saving='true';
       try {
-        const result = await MQ.send(row ? 'PUT' : 'POST', row ? route(row) : '/indexers', body);
+        const result = await MQ.send(check?'POST':row?'PUT':'POST', check?route(row)+'/test':row?route(row):'/indexers', body);
         if (!result.ok) { $('[data-message]',form).textContent = reason(result); return; }
+        if(check){
+          const caps=result.data.indexers?.[0], modes=[caps?.movies?'movies':'',caps?.episodes?'episodes':''].filter(Boolean);
+          $('[data-message]',form).textContent='Connection verified'+(modes.length?' · '+modes.join(' and '):'')+'.';return;
+        }
         const selected = choices.find(p=>p.route===f.provider?.value);
         dlg.close(); MQ.toast('Indexer saved', 'ok'); await refresh();
         if (selected?.authentication === 'sessionCookie') openEditor(result.data, selected, null, refresh, 'account');
-      } finally { button.disabled = false;button.dataset.saving='false'; }
-    });
+      } finally { button.disabled = false;button.dataset.saving='false';if(test)test.disabled=false; }
+    }
+    form.onsubmit=ev=>{ev.preventDefault();submit(false);};
+    const testButton=$('[data-test-edit]',dlg.el);
+    if(testButton)testButton.onclick=()=>{if(form.reportValidity())submit(true);};
   }
 
   function browseReleases() {

@@ -47,7 +47,7 @@ pub mod processing_flows;
 pub mod processing_rules;
 pub mod processing_runs;
 pub mod profiles;
-pub(crate) mod provider_accounts;
+mod provider_accounts;
 #[cfg(feature = "ssr")]
 pub mod routes;
 #[cfg(feature = "ssr")]

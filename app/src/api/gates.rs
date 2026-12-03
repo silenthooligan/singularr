@@ -88,6 +88,12 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of("get", "/release-inbox/changes", ACQUIRE, Does::Read),
     gate_of("get", "/indexers", SETTINGS, Does::Read),
+    gate_of(
+        "post",
+        "/indexers/{id}/test",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
     gate_of("get", "/indexer-accounts", SETTINGS, Does::Read),
     gate_of(
         "put",
