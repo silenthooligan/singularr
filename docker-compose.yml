@@ -2,6 +2,7 @@
 # when Meilisearch does not).
 #   cp .env.example .env    then fill it in (docs/configuration.md lists every setting)
 #   docker compose up -d
+# Optional VPN for acquisition traffic: compose.acquisition-vpn.yml (docs/acquisition-vpn.md).
 # For connectors in singularr.toml, the optional compose.instance.yml mounts the file read-only.
 # See docs/configuration.md for the environment and recreate command.
 # The workspace listens on SINGULARR_PORT. Put your sign-in proxy in front of it: Singularr trusts the

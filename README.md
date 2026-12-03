@@ -27,7 +27,7 @@ Singularr is a self-hosted media manager for Plex. On the development build, an 
 |---|---|---|
 | Start with | Plex and Singularr. Add metadata providers, a download client or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
 | What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
-| Where the work happens | Singularr owns scoring and viewer access. Owners grant access to individual Plex accounts. Native acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
+| Where the work happens | Singularr owns scoring and viewer access. Owners grant access to individual Plex accounts. Native interactive search queries direct indexers for a movie or individual episode. Automated acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
 
 On the development build, open **Setup → Libraries** or **Activity → Storage** to check an import destination. Each observation names the service that supplied it. Enter the expected file size to see whether a folder has enough space.
 
@@ -142,6 +142,8 @@ docker compose up -d
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
 builds the development version from the checkout. Point the proxy at port 7300. In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. The `search` volume holds a rebuildable index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
+
+To run Native indexer searches through a WireGuard VPN, add the optional acquisition Compose overlay. It supports multiple provider endpoints and a shared VPN namespace for acquisition clients. [Optional acquisition VPN](docs/acquisition-vpn.md)
 
 ### Verify an image
 
