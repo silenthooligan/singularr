@@ -201,6 +201,7 @@
     const drawer = MQ.drawer({ title: 'Native interactive search', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
     const body = $('.mq-drawer-body', drawer.el);
     body.innerHTML = String(html`<form class="mq-native-search">
+      ${(MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false) ? html`<div class="mq-native-field"><label for="native-source">Search with</label><select name="source" id="native-source" class="mq-select"><option value="direct">Direct indexers</option><option value="prowlarr">Prowlarr</option></select></div>` : ''}
       <div class="mq-native-field"><label for="native-search-library">Library</label><select id="native-search-library" name="library" class="mq-select">${libraries.length > 1 ? html`<option value="">Choose a library</option>` : ''}${libraries.map(l => html`<option value="${l.id}">${l.name}</option>`)}</select></div>
       ${show ? html`<div class="mq-native-field"><label for="native-search-season">Season</label><select id="native-search-season" class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></div>
       <div class="mq-native-field"><label for="native-search-episode">Episode</label><select id="native-search-episode" name="episode" class="mq-select"></select></div>` : html`<div class="mq-native-field"><label for="native-search-edition">Edition (optional)</label><input id="native-search-edition" class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></div>`}
@@ -249,6 +250,7 @@
       const lib = libraries.find(l => l.id === form.elements.library.value);
       if (!lib) return;
       const params = new URLSearchParams({ library: lib.id, revision: lib.nativeSearchRevision });
+      if (form.elements.source?.value === 'prowlarr') params.set('source','prowlarr');
       if (show) { params.set('season', form.elements.season.value); params.set('episode', form.elements.episode.value); }
       else if (form.elements.edition.value.trim()) params.set('edition', form.elements.edition.value.trim());
       const token = ++version;
@@ -262,7 +264,7 @@
         out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}</span></div>
           ${sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
           <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
-          : html`<p>Connect an indexer in Settings to search this library.</p>`}
+          : html`<p>No enabled indexers answered for this source. <a class="mq-link" href="${MQ.to('settings')}#tab=integrations&amp;role=indexers">Manage indexers</a></p>`}
           <div data-native-offers></div>`);
         if (sources.length) MQ.table($('[data-native-offers]', out), {
           id:'native-releases',rows:offers,pageSize:25,mobileSort:true,

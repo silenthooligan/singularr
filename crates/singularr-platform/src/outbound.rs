@@ -208,9 +208,14 @@ pub fn basic_auth(user: &str, password: &str) -> String {
 
 pub use singularr_sdk::http::encode_component;
 
+enum BoundKey {
+    Header(String),
+    Query(Option<String>),
+}
+
 struct BoundQuery {
     endpoint: String,
-    api_key: Option<String>,
+    api_key: Option<BoundKey>,
     outbound: Outbound,
 }
 
@@ -224,11 +229,18 @@ impl singularr_sdk::http::QueryEndpoint for BoundQuery {
             url.push('=');
             url.push_str(&encode_component(value));
         }
+        if let Some(BoundKey::Query(Some(key))) = &self.api_key {
+            url.push(if params.is_empty() { '?' } else { '&' });
+            url.push_str("apikey=");
+            url.push_str(&encode_component(key));
+        }
         let request = OutRequest::get(&url);
-        let reply = if let Some(key) = &self.api_key {
+        let reply = if let Some(BoundKey::Header(key)) = &self.api_key {
             self.outbound
                 .send_limited(request.header("X-Api-Key", key), 8 * 1024 * 1024)
                 .await?
+        } else if matches!(self.api_key, Some(BoundKey::Query(_))) {
+            self.outbound.send_limited(request, 4 * 1024 * 1024).await?
         } else {
             self.outbound.send(request).await?
         };
@@ -497,7 +509,20 @@ impl Outbound {
     ) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
         Arc::new(BoundQuery {
             endpoint,
-            api_key: Some(key.to_owned()),
+            api_key: Some(BoundKey::Header(key.to_owned())),
+            outbound: self.clone(),
+        })
+    }
+
+    /// Newznab-compatible services authenticate the fixed endpoint with a query field.
+    pub fn feed_endpoint(
+        &self,
+        endpoint: String,
+        key: Option<String>,
+    ) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
+        Arc::new(BoundQuery {
+            endpoint,
+            api_key: Some(BoundKey::Query(key)),
             outbound: self.clone(),
         })
     }

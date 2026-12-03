@@ -96,3 +96,11 @@ The authoring model compiles to the engine's policy. Scoring, verdict traces and
 ## Pages
 
 Rules has five tabs in place of the long tables: **Quality profiles** (cards; a profile opens as the five-question editor with the live ranking beside it), **Lists** (cards of chips; Unlisted), **Naming** (templates with the token picker and the live preview), **Guides** (the TRaSH Guides catalog for Radarr and Sonarr, read: custom formats, quality profiles, size tables and naming templates; `docs/guides-import.md`) and **More** (editions, protections, request rules, the compiled policy). Retention, processing rules and download cleanup get their own tabs when they are built.
+
+## Native interactive search
+
+In Settings → Integrations → Indexers, choose **Add indexer**. Enter the provider's Newznab (Usenet) or Torznab (torrents) API endpoint and its key if required. Use **Test** to see whether it supports movies and individual episodes. You can pause a source from **Edit**. Register the provider's actual feed URL. A tracker website or a Prowlarr indexer definition needs its own compatible API or a provider-specific adapter.
+
+On a title, choose **Native interactive search**, select a Native library with a quality profile, and choose an edition or a single episode as appropriate. Singularr queries enabled direct providers, displays which ones answered, and scores candidates against the selected library profile. A configured Prowlarr connection is an optional choice in **Search with**. This search is read-only.
+
+API clients can manage sources at `/api/v1/indexers` and test a saved source at `/api/v1/indexers/{id}/capabilities`. Use the returned revision when updating or removing a source. Omit `apiKey` on an edit to keep the current key, or supply an empty value to clear it. Changing a credentialed endpoint requires an explicit key decision. Native release lookup defaults to `source=direct` and accepts `source=prowlarr` for connected installations.

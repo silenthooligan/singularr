@@ -67,6 +67,7 @@ pub struct EngineSet {
     pub processors: Vec<Arc<dyn Processor>>,
     /// The play history plays are imported from (Tautulli), when it is configured.
     pub play_history: Option<Arc<dyn PlayHistory>>,
+    pub feeds: super::feeds::Sources,
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
@@ -424,6 +425,7 @@ impl EngineSet {
             processors: Vec::new(),
             play_history: None,
             indexers: Vec::new(),
+            feeds: Default::default(),
             slots,
             access: AccessBook::default(),
             searches: Searches::default(),

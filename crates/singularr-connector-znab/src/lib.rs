@@ -1,0 +1,339 @@
+//! Read a configured Torznab or Newznab feed directly. Only discovery and search calls are admitted.
+use roxmltree::{Document, Node, ParsingOptions};
+use singularr_sdk::{
+    async_trait,
+    http::{Calls, QueryEndpoint},
+    indexers::{Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource},
+    kinds::EngineError,
+};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+pub fn calls(path: &str) -> Calls {
+    Calls::default()
+        .get_only(path, "t", &["caps"], &["apikey"])
+        .get_only(
+            path,
+            "t",
+            &["search", "movie", "tvsearch"],
+            &[
+                "apikey", "q", "cat", "limit", "season", "ep", "imdbid", "tvdbid", "tmdbid", "year",
+            ],
+        )
+}
+
+#[derive(Clone, Default)]
+struct Mode {
+    available: bool,
+    params: Vec<String>,
+}
+impl Mode {
+    fn has(&self, p: &str) -> bool {
+        self.available && self.params.iter().any(|a| a == p)
+    }
+    fn identifier(&self, q: &IndexerQuery) -> Option<(&'static str, String)> {
+        if self.has("tmdbid") {
+            return Some(("tmdbid", q.tmdb.to_string()));
+        }
+        if self.has("tvdbid")
+            && let Some(id) = q.tvdb
+        {
+            return Some(("tvdbid", id.to_string()));
+        }
+        if self.has("imdbid")
+            && let Some(id) = q.imdb
+        {
+            return Some(("imdbid", format!("{id:07}")));
+        }
+        None
+    }
+    fn identity(&self) -> bool {
+        ["q", "imdbid", "tmdbid", "tvdbid"]
+            .iter()
+            .any(|p| self.has(p))
+    }
+}
+#[derive(Clone)]
+struct Caps {
+    generic: Mode,
+    movie: Mode,
+    tv: Mode,
+    movie_cat: bool,
+    tv_cat: bool,
+    max: usize,
+}
+impl Caps {
+    fn supports(&self, movie: bool) -> bool {
+        if movie {
+            self.movie.identity() || (self.generic.has("q") && self.movie_cat)
+        } else {
+            (self.tv.identity() && self.tv.has("season") && self.tv.has("ep"))
+                || (self.generic.has("q") && self.tv_cat)
+        }
+    }
+    fn params(&self, q: &IndexerQuery, prefer_ids: bool) -> Option<Vec<(&'static str, String)>> {
+        let mode = if q.movie { &self.movie } else { &self.tv };
+        let mut out = vec![("limit", q.limit.min(self.max).max(1).to_string())];
+        if mode.identity() && (q.movie || (mode.has("season") && mode.has("ep"))) {
+            let id = if prefer_ids { mode.identifier(q) } else { None };
+            let selector = id.or_else(|| mode.has("q").then(|| ("q", q.title.clone())));
+            if let Some(id) = selector {
+                out.push(("t", if q.movie { "movie" } else { "tvsearch" }.into()));
+                out.push(id);
+                if let Some((s, e)) = q.episode {
+                    out.push(("season", s.to_string()));
+                    out.push(("ep", e.to_string()));
+                }
+                if q.movie
+                    && mode.has("year")
+                    && let Some(year) = q.year
+                {
+                    out.push(("year", year.to_string()));
+                }
+                return Some(out);
+            }
+        }
+        if self.generic.has("q") && if q.movie { self.movie_cat } else { self.tv_cat } {
+            out.extend([
+                ("t", "search".into()),
+                ("cat", if q.movie { "2000" } else { "5000" }.into()),
+                ("q", q.text.clone()),
+            ]);
+            return Some(out);
+        }
+        None
+    }
+}
+fn invalid(what: &'static str) -> EngineError {
+    EngineError::Decode {
+        engine: "Indexer".into(),
+        what,
+        message: "Unexpected indexer response".into(),
+    }
+}
+fn xml(body: &[u8]) -> Result<Document<'_>, EngineError> {
+    let text = std::str::from_utf8(body).map_err(|_| invalid("XML"))?;
+    let doc = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            nodes_limit: 180_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| invalid("XML"))?;
+    let root = doc.root_element();
+    if root.has_tag_name("error") {
+        return Err(match root.attribute("code") {
+            Some("100" | "101" | "102" | "910") => EngineError::Login {
+                engine: "Indexer".into(),
+                message: "API key refused".into(),
+            },
+            Some("500" | "429") => EngineError::RateLimited { seconds: 60 },
+            _ => invalid("API error"),
+        });
+    }
+    Ok(doc)
+}
+fn child<'a, 'b>(n: Node<'a, 'b>, tag: &str) -> Option<Node<'a, 'b>> {
+    n.children().find(|c| c.has_tag_name(tag))
+}
+fn capabilities(body: &[u8]) -> Result<Caps, EngineError> {
+    let doc = xml(body)?;
+    let root = doc.root_element();
+    let searching = child(root, "searching")
+        .filter(|_| root.has_tag_name("caps"))
+        .ok_or_else(|| invalid("capabilities"))?;
+    let mode = |tag| {
+        child(searching, tag).map_or_else(Mode::default, |n| Mode {
+            available: n
+                .attribute("available")
+                .is_some_and(|v| v.eq_ignore_ascii_case("yes")),
+            params: n
+                .attribute("supportedParams")
+                .unwrap_or("q")
+                .split(',')
+                .map(|p| p.trim().to_ascii_lowercase())
+                .collect(),
+        })
+    };
+    let categories = child(root, "categories");
+    let allows = |group: u32| {
+        categories.is_none_or(|cats| {
+            cats.descendants().filter(|c| c.is_element()).any(|c| {
+                c.attribute("id")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|v| v / 1000 == group)
+            })
+        })
+    };
+    Ok(Caps {
+        generic: mode("search"),
+        movie: mode("movie-search"),
+        tv: mode("tv-search"),
+        movie_cat: allows(2),
+        tv_cat: allows(5),
+        max: child(root, "limits")
+            .and_then(|n| n.attribute("max"))
+            .and_then(|s| s.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(100),
+    })
+}
+fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
+    let doc = xml(body)?;
+    let root = doc.root_element();
+    let channel = child(root, "channel")
+        .filter(|_| root.has_tag_name("rss"))
+        .ok_or_else(|| invalid("RSS feed"))?;
+    let mut seen = HashSet::new();
+    let mut page = IndexerPage::default();
+    for item in channel.children().filter(|i| i.has_tag_name("item")) {
+        let field = |tag| {
+            child(item, tag)
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let attr = |key: &str| {
+            item.children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "attr")
+                .find(|n| {
+                    n.attribute("name")
+                        .is_some_and(|v| v.eq_ignore_ascii_case(key))
+                })
+                .and_then(|n| n.attribute("value"))
+        };
+        let Some(name) =
+            field("title").filter(|s| s.len() <= 1000 && !s.chars().any(char::is_control))
+        else {
+            continue;
+        };
+        let Some(identity) = field("guid")
+            .or_else(|| field("link"))
+            .or_else(|| child(item, "enclosure").and_then(|n| n.attribute("url")))
+        else {
+            continue;
+        };
+        if !seen.insert(identity) {
+            continue;
+        }
+        if page.offers.len() >= limit {
+            page.omitted += 1;
+            continue;
+        }
+        let number = |key| {
+            attr(key)
+                .and_then(|s| s.trim_start_matches("tt").parse::<i64>().ok())
+                .filter(|n| *n > 0)
+        };
+        let size = attr("size")
+            .or_else(|| field("size"))
+            .or_else(|| child(item, "enclosure").and_then(|n| n.attribute("length")))
+            .and_then(|s| s.parse().ok());
+        let flags = attr("downloadvolumefactor")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|f| f.is_finite() && *f >= 0.)
+            .map(|f| {
+                if f == 0. {
+                    vec!["FreeLeech".into()]
+                } else {
+                    vec![]
+                }
+            });
+        page.offers.push(IndexerOffer {
+            name: name.into(),
+            tmdb: number("tmdbid"),
+            tvdb: number("tvdbid"),
+            imdb: number("imdb").or_else(|| number("imdbid")),
+            size,
+            flags,
+        });
+    }
+    Ok(page)
+}
+
+pub struct Feed {
+    id: String,
+    name: String,
+    protocol: &'static str,
+    endpoint: Arc<dyn QueryEndpoint>,
+    caps: Mutex<Option<(Instant, Caps)>>,
+}
+impl Feed {
+    pub fn new(id: String, name: String, torrent: bool, endpoint: Arc<dyn QueryEndpoint>) -> Self {
+        Self {
+            id,
+            name,
+            protocol: if torrent { "torrent" } else { "usenet" },
+            endpoint,
+            caps: Mutex::new(None),
+        }
+    }
+    async fn capabilities(&self) -> Result<Caps, EngineError> {
+        let mut saved = self.caps.lock().await;
+        if let Some((at, caps)) = &*saved
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(caps.clone());
+        }
+        let reply = self.endpoint.get(&[("t", "caps".into())]).await?;
+        let caps = capabilities(&reply.body)?;
+        *saved = Some((Instant::now(), caps.clone()));
+        Ok(caps)
+    }
+}
+#[async_trait]
+impl IndexerSource for Feed {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
+        let c = self.capabilities().await?;
+        Ok(IndexerInventory {
+            connector_id: self.id.clone(),
+            profiles_available: true,
+            status_available: true,
+            indexers: vec![Indexer {
+                id: 1,
+                name: self.name.clone(),
+                protocol: Some(self.protocol.into()),
+                enabled: true,
+                profile_known: true,
+                movies: Some(c.supports(true)),
+                shows: Some(c.tv.available || c.supports(false)),
+                episodes: Some(c.supports(false)),
+                unavailable_until: None,
+                interactive: Some(true),
+                automatic: Some(false),
+            }],
+        })
+    }
+    async fn search(&self, q: &IndexerQuery) -> Result<IndexerPage, EngineError> {
+        let caps = self.capabilities().await?;
+        let params = caps
+            .params(q, true)
+            .ok_or_else(|| invalid("search parameters for this title"))?;
+        let reply = self.endpoint.get(&params).await?;
+        let page = offers(&reply.body, q.limit)?;
+        // Providers may advertise an ID selector without linking all releases to that ID.
+        // A successful empty ID query gets one title lookup within the same source deadline.
+        if page.offers.is_empty()
+            && !params.iter().any(|(k, _)| *k == "q")
+            && let Some(by_title) = caps.params(q, false)
+        {
+            let reply = self.endpoint.get(&by_title).await?;
+            return offers(&reply.body, q.limit);
+        }
+        Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests;

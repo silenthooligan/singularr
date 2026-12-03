@@ -16,8 +16,28 @@ def check(browser, base, width):
     answers = replies(native=True)
     calls, errors = [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    feeds = []
     def route_api(route):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if key == "indexers" and route.request.method == "POST":
+            write = route.request.post_data_json
+            assert write["protocol"] == "torznab" and write["enabled"]
+            row = {k:v for k,v in write.items() if k != "apiKey"}
+            feeds.append({**row,"id":"test-feed","revision":1,"keySet":bool(write["apiKey"])})
+            return route.fulfill(status=201,json=feeds[0])
+        if key == "indexers":
+            return route.fulfill(json=feeds)
+        if key == "indexers/test-feed/capabilities":
+            return route.fulfill(json={"indexers":[{"movies":True,"episodes":True}]})
+        if key == "indexers/test-feed" and route.request.method == "PUT":
+            write = route.request.post_data_json
+            assert "apiKey" not in write and write["revision"] == 1
+            feeds[0].update(write, revision=2)
+            return route.fulfill(json=feeds[0])
+        if key == "indexers/test-feed" and route.request.method == "DELETE":
+            assert urlsplit(route.request.url).query == "revision=2"
+            feeds.clear()
+            return route.fulfill(status=204)
         if route.request.method == "POST":
             calls.append(key)
             return route.fulfill(json={"ok": True, "ms": 12})
@@ -63,7 +83,25 @@ def check(browser, base, width):
     expect(page.get_by_role("dialog")).not_to_contain_text("Radarr")
     page.keyboard.press("Escape")
     nav.locator("[data-role-nav=indexers]").press("Enter")
-    expect(main).to_contain_text("No connected services")
+    expect(main.get_by_text("No direct indexers", exact=True)).to_be_visible()
+    main.get_by_role("button",name="Add indexer",exact=True).press("Enter")
+    editor=page.get_by_role("dialog",name="Add direct indexer")
+    editor.get_by_label("Name",exact=True).fill("Test feed")
+    editor.get_by_label("Protocol").select_option("torznab")
+    editor.get_by_label("API endpoint").fill("https://feed.example.org/api")
+    editor.get_by_label("API key",exact=True).fill("fixture")
+    editor.get_by_role("button",name="Save indexer").press("Enter")
+    main.get_by_role("button",name="Test Test feed").press("Enter")
+    expect(main).to_contain_text("Supports movies and individual episodes.")
+    main.get_by_role("button",name="Edit Test feed").press("Enter")
+    editor=page.get_by_role("dialog",name="Edit direct indexer")
+    expect(editor.get_by_label("API key",exact=True)).to_have_value("")
+    editor.get_by_label("Include in Native searches").uncheck()
+    editor.get_by_role("button",name="Save indexer").press("Enter")
+    expect(main.get_by_text("Paused",exact=True).first).to_be_visible()
+    main.get_by_role("button",name="Remove Test feed").press("Enter")
+    page.get_by_role("dialog").get_by_role("button",name="Remove indexer").press("Enter")
+    expect(main.get_by_text("No direct indexers", exact=True)).to_be_visible()
     capture("indexers")
     page.go_back()
     expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")

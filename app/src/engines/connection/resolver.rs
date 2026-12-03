@@ -15,14 +15,14 @@ pub fn outbound(config: &Config, allow: Allowlist) -> Result<Outbound, OutboundE
         .iter()
         .find(|i| i.kind == IntegrationType::Plex && i.source == "saved")
     {
-        Some(i) => out.with_direct_resolver(&i.id, timeout, SavedPlexDns),
+        Some(i) => out.with_direct_resolver(&i.id, timeout, SavedEndpointDns),
         None => Ok(out),
     }
 }
 
-struct SavedPlexDns;
+pub(crate) struct SavedEndpointDns;
 
-impl Resolve for SavedPlexDns {
+impl Resolve for SavedEndpointDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
             let answers = tokio::net::lookup_host((name.as_str(), 0)).await?;
@@ -39,7 +39,7 @@ fn checked_answers(answers: impl Iterator<Item = SocketAddr>) -> io::Result<Addr
         if forbidden_plex_ip(addr.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "The Plex name resolves to a restricted address",
+                "The service name resolves to a restricted address",
             ));
         }
         allowed.push(addr);
@@ -47,7 +47,7 @@ fn checked_answers(answers: impl Iterator<Item = SocketAddr>) -> io::Result<Addr
     if allowed.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "The Plex name has no addresses",
+            "The service name has no addresses",
         ));
     }
     Ok(Box::new(allowed.into_iter()))

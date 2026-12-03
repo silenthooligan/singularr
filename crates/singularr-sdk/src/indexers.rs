@@ -36,6 +36,12 @@ pub struct Indexer {
 pub struct IndexerQuery {
     pub indexer: i64,
     pub text: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub episode: Option<(i32, i32)>,
+    pub tmdb: i64,
+    pub tvdb: Option<i64>,
+    pub imdb: Option<i64>,
     pub movie: bool,
     pub limit: usize,
 }
@@ -60,6 +66,9 @@ pub struct IndexerPage {
 #[async_trait]
 pub trait IndexerSource: Send + Sync {
     fn id(&self) -> &str;
+    fn name(&self) -> &str {
+        self.id()
+    }
     async fn inventory(&self) -> Result<IndexerInventory, EngineError>;
     async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError>;
 }

@@ -78,6 +78,16 @@ const ACTS: &[Area] = &[Area::Acquire, Area::Processing];
 /// Every route that is not a plain read, with its area and what it does.
 pub const GATES: &[Gate] = &[
     // Acquire: the managers' interactive search and acts.
+    gate_of("get", "/indexers", SETTINGS, Does::Read),
+    gate_of("get", "/indexers/{id}/capabilities", SETTINGS, Does::Read),
+    gate_of("post", "/indexers", SETTINGS, Does::Change("indexers")),
+    gate_of("put", "/indexers/{id}", SETTINGS, Does::Change("indexers")),
+    gate_of(
+        "delete",
+        "/indexers/{id}",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
     gate_of("get", "/titles/{id}/native-releases", ACQUIRE, Does::Read),
     gate_of("get", "/titles/{id}/releases", ACQUIRE, Does::Read),
     gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
@@ -430,6 +440,7 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Library, "home-movies", "Annotate home movies"),
     (Area::Library, "jobs", "Run jobs"),
     (Area::Settings, "settings", "Change settings"),
+    (Area::Settings, "indexers", "Manage direct indexers"),
     (Area::Settings, "access", "Change integration access"),
     (Area::Settings, "profiles", "Change quality profiles"),
     (Area::Settings, "naming", "Change naming"),

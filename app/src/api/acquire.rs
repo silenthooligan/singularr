@@ -863,6 +863,19 @@ async fn search_many(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
+            "/indexers",
+            get(super::direct_indexers::list).post(super::direct_indexers::create),
+        )
+        .route(
+            "/indexers/{id}",
+            axum::routing::put(super::direct_indexers::update)
+                .delete(super::direct_indexers::remove),
+        )
+        .route(
+            "/indexers/{id}/capabilities",
+            get(super::direct_indexers::test),
+        )
+        .route(
             "/titles/{id}/native-releases",
             get(super::native_search::releases),
         )
@@ -880,7 +893,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(super::native_search::releases,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
+    paths(super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::native_search::releases,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
     tags((name = "acquire", description = "Search, grab and import through the managers: the releases of a search with Singularr's verdict beside the manager's, and the acts, each by permission"))
 )]
 struct AcquireDoc;

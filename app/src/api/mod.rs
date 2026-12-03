@@ -17,6 +17,7 @@ pub mod config;
 #[cfg(feature = "ssr")]
 pub mod connection;
 mod defined_libraries;
+mod direct_indexers;
 #[cfg(feature = "ssr")]
 pub mod episode_requests;
 #[cfg(feature = "ssr")]
