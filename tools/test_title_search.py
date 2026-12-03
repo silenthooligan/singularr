@@ -177,8 +177,8 @@ def check_episode_release_decisions(page):
     expect(confirm).to_contain_text(reason)
     confirm.get_by_role("button", name="Cancel").press("Enter")
     assert not grabs
-    drawer.locator("[data-grab='1']").press("Enter")
-    page.wait_for_function("document.querySelector('[data-tone=bad]') !== null")
+    with page.expect_response(lambda response: response.url.endswith("/titles/show-20/grab")):
+        drawer.locator("[data-grab='1']").press("Enter")
     assert grabs == ["Single episode"]
 
 
