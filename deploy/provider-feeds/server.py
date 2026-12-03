@@ -1,5 +1,7 @@
 """Serve provider-specific Native search as Torznab inside the acquisition VPN."""
+import gzip
 import http.client
+import io
 import json
 import os
 import re
@@ -56,9 +58,21 @@ def vpn_ready():
         conn.close()
 
 
+def read_body(response):
+    raw = response.read(MAX_BODY + 1)
+    if len(raw) > MAX_BODY:
+        raise ValueError("Provider response too large")
+    if response.headers.get("Content-Encoding", "").lower() == "gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            raw = stream.read(MAX_BODY + 1)
+        if len(raw) > MAX_BODY:
+            raise ValueError("Provider response too large")
+    return raw
+
+
 def fetch(route, term, limit):
     adapter = route["adapter"]
-    headers = {"User-Agent": "Singularr/Native-Indexer", "Accept": "*/*", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "Singularr/Native-Indexer", "Accept": "*/*", "Accept-Encoding": "gzip, identity"}
     if "cookieFile" in route:
         cookie = (Path("/run/provider-secrets") / route["cookieFile"]).read_text().strip()
         if not cookie or "\n" in cookie or "\r" in cookie:
@@ -68,9 +82,7 @@ def fetch(route, term, limit):
     req = Request(url, headers=headers)
     opener = build_opener(ProxyHandler({}), SameOrigin())
     with opener.open(req, timeout=7) as response:
-        data = response.read(MAX_BODY + 1)
-    if len(data) > MAX_BODY:
-        raise ValueError("Provider response too large")
+        data = read_body(response)
     return parse(adapter, data)
 
 
@@ -147,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(200, feed(result, limit))
         except HTTPError as exc:
             self.answer(exc.code if exc.code in (401, 403, 429) else 502)
-        except (TimeoutError, URLError, OSError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):
+        except (TimeoutError, URLError, OSError, EOFError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):
             self.answer(502)
         finally:
             CAPACITY.release()

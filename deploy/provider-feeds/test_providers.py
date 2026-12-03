@@ -1,3 +1,5 @@
+import gzip
+import io
 import json
 import tempfile
 import threading
@@ -13,6 +15,16 @@ import server
 
 
 class ProviderTests(unittest.TestCase):
+    def test_compressed_page_and_expansion_limit(self):
+        page = b"<html>Example</html>"
+        response = io.BytesIO(gzip.compress(page))
+        response.headers = {"Content-Encoding": "gzip"}
+        self.assertEqual(server.read_body(response), page)
+        response = io.BytesIO(gzip.compress(b"x" * 1000))
+        response.headers = {"Content-Encoding": "gzip"}
+        with patch("server.MAX_BODY", 100), self.assertRaises(ValueError):
+            server.read_body(response)
+
     def test_document_formats(self):
         self.assertEqual(providers.parse("knaben", b'{"hits":[{"title":"Example","bytes":45}]}'), [("Example", 45, None)])
         self.assertEqual(providers.parse("thepiratebay", b'[{"id":"0","name":"No results"}]'), [])
