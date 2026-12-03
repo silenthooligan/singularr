@@ -54,4 +54,27 @@ volumes:
 
 Native download submission is tracked separately from interactive search.
 
+## Search a provider with its own API or search page
+
+Use the optional provider worker for a source that has its own search format. The worker shares the acquisition VPN, accepts read-only searches, and returns release names, sizes and any supplied IMDb identifiers to Singularr. Movie and episode matching and quality scoring run in the workspace. The worker runs independently of Prowlarr.
+
+Create `instance/providers.json` and the directory `secrets/provider-feeds/`. Each entry specifies the adapter and the exact HTTPS origin the operator uses for that provider. For example:
+
+```json
+{
+  "knaben": {"adapter": "knaben", "origin": "https://api.knaben.org"},
+  "nyaa": {"adapter": "nyaasi", "origin": "https://nyaa.si"}
+}
+```
+
+Available adapters are `1337x`, `bitsearch`, `glodls`, `knaben`, `magnetcat`, `nyaasi`, `thepiratebay`, `torrentbyte`, `torrentcore`, `torrentdownload`, `torrenting`, `torrentqq`, `uindex` and `yts`. For YTS and The Pirate Bay use the origin of the provider's JSON API. YTS supports movies only. For an authenticated provider, set `cookieFile` to a name such as `tracker.cookie` and put the authorized account's cookie in that file under `secrets/provider-feeds/`. Make it readable only by the operator and the worker's UID or group 65532. Only the configured HTTPS origin receives it.
+
+```sh
+docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml -f compose.provider-feeds.yml up -d --build
+```
+
+Add each source in **Settings → Integrations → Indexers → Add indexer** as Torznab, using `http://acquisition-vpn:8790/providers/<entry-name>`. The API key field can stay empty for these internal routes. **Test** checks the adapter's advertised capabilities. Run a movie or episode search to verify the upstream provider. A login refusal, rate limit, or unrecognized response appears as an unavailable or failed source. Restart the provider worker after editing its route file.
+
+**Native interactive search → Search with** defaults to **Direct indexers**. Choose **Prowlarr** there to compare the connected inventory for one search. Opening a new search starts with the direct sources again.
+
 Gluetun documents the supported WireGuard configuration file and health endpoint. [Custom provider setup](https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/custom.md) · [Gluetun health checks](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md) · [Compose network settings](https://docs.docker.com/reference/compose-file/services/#gw_priority)

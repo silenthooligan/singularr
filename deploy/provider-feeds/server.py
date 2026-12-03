@@ -1,0 +1,176 @@
+"""Serve provider-specific Native search as Torznab inside the acquisition VPN."""
+import gzip
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import threading
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from providers import ADAPTERS, parse, search_path
+
+CAPACITY = threading.BoundedSemaphore(8)
+MAX_BODY = 3 * 1024 * 1024
+NAMESPACE = "http://torznab.com/schemas/2015/feed"
+ET.register_namespace("torznab", NAMESPACE)
+
+
+def load_routes(path):
+    routes = json.loads(Path(path).read_text())
+    if not isinstance(routes, dict) or len(routes) > 128:
+        raise ValueError("Invalid provider list")
+    for name, route in routes.items():
+        origin = urlsplit(route["origin"])
+        if (not re.fullmatch(r"[a-z0-9_-]{1,64}", name) or route["adapter"] not in ADAPTERS
+                or origin.scheme != "https" or not origin.hostname or origin.username is not None
+                or origin.password is not None or origin.path not in ("", "/") or origin.query
+                or origin.fragment or set(route) - {"adapter", "origin", "cookieFile"}):
+            raise ValueError("Invalid provider configuration")
+        if "cookieFile" in route and not re.fullmatch(r"[a-z0-9_-]+\.cookie", route["cookieFile"]):
+            raise ValueError("Invalid credential filename")
+    return routes
+
+
+class SameOrigin(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlsplit(req.full_url), urlsplit(newurl)
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            raise ValueError("Provider redirected to another origin")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def vpn_ready():
+    if not Path("/sys/class/net/tun0/ifindex").is_file():
+        return False
+    conn = http.client.HTTPConnection("127.0.0.1", 9999, timeout=1)
+    try:
+        conn.request("GET", "/")
+        return conn.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def read_body(response):
+    raw = response.read(MAX_BODY + 1)
+    if len(raw) > MAX_BODY:
+        raise ValueError("Provider response too large")
+    if response.headers.get("Content-Encoding", "").lower() == "gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            raw = stream.read(MAX_BODY + 1)
+        if len(raw) > MAX_BODY:
+            raise ValueError("Provider response too large")
+    return raw
+
+
+def fetch(route, term, limit):
+    adapter = route["adapter"]
+    headers = {"User-Agent": "Singularr/Native-Indexer", "Accept": "*/*", "Accept-Encoding": "gzip, identity"}
+    if "cookieFile" in route:
+        cookie = (Path("/run/provider-secrets") / route["cookieFile"]).read_text().strip()
+        if not cookie or "\n" in cookie or "\r" in cookie:
+            raise ValueError("Invalid provider credential")
+        headers["Cookie"] = cookie
+    url = route["origin"].rstrip("/") + "/" + search_path(adapter, term, limit)
+    req = Request(url, headers=headers)
+    opener = build_opener(ProxyHandler({}), SameOrigin())
+    with opener.open(req, timeout=7) as response:
+        data = read_body(response)
+    return parse(adapter, data)
+
+
+def caps(adapter):
+    root = ET.Element("caps")
+    ET.SubElement(root, "limits", max="50", default="30")
+    searching = ET.SubElement(root, "searching")
+    ET.SubElement(searching, "movie-search", available="yes", supportedParams="q")
+    ET.SubElement(searching, "tv-search", available="no" if adapter == "yts" else "yes", supportedParams="q,season,ep")
+    return root
+
+
+def feed(source, rows, limit):
+    root = ET.Element("rss", version="2.0")
+    channel = ET.SubElement(root, "channel")
+    ET.SubElement(channel, f"{{{NAMESPACE}}}response", total=str(len(rows)), offset="0")
+    for title, size, imdb, provider_id in rows[:limit]:
+        if not isinstance(title, str) or not title.strip():
+            continue
+        item = ET.SubElement(channel, "item")
+        identity = [source, str(provider_id)] if provider_id else [source, title, size, imdb]
+        digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        ET.SubElement(item, "guid", isPermaLink="false").text = "urn:singularr:" + digest
+        ET.SubElement(item, "title").text = re.sub(r"[^\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010ffff]", "", title.strip())[:700]
+        if size is not None:
+            ET.SubElement(item, "size").text = str(size)
+        if imdb and re.fullmatch(r"(?:tt)?[0-9]{5,12}", str(imdb)):
+            ET.SubElement(item, f"{{{NAMESPACE}}}attr", name="imdbid", value=str(imdb).removeprefix("tt"))
+    return root
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body=None):
+        raw = ET.tostring(body, encoding="utf-8", xml_declaration=True) if body is not None else b""
+        self.send_response(status)
+        self.send_header("Content-Type", "application/xml")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        target = urlsplit(self.path)
+        match = re.fullmatch(r"/providers/([a-z0-9_-]{1,64})", target.path)
+        if not match or match[1] not in self.server.routes:
+            return self.answer(404)
+        route = self.server.routes[match[1]]
+        try:
+            args = parse_qs(target.query, strict_parsing=True, max_num_fields=8, keep_blank_values=True)
+            if set(args) - {"t", "q", "limit", "season", "ep"} or any(len(v) != 1 for v in args.values()):
+                return self.answer(400)
+            mode = args["t"][0]
+            if not vpn_ready():
+                return self.answer(503)
+            if mode == "caps" and len(args) == 1:
+                return self.answer(200, caps(route["adapter"]))
+            if mode not in ("movie", "tvsearch") or (mode == "tvsearch" and route["adapter"] == "yts"):
+                return self.answer(400)
+            term = args["q"][0].strip()
+            limit = int(args.get("limit", ["30"])[0])
+            if not term or len(term) > 400 or not 1 <= limit <= 50:
+                return self.answer(400)
+            if mode == "tvsearch":
+                season, ep = int(args["season"][0]), int(args["ep"][0])
+                if not 0 <= season <= 10000 or not 1 <= ep <= 10000:
+                    return self.answer(400)
+                term += f" S{season:02d}E{ep:02d}"
+        except (KeyError, ValueError):
+            return self.answer(400)
+        if not CAPACITY.acquire(blocking=False):
+            return self.answer(429)
+        try:
+            result = fetch(route, term, limit)
+            self.answer(200, feed(match[1], result, limit))
+        except HTTPError as exc:
+            self.answer(exc.code if exc.code in (401, 403, 429) else 502)
+        except (TimeoutError, URLError, OSError, EOFError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):
+            self.answer(502)
+        finally:
+            CAPACITY.release()
+
+
+if __name__ == "__main__":
+    routes = load_routes(os.environ.get("PROVIDER_CONFIG", "/config/providers.json"))
+    server = ThreadingHTTPServer((os.environ.get("PROVIDER_BIND", "127.0.0.1"), 8790), Handler)
+    server.routes = routes
+    server.serve_forever()
