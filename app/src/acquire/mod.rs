@@ -15,6 +15,7 @@
 pub mod acts;
 pub mod episode;
 pub mod model;
+pub mod native;
 pub mod refusal;
 pub mod service;
 pub mod verdict;

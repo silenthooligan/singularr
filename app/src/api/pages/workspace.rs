@@ -61,6 +61,7 @@ pub fn sections(
                 .as_deref()
                 .and_then(|m| totals.iter().find(|t| t.library_id == m));
             let mut lib = WorkspaceLibrary {
+                native_search_revision: None,
                 owner_defined: false,
                 id: l.id.clone(),
                 kind: kind.to_string(),
@@ -302,6 +303,8 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                 let d = record.definition;
                 let c = d.choices;
                 items.push(WorkspaceLibrary {
+                    native_search_revision: (c.mode == crate::catalog::configuration::Mode::Native)
+                        .then_some(record.revision),
                     owner_defined: true,
                     sidebar_hidden: !c.visible,
                     id: record.id,

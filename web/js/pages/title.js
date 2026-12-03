@@ -189,6 +189,7 @@
       have && show ? html`<button class="mq-btn" data-request>${icon('plus')}Request more</button>` : '',
       have && !show && !uhd && !plexOnly(t) ? html`<button class="mq-btn" data-request="4K">${icon('plus')}Request in 4K</button>` : '',
       lib && !plexOnly(t) ? searchButtons('title', t, titleScope(t)) : '',
+      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('search')}Native interactive search</button>` : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
@@ -647,7 +648,7 @@
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
         <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
-        <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}</td></tr>`;
+        <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Native interactive search for ${fmt.ep(s.number,e.number)}">${icon('search','mq-icon--sm')}</button>` : ''}</td></tr>`;
     };
     const pickedScopes = () => seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
     const seasonBlock = (s, only) => {
@@ -975,6 +976,8 @@
         const rq = e.target.closest('[data-request]');
         if (rq) { MQ.request.open(t, rq.dataset.request === '4K' ? { targets: ['4K'] } : {}); return; }
         if (e.target.closest('[data-credits]')) { fullCredits(t); return; }
+        const native = e.target.closest('[data-native-search]');
+        if (native) { MQ.releases.openNative(t, native.dataset); return; }
         const search = e.target.closest('[data-title-search="title"]');
         if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');

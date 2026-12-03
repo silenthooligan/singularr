@@ -1027,6 +1027,12 @@
   #sec-library .mq-band-head { min-block-size: 24px; margin-block-end: 6px; }
   #sec-library .mq-band-head h2 { font-size: var(--fs-xl); }
   #sec-library .mq-band-tools { margin-inline-start: auto; inline-size: auto; }
+  .mq-native-search { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+  .mq-native-field { display: grid; gap: 4px; min-width: 0; max-width: 100%; color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-native-search select, .mq-native-search input { max-width: 100%; }
+  .mq-native-sources { margin-block: 8px 14px; font-size: var(--fs-sm); }
+  .mq-native-sources summary { cursor: pointer; }
+  .mq-native-sources ul { padding-inline-start: 20px; }
   .mq-copy-total, .mq-copy-context { color: var(--text-2); font-size: var(--fs-sm); }
   .mq-copy-table { container-type: inline-size; }
   .mq-copy-table .mq-table { table-layout: fixed; font-size: var(--fs-sm); line-height: 1.3; }

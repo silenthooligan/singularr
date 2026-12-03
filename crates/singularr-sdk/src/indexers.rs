@@ -32,8 +32,34 @@ pub struct Indexer {
     pub automatic: Option<bool>,
 }
 
+/// A read-only lookup against one inventory entry. Identifiers stay scoped to its connector.
+pub struct IndexerQuery {
+    pub indexer: i64,
+    pub text: String,
+    pub movie: bool,
+    pub limit: usize,
+}
+
+/// Public candidate evidence. Download addresses and tracker credentials stay with the connector.
+#[derive(Debug)]
+pub struct IndexerOffer {
+    pub name: String,
+    pub size: Option<u64>,
+    pub tmdb: Option<i64>,
+    pub tvdb: Option<i64>,
+    pub imdb: Option<i64>,
+    pub flags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default)]
+pub struct IndexerPage {
+    pub offers: Vec<IndexerOffer>,
+    pub omitted: usize,
+}
+
 #[async_trait]
 pub trait IndexerSource: Send + Sync {
     fn id(&self) -> &str;
     async fn inventory(&self) -> Result<IndexerInventory, EngineError>;
+    async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError>;
 }

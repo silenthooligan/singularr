@@ -707,7 +707,7 @@
             const description = {
               discovery: current.discoveredManager ? 'Discovery currently matches ' + intName(current.discoveredManager) + '.' : 'Discovery has no matching manager for this section.',
               catalog: 'Organize this library without assigning a manager.',
-              native: 'Use a Singularr quality profile for this library. Native acquisition is still in development.',
+              native: 'Use this profile to compare Native interactive search results. Download submission is still in development.',
               connected: available.managers.length ? 'Choose which integration and profile this library uses in Singularr.' : 'Configure a compatible manager in Settings → Integrations first.',
             };
             note.textContent = usesProfile && !profiles.length && (!connected || manager.value) ? 'No compatible quality profiles are available. Configure a quality profile or choose another management mode.' : description[mode.value];

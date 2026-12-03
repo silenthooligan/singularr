@@ -440,7 +440,8 @@
       "reads": [
         "Movie and TV search capabilities",
         "Sync profiles",
-        "Indexer availability"
+        "Indexer availability",
+        "Movie and episode release search"
       ],
       "type": "prowlarr",
       "writes": []

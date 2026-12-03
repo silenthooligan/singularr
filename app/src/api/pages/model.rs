@@ -110,6 +110,9 @@ pub struct WorkspaceUser {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceLibrary {
+    /// Revision required to search this owner-defined Native library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_search_revision: Option<i64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub owner_defined: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]

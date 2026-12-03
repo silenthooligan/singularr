@@ -39,6 +39,7 @@ pub struct DefinedLibrary {
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct ActiveLibrary {
+    pub revision: i64,
     pub id: String,
     #[sqlx(json)]
     pub definition: LibraryDefinition,
@@ -49,7 +50,7 @@ pub struct ActiveLibrary {
 
 pub async fn active(pool: &PgPool) -> Result<Vec<ActiveLibrary>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.id,d.definition,s.library AS section_library,s.section AS section_key,
+        "SELECT d.id,d.revision,d.definition,s.library AS section_library,s.section AS section_key,
         (SELECT count(*) FROM defined_plex_titles t WHERE t.id=d.id) AS titles
         FROM defined_libraries d LEFT JOIN defined_plex_sections s ON s.id=d.id
         WHERE NOT d.archived ORDER BY lower(d.definition->'choices'->>'displayName'),d.id",
