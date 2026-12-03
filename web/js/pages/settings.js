@@ -269,14 +269,15 @@
         try { return new URL(i.address).host; } catch { return ''; }
       }
       PANELS.integrations = async slot => {
-        const d = await integrationsData();
+        const [d, sources] = await Promise.all([integrationsData(), MQ.live ? MQ.send('GET','/indexers') : null]);
+        const feeds = Array.isArray(sources?.data) && sources.ok ? sources.data : [];
         if (!slot.isConnected) return;
         const groups = d.groups.map(g => {
           const services = d.integrations.filter(i => i.group === g.id || (g.id === 'other' && !d.groups.some(k => k.id === i.group)));
           const worst = ['down', 'warn', 'ok'].find(s => services.some(i => i.state === s)) || (g.native ? 'native' : 'off');
-          return { ...g, services, worst, access: services.length ? accessSummary(services) : '', checked: latest(services.map(i => i.lastCheck)) };
+          return { ...g, services, feeds: g.id === 'indexers' ? feeds : [], worst, access: services.length ? accessSummary(services) : '', checked: latest(services.map(i => i.lastCheck)) };
         });
-        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles">${[{ id: '', label: 'Overview' }, ...groups].map(g => html`<a href="${roleHref(g.id)}" data-role-nav="${g.id}"><span>${g.label}</span>${g.services ? html`<small>${g.services.length + Number(!!g.native)}</small>` : ''}${g.services?.some(attention) ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`)}</nav><section class="st-role-main" data-role-main></section></div>`);
+        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles">${[{ id: '', label: 'Overview' }, ...groups].map(g => html`<a href="${roleHref(g.id)}" data-role-nav="${g.id}"><span>${g.label}</span>${g.services ? html`<small>${g.services.length + g.feeds.length + Number(!!g.native)}</small>` : ''}${g.services?.some(attention) ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`)}</nav><section class="st-role-main" data-role-main></section></div>`);
         let shown = null;
         const section = $('[data-role-main]', slot);
         const syncJobs = async g => {
@@ -306,19 +307,24 @@
           const host = $('[data-role-table]', section);
           if (!g) {
             MQ.table(host, { id: 'integration-roles', rows: groups, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
-              searchPlaceholder: 'Filter roles or services', search: r => [r.label, ...r.services.map(i => i.name), r.native ? 'Singularr' : ''].join(' '),
-              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: r => r.services.some(attention) }, { id: 'read', label: 'Read only', filter: r => r.access === 'Read only' }, { id: 'off', label: 'Off', filter: r => r.worst === 'off' }],
+              searchPlaceholder: 'Filter roles or services', search: r => [r.label, ...r.services.map(i => i.name), ...r.feeds.map(i => i.name), r.native ? 'Singularr' : ''].join(' '),
+              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: r => r.services.some(attention) }, { id: 'read', label: 'Read only', filter: r => r.access === 'Read only' }, { id: 'off', label: 'Off', filter: r => r.worst === 'off' && !r.feeds.some(i => i.enabled) }],
               columns: [
                 { key: 'label', label: 'Role', always: true, render: r => html`<a class="mq-link" href="${roleHref(r.id)}">${r.label}</a>` },
-                { key: 'services', label: 'Services', m: 'sub', value: r => r.services.map(i => i.name).join(', '), render: r => html`<div class="st-role-services">${r.native ? MQ.stateDot('native', 'Singularr') : ''}${r.services.map(i => MQ.stateDot(i.state, i.name))}${!r.native && !r.services.length ? html`<span class="faint">Not connected</span>` : ''}</div>` },
-                { key: 'worst', label: 'Status', m: 'side', render: r => r.worst === 'native' ? html`<span class="muted">Native catalog</span>` : MQ.stateDot(r.worst) },
+                { key: 'services', label: 'Services', m: 'sub', value: r => [...r.services,...r.feeds].map(i => i.name).join(', '), render: r => html`<div class="st-role-services">${r.feeds.length ? html`<span>${MQ.plural(r.feeds.length,'direct indexer')}</span>` : ''}${r.native ? MQ.stateDot('native', 'Singularr') : ''}${r.services.map(i => MQ.stateDot(i.state, i.name))}${!r.native && !r.services.length && !r.feeds.length ? html`<span class="faint">Not connected</span>` : ''}</div>` },
+                { key: 'worst', label: 'Status', m: 'side', render: r => r.worst === 'native' ? html`<span class="muted">Native catalog</span>` : r.worst === 'off' && r.feeds.length ? html`<span>${r.feeds.filter(i => i.enabled).length} enabled</span>` : MQ.stateDot(r.worst) },
                 { key: 'access', label: 'Access', m: 'sub' }, { key: 'checked', label: 'Last checked', type: 'rel' },
               ], onRow: r => { location.hash = roleHref(r.id); } });
             return;
           }
           if (id === 'indexers' && MQ.live) {
             const direct = document.createElement('section');
-            host.before(direct); MQ.nativeIndexers.mount(direct);
+            host.before(direct);
+            MQ.nativeIndexers.mount(direct, rows => {
+              g.feeds = rows;
+              const count = $('[data-role-nav=indexers] small',slot);
+              if (count) count.textContent = String(g.services.length + rows.length + Number(!!g.native));
+            });
             if (!g.services.some(i => i.configured !== false)) return;
             const heading = document.createElement('h3'); heading.textContent='Connected indexer managers'; host.before(heading);
           }

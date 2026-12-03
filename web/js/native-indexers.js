@@ -49,17 +49,19 @@
     };
   }
 
-  async function mount(host) {
+  async function mount(host, onRows) {
     host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><button type="button" class="mq-btn mq-btn--sm" data-add>Add indexer</button></div>
       <p class="mq-section-note">Native search queries these providers directly for movies and individual episodes.</p>
       <div data-table></div><p role="status" aria-live="polite"></p>`);
     const message = $('[role=status]',host);
-    const refresh = () => mount(host);
+    const refresh = () => mount(host, onRows);
     $('[data-add]',host).onclick = () => edit(null, refresh);
     const result = await MQ.send('GET','/indexers',undefined,undefined,{cache:'no-store'});
     if (!host.isConnected || !message.isConnected) return;
     if (!result.ok) { message.textContent = reason(result); return; }
     const rows = result.data;
+    if (!Array.isArray(rows)) { message.textContent='Could not read the direct indexer list.'; return; }
+    onRows?.(rows);
     const table = $('[data-table]',host);
     MQ.table(table,{id:'direct-indexers',rows,pageSize:10,search:r=>[r.name,r.protocol,r.endpoint].join(' '),searchPlaceholder:'Filter direct indexers',
       columns:[

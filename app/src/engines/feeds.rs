@@ -99,7 +99,10 @@ fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
     let mut url =
         reqwest::Url::parse(&plex_base_url(input).ok_or_else(invalid)?).map_err(|_| invalid())?;
     if url.path() == "/" {
-        url.set_path("/api")
+        url.set_path("/api");
+    } else if input.trim_end().ends_with('/') {
+        // Some feeds give their trailing slash a distinct, non-redirecting endpoint.
+        url.set_path(&format!("{}/", url.path()));
     }
     let mut reserved = super::service::allowlist(config).map_err(|_| key_error())?;
     for i in &config.integrations {
