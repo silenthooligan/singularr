@@ -792,6 +792,7 @@ mod tests {
             relative_path: name.to_string(),
             size_bytes: size,
             held: serde_json::to_value(singularr_core::release::parse(name)).unwrap(),
+            indexer_flags: None,
             media_info: media,
             languages: Vec::new(),
             original_language: None,

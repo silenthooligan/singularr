@@ -133,6 +133,8 @@ pub struct ManagerScore {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseView {
+    /// An empty list means the indexer explicitly reported no flags.
+    pub indexer_flags: Option<Vec<String>>,
     /// With `indexerId`, what a grab names.
     pub guid: String,
     pub indexer_id: i64,

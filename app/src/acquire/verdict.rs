@@ -239,6 +239,7 @@ impl Judge<'_> {
             Action::Hold => "hold",
         };
         ReleaseView {
+            indexer_flags: r.indexer_flags.clone(),
             guid: r.guid.clone(),
             indexer_id: r.indexer_id,
             indexer: r.indexer.clone(),
