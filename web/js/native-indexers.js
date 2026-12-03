@@ -96,6 +96,7 @@
       title: row ? 'Edit direct indexer' : 'Add direct indexer',
       body: html`<form class="mq-stack" id="direct-indexer-form">
         <div class="mq-stack" data-view="connection">
+        ${provider ? html`<div class="mq-cell-two"><b>${providerName(provider)}</b><small>Provider worker · <a class="mq-link" href="${provider.origin}" target="_blank" rel="noopener noreferrer">${provider.origin}</a></small></div>` : ''}
         ${!row && choices.length ? html`<label class="mq-field"><span id="indexer-provider-label">Provider</span><select class="mq-select" name="provider" aria-labelledby="indexer-provider-label"><option value="">Custom Newznab or Torznab feed</option>${choices.map(p=>html`<option value="${p.route}"${raw(p.added?' disabled':'')}>${p.label}${p.added?' · already added':''}</option>`)}</select></label>` : ''}
         <label class="mq-field"><span>Name</span><input class="mq-input" name="name" required maxlength="120" value="${row?.name || ''}"></label>
         <label class="mq-field"><span id="indexer-protocol-label">Protocol</span><select class="mq-select" name="protocol" aria-labelledby="indexer-protocol-label"><option value="newznab">Newznab · Usenet</option><option value="torznab">Torznab · Torrents</option></select></label>
@@ -291,8 +292,8 @@
           const capability=byEndpoint.get(r.endpoint);
           const desc=s.mode==='off'?(capability?.supportsAnnounce?'IRC available':capability?.supportsRecent?'Recent feed available':'Search only'):s.coverage;
           return html`<div class="mq-cell-two"><button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>
-            ${s.mode!=='off'?html`<small>${s.used}/${s.dailyLimit} queries · ${s.lastSuccess?'Last checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small>
-            <small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
+            ${s.revision?html`<small>${s.used}/${s.dailyLimit} daily${s.hourlyLimit?' · '+s.hourlyUsed+'/'+s.hourlyLimit+' hourly':''}</small>`:''}
+            ${s.mode!=='off'?html`<small>${s.lastSuccess?'Checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small><small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
         }},
         {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},
         {key:'enabled',label:'Live search',m:'side',render:r=>!r.enabled?'Paused':r.preferences?.interactive===false?'Off':'Enabled'},
