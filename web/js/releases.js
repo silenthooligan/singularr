@@ -5,7 +5,11 @@
   const nameOf = id => (MQ.workspace?.integrations || []).find(i => i.id === id)?.name || id;
   const number = n => n == null ? 'Unknown' : fmt.num(n);
   const words = a => (a || []).join(', ');
-  const episodes = r => r.episodes?.length ? words(r.episodes.map(n => fmt.ep(r.season, n))) : r.fullSeason ? `Season ${r.season}` : '';
+  function episodes(r) {
+    if (r.season == null) return r.episodes?.length ? `Episode ${words(r.episodes)} (season unconfirmed)` : '';
+    if (r.fullSeason) return `Season ${r.season} pack`;
+    return words(r.episodes?.map(n => fmt.ep(r.season, n)));
+  }
   const chips = r => (r.singularr.chips || []).map(c => html`<span class="mq-badge" data-tone="${r.singularr.accepted ? 'ok' : 'mute'}">${c.label}</span>`);
   const query = scope => {
     const p = new URLSearchParams();
@@ -89,6 +93,11 @@
   async function grab(t, scope, row, list, ctl, alive, again = false) {
     const show = (label, tone) => { row.outcome = { label, tone }; ctl.patch(row); };
     if (row.outcome && !again) return;
+    if (!again && scope.episode != null && ['episode_bundle', 'other_episode', 'unconfirmed_episode'].includes(row.singularr.chips?.[0]?.code)) {
+      const confirmed = await MQ.ask(`Grab this release for ${fmt.ep(scope.season, scope.episode)}?`,
+        row.singularr.reasons[0], 'Grab release');
+      if (!confirmed || !alive()) return;
+    }
     show('Waiting for manager', 'info');
     const payload = { guid: row.guid, indexerId: row.indexerId, again };
     if (scope.copyId != null) payload.copyId = scope.copyId;

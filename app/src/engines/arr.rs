@@ -1913,11 +1913,15 @@ fn found_release(raw: RawRelease, app: App) -> Option<FoundRelease> {
     let guid = text(raw.guid)?;
     let indexer_id = raw.indexer_id.filter(|n| *n > 0)?;
     let name = text(raw.title)?;
-    let episodes = raw
-        .mapped_episode_numbers
-        .filter(|e| !e.is_empty())
-        .or(raw.episode_numbers)
-        .unwrap_or_default();
+    let mapped_episodes = raw.mapped_episode_numbers.filter(|n| !n.is_empty());
+    let (season, episodes) = match (raw.mapped_season_number, mapped_episodes) {
+        (Some(season), Some(episodes)) => (Some(season), episodes),
+        (Some(season), None) if Some(season) != raw.season_number => (Some(season), Vec::new()),
+        (None, Some(episodes)) if Some(&episodes) != raw.episode_numbers.as_ref() => {
+            (None, episodes)
+        }
+        _ => (raw.season_number, raw.episode_numbers.unwrap_or_default()),
+    };
     Some(FoundRelease {
         indexer_flags: reported_flags(app, &raw.indexer_flags),
         info_hash: text(raw.info_hash),
@@ -1936,7 +1940,7 @@ fn found_release(raw: RawRelease, app: App) -> Option<FoundRelease> {
         languages: names(raw.languages.unwrap_or_default()),
         group: text(raw.release_group),
         edition: text(raw.edition),
-        season: raw.mapped_season_number.or(raw.season_number),
+        season,
         episodes,
         full_season: raw.full_season.unwrap_or(false),
         formats: names(raw.custom_formats.unwrap_or_default()),
@@ -3979,6 +3983,24 @@ mod tests {
             reported_flags(App::Sonarr, &json!(32)),
             Some(vec!["Freeleech75".into()])
         );
+    }
+
+    #[test]
+    fn partial_scene_mapping_cannot_identify_the_wrong_episode() {
+        let record = json!({"guid":"a","indexerId":1,"title":"Series.S01E03", "seasonNumber":1, "episodeNumbers":[3]});
+        for (mapped_season, mapped_episodes, season, episodes) in [
+            (json!(2), json!([]), Some(2), vec![]),
+            (Value::Null, json!([9]), None, vec![9]),
+            (json!(2), json!([9]), Some(2), vec![9]),
+            (Value::Null, Value::Null, Some(1), vec![3]),
+            (json!(1), json!([]), Some(1), vec![3]),
+        ] {
+            let mut raw = record.clone();
+            raw["mappedSeasonNumber"] = mapped_season;
+            raw["mappedEpisodeNumbers"] = mapped_episodes;
+            let rows = found_releases(&serde_json::to_vec(&[raw]).unwrap(), App::Sonarr).unwrap();
+            assert_eq!((rows[0].season, &rows[0].episodes), (season, &episodes));
+        }
     }
 
     /// The interactive search asks with GET and a limit of its own, and every release comes

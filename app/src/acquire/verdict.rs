@@ -10,11 +10,11 @@ use crate::engines::FoundRelease;
 use crate::policy::eval_context;
 use singularr_core::EvalContext;
 use singularr_core::policy::{Action, Decision, Lane, Policy, TraceItem, decide, evaluate};
-use singularr_core::release::{self, ParsedRelease};
+use singularr_core::release::{self, EpisodeCoverage, ParsedRelease};
 use std::cmp::Reverse;
 
 /// The outcome of a decision, by its code, with the interface's label.
-const OUTCOMES: [(&str, &str); 14] = [
+const OUTCOMES: [(&str, &str); 16] = [
     ("no_file", "No file held"),
     ("better_quality", "Better quality"),
     ("better_score", "Better score"),
@@ -28,6 +28,8 @@ const OUTCOMES: [(&str, &str); 14] = [
     ("cutoff_met", "Cutoff met"),
     ("not_better", "Not an upgrade"),
     ("other_episode", "Other episode"),
+    ("unconfirmed_episode", "Episode unconfirmed"),
+    ("episode_bundle", "Includes other episodes"),
     ("other_edition", "Different edition"),
 ];
 /// The rules that took points away, as chips after the outcome: at most this many.
@@ -194,8 +196,31 @@ impl Judge<'_> {
         ctx.languages = r.languages.clone();
         ctx.indexer_flags.clone_from(&r.indexer_flags);
         let edition = self.editions.read_copy(&parsed, r.edition.as_deref());
-        let against = self.against(r, &edition.key);
-        let different_cut = against.is_none()
+        let coverage = self.season.map(|season| {
+            EpisodeCoverage::compare(season, self.episode, r.season, &r.episodes, r.full_season)
+        });
+        let scope_hold = match coverage {
+            Some(EpisodeCoverage::Different) => Some((
+                "other_episode",
+                "The release is for a different season or episode.",
+            )),
+            Some(EpisodeCoverage::Unconfirmed) => Some((
+                "unconfirmed_episode",
+                "The release does not identify the requested season or episode.",
+            )),
+            Some(EpisodeCoverage::IncludesOtherEpisodes) => Some((
+                "episode_bundle",
+                "This search is for one episode. The release includes other episodes.",
+            )),
+            _ => None,
+        };
+        let against = if scope_hold.is_some() {
+            None
+        } else {
+            self.against(r, &edition.key)
+        };
+        let different_cut = self.season.is_none()
+            && against.is_none()
             && !self.held.is_empty()
             && self.held.iter().all(|h| h.season.is_none());
         let decision = decide(
@@ -205,20 +230,15 @@ impl Judge<'_> {
             &parsed,
             &ctx,
         );
-        // A release of another season or another episode than the one searched for is not
-        // what was asked, whatever it scores.
-        let other = self
-            .season
-            .is_some_and(|s| r.season.is_some_and(|rs| rs != s))
-            || self
-                .episode
-                .is_some_and(|e| !r.episodes.is_empty() && !r.episodes.contains(&e));
-        let (code, accepted) = if other {
-            ("other_episode", false)
-        } else if different_cut {
-            ("other_edition", false)
-        } else {
-            outcome(&decision, self.lane, &parsed)
+        let hold = scope_hold.or_else(|| {
+            different_cut.then_some((
+                "other_edition",
+                "This release is a different edition from the file held for this search.",
+            ))
+        });
+        let (code, accepted) = match hold {
+            Some((code, _)) => (code, false),
+            None => outcome(&decision, self.lane, &parsed),
         };
         let mut chips = vec![chip(code)];
         let mut taken: Vec<&TraceItem> = decision
@@ -233,7 +253,7 @@ impl Judge<'_> {
             label: t.label.clone(),
         }));
         let action = match decision.action {
-            _ if other || different_cut => "hold",
+            _ if hold.is_some() => "hold",
             Action::Grab => "grab",
             Action::Upgrade => "upgrade",
             Action::Hold => "hold",
@@ -265,13 +285,9 @@ impl Judge<'_> {
                 edition: edition.marked.then_some(edition.label),
                 rank: decision.candidate.rank,
                 chips,
-                reasons: if different_cut {
-                    vec![
-                        "This release is a different edition from the file held for this search."
-                            .into(),
-                    ]
-                } else {
-                    decision.reasons.clone()
+                reasons: match hold {
+                    Some((_, reason)) => vec![reason.into()],
+                    None => decision.reasons.clone(),
                 },
                 trace: trace(&decision.candidate.trace),
                 against: against.map(|h| h.copy_id),
@@ -480,7 +496,7 @@ mod tests {
         assert_eq!(v.singularr.against, None);
         assert_eq!(v.singularr.action, "grab");
         // Searched for S02E01: S02E02 and season 3 are other episodes; a pack of season 2 is
-        // not.
+        // a broader match and needs a separate decision.
         let asked = Judge {
             season: Some(2),
             episode: Some(1),
@@ -499,10 +515,36 @@ mod tests {
                 r.name
             );
         }
-        assert_ne!(
+        let exact = found("Show.S02E01.1080p.WEB-DL.x264-GRP");
+        for (season, episodes, pack, reason) in [
+            (None, vec![1], false, "unconfirmed_episode"),
+            (Some(2), vec![], false, "unconfirmed_episode"),
+            (Some(2), vec![1, 2], false, "episode_bundle"),
+            (Some(2), vec![1], true, "episode_bundle"),
+            (Some(2), vec![], true, "episode_bundle"),
+        ] {
+            let candidate = FoundRelease {
+                season,
+                episodes,
+                full_season: pack,
+                ..exact.clone()
+            };
+            let verdict = asked.release(&candidate).singularr;
+            assert_eq!(verdict.chips[0].code, reason);
+            assert!(!verdict.accepted);
+            assert_eq!(verdict.action, "hold");
+            assert_eq!(verdict.against, None);
+            assert_eq!(verdict.reasons.len(), 1);
+        }
+        assert_eq!(
             asked.release(&pack).singularr.chips[0].code,
-            "other_episode"
+            "episode_bundle"
         );
+        let season = Judge {
+            episode: None,
+            ..asked
+        };
+        assert_eq!(season.release(&pack).singularr.against, Some(1));
     }
 
     /// The manager's own fields of a file.
@@ -650,11 +692,10 @@ mod tests {
         assert_eq!((n.total, n.manager_accepted), (110, 20));
         assert!(n.accepted > 0);
         for v in &views {
-            let ours = v.season == Some(2) && (v.episodes.is_empty() || v.episodes.contains(&1));
-            if ours {
+            if v.season == Some(2) && v.episodes == [1] && !v.full_season {
                 assert_eq!(v.singularr.against, Some(7), "{}", v.name);
             } else {
-                assert_eq!(v.singularr.chips[0].code, "other_episode", "{}", v.name);
+                assert_eq!(v.singularr.against, None, "{}", v.name);
                 assert!(!v.singularr.accepted);
             }
         }
