@@ -67,7 +67,7 @@ Create `instance/providers.json` and the directory `secrets/provider-feeds/`. Ea
 }
 ```
 
-Available adapters are `1337x`, `bitsearch`, `glodls`, `knaben`, `magnetcat`, `nyaasi`, `thepiratebay`, `torrentbyte`, `torrentcore`, `torrentdownload`, `torrenting`, `torrentqq`, `uindex` and `yts`. For YTS and The Pirate Bay use the origin of the provider's JSON API. YTS supports movies only. For an authenticated provider, set `cookieFile` to a name such as `tracker.cookie` and put the authorized account's cookie in that file under `secrets/provider-feeds/`. Make it readable only by the operator and the worker's UID or group 65532. Only the configured HTTPS origin receives it.
+Available adapters are `1337x`, `bitsearch`, `glodls`, `knaben`, `magnetcat`, `nyaasi`, `thepiratebay`, `torrentbyte`, `torrentcore`, `torrentdownload`, `torrenting`, `torrentqq`, `uindex` and `yts`. For YTS and The Pirate Bay use the origin of the provider's JSON API. YTS supports movies only. For Torrenting, add an entry with `adapter` and `origin`, then enter the session in Settings. To supply the initial session from a file, optionally set `cookieFile` to a name such as `tracker.cookie` and place it under `secrets/provider-feeds/`. Restrict that file to the operator and the worker's UID or group 65532. Only the configured HTTPS origin receives the session cookie.
 
 ```sh
 docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml -f compose.provider-feeds.yml up -d --build
