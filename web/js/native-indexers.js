@@ -16,6 +16,7 @@
         <a href="${provider.origin}" target="_blank" rel="noopener noreferrer">Open ${providerName(provider)}</a>
         <label class="mq-field"><span>Session cookie</span><input class="mq-input" type="password" autocomplete="new-password" spellcheck="false" maxlength="8192" name="cookie" placeholder="${provider.credentialSet ? 'Leave blank to keep your saved session' : 'name=value; name=value'}" aria-describedby="tracker-session-help"></label>
         <p id="tracker-session-help">Sign in to Torrenting in your browser. Enter the cookie for your account as name=value pairs separated by semicolons.</p>
+        <details><summary>Where do I find my session cookie?</summary><p>On the signed-in Torrenting tab, open your browser’s developer tools and choose Network. Reload the page, select the page request to Torrenting, and copy the value of Cookie under Request Headers. Paste the value in Session cookie.</p></details>
         ${provider.credentialSet ? html`<label><input type="checkbox" name="clear"> Remove saved session</label>` : ''}
         <label><input type="checkbox" name="free"${raw(provider.freeleechOnly ? ' checked' : '')}> Search freeleech releases only</label>
         <p role="status" aria-live="polite">${provider.credentialSet ? 'A tracker session is saved.' : 'A tracker session is required.'}</p></form>`,
@@ -55,9 +56,9 @@
     const dlg = MQ.dialog({
       title: row ? 'Edit direct indexer' : 'Add direct indexer',
       body: html`<form class="mq-stack" id="direct-indexer-form">
-        ${!row && choices.length ? html`<label class="mq-field"><span>Provider</span><select class="mq-select" name="provider"><option value="">Custom Newznab or Torznab feed</option>${choices.map(p=>html`<option value="${p.route}"${raw(p.added?' disabled':'')}>${p.label}${p.added?' · already added':''}</option>`)}</select></label>` : ''}
+        ${!row && choices.length ? html`<label class="mq-field"><span id="indexer-provider-label">Provider</span><select class="mq-select" name="provider" aria-labelledby="indexer-provider-label"><option value="">Custom Newznab or Torznab feed</option>${choices.map(p=>html`<option value="${p.route}"${raw(p.added?' disabled':'')}>${p.label}${p.added?' · already added':''}</option>`)}</select></label>` : ''}
         <label class="mq-field"><span>Name</span><input class="mq-input" name="name" required maxlength="120" value="${row?.name || ''}"></label>
-        <label class="mq-field"><span>Protocol</span><select class="mq-select" name="protocol"><option value="newznab">Newznab · Usenet</option><option value="torznab">Torznab · Torrents</option></select></label>
+        <label class="mq-field"><span id="indexer-protocol-label">Protocol</span><select class="mq-select" name="protocol" aria-labelledby="indexer-protocol-label"><option value="newznab">Newznab · Usenet</option><option value="torznab">Torznab · Torrents</option></select></label>
         <label class="mq-field"><span>API endpoint</span><input class="mq-input" name="endpoint" type="url" required placeholder="https://indexer.example/api" value="${row?.endpoint || ''}"></label>
         <label class="mq-field" data-api-key${raw(provider ? ' hidden' : '')}><span>API key</span><input name="apiKey" class="mq-input" type="password" autocomplete="new-password" placeholder="${row?.keySet ? 'Leave blank to keep the saved key' : 'Optional for public feeds'}"></label>
         ${row?.keySet ? html`<label><input type="checkbox" name="clearKey"> Remove saved API key</label>` : ''}
