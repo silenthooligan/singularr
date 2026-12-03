@@ -10,8 +10,48 @@
     nyaasi:'Nyaa.si',thepiratebay:'The Pirate Bay',torrentbyte:'TorrentByte',torrentcore:'Torrent[CORE]',
     torrentdownload:'TorrentDownload',torrenting:'Torrenting',torrentqq:'TorrentQQ',uindex:'Uindex',yts:'YTS'};
   const providerName = p => providerNames[p.adapter] || p.adapter;
-  function account(row, provider, refresh) {
-    const dlg = MQ.dialog({title: 'Tracker account · ' + row.name,
+  function openEditor(row, provider, settings, refresh, initial = 'connection') {
+    const sections = [['connection','Connection'],['search','Live search']];
+    if (provider?.searchFields?.length) sections.push(['provider','Provider options']);
+    if (provider?.authentication === 'sessionCookie') sections.push(['account','Tracker account']);
+    if (settings) sections.push(['limits','Collection & limits']);
+    const dialog = MQ.dialog({title:'Edit '+row.name,wide:true,body:html`
+      <nav aria-label="Indexer settings" class="ix-nav">${sections.map(([id,label])=>html`<button type="button" class="mq-btn mq-btn--sm" data-section="${id}">${label}</button>`)}</nav>
+      <p data-notice hidden aria-live="polite">Save these changes before switching, or <button type="button" class="mq-link" data-discard>discard changes</button>.</p>
+      <div data-panels></div>`});
+    const panels=$('[data-panels]',dialog.el), notice=$('[data-notice]',dialog.el);
+    const group=id=>['connection','search','provider'].includes(id)?'core':id;
+    let active='', pending='', baseline;
+    const values=()=>JSON.stringify(Array.from(new FormData($('form',panels)).entries()));
+    function present(options) {
+      panels.innerHTML=String(html`${options.body}<div class="mq-dialog-foot ix-foot">${options.foot}</div>`);
+      return {el:panels,close:dialog.close};
+    }
+    function select(id, discard=false) {
+      if (active && active!==id && panels.querySelector('[data-saving="true"]')) return;
+      if (active && group(id)!==group(active) && values()!==baseline && !discard) {
+        pending=id;notice.hidden=false;return;
+      }
+      notice.hidden=true;
+      if (!active || group(active)!==group(id)) {
+        if (id==='account') account(row,provider,refresh,present);
+        else if (id==='limits') collection(row,provider,settings,refresh,present);
+        else edit(row,refresh,provider,[],present);
+        baseline=values();
+      }
+      active=id;
+      for (const section of panels.querySelectorAll('[data-view]')) section.hidden=section.dataset.view!==id;
+      for (const b of dialog.el.querySelectorAll('[data-section]')) {
+        if(b.dataset.section===id)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
+      }
+    }
+    dialog.el.querySelector('nav').onclick=ev=>{const b=ev.target.closest('[data-section]');if(b)select(b.dataset.section);};
+    $('[data-discard]',dialog.el).onclick=()=>select(pending,true);
+    dialog.el.addEventListener('invalid',ev=>{const section=ev.target.closest('[data-view]');if(section)select(section.dataset.view);},true);
+    select(sections.some(([s])=>s===initial)?initial:'connection');
+  }
+  function account(row, provider, refresh, present=MQ.dialog) {
+    const dlg = present({title: 'Tracker account · ' + row.name,
       body: html`<form id="tracker-account" class="mq-stack">
         <a href="${provider.origin}" target="_blank" rel="noopener noreferrer">Open ${providerName(provider)}</a>
         <label class="mq-field"><span>Session cookie</span><input class="mq-input" type="password" autocomplete="new-password" spellcheck="false" maxlength="8192" name="cookie" placeholder="${provider.credentialSet ? 'Leave blank to keep your saved session' : 'name=value; name=value'}" aria-describedby="tracker-session-help"></label>
@@ -20,20 +60,18 @@
         ${provider.credentialSet ? html`<label><input type="checkbox" name="clear"> Remove saved session</label>` : ''}
         <label><input type="checkbox" name="free"${raw(provider.freeleechOnly ? ' checked' : '')}> Search freeleech releases only</label>
         <p role="status" aria-live="polite">${provider.credentialSet ? 'A tracker session is saved.' : 'A tracker session is required.'}</p></form>`,
-      foot: html`<button type="button" class="mq-btn mq-btn--ghost" data-connection>Edit connection</button><button type="button" class="mq-btn" data-test>Test login</button><button type="submit" class="mq-btn mq-btn--primary" form="tracker-account">Save account</button>`});
+      foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn" data-test>Test login</button><button type="submit" class="mq-btn mq-btn--primary" form="tracker-account">Save account</button>`});
     const form = $('form',dlg.el), f = form.elements, message = $('[role=status]',form);
     const test = $('[data-test]',dlg.el), save = $('[type=submit]',dlg.el);
-    const connection = $('[data-connection]',dlg.el);
     let busy = false;
     function controls() {
       f.cookie.disabled = busy || !!f.clear?.checked;
       if (f.clear) f.clear.disabled = busy;
-      f.free.disabled = connection.disabled = busy;
+      f.free.disabled = busy; save.dataset.saving=String(busy);
       test.disabled = busy || !!f.clear?.checked || (!provider.credentialSet && !f.cookie.value.trim());
       save.disabled = busy || (!f.clear?.checked && !f.cookie.value.trim() && f.free.checked === provider.freeleechOnly);
     }
     form.oninput = controls;
-    connection.onclick = () => { dlg.close(); edit(row,refresh,provider); };
     async function submit(check) {
       if (busy) return;
       const body = {revision:provider.revision, freeleechOnly:f.free.checked};
@@ -52,22 +90,50 @@
     controls();
   }
 
-  function edit(row, refresh, provider, choices = []) {
-    const dlg = MQ.dialog({
+  function edit(row, refresh, provider, choices = [], present=MQ.dialog) {
+    const prefs=row?.preferences || {}, checked=v=>raw(v ? ' checked' : '');
+    const dlg = present({
       title: row ? 'Edit direct indexer' : 'Add direct indexer',
       body: html`<form class="mq-stack" id="direct-indexer-form">
+        <div class="mq-stack" data-view="connection">
         ${!row && choices.length ? html`<label class="mq-field"><span id="indexer-provider-label">Provider</span><select class="mq-select" name="provider" aria-labelledby="indexer-provider-label"><option value="">Custom Newznab or Torznab feed</option>${choices.map(p=>html`<option value="${p.route}"${raw(p.added?' disabled':'')}>${p.label}${p.added?' · already added':''}</option>`)}</select></label>` : ''}
         <label class="mq-field"><span>Name</span><input class="mq-input" name="name" required maxlength="120" value="${row?.name || ''}"></label>
         <label class="mq-field"><span id="indexer-protocol-label">Protocol</span><select class="mq-select" name="protocol" aria-labelledby="indexer-protocol-label"><option value="newznab">Newznab · Usenet</option><option value="torznab">Torznab · Torrents</option></select></label>
         <label class="mq-field"><span>API endpoint</span><input class="mq-input" name="endpoint" type="url" required placeholder="https://indexer.example/api" value="${row?.endpoint || ''}"></label>
         <label class="mq-field" data-api-key${raw(provider ? ' hidden' : '')}><span>API key</span><input name="apiKey" class="mq-input" type="password" autocomplete="new-password" placeholder="${row?.keySet ? 'Leave blank to keep the saved key' : 'Optional for public feeds'}"></label>
         ${row?.keySet ? html`<label><input type="checkbox" name="clearKey"> Remove saved API key</label>` : ''}
-        <label><input type="checkbox" name="enabled"${raw(row?.enabled === false ? '' : ' checked')}> Include in Native searches</label>
+        <label><input type="checkbox" name="enabled"${raw(row?.enabled === false ? '' : ' checked')}> Enable this indexer</label></div>
+        ${row ? html`<div class="mq-stack" data-view="search" hidden>
+          <label><input type="checkbox" name="interactive"${checked(prefs.interactive!==false)}> Include in live searches</label>
+          <fieldset class="ix-group"><legend>Media</legend><div class="mq-row">
+            <label><input type="checkbox" name="movies"${checked(prefs.movies!==false)}> Movies</label>
+            <label><input type="checkbox" name="episodes"${checked(prefs.episodes!==false)}> TV episodes</label></div></fieldset>
+          <div class="ix-grid">
+            <label class="mq-field"><span>Search priority</span><input class="mq-input" type="number" name="priority" required min="1" max="50" value="${prefs.priority??25}"><small>1 is highest. Quality and profile score take precedence.</small></label>
+            <label class="mq-field"><span>Query timeout (seconds)</span><input class="mq-input" type="number" name="timeout" min="2" max="45" value="${prefs.timeoutSeconds??''}" placeholder="Installation default"></label>
+            <label class="mq-field" data-seeders><span>Minimum seeders</span><input class="mq-input" type="number" name="seeds" required min="0" max="1000000" value="${prefs.minimumSeeders??0}"><small>0 accepts releases with an unknown seeder count.</small></label>
+            <label class="mq-field"><span>Tags</span><input class="mq-input" name="tags" value="${(prefs.tags||[]).join(', ')}" placeholder="Separate tags with commas"><small>Filter your indexer list by tag.</small></label>
+          </div>
+          ${!provider?html`<fieldset class="ix-group"><legend>Newznab / Torznab category IDs</legend>
+            <p>Leave blank to use the feed defaults. Separate multiple IDs with commas.</p><div class="ix-grid">
+            <label class="mq-field"><span>Movie categories</span><input class="mq-input" name="movieCats" value="${(prefs.movieCategories||[]).join(', ')}"></label>
+            <label class="mq-field"><span>Episode categories</span><input class="mq-input" name="episodeCats" value="${(prefs.episodeCategories||[]).join(', ')}"></label></div></fieldset>`:''}</div>`:''}
+        ${row && provider?.searchFields?.length?html`<div class="mq-stack" data-view="provider" hidden>
+          <p>These options apply to live searches on ${providerName(provider)}. Background collection keeps the full recent feed.</p>
+          <div class="ix-grid">${provider.searchFields.map(f=>html`<label class="mq-field"><span>${f.label}</span>
+          ${f.choices.length?html`<select class="mq-select" data-pref="${f.key}"><option value="">Provider default</option>${f.choices.map(c=>html`<option value="${c.value}">${c.label}</option>`)}</select>`:
+          html`<input class="mq-input" data-pref="${f.key}" maxlength="80" placeholder="Any uploader">`}</label>`)}</div></div>`:''}
         <p data-message role="status"></p></form>`,
       foot: html`<button type="button" data-close class="mq-btn">Cancel</button><button class="mq-btn mq-btn--primary" form="direct-indexer-form" type="submit">Save indexer</button>`,
     });
     const form = $('form',dlg.el);
     form.elements.protocol.value = row?.protocol || 'newznab';
+    for (const field of form.querySelectorAll('[data-pref]')) {
+      field.name='provider_'+field.dataset.pref;
+      field.value=prefs.providerOptions?.[field.dataset.pref] || '';
+    }
+    const protocolChanged=()=>{if(row)$('[data-seeders]',form).hidden=form.elements.protocol.value!=='torznab';};
+    form.elements.protocol.addEventListener('change',protocolChanged);protocolChanged();
     if (provider) form.elements.endpoint.addEventListener('input', () => {
       $('[data-api-key]',form).hidden = form.elements.endpoint.value.trim() === provider.endpoint;
     });
@@ -83,17 +149,29 @@
       ev.preventDefault();
       const f = form.elements;
       const body = { name:f.name.value.trim(), protocol:f.protocol.value, endpoint:f.endpoint.value.trim(), enabled:f.enabled.checked };
-      if (row) body.revision = row.revision;
+      if (row) {
+        body.revision=row.revision;
+        const split=s=>s.split(',').map(v=>v.trim()).filter(Boolean);
+        const movieIds=split(f.movieCats?.value||''), episodeIds=split(f.episodeCats?.value||'');
+        if ([...movieIds,...episodeIds].some(id=>!/^[0-9]{1,6}$/.test(id) || Number(id)<1)) {
+          $('[data-message]',form).textContent='Enter positive numeric category IDs separated by commas.';return;
+        }
+        const options=provider?.searchFields?.length ? Object.fromEntries(Array.from(form.querySelectorAll('[data-pref]')).filter(el=>el.value.trim()).map(el=>[el.dataset.pref,el.value.trim()])) : (prefs.providerOptions||{});
+        body.preferences={priority:f.priority.valueAsNumber,interactive:f.interactive.checked,movies:f.movies.checked,episodes:f.episodes.checked,
+          timeoutSeconds:f.timeout.value?f.timeout.valueAsNumber:null,minimumSeeders:body.protocol==='torznab'?f.seeds.valueAsNumber:0,
+          tags:split(f.tags.value),movieCategories:movieIds.map(Number),episodeCategories:episodeIds.map(Number),
+          providerOptions:row.endpoint===body.endpoint?options:{}};
+      }
       if (f.clearKey?.checked || f.apiKey.value || !row?.keySet) body.apiKey = f.clearKey?.checked ? '' : f.apiKey.value;
       const button = $('[type=submit]',dlg.el);
-      button.disabled = true;
+      button.disabled = true;button.dataset.saving='true';
       try {
         const result = await MQ.send(row ? 'PUT' : 'POST', row ? route(row) : '/indexers', body);
         if (!result.ok) { $('[data-message]',form).textContent = reason(result); return; }
         const selected = choices.find(p=>p.route===f.provider?.value);
         dlg.close(); MQ.toast('Indexer saved', 'ok'); await refresh();
-        if (selected?.authentication === 'sessionCookie') account(result.data, selected, refresh);
-      } finally { button.disabled = false; }
+        if (selected?.authentication === 'sessionCookie') openEditor(result.data, selected, null, refresh, 'account');
+      } finally { button.disabled = false;button.dataset.saving='false'; }
     });
   }
 
@@ -116,15 +194,16 @@
     read(++generation);
   }
 
-  function collection(row, provider, settings, refresh) {
+  function collection(row, provider, settings, refresh, present=MQ.dialog) {
     const nyaa=provider?.supportsAnnounce;
-    const dlg = MQ.dialog({ title: 'Release collection · ' + row.name, body: html`<form id="feed-collection" class="mq-stack">
+    const dlg = present({ title: 'Release collection · ' + row.name, body: html`<form id="feed-collection" class="mq-stack">
       <label class="mq-field"><span>Delivery method</span><select name="mode" class="mq-select">
         <option value="off">Search only</option>
         ${!provider || provider.supportsRecent ? html`<option value="recent">Poll recent releases</option>` : ''}
         ${nyaa ? html`<option value="announce">Nyaa IRC announcements</option>` : ''}</select></label>
       <label class="mq-field"><span>Account budget group</span><input class="mq-input" name="account" maxlength="100" pattern="[a-zA-Z0-9_-]*" placeholder="Use this source’s own allowance" value="${settings.account===row.id?'':settings.account}"></label>
       <label class="mq-field"><span>Queries per rolling 24 hours</span><input class="mq-input" name="dailyLimit" type="number" required min="1" max="100000" value="${settings.dailyLimit}"></label>
+      <label class="mq-field"><span>Hourly query cap</span><input class="mq-input" name="hourlyLimit" type="number" min="1" max="100000" value="${settings.hourlyLimit || ''}" placeholder="No hourly cap"><small>Counts live searches and collection across the account group.</small></label>
       <label class="mq-field"><span>Queries reserved for manual use</span><input class="mq-input" name="manualReserve" type="number" required min="0" value="${settings.manualReserve}"></label>
       <label class="mq-field" data-interval><span>Minimum polling interval (minutes)</span><input class="mq-input" name="intervalMinutes" type="number" required min="1" max="1440" value="${settings.intervalMinutes}"></label>
       <p data-info></p><p role="status" aria-live="polite"></p></form>`,
@@ -141,13 +220,13 @@
     form.oninput=explain; explain();
     form.onsubmit=async ev=>{
       ev.preventDefault();
-      const save=$('[type=submit]',dlg.el);save.disabled=true;
+      const save=$('[type=submit]',dlg.el);save.disabled=true;save.dataset.saving='true';
       try {
-        const body={revision:settings.revision,mode:fields.mode.value,account:fields.account.value.trim(),dailyLimit:fields.dailyLimit.valueAsNumber,manualReserve:fields.manualReserve.valueAsNumber,intervalMinutes:fields.intervalMinutes.valueAsNumber};
+        const body={revision:settings.revision,mode:fields.mode.value,account:fields.account.value.trim(),dailyLimit:fields.dailyLimit.valueAsNumber,hourlyLimit:fields.hourlyLimit.value?fields.hourlyLimit.valueAsNumber:0,manualReserve:fields.manualReserve.valueAsNumber,intervalMinutes:fields.intervalMinutes.valueAsNumber};
         const result=await MQ.send('PUT','/release-inbox/sources/'+encodeURIComponent(row.id),body);
         if(!result.ok){$('[role=status]',form).textContent=reason(result);return;}
         dlg.close();await refresh();
-      } finally { save.disabled=false; }
+      } finally { save.disabled=false;save.dataset.saving='false'; }
     };
   }
 
@@ -193,9 +272,9 @@
     if (!catalog.ok) message.textContent = 'Provider account settings are unavailable. Check the acquisition worker connection.';
     onRows?.(rows);
     const table = $('[data-table]',host);
-    MQ.table(table,{id:'direct-indexers',rows,pageSize:10,search:r=>[r.name,r.protocol,r.endpoint].join(' '),searchPlaceholder:'Filter direct indexers',
+    MQ.table(table,{id:'direct-indexers',rows,pageSize:10,search:r=>[r.name,r.protocol,r.endpoint,...(r.preferences?.tags||[])].join(' '),searchPlaceholder:'Filter direct indexers',
       columns:[
-        {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two"><b>${r.name}</b><small>${r.endpoint}</small></div>`},
+        {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two"><button type="button" class="mq-link ix-name" data-action="Edit" data-feed="${r.id}">${r.name}</button><small>${r.preferences?.tags?.length?r.preferences.tags.join(' · '):r.endpoint}</small></div>`},
         {key:'protocol',label:'Protocol',m:'sub',render:r=>r.protocol === 'torznab' ? 'Torznab · Torrents' : 'Newznab · Usenet'},
         {key:'authentication',label:'Account',m:'sub',value:r=>{const p=byEndpoint.get(r.endpoint);return p?.authentication==='sessionCookie' ? (p.credentialSet?'Session saved':'Session required') : r.keySet?'API key saved':p?'Public':'No API key';}},
         {key:'collection',label:'Collection',m:'sub',sort:false,render:r=>{
@@ -207,15 +286,16 @@
             ${s.mode!=='off'?html`<small>${s.used}/${s.dailyLimit} queries · ${s.lastSuccess?'Last checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small>
             <small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
         }},
-        {key:'enabled',label:'Search',m:'side',render:r=>r.enabled ? 'Enabled' : 'Paused'},
+        {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},
+        {key:'enabled',label:'Live search',m:'side',render:r=>!r.enabled?'Paused':r.preferences?.interactive===false?'Off':'Enabled'},
         {key:'actions',label:'Actions',m:'sub',sort:false,render:r=>html`<div class="mq-row">${['Test','Edit','Remove'].map(a=>html`<button type="button" class="mq-btn mq-btn--sm" data-feed="${r.id}" data-action="${a}" aria-label="${a} ${r.name}">${a}</button>`)}</div>`},
       ],empty:{title:'No direct indexers',sub:'Add a Newznab or Torznab API endpoint to search from Singularr.'}});
     table.onclick = async ev => {
       const btn = ev.target.closest('[data-feed]'); if (!btn) return;
       const row = rows.find(r=>r.id===btn.dataset.feed); if (!row) return;
       const provider=byEndpoint.get(row.endpoint);
-      if (btn.dataset.action==='Collection') {collection(row,provider,collectors.get(row.id),refresh);return;}
-      if (btn.dataset.action==='Edit') {if(provider?.authentication==='sessionCookie') account(row,provider,refresh);else edit(row,refresh,provider);return;}
+      if (btn.dataset.action==='Collection') {openEditor(row,provider,collectors.get(row.id),refresh,'limits');return;}
+      if (btn.dataset.action==='Edit') {openEditor(row,provider,collectors.get(row.id),refresh);return;}
       if (btn.dataset.action==='Remove') {remove(row,refresh);return;}
       btn.disabled=true; message.textContent='Checking '+row.name+'…';
       try {

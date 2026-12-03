@@ -12,6 +12,18 @@ use std::time::Duration;
 use utoipa::ToSchema;
 
 #[derive(Deserialize, Serialize, ToSchema)]
+struct SearchChoice {
+    value: String,
+    label: String,
+}
+#[derive(Deserialize, Serialize, ToSchema)]
+struct SearchField {
+    key: String,
+    label: String,
+    choices: Vec<SearchChoice>,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Account {
     route: String,
@@ -25,6 +37,8 @@ pub(super) struct Account {
     supports_recent: bool,
     #[serde(default)]
     supports_announce: bool,
+    #[serde(default)]
+    search_fields: Vec<SearchField>,
     credential_set: bool,
     inherited: bool,
     freeleech_only: bool,
@@ -102,6 +116,59 @@ fn response(code: StatusCode, value: impl Serialize) -> Response {
 #[utoipa::path(get,path="/api/v1/indexer-accounts",tag="settings",responses((status=200,body=[Account]),(status=502,body=ProblemDoc)))]
 pub(super) async fn list() -> Result<Response, AppError> {
     Ok(response(StatusCode::OK, worker_routes().await?))
+}
+
+pub(crate) async fn validate_preferences(
+    endpoint: &str,
+    prefs: &singularr_sdk::indexers::IndexerPreferences,
+    old: Option<&singularr_sdk::indexers::IndexerPreferences>,
+) -> Result<(), AppError> {
+    let managed = base()?.is_some_and(|base| endpoint.starts_with(&format!("{base}/")));
+    if managed && (!prefs.movie_categories.is_empty() || !prefs.episode_categories.is_empty()) {
+        return Err(AppError::bad_request(
+            "Choose the provider's own category setting for a managed worker.",
+        ));
+    }
+    if prefs.provider_options.is_empty() {
+        return Ok(());
+    }
+    if !managed {
+        return Err(AppError::bad_request(
+            "Provider search options require a managed worker.",
+        ));
+    }
+    if old.is_some_and(|saved| saved.provider_options == prefs.provider_options) {
+        return Ok(());
+    }
+    let rows = worker_routes().await?;
+    let row = rows
+        .iter()
+        .find(|r| r.endpoint == endpoint)
+        .ok_or_else(unavailable)?;
+    for (key, value) in &prefs.provider_options {
+        let valid = row
+            .search_fields
+            .iter()
+            .find(|f| f.key == *key)
+            .is_some_and(|f| {
+                if f.choices.is_empty() {
+                    !value.is_empty()
+                        && value.len() <= 80
+                        && value.as_bytes()[0].is_ascii_alphanumeric()
+                        && value
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b" ._~-".contains(&c))
+                } else {
+                    f.choices.iter().any(|c| c.value == *value)
+                }
+            });
+        if !valid {
+            return Err(AppError::bad_request(
+                "Unknown provider search option or invalid choice.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn supported_collection(

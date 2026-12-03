@@ -35,14 +35,35 @@ class ProviderTests(unittest.TestCase):
         with patch("server.MAX_BODY", 100), self.assertRaises(ValueError):
             server.read_body(response)
 
+    def test_operator_search_options_reach_each_provider(self):
+        cases = {
+            "nyaasi": ("filter=2|category=1_2|sort=seeders|order=desc", "f=2&c=1_2&s=seeders&o=desc"),
+            "1337x": ("sort=size|order=asc", "sort-search/Example/size/asc/1/"),
+            "torrentdownload": ("sort=d", "searchd?q=Example"),
+            "bitsearch": ("sort=created|order=asc", "sortBy=created&order=asc"),
+            "glodls": ("sort=name|order=desc", "sort=name&order=desc"),
+            "magnetcat": ("sort=1|category=1", "search-Example-1-1-1.html"),
+            "yts": ("quality=2160p", "quality=2160p"),
+        }
+        for adapter,(encoded,fragment) in cases.items():
+            with self.subTest(adapter=adapter):
+                options=providers.search_options(adapter,encoded)
+                self.assertIn(fragment,providers.search_path(adapter,"Example",15,options))
+        for adapter,encoded in [("nyaasi","origin=https://other.test"),("nyaasi","filter=2|filter=0"),("yts","quality=invalid")]:
+            with self.assertRaises(ValueError):providers.search_options(adapter,encoded)
+        rows=b'[{"id":"2","size":"20","name":"kept","username":"Author","seeders":"5"},{"id":"3","name":"other"}]'
+        found=providers.parse("thepiratebay",rows,{"uploader":"author"})
+        self.assertEqual([c.name for c in found],["kept"])
+        self.assertEqual(server.feed("fixture",found,5).find(".//{*}attr[@name='seeders']").get("value"),"5")
+
     def test_document_formats(self):
-        self.assertEqual(providers.parse("knaben", b'{"hits":[{"id":"item-1","title":"Example","bytes":45}]}'), [("Example", 45, None, "item-1")])
+        self.assertEqual(providers.parse("knaben", b'{"hits":[{"id":"item-1","title":"Example","bytes":45}]}'), [("Example", 45, None, "item-1", None)])
         self.assertEqual(providers.parse("thepiratebay", b'[{"id":"0","name":"No results"}]'), [])
-        self.assertEqual(providers.parse("nyaasi", b'<rss><channel><item><guid>entry-2</guid><title>Example</title><size>1.5 GiB</size></item></channel></rss>'), [("Example", 1610612736, None, "entry-2")])
+        self.assertEqual(providers.parse("nyaasi", b'<rss><channel><item><guid>entry-2</guid><title>Example</title><size>1.5 GiB</size></item></channel></rss>'), [("Example", 1610612736, None, "entry-2", None)])
         self.assertEqual(providers.parse("yts", b'{"status":"ok","data":{"movie_count":0}}'), [])
         movie = {"title_long": "Example (2020)", "imdb_code": "tt1234567", "torrents": [{"quality": "1080p", "size_bytes": 42}]}
         found = providers.parse("yts", json.dumps({"status": "ok", "data": {"movie_count": 1, "movies": [movie]}}))
-        self.assertEqual(found, [("Example (2020) 1080p YTS", 42, "tt1234567", None)])
+        self.assertEqual(found, [("Example (2020) 1080p YTS", 42, "tt1234567", None, None)])
         with self.assertRaises(ValueError):
             providers.parse("torrentbyte", b"<html>Sign in</html>")
 

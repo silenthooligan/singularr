@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use singularr_sdk::{
     async_trait,
     http::{Calls, QueryEndpoint},
-    indexers::{Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource},
+    indexers::{
+        Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerPreferences, IndexerQuery,
+        IndexerSource,
+    },
     kinds::EngineError,
 };
 use std::{
@@ -24,7 +27,7 @@ pub fn calls(path: &str) -> Calls {
             &["search", "movie", "tvsearch"],
             &[
                 "apikey", "q", "cat", "limit", "offset", "season", "ep", "imdbid", "tvdbid",
-                "tmdbid", "year",
+                "tmdbid", "year", "sgopt",
             ],
         )
 }
@@ -307,6 +310,7 @@ pub struct Feed {
     protocol: &'static str,
     endpoint: Arc<dyn QueryEndpoint>,
     caps: Mutex<Option<(Instant, Caps)>>,
+    preferences: IndexerPreferences,
 }
 impl Feed {
     pub fn new(id: String, name: String, torrent: bool, endpoint: Arc<dyn QueryEndpoint>) -> Self {
@@ -316,7 +320,44 @@ impl Feed {
             protocol: if torrent { "torrent" } else { "usenet" },
             endpoint,
             caps: Mutex::new(None),
+            preferences: Default::default(),
         }
+    }
+    pub fn with_preferences(mut self, preferences: IndexerPreferences) -> Self {
+        self.preferences = preferences;
+        self
+    }
+    fn search_params(
+        &self,
+        caps: &Caps,
+        q: &IndexerQuery,
+        prefer_ids: bool,
+    ) -> Option<Vec<(&'static str, String)>> {
+        let mut params = caps.params(q, prefer_ids)?;
+        let ids = if q.movie {
+            &self.preferences.movie_categories
+        } else {
+            &self.preferences.episode_categories
+        };
+        if !ids.is_empty() {
+            params.retain(|(k, _)| *k != "cat");
+            params.push((
+                "cat",
+                ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+            ));
+        }
+        if !self.preferences.provider_options.is_empty() {
+            params.push((
+                "sgopt",
+                self.preferences
+                    .provider_options
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ));
+        }
+        Some(params)
     }
     async fn capabilities(&self) -> Result<Caps, EngineError> {
         let mut saved = self.caps.lock().await;
@@ -338,6 +379,9 @@ impl IndexerSource for Feed {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    fn preferences(&self) -> IndexerPreferences {
+        self.preferences.clone()
     }
     async fn recent(&self, offset: usize, limit: usize) -> Result<IndexerPage, EngineError> {
         let params = [
@@ -408,8 +452,8 @@ impl IndexerSource for Feed {
     }
     async fn search(&self, q: &IndexerQuery) -> Result<IndexerPage, EngineError> {
         let caps = self.capabilities().await?;
-        let params = caps
-            .params(q, true)
+        let params = self
+            .search_params(&caps, q, true)
             .ok_or_else(|| invalid("search parameters for this title"))?;
         let reply = self.endpoint.get(&params).await?;
         let page = offers(&reply.body, 2000)?;
@@ -417,7 +461,7 @@ impl IndexerSource for Feed {
         // A successful empty ID query gets one title lookup within the same source deadline.
         if page.offers.is_empty()
             && !params.iter().any(|(k, _)| *k == "q")
-            && let Some(by_title) = caps.params(q, false)
+            && let Some(by_title) = self.search_params(&caps, q, false)
         {
             let reply = self.endpoint.get(&by_title).await?;
             return offers(&reply.body, 2000);

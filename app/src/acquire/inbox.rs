@@ -66,7 +66,7 @@ pub(crate) async fn reserve(
         if current.as_deref() != Some(&key) {
             return Ok(Err(OutboundError::AuthorityUnavailable));
         }
-        let available:bool=sqlx::query_scalar("SELECT (SELECT count(*) FROM release_query_usage WHERE account_key=$1 AND requested_at>now()-interval '24 hours') < (SELECT min(daily_limit-CASE WHEN $2 THEN manual_reserve ELSE 0 END) FROM release_collectors WHERE account_key=$1) AND NOT EXISTS(SELECT 1 FROM release_cooldowns WHERE account_key=$1 AND until_at>now())").bind(&key).bind(bg).fetch_one(&mut *tx).await?;
+        let available:bool=sqlx::query_scalar("SELECT (SELECT count(*) FROM release_query_usage WHERE account_key=$1 AND requested_at>now()-interval '24 hours') < (SELECT min(daily_limit-CASE WHEN $2 THEN manual_reserve ELSE 0 END) FROM release_collectors WHERE account_key=$1) AND (SELECT count(*) FROM release_query_usage WHERE account_key=$1 AND requested_at>now()-interval '1 hour') < coalesce((SELECT min(nullif(hourly_limit,0)) FROM release_collectors WHERE account_key=$1),2147483647) AND NOT EXISTS(SELECT 1 FROM release_cooldowns WHERE account_key=$1 AND until_at>now())").bind(&key).bind(bg).fetch_one(&mut *tx).await?;
         if !available {
             return Ok(Err(throttled()));
         }
@@ -123,6 +123,8 @@ pub struct CollectorSettings {
     pub mode: String,
     pub account: String,
     pub daily_limit: i32,
+    /// Zero removes the hourly cap. Omit to keep the current cap.
+    pub hourly_limit: Option<i32>,
     pub manual_reserve: i32,
     pub interval_minutes: i32,
     pub revision: i64,
@@ -130,6 +132,7 @@ pub struct CollectorSettings {
 
 pub async fn configure(pool: &PgPool, id: &str, s: CollectorSettings) -> AppResult<bool> {
     if !matches!(s.mode.as_str(), "off" | "recent" | "announce")
+        || s.hourly_limit.is_some_and(|n| !(0..=100000).contains(&n))
         || !(1..=100000).contains(&s.daily_limit)
         || !(0..s.daily_limit).contains(&s.manual_reserve)
         || !(1..=1440).contains(&s.interval_minutes)
@@ -154,7 +157,17 @@ pub async fn configure(pool: &PgPool, id: &str, s: CollectorSettings) -> AppResu
         .bind(key)
         .execute(&mut *tx)
         .await?;
-    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM release_collectors WHERE account_key=$1 AND source_id::text<>$2 AND (daily_limit<>$3 OR manual_reserve<>$4))").bind(key).bind(id).bind(s.daily_limit).bind(s.manual_reserve).fetch_one(&mut *tx).await?{
+    let hourly = match s.hourly_limit {
+        Some(cap) => cap,
+        None => sqlx::query_scalar::<_, i32>(
+            "SELECT hourly_limit FROM release_collectors WHERE source_id::text=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(0),
+    };
+    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM release_collectors WHERE account_key=$1 AND source_id::text<>$2 AND (daily_limit<>$3 OR manual_reserve<>$4 OR hourly_limit<>$5))").bind(key).bind(id).bind(s.daily_limit).bind(s.manual_reserve).bind(hourly).fetch_one(&mut *tx).await?{
         return Err(AppError::bad_request("Sources sharing an account must use the same allowance and manual reserve."))
     }
     let rev: Option<i64> = sqlx::query_scalar(
@@ -166,14 +179,14 @@ pub async fn configure(pool: &PgPool, id: &str, s: CollectorSettings) -> AppResu
     if rev.unwrap_or(0) != s.revision {
         return Ok(false);
     }
-    sqlx::query("INSERT INTO release_collectors(source_id,mode,account_key,daily_limit,manual_reserve,interval_minutes) VALUES($1::text::uuid,$2,$3,$4,$5,$6)
-      ON CONFLICT(source_id) DO UPDATE SET mode=excluded.mode,account_key=excluded.account_key,daily_limit=excluded.daily_limit,manual_reserve=excluded.manual_reserve,interval_minutes=excluded.interval_minutes,revision=release_collectors.revision+1,next_at=now(),pending_head=NULL,page_offset=0,scan_started=NULL,anchor=CASE WHEN release_collectors.mode=excluded.mode THEN release_collectors.anchor END,coverage=CASE WHEN release_collectors.mode=excluded.mode THEN release_collectors.coverage ELSE 'Awaiting first collection' END")
-      .bind(id).bind(s.mode).bind(key).bind(s.daily_limit).bind(s.manual_reserve).bind(s.interval_minutes).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO release_collectors(source_id,mode,account_key,daily_limit,manual_reserve,interval_minutes,hourly_limit) VALUES($1::text::uuid,$2,$3,$4,$5,$6,$7)
+      ON CONFLICT(source_id) DO UPDATE SET mode=excluded.mode,account_key=excluded.account_key,daily_limit=excluded.daily_limit,manual_reserve=excluded.manual_reserve,interval_minutes=excluded.interval_minutes,hourly_limit=excluded.hourly_limit,revision=release_collectors.revision+1,next_at=now(),pending_head=NULL,page_offset=0,scan_started=NULL,anchor=CASE WHEN release_collectors.mode=excluded.mode THEN release_collectors.anchor END,coverage=CASE WHEN release_collectors.mode=excluded.mode THEN release_collectors.coverage ELSE 'Awaiting first collection' END")
+      .bind(id).bind(s.mode).bind(key).bind(s.daily_limit).bind(s.manual_reserve).bind(s.interval_minutes).bind(hourly).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(true)
 }
 pub async fn status(pool: &PgPool) -> AppResult<Vec<Value>> {
-    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',n.id,'name',n.name,'mode',coalesce(c.mode,'off'),'account',coalesce(c.account_key,''),'dailyLimit',coalesce(c.daily_limit,120),'manualReserve',coalesce(c.manual_reserve,12),'intervalMinutes',coalesce(c.interval_minutes,30),'revision',coalesce(c.revision,0),'used',(SELECT count(*) FROM release_query_usage u WHERE u.account_key=c.account_key AND requested_at>now()-interval '24 hours'),'lastSuccess',c.last_ok,'nextCheck',greatest(c.next_at,d.until_at),'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at) FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id LEFT JOIN release_cooldowns d USING(account_key) ORDER BY lower(n.name)").fetch_all(pool).await?)
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',n.id,'name',n.name,'mode',coalesce(c.mode,'off'),'account',coalesce(c.account_key,''),'dailyLimit',coalesce(c.daily_limit,120),'hourlyLimit',coalesce(c.hourly_limit,0),'hourlyUsed',(SELECT count(*) FROM release_query_usage u WHERE u.account_key=c.account_key AND requested_at>now()-interval '1 hour'),'manualReserve',coalesce(c.manual_reserve,12),'intervalMinutes',coalesce(c.interval_minutes,30),'revision',coalesce(c.revision,0),'used',(SELECT count(*) FROM release_query_usage u WHERE u.account_key=c.account_key AND requested_at>now()-interval '24 hours'),'lastSuccess',c.last_ok,'nextCheck',greatest(c.next_at,d.until_at),'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at) FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id LEFT JOIN release_cooldowns d USING(account_key) ORDER BY lower(n.name)").fetch_all(pool).await?)
 }
 
 async fn record(
@@ -227,13 +240,16 @@ pub async fn scored(
     editions: &EditionList,
 ) -> AppResult<Results> {
     use futures::TryStreamExt;
-    let mut rows=sqlx::query("SELECT n.id::text,n.name,o.evidence FROM release_observations o JOIN native_indexers n ON n.id=o.source_id WHERE n.enabled AND (title_key=$1 OR tmdb=$2 OR tvdb=$3 OR imdb=$4) ORDER BY n.id,item_key").bind(native::words(&target.title)).bind(target.tmdb).bind(target.tvdb).bind(target.imdb).fetch(pool);
+    let mut rows=sqlx::query("SELECT n.id::text,n.name,n.preferences,o.evidence FROM release_observations o JOIN native_indexers n ON n.id=o.source_id WHERE n.enabled AND coalesce((n.preferences->>CASE WHEN $5 THEN 'episodes' ELSE 'movies' END)::boolean,true) AND (title_key=$1 OR tmdb=$2 OR tvdb=$3 OR imdb=$4) ORDER BY n.id,item_key").bind(native::words(&target.title)).bind(target.tmdb).bind(target.tvdb).bind(target.imdb).bind(target.episode.is_some()).fetch(pool);
     let mut results = Results::default();
     while let Some(row) = rows.try_next().await? {
         let offer: IndexerOffer = serde_json::from_value(row.get("evidence"))
             .map_err(|_| AppError::Internal("Unreadable collected release".into()))?;
         let id = format!("feed-{}", row.get::<String, _>("id"));
         let name: String = row.get("name");
+        let prefs = row.get::<sqlx::types::Json<singularr_sdk::indexers::IndexerPreferences>, _>(
+            "preferences",
+        );
         if results.sources.last().is_none_or(|s| s.connector != id) {
             results.sources.push(SourceResult {
                 connector: id.clone(),
@@ -251,7 +267,7 @@ pub async fn scored(
             .returned += 1;
         results.offers.push(native::score_offer(
             offer,
-            (&name, &id, 1),
+            (&name, &id, 1, &prefs.0),
             target,
             policy,
             lane,
@@ -427,6 +443,9 @@ pub struct Remember {
 impl singularr_sdk::indexers::IndexerSource for Remember {
     fn id(&self) -> &str {
         self.inner.id()
+    }
+    fn preferences(&self) -> singularr_sdk::indexers::IndexerPreferences {
+        self.inner.preferences()
     }
     fn name(&self) -> &str {
         self.inner.name()

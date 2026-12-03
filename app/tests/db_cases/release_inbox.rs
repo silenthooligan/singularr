@@ -51,6 +51,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
                     mode: "recent".into(),
                     account: "shared-account".into(),
                     daily_limit: 4,
+                    hourly_limit: None,
                     manual_reserve: 2,
                     interval_minutes: 1,
                     revision: 0
@@ -98,5 +99,28 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
     assert!(sources[1].get(&[("q", "another".into())]).await.is_err());
     assert_eq!(upstream.0.load(Ordering::SeqCst), 4);
     assert_eq!(inbox::status(&t.pool).await.unwrap()[0]["used"], 1);
+    sqlx::query("DELETE FROM release_cooldowns")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE release_collectors SET hourly_limit=1")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        sources[0]
+            .get(&[("q", "at-hour-limit".into())])
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE release_query_usage SET requested_at=now()-interval '61 minutes' WHERE requested_at>now()-interval '1 hour'").execute(&t.pool).await.unwrap();
+    assert!(sources[1].get(&[("q", "window-open".into())]).await.is_ok());
+    assert!(
+        sources[0]
+            .get(&[("q", "hourly-cross-source".into())])
+            .await
+            .is_err()
+    );
+    assert_eq!(inbox::status(&t.pool).await.unwrap()[0]["hourlyUsed"], 1);
     t.drop_db().await;
 }

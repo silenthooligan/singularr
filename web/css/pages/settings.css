@@ -233,3 +233,13 @@
 .st-indexers header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .st-indexers .mq-table td { white-space: normal; overflow-wrap: anywhere; }
 .st-indexers .mq-table small { display: block; color: var(--dim); font-size: .75rem; }
+
+.ix-nav {display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:1rem;border-bottom:1px solid var(--line);padding-bottom:.7rem}
+.ix-nav [aria-current=page] {color:var(--text);border-color:var(--accent);box-shadow:inset 0 -2px var(--accent)}
+.ix-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.8rem 1rem}
+.ix-group {min-width:0;border:1px solid var(--line);border-radius:.5rem;padding:.6rem .85rem .8rem}
+.ix-group legend {padding:0 .3rem;font-weight:600}
+.ix-group p,.ix-grid small {color:var(--text-2);font-size:.84rem}
+.ix-foot {margin-top:1rem;padding-inline:0}
+.ix-name {font-weight:600;text-align:start}
+[data-panels] [data-view][hidden] {display:none}

@@ -39,9 +39,14 @@ class DirectFeed(BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             name = "North.Road.2020" if movie else "Northern.Road.S%02dE%02d" % (int(params["season"][0]), int(params["ep"][0]))
+            if address.path=="/torrent/api":
+                required = "2040,2050" if movie else "5040"
+                if params.get("cat") != [required]:
+                    self.send_error(400)
+                    return
             ns = "torznab" if address.path.startswith("/torrent") else "newznab"
             item = (f'<item><title>{escape(name)}.1080p.WEB-DL</title><guid>fixture-private-guid-{name}</guid>'
-                    f'<{ns}:attr name="tmdbid" value="{id_value}"/><enclosure url="https://example.org/private-download" length="4194304"/></item>')
+                    f'<{ns}:attr name="seeders" value="3"/><{ns}:attr name="tmdbid" value="{id_value}"/><enclosure url="https://example.org/private-download" length="4194304"/></item>')
             body = f'<rss xmlns:{ns}="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>{item}{item}</channel></rss>'
         else:
             self.send_error(400)
@@ -68,6 +73,13 @@ def exercise(api):
     assert code==201 and torrent["keySet"], (code,torrent)
     code, public = api("/indexers","POST",{**template,"name":"Public feed","endpoint":base+"/public/api","enabled":False})
     assert code==201 and not public["keySet"], (code,public)
+    tpath="/indexers/"+torrent["id"]
+    tconfig={**template,"name":"Torrents","protocol":"torznab","endpoint":base+"/torrent/api","enabled":True}
+    tprefs={**torrent["preferences"],"priority":2,"tags":["archive"],"movieCategories":[2050,2040],"episodeCategories":[5040],"minimumSeeders":2}
+    assert api(tpath,"PUT",{**tconfig,"revision":1,"preferences":{**tprefs,"priority":51}})[0]==400
+    assert api(tpath,"PUT",{**tconfig,"revision":1,"preferences":{**tprefs,"providerOptions":{"sort":"seeders"}}})[0]==400
+    code,torrent=api(tpath,"PUT",{**tconfig,"revision":1,"preferences":tprefs})
+    assert code==200 and torrent["preferences"]["movieCategories"]==[2040,2050]
     route="/indexers/"+usenet["id"]
     for feed in (usenet,torrent,public):
         code,caps=api("/indexers/"+feed["id"]+"/capabilities")
@@ -100,6 +112,15 @@ def exercise(api):
         assert code==200 and change_feed["next"]>0
         assert "private-guid" not in json.dumps(change_feed) and "private-download" not in json.dumps(change_feed)
         assert api("/release-inbox/changes?after="+str(change_feed["next"]))[1]["changes"]==[]
+        if kind=="movie":
+            assert offers[0]["source"]=="Torrents" and offers[0]["priority"]==2
+            code,torrent=api(tpath,"PUT",{**tconfig,"revision":torrent["revision"],"preferences":{**tprefs,"interactive":False,"minimumSeeders":4}})
+            assert code==200
+            replay=api(url)[1]["results"]["offers"]
+            assert any(o["source"]=="Torrents" and o["profileResult"]=="Below minimum seeders" and o["score"] is None for o in replay)
+            assert any(s["name"]=="Torrents" and s["status"]=="Live search disabled" for s in api(url+"&source=direct")[1]["results"]["sources"])
+            code,torrent=api(tpath,"PUT",{**tconfig,"revision":torrent["revision"],"preferences":tprefs})
+            assert code==200
         if kind=="show":
             assert api(route,"PUT",{**template,"revision":2,"apiKey":"refused"})[0]==200
             sources=api(url+"&source=direct")[1]["results"]["sources"]
@@ -107,7 +128,7 @@ def exercise(api):
         assert api("/libraries/"+library["id"]+"?revision=1","DELETE")[0] in (200,204)
     verify_collection(api, torrent["id"])
     assert api(route+"?revision=1","DELETE")[0]==409
-    for feed,rev in ((usenet,3),(torrent,1),(public,1)):
+    for feed,rev in ((usenet,3),(torrent,torrent["revision"]),(public,1)):
         assert api("/indexers/"+feed["id"]+"?revision="+str(rev),"DELETE")[0]==204
     assert api("/indexers")== (200,[])
 

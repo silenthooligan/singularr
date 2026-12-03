@@ -50,6 +50,8 @@ def check(browser, base, width):
         if key == "indexers/test-feed" and route.request.method == "PUT":
             write = route.request.post_data_json
             assert "apiKey" not in write and write["revision"] == 1
+            assert write["preferences"]["priority"]==4 and write["preferences"]["minimumSeeders"]==2
+            assert write["preferences"]["tags"]==["archive","manual"]
             feeds[0].update(write, revision=2)
             return route.fulfill(json=feeds[0])
         if key == "indexers/test-feed" and route.request.method == "DELETE":
@@ -112,9 +114,14 @@ def check(browser, base, width):
     main.get_by_role("button",name="Test Test feed").press("Enter")
     expect(main).to_contain_text("Supports movies and individual episodes.")
     main.get_by_role("button",name="Edit Test feed").press("Enter")
-    editor=page.get_by_role("dialog",name="Edit direct indexer")
+    editor=page.get_by_role("dialog",name="Edit Test feed")
     expect(editor.get_by_label("API key",exact=True)).to_have_value("")
-    editor.get_by_label("Include in Native searches").uncheck()
+    editor.get_by_role("button",name="Live search",exact=True).click()
+    editor.get_by_label("Search priority",exact=False).fill("4")
+    editor.get_by_label("Tags",exact=False).fill("archive, manual")
+    editor.get_by_label("Minimum seeders",exact=False).fill("2")
+    editor.get_by_role("button",name="Connection",exact=True).click()
+    editor.get_by_label("Enable this indexer").uncheck()
     editor.get_by_role("button",name="Save indexer").press("Enter")
     expect(main.get_by_text("Paused",exact=True).first).to_be_visible()
     main.get_by_role("button",name="Remove Test feed").press("Enter")
@@ -131,7 +138,7 @@ def check(browser, base, width):
     editor.get_by_label("Name", exact=True).fill("Torrenting")
     expect(editor.get_by_label("API key", exact=True)).not_to_be_visible()
     editor.get_by_role("button", name="Save indexer").press("Enter")
-    account = page.get_by_role("dialog", name="Tracker account · Torrenting")
+    account = page.get_by_role("dialog", name="Edit Torrenting")
     cookie = account.get_by_label("Session cookie", exact=True)
     expect(cookie).to_have_attribute("type", "password")
     cookie.fill("session=expired")
@@ -145,6 +152,7 @@ def check(browser, base, width):
     expect(account).not_to_be_visible()
     expect(main.get_by_text("Session saved", exact=True)).to_be_visible()
     main.get_by_role("button", name="Edit Torrenting").press("Enter")
+    account.get_by_role("button", name="Tracker account", exact=True).click()
     expect(cookie).to_have_value("")
     expect(account.get_by_label("Search freeleech releases only")).to_be_checked()
     account.get_by_label("Remove saved session").check()

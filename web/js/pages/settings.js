@@ -109,6 +109,7 @@
         return {
           general: html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('setup')}">${icon('bolt', 'mq-icon--sm')}Management setup</a>`,
           integrations: html`<button type="button" class="mq-btn mq-btn--primary" data-add-integration>${icon('plus', 'mq-icon--sm')}Add integration</button>`,
+          indexers: html`<a class="mq-btn" href="/docs/indexers" target="_blank" rel="noopener noreferrer">Indexer guide</a>`,
           libraries: html`<button type="button" class="mq-btn" data-sync-plex${MQ.live ? '' : MQ.off()}>${icon('refresh', 'mq-icon--sm')}Sync libraries</button>`,
           portal: portal ? html`<a class="mq-btn" href="${portal}">${icon('external', 'mq-icon--sm')}Open portal</a>` : '',
           notifications: html`<button type="button" class="mq-btn mq-btn--primary" data-add-channel>${icon('plus', 'mq-icon--sm')}Add channel</button>`,
@@ -178,6 +179,7 @@
 
       /* ====================================================== panels */
       const PANELS = {};
+      PANELS['native-indexers'] = slot => MQ.live ? MQ.nativeIndexers.mount(slot) : (slot.innerHTML = String(MQ.empty('Connect a workspace to manage indexers', '', 'search')));
 
       /* ------------------------------------------- general: the media server */
       PANELS.server = async slot => {

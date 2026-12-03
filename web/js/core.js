@@ -1061,7 +1061,7 @@
   /* ----------------------------------------------------------------------- shell */
   /* The product's map. A child is a place inside its page, kept in the address after the #. */
   MQ.SETTINGS = [
-    ['general', 'General', 'sliders'], ['integrations', 'Integrations', 'plug'], ['libraries', 'Libraries', 'layers'], ['people', 'People and access', 'users'],
+    ['general', 'General', 'sliders'], ['integrations', 'Integrations', 'plug'], ['indexers', 'Indexers', 'search'], ['libraries', 'Libraries', 'layers'], ['people', 'People and access', 'users'],
     ['portal', 'Portal', 'globe'], ['notifications', 'Notifications', 'bell'], ['appearance', 'Appearance', 'sun'], ['jobs', 'Jobs and cache', 'clock'],
     ['api', 'API and webhooks', 'api'], ['system', 'System', 'disk'],
   ];

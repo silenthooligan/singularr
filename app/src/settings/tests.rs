@@ -60,6 +60,7 @@ fn the_sections_are_the_contract_s_in_its_order() {
         vec![
             "general",
             "integrations",
+            "indexers",
             "libraries",
             "people",
             "portal",
@@ -79,6 +80,7 @@ fn the_sections_are_the_contract_s_in_its_order() {
             [
                 "server",
                 "integrations",
+                "native-indexers",
                 "libraries",
                 "people",
                 "roles",
