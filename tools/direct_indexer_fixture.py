@@ -18,10 +18,15 @@ class DirectFeed(BaseHTTPRequestHandler):
             body = '<error code="100" description="Incorrect credentials"/>'
         elif query == "caps":
             body = ('<caps><limits max="25"/><searching><movie-search available="yes" supportedParams="tmdbid"/>'
-                    '<tv-search available="yes" supportedParams="tmdbid,season,ep"/></searching></caps>')
-        elif query in ("movie", "tvsearch") and params.get("tmdbid"):
+                    '<tv-search available="yes" supportedParams="tmdbid,q,season,ep"/></searching></caps>')
+        elif address.path == "/torrent/api" and query == "tvsearch" and params.get("tmdbid"):
+            # This source advertises TV identifiers but has only title-indexed episode releases.
+            body = "<rss><channel/></rss>"
+        elif query in ("movie", "tvsearch") and (params.get("tmdbid") or
+                (query=="tvsearch" and params.get("q")==["Northern Road"])):
+
             movie = query == "movie"
-            id_value = params["tmdbid"][0]
+            id_value = params.get("tmdbid",["65002"])[0]
             if not id_value.isdigit() or (not movie and (not params.get("season") or not params.get("ep"))):
                 self.send_error(400)
                 return

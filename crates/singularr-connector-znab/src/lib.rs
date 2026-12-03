@@ -35,6 +35,22 @@ impl Mode {
     fn has(&self, p: &str) -> bool {
         self.available && self.params.iter().any(|a| a == p)
     }
+    fn identifier(&self, q: &IndexerQuery) -> Option<(&'static str, String)> {
+        if self.has("tmdbid") {
+            return Some(("tmdbid", q.tmdb.to_string()));
+        }
+        if self.has("tvdbid")
+            && let Some(id) = q.tvdb
+        {
+            return Some(("tvdbid", id.to_string()));
+        }
+        if self.has("imdbid")
+            && let Some(id) = q.imdb
+        {
+            return Some(("imdbid", format!("{id:07}")));
+        }
+        None
+    }
     fn identity(&self) -> bool {
         ["q", "imdbid", "tmdbid", "tvdbid"]
             .iter()
@@ -59,28 +75,12 @@ impl Caps {
                 || (self.generic.has("q") && self.tv_cat)
         }
     }
-    fn params(&self, q: &IndexerQuery) -> Option<Vec<(&'static str, String)>> {
+    fn params(&self, q: &IndexerQuery, prefer_ids: bool) -> Option<Vec<(&'static str, String)>> {
         let mode = if q.movie { &self.movie } else { &self.tv };
         let mut out = vec![("limit", q.limit.min(self.max).max(1).to_string())];
         if mode.identity() && (q.movie || (mode.has("season") && mode.has("ep"))) {
-            let selector = if mode.has("tmdbid") {
-                Some(("tmdbid", q.tmdb.to_string()))
-            } else {
-                None
-            }
-            .or_else(|| {
-                mode.has("tvdbid")
-                    .then_some(q.tvdb)
-                    .flatten()
-                    .map(|n| ("tvdbid", n.to_string()))
-            })
-            .or_else(|| {
-                mode.has("imdbid")
-                    .then_some(q.imdb)
-                    .flatten()
-                    .map(|n| ("imdbid", format!("{n:07}")))
-            })
-            .or_else(|| mode.has("q").then(|| ("q", q.title.clone())));
+            let id = if prefer_ids { mode.identifier(q) } else { None };
+            let selector = id.or_else(|| mode.has("q").then(|| ("q", q.title.clone())));
             if let Some(id) = selector {
                 out.push(("t", if q.movie { "movie" } else { "tvsearch" }.into()));
                 out.push(id);
@@ -316,13 +316,22 @@ impl IndexerSource for Feed {
         })
     }
     async fn search(&self, q: &IndexerQuery) -> Result<IndexerPage, EngineError> {
-        let params = self
-            .capabilities()
-            .await?
-            .params(q)
+        let caps = self.capabilities().await?;
+        let params = caps
+            .params(q, true)
             .ok_or_else(|| invalid("search parameters for this title"))?;
         let reply = self.endpoint.get(&params).await?;
-        offers(&reply.body, q.limit)
+        let page = offers(&reply.body, q.limit)?;
+        // Providers may advertise an ID selector without linking all releases to that ID.
+        // A successful empty ID query gets one title lookup within the same source deadline.
+        if page.offers.is_empty()
+            && !params.iter().any(|(k, _)| *k == "q")
+            && let Some(by_title) = caps.params(q, false)
+        {
+            let reply = self.endpoint.get(&by_title).await?;
+            return offers(&reply.body, q.limit);
+        }
+        Ok(page)
     }
 }
 

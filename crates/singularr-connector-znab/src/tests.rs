@@ -19,7 +19,7 @@ fn queries_follow_advertised_ids_categories_and_limits() {
     let c=capabilities(br#"<caps><limits max="12"/><searching><search available="yes" supportedParams="q"/>
     <movie-search available="yes" supportedParams="imdbid,year"/><tv-search available="yes" supportedParams="tvdbid,season,ep"/></searching>
     <categories><category id="2000"/></categories></caps>"#).unwrap();
-    let params = c.params(&query(true)).unwrap();
+    let params = c.params(&query(true), true).unwrap();
     assert_eq!(
         params,
         vec![
@@ -29,14 +29,18 @@ fn queries_follow_advertised_ids_categories_and_limits() {
             ("year", "2020".into())
         ]
     );
-    let params = c.params(&query(false)).unwrap();
+    let params = c.params(&query(false), true).unwrap();
     assert!(params.contains(&("tvdbid", "35".into())) && params.contains(&("ep", "2".into())));
     let mut q = query(false);
     q.tvdb = None;
-    assert!(c.params(&q).is_none());
+    assert!(c.params(&q, true).is_none());
     let mut q = query(true);
     q.imdb = None;
-    assert!(c.params(&q).unwrap().contains(&("cat", "2000".into())));
+    assert!(
+        c.params(&q, true)
+            .unwrap()
+            .contains(&("cat", "2000".into()))
+    );
 }
 #[test]
 fn release_evidence_has_stable_identity_size_and_public_fields() {
@@ -64,4 +68,16 @@ fn reports_api_errors_and_distinguishes_empty_rss() {
             .offers
             .is_empty()
     );
+}
+
+#[test]
+fn title_retry_preserves_the_exact_episode() {
+    let c=capabilities(br#"<caps><searching><tv-search available="yes" supportedParams="tmdbid,q,season,ep"/></searching></caps>"#).unwrap();
+    let q = query(false);
+    let initial = c.params(&q, true).unwrap();
+    let retry = c.params(&q, false).unwrap();
+    assert!(initial.contains(&("tmdbid", "42".into())));
+    assert!(retry.contains(&("q", "North Road".into())));
+    assert!(retry.contains(&("season", "1".into())) && retry.contains(&("ep", "2".into())));
+    assert!(!retry.iter().any(|(k, _)| *k == "tmdbid"));
 }
