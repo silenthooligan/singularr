@@ -6,6 +6,8 @@ import io
 import json
 import os
 import re
+import sqlite3
+from contextlib import closing
 import threading
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from providers import ADAPTERS, parse, search_path
+from announces import Announcements
+from providers import ADAPTERS, RECENT, parse, search_path
 from accounts import AccountError, Accounts, confirmed_login, inherited, serve
 
 CAPACITY = threading.BoundedSemaphore(8)
@@ -72,15 +75,45 @@ def read_body(response):
     return raw
 
 
-def provider_read(route, path, cookie):
+def provider_request(route, path, cookie, validators=None):
     headers = {"User-Agent": "Singularr/Native-Indexer", "Accept": "*/*", "Accept-Encoding": "gzip, identity"}
+    headers.update(validators or {})
     if cookie:
         headers["Cookie"] = cookie
     url = route["origin"].rstrip("/") + "/" + path
     req = Request(url, headers=headers)
     opener = build_opener(ProxyHandler({}), SameOrigin())
-    with opener.open(req, timeout=7) as response:
+    return opener.open(req, timeout=7)
+
+
+def provider_read(route, path, cookie):
+    with provider_request(route,path,cookie) as response:
         return read_body(response)
+
+
+def recent_snapshot(route, source, folder):
+    key = (source, route["origin"], route["adapter"])
+    with closing(sqlite3.connect(Path(folder) / "snapshots.sqlite")) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS snapshots(source TEXT, origin TEXT, adapter TEXT, etag TEXT,
+            modified TEXT, document BLOB NOT NULL, PRIMARY KEY(source,origin,adapter))""")
+        old = db.execute("SELECT etag,modified,document FROM snapshots WHERE source=? AND origin=? AND adapter=?",key).fetchone()
+        headers = {}
+        if old:
+            for name, value in zip(("If-None-Match","If-Modified-Since"),old[:2]):
+                if value and len(value)<=512 and value.isascii() and not any(ord(c)<32 or ord(c)==127 for c in value):
+                    headers[name]=value
+        try:
+            with provider_request(route,RECENT[route["adapter"]],None,headers) as response:
+                result=parse(route["adapter"],read_body(response))
+                doc=feed(source,result,2000)
+                db.execute("INSERT OR REPLACE INTO snapshots VALUES(?,?,?,?,?,?)",
+                    (*key,response.headers.get("ETag"),response.headers.get("Last-Modified"),ET.tostring(doc,encoding="utf-8")))
+                db.commit()
+                return doc
+        except HTTPError as exc:
+            if exc.code==304 and old and headers:
+                return ET.fromstring(old[2])
+            raise
 
 
 def verify_account(route, cookie):
@@ -132,11 +165,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def answer(self, status, body=None):
+    def answer(self, status, body=None, retry=None):
         raw = ET.tostring(body, encoding="utf-8", xml_declaration=True) if body is not None else b""
         self.send_response(status)
         self.send_header("Content-Type", "application/xml")
         self.send_header("Cache-Control", "no-store")
+        if retry and len(retry)<90 and retry.isascii() and not any(ord(c)<32 for c in retry):
+            self.send_header("Retry-After", retry)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -149,6 +184,35 @@ class Handler(BaseHTTPRequestHandler):
         route = self.server.routes[match[1]]
         try:
             args = parse_qs(target.query, strict_parsing=True, max_num_fields=8, keep_blank_values=True)
+            if args.get("t")==["announcements"] and route["adapter"]=="nyaasi" and hasattr(self.server,"announcements"):
+                if set(args)-{"t","since","limit"} or any(len(v)!=1 for v in args.values()):
+                    return self.answer(400)
+                since, limit = int(args.get("since", ["0"])[0]), int(args.get("limit", ["50"])[0])
+                if not 0 <= since < 2**63 or not 1 <= limit <= 200:
+                    return self.answer(400)
+                rows, cursor, epoch, state, gap = self.server.announcements.page(since, limit)
+                doc = feed(match[1],rows,limit)
+                ET.SubElement(doc.find("channel"), "delivery", cursor=str(cursor), epoch=epoch, state=state, gap=str(int(gap)))
+                return self.answer(200,doc)
+            if args.get("t")==["search"] and route["adapter"] in RECENT:
+                if set(args)-{"t","offset","limit"} or any(len(v)!=1 for v in args.values()):
+                    return self.answer(400)
+                offset, limit = int(args.get("offset",["0"])[0]), int(args.get("limit",["50"])[0])
+                if offset < 0 or not 1 <= limit <= 200:
+                    return self.answer(400)
+                if not vpn_ready(): return self.answer(503)
+                if offset: return self.answer(200,feed(match[1],[],limit))
+                if not CAPACITY.acquire(blocking=False): return self.answer(429)
+                try:
+                    if getattr(self.server, "snapshot_folder", None):
+                        return self.answer(200,recent_snapshot(route,match[1],self.server.snapshot_folder))
+                    result=parse(route["adapter"],provider_read(route,RECENT[route["adapter"]],None))
+                    return self.answer(200,feed(match[1],result,2000))
+                except HTTPError as exc:
+                    return self.answer(exc.code if exc.code in (401,403,429) else 502,retry=exc.headers.get("Retry-After") if exc.headers else None)
+                except (OSError,ValueError,ET.ParseError):
+                    return self.answer(502)
+                finally: CAPACITY.release()
             if set(args) - {"t", "q", "limit", "season", "ep"} or any(len(v) != 1 for v in args.values()):
                 return self.answer(400)
             mode = args["t"][0]
@@ -180,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         except AccountError as exc:
             self.answer(exc.status)
         except HTTPError as exc:
-            self.answer(exc.code if exc.code in (401, 403, 429) else 502)
+            self.answer(exc.code if exc.code in (401, 403, 429) else 502,retry=exc.headers.get("Retry-After") if exc.headers else None)
         except (TimeoutError, URLError, OSError, EOFError, ValueError, TypeError, KeyError, ET.ParseError, http.client.HTTPException):
             self.answer(502)
         finally:
@@ -193,5 +257,8 @@ if __name__ == "__main__":
     server.routes = routes
     if path := os.environ.get("PROVIDER_ACCOUNT_SOCKET"):
         server.accounts = Accounts(os.environ.get("PROVIDER_ACCOUNT_STATE", "/var/lib/provider-feeds"), routes)
+        server.snapshot_folder = os.environ.get("PROVIDER_ACCOUNT_STATE", "/var/lib/provider-feeds")
         serve(path, server.accounts, verify_account)
+        if any(route["adapter"] == "nyaasi" for route in routes.values()):
+            server.announcements = Announcements(os.environ.get("PROVIDER_ACCOUNT_STATE", "/var/lib/provider-feeds"), vpn_ready)
     server.serve_forever()

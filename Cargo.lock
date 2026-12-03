@@ -2407,7 +2407,9 @@ dependencies = [
 name = "singularr-connector-znab"
 version = "0.3.0-dev.1"
 dependencies = [
+ "hex",
  "roxmltree",
+ "sha2",
  "singularr-sdk",
  "tokio",
 ]

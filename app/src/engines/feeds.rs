@@ -234,7 +234,7 @@ type Cached = HashMap<String, (i64, Arc<dyn IndexerSource>)>;
 #[derive(Default)]
 pub struct Sources(Mutex<Cached>);
 impl Sources {
-    pub fn get(&self, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
+    pub fn get(&self, pool: &PgPool, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
         let mut cache = self
             .0
             .lock()
@@ -263,8 +263,18 @@ impl Sources {
             id,
             r.name.clone(),
             r.protocol == "torznab",
-            transport.feed_endpoint(url.to_string(), r.key(c)?),
+            Arc::new(crate::acquire::inbox::Budgeted {
+                pool: pool.clone(),
+                source: r.id.clone(),
+                endpoint: transport.feed_endpoint(url.to_string(), r.key(c)?),
+            }),
         ));
+        let source: Arc<dyn IndexerSource> = Arc::new(crate::acquire::inbox::Remember {
+            pool: pool.clone(),
+            id: r.id.clone(),
+            revision: r.revision,
+            inner: source,
+        });
         cache.insert(r.id.clone(), (r.revision, source.clone()));
         Ok(source)
     }
@@ -284,7 +294,7 @@ impl Sources {
         let mut sources = Vec::new();
         let mut errors = Vec::new();
         for r in rows.into_iter().filter(|r| r.enabled) {
-            match self.get(c, &r) {
+            match self.get(pool, c, &r) {
                 Ok(s) => sources.push(s),
                 Err(_) => errors.push((format!("feed-{}", r.id), r.name)),
             }

@@ -47,8 +47,13 @@ pub struct IndexerQuery {
 }
 
 /// Public candidate evidence. Download addresses and tracker credentials stay with the connector.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexerOffer {
+    /// Opaque, source-scoped identity. Never store a download URL as evidence.
+    pub item_key: String,
+    pub published: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributes: std::collections::BTreeMap<String, String>,
     pub name: String,
     pub size: Option<u64>,
     pub tmdb: Option<i64>,
@@ -61,6 +66,16 @@ pub struct IndexerOffer {
 pub struct IndexerPage {
     pub offers: Vec<IndexerOffer>,
     pub omitted: usize,
+    pub delivery: Option<Delivery>,
+    pub has_more: Option<bool>,
+    pub malformed: usize,
+}
+#[derive(Debug)]
+pub struct Delivery {
+    pub cursor: i64,
+    pub epoch: String,
+    pub state: String,
+    pub gap: bool,
 }
 
 #[async_trait]
@@ -68,6 +83,21 @@ pub trait IndexerSource: Send + Sync {
     fn id(&self) -> &str;
     fn name(&self) -> &str {
         self.id()
+    }
+    /// One provider page, in its advertised delivery order.
+    async fn recent(&self, _offset: usize, _limit: usize) -> Result<IndexerPage, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.name().into(),
+            what: "recent releases",
+            message: "Recent feed unavailable".into(),
+        })
+    }
+    async fn announcements(&self, _since: i64, _limit: usize) -> Result<IndexerPage, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.name().into(),
+            what: "announcements",
+            message: "No push adapter".into(),
+        })
     }
     async fn inventory(&self) -> Result<IndexerInventory, EngineError>;
     async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError>;

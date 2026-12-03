@@ -1,5 +1,6 @@
 //! Read a configured Torznab or Newznab feed directly. Only discovery and search calls are admitted.
 use roxmltree::{Document, Node, ParsingOptions};
+use sha2::{Digest, Sha256};
 use singularr_sdk::{
     async_trait,
     http::{Calls, QueryEndpoint},
@@ -16,12 +17,14 @@ use tokio::sync::Mutex;
 pub fn calls(path: &str) -> Calls {
     Calls::default()
         .get_only(path, "t", &["caps"], &["apikey"])
+        .get_only(path, "t", &["announcements"], &["since", "limit"])
         .get_only(
             path,
             "t",
             &["search", "movie", "tvsearch"],
             &[
-                "apikey", "q", "cat", "limit", "season", "ep", "imdbid", "tvdbid", "tmdbid", "year",
+                "apikey", "q", "cat", "limit", "offset", "season", "ep", "imdbid", "tvdbid",
+                "tmdbid", "year",
             ],
         )
 }
@@ -210,12 +213,14 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
         let Some(name) =
             field("title").filter(|s| s.len() <= 1000 && !s.chars().any(char::is_control))
         else {
+            page.malformed += 1;
             continue;
         };
         let Some(identity) = field("guid")
             .or_else(|| field("link"))
             .or_else(|| child(item, "enclosure").and_then(|n| n.attribute("url")))
         else {
+            page.malformed += 1;
             continue;
         };
         if !seen.insert(identity) {
@@ -244,7 +249,35 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
                     vec![]
                 }
             });
+        let attributes = [
+            "seeders",
+            "peers",
+            "grabs",
+            "minimumratio",
+            "minimumseedtime",
+            "downloadvolumefactor",
+            "uploadvolumefactor",
+            "category",
+            "releasegroup",
+            "language",
+            "indexerflags",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            let v = attr(key)?.trim();
+            (!v.is_empty()
+                && v.len() <= 160
+                && !v.chars().any(char::is_control)
+                && !v.contains("://"))
+            .then(|| (key.to_owned(), v.to_owned()))
+        })
+        .collect();
         page.offers.push(IndexerOffer {
+            attributes,
+            item_key: hex::encode(Sha256::digest(identity.as_bytes())),
+            published: field("pubDate")
+                .filter(|s| s.len() <= 80)
+                .map(str::to_owned),
             name: name.into(),
             tmdb: number("tmdbid"),
             tvdb: number("tvdbid"),
@@ -252,6 +285,18 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
             size,
             flags,
         });
+    }
+    if let Some(response) = child(channel, "response")
+        && let (Some(offset), Some(total)) = (
+            response
+                .attribute("offset")
+                .and_then(|v| v.parse::<usize>().ok()),
+            response
+                .attribute("total")
+                .and_then(|v| v.parse::<usize>().ok()),
+        )
+    {
+        page.has_more = Some(offset.saturating_add(seen.len()) < total)
     }
     Ok(page)
 }
@@ -294,6 +339,52 @@ impl IndexerSource for Feed {
     fn name(&self) -> &str {
         &self.name
     }
+    async fn recent(&self, offset: usize, limit: usize) -> Result<IndexerPage, EngineError> {
+        let params = [
+            ("t", "search".to_string()),
+            ("offset", offset.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        let reply = self.endpoint.get(&params).await?;
+        offers(&reply.body, 2000)
+    }
+    async fn announcements(&self, since: i64, limit: usize) -> Result<IndexerPage, EngineError> {
+        let reply = self
+            .endpoint
+            .get(&[
+                ("t", "announcements".into()),
+                ("since", since.to_string()),
+                ("limit", limit.to_string()),
+            ])
+            .await?;
+        let mut page = offers(&reply.body, 200)?;
+        let xml = std::str::from_utf8(&reply.body).map_err(|_| invalid("announcement response"))?;
+        let doc = Document::parse(xml).map_err(|_| invalid("announcement response"))?;
+        let d = doc
+            .descendants()
+            .find(|n| n.has_tag_name("delivery"))
+            .ok_or_else(|| invalid("announcement cursor"))?;
+        let cursor = d
+            .attribute("cursor")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| invalid("announcement cursor"))?;
+        let epoch = d
+            .attribute("epoch")
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| invalid("announcement epoch"))?;
+        let state = d
+            .attribute("state")
+            .filter(|s| matches!(*s, "Listening" | "Connecting" | "Disconnected"))
+            .ok_or_else(|| invalid("announcement state"))?;
+        page.delivery = Some(singularr_sdk::indexers::Delivery {
+            cursor,
+            epoch: epoch.into(),
+            state: state.into(),
+            gap: d.attribute("gap") == Some("1"),
+        });
+        Ok(page)
+    }
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
         let c = self.capabilities().await?;
         Ok(IndexerInventory {
@@ -321,7 +412,7 @@ impl IndexerSource for Feed {
             .params(q, true)
             .ok_or_else(|| invalid("search parameters for this title"))?;
         let reply = self.endpoint.get(&params).await?;
-        let page = offers(&reply.body, q.limit)?;
+        let page = offers(&reply.body, 2000)?;
         // Providers may advertise an ID selector without linking all releases to that ID.
         // A successful empty ID query gets one title lookup within the same source deadline.
         if page.offers.is_empty()
@@ -329,7 +420,7 @@ impl IndexerSource for Feed {
             && let Some(by_title) = caps.params(q, false)
         {
             let reply = self.endpoint.get(&by_title).await?;
-            return offers(&reply.body, q.limit);
+            return offers(&reply.body, 2000);
         }
         Ok(page)
     }

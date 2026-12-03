@@ -1,6 +1,8 @@
 """An isolated protocol fixture. It serves only capabilities and typed movie/episode searches."""
 import json
 import os
+import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 from xml.sax.saxutils import escape
@@ -19,6 +21,12 @@ class DirectFeed(BaseHTTPRequestHandler):
         elif query == "caps":
             body = ('<caps><limits max="25"/><searching><movie-search available="yes" supportedParams="tmdbid"/>'
                     '<tv-search available="yes" supportedParams="tmdbid,q,season,ep"/></searching></caps>')
+        elif query == "search" and "offset" in params:
+            # A newest-only endpoint with one corrected release and an out-of-order arrival.
+            phase = Path("/tmp/singularr-feed-next").exists()
+            entries = [(1, "Revised" if phase else "Original"), (4, "Late"), (2, "Older")] if phase else [(1, "Original"), (2, "Older")]
+            items = "".join(f"<item><guid>private-fixture-{key}</guid><title>Inbox.{name}.2020.1080p.WEB-DL</title></item>" for key, name in entries)
+            body = f'<rss><channel><response offset="0" total="{len(entries)}"/>{items}</channel></rss>'
         elif address.path == "/torrent/api" and query == "tvsearch" and params.get("tmdbid"):
             # This source advertises TV identifiers but has only title-indexed episode releases.
             body = "<rss><channel/></rss>"
@@ -32,7 +40,7 @@ class DirectFeed(BaseHTTPRequestHandler):
                 return
             name = "North.Road.2020" if movie else "Northern.Road.S%02dE%02d" % (int(params["season"][0]), int(params["ep"][0]))
             ns = "torznab" if address.path.startswith("/torrent") else "newznab"
-            item = (f'<item><title>{escape(name)}.1080p.WEB-DL</title><guid>fixture-private-guid</guid>'
+            item = (f'<item><title>{escape(name)}.1080p.WEB-DL</title><guid>fixture-private-guid-{name}</guid>'
                     f'<{ns}:attr name="tmdbid" value="{id_value}"/><enclosure url="https://example.org/private-download" length="4194304"/></item>')
             body = f'<rss xmlns:{ns}="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>{item}{item}</channel></rss>'
         else:
@@ -78,22 +86,62 @@ def exercise(api):
         params={"library":library["id"],"revision":library["revision"]}
         if kind=="show": params.update(season=1,episode=2)
         url=f"/titles/{kind}-{tmdb}/native-releases?"+urlencode(params)
-        code,result=api(url)
+        code,result=api(url+"&source=direct")
         assert code==200,(code,result)
         assert "private-guid" not in json.dumps(result) and "private-download" not in json.dumps(result)
         sources,offers=result["results"]["sources"],result["results"]["offers"]
         assert {s["name"] for s in sources if s["status"]=="Answered"}=={"Renamed source","Torrents"},sources
         assert len(offers)==2 and all(o["score"] is not None for o in offers), offers
         assert api(url+"&source=prowlarr")[1]["results"]["sources"]==[]
+        code,replay=api(url)
+        assert code==200 and len(replay["results"]["offers"])==len(offers)
+        assert sorted(o["score"] for o in replay["results"]["offers"])==sorted(o["score"] for o in offers)
+        code,change_feed=api("/release-inbox/changes?after=0")
+        assert code==200 and change_feed["next"]>0
+        assert "private-guid" not in json.dumps(change_feed) and "private-download" not in json.dumps(change_feed)
+        assert api("/release-inbox/changes?after="+str(change_feed["next"]))[1]["changes"]==[]
         if kind=="show":
             assert api(route,"PUT",{**template,"revision":2,"apiKey":"refused"})[0]==200
-            sources=api(url)[1]["results"]["sources"]
+            sources=api(url+"&source=direct")[1]["results"]["sources"]
             assert sorted(s["status"] for s in sources)==["Access refused","Answered"],sources
         assert api("/libraries/"+library["id"]+"?revision=1","DELETE")[0] in (200,204)
+    verify_collection(api, torrent["id"])
     assert api(route+"?revision=1","DELETE")[0]==409
     for feed,rev in ((usenet,3),(torrent,1),(public,1)):
         assert api("/indexers/"+feed["id"]+"?revision="+str(rev),"DELETE")[0]==204
     assert api("/indexers")== (200,[])
+
+
+def verify_collection(api, source):
+    settings = "/release-inbox/sources"
+    cursor = api("/release-inbox/changes?after=0")[1]["next"]
+    body = {"mode": "recent", "account": "fixture-budget", "dailyLimit": 60,
+            "manualReserve": 12, "intervalMinutes": 30}
+    flag = Path("/tmp/singularr-feed-next")
+    flag.unlink(missing_ok=True)
+    try:
+        for step, expected in enumerate(("Initial snapshot", "Overlap observed")):
+            if step:
+                flag.touch()
+            assert api(settings+"/"+source, "PUT", {**body, "revision": step})[0] == 204
+            deadline = time.monotonic()+150
+            while True:
+                state = next(s for s in api(settings)[1] if s["id"] == source)
+                if state["coverage"] == expected:
+                    break
+                if time.monotonic() > deadline:
+                    raise AssertionError((expected, state["coverage"], state["used"]))
+                time.sleep(1)
+            replay = api("/release-inbox/changes?after="+str(cursor))[1]
+            names = [event["release"]["name"] for event in replay["changes"] if event["source"] == source]
+            expected_names = ["Revised","Late"] if step else ["Original","Older"]
+            assert names == [f"Inbox.{name}.2020.1080p.WEB-DL" for name in expected_names], names
+            assert api("/release-inbox/changes?after="+str(cursor))[1] == replay
+            assert state["used"] == step+1, state
+            assert any("Inbox." in r["name"] for r in api("/release-inbox?q=Inbox")[1]["releases"])
+            cursor = replay["next"]
+    finally:
+        flag.unlink(missing_ok=True)
 
 
 if __name__=="__main__":

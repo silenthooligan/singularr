@@ -52,6 +52,57 @@ impl Meili {
         }
     }
 
+    fn releases(&self) -> String {
+        format!(
+            "{}releases",
+            self.index.strip_suffix("library").unwrap_or(&self.index)
+        )
+    }
+
+    pub(super) async fn release_batch(
+        &self,
+        docs: Vec<Value>,
+        removed: Vec<String>,
+    ) -> Result<(), SearchError> {
+        let path = format!("/indexes/{}/documents", self.releases());
+        if !docs.is_empty() {
+            let task = self
+                .call(
+                    Method::Post,
+                    &format!("{path}?primaryKey=id"),
+                    Some(Value::Array(docs)),
+                )
+                .await?;
+            self.wait(Self::task_uid(&task)?).await?;
+        }
+        if !removed.is_empty() {
+            let task = self
+                .call(
+                    Method::Post,
+                    &format!("{path}/delete-batch"),
+                    Some(json!(removed)),
+                )
+                .await?;
+            self.wait(Self::task_uid(&task)?).await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn release_ids(&self, q: &str) -> Result<Vec<String>, SearchError> {
+        let result = self
+            .call(
+                Method::Post,
+                &format!("/indexes/{}/search", self.releases()),
+                Some(json!({"q":q,"limit":100,"attributesToRetrieve":["id"]})),
+            )
+            .await?;
+        Ok(result["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["id"].as_str().map(str::to_owned))
+            .collect())
+    }
+
     pub fn index_name(&self) -> &str {
         &self.index
     }

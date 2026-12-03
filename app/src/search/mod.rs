@@ -132,6 +132,64 @@ mod service {
 
         /// The first media server's id: its albums and artists are `album-<key>`, any other
         /// server's `album-<server>_<key>` (`music::model::server_music_id`).
+        pub async fn index_releases(&self) -> AppResult<()> {
+            use sqlx::Row;
+            let Some(meili) = &self.meili else {
+                return Ok(());
+            };
+            // Periodically repair an independently restored or rebuilt search index from PostgreSQL.
+            let mut tx = self.pool.begin().await?;
+            let refresh=sqlx::query("INSERT INTO release_projection_check VALUES(true,now()) ON CONFLICT(id) DO UPDATE SET refreshed=now() WHERE release_projection_check.refreshed<now()-interval '24 hours' RETURNING id").fetch_optional(&mut *tx).await?.is_some();
+            if refresh {
+                sqlx::query("INSERT INTO release_projection(doc,source_id,item_key) SELECT source_id::text||'_'||item_key,source_id,item_key FROM release_observations ON CONFLICT(doc) DO NOTHING").execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            let rows=sqlx::query("SELECT q.doc,q.generation,o.evidence->>'name' AS title,n.name AS source FROM release_projection q LEFT JOIN native_indexers n ON n.id=q.source_id AND n.enabled LEFT JOIN release_observations o ON o.source_id=n.id AND o.item_key=q.item_key ORDER BY q.generation LIMIT 1000").fetch_all(&self.pool).await?;
+            let mut docs = Vec::new();
+            let mut removed = Vec::new();
+            let mut versions = Vec::new();
+            for r in rows {
+                let id: String = r.get("doc");
+                versions.push(r.get::<i64, _>("generation"));
+                if let Some(title) = r.get::<Option<String>, _>("title") {
+                    docs.push(serde_json::json!({"id":id,"title":title,"source":r.get::<String,_>("source")}));
+                } else {
+                    removed.push(id)
+                }
+            }
+            if !versions.is_empty() {
+                meili
+                    .release_batch(docs, removed)
+                    .await
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                sqlx::query("DELETE FROM release_projection WHERE generation=ANY($1)")
+                    .bind(versions)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            Ok(())
+        }
+
+        pub async fn browse_releases(&self, q: &str) -> AppResult<serde_json::Value> {
+            if q.chars().count() > 240 {
+                return Err(AppError::bad_request("Search up to 240 characters."));
+            }
+            if !q.is_empty()
+                && let Some(meili) = &self.meili
+                && !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM release_projection)")
+                    .fetch_one(&self.pool)
+                    .await?
+                && let Ok(ids) = meili.release_ids(q).await
+            {
+                let rows:Vec<serde_json::Value>=sqlx::query_scalar("SELECT jsonb_build_object('source',n.name,'name',o.evidence->>'name','seen',o.last_seen) FROM unnest($1::text[]) WITH ORDINALITY h(doc,pos) JOIN release_observations o ON o.source_id::text=split_part(h.doc,'_',1) AND o.item_key=split_part(h.doc,'_',2) JOIN native_indexers n ON n.id=o.source_id AND n.enabled ORDER BY h.pos").bind(ids).fetch_all(&self.pool).await?;
+                if !rows.is_empty() {
+                    return Ok(serde_json::json!({"provider":"meilisearch","releases":rows}));
+                }
+            }
+            let rows:Vec<serde_json::Value>=sqlx::query_scalar("SELECT jsonb_build_object('source',n.name,'name',o.evidence->>'name','seen',o.last_seen) FROM release_observations o JOIN native_indexers n ON n.id=o.source_id AND n.enabled WHERE $1='' OR strpos(lower(o.evidence->>'name'),lower($1))>0 ORDER BY o.last_seen DESC,o.item_key LIMIT 100").bind(q).fetch_all(&self.pool).await?;
+            Ok(serde_json::json!({"provider":"postgresql","releases":rows}))
+        }
+
         pub fn first_server(&self) -> Option<&str> {
             self.first_server.as_deref()
         }

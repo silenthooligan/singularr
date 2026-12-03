@@ -222,6 +222,19 @@ struct BoundQuery {
 #[async_trait]
 impl singularr_sdk::http::QueryEndpoint for BoundQuery {
     async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        self.query(params, false).await
+    }
+    async fn once(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        self.query(params, true).await
+    }
+}
+
+impl BoundQuery {
+    async fn query(
+        &self,
+        params: &[(&str, String)],
+        once: bool,
+    ) -> Result<OutResponse, OutboundError> {
         let mut url = self.endpoint.clone();
         for (index, (key, value)) in params.iter().enumerate() {
             url.push(if index == 0 { '?' } else { '&' });
@@ -235,6 +248,12 @@ impl singularr_sdk::http::QueryEndpoint for BoundQuery {
             url.push_str(&encode_component(key));
         }
         let request = OutRequest::get(&url);
+        if once && matches!(self.api_key, Some(BoundKey::Query(_))) {
+            return self
+                .outbound
+                .send_with_retries(request, 4 * 1024 * 1024, false)
+                .await;
+        }
         let reply = if let Some(BoundKey::Header(key)) = &self.api_key {
             self.outbound
                 .send_limited(request.header("X-Api-Key", key), 8 * 1024 * 1024)
@@ -665,6 +684,15 @@ impl Outbound {
         req: OutRequest,
         max_body: usize,
     ) -> Result<OutResponse, OutboundError> {
+        self.send_with_retries(req, max_body, true).await
+    }
+
+    async fn send_with_retries(
+        &self,
+        req: OutRequest,
+        max_body: usize,
+        retry_reads: bool,
+    ) -> Result<OutResponse, OutboundError> {
         let checked = self.admit(&req)?;
         let guard = self.guard(&checked.label);
         // A notification's post and a call of Singularr's own count toward no pause. Their
@@ -674,7 +702,8 @@ impl Outbound {
         let trial = if breaks { guard.admit()? } else { None };
         // A read is sent again after a failure. A trial, a long call, an act and a call of
         // Singularr's own go once.
-        let again = checked.class == Class::Read && req.timeout.is_none() && trial.is_none();
+        let again =
+            retry_reads && checked.class == Class::Read && req.timeout.is_none() && trial.is_none();
         let attempts = if again {
             u32::from(guard.profile.retry.attempts.max(1))
         } else {

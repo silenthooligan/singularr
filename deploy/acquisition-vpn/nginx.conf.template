@@ -24,7 +24,7 @@ http {
     # Accept one read command and the optional fields emitted by Native in any order.
     map $args $allowed_query {
         default 0;
-        "~^(?:(?:apikey|q|cat|limit|season|ep|imdbid|tvdbid|tmdbid|year)=[^&;]*&)*t=(?:caps|search|movie|tvsearch)(?:&(?:apikey|q|cat|limit|season|ep|imdbid|tvdbid|tmdbid|year)=[^&;]*)*$" 1;
+        "~^(?:(?:apikey|q|cat|limit|offset|season|ep|imdbid|tvdbid|tmdbid|year)=[^&;]*&)*t=(?:caps|search|movie|tvsearch)(?:&(?:apikey|q|cat|limit|offset|season|ep|imdbid|tvdbid|tmdbid|year)=[^&;]*)*$" 1;
     }
     server {
         listen 8787;

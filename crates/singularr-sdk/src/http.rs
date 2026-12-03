@@ -1689,6 +1689,10 @@ pub fn encode_component(s: &str) -> String {
 /// parameters. The host owns its origin, path, policies and transport and returns a 2xx reply.
 #[async_trait]
 pub trait QueryEndpoint: Send + Sync {
+    /// Observe a single physical response for a provider with a durable request budget.
+    async fn once(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        self.get(params).await
+    }
     async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError>;
 }
 

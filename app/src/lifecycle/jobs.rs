@@ -306,6 +306,36 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
         source: source(setting),
     };
     let mut out = Vec::new();
+    if sync.is_some() {
+        if config.search.meilisearch().is_some() {
+            out.push(Schedule {
+                key: "singularr:release-projection".into(),
+                kind: "acquire.project".into(),
+                integration: None,
+                queue: "index".into(),
+                every: Duration::from_secs(60),
+                floor: Duration::from_secs(60),
+                first: Duration::from_secs(20),
+                jitter: Duration::ZERO,
+                on_start: false,
+                lease: LEASE,
+                source: Source::Default,
+            });
+        }
+        out.push(Schedule {
+            key: "singularr:release-inbox".into(),
+            kind: "acquire.collect".into(),
+            integration: None,
+            queue: "default".into(),
+            every: Duration::from_secs(60),
+            floor: Duration::from_secs(60),
+            first: Duration::from_secs(15),
+            jitter: Duration::from_secs(3),
+            on_start: false,
+            lease: LEASE,
+            source: Source::Default,
+        });
+    }
     if !config.movie_folders.roots.is_empty() {
         // No scan comes sooner than a few minutes after a start: the titles of a fresh start are in
         // the catalog first.
@@ -673,6 +703,18 @@ pub async fn start_with(
         );
     if let Some(jobs) = &deps.sync {
         runtime = runtime
+            .handle(
+                "acquire.project",
+                Arc::new(crate::acquire::inbox::Projection(deps.search.clone())),
+            )
+            .handle(
+                "acquire.collect",
+                Arc::new(crate::acquire::inbox::Collector {
+                    pool: deps.pool.clone(),
+                    config: config.clone(),
+                    sources: Default::default(),
+                }),
+            )
             .handle(sync::TITLES, Arc::new(sync::TitlesJob(jobs.clone())))
             .handle(sync::QUEUE, Arc::new(sync::QueueJob(jobs.clone())))
             .handle(sync::HISTORY, Arc::new(sync::HistoryJob(jobs.clone())))
