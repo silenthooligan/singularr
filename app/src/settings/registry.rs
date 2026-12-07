@@ -238,7 +238,7 @@ pub static SECTIONS: &[Section] = &[
                     "general.managementPath",
                     "Management path",
                     Kind::Select(MANAGEMENT_PATHS),
-                    "Configured managers select the connected path",
+                    "A configured Radarr or Sonarr selects the Connected stack",
                 )
                 .by_default(Fallback::Text("native"))
                 .env(&["SINGULARR_MANAGEMENT_PATH"])

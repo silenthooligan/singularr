@@ -812,6 +812,422 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
     t.drop_db().await;
 }
 
+/// The Native path's setup walks a step for the download client and one for the indexers; the
+/// Connected path keeps the managers' step. Each new step is checkpointed like the others, is
+/// kept across a restart, and a step of either path can be left for one of the other.
+#[tokio::test]
+async fn native_setup_walks_the_download_client_and_indexer_steps() {
+    use serde_json::json;
+    let Some(t) = TestDb::new("setup_native_steps").await else {
+        return;
+    };
+    let app = routes::router(state_on(&t.pool, Journal::new(), &[], Recorded::new()));
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let route = "/api/v1/setup";
+    let change = |from: &str, step: &str| json!({"from":from,"step":step}).to_string();
+    for (from, step) in [
+        ("path", "server"),
+        ("server", "downloads"),
+        ("downloads", "indexers"),
+        ("indexers", "libraries"),
+        ("libraries", "indexers"),
+        ("indexers", "integrations"),
+        ("integrations", "downloads"),
+    ] {
+        let (status, _, got) = call(&app, "PATCH", route, &owner, Some(&change(from, step))).await;
+        assert_eq!((status, got), (StatusCode::OK, json!({ "step": step })));
+    }
+    // The same change sent twice is a replay; one from a step left behind is a conflict.
+    let replay = change("integrations", "downloads");
+    assert_eq!(
+        call(&app, "PATCH", route, &owner, Some(&replay)).await.0,
+        StatusCode::OK
+    );
+    let (status, _, got) = call(
+        &app,
+        "PATCH",
+        route,
+        &owner,
+        Some(&change("indexers", "libraries")),
+    )
+    .await;
+    assert_eq!(
+        (status, got),
+        (StatusCode::CONFLICT, json!({"step":"downloads"}))
+    );
+    db::migrate(&t.pool).await.unwrap();
+    let restarted = routes::router(state_on(&t.pool, Journal::new(), &[], Recorded::new()));
+    assert_eq!(
+        call(&restarted, "GET", route, &owner, None).await.2,
+        json!({"step":"downloads"})
+    );
+    assert_eq!(actors_of(&t.pool, "setup_step_changed").await.len(), 7);
+    t.drop_db().await;
+}
+
+/// The rollback of 0066 takes an installation left at a step of the Native path back to the
+/// step the earlier version has there, and the migration applies again after it.
+#[tokio::test]
+async fn the_native_setup_steps_roll_back_to_the_integrations_step() {
+    let Some(db) = TestDb::bare("setup_steps_rollback").await else {
+        return;
+    };
+    let p = &db.pool;
+    // By the type's name, at each run: a `'setup_step'::regtype` would be fixed in the statement
+    // a connection keeps, and the rollback makes the type again under another id.
+    let labels = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT e.enumlabel::text FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid
+             WHERE t.typname = 'setup_step' ORDER BY e.enumsortorder",
+        )
+        .fetch_all(p)
+    };
+    singularr::core::db::MIGRATOR.run_to(66, p).await.unwrap();
+    assert_eq!(
+        labels().await.unwrap(),
+        [
+            "path",
+            "server",
+            "downloads",
+            "indexers",
+            "integrations",
+            "libraries",
+            "people",
+            "review",
+            "complete"
+        ]
+    );
+    sqlx::query("UPDATE setup_state SET step='indexers', previous_step='downloads'")
+        .execute(p)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0066_setup_native_steps.sql"))
+        .execute(p)
+        .await
+        .unwrap();
+    let steps: (String, Option<String>) =
+        sqlx::query_as("SELECT step::text, previous_step::text FROM setup_state")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(
+        steps,
+        ("integrations".to_string(), Some("integrations".to_string()))
+    );
+    assert_eq!(
+        labels().await.unwrap(),
+        [
+            "path",
+            "server",
+            "integrations",
+            "libraries",
+            "people",
+            "review",
+            "complete"
+        ]
+    );
+    singularr::core::db::MIGRATOR.run_to(66, p).await.unwrap();
+    assert_eq!(labels().await.unwrap().len(), 9);
+    db.drop_db().await;
+}
+
+/// The integrations answer says whether the library placement worker is configured
+/// (`SINGULARR_PLACEMENT_SOCKET`): the one writer of library files, which the import of a
+/// Native library needs. Nothing is asked of the worker to say it.
+#[tokio::test]
+async fn the_integrations_answer_says_whether_the_placement_worker_is_configured() {
+    let Some(t) = TestDb::new("placement_fact").await else {
+        return;
+    };
+    for (extra, configured) in [
+        (vec![], false),
+        (
+            vec![(
+                "SINGULARR_PLACEMENT_SOCKET",
+                "/run/singularr-placement/worker.sock",
+            )],
+            true,
+        ),
+    ] {
+        let app = routes::router(state_on(&t.pool, Journal::new(), &extra, Recorded::new()));
+        let listed = get_ok(&app, "/api/v1/integrations").await;
+        assert_eq!(
+            listed["placementWorker"],
+            serde_json::json!(configured),
+            "{listed}"
+        );
+    }
+    t.drop_db().await;
+}
+
+/// The integrations answer says what the pages cannot know by themselves: that this version
+/// imports no completed download into a Native library (`nativeImport`), with or without the
+/// placement worker, and, per type, whether configuring one selects the Connected path
+/// (`selectsConnected`): Radarr and Sonarr do; Seerr and every other type do not.
+#[tokio::test]
+async fn the_integrations_answer_says_what_fills_import_and_which_types_select_the_connected_path()
+{
+    use serde_json::json;
+    let Some(t) = TestDb::new("stack_facts").await else {
+        return;
+    };
+    for extra in [
+        vec![],
+        vec![(
+            "SINGULARR_PLACEMENT_SOCKET",
+            "/run/singularr-placement/worker.sock",
+        )],
+    ] {
+        let app = routes::router(state_on(&t.pool, Journal::new(), &extra, Recorded::new()));
+        let listed = get_ok(&app, "/api/v1/integrations").await;
+        assert_eq!(listed["nativeImport"], json!(false), "{listed}");
+        let types = listed["types"].as_array().unwrap();
+        assert!(
+            types.iter().all(|t| t["selectsConnected"].is_boolean()),
+            "{types:?}"
+        );
+        let selecting: Vec<&str> = types
+            .iter()
+            .filter(|t| t["selectsConnected"] == json!(true))
+            .map(|t| t["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(selecting, ["radarr", "sonarr"]);
+    }
+    t.drop_db().await;
+}
+
+/// Seerr takes requests and gives publisher ratings; it selects no management path. A Native
+/// installation that configures it keeps every title only Native holds through its next Plex
+/// pass, stays Native, may pin the path to `native`, and keeps the path the owner's to change.
+#[tokio::test]
+async fn configuring_seerr_on_a_native_installation_keeps_the_path_and_every_title() {
+    use serde_json::json;
+    let Some(t) = TestDb::new("native_seerr").await else {
+        return;
+    };
+    const KEY: &str = "general.managementPath";
+    let recorded = Recorded::new();
+    let at = |path: &str| format!("{PLEX}{path}");
+    recorded.answer(Method::Get, &at("/"), 200, &fixture("plex_root.json"));
+    recorded.answer(
+        Method::Get,
+        &at("/library/sections"),
+        200,
+        &fixture("plex_library_sections.json"),
+    );
+    recorded.answer(
+        Method::Get,
+        &at("/library/sections/1/all?includeGuids=1&type=1"),
+        200,
+        &fixture("plex_section_movies.json"),
+    );
+    for key in ["2/all?includeGuids=1&type=2", "5/all?includeGuids=1&type=1"] {
+        recorded.answer(
+            Method::Get,
+            &at(&format!("/library/sections/{key}")),
+            200,
+            "{\"MediaContainer\": {\"size\": 0}}",
+        );
+    }
+    for (kind, file) in [
+        (8, "plex_music_artists.json"),
+        (9, "plex_music_albums.json"),
+        (10, "plex_music_tracks.json"),
+    ] {
+        recorded.answer(
+            Method::Get,
+            &at(&format!(
+                "/library/sections/6/all?includeGuids=1&type={kind}"
+            )),
+            200,
+            &fixture(file),
+        );
+    }
+    let server: Arc<dyn singularr::engines::MediaServer> = Arc::new(
+        singularr::engines::plex::Plex::new(
+            &singularr::core::config::MediaServerConfig {
+                id: "plex".to_string(),
+                kind: singularr::core::config::MediaServerKind::Plex,
+                url: Some(PLEX.to_string()),
+                secret: Some("plex-token".to_string()),
+                web_url: None,
+            },
+            outbound(recorded.clone()),
+        )
+        .unwrap(),
+    );
+    // One Plex pass, under the settings of a process started with this configuration.
+    let pass = |st: AppState| {
+        let server = server.clone();
+        async move {
+            let deps = SyncDeps {
+                config: st.config.sync.clone(),
+                settings: st.settings.clone(),
+                pool: st.pool.clone(),
+                journal: st.journal.clone(),
+                engines: st.engines.clone(),
+                assess: Arc::new(Assessor::new(
+                    Arc::new(ActivePolicy::builtin()),
+                    "test-build",
+                )),
+                policy_event: None,
+            };
+            singularr::lifecycle::server::server_pass(&deps, &server)
+                .await
+                .unwrap();
+        }
+    };
+    let held = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM titles),
+                    (SELECT count(*) FROM title_server WHERE native_holding),
+                    (SELECT count(*) FROM events WHERE kind = 'title_removed')",
+        )
+        .fetch_one(&t.pool)
+    };
+    let plex = [("PLEX_URL", PLEX), ("PLEX_TOKEN", "plex-token")];
+    let with_seerr = [
+        ("PLEX_URL", PLEX),
+        ("PLEX_TOKEN", "plex-token"),
+        ("SEERR_API_KEY", "test-key"),
+    ];
+
+    // Native without Seerr: the Plex pass makes the titles only Native holds.
+    let native = state_on(&t.pool, Journal::new(), &plex, recorded.clone());
+    assert_eq!(native.settings.text(KEY).as_deref(), Some("native"));
+    pass(native).await;
+    let before = held().await.unwrap();
+    assert!(before.0 > 0 && before.1 > 0 && before.2 == 0, "{before:?}");
+
+    // Seerr configured, as the next start reads it: its Plex pass keeps every title.
+    let requests = state_on(&t.pool, Journal::new(), &with_seerr, recorded.clone());
+    assert!(
+        requests
+            .config
+            .integration("seerr")
+            .is_some_and(|i| i.configured())
+    );
+    pass(requests.clone()).await;
+    assert_eq!(held().await.unwrap(), before);
+
+    // The path stays Native, the owner's to change, and a pin to Native starts.
+    assert_eq!(requests.config.management_path, "native");
+    let app = routes::router(requests.clone());
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, data) = call(&app, "GET", "/api/v1/settings", &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let view: singularr::settings::model::SettingsView = serde_json::from_value(data).unwrap();
+    let field = view
+        .sections
+        .iter()
+        .flat_map(|s| &s.groups)
+        .flat_map(|g| &g.fields)
+        .find(|f| f.key == KEY)
+        .unwrap();
+    assert_eq!(
+        (field.value.as_ref(), field.source.as_str(), field.editable),
+        (Some(&json!("native")), "default", true)
+    );
+    let listed = get_ok(&app, "/api/v1/integrations").await;
+    let managers = listed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "managers")
+        .unwrap();
+    assert_eq!(managers["native"], json!(true), "{listed}");
+    let pinned = Config::from(&BTreeMap::from([
+        ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+        ("SEERR_URL", SEERR),
+        ("SEERR_API_KEY", "test-key"),
+        ("SINGULARR_MANAGEMENT_PATH", "native"),
+    ]));
+    assert_eq!(pinned.map(|c| c.management_path).ok(), Some("native"));
+    t.drop_db().await;
+}
+
+/// An installation pinned to the Connected stack with `SINGULARR_MANAGEMENT_PATH=connected`, with
+/// Seerr and neither Radarr nor Sonarr (an earlier version took Seerr for a manager): it starts
+/// on the Connected stack, and its configuration check says that the path needs a manager.
+#[tokio::test]
+async fn a_connected_pin_with_seerr_alone_starts_and_says_the_path_needs_a_manager() {
+    use serde_json::json;
+    let Some(t) = TestDb::new("connected_seerr").await else {
+        return;
+    };
+    // Radarr and Sonarr are listed without their keys: configured, neither is.
+    let state = state_on(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("SEERR_API_KEY", "test-key"),
+            ("SINGULARR_MANAGEMENT_PATH", "connected"),
+        ],
+        Recorded::new(),
+    );
+    assert!(
+        state
+            .config
+            .integration("seerr")
+            .is_some_and(|i| i.configured())
+    );
+    assert_eq!(state.config.management_path, "connected");
+    let app = routes::router(state);
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, data) = call(&app, "GET", "/api/v1/settings", &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let view: singularr::settings::model::SettingsView = serde_json::from_value(data).unwrap();
+    let field = view
+        .sections
+        .iter()
+        .flat_map(|s| &s.groups)
+        .flat_map(|g| &g.fields)
+        .find(|f| f.key == "general.managementPath")
+        .unwrap();
+    assert_eq!(
+        (field.value.as_ref(), field.source.as_str(), field.editable),
+        (Some(&json!("connected")), "environment", false)
+    );
+    // The managers' roles are the Connected stack's, and nothing fills them.
+    let listed = get_ok(&app, "/api/v1/integrations").await;
+    let managers = listed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "managers")
+        .unwrap();
+    assert_eq!(managers["native"], json!(false), "{listed}");
+    let selecting: Vec<&str> = listed["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k["selectsConnected"] == json!(true))
+        .filter_map(|k| k["type"].as_str())
+        .collect();
+    assert!(
+        listed["integrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| selecting.contains(&i["type"].as_str().unwrap_or("")))
+            .all(|i| i["configured"] == json!(false)),
+        "{listed}"
+    );
+    // The configuration check, in Settings and in the doctor, says what the path lacks.
+    let system = get_ok(&app, "/api/v1/system").await;
+    let check = system["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "configuration")
+        .unwrap();
+    const NEED: &str = "SINGULARR_MANAGEMENT_PATH is connected, but neither Radarr nor Sonarr is \
+                        configured: the Connected stack needs one for the catalog, search and import";
+    assert_eq!(check["state"], json!("warn"), "{check}");
+    assert!(check["detail"].as_str().unwrap().contains(NEED), "{check}");
+    t.drop_db().await;
+}
+
 /// A database that took a higher migration before a lower one was written (0010 before 0009)
 /// takes the lower one at the next start.
 #[tokio::test]

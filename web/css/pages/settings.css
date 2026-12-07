@@ -62,6 +62,14 @@
   .st-role-nav [aria-current="page"] { background: var(--raised); font-weight: 650; }
   .st-role-nav small { opacity: .75; font-variant-numeric: tabular-nums; }
   .st-role-alert { color: var(--warn); font-weight: 700; }
+  .st-fill { gap: 3px; }
+  .st-fill small { white-space: normal; }
+  .st-role-main > h3, .st-addable h3 { margin: var(--s5) 0 var(--s2); font-size: 0.9375rem; font-weight: 650; }
+  .st-self { margin-block-end: var(--s4); }
+  /* What happens in a role Singularr does not fill: its status and its line, under the note. */
+  .st-role-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0 0 var(--s4); font-size: var(--fs-md); }
+  .st-addable { margin-block-start: var(--s5); }
+  .st-addable .st-catalog { margin-block-start: 0; gap: 2px 24px; }
   @media (min-width: 1100px) {
     .st-role-layout { grid-template-columns: minmax(145px, 180px) minmax(0, 1fr); }
     .st-role-nav { flex-direction: column; align-self: start; background: var(--panel); }
@@ -165,6 +173,7 @@
   .st-cat b { display: block; font-weight: 600; }
   .st-cat small { display: block; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.35; }
   .st-cat-n { color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; }
+  .st-cat-note { margin: -2px 0 6px 10px; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.35; }
   .mq-dialog .st-group--flush .st-row { padding-inline: 14px; }
 
   /* drawers */
@@ -233,13 +242,3 @@
 .st-indexers header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .st-indexers .mq-table td { white-space: normal; overflow-wrap: anywhere; }
 .st-indexers .mq-table small { display: block; color: var(--dim); font-size: .75rem; }
-
-.ix-nav {display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:1rem;border-bottom:1px solid var(--line);padding-bottom:.7rem}
-.ix-nav [aria-current=page] {color:var(--text);border-color:var(--accent);box-shadow:inset 0 -2px var(--accent)}
-.ix-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.8rem 1rem}
-.ix-group {min-width:0;border:1px solid var(--line);border-radius:.5rem;padding:.6rem .85rem .8rem}
-.ix-group legend {padding:0 .3rem;font-weight:600}
-.ix-group p,.ix-grid small {color:var(--text-2);font-size:.84rem}
-.ix-foot {margin-top:1rem;padding-inline:0}
-.ix-name {font-weight:600;text-align:start}
-[data-panels] [data-view][hidden] {display:none}

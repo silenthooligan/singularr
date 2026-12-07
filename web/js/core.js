@@ -447,6 +447,8 @@
     attention: ['Needs attention', 'bad'], stuck: ['Stuck', 'bad'], failed: ['Failed', 'bad'], declined: ['Declined', 'mute'],
     unassigned: ['Unassigned', 'warn'], grabbed: ['Grabbed', 'info'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
     ok: ['Healthy', 'ok'], warn: ['Degraded', 'warn'], down: ['Offline', 'bad'], continuing: ['Continuing', 'ok'], ended: ['Ended', 'mute'], upcoming: ['Upcoming', 'info'],
+    /* A role Singularr fills itself: a dot of its own, never the dot of something switched off. */
+    builtin: ['Built in', 'self'],
   };
   STATES.unreleased = ['Not released', 'mute'];
   if (MQ.face === 'portal') STATES.processing = ['In progress', 'info'];
@@ -1098,6 +1100,19 @@
   const herePage = () => (location.pathname.split('/').pop() || 'index').replace(/\.html$/, '') || 'index';
   const stored = k => { try { return localStorage.getItem(k); } catch { return null; } };
   const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+  /* The sidebar's Services line: the workspace's integrations that fail. No healthy dot where none is healthy, nor
+     where the page drawing the stack counts required roles needing attention (roles: MQ.stack.lacking, as Home
+     lists them). A stopgap until the workspace says it itself. */
+  function servicesLine(ws, roles = 0) {
+    const list = ws.integrations || [];
+    const bad = list.filter(i => i.state !== 'ok').length;
+    const words = bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
+      : roles ? `${MQ.plural(roles, 'role')} ${roles === 1 ? 'needs' : 'need'} attention`
+        : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
+    return html`<span class="mq-dot" data-tone="${bad || roles || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
+  }
+  /** Draws the Services line again once a page knows how many required roles need attention. */
+  MQ.servicesLine = (ws, roles) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, roles)); };
   function sidebar(ws, current) {
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
@@ -1109,13 +1124,12 @@
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${it.id}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
         ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${MQ.to(k.page || it.page, it.query, k.hash)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
     };
-    const bad = (ws.integrations || []).filter(i => i.state !== 'ok').length;
     const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
     return html`<aside class="mq-side" aria-label="Sections">
       <a class="mq-brand" href="${MQ.to('index')}">${MQ.mark('horizon')}<span>${ws.name || 'Singularr'}</span></a>
       <nav class="mq-nav">${navTree(ws).map(row)}</nav>
       <div class="mq-side-foot">
-        <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}"><span class="mq-dot" data-tone="${bad ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention` : `${MQ.plural((ws.integrations || []).length, 'integration')} healthy`}</span></a>
+        <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}">${servicesLine(ws)}</a>
         <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Requests'} portal</a>` : html`<span></span>`}
         <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-rail-toggle aria-label="Collapse sidebar" data-tip="Collapse sidebar">${icon('panel')}</button></div>
       </div></aside>`;
@@ -1288,7 +1302,8 @@
     }
     return 'down';
   }
-  MQ.setupSteps = ['path', 'server', 'integrations', 'libraries', 'people', 'review'];
+  /* Every step the server keeps: Native walks downloads and indexers, Connected walks integrations. */
+  MQ.setupSteps = ['path', 'server', 'downloads', 'indexers', 'integrations', 'libraries', 'people', 'review'];
   MQ.setupProgress = async () => {
     if (!MQ.live || MQ.caller?.kind !== 'owner') return null;
     try {

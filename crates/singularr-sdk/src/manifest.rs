@@ -76,17 +76,13 @@ impl Group {
     pub fn description(self) -> &'static str {
         match self {
             Group::Server => "Libraries, sessions and music",
-            Group::Playback => {
-                "Import earlier plays, devices and delivery details into Statistics."
-            }
-            Group::Managers => {
-                "Manage your movie and show libraries through their existing services."
-            }
-            Group::Downloads => "Follow transfers in your torrent or Usenet client.",
-            Group::Indexers => "Keep track of the services that supply your release searches.",
-            Group::Processing => "Track workers and processing flows for imported files.",
-            Group::Requests => "Bring requests from another service into the workspace.",
-            Group::Metadata => "Look up titles, artwork, ratings and episode order.",
+            Group::Playback => "Earlier plays, devices and delivery details",
+            Group::Managers => "Managers that search, grab and import for their own libraries",
+            Group::Downloads => "Torrent and Usenet clients",
+            Group::Indexers => "Indexer managers and the indexers they keep",
+            Group::Processing => "Workers that process files after import",
+            Group::Requests => "Requests made in another request service",
+            Group::Metadata => "Titles, artwork, ratings and episode order",
         }
     }
 }

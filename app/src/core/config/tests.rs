@@ -158,6 +158,13 @@ fn native_management_allows_plex_and_workers_and_rejects_manager_configuration()
     basic.insert("PROWLARR_URL", "http://indexers:9696");
     basic.insert("PROWLARR_API_KEY", "test-indexers");
     assert_eq!(Config::from(&basic).unwrap().management_path, "native");
+    // Seerr takes requests and gives ratings on either path: it selects none, pinned or not.
+    basic.insert("SEERR_URL", "http://requests:5055");
+    basic.insert("SEERR_API_KEY", "test-requests");
+    assert_eq!(Config::from(&basic).unwrap().management_path, "native");
+    let mut unpinned = basic.clone();
+    unpinned.remove("SINGULARR_MANAGEMENT_PATH");
+    assert_eq!(Config::from(&unpinned).unwrap().management_path, "native");
     basic.insert("MOVIES_API_KEY", "test-connector");
     let toml = "[[integration]]\nid='movies'\ntype='radarr'\nurl='http://movies:7878'";
     assert!(Config::with_instance(&basic, Some(("config.toml", toml))).is_err());

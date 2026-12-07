@@ -112,6 +112,7 @@ pub struct TypeField {
 
 /// A type of integration this version knows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct IntegrationKind {
     #[serde(rename = "type")]
     pub kind: String,
@@ -127,9 +128,18 @@ pub struct IntegrationKind {
     /// words.
     pub writes: Vec<String>,
     pub fields: Vec<TypeField>,
+    /// A configured integration of this type selects the Connected management path: a
+    /// manager (`IntegrationType::external_manager`).
+    pub selects_connected: bool,
 }
 
+/// Whether this version imports a completed download into a Native library itself. False
+/// until Native import lands: on the Native path a completed download stays in the download
+/// client.
+pub const NATIVE_IMPORT: bool = false;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct IntegrationPanels {
     /// Always false in this version: integrations are added in the environment or the instance
     /// file.
@@ -139,6 +149,14 @@ pub struct IntegrationPanels {
     pub groups: Vec<IntegrationGroup>,
     pub types: Vec<IntegrationKind>,
     pub integrations: Vec<IntegrationPanel>,
+    /// The library placement worker is configured (`SINGULARR_PLACEMENT_SOCKET`): the one
+    /// writer of library files, which the import of a Native library needs. Configured, not
+    /// asked: the doctor checks that it answers.
+    pub placement_worker: bool,
+    /// Singularr imports completed downloads into Native libraries itself: false in this
+    /// version, where a completed download stays in the download client. The pages say what
+    /// fills Import from it.
+    pub native_import: bool,
 }
 
 /// One check of an integration: a pass of one of its jobs, a test, or a change between up and
@@ -312,6 +330,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             available: true,
             reads: reads.iter().map(|r| r.to_string()).collect(),
             writes: Vec::new(),
+            selects_connected: false,
             fields: vec![type_field(
                 field,
                 secret,
@@ -373,6 +392,8 @@ fn kind_of(m: &Manifest) -> IntegrationKind {
         reads: m.reads.iter().map(|r| r.to_string()).collect(),
         writes: m.actions.iter().map(|a| a.label.to_string()).collect(),
         fields,
+        selects_connected: IntegrationType::parse(m.type_id)
+            .is_some_and(IntegrationType::external_manager),
     }
 }
 

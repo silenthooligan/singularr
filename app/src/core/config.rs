@@ -113,9 +113,11 @@ impl IntegrationType {
             .or_else(|| (t == "qbit").then_some(IntegrationType::Qbittorrent))
     }
 
-    /// Services that own management work outside the native workspace.
+    /// The managers: services that keep a library of their own and search, grab and import for
+    /// it. A configured one selects the Connected path. Seerr is not one: it takes requests and
+    /// gives ratings on either path.
     pub fn external_manager(self) -> bool {
-        matches!(self, Self::Radarr | Self::Sonarr | Self::Seerr)
+        matches!(self, Self::Radarr | Self::Sonarr)
     }
 
     /// The download client of this type, for a type that is one.
@@ -1379,6 +1381,15 @@ impl Config {
             None if manager.is_some() => "connected",
             None => "native",
         };
+        // A pin to the Connected stack starts without a manager (an earlier version took Seerr for
+        // one); the configuration check says what the path lacks.
+        if management_path == "connected" && manager.is_none() {
+            warnings.push(
+                "SINGULARR_MANAGEMENT_PATH is connected, but neither Radarr nor Sonarr is configured: \
+                 the Connected stack needs one for the catalog, search and import"
+                    .into(),
+            );
+        }
         for i in &integrations {
             if let Some(why) = i.missing() {
                 warnings.push(format!(

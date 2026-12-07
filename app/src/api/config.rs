@@ -233,7 +233,10 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
 /// latency, what their passes counted, what Singularr reads from each, and what it may do with
 /// each (`access`: `read`, or `act` for the `actions` the type has); the integration types
 /// this version knows and their groups, as data. A group Singularr fills itself says so
-/// (`native`): the managers' group while the management path is `native`.
+/// (`native`): the managers' group while the management path is `native`; a type whose
+/// configuration selects the Connected path says so (`selectsConnected`). Whether the library
+/// placement worker is configured (`placementWorker`), and whether Singularr imports completed
+/// downloads into Native libraries itself (`nativeImport`, false in this version).
 #[utoipa::path(get, path = "/api/v1/integrations", tag = "system",
     responses((status = 200, body = IntegrationPanels), (status = 401, body = ProblemDoc)))]
 async fn integrations(State(state): State<AppState>) -> ApiResult<IntegrationPanels> {
@@ -247,6 +250,8 @@ async fn integrations(State(state): State<AppState>) -> ApiResult<IntegrationPan
         groups: panels::groups_on(&management_path),
         types: panels::kinds(),
         integrations: integration_panels(&state).await?,
+        placement_worker: state.engines.placement_socket.is_some(),
+        native_import: panels::NATIVE_IMPORT,
     }))
 }
 

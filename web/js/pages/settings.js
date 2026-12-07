@@ -199,7 +199,7 @@
           return;
         }
         const plex = MQ.mediaServer(d.integrations);
-        if (!plex) { slot.innerHTML = String(MQ.callout('No media server', '', 'warn', html`<a class="mq-btn mq-btn--sm" href="#tab=integrations">Integrations</a>`)); return; }
+        if (!plex) { slot.innerHTML = String(MQ.callout('No media server', '', 'warn', html`<a class="mq-btn mq-btn--sm" href="#tab=integrations&role=server">Integrations</a>`)); return; }
         const libs = (await get('libraries.json'))?.libraries || ws.libraries || [];
         slot.innerHTML = String(html`<section class="mq-panel st-group"><header class="st-ghead"><div><h3>Media server</h3></div><a class="mq-btn mq-btn--sm" href="#tab=integrations&open=${encodeURIComponent(plex.id)}">${icon('plug', 'mq-icon--sm')}Connection</a></header>
           ${MQ.facts([
@@ -258,95 +258,171 @@
         const acting = all.filter(x => x.access === 'act').length;
         return !acting ? 'read' : acting === all.length ? 'act' : 'partial';
       };
-      const attention = i => i.state === 'warn' || i.state === 'down';
       const roleHref = id => '#tab=integrations' + (id ? '&role=' + encodeURIComponent(id) : '');
+      /* Access of a role or an integration in the glossary's words: Write access while every action acts, Partial
+         write access while some do, Read-only while none does. How many act is the tooltip's (accessCell). */
+      const actionsOf = list => list.flatMap(i => i.actions || []);
       function accessSummary(list) {
-        const actions = list.flatMap(i => i.actions || []);
+        const actions = actionsOf(list);
         const on = actions.filter(a => a.access === 'act').length;
-        return on ? `${on} of ${actions.length} actions on` : list.some(i => accessWord(i) === 'act') ? 'Write access' : 'Read only';
+        if (!actions.length) return list.some(i => accessWord(i) === 'act') ? 'Write access' : 'Read-only';
+        return !on ? 'Read-only' : on === actions.length ? 'Write access' : 'Partial write access';
       }
-      function latest(values) { return values.filter(Boolean).sort().at(-1); }
+      const accessCell = list => {
+        const actions = actionsOf(list);
+        if (!actions.length) return accessSummary(list);
+        return html`<span data-tip="${actions.filter(a => a.access === 'act').length} of ${MQ.plural(actions.length, 'action')} on">${accessSummary(list)}</span>`;
+      };
       function addressHost(i) {
         if (!i.address) return '';
         try { return new URL(i.address).host; } catch { return ''; }
       }
+      /* An integration type to add: its monogram, name, what it reads, and how many are added. */
+      function typeButton(d, t) {
+        const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
+        const full = t.max && count >= t.max;
+        const off = t.available === false || full;
+        return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
+      }
+      /* The types of integration a role takes, in the server's order. */
+      const typesOf = (d, r) => (d.types || []).filter(t => r.groups.includes(t.group) && (!r.types || r.types.includes(t.type)));
       PANELS.integrations = async slot => {
-        const [d, sources] = await Promise.all([integrationsData(), MQ.live ? MQ.send('GET','/indexers') : null]);
-        const feeds = Array.isArray(sources?.data) && sources.ok ? sources.data : [];
+        /* Live, the libraries are the server's or unknown: a sample's count is never shown as this installation's. */
+        const [d, sources, inventory] = await Promise.all([integrationsData(), MQ.live ? MQ.send('GET', '/indexers') : null, MQ.live ? MQ.api('/libraries') : MQ.maybe('libraries.json')]);
         if (!slot.isConnected) return;
-        const groups = d.groups.map(g => {
-          const services = d.integrations.filter(i => i.group === g.id || (g.id === 'other' && !d.groups.some(k => k.id === i.group)));
-          const worst = ['down', 'warn', 'ok'].find(s => services.some(i => i.state === s)) || (g.native ? 'native' : 'off');
-          return { ...g, services, feeds: g.id === 'indexers' ? feeds : [], worst, access: services.length ? accessSummary(services) : '', checked: latest(services.map(i => i.lastCheck)) };
-        });
-        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles">${[{ id: '', label: 'Overview' }, ...groups].map(g => html`<a href="${roleHref(g.id)}" data-role-nav="${g.id}"><span>${g.label}</span>${g.services ? html`<small>${g.services.length + g.feeds.length + Number(!!g.native)}</small>` : ''}${g.services?.some(attention) ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`)}</nav><section class="st-role-main" data-role-main></section></div>`);
+        /* The direct indexers; unknown (null) when the server does not list them. The demo has none. */
+        let feeds = !MQ.live ? [] : sources?.ok && Array.isArray(sources.data) ? sources.data : null;
+        const path = MQ.stack.pathOf(d);
+        const nativeLibraries = Array.isArray(inventory?.libraries) ? inventory.libraries.filter(l => l.management === 'native').length : null;
+        let roles = [];
+        /* The sidebar's Services line counts the required roles that need attention, as Home does. */
+        const build = () => {
+          roles = MQ.stack.build({ path, integrations: d.integrations, types: d.types, feeds, placementWorker: d.placementWorker, nativeImport: d.nativeImport, portal: ws.portal });
+          MQ.servicesLine?.(ws, MQ.stack.lacking(roles).length);
+        };
+        build();
+        /* A role's count; none where what fills it could not be read. */
+        const navItem = r => html`<a href="${roleHref(r.id)}" data-role-nav="${r.id}"><span>${r.label}</span><small>${r.state === 'unknown' ? '' : r.count}</small>${r.attention ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`;
+        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles"><a href="${roleHref('')}" data-role-nav=""><span>Overview</span></a>${roles.map(navItem)}</nav><section class="st-role-main" data-role-main></section></div>`);
         let shown = null;
         const section = $('[data-role-main]', slot);
-        const syncJobs = async g => {
+        const syncJobs = async id => {
           const jobs = (await get('jobs.json'))?.jobs || [];
-          if (!slot.isConnected || shown !== g.id) return;
+          if (!slot.isConnected || shown !== id) return;
           $$('[data-next-sync]', section).forEach(cell => {
             const next = jobs.filter(j => j.integration === cell.dataset.nextSync && j.nextRun).map(j => j.nextRun).sort()[0];
             cell.textContent = next ? `Next ${fmt.time(next)}` : '';
             if (next) cell.title = fmt.datetime(next);
           });
         };
+        /* Who fills a role: Singularr where it is built in, each service with its state (MQ.stack.stateOf, as Home
+           shows it), the direct indexers; under them the line of what the role does here. None only where the role is
+           known to be empty. */
+        const fillCell = r => html`<div class="mq-cell-two st-fill"><span class="st-role-services">${r.builtIn ? MQ.stateDot('builtin', 'Singularr') : ''}${r.feeds.length ? html`<span>${MQ.plural(r.feeds.length, 'direct indexer')}</span>` : ''}${r.services.map(i => MQ.stateDot(MQ.stack.stateOf(r, i), i.name))}${!r.builtIn && !r.services.length && !r.feeds.length && r.state !== 'unknown' ? html`<span class="faint">${r.state === 'managed' ? 'Managers' : 'None'}</span>` : ''}</span>${r.line ? html`<small>${r.line}</small>` : ''}</div>`;
+        const fillWords = r => [r.builtIn ? 'Singularr' : '', r.feeds.length ? MQ.plural(r.feeds.length, 'direct indexer') : '', ...r.services.map(i => i.name)].filter(Boolean).join(', ');
+        /* What Singularr does in a built-in role, with the facts behind it. */
+        const selfFacts = r => {
+          const server = MQ.mediaServer(d.integrations.filter(i => i.configured !== false));
+          const enabled = (feeds || []).filter(f => f.enabled !== false).length;
+          const pairs = {
+            catalog: [['Native libraries', nativeLibraries == null ? '' : html`<a class="mq-link" href="#tab=libraries">${MQ.plural(nativeLibraries, 'library', 'libraries')}</a>`]],
+            search: [['Direct indexers', feeds ? html`<a class="mq-link" href="${roleHref('indexers')}">${fmt.num(enabled)} enabled</a>` : ''], ['Indexer managers', r.services.length ? '' : MQ.stack.listWords(d.integrations.filter(i => i.group === 'indexers' && i.configured !== false).map(i => i.name))]],
+            import: [['Placement worker', d.placementWorker ? 'Configured' : 'Not configured'], ['Native libraries', nativeLibraries == null ? '' : fmt.num(nativeLibraries)]],
+            requests: [['Portal', ws.portal?.url ? html`<a class="mq-link" href="${ws.portal.url}">${addressHost({ address: ws.portal.url }) || ws.portal.url}</a>` : html`<a class="mq-link" href="#tab=portal">Not set</a>`]],
+            playback: [['Media server', server ? server.name : 'Not configured'], ['Plays', html`<a class="mq-link" href="${MQ.to('stats')}">Statistics</a>`]],
+          }[r.id] || [];
+          return pairs.length ? MQ.facts(pairs, 'mq-facts--wide') : '';
+        };
+        const selfBlock = r => html`<section class="mq-panel st-group st-self" aria-label="Singularr"><header class="st-ghead"><div><h3>Singularr</h3>${r.line ? html`<p>${r.line}</p>` : ''}</div><span class="st-ghead-lock">Built in</span></header>${selfFacts(r)}</section>`;
+        /* The integrations a role takes, with what adding one changes: optional where Singularr fills the role or
+           where it is not required. */
+        const addBlock = r => {
+          const kinds = typesOf(d, r);
+          if (!r.adds || !kinds.length) return '';
+          const optional = r.builtIn || !r.required || r.id === 'indexers';
+          /* The server says per type whether configuring one selects the Connected stack. */
+          const switches = path === 'native' && kinds.some(t => t.selectsConnected);
+          return html`<section class="st-addable" aria-labelledby="st-addable-h"><h3 id="st-addable-h">${optional ? 'Optional integrations' : 'Available integrations'}</h3><p class="mq-section-note">${r.adds}${switches ? html`<br>Selects the Connected stack` : ''}</p><div class="st-catalog">${kinds.map(t => typeButton(d, t))}</div></section>`;
+        };
+        const repaintNav = () => {
+          const nav = $('.st-role-nav', slot);
+          for (const r of roles) {
+            const a = $(`[data-role-nav="${r.id}"]`, nav);
+            if (a) a.outerHTML = String(navItem(r));
+          }
+          $$('[data-role-nav]', slot).forEach(a => { if (a.dataset.roleNav === shown) a.setAttribute('aria-current', 'page'); });
+        };
         renderRole = (refresh = false) => {
-          const g = groups.find(g => g.id === MQ.hash.get('role'));
-          const id = g?.id || '';
+          const r = roles.find(x => x.id === MQ.stack.role(MQ.hash.get('role'))?.id);
+          const id = r?.id || '';
           if (id === shown && !refresh) return;
           shown = id;
           const body = slot.closest('.st-body');
           if (body) $$(':scope > [data-group]', body).forEach(el => {
-            el.hidden = !!g && !dirty() && !(g.id === 'metadata' && el.dataset.group === 'metadata');
+            el.hidden = !!r && !dirty() && !(r.id === 'metadata' && el.dataset.group === 'metadata');
           });
-          const add = slot.closest('.st-body')?.querySelector('[data-add-integration]');
-          if (add) add.dataset.addIntegration = id;
+          /* Adding is the page's one primary action, but not where Singularr fills the role, nor where every type
+             that would fill it selects the Connected stack (Import on Native). */
+          const add = body?.querySelector('[data-add-integration]');
+          if (add) { add.dataset.addIntegration = id; add.classList.toggle('mq-btn--primary', !r?.builtIn && !r?.leavesNative); }
           $$('[data-role-nav]', slot).forEach(a => {
             if (a.dataset.roleNav === id) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
           });
-          section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${g?.label || 'Overview'}</h2></div>${g?.description ? html`<p class="mq-section-note">${g.description}</p>` : ''}<div data-result aria-live="polite"></div><div data-role-table></div>`);
+          /* A role Singularr does not fill says here what happens in it (its status and line), as its row does. */
+          const lineOf = x => (!x.builtIn && x.line ? html`<p class="st-role-line">${MQ.stack.status(x)}<span>${x.line}</span></p>` : '');
+          section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${r?.label || 'Overview'}</h2>${r?.required ? html`<span class="mq-badge mq-badge--line">Required</span>` : ''}</div>
+            <p class="mq-section-note">${r ? r.note : `Management path: ${path === 'native' ? 'Singularr Native' : 'Connected stack'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
+            ${r?.builtIn ? selfBlock(r) : ''}<div data-role-table></div>${r ? addBlock(r) : ''}`);
           const host = $('[data-role-table]', section);
-          if (!g) {
-            MQ.table(host, { id: 'integration-roles', rows: groups, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
-              searchPlaceholder: 'Filter roles or services', search: r => [r.label, ...r.services.map(i => i.name), ...r.feeds.map(i => i.name), r.native ? 'Singularr' : ''].join(' '),
-              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: r => r.services.some(attention) }, { id: 'read', label: 'Read only', filter: r => r.access === 'Read only' }, { id: 'off', label: 'Off', filter: r => r.worst === 'off' && !r.feeds.some(i => i.enabled) }],
+          if (!r) {
+            MQ.table(host, { id: 'integration-roles', rows: roles, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
+              searchPlaceholder: 'Filter roles or services', search: x => [x.label, x.line, fillWords(x)].join(' '),
+              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: x => x.attention }, { id: 'builtin', label: 'Built in', filter: x => x.builtIn },
+                { id: 'read', label: 'Read-only', filter: x => x.working.length && accessSummary(x.working) === 'Read-only' }, { id: 'off', label: 'Off', filter: x => x.state === 'off' }],
               columns: [
-                { key: 'label', label: 'Role', always: true, render: r => html`<a class="mq-link" href="${roleHref(r.id)}">${r.label}</a>` },
-                { key: 'services', label: 'Services', m: 'sub', value: r => [...r.services,...r.feeds].map(i => i.name).join(', '), render: r => html`<div class="st-role-services">${r.feeds.length ? html`<span>${MQ.plural(r.feeds.length,'direct indexer')}</span>` : ''}${r.native ? MQ.stateDot('native', 'Singularr') : ''}${r.services.map(i => MQ.stateDot(i.state, i.name))}${!r.native && !r.services.length && !r.feeds.length ? html`<span class="faint">Not connected</span>` : ''}</div>` },
-                { key: 'worst', label: 'Status', m: 'side', render: r => r.worst === 'native' ? html`<span class="muted">Native catalog</span>` : r.worst === 'off' && r.feeds.length ? html`<span>${r.feeds.filter(i => i.enabled).length} enabled</span>` : MQ.stateDot(r.worst) },
-                { key: 'access', label: 'Access', m: 'sub' }, { key: 'checked', label: 'Last checked', type: 'rel' },
-              ], onRow: r => { location.hash = roleHref(r.id); } });
+                { key: 'label', label: 'Role', always: true, m: 'main', render: x => html`<div class="mq-cell-two"><a class="mq-link" href="${roleHref(x.id)}">${x.label}</a>${x.required ? html`<small>Required</small>` : ''}</div>` },
+                { key: 'fill', label: 'Filled by', m: 'sub', value: fillWords, render: fillCell },
+                { key: 'state', label: 'Status', m: 'side', value: x => x.word, render: x => MQ.stack.status(x) },
+                { key: 'access', label: 'Access', m: 'sub', value: x => (x.working.length ? accessSummary(x.working) : ''), render: x => (x.working.length ? accessCell(x.working) : '') },
+                { key: 'checked', label: 'Last checked', type: 'rel', m: 'hide' },
+              ], onRow: x => { location.hash = roleHref(x.id); } });
             return;
           }
           if (id === 'indexers' && MQ.live) {
             const direct = document.createElement('section');
             host.before(direct);
             MQ.nativeIndexers.mount(direct, rows => {
-              g.feeds = rows;
-              const count = $('[data-role-nav=indexers] small',slot);
-              if (count) count.textContent = String(g.services.length + rows.length + Number(!!g.native));
+              feeds = rows;
+              build();
+              repaintNav();
             });
-            if (!g.services.some(i => i.configured !== false)) return;
-            const heading = document.createElement('h3'); heading.textContent='Connected indexer managers'; host.before(heading);
+            if (!r.services.some(i => i.configured !== false)) return;
+            const heading = document.createElement('h3'); heading.textContent = 'Indexer managers'; host.before(heading);
           }
-          if (!g.services.length) { host.innerHTML = String(MQ.empty(g.native ? 'Managed by Singularr' : 'No connected services', '', 'plug')); return; }
-          MQ.table(host, { id: 'int-' + id, rows: g.services, pageSize: 0, noun: 'integration', api: 'GET /api/v1/integrations', searchPlaceholder: 'Filter services',
+          if (!r.services.length) {
+            if (r.required && !r.builtIn) host.innerHTML = String(MQ.empty({ server: 'No media server', downloads: 'No download client', catalog: 'No manager', search: 'No manager', import: 'No manager' }[id] || 'Not configured', '', 'plug'));
+            return;
+          }
+          if (r.builtIn) { const heading = document.createElement('h3'); heading.textContent = 'Integrations'; host.before(heading); }
+          MQ.table(host, { id: 'int-' + id, rows: r.services, pageSize: 0, noun: 'integration', api: 'GET /api/v1/integrations', searchPlaceholder: 'Filter services',
             columns: [
               { key: 'name', label: 'Integration', always: true, render: i => html`<span class="st-int">${mono(i.typeLabel || i.type, i.group)}<span class="mq-cell-two"><a href="${roleHref(id)}&open=${encodeURIComponent(i.id)}">${i.name}</a><small>${MQ.join([i.typeLabel, i.version], ' · ')}</small></span></span>` },
-              { key: 'state', label: 'Status', m: 'side', render: i => html`<div class="mq-cell-two"><span data-state-of="${i.id}">${MQ.stateDot(i.state)}</span><small>${attention(i) ? i.detail : i.lastCheck ? ago(i.lastCheck) : ''}</small></div>` },
-              { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]) },
-              { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${i.lastSync ? ago(i.lastSync) : '—'}</span><small data-next-sync="${i.id}"></small></div>` },
+              { key: 'state', label: 'Status', m: 'side', value: i => MQ.state(MQ.stack.stateOf(r, i)).label, render: i => { const s = MQ.stack.stateOf(r, i); return html`<div class="mq-cell-two"><span data-state-of="${i.id}">${MQ.stateDot(s)}</span><small>${s === 'ok' ? (i.lastCheck ? ago(i.lastCheck) : '') : i.detail}</small></div>`; } },
+              { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]), render: i => accessCell([i]) },
+              { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${ago(i.lastSync)}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
               { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(i.type === 'prowlarr' ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
-            ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(g); } });
+            ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(id); } });
         };
         section.addEventListener('click', e => {
           const button = e.target.closest('[data-run-check]');
           if (button) {
             const i = d.integrations.find(i => i.id === button.dataset.service);
             if (i) runCheck(button, i, button.dataset.runCheck, section);
+            return;
           }
+          const kind = e.target.closest('.st-addable [data-type]');
+          if (kind && !kind.disabled) integrationForm(d, d.typeMap.get(kind.dataset.type));
         });
         openers.integration = openIntegration;
         renderRole();
@@ -528,20 +604,27 @@
           out.innerHTML = String(MQ.callout(r.ok ? `Sync started at ${at}` : "Couldn't start sync", r.ok ? '' : r.data?.detail || r.data?.title || '', r.ok ? 'ok' : 'bad'));
         }
       }
-      /* Add an integration: the types come from the server, each with its own fields. */
-      async function addIntegration(groupId) {
+      /* Add an integration: the types come from the server, each with its own fields, in the order of the stack. A
+         group says whether its role is required, or that it is optional and what adding one changes. */
+      async function addIntegration(roleId) {
         const d = await integrationsData();
-        const types = (d.types || []).filter(t => !groupId || t.group === groupId);
+        const role = roleId ? MQ.stack.role(roleId) : null;
+        const types = role ? typesOf(d, role) : d.types || [];
+        const path = MQ.stack.pathOf(d);
+        const roles = MQ.stack.build({ path, integrations: d.integrations, types: d.types, feeds: [], placementWorker: d.placementWorker, nativeImport: d.nativeImport });
+        const order = Object.keys(MQ.stack.PRIMARY);
+        const groups = [...d.groups].sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99)).filter(g => types.some(t => t.group === g.id));
+        const need = g => {
+          const r = roles.find(x => x.id === MQ.stack.PRIMARY[g.id]);
+          if (r?.required) return html`<p class="st-cat-note">Required</p>`;
+          const switches = path === 'native' && types.some(t => t.group === g.id && t.selectsConnected);
+          return r?.adds ? html`<p class="st-cat-note">Optional · ${r.adds}${switches ? html`<br>Selects the Connected stack` : ''}</p>` : '';
+        };
         const pinnedNote = d.editable === false
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
-          body: html`${pinnedNote}<div class="st-catalog">${MQ.live && (!groupId || groupId === 'indexers') ? html`<button type="button" class="st-cat" data-direct-indexer><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
-            const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
-            const full = t.max && count >= t.max;
-            const off = t.available === false || full;
-            return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
-          })}</div>`)}</div>`,
+          body: html`${pinnedNote}<div class="st-catalog">${groups.map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${need(g)}${MQ.live && g.id === 'indexers' ? html`<button type="button" class="st-cat" data-direct-indexer><span class="st-mono">${icon('search', 'mq-icon--sm')}</span><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${types.filter(t => t.group === g.id).map(t => typeButton(d, t))}</div>`)}</div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
         dlg.el.querySelector('[data-direct-indexer]')?.addEventListener('click', () => {

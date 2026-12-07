@@ -205,7 +205,7 @@
      status, auth, parse), `status` and `url`, for the page's words and its Details. */
   const TRANSIENT = [408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524];
   const fail = (kind, message, url, status) => Object.assign(new Error(message), { kind, url, status });
-  async function getJson(url, timeout = 30000, tries = 3) {
+  async function getJson(url, timeout = 30000, tries = 3, cacheMode = 'default', signal) {
     const api = url.startsWith('/api/');
     let last = null; let instant = 0;
     for (let i = 0; i < tries; i += 1) {
@@ -213,8 +213,10 @@
       const t0 = performance.now();
       let r;
       try {
-        r = await fetch(url, { signal: AbortSignal.timeout(timeout), headers: { Accept: 'application/json' }, redirect: api ? 'manual' : 'follow' });
+        const deadline = AbortSignal.timeout(timeout);
+        r = await fetch(url, { cache: cacheMode, signal: signal && AbortSignal.any ? AbortSignal.any([signal, deadline]) : deadline, headers: { Accept: 'application/json' }, redirect: api ? 'manual' : 'follow' });
       } catch (e) {
+        if (signal?.aborted) throw e;
         if (e?.name === 'TimeoutError') { last = fail('timeout', `Timed out after ${Math.round(timeout / 1000)} s`, url); if (i) break; continue; }
         if (performance.now() - t0 < 40 && navigator.onLine !== false) instant += 1;
         last = instant === i + 1 && i + 1 === tries ? fail('blocked', 'Stopped in the browser (an extension or content blocker)', url) : fail('network', 'Network error', url);
@@ -234,7 +236,7 @@
   }
   /** GET under /api/v1, the way a page reads a part of a record: tried again on a brief failure; throws a typed error a page can show (MQ.failed).
       o.timeout (ms) and o.tries for a read known to take long: a manager's search asks every indexer. */
-  MQ.fetchJson = (path, o = {}) => getJson('/api/v1' + path, o.timeout, o.tries);
+  MQ.fetchJson = (path, o = {}) => getJson('/api/v1' + path, o.timeout, o.tries, o.cache, o.signal);
   /** The words of a failed read: {title, detail, auth}. The title is the visible line; the detail goes behind Details. */
   MQ.failure = (e, what) => ({
     auth: e?.kind === 'auth',
@@ -253,9 +255,10 @@
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
-  MQ.send = async (method, path, body, signal) => {
+  MQ.newRequestKey = freshKey;
+  MQ.send = async (method, path, body, signal, transport = {}) => {
     try {
-      const r = await fetch('/api/v1' + path, { method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -349,8 +352,8 @@
     const order = { movie: 0, show: 1, music: 2 };
     const libraries = all.filter(l => l.section_key != null).map(l => {
       const m = managers[l.managed_by] || {};
-      /* A video section no manager looks after is a plain video library. A section whose counts this stand-in cannot know has none, so no page prints a zero for it. */
-      const kind = l.kind === 'movie' && !l.managed_by ? 'homevideo' : l.kind;
+      /* Plex identifies a section's kind independently of its manager. */
+      const kind = l.kind;
       return { id: l.id, kind, name: l.name, plexKey: l.section_key, manager: l.managed_by, locations: l.locations, titles: m.titles ?? (l.titles || null), have: m.copies ?? (l.copies || null), size: m.size_bytes ?? (l.size_bytes || null) };
     }).sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || a.name.localeCompare(b.name));
     return {
@@ -399,6 +402,11 @@
     if (MQ.live) { const a = await api(`/music/albums/${encodeURIComponent(id)}`); if (a && Array.isArray(a.tracks)) return a; noteSampled('albums'); }
     return (await fromSample(`albums/${bucket(id, 16)}.json`).catch(() => null))?.[id] || null;
   };
+  // A title can belong to several Plex sections. Older rows name one library by ID or name.
+  MQ.heldState = state => ['available', 'partial', 'inPlex'].includes(state);
+  MQ.libraryKeys = row => row.nativeLibraries?.length ? row.nativeLibraries : row.library ? [row.library] : [];
+  MQ.inSection = (row, section) => row.nativeLibraries?.length
+    ? row.nativeLibraries.includes(section.id) : row.library === section.id || row.library === section.name;
   /** Rows stored as {columns, rows} become objects. */
   MQ.rows = t => t.rows.map(r => Object.fromEntries(t.columns.map((c, i) => [c, r[i]])));
   /** A brand mark from brand/: 'horizon', the symbol, or 'requests', the Singularr Requests lockup. Both files come,
@@ -407,7 +415,16 @@
     const [w, h] = kind === 'requests' ? [1232, 178] : [165, 104];
     return html`<img class="mq-mark mq-mark--${kind} mq-mark--dark" src="${MQ.root}brand/${kind}-dark.svg" alt="${alt}" width="${w}" height="${h}"><img class="mq-mark mq-mark--${kind} mq-mark--light" src="${MQ.root}brand/${kind}-light.svg" alt="${alt}" width="${w}" height="${h}">`;
   };
-  MQ.img = (path, size = 'w342') => (!path ? '' : /^(https?:|art\/|\.\.\/|\/)/.test(path) && !/^\/[A-Za-z0-9]+\.(jpg|png|svg|webp)$/.test(path) ? (path.startsWith('art/') ? MQ.root + path : path) : `https://image.tmdb.org/t/p/${size}${path}`);
+  MQ.img = (path, size = 'w342') => {
+    if (!path) return '';
+    if (/^\/api\/v1\/library\/posters\/(movie|show)\/[1-9][0-9]*$/.test(path)) {
+      const width = /^w[0-9]+$/.test(size) ? Number(size.slice(1)) : 1200;
+      return path + '?size=' + Math.max(64, Math.min(1200, width));
+    }
+    if (path.startsWith('art/')) return MQ.root + path;
+    if (/^(https?:|\.\.\/|\/)/.test(path) && !/^\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(jpe?g|png|svg|webp)$/.test(path)) return path;
+    return `https://image.tmdb.org/t/p/${size}${path}`;
+  };
   /** The address of a page of this client: MQ.to('title', {id}), MQ.to('activity', null, {kind: 'movie'}). */
   MQ.to = (page, query, hash) => {
     const enc = o => (o ? new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString() : '');
@@ -424,12 +441,15 @@
 
   /* ---------------------------------------------------------------------- states */
   const STATES = {
+    inPlex: ['In Plex', 'ok'], unverified: ['Unverified', 'mute', 1],
     available: ['Available', 'ok'], partial: ['Partial', 'ok', 1], requested: ['Requested', 'warn'], pending: ['Pending', 'warn'],
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
     attention: ['Needs attention', 'bad'], stuck: ['Stuck', 'bad'], failed: ['Failed', 'bad'], declined: ['Declined', 'mute'],
-    unassigned: ['Unassigned', 'warn'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
+    unassigned: ['Unassigned', 'warn'], grabbed: ['Grabbed', 'info'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
     ok: ['Healthy', 'ok'], warn: ['Degraded', 'warn'], down: ['Offline', 'bad'], continuing: ['Continuing', 'ok'], ended: ['Ended', 'mute'], upcoming: ['Upcoming', 'info'],
+    /* A role Singularr fills itself: a dot of its own, never the dot of something switched off. */
+    builtin: ['Built in', 'self'],
   };
   STATES.unreleased = ['Not released', 'mute'];
   if (MQ.face === 'portal') STATES.processing = ['In progress', 'info'];
@@ -438,7 +458,7 @@
   MQ.stateDot = (key, label) => { const s = MQ.state(key); return html`<span class="mq-state" data-tone="${s.tone}"${raw(s.outline ? ' data-outline="1"' : '')}><span class="mq-dot"></span>${label || s.label}</span>`; };
   /** A small solid badge: the status form on artwork and in headers. */
   MQ.badge = (key, label) => { const s = MQ.state(key); return html`<span class="mq-badge" data-tone="${s.tone}"${raw(s.outline ? ' data-outline="1"' : '')}>${label || s.label}</span>`; };
-  const MARKS = { available: 'check', partial: 'minus', requested: 'clock', pending: 'clock', approved: 'clock', searching: 'search', downloading: 'download', importing: 'download', processing: 'refresh', attention: 'alert', failed: 'alert' };
+  const MARKS = { inPlex: 'library', available: 'check', partial: 'minus', requested: 'clock', pending: 'clock', approved: 'clock', searching: 'search', downloading: 'download', importing: 'download', processing: 'refresh', attention: 'alert', failed: 'alert' };
 
   /* ---------------------------------------------------------------------- pieces */
   /** An image with a plain fallback tile. cls adds classes to both. */
@@ -457,16 +477,26 @@
     const s = c.state && MQ.state(c.state);
     const mark = opts.flag ?? (s && MARKS[c.state] ? html`<span class="mq-card-mark" data-tone="${s.tone}" data-tip="${s.label}">${icon(MARKS[c.state])}</span>` : '');
     const meta = opts.meta ?? MQ.join([c.year, opts.noKind ? '' : c.kind === 'show' ? 'Show' : c.kind === 'movie' ? 'Movie' : ''], raw('<span class="faint">·</span>'));
-    return html`<a class="mq-card${opts.wide ? ' mq-card--wide' : ''}${opts.square ? ' mq-card--square' : ''}" href="${opts.href || MQ.link(c.id)}" data-id="${c.id}">
+    const tag = raw(opts.href === false ? 'span' : 'a');
+    const address = opts.href === false ? raw('tabindex="-1"') : raw(`href="${esc(opts.href || MQ.link(c.id))}"`);
+    return html`<${tag} class="mq-card${opts.wide ? ' mq-card--wide' : ''}${opts.square ? ' mq-card--square' : ''}" ${address} data-id="${c.selectionId || c.id}">
       <span class="mq-card-art">${MQ.art(opts.wide ? c.backdrop || c.poster : c.poster || c.cover, opts.wide ? 'w500' : 'w342', c.title)}${mark ? html`<span class="mq-card-flag">${mark}</span>` : ''}${opts.progress != null ? html`<span class="mq-card-bar"><span style="--p:${opts.progress}%"${raw(opts.progressTone ? ` data-tone="${opts.progressTone}"` : '')}></span></span>` : ''}${!c.state && opts.quick !== false && /^(movie|show)-\d+$/.test(c.id || '') ? html`<span class="mq-card-quick" role="button" tabindex="0" data-quickreq="${c.id}" data-tip="Request" aria-label="Request ${c.title}">${icon('plus')}</span>` : ''}</span>
-      <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span>${MQ.ratings(c, true)}</a>`;
+      <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span>${MQ.ratings(c, true)}</${tag}>`;
   };
   /** The first cell of a table row about a title: thumbnail, title with year, a second line. opts: href, mono, square, noYear, note (a red
       or amber line instead of sub), plain (the title is its own link inside a plain container, so the second line can hold links). */
-  MQ.titleCell = (c, sub, opts = {}) => opts.plain
-    ? html`<span class="mq-cell-title${opts.square ? ' mq-cell-title--square' : ''}"><a href="${opts.href || MQ.link(c.id)}" tabindex="-1" aria-hidden="true">${MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '')}</a><span><a class="mq-cell-name" href="${opts.href || MQ.link(c.id)}"><b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b></a>${sub ? html`<small>${sub}</small>` : ''}</span></span>`
-    : html`<a class="mq-cell-title${opts.square ? ' mq-cell-title--square' : ''}" href="${opts.href || MQ.link(c.id)}">${MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '')}<span><b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b>${opts.note ? html`<span class="mq-cell-note"${raw(opts.noteTone ? ` data-tone="${opts.noteTone}"` : '')}>${opts.note}</span>` : sub ? html`<small class="${opts.mono ? 'mono' : ''}">${sub}</small>` : ''}</span></a>`;
-  MQ.personCard = (p, sub) => html`<a class="mq-person" href="${MQ.link(p.id)}"><span class="mq-person-art">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}</span><b>${p.name}</b><small>${sub ?? p.role ?? p.job ?? ''}</small></a>`;
+  MQ.titleCell = (c, sub, opts = {}) => {
+    const art = MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '');
+    const title = html`<b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b>`;
+    const cls = 'mq-cell-title' + (opts.square ? ' mq-cell-title--square' : '');
+    if (opts.plain) {
+      const href = opts.href === false ? null : opts.href || MQ.link(c.id);
+      return html`<span class="${cls}">${href ? html`<a href="${href}" tabindex="-1" aria-hidden="true">${art}</a>` : art}<span>
+        ${href ? html`<a class="mq-cell-name" href="${href}">${title}</a>` : html`<span class="mq-cell-name">${title}</span>`}${sub ? html`<small>${sub}</small>` : ''}</span></span>`;
+    }
+    return html`<a class="${cls}" href="${opts.href || MQ.link(c.id)}">${art}<span>${title}${opts.note ? html`<span class="mq-cell-note"${raw(opts.noteTone ? ` data-tone="${opts.noteTone}"` : '')}>${opts.note}</span>` : sub ? html`<small class="${opts.mono ? 'mono' : ''}">${sub}</small>` : ''}</span></a>`;
+  };
+  MQ.personCard = (p, sub, href = MQ.link(p.id)) => html`<a class="mq-person" href="${href}"><span class="mq-person-art">${MQ.art(p.photo, 'w185', fmt.initials(p.name))}</span><b>${p.name}</b><small>${sub ?? p.role ?? p.job ?? ''}</small></a>`;
   let sliderSeq = 0;
   /** A titled row that scrolls sideways. items is a list of markup. opts: href and more (a link on the right), count. */
   MQ.slider = (title, items, opts = {}) => {
@@ -553,13 +583,30 @@
       { source: 'metacritic', score: legacy.metacritic, scale: 100 },
     ];
     const known = Array.isArray(facts) ? facts.filter(f => f && Object.hasOwn(ratingSources, f.source) && Number.isFinite(f.score)
-      && [10, 100].includes(f.scale) && f.score >= 0 && f.score <= f.scale) : [];
+      && f.scale === ratingSources[f.source].scale && f.score >= 0 && f.score <= f.scale) : [];
     const ordered = sourceIds.map(source => known.find(f => f.source === source)).filter(Boolean);
     ratingCache.set(title, ordered);
     return ordered;
   }
   const ratingNumber = f => f.scale === 10 ? f.score.toFixed(1) : String(Number(f.score.toFixed(1)));
   const ratingValue = f => ratingSources[f.source].percent && f.scale === 100 ? `${ratingNumber(f)}%` : `${ratingNumber(f)}/${f.scale}`;
+  const stripSources = ['rtCritics', 'rtAudience', 'imdb', 'tmdb'];
+  const stripValue = f => f.source === 'tmdb' ? `${Math.round(100 * f.score / f.scale)}%`
+    : f.source === 'imdb' ? ratingNumber(f) : ratingValue(f);
+  function publisherMark(f) {
+    if (f.source === 'rtCritics') {
+      if (f.classification === 'rotten') return 'rt-rotten';
+      if (['fresh', 'certifiedFresh'].includes(f.classification)) return 'rt-fresh';
+      return f.score >= 60 ? 'rt-fresh' : 'rt-rotten';
+    }
+    if (f.source === 'rtAudience') {
+      if (f.classification === 'spilled') return 'rt-stale';
+      if (f.classification === 'upright') return 'rt-hot';
+      return f.score >= 60 ? 'rt-hot' : 'rt-stale';
+    }
+    return f.source;
+  }
+  const providerNames = { seerr: 'Seerr', plex: 'Plex', radarr: 'Radarr', sonarr: 'Sonarr', tmdb: 'TMDB' };
   const publisherPages = {
     tmdb: ['www.themoviedb.org', /^\/(movie|tv)\/[1-9]\d{0,17}\/?$/],
     imdb: ['www.imdb.com', /^\/title\/tt\d{1,18}\/?$/],
@@ -585,25 +632,40 @@
       return url.href;
     } catch { return null; }
   }
-  function ratingBadges(title, compact = false) {
+  function ratingBadges(title, mode) {
+    const compact = mode === 'card';
+    const details = mode === 'details';
     let facts = scores(title);
     if (compact) {
       const preferred = facts.filter(f => (cardSources ?? defaultSources).includes(f.source));
       facts = !preferred.length && cardSources === undefined ? facts.slice(0, 1) : preferred;
     }
+    if (mode === 'header') {
+      const primary = facts.filter(f => stripSources.includes(f.source));
+      facts = primary.length ? primary : facts;
+    }
     if (!facts.length) return '';
     const items = facts.map(f => {
       const source = ratingSources[f.source], value = ratingValue(f);
       const votes = Number.isSafeInteger(f.votes) && f.votes >= 0 ? MQ.plural(f.votes, 'vote') : '';
-      const label = [`${source.label} ${value}`, votes].filter(Boolean).join(', ');
-      const content = html`<em data-src="${f.source}">${source.short || source.label}</em><b>${value}</b>${!compact && votes ? html`<small>${votes}</small>` : ''}`;
+      const observed = !compact && f.observedAt ? fmt.date(f.observedAt) : '';
+      const recorded = observed ? 'Recorded ' + observed : '';
+      const via = !compact && providerNames[f.via] ? 'Via ' + providerNames[f.via] : '';
+      const label = [`${source.label} ${value}`, votes, via, recorded].filter(Boolean).join(', ');
+      const mark = f.source === 'metacritic' ? html`<small class="mq-rating-name" aria-hidden="true">MC</small>`
+        : html`<svg class="mq-publisher-mark" data-src="${f.source}" data-publisher="${f.source}" aria-hidden="true" focusable="false"><use href="brand/publisher-marks.svg?v=seerr-18a90b4#${publisherMark(f)}"></use></svg>`;
+      const reading = [votes, via, recorded].filter(Boolean).join(' · ');
+      const content = details ? html`${mark}<span class="mq-rating-publisher"><span>${source.label}</span>${reading ? html`<small>${reading}</small>` : ''}</span><b>${value}</b>`
+        : html`${mark}<b>${stripValue(f)}</b>`;
       const url = !compact && publisherLink(f);
       return url ? html`<a class="mq-rating" href="${url}" aria-label="${label}" data-tip="${label}" target="_blank" rel="noopener noreferrer">${content}</a>`
-        : html`<span class="mq-rating" data-tip="${label}" title="${label}">${content}</span>`;
+        : mode === 'header' ? html`<span class="mq-rating" role="img" tabindex="0" aria-label="${label}" data-tip="${label}">${content}</span>`
+        : html`<span class="mq-rating" aria-label="${label}" data-tip="${label}" title="${label}">${content}</span>`;
     });
-    return html`<span class="mq-ratings${compact ? ' mq-ratings--card' : ''}">${items}</span>`;
+    return html`<span class="mq-ratings mq-ratings--${mode}">${items}</span>`;
   }
-  MQ.ratings = ratingBadges;
+  MQ.ratings = (title, compact = false) => ratingBadges(title, compact ? 'card' : 'header');
+  MQ.ratingDetails = title => ratingBadges(title, 'details');
   MQ.ratingDisplay = {
     sources: ratingSources, scores, value: ratingValue,
     selected: () => cardSources ?? defaultSources,
@@ -650,7 +712,7 @@
   MQ.empty = (title, text, iconName = 'info', action) => html`<div class="mq-empty">${icon(iconName)}<b>${title}</b>${text ? html`<p>${text}</p>` : ''}${action ? html`<div class="mq-empty-action">${action}</div>` : ''}</div>`;
   MQ.callout = (title, text, tone = 'info', action) => html`<div class="mq-callout" data-tone="${tone}">${icon(tone === 'bad' || tone === 'warn' ? 'alert' : 'info')}<div><b>${title}</b>${text ? html`<p>${text}</p>` : ''}</div>${action || ''}</div>`;
   /** A score trace: [{label, points, why}] as the "why" table. */
-  MQ.trace = (trace, total) => !trace?.length ? '' : html`<table class="mq-trace"><tbody>${trace.map(t => html`<tr><td data-sign="${t.points > 0 ? '+' : t.points < 0 ? '-' : '0'}">${t.points > 0 ? '+' : ''}${fmtNum(t.points ?? 0)}</td><td>${t.label}<small>${t.why || ''}</small></td></tr>`)}</tbody>${total != null ? html`<tfoot><tr><td>${fmtNum(total)}</td><td>Score</td></tr></tfoot>` : ''}</table>`;
+  MQ.trace = (trace, total) => !trace?.length ? '' : html`<table class="mq-trace"><tbody>${trace.map(t => html`<tr><td data-sign="${t.muted ? '0' : t.points > 0 ? '+' : t.points < 0 ? '-' : '0'}">${t.points > 0 ? '+' : ''}${fmtNum(t.points ?? 0)}</td><td>${t.label}<small>${t.why || ''}</small></td></tr>`)}</tbody>${total != null ? html`<tfoot><tr><td>${fmtNum(total)}</td><td>Score</td></tr></tfoot>` : ''}</table>`;
 
   /* -------------------------------------------------------------------- overlays */
   const closers = [];
@@ -1002,7 +1064,7 @@
   /* ----------------------------------------------------------------------- shell */
   /* The product's map. A child is a place inside its page, kept in the address after the #. */
   MQ.SETTINGS = [
-    ['general', 'General', 'sliders'], ['integrations', 'Integrations', 'plug'], ['libraries', 'Libraries', 'layers'], ['people', 'People and access', 'users'],
+    ['general', 'General', 'sliders'], ['integrations', 'Integrations', 'plug'], ['indexers', 'Indexers', 'search'], ['libraries', 'Libraries', 'layers'], ['people', 'People and access', 'users'],
     ['portal', 'Portal', 'globe'], ['notifications', 'Notifications', 'bell'], ['appearance', 'Appearance', 'sun'], ['jobs', 'Jobs and cache', 'clock'],
     ['api', 'API and webhooks', 'api'], ['system', 'System', 'disk'],
   ];
@@ -1016,11 +1078,11 @@
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
       { group: 'Library' },
-      ...(ws.libraries || []).map(l => {
+      ...(ws.libraries || []).filter(l => !l.sidebarHidden).map(l => {
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
-        const many = twins.length > 1 && ['movie', 'show'].includes(l.kind);
-        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: many ? { library: l.id } : libPage(l)[1], library: many ? l.id : null, first: twins[0] === l };
+        const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
+        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l };
       }),
       { group: 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' })] },
@@ -1039,6 +1101,19 @@
   const herePage = () => (location.pathname.split('/').pop() || 'index').replace(/\.html$/, '') || 'index';
   const stored = k => { try { return localStorage.getItem(k); } catch { return null; } };
   const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+  /* The sidebar's Services line: the workspace's integrations that fail. No healthy dot where none is healthy, nor
+     where the page drawing the stack counts required roles needing attention (roles: MQ.stack.lacking, as Home
+     lists them). A stopgap until the workspace says it itself. */
+  function servicesLine(ws, roles = 0) {
+    const list = ws.integrations || [];
+    const bad = list.filter(i => i.state !== 'ok').length;
+    const words = bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
+      : roles ? `${MQ.plural(roles, 'role')} ${roles === 1 ? 'needs' : 'need'} attention`
+        : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
+    return html`<span class="mq-dot" data-tone="${bad || roles || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
+  }
+  /** Draws the Services line again once a page knows how many required roles need attention. */
+  MQ.servicesLine = (ws, roles) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, roles)); };
   function sidebar(ws, current) {
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
@@ -1050,13 +1125,12 @@
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${it.id}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
         ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${MQ.to(k.page || it.page, it.query, k.hash)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
     };
-    const bad = (ws.integrations || []).filter(i => i.state !== 'ok').length;
     const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
     return html`<aside class="mq-side" aria-label="Sections">
       <a class="mq-brand" href="${MQ.to('index')}">${MQ.mark('horizon')}<span>${ws.name || 'Singularr'}</span></a>
       <nav class="mq-nav">${navTree(ws).map(row)}</nav>
       <div class="mq-side-foot">
-        <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}"><span class="mq-dot" data-tone="${bad ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention` : `${MQ.plural((ws.integrations || []).length, 'integration')} healthy`}</span></a>
+        <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}">${servicesLine(ws)}</a>
         <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Requests'} portal</a>` : html`<span></span>`}
         <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-rail-toggle aria-label="Collapse sidebar" data-tip="Collapse sidebar">${icon('panel')}</button></div>
       </div></aside>`;
@@ -1209,7 +1283,7 @@
       if (i) await new Promise(ok => setTimeout(ok, i === 1 ? 800 : 2500));
       let r;
       try {
-        r = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000), redirect: 'manual' });
+        r = await fetch(url, { headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(8000), redirect: 'manual' });
       } catch (e) {
         unreached = fail(e?.name === 'TimeoutError' ? 'timeout' : 'network', e?.name === 'TimeoutError' ? 'Timed out after 8 s' : 'Network error', url);
         continue;
@@ -1219,13 +1293,29 @@
         unreached = fail('status', `Server error ${r.status}`, url, r.status);
         continue;
       }
-      if (r.ok && /json/.test(r.headers.get('content-type') || '')) return 'live';
+      if (r.ok && /json/.test(r.headers.get('content-type') || '')) {
+        MQ.caller = await r.json().catch(() => null);
+        return 'live';
+      }
       if (!returning && (r.ok || r.status === 404) && await hasSampleWorkspace()) return 'sample';
       unreached = fail('status', `Could not load the workspace (HTTP ${r.status})`, url, r.status);
       return 'down';
     }
     return 'down';
   }
+  /* Every step the server keeps: Native walks downloads and indexers, Connected walks integrations. */
+  MQ.setupSteps = ['path', 'server', 'downloads', 'indexers', 'integrations', 'libraries', 'people', 'review'];
+  MQ.setupProgress = async () => {
+    if (!MQ.live || MQ.caller?.kind !== 'owner') return null;
+    try {
+      const state = await getJson('/api/v1/setup', 8000, 2, 'no-store');
+      if (state?.step === 'complete' || MQ.setupSteps.includes(state?.step)) return state.step;
+      throw fail('parse', 'The server returned an unknown setup step', '/api/v1/setup');
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) return null;
+      throw e;
+    }
+  };
   /* The workspace record this browser saw last. It draws the frame of the next page at once; it never decides what
      a page shows, because the frame is drawn again from the server's answer before the page is. */
   const keptWorkspace = () => { try { const w = JSON.parse(stored('mq:ws') || 'null'); return w && Array.isArray(w.libraries) ? w : null; } catch { return null; } };
@@ -1242,9 +1332,12 @@
       const inside = doc.referrer && new URL(doc.referrer, location.href).origin === location.origin;
       return start && !['home', 'index'].includes(start) && /^[a-z]+$/.test(start) && !inside ? start : null;
     };
+    // Request the workspace alongside identity on a fresh Movies visit. Only a verified
+    // live identity can use this response; the standard loader handles missing routes.
+    const earlyWorkspace = !kept && opts.id === 'movies' && MQ.face === 'workspace' && doc.body.dataset.source !== 'sample'
+      ? MQ.fetchJson('/workspace', { tries: 1 }).catch(() => null) : null;
     if (kept) {
       MQ.live = true;
-      if (startPage()) { location.replace(MQ.to(startPage())); return; }
       MQ.data('workspace.json').catch(() => null);
       doc.title = `${opts.title} · ${kept.name || 'Singularr'}`;
       doc.body.dataset.busy = '1';
@@ -1269,8 +1362,24 @@
     }
     MQ.live = source === 'live';
     doc.body.dataset.source = MQ.live ? 'live' : 'sample';
+    if (MQ.live && MQ.face === 'workspace' && opts.id === 'home' && !location.hash && !location.search && MQ.caller?.kind === 'owner') {
+      try {
+        const step = await MQ.setupProgress();
+        if (step && step !== 'complete') { location.replace(MQ.to('setup')); return; }
+      } catch (e) {
+        doc.body.innerHTML = String(html`<main class="mq-page"><div class="mq-wrap">${MQ.failed(e, 'setup progress')}<a class="mq-link" href="${MQ.to('index', { view: 'home' })}">Open Home</a></div></main>`);
+        $('[data-retry]:not([data-signin])')?.addEventListener('click', () => location.reload());
+        delete doc.body.dataset.busy;
+        doc.body.dataset.ready = '1';
+        return;
+      }
+    }
     if (startPage()) { location.replace(MQ.to(startPage())); return; }
     let ws = {};
+    if (MQ.live && earlyWorkspace) {
+      const first = await earlyWorkspace;
+      if (Array.isArray(first?.libraries)) cache.set('workspace.json', Promise.resolve(first));
+    }
     try { ws = await MQ.data('workspace.json'); } catch (e) { console.warn(String(e)); if (MQ.live && kept) ws = kept; }
     if (MQ.live && Array.isArray(ws.libraries) && !MQ.sampled.has('workspace.json') && ws !== kept) store('mq:ws', JSON.stringify(ws));
     MQ.workspace = ws;
@@ -1287,7 +1396,12 @@
     }
     /* While the page reads its records a thin bar runs under the top bar, so a slow record never looks like an empty page. */
     doc.body.dataset.busy = '1';
-    try { await opts.render(page, ws); } catch (e) {
+    try {
+      await opts.render(page, ws);
+      if (MQ.live && MQ.face === 'workspace' && opts.id === 'settings' && MQ.param('from') === 'setup' && MQ.setupSteps.includes(MQ.param('step'))) {
+        page.prepend(MQ.el(html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${MQ.to('setup', null, { step: MQ.param('step') })}">${icon('left', 'mq-icon--sm')}Return to setup</a>`));
+      }
+    } catch (e) {
       console.error(e);
       /* The page says what it could not do and offers the way on; the cause is behind Details. */
       page.innerHTML = String(html`<div class="mq-wrap">${MQ.failed(e, opts.title || 'this page')}</div>`);

@@ -1,14 +1,13 @@
 """Navigate the integration roles using the shipped Settings page and its API fixture."""
 import os
 from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 from integrations_fixture import replies
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 def check(browser, base, width):
@@ -80,14 +79,27 @@ def check(browser, base, width):
     main = page.locator("[data-role-main]")
     nav = page.get_by_role("navigation", name="Integration roles")
     expect(main.get_by_role("heading", name="Overview")).to_be_visible()
-    expect(main.locator("tbody tr")).to_have_count(len(answers["integrations"]["groups"]))
-    expect(main.get_by_text("Singularr", exact=True)).to_be_visible()
+    # One row per role of the stack (web/js/stack.js), in its order, each filled by the integrations of its groups.
+    expect(main.locator("tbody tr a.mq-link")).to_have_text(
+        ["Media server", "Download clients", "Indexers", "Catalog", "Search", "Import", "Request sources",
+         "Playback history", "Ratings", "Processing", "Metadata providers"])
+    listed = answers["integrations"]["integrations"]
+    for role, group, own in (("Media server", "server", False), ("Download clients", "downloads", False),
+                             ("Request sources", "requests", True), ("Playback history", "playback", True),
+                             ("Processing", "processing", False), ("Metadata providers", "metadata", False)):
+        names = [i["name"] for i in listed if i["group"] == group]
+        assert names, group
+        fill = main.locator("tbody tr").filter(has=page.get_by_role("link", name=role, exact=True)).locator("td[data-k=fill]")
+        # Singularr first where it fills the role itself (Native), then each integration of the role's group.
+        expect(fill.locator(".mq-state")).to_have_text((["Singularr"] if own else []) + names)
+    expect(main.get_by_text("Singularr", exact=True).first).to_be_visible()
     capture("overview")
     search = main.get_by_role("searchbox").first
-    search.fill("Radarr")
+    search.fill("Tautulli")
     expect(main.locator("tbody tr")).to_have_count(1)
+    expect(main.locator("tbody tr")).to_contain_text("Playback history")
     search.fill("")
-    expect(main.get_by_text("Not connected", exact=True).first).to_be_visible()
+    expect(main.get_by_text("Not configured", exact=True).first).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     nav.locator("[data-role-nav=downloads]").press("Enter")
     expect(main.get_by_role("heading", name="Download clients")).to_be_visible()
@@ -217,11 +229,11 @@ def check(browser, base, width):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
-            for width in (320, 390, 768, 1100, 1440, 1600, 2011):
+            for width in [int(w) for w in os.environ.get("WIDTHS", "320,390,768,1100,1440,1600,2011").split(",")]:
                 check(browser, f"http://127.0.0.1:{server.server_port}", width)
                 print(f"{width}px: integration roles, test, sync, deep links and add passed", flush=True)
             browser.close()

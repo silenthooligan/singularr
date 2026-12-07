@@ -169,6 +169,17 @@ fn the_management_path_follows_configured_services_and_explicit_choices() {
     assert_eq!(field.value, Some(json!("connected")));
     assert!(!field.editable);
     assert_eq!(field.source, "integration");
+    // A configured Seerr is a request source and a ratings source: the path stays the owner's.
+    let requests = settings(&[
+        ("SEERR_URL", "http://requests:5055"),
+        ("SEERR_API_KEY", "test-requests"),
+    ]);
+    let view = requests.view(&owner());
+    let field = find(&view, "general.managementPath");
+    assert_eq!(
+        (field.value.clone(), field.source.as_str(), field.editable),
+        (Some(json!("native")), "default", true)
+    );
 }
 
 #[test]

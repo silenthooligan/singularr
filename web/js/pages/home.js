@@ -72,16 +72,19 @@
   }
 
   /* ------------------------------------------------------- needs attention */
-  /* Without the server's own list: the queue's items that need attention and the integrations that are not healthy. */
+  /* Without the server's own list: the queue's items that need attention and, as the server lists them, the
+     integrations whose calls fail. One that is not configured asks for nothing here. */
   function attentionFrom(d, ws) {
     const queue = d.queue.filter(q => q.attention).map(q => ({ kind: 'queue', id: q.id, title: q.title.title, reason: q.attention.reason, since: q.attention.since }));
-    const integ = (ws.integrations || []).filter(i => i.state && i.state !== 'ok').map(i => ({ kind: 'integration', id: i.id, title: i.name, reason: i.detail || MQ.state(i.state).label, since: i.lastCheck }));
+    const integ = (ws.integrations || []).filter(i => i.state === 'down').map(i => ({ kind: 'integration', id: i.id, title: i.name, reason: i.detail || MQ.state(i.state).label, since: i.lastCheck }));
     return [...queue, ...integ];
   }
+  /* What the server lists (or, without its list, the queue and the failing integrations), after the required roles
+     of the stack that need attention (roleAttention), as the Integrations panel counts them. */
   function attentionPanel(host, d, ws) {
     const byQ = new Map(d.queue.map(q => [q.id, q]));
     const list = d.real ? d.home.attention || [] : attentionFrom(d, ws);
-    const rows = list.filter(a => a.kind !== 'request').map(a => {
+    const listed = list.filter(a => a.kind !== 'request').map(a => {
       const q = a.kind === 'queue' ? byQ.get(a.id) : null;
       const integ = a.kind === 'integration' ? (ws.integrations || []).find(i => i.id === a.id) : null;
       const proc = a.kind === 'processing';
@@ -97,16 +100,18 @@
                 : MQ.to('activity', null, { state: 'attention', q: a.title });
       return { ...a, reason: a.reason || a.detail, q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
+    const rows = [...roleAttention(d.roles), ...listed];
     host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open Activity'), html`<div data-t></div>`, 'home-tablepanel'));
     const what = r => {
       if (r.q) return MQ.titleCell(r.q.title, r.q.episode ? epText(r.q.episode) : r.q.pack ? `Season ${r.q.pack.season}` : r.q.edition && r.q.edition !== 'Theatrical' ? r.q.edition : 'Movie', { href: r.href });
-      return html`<a class="mq-cell-title mq-cell-title--square" href="${r.href}"><span class="mq-noart home-int">${icon(r.integ ? 'plug' : r.proc ? 'refresh' : 'alert')}</span><span><b>${r.title || ''}</b><small>${r.integ?.role || (r.integ ? 'Integration' : r.proc ? 'Processing' : r.kind === 'flow' ? 'Flow' : '')}</small></span></a>`;
+      const role = r.kind === 'role';
+      return html`<a class="mq-cell-title mq-cell-title--square" href="${r.href}"><span class="mq-noart home-int">${icon(r.integ || role ? 'plug' : r.proc ? 'refresh' : 'alert')}</span><span><b>${r.title || ''}</b><small>${role ? 'Required' : r.integ?.role || (r.integ ? 'Integration' : r.proc ? 'Processing' : r.kind === 'flow' ? 'Flow' : '')}</small></span></a>`;
     };
     MQ.table($('[data-t]', host), {
       id: 'attention', toolbar: false, sticky: false, pageSize: 0, rows, rowHref: r => r.href,
       columns: [
         { key: 'title', label: 'Item', always: true, sort: false, width: '36%', render: what },
-        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}` },
+        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.kind === 'role' ? 'warn' : r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}` },
         { key: 'since', label: 'Since', m: 'side', sort: false, align: 'end', render: r => (r.since ? html`<span class="c-dim" data-tip="${fmt.datetime(r.since)}">${fmt.rel(r.since)}</span>` : '') },
       ],
       empty: d.real || d.queueKnown
@@ -295,14 +300,57 @@
       return html`<div class="mq-meter"><div class="mq-meter-head"><span>${v.name || v.path} ${v.name && v.path ? html`<span class="faint mono home-path">${v.path}</span>` : ''}</span><small>${v.total ? `${fmt.size(v.used || 0)} of ${fmt.size(v.total)}` : fmt.size(v.used)}</small></div>${v.total ? html`<div class="mq-meter-track" data-tip="${Math.round(p)}% used, ${fmt.size(v.total - (v.used || 0))} free"><span style="--p:${p}%" data-tone="${p >= 92 ? 'bad' : p >= 80 ? 'warn' : 'info'}"></span></div>` : ''}</div>`;
     })}</div>`);
   }
-  function integrationsPanel(ws) {
-    const list = ws.integrations || [];
-    const bad = list.filter(i => i.state !== 'ok').length;
-    const order = [...list].sort((a, b) => (a.state === 'ok') - (b.state === 'ok'));
-    const href = MQ.to('settings', null, { tab: 'integrations' });
-    return panel('Integrations', list.length, headLink(href, 'Settings'), list.length ? html`<div class="home-int-list">${order.map(i => html`<a class="home-int-row${i.state !== 'ok' ? ' home-int-row--warn' : ''}" href="${href}" data-tip="${i.detail || ''}"><b>${i.name || i.type || ''}</b><span class="home-int-role">${i.state !== 'ok' ? i.detail || i.role || '' : i.role || ''}</span><span data-tip="${MQ.state(i.state).label}">${MQ.stateDot(i.state, ' ')}</span></a>`)}</div>
-      <div class="mq-panel-foot">${bad ? `${fmt.num(list.length - bad)} healthy, ${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : 'All healthy'}</div>`
-      : html`<div class="mq-panel-body muted"><span>No integrations</span> <a class="mq-link" href="${MQ.to('setup')}">Add integration</a></div>`);
+  /* The stack at a glance (MQ.stack): what the installation needs from outside, then every integration under the
+     role it fills. A required role with nothing in it reads Not configured; a role Singularr fills by itself and no
+     integration extends is its own and not listed. An integration not configured in a role that does not require it
+     is Off, as Settings shows it (MQ.stack.stateOf). Without the stack's facts, the workspace's integrations. */
+  /* An integration's role in its row where its own role text is empty, and the name of a required role with
+     nothing in it. */
+  const ONE = { downloads: 'Download client', indexers: 'Indexer manager', catalog: 'Manager' };
+  const EMPTY = { downloads: 'Download client', catalog: 'Managers', search: 'Managers', import: 'Managers' };
+  const SHOWN = ['server', 'downloads', 'indexers', 'catalog', 'requests', 'playback', 'processing'];
+  /* A row's state that needs attention: what fails, and a required role with nothing in it. */
+  const asks = state => state === 'warn' || state === 'down';
+  function stackRows(roles) {
+    const rows = [];
+    for (const r of roles.filter(x => SHOWN.includes(x.id))) {
+      const href = MQ.to('settings', null, { tab: 'integrations', role: r.id });
+      for (const i of r.services) {
+        /* A configured client that takes no grab asks for attention here as in Needs attention, with the role's
+           line (Grabs need qBittorrent or SABnzbd). */
+        const gap = r.state === 'gap' && i.configured !== false;
+        const state = gap ? 'warn' : MQ.stack.stateOf(r, i);
+        rows.push({ name: i.name || i.type, sub: gap ? r.line || r.word : asks(state) ? i.detail || '' : i.role || ONE[r.id] || r.label, state, href: MQ.to('settings', null, { tab: 'integrations', role: r.id, open: i.id }) });
+      }
+      /* The direct indexers have no status of their own (Settings shows none): no dot and no place in the counts,
+         unless they are all paused. */
+      if (r.feeds.length) rows.push({ name: r.label, sub: MQ.plural(r.feeds.length, 'direct indexer'), state: r.state === 'paused' ? 'warn' : 'feeds', href });
+      if (r.required && !r.services.length && !r.feeds.length && r.state !== 'unknown') rows.push({ name: EMPTY[r.id] || r.label, sub: 'Not configured', state: 'warn', href });
+    }
+    return rows;
+  }
+  /* The required roles of the stack that need attention for what they hold, not for an integration that fails
+     (the server lists those): an empty role, a role whose clients take no grab, indexers all paused
+     (MQ.stack.lacking). One row each, named as the Integrations panel names them. */
+  function roleAttention(roles) {
+    return MQ.stack.lacking(roles).filter(r => SHOWN.includes(r.id))
+      .map(r => ({ kind: 'role', id: r.id, title: EMPTY[r.id] || r.label, reason: r.state === 'gap' ? r.line || r.word : r.word, href: MQ.to('settings', null, { tab: 'integrations', role: r.id }) }));
+  }
+  function integrationsPanel(ws, roles) {
+    const settings = MQ.to('settings', null, { tab: 'integrations' });
+    const rows = roles ? stackRows(roles) : (ws.integrations || []).map(i => ({ name: i.name || i.type || '', sub: i.state !== 'ok' ? i.detail || i.role || '' : i.role || '', state: i.state, href: settings }));
+    const ok = rows.filter(r => r.state === 'ok').length;
+    const off = rows.filter(r => r.state === 'off').length;
+    const bad = rows.filter(r => r.state !== 'feeds').length - ok - off;
+    /* What needs attention first, then what is healthy (the direct indexers in their place), then what is off. */
+    const rank = r => (r.state === 'ok' || r.state === 'feeds' ? 1 : r.state === 'off' ? 2 : 0);
+    const order = [...rows].sort((a, b) => rank(a) - rank(b));
+    const foot = bad ? `${fmt.num(ok)} healthy, ${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : off ? `${fmt.num(ok)} healthy, ${fmt.num(off)} off` : 'All healthy';
+    const count = roles ? roles.filter(r => SHOWN.includes(r.id)).reduce((n, r) => n + r.services.length, 0) : rows.length;
+    const dot = r => (r.state === 'feeds' ? html`<span></span>` : html`<span data-tip="${MQ.state(r.state).label}">${MQ.stateDot(r.state, ' ')}</span>`);
+    return panel('Integrations', count, headLink(settings, 'Settings'), rows.length ? html`<div class="home-int-list">${order.map(r => html`<a class="home-int-row${asks(r.state) ? ' home-int-row--warn' : ''}" href="${r.href}" data-tip="${r.sub || ''}"><b>${r.name}</b><span class="home-int-role">${r.sub}</span>${dot(r)}</a>`)}</div>
+      <div class="mq-panel-foot">${foot}</div>`
+      : html`<div class="mq-panel-body home-quiet">${icon('plug')}<span>No integrations</span></div>`);
   }
 
   /* ------------------------------------------------------- recently added */
@@ -328,13 +376,15 @@
   MQ.page({
     id: 'home', title: 'Home',
     async render(root, ws) {
-      const [homeRec, act, req, cal, sessions] = await Promise.all([
+      const [homeRec, act, req, cal, sessions, stackFacts] = await Promise.all([
         lean('home.json', '/home', j => Array.isArray(j.stats)),
         lean('activity.json', '/activity/queue', j => Array.isArray(j.queue)),
         lean('requests.json', '/requests', j => Array.isArray(j.requests)),
         lean('calendar.json', '/calendar', j => Array.isArray(j.items)),
         MQ.api('/server/sessions'),
+        MQ.stack.facts(ws).catch(() => null),
       ]);
+      const roles = stackFacts ? MQ.stack.build(stackFacts) : null;
       /* Live without its route, Home is put together from what the server does answer: the workspace, the queue,
          the requests, the calendar and the sessions. Nothing of the sample set is shown as this server's. */
       const real = !!homeRec;
@@ -342,7 +392,7 @@
       const queue = act?.queue || [];
       const waitIds = new Set(home.requests || []);
       const d = {
-        home, queue, moving: queue.filter(q => !['seeding', 'completed', 'failed'].includes(q.stage)), real, ws, queueKnown: !!act, requestsKnown: !!req,
+        home, queue, moving: queue.filter(q => !['seeding', 'completed', 'failed'].includes(q.stage)), real, ws, queueKnown: !!act, requestsKnown: !!req, roles,
         waiting: (req?.requests || []).filter(r => r.title && (r.status === 'requested' || r.status === 'pending' || waitIds.has(r.id))).sort((a, b) => new Date(b.at) - new Date(a.at)),
       };
       /* Playing now: the server's sessions when live, the sample's in the demo. */
@@ -362,10 +412,12 @@
         ${stats(statList, ws)}
         <div class="mq-grid-2 home-cols">
           <div class="mq-stack home-col"><div id="attention"></div><div id="waiting"></div><div id="queue"></div>${storagePanel(ws.storage || (real ? home.storage : null) || [])}</div>
-          <aside class="mq-stack home-col" id="playing">${playingPanel(playing, !live && !(real && MQ.live))}${weekPanel((real ? home.upcoming : null) || cal?.items || null)}${integrationsPanel(ws)}</aside>
+          <aside class="mq-stack home-col" id="playing">${playingPanel(playing, !live && !(real && MQ.live))}${weekPanel((real ? home.upcoming : null) || cal?.items || null)}${integrationsPanel(ws, roles)}</aside>
         </div>
         ${real ? addedRows(home.added) : ''}</div>`);
       attentionPanel($('#attention', root), d, ws);
+      /* The sidebar's Services line counts the roles Needs attention lists. */
+      MQ.servicesLine?.(ws, roleAttention(roles).length);
       requestsPanel($('#waiting', root), d);
       queuePanel($('#queue', root), d);
     },

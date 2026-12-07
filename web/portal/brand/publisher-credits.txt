@@ -1,0 +1,52 @@
+Publisher artwork in Singularr
+
+The rating icons use the original artwork from Seerr v3.5.2.
+Source revision: 18a90b4ed962cc56abc9087e305da5c18a3c7275
+https://github.com/seerr-team/seerr/tree/18a90b4ed962cc56abc9087e305da5c18a3c7275/src/assets
+
+Sprite symbols and upstream paths:
+  rt-rotten: src/assets/rt_rotten.svg
+  rt-fresh: src/assets/rt_fresh.svg
+  rt-hot: src/assets/rt_aud_fresh.svg
+  rt-stale: src/assets/rt_aud_rotten.svg
+  imdb: src/assets/services/imdb.svg
+  tmdb: src/assets/tmdb_logo.svg
+  trakt: src/assets/services/trakt.svg
+  tvdb: src/assets/services/tvdb.svg
+
+Only the outer SVG wrappers were replaced with sprite symbols. The viewBoxes, paths,
+colors and gradients are the originals. MovieDetails and TvDetails import these
+rating assets directly. The optional publisher classifications use the same fresh,
+rotten, upright and spilled variants. Numeric-only observations use the 60% cutoff.
+
+Rotten Tomatoes® publishes mark and score usage guidelines, including the request
+process, attribution and title backlinks.
+https://www.rottentomatoes.com/help_desk/licensing
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+https://developer.themoviedb.org/docs/faq
+Publisher names and marks belong to their respective owners.
+
+Seerr's software license follows.
+https://github.com/seerr-team/seerr/blob/18a90b4ed962cc56abc9087e305da5c18a3c7275/LICENSE
+
+MIT License
+
+Copyright (c) 2020 sct
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

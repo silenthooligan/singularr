@@ -516,6 +516,8 @@
   .mq-badge--plain { background: var(--raised-2); color: var(--text); font-weight: 600; }
   [data-tone="ok"] { --tone: var(--ok); } [data-tone="warn"] { --tone: var(--warn); } [data-tone="bad"] { --tone: var(--bad); }
   [data-tone="info"] { --tone: var(--info); } [data-tone="proc"] { --tone: var(--proc); } [data-tone="mute"] { --tone: var(--mute); }
+  /* Singularr's own: a role it fills itself (Built in). */
+  [data-tone="self"] { --tone: var(--accent); }
 
   .mq-progress { display: inline-grid; grid-template-columns: minmax(48px, 1fr) auto; gap: 8px; align-items: center; inline-size: 100%; min-inline-size: 96px; }
   .mq-progress-track { block-size: 4px; border-radius: 2px; background: var(--raised-2); overflow: hidden; }

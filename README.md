@@ -25,9 +25,9 @@ Singularr is a self-hosted media manager for Plex. On the development build, an 
 
 | | Singularr Native | Connected stack |
 |---|---|---|
-| Start with | Plex and Singularr. Add metadata providers, a download client or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
+| Start with | Plex, a download client and an indexer. Add metadata providers or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
 | What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
-| Where the work happens | Singularr owns scoring and viewer access. Owners grant access to individual Plex accounts. Native interactive search queries direct indexers for a movie or individual episode. Automated acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
+| Where the work happens | Singularr owns scoring and viewer access. With Seerr, it admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. Native interactive search queries direct indexers for a movie or individual episode. Automated acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
 
 On the development build, open **Setup → Libraries** or **Activity → Storage** to check an import destination. Each observation names the service that supplied it. Enter the expected file size to see whether a folder has enough space.
 

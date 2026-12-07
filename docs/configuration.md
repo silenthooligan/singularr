@@ -9,9 +9,9 @@ them unset.
 
 On the development build, sign in through your workspace proxy as the configured owner and open Home. A fresh workspace opens Setup even when Plex or other services are already configured. Return to Home from another browser or device to resume the saved step. Existing installations keep their usual start page. Viewers use the Requests portal.
 
-Work through Management, Media server, Integrations, Libraries and People, then review the result. Optional services can wait. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
+On **Singularr Native**, the default, work through Management, Media server, Download client, Indexers, Libraries and People, then review the result. A media server, a download client and at least one indexer are what Native needs from outside; Singularr keeps the catalog, searches, sends grabs, takes requests and records plays itself. On the **Connected stack**, a Managers step for Radarr, Sonarr and the services beside them takes the place of Download client and Indexers. Optional services can wait: Settings → Integrations lists each role, what fills it and what an added service changes. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
 
-The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"integrations"}`. When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"connected"}`. Omit `managementPath` to keep the active choice. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
+The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Native) or `{"from":"server","step":"integrations"}` (Connected). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"connected"}`. Omit `managementPath` to keep the active choice. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
 
 ### Connect Plex from setup
 
@@ -37,7 +37,7 @@ Open **Setup → Management** or **Settings → General → Library management**
 
 | Path | Configure |
 |---|---|
-| Singularr Native | Connect Plex. Add TMDB for discovery, or optional download clients and a Tdarr worker. Prowlarr can supply an indexer inventory. Leave Radarr, Sonarr and Seerr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
+| Singularr Native | Connect Plex, a download client and at least one indexer, direct or through Prowlarr. Add TMDB for discovery and a Tdarr worker when needed. Seerr can add the requests made there and publisher ratings. Leave the Radarr and Sonarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
 | Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
@@ -93,7 +93,7 @@ A manager mapping row includes `mappingAssessment`. Automations can use these st
 
 On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a fresh Native installation.
 
-Connected installations continue to admit Plex accounts synced from Seerr. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
+With Seerr, Singularr admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
 
 The workspace owner can list access with `GET /api/v1/requests/viewers` and update one Plex account with `PUT /api/v1/requests/viewers/{plex_account_id}`. Send `{"allowed":true,"displayName":"Movie fan"}` to grant access or `{"allowed":false}` to revoke it. The display name is optional. These routes require the owner session.
 
@@ -103,7 +103,7 @@ A viewer can choose an individual episode from its season page and track it in *
 
 For the equivalent API flow, read `GET /api/v1/requests/intents?scope=episode`, then `GET /api/v1/requests/intents/{id}/episode`. The detail returns the current state and permitted actions. Post to its `/approve`, `/import` or `/verify` endpoint. Send the selected candidate’s `downloadId` and `selection` to import. A changed offer returns HTTP 409 and requires the owner to review the new choice.
 
-A management service with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
+A Radarr or Sonarr connection with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Seerr selects no path: it supplies requests and publisher ratings on either one. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
 
 `GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, send `{"values":{"general.managementPath":"connected"}}` to `PATCH /api/v1/settings`. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
 

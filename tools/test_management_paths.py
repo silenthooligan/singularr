@@ -28,6 +28,12 @@ class QuietFiles(SimpleHTTPRequestHandler):
         pass
 
 
+class QuietServer(ThreadingHTTPServer):
+    """The checks' file server. A page asks for all its scripts and stylesheets at once; the default backlog of
+    five refuses some of them on Windows now and then, and the page never draws."""
+    request_queue_size = 128
+
+
 def check(browser, base, width, locked):
     page = browser.new_page(viewport={"width": width, "height": 850})
     errors = []
@@ -35,7 +41,7 @@ def check(browser, base, width, locked):
     state = {"value": "connected" if locked else "native"}
     writes = []
     types = [
-        {"type": "radarr", "label": "Radarr", "group": "manager"},
+        {"type": "radarr", "label": "Radarr", "group": "manager", "selectsConnected": True},
         {"type": "tdarr", "label": "Tdarr", "group": "worker"},
         {"type": "tautulli", "label": "Tautulli", "group": "playback"},
         {"type": "prowlarr", "label": "Prowlarr", "group": "indexers", "available": True},
@@ -83,7 +89,7 @@ def check(browser, base, width, locked):
         native.focus()
         page.keyboard.press("ArrowRight")
         expect(connected).to_be_checked()
-        expect(page.get_by_text("Radarr handles movie acquisition", exact=False)).to_be_visible()
+        expect(page.locator(".su-stack [data-need='Required'] dt")).to_have_text(["Media server", "Catalog", "Search", "Import"])
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         go.press("Enter")
         expect(page.get_by_role("alert")).to_have_text("Please retry")
@@ -92,7 +98,7 @@ def check(browser, base, width, locked):
     expect(heading).to_be_focused()
     if not locked:
         assert writes == [{"general.managementPath": "connected"}] * 2
-    page.get_by_role("link", name="Integrations", exact=True).click()
+    page.get_by_role("link", name="Managers", exact=True).click()
     expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
     expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
     expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=prowlarr")
@@ -107,12 +113,15 @@ def check(browser, base, width, locked):
         expect(connected).to_be_checked()
         native.check()
         go.click()
-        page.get_by_role("link", name="Integrations", exact=True).click()
+        # Native asks for what Singularr cannot do by itself: no manager, and no optional service, in its steps.
+        expect(page.get_by_role("link", name="Managers", exact=True)).to_have_count(0)
+        page.get_by_role("link", name="Indexers", exact=True).click()
+        expect(page.get_by_role("heading", name="Add indexers")).to_be_visible()
         expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_count(0)
-        expect(page.get_by_role("link", name="Tdarr", exact=True)).to_be_visible()
-        expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="Tdarr", exact=True)).to_have_count(0)
+        expect(page.get_by_role("link", name="Tautulli", exact=True)).to_have_count(0)
         expect(page.get_by_text("Indexer helpers", exact=True)).to_be_visible()
-        expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=prowlarr")
+        expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=indexers#tab=integrations&configure=prowlarr")
     assert not errors, errors
     page.close()
 
@@ -393,10 +402,10 @@ def onboarding(browser, base, width):
                           localStorage.setItem('mq:ws',JSON.stringify({name:'Old',libraries:[]}));""")
     page.goto(base + '/')
     expect(page).to_have_url(re.compile(r"/setup#step=path$"))
-    expect(page.get_by_role("heading",name="Choose your management path")).to_be_visible()
+    expect(page.get_by_role("heading",name="Choose the management path")).to_be_visible()
     stale_choice=ctx.new_page()
     stale_choice.goto(base+"/setup")
-    expect(stale_choice.get_by_role("heading",name="Choose your management path")).to_be_visible()
+    expect(stale_choice.get_by_role("heading",name="Choose the management path")).to_be_visible()
     page.bring_to_front()
     page.get_by_role("radio",name="Connected stack",exact=False).check()
     state["fail"] = True
@@ -449,11 +458,11 @@ def onboarding(browser, base, width):
     page.reload()
     expect(page.get_by_role("heading",name="Connect the media server")).to_be_visible()
     page.get_by_role("button",name="Continue").click()
-    expect(page.get_by_role("heading",name="Add integrations")).to_be_visible()
+    expect(page.get_by_role("heading",name="Connect managers")).to_be_visible()
     second.bring_to_front()
     second.get_by_role("link",name="People",exact=True).click()
     expect(second.get_by_role("status")).to_contain_text("another tab")
-    expect(second.get_by_role("heading",name="Add integrations")).to_be_visible()
+    expect(second.get_by_role("heading",name="Connect managers")).to_be_visible()
     second.close()
     page.bring_to_front()
 
@@ -476,7 +485,7 @@ def onboarding(browser, base, width):
     state["path"] = "native"  # A settings edit from another process during this visit.
     page.get_by_role("button",name="Retry review").click()
     expect(page.locator(".su-summary dt",has_text="Management path").locator("..").locator("dd")).to_have_text("Singularr Native")
-    expect(page.get_by_role("heading",name="Review your setup")).to_be_visible()
+    expect(page.get_by_role("heading",name="Review the setup")).to_be_visible()
     expect(page.get_by_text("Plex failed the connection test",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","bad")
     state["probe"] = True
@@ -505,7 +514,8 @@ def onboarding(browser, base, width):
     expect(page.get_by_text("Plex connection still needed",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","info")
     expect(page.get_by_text("No libraries discovered",exact=True)).to_be_visible()
-    expect(page.get_by_text("0 configured integrations",exact=True)).to_be_visible()
+    # The path is Native by now: the review names what it needs from outside.
+    expect(page.locator(".su-summary > div").filter(has_text="Download client")).to_contain_text("Not configured")
     page.get_by_role("button",name="Skip setup",exact=True).click()
     chooser = page.get_by_role("dialog")
     chooser.get_by_role("button",name="Cancel").click()
@@ -558,7 +568,7 @@ def onboarding(browser, base, width):
 
 def run(browser):
     folder = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(folder))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(folder))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             for width in (390, 1440):
