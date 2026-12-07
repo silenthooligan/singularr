@@ -1,22 +1,25 @@
-//! Owner administration of access to the Plex Requests portal.
+//! Owner administration of access to the Plex Requests portal, and of the removals the request
+//! site's passes hold (accounts the site no longer lists keep their portal access until then).
 use super::{
+    pages::model::{Attention, RemovalHold},
     routes::{ApiJson, ApiPath},
     state::AppState,
 };
 use crate::{
     core::{
         auth::Caller,
+        config::IntegrationType,
         error::{AppError, AppResult},
         schema::ProblemDoc,
     },
-    requests::{model::PortalViewer, store},
+    requests::{model::PortalViewer, store, sync},
 };
 use axum::{
     Extension, Json, Router,
     extract::State,
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
@@ -140,16 +143,172 @@ async fn update(
     Ok(reply(ViewerAccess::from(viewer)))
 }
 
+/// What the owner's apply removed.
+#[derive(Serialize, ToSchema)]
+struct RemovalsApplied {
+    /// Requests removed from the mirror, each with its journal event.
+    requests: usize,
+    /// Accounts removed: their portal sessions ended with them.
+    accounts: usize,
+}
+
+/// Remove's body: the holds the bell's item names.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ApplyRemovals {
+    /// The item's `holds`, one per pass at most.
+    holds: Vec<RemovalHold>,
+}
+
+/// The holds a Remove names: at least one, each pass once.
+fn named_holds(holds: Vec<RemovalHold>) -> AppResult<Vec<sync::NamedHold>> {
+    let mut named: Vec<sync::NamedHold> = Vec::new();
+    for h in holds {
+        let known = [store::REQUESTS, store::ACCOUNTS].contains(&h.pass.as_str());
+        if !known || h.count < 1 || named.iter().any(|n| n.pass == h.pass) {
+            return Err(AppError::bad_request(
+                "Send the holds as the bell lists them: requests or accounts, each once.",
+            ));
+        }
+        named.push(sync::NamedHold {
+            pass: h.pass,
+            count: h.count,
+            since: h.since,
+            set_since: h.set_since,
+        });
+    }
+    if named.is_empty() {
+        return Err(AppError::bad_request(
+            "Send the holds to apply, as the bell lists them.",
+        ));
+    }
+    Ok(named)
+}
+
+/// Apply now the removals the bell's item names: the requests and the accounts the request
+/// site's last complete reads no longer listed, while the listing was far shorter than what is
+/// stored or held an entry it could not read. Each hold named is applied only if it still holds
+/// as many rows since the same times (holding began, the rows held were first lacked together);
+/// else nothing changes (409). A hold the item does not name stays. A removed account's portal
+/// sessions end with it. A sync that is writing these rows, or a portal sign-in of an account
+/// removed, makes it wait two seconds at most (then 409).
+#[utoipa::path(post, path="/api/v1/requests/removals", tag="requests", request_body=ApplyRemovals,
+    responses(
+    (status=200, body=RemovalsApplied), (status=400, body=ProblemDoc), (status=401, body=ProblemDoc),
+    (status=403, body=ProblemDoc), (status=409, body=ProblemDoc)))]
+async fn apply_removals(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    ApiJson(asked): ApiJson<ApplyRemovals>,
+) -> AppResult<Response> {
+    caller.owner_only("Request and account removals")?;
+    if !same_site_write(&headers, state.config.workspace.url.as_deref()) {
+        return Err(AppError::Forbidden(
+            "Apply removals from the owner workspace.".into(),
+        ));
+    }
+    let named = named_holds(asked.holds)?;
+    match sync::apply_held(
+        &state.pool,
+        &state.journal,
+        crate::engines::model::SITE,
+        &caller.actor(),
+        &named,
+    )
+    .await
+    {
+        Ok(applied) => Ok(reply(RemovalsApplied {
+            requests: applied.requests,
+            accounts: applied.accounts,
+        })),
+        Err(sync::ApplyError::Changed) => Ok(super::config::conflict_of(
+            "Removals changed",
+            "What is on hold changed since this page was read. Reload to see it.",
+        )),
+        Err(sync::ApplyError::Busy) => Ok(super::config::conflict_of(
+            "In use",
+            "A sync or a portal sign-in is using these rows. Try again in a moment.",
+        )),
+        Err(sync::ApplyError::Db(e)) => Err(e.into()),
+    }
+}
+
+/// How long removals wait on hold before the bell names them: six reads at the default
+/// interval, past the three a real shrink of the site needs to be applied by itself.
+const REMOVALS_PERSIST: i64 = 30 * 60;
+
+/// The bell's item for removals on hold that persist: one for the request site, with what each
+/// pass holds (`holds`), which the action that applies them sends back
+/// (`POST /api/v1/requests/removals`).
+pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
+    let held: Vec<store::HeldRemovals> = store::held_removals(&state.pool, REMOVALS_PERSIST)
+        .await?
+        .into_iter()
+        .filter(|h| h.site == crate::engines::model::SITE)
+        .collect();
+    let Some(since) = held.iter().map(|h| h.since).min() else {
+        return Ok(Vec::new());
+    };
+    let count = |what: &str| {
+        held.iter()
+            .filter(|h| h.what == what)
+            .map(|h| h.count)
+            .sum::<i64>()
+    };
+    let parts: Vec<String> = [
+        (store::ACCOUNTS, "account", "accounts"),
+        (store::REQUESTS, "request", "requests"),
+    ]
+    .into_iter()
+    .filter(|(what, _, _)| count(what) > 0)
+    .map(|(what, one, many)| crate::core::units::counted(count(what), one, many))
+    .collect();
+    let name = state
+        .config
+        .integrations
+        .iter()
+        .find(|i| i.kind == IntegrationType::Seerr)
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "Seerr".to_string());
+    Ok(vec![Attention {
+        id: "removals-requests".to_string(),
+        kind: "removals".to_string(),
+        title: name,
+        detail: format!("{} no longer listed", parts.join(" and ")),
+        tone: "warn".to_string(),
+        since: Some(since),
+        act: None,
+        page: None,
+        holds: held
+            .iter()
+            .map(|h| RemovalHold {
+                pass: h.what.clone(),
+                count: h.count,
+                since: h.since,
+                set_since: h.set_since,
+            })
+            .collect(),
+    }])
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/requests/viewers", get(viewers))
         .route("/requests/viewers/{plex_account_id}", put(update))
+        .route("/requests/removals", post(apply_removals))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(viewers, update),
-    components(schemas(ViewerAccess, ChangeAccess))
+    paths(viewers, update, apply_removals),
+    components(schemas(
+        ViewerAccess,
+        ChangeAccess,
+        ApplyRemovals,
+        RemovalHold,
+        RemovalsApplied
+    ))
 )]
 struct PortalViewersApi;
 

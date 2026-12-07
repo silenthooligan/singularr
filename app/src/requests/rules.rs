@@ -85,6 +85,14 @@ pub fn status_word(request: i32, media: i32) -> &'static str {
     }
 }
 
+/// Whether a move of the one-word status is the request's approval: out of `pending` to
+/// `approved`, `processing` or `available`. Seerr approves a request and sets its media to
+/// processing in one step, so the approval seldom reads `approved`. A move back to `approved`
+/// from another word is no second approval.
+pub fn is_approval(from: &str, to: &str) -> bool {
+    from == "pending" && matches!(to, "approved" | "processing" | "available")
+}
+
 /// The rules' settings (from the configuration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {

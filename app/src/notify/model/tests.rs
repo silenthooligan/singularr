@@ -96,11 +96,28 @@ fn journal_kinds_map_to_events() {
     let none = json!({});
     for (kind, body, event) in [
         ("request_added", none.clone(), Some("request.created")),
+        ("request_added", json!({"first_read": true}), None),
         (
             "request_status_changed",
-            json!({"to": "approved"}),
+            json!({"from": "pending", "to": "approved"}),
             Some("request.approved"),
         ),
+        (
+            "request_status_changed",
+            json!({"from": "pending", "to": "processing"}),
+            Some("request.approved"),
+        ),
+        (
+            "request_status_changed",
+            json!({"from": "pending", "to": "available"}),
+            Some("request.approved"),
+        ),
+        (
+            "request_status_changed",
+            json!({"from": "processing", "to": "approved"}),
+            None,
+        ),
+        ("request_status_changed", json!({"to": "approved"}), None),
         (
             "request_status_changed",
             json!({"to": "declined"}),

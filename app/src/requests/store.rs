@@ -1,9 +1,9 @@
 //! SQL over the tables `requests` owns: `requests`, `request_media`, `seerr_users`,
-//! `discover_items`, `face_settings`, `request_intents`, `request_sessions` and
-//! `request_session_ends`, and the `face_*` views Singularr Requests reads. The statements that
-//! keep the portal's role (`requests::role`) are here too.
+//! `discover_items`, `face_settings`, `request_intents`, `request_sessions`,
+//! `request_session_ends` and `request_site_reads`, and the `face_*` views Singularr Requests
+//! reads. The statements that keep the portal's role (`requests::role`) are here too.
 
-use super::diff::{RequestFacts, StoredRequest};
+use super::diff::{Held, RequestFacts, StoredRequest};
 use super::model::{
     FaceAccount, FaceDiscoverItem, FaceMyRequest, FaceRules, FaceSession, PortalViewer,
     RequestCounts, RequestIntent,
@@ -12,6 +12,10 @@ use crate::core::model::Paging;
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
+
+mod passes;
+
+pub use passes::*;
 
 /// A stored request with the title Seerr gave for it.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -495,8 +499,8 @@ pub async fn upsert_media(
 }
 
 /// The looked-up titles for these TMDB ids: kind, TMDB id, title.
-pub async fn media_titles(
-    pool: &PgPool,
+pub async fn media_titles<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     tmdb_ids: &[i64],
 ) -> Result<Vec<(String, i64, Option<String>)>, sqlx::Error> {
     if tmdb_ids.is_empty() {
@@ -506,7 +510,7 @@ pub async fn media_titles(
         "SELECT kind, tmdb_id, title FROM request_media WHERE tmdb_id = ANY($1)",
     )
     .bind(tmdb_ids.to_vec())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
 }
 
@@ -534,16 +538,17 @@ pub struct SeerrUserWrite {
     pub is_owner: bool,
 }
 
-/// Write a site's accounts. With `complete` (every page was read), accounts the site no longer
-/// lists are removed. Returns (written, removed).
+/// Write a site's accounts, each under a savepoint: an account the database refuses is skipped
+/// and the others are written. Returns (written, refused).
 pub async fn write_seerr_users(
     conn: &mut PgConnection,
     site: &str,
     users: &[SeerrUserWrite],
-    complete: bool,
 ) -> Result<(usize, usize), sqlx::Error> {
+    let (mut written, mut skipped) = (0, 0);
     for u in users {
-        sqlx::query(
+        let mut point = conn.begin().await?;
+        let upsert = sqlx::query(
             "INSERT INTO seerr_users (site, seerr_user_id, display_name, plex_id, plex_username,
                                       user_type, is_owner, synced_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, now())
@@ -560,39 +565,100 @@ pub async fn write_seerr_users(
         .bind(&u.plex_username)
         .bind(u.user_type)
         .bind(u.is_owner)
-        .execute(&mut *conn)
-        .await?;
+        .execute(&mut *point)
+        .await;
+        match upsert {
+            Ok(_) => {
+                point.commit().await?;
+                written += 1;
+            }
+            Err(e) if refused(&e) => {
+                tracing::warn!(account = u.seerr_user_id, error = %e, "an account the database refused is skipped");
+                point.rollback().await?;
+                skipped += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let removed = if complete {
-        let ids: Vec<i64> = users.iter().map(|u| u.seerr_user_id).collect();
-        sqlx::query("DELETE FROM seerr_users WHERE site = $1 AND NOT (seerr_user_id = ANY($2))")
-            .bind(site)
-            .bind(&ids)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected() as usize
-    } else {
-        0
-    };
-    Ok((users.len(), removed))
+    Ok((written, skipped))
+}
+
+/// The Seerr ids of a site's stored accounts.
+pub async fn seerr_user_ids(conn: &mut PgConnection, site: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT seerr_user_id FROM seerr_users WHERE site = $1")
+        .bind(site)
+        .fetch_all(conn)
+        .await
+}
+
+/// An account removed from a site's accounts: who it was, and what became of its portal access
+/// (`portal_access`): `ended` with it, `kept` by the owner's grant of its Plex account, or `none`
+/// when it had none (no Plex account).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RemovedAccount {
+    pub seerr_user_id: i64,
+    pub display_name: String,
+    pub portal_access: String,
+}
+
+/// Remove these accounts of a site; returns them by id. Their portal sessions end with them
+/// (the trigger `end_removed_viewer_sessions`), unless the owner admitted the Plex account on its
+/// own.
+pub async fn remove_seerr_users(
+    conn: &mut PgConnection,
+    site: &str,
+    seerr_user_ids: &[i64],
+) -> Result<Vec<RemovedAccount>, sqlx::Error> {
+    if seerr_user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // As the trigger decides: a Plex account of the request site keeps its sessions only by
+    // the owner's grant.
+    let mut removed: Vec<RemovedAccount> = sqlx::query_as(
+        "DELETE FROM seerr_users u WHERE u.site = $1 AND u.seerr_user_id = ANY($2)
+         RETURNING u.seerr_user_id, u.display_name,
+             CASE WHEN u.site <> 'plex' OR u.plex_id IS NULL THEN 'none'
+                  WHEN EXISTS (SELECT FROM request_viewer_grants g
+                               WHERE g.plex_account_id = u.plex_id AND g.allowed) THEN 'kept'
+                  ELSE 'ended' END AS portal_access",
+    )
+    .bind(site)
+    .bind(seerr_user_ids)
+    .fetch_all(conn)
+    .await?;
+    removed.sort_by_key(|a| a.seerr_user_id);
+    Ok(removed)
 }
 
 /// Remove the requests and accounts of request sites other than `keep` (all of them when no
-/// Seerr integration is configured). Returns (requests, accounts) removed.
+/// Seerr integration is configured). Returns how many requests went, and each account that went
+/// with its site, as [`remove_seerr_users`] removes it.
 pub async fn prune_sites(
     conn: &mut PgConnection,
     keep: Option<&str>,
-) -> Result<(u64, u64), sqlx::Error> {
+) -> Result<(u64, Vec<(String, RemovedAccount)>), sqlx::Error> {
     let requests = sqlx::query("DELETE FROM requests WHERE $1::text IS NULL OR site <> $1")
         .bind(keep)
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    let accounts = sqlx::query("DELETE FROM seerr_users WHERE $1::text IS NULL OR site <> $1")
+    let sites: Vec<(String, Vec<i64>)> = sqlx::query_as(
+        "SELECT site, array_agg(seerr_user_id ORDER BY seerr_user_id) FROM seerr_users
+         WHERE $1::text IS NULL OR site <> $1 GROUP BY site ORDER BY site",
+    )
+    .bind(keep)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut accounts = Vec::new();
+    for (site, ids) in sites {
+        let removed = remove_seerr_users(&mut *conn, &site, &ids).await?;
+        accounts.extend(removed.into_iter().map(|a| (site.clone(), a)));
+    }
+    // A site whose rows went is read again from nothing: that read is a first read.
+    sqlx::query("DELETE FROM request_site_reads WHERE $1::text IS NULL OR site <> $1")
         .bind(keep)
         .execute(&mut *conn)
-        .await?
-        .rows_affected();
+        .await?;
     Ok((requests, accounts))
 }
 
@@ -627,14 +693,6 @@ pub async fn accounts(pool: &PgPool, site: &str) -> Result<Vec<AccountRow>, sqlx
     .bind(site)
     .fetch_all(pool)
     .await
-}
-
-/// How many accounts of a site are stored.
-pub async fn seerr_user_count(pool: &PgPool, site: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM seerr_users WHERE site = $1")
-        .bind(site)
-        .fetch_one(pool)
-        .await
 }
 
 /// One title of a discover list, to store.
@@ -721,6 +779,57 @@ pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>
     qb.push(" WHERE state = 'new' ORDER BY id LIMIT ")
         .push_bind(limit);
     qb.build_query_as::<RequestIntent>().fetch_all(pool).await
+}
+
+/// The intents not picked up yet after `after`, oldest first: each id with its viewer's Plex
+/// account. Each is read on its own ([`intent`]), so one that cannot be read stops no other.
+pub async fn new_intent_ids(
+    pool: &PgPool,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, plex_account_id FROM request_intents WHERE state = 'new' AND id > $1
+         ORDER BY id LIMIT $2",
+    )
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Bound every lock wait of the transaction to `wait`: a portal transaction that holds a
+/// viewer's lock, or a row of that viewer's intents, holds the worker that long at most (the
+/// statement then fails with 55P03). The journal's own lock keeps its wait.
+pub async fn bound_lock_waits(
+    conn: &mut PgConnection,
+    wait: std::time::Duration,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", wait.as_millis().max(1)))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Set an intent that cannot be read failed, with its outcome; its seasons keep what is a
+/// season, so it reads again. Only an intent still `new` changes; returns whether it did.
+pub async fn fail_intent(
+    conn: &mut PgConnection,
+    id: i64,
+    outcome: &serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE request_intents SET state = 'failed', outcome = $2, processed_at = now(),
+                seasons = ARRAY(SELECT s FROM unnest(seasons) s WHERE s >= 0)
+         WHERE id = $1 AND state = 'new'",
+    )
+    .bind(id)
+    .bind(Json(outcome))
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Settle a viewer's outstanding receipts for this show through the selected one. Both
@@ -1128,12 +1237,19 @@ pub async fn claim_rating_batch(
         .bind(site).bind(interval).execute(pool).await?.rows_affected() == 1)
 }
 
-/// Respect a ratings provider's deadline across scheduled work and title detail requests.
+/// Respect a ratings provider's deadline across scheduled work and title detail requests. The
+/// wait is held to a day, and replaces the stored one: a later answer says when the site takes
+/// reads again, sooner or later than the last.
 pub async fn block_rating_site(pool: &PgPool, site: &str, seconds: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO request_rating_windows (connector,blocked_until)
-                 VALUES ($1,now()+($2::bigint * interval '1 second'))
-                 ON CONFLICT (connector) DO UPDATE SET blocked_until=greatest(request_rating_windows.blocked_until, EXCLUDED.blocked_until)")
-        .bind(site).bind(seconds).execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO request_rating_windows (connector,blocked_until)
+                 VALUES ($1,now()+(least(greatest($2::bigint,1),86400) * interval '1 second'))
+                 ON CONFLICT (connector) DO UPDATE SET blocked_until=EXCLUDED.blocked_until",
+    )
+    .bind(site)
+    .bind(seconds)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1165,11 +1281,59 @@ pub async fn record_ratings(
     fence: DateTime<Utc>,
     readings: &[singularr_sdk::model::RatingSource],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE request_rating_sets SET readings=$5, observed_at=now(),
+    sqlx::query("UPDATE request_rating_sets SET readings=$5, observed_at=now(), failures=0, error=NULL,
                  retry_at=now()+CASE WHEN $5='[]'::jsonb THEN interval '7 days' ELSE interval '1 day' END
                  WHERE connector=$1 AND kind=$2 AND tmdb_id=$3 AND retry_at=$4")
         .bind(site).bind(kind).bind(tmdb).bind(fence).bind(Json(readings)).execute(pool).await?;
     Ok(())
+}
+
+/// A failed read of a title's ratings: its short reason is kept. A read the site answered with
+/// an error is the title's: it waits longer each time it fails in a row, 5 minutes, then an hour,
+/// then a day. A read the site did not answer (`answered` false: no connection, none in time) is
+/// no fault of the title: it counts no failure and the title waits 5 minutes. Returns the
+/// failures in a row, `None` when another read claimed the title since.
+pub async fn record_rating_failure(
+    pool: &PgPool,
+    site: &str,
+    kind: &str,
+    tmdb: i64,
+    fence: DateTime<Utc>,
+    reason: &str,
+    answered: bool,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE request_rating_sets SET failures=failures+$6::int, error=left($5,200),
+             retry_at=now()+CASE WHEN $6::int=0 THEN interval '5 minutes'
+                                 WHEN failures>=2 THEN interval '1 day'
+                                 WHEN failures=1 THEN interval '1 hour'
+                                 ELSE interval '5 minutes' END
+         WHERE connector=$1 AND kind=$2 AND tmdb_id=$3 AND retry_at=$4 RETURNING failures",
+    )
+    .bind(site)
+    .bind(kind)
+    .bind(tmdb)
+    .bind(fence)
+    .bind(reason)
+    .bind(i32::from(answered))
+    .fetch_optional(pool)
+    .await
+}
+
+/// The titles whose ratings wait for their next read after a failed one, by the reason kept on
+/// them, the most first: a connector's, among the titles its batches read (the catalog's and the
+/// discover lists').
+pub async fn waiting_ratings(pool: &PgPool, site: &str) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.error, count(*) FROM request_rating_sets r
+         WHERE r.connector=$1 AND r.error IS NOT NULL AND r.tmdb_id>0
+           AND (EXISTS (SELECT FROM titles t WHERE t.kind=r.kind AND t.tmdb_id=r.tmdb_id)
+                OR EXISTS (SELECT FROM discover_items d WHERE d.kind=r.kind AND d.tmdb_id=r.tmdb_id))
+         GROUP BY r.error ORDER BY count(*) DESC, r.error",
+    )
+    .bind(site)
+    .fetch_all(pool)
+    .await
 }
 
 /// Each lane advances unseen gaps, due revisits, and unseen titles that already have an RT

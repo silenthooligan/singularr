@@ -970,10 +970,13 @@ pub struct SiteRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteRequestPage {
     pub requests: Vec<SiteRequest>,
-    /// Results on the page that could not be read (no id).
+    /// Results on the page that could not be read: no id, kind or date.
     pub unreadable: usize,
-    /// Requests on the site, over all pages.
-    pub total: i64,
+    /// The ids of the unreadable results that carry one: requests the site still holds.
+    pub unreadable_ids: Vec<i64>,
+    /// Requests on the site, over all pages. `None` when the page does not say: a listing
+    /// without its total is never taken as complete.
+    pub total: Option<i64>,
 }
 
 /// One account on a Seerr site, read only to know who may sign in to Singularr Requests and
@@ -996,8 +999,8 @@ pub struct SiteUserPage {
     pub users: Vec<SiteUser>,
     /// Results on the page that could not be read (no id).
     pub unreadable: usize,
-    /// Accounts on the site, over all pages.
-    pub total: i64,
+    /// Accounts on the site, over all pages. `None` when the page does not say.
+    pub total: Option<i64>,
 }
 
 /// What a site's title lookup says a title is.

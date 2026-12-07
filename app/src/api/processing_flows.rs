@@ -1831,6 +1831,7 @@ pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
             since: Some(s.since),
             act: None,
             page: None,
+            holds: Vec::new(),
         })
         .collect())
 }

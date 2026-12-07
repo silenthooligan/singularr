@@ -462,12 +462,14 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
     let text = |key: &str| body.get(key).and_then(Value::as_str);
     let flag = |key: &str| body.get(key).and_then(Value::as_bool);
     Some(match kind {
-        "request_added" => "request.created",
-        "request_status_changed" => match text("to")? {
-            "approved" => "request.approved",
-            "declined" => "request.declined",
-            "available" => "request.available",
-            "failed" => "request.failed",
+        // What the first read of a site found was there before: it is no new request.
+        "request_added" if flag("first_read") != Some(true) => "request.created",
+        // A request that leaves pending is approved once, whatever word it moves to.
+        "request_status_changed" => match (text("from"), text("to")?) {
+            (Some(from), to) if crate::requests::rules::is_approval(from, to) => "request.approved",
+            (_, "declined") => "request.declined",
+            (_, "available") => "request.available",
+            (_, "failed") => "request.failed",
             _ => return None,
         },
         "download_added" => "download.added",

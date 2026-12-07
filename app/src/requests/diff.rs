@@ -1,5 +1,5 @@
-//! Compare what a Seerr site lists now with what is stored for it. Pure, so the sync's
-//! decisions are tested without a database.
+//! Compare what a Seerr site lists now with what is stored for it, and decide what happens to
+//! the stored rows a listing lacks. Pure, so the sync's decisions are tested without a database.
 
 use chrono::{DateTime, Utc};
 
@@ -83,10 +83,75 @@ pub fn diff(stored: &[StoredRequest], incoming: &[RequestFacts], removals: bool)
     changes
 }
 
-/// A listing this much shorter than what is stored is refused: a site that answers with a
-/// fraction of its requests must not read as a mass removal.
-pub fn implausible(known: usize, listed: usize) -> bool {
+/// A listing this much shorter than what is stored is short: a site that answers with a
+/// fraction of its requests or accounts must not read as a mass removal at once.
+pub fn short(known: usize, listed: usize) -> bool {
     known >= 20 && listed * 2 < known
+}
+
+/// How many complete reads in a row must list the same short or doubtful listing before the
+/// rows it lacks are removed: the read that first shows it and two that confirm it, ten minutes
+/// apart at the default interval of five, and [`HOLD_MINUTES`] since those rows were first lacked
+/// together. A site that answers with a fraction of its rows while it starts or restores rarely
+/// gives the same fraction three times in a row, and a real removal (accounts deleted at the
+/// site, which keep their portal access until then) is applied within about fifteen minutes.
+pub const REPEATS: i32 = 3;
+
+/// How long the same rows are held at least, however quick the reads: a job run by hand three
+/// times in a row, or an interval of a minute, does not apply a short listing at once, nor the
+/// rows a hold that keeps changing lacks now.
+pub const HOLD_MINUTES: i64 = 10;
+
+/// The removals a pass holds back after a complete read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The site's ids of the stored rows the read did not list, sorted.
+    pub ids: Vec<i64>,
+    /// Complete reads in a row that listed the same.
+    pub reads: i32,
+    /// When holding began: it stays when the rows held change. `None` while nothing is held.
+    pub since: Option<DateTime<Utc>>,
+    /// When the rows held now were first lacked together: a read that lacks other rows sets it.
+    /// `None` while nothing is held.
+    pub set_since: Option<DateTime<Utc>>,
+}
+
+/// What one complete read does with the stored rows it lacks (`missing`): the ids to remove now,
+/// and what is held after it. A listing that is neither short nor doubtful (an entry without an
+/// id may be one of the missing rows) removes them at once. Otherwise they are held, and removed
+/// when [`REPEATS`] complete reads in a row lacked the same rows and they were first lacked
+/// [`HOLD_MINUTES`] ago or more. A read that lacks other rows starts the count and the minutes
+/// again; holding goes on from when it began.
+pub fn hold(
+    held: &Held,
+    mut missing: Vec<i64>,
+    doubtful: bool,
+    now: DateTime<Utc>,
+) -> (Vec<i64>, Held) {
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() || !doubtful {
+        return (missing, Held::default());
+    }
+    let same = held.ids == missing;
+    let reads = if same {
+        (held.reads + 1).min(REPEATS)
+    } else {
+        1
+    };
+    let set_since = held.set_since.filter(|_| same).unwrap_or(now);
+    if reads >= REPEATS && now - set_since >= chrono::Duration::minutes(HOLD_MINUTES) {
+        return (missing, Held::default());
+    }
+    (
+        Vec::new(),
+        Held {
+            ids: missing,
+            reads,
+            since: Some(held.since.unwrap_or(now)),
+            set_since: Some(set_since),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -160,9 +225,102 @@ mod tests {
     }
 
     #[test]
-    fn a_short_listing_is_implausible() {
-        assert!(!implausible(10, 0), "a small site may empty");
-        assert!(implausible(1500, 700));
-        assert!(!implausible(1500, 800));
+    fn a_short_listing_is_told_apart() {
+        assert!(!short(10, 0), "a small site may empty");
+        assert!(short(1500, 700));
+        assert!(!short(1500, 800));
+    }
+
+    /// The rule of F1 and F2: a short or doubtful listing holds its removals until the same
+    /// listing repeats; a full one removes at once; another listing starts the count again.
+    #[test]
+    fn a_held_removal_goes_once_the_same_listing_repeats() {
+        let at = |minute: u32| Utc.with_ymd_and_hms(2026, 12, 7, 10, minute, 0).unwrap();
+        let none = Held::default();
+        assert_eq!(
+            hold(&none, vec![3, 1], false, at(0)),
+            (vec![1, 3], none.clone())
+        );
+        assert_eq!(hold(&none, vec![], true, at(0)), (vec![], none.clone()));
+        let (now, first) = hold(&none, vec![3, 1, 3], true, at(0));
+        assert!(now.is_empty());
+        assert_eq!(
+            (first.ids.clone(), first.reads, first.since),
+            (vec![1, 3], 1, Some(at(0)))
+        );
+        let (now, second) = hold(&first, vec![1, 3], true, at(5));
+        assert!(now.is_empty());
+        assert_eq!((second.reads, second.since), (2, Some(at(0))));
+        // A read that lacks more rows starts the count and the minutes again; holding goes on
+        // from when it began.
+        let (now, other) = hold(&second, vec![1, 3, 4], true, at(10));
+        assert!(now.is_empty());
+        assert_eq!(
+            (other.reads, other.since, other.set_since),
+            (1, Some(at(0)), Some(at(10)))
+        );
+        let (_, again) = hold(&other, vec![1, 3, 4], true, at(15));
+        assert_eq!(
+            hold(&again, vec![4, 3, 1], true, at(20)),
+            (vec![1, 3, 4], none)
+        );
+        // The same is the same rows, not as many: other rows of the same number start again.
+        let (_, two) = hold(&first, vec![1, 3], true, at(5));
+        let (now, swapped) = hold(&two, vec![2, 4], true, at(30));
+        assert!(now.is_empty(), "other rows of the same number");
+        assert_eq!(
+            (swapped.ids, swapped.reads, swapped.since),
+            (vec![2, 4], 1, Some(at(0)))
+        );
+    }
+
+    /// S4 of the review of #178: three reads in seconds (a job run by hand, an interval of a
+    /// minute) do not apply a hold; it lasts ten minutes as well. N2 of its re-review: the ten
+    /// minutes count from when the rows held now were first lacked, so a hold past ten minutes
+    /// whose rows change keeps the new rows through three quick reads.
+    #[test]
+    fn a_hold_lasts_ten_minutes_however_quick_the_reads() {
+        let at = |minute: u32, second: u32| {
+            Utc.with_ymd_and_hms(2026, 12, 7, 10, minute, second)
+                .unwrap()
+        };
+        let mut held = Held::default();
+        for second in 0..3 {
+            let (now, next) = hold(&held, vec![1, 2], true, at(0, second));
+            assert!(now.is_empty(), "read {} at second {second}", second + 1);
+            held = next;
+        }
+        assert_eq!((held.reads, held.since), (3, Some(at(0, 0))));
+        let (now, held) = hold(&held, vec![1, 2], true, at(9, 59));
+        assert!(now.is_empty(), "nine minutes and 59 seconds");
+        assert_eq!(
+            hold(&held, vec![1, 2], true, at(10, 0)),
+            (vec![1, 2], Held::default())
+        );
+
+        let (_, mut held) = hold(&Held::default(), vec![1, 2], true, at(0, 0));
+        for second in 0..3 {
+            let (now, next) = hold(&held, vec![3, 4], true, at(30, second));
+            assert!(
+                now.is_empty(),
+                "read {} of other rows, 30 minutes on",
+                second + 1
+            );
+            held = next;
+        }
+        assert_eq!(
+            (held.reads, held.since),
+            (3, Some(at(0, 0))),
+            "holding began at 10:00"
+        );
+        let (now, held) = hold(&held, vec![3, 4], true, at(39, 59));
+        assert!(
+            now.is_empty(),
+            "nine minutes and 59 seconds of the other rows"
+        );
+        assert_eq!(
+            hold(&held, vec![3, 4], true, at(40, 0)),
+            (vec![3, 4], Held::default())
+        );
     }
 }

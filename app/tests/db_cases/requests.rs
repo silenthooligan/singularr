@@ -610,9 +610,10 @@ async fn the_accounts_of_a_site_are_read_without_addresses() {
     );
     let out = outbound(recorded.clone());
     let site = seerr_site(&out);
-    let report = singularr::requests::sync::users_pass(&t.pool, &site, &request_rules())
-        .await
-        .unwrap();
+    let report =
+        singularr::requests::sync::users_pass(&t.pool, &Journal::new(), &site, &request_rules())
+            .await
+            .unwrap();
     assert_eq!((report.read, report.unreadable), (3, 1));
     assert!(!report.complete, "an unreadable account keeps the others");
     let rows: Vec<(i64, String, Option<i64>, bool)> = sqlx::query_as(

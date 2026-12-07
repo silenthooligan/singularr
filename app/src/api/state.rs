@@ -300,19 +300,25 @@ pub async fn prune_unconfigured(
         .iter()
         .any(|i| i.kind == IntegrationType::Seerr)
         .then_some(crate::engines::seerr::SITE);
-    (report.requests, report.accounts) =
-        crate::requests::store::prune_sites(tx.conn(), site).await?;
+    let (requests, accounts) = crate::requests::store::prune_sites(tx.conn(), site).await?;
+    (report.requests, report.accounts) = (requests, accounts.len() as u64);
     report.engine_state = crate::engines::store::prune(tx.conn(), &keep).await?;
     report.access = crate::engines::store::prune_access(tx.conn(), &keep).await?;
     if !report.is_empty() {
-        tx.append_one(event(
+        let mut events = vec![event(
             "integrations_pruned",
             "config",
             "integrations",
             "config",
             serde_json::to_value(&report).unwrap_or_default(),
-        ))
-        .await?;
+        )];
+        // Each account that went names who lost access to the portal, as a pass's removal does.
+        events.extend(
+            accounts
+                .iter()
+                .map(|(site, a)| crate::requests::sync::account_pruned(site, a)),
+        );
+        tx.append(events).await?;
     }
     tx.commit().await?;
     Ok(report)

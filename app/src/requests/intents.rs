@@ -6,6 +6,11 @@
 //! would send to Seerr, on the requester's behalf (Seerr's `userId`). R1 is shadow: the
 //! intent's state becomes `shadow` with the outcome, and nothing reaches Seerr. HD only: what
 //! would be sent always says `is4k: false`.
+//!
+//! The portal's login cannot hold the worker: each intent is handled in a transaction whose lock
+//! waits are bounded ([`VIEWER_WAIT`]), so a portal transaction that holds a viewer stalls only
+//! that viewer's intents, until the next run. Each intent is read on its own: one that cannot
+//! be read is set `failed`, with its event, and the batch goes on.
 
 use super::model::RequestIntent;
 use super::rules::{RuleInput, Rules, season_gate, season_gate_with_held};
@@ -15,9 +20,11 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::model::{Page, Paging};
 use crate::core::runtime::{self, RunNow};
+use crate::core::store::lock_timed_out;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -91,26 +98,125 @@ fn shadow_outcome(
     })
 }
 
-/// Handle every intent that is still `new`. Returns how many were handled.
+/// How long the worker waits for a lock a portal transaction holds (a viewer's, or a row of
+/// that viewer's intents) before that intent waits for the next run. A sign-in or a request
+/// holds it for milliseconds; a portal whose connection stalls holds it for good.
+pub const VIEWER_WAIT: Duration = Duration::from_secs(2);
+
+/// What a run of the worker did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Handled {
+    /// Intents recorded with their outcome.
+    pub recorded: usize,
+    /// Intents that could not be read, set failed.
+    pub failed: usize,
+    /// Intents left for the next run: a portal transaction held their viewer past the wait.
+    pub waiting: usize,
+}
+
+impl Handled {
+    /// The job's line: `3 intents`, `3 intents, 1 failed, 1 waiting`.
+    pub fn line(&self) -> String {
+        let mut line = crate::core::units::counted(self.recorded as i64, "intent", "intents");
+        if self.failed > 0 {
+            line.push_str(&format!(", {} failed", self.failed));
+        }
+        if self.waiting > 0 {
+            line.push_str(&format!(", {} waiting", self.waiting));
+        }
+        line
+    }
+}
+
+/// What an intent that cannot be read is set failed with.
+const UNREADABLE: &str = "The request could not be read.";
+
+/// Handle every intent that is still `new`. Returns how many were recorded.
 pub async fn process_new(
     pool: &PgPool,
     journal: &Journal,
     rules: &Rules,
 ) -> Result<usize, sqlx::Error> {
-    let mut handled = 0;
+    process(pool, journal, rules).await.map(|h| h.recorded)
+}
+
+/// Handle every intent that is still `new`, each read on its own, oldest first: one that cannot
+/// be read is set failed, one whose viewer a portal transaction holds waits for the next run.
+/// Once a viewer was held past the wait, that viewer's other intents of the run wait too,
+/// without a wait each.
+pub async fn process(
+    pool: &PgPool,
+    journal: &Journal,
+    rules: &Rules,
+) -> Result<Handled, sqlx::Error> {
+    let mut handled = Handled::default();
+    let mut held_viewers: HashSet<i64> = HashSet::new();
+    let mut after = 0;
     loop {
-        let batch = store::new_intents(pool, 50).await?;
-        if batch.is_empty() {
+        let ids = store::new_intent_ids(pool, after, 50).await?;
+        let Some(&(last, _)) = ids.last() else {
             return Ok(handled);
-        }
-        for intent in batch {
-            handled += process_one(pool, journal, rules, &intent).await?;
+        };
+        after = last;
+        for (id, viewer) in ids {
+            if held_viewers.contains(&viewer) {
+                handled.waiting += 1;
+                continue;
+            }
+            let done = match store::intent(pool, id).await {
+                Ok(Some(intent)) if intent.state == "new" => {
+                    process_one(pool, journal, rules, &intent)
+                        .await
+                        .map(|n| handled.recorded += n)
+                }
+                // Settled meanwhile: by the owner, or with an earlier intent of its viewer.
+                Ok(_) => Ok(()),
+                Err(sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)) => {
+                    tracing::warn!(intent = id, "an intent that cannot be read is set failed");
+                    fail_unreadable(pool, journal, id)
+                        .await
+                        .map(|failed| handled.failed += usize::from(failed))
+                }
+                Err(e) => Err(e),
+            };
+            match done {
+                Ok(()) => {}
+                Err(e) if lock_timed_out(&e) => {
+                    tracing::warn!(
+                        intent = id,
+                        "a portal transaction holds this intent's viewer; the viewer's intents wait for the next run"
+                    );
+                    held_viewers.insert(viewer);
+                    handled.waiting += 1;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 }
 
+/// Set an intent that cannot be read failed, with its event. False when it was settled meanwhile.
+async fn fail_unreadable(pool: &PgPool, journal: &Journal, id: i64) -> Result<bool, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    store::bound_lock_waits(tx.conn(), VIEWER_WAIT).await?;
+    if !store::fail_intent(tx.conn(), id, &json!({ "error": UNREADABLE })).await? {
+        return Ok(false);
+    }
+    tx.append_one(event(
+        "request_intent_failed",
+        "request_intent",
+        id,
+        "requests:shadow",
+        json!({ "intent_id": id, "error": UNREADABLE }),
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Evaluate intake through this intent. Approving a later episode from the owner screen
-/// settles earlier reservations in the same order as the scheduled worker.
+/// settles earlier reservations in the same order as the scheduled worker. Every lock wait of
+/// its transaction is bounded ([`VIEWER_WAIT`]); one that runs out fails with 55P03.
 pub(super) async fn process_one(
     pool: &PgPool,
     journal: &Journal,
@@ -118,6 +224,7 @@ pub(super) async fn process_one(
     intent: &RequestIntent,
 ) -> Result<usize, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
+    store::bound_lock_waits(tx.conn(), VIEWER_WAIT).await?;
     let pending = if intent.kind == "show" {
         store::pending_show_through(tx.conn(), intent).await?
     } else {
@@ -196,14 +303,15 @@ impl crate::core::runtime::Handler for IntentsJob {
         cx: crate::core::runtime::Cx,
     ) -> Result<crate::core::runtime::Done, crate::core::runtime::Failed> {
         let journal = self.journal.fenced(std::sync::Arc::new(cx.lease));
-        match process_new(&self.pool, &journal, &self.rules).await {
-            Ok(n) => {
-                if n > 0 {
-                    tracing::info!(intents = n, "request intents recorded in shadow");
+        match process(&self.pool, &journal, &self.rules).await {
+            Ok(handled) => {
+                if handled.recorded > 0 {
+                    tracing::info!(
+                        intents = handled.recorded,
+                        "request intents recorded in shadow"
+                    );
                 }
-                Ok(crate::core::runtime::Done::from(
-                    crate::core::units::counted(n as i64, "intent", "intents"),
-                ))
+                Ok(crate::core::runtime::Done::from(handled.line()))
             }
             Err(e) => {
                 tracing::warn!(error = %e, "request intents were not handled");

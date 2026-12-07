@@ -89,7 +89,8 @@
       const integ = a.kind === 'integration' ? (ws.integrations || []).find(i => i.id === a.id) : null;
       const proc = a.kind === 'processing';
       /* An act leads to its title. An unconfirmed one carries the control that marks it not sent. A flow Degraded or
-         Missing in its worker leads to its Tdarr card. */
+         Missing in its worker leads to its Tdarr card. Removals the request site's passes hold lead to Requests and
+         carry the control that applies them. */
       const act = a.kind === 'act';
       const flow = a.kind === 'flow';
       const href = q ? MQ.to('activity', null, { state: 'attention', kind: kindOf(q), q: a.title })
@@ -97,7 +98,8 @@
           : proc ? MQ.to('activity', null, { tab: 'processing', state: a.tone === 'bad' ? 'problem' : 'stuck' })
             : flow ? MQ.to('processing', null, { tab: 'flows', flow: String(a.id).replace(/^flow-/, '') })
               : act && a.page ? MQ.link(a.page)
-                : MQ.to('activity', null, { state: 'attention', q: a.title });
+                : a.kind === 'removals' ? MQ.to('requests')
+                  : MQ.to('activity', null, { state: 'attention', q: a.title });
       return { ...a, reason: a.reason || a.detail, q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
     const rows = [...roleAttention(d.roles), ...listed];
@@ -105,13 +107,13 @@
     const what = r => {
       if (r.q) return MQ.titleCell(r.q.title, r.q.episode ? epText(r.q.episode) : r.q.pack ? `Season ${r.q.pack.season}` : r.q.edition && r.q.edition !== 'Theatrical' ? r.q.edition : 'Movie', { href: r.href });
       const role = r.kind === 'role';
-      return html`<a class="mq-cell-title mq-cell-title--square" href="${r.href}"><span class="mq-noart home-int">${icon(r.integ || role ? 'plug' : r.proc ? 'refresh' : 'alert')}</span><span><b>${r.title || ''}</b><small>${role ? 'Required' : r.integ?.role || (r.integ ? 'Integration' : r.proc ? 'Processing' : r.kind === 'flow' ? 'Flow' : '')}</small></span></a>`;
+      return html`<a class="mq-cell-title mq-cell-title--square" href="${r.href}"><span class="mq-noart home-int">${icon(r.integ || role ? 'plug' : r.proc ? 'refresh' : 'alert')}</span><span><b>${r.title || ''}</b><small>${role ? 'Required' : r.integ?.role || (r.integ ? 'Integration' : r.proc ? 'Processing' : r.kind === 'flow' ? 'Flow' : r.kind === 'removals' ? 'Requests' : '')}</small></span></a>`;
     };
     MQ.table($('[data-t]', host), {
       id: 'attention', toolbar: false, sticky: false, pageSize: 0, rows, rowHref: r => r.href,
       columns: [
         { key: 'title', label: 'Item', always: true, sort: false, width: '36%', render: what },
-        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.kind === 'role' ? 'warn' : r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}` },
+        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.kind === 'role' ? 'warn' : r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act' || r.kind === 'removals') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}${r.kind === 'removals' ? html` <button type="button" class="mq-btn mq-btn--sm" data-removals>Remove</button>` : ''}` },
         { key: 'since', label: 'Since', m: 'side', sort: false, align: 'end', render: r => (r.since ? html`<span class="c-dim" data-tip="${fmt.datetime(r.since)}">${fmt.rel(r.since)}</span>` : '') },
       ],
       empty: d.real || d.queueKnown
@@ -119,6 +121,7 @@
         : { title: 'All integrations healthy', icon: 'check' },
     });
     host.onclick = e => {
+      if (e.target.closest('[data-removals]')) { e.preventDefault(); MQ.applyRemovals(rows.find(r => r.kind === 'removals'), () => location.reload()); return; }
       const d = e.target.closest('[data-done]'); if (d) { MQ.markDone(d.dataset.done, () => location.reload()); return; }
       const b = e.target.closest('[data-notsent]'); if (!b) return;
       MQ.notSent(b.dataset.notsent, () => location.reload());

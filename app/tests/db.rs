@@ -121,8 +121,12 @@ mod processing_worker;
 mod release_inbox;
 #[path = "db_cases/requests.rs"]
 mod requests;
+#[path = "db_cases/requests_holds.rs"]
+mod requests_holds;
 #[path = "db_cases/requests_portal.rs"]
 mod requests_portal;
+#[path = "db_cases/requests_recovery.rs"]
+mod requests_recovery;
 #[path = "db_cases/requests_speed.rs"]
 mod requests_speed;
 #[path = "db_cases/settings.rs"]

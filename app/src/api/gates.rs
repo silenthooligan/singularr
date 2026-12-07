@@ -448,6 +448,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
+    ("post", "/requests/removals"),
     ("get", "/requests/intents/{id}/episode"),
     ("post", "/requests/intents/{id}/episode/approve"),
     ("post", "/requests/intents/{id}/episode/import"),
@@ -609,6 +610,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Episode request fulfillment"
         } else if path.starts_with("/requests/viewers") {
             "Viewer portal access"
+        } else if path == "/requests/removals" {
+            "Request and account removals"
         } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
         } else if path == "/setup" {
@@ -658,6 +661,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
+    }
+    if path == "/requests/removals" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. A removed account's portal sessions end with it."
+            .to_owned();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."

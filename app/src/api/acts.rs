@@ -280,6 +280,7 @@ fn item(outbox: &Outbox, act: &Act, integration: &str) -> Attention {
         },
         act: Some(act.id),
         page,
+        holds: Vec::new(),
     }
 }
 

@@ -395,6 +395,20 @@ fn every_kind() -> Vec<Event> {
             json!({"intent_id": 2, "site": "plex", "requested_by": "Sam", "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad", "seasons": [3], "gate": "approve", "would_send": {}}),
         ),
         ev(
+            "request_intent_failed",
+            "request_intent",
+            "3",
+            "requests:shadow",
+            json!({"intent_id": 3, "error": "The request could not be read."}),
+        ),
+        ev(
+            "request_account_removed",
+            "account",
+            "4",
+            "sync:seerr",
+            json!({"site": "plex", "seerr_user_id": 4, "display_name": "Sam", "portal_access": "ended"}),
+        ),
+        ev(
             "album_added",
             "album",
             "11",
@@ -738,6 +752,25 @@ fn lines_name_what_happened() {
             .summary
             .contains("Family Requests")
     );
+    assert_eq!(
+        by("request_intent_failed").summary,
+        "Set failed, unreadable on Family Requests"
+    );
+    let account = by("request_account_removed");
+    assert_eq!(
+        (account.kind.as_str(), account.summary.as_str()),
+        (
+            "account.removed",
+            "Removed from Seerr, no longer allowed on Family Requests"
+        )
+    );
+    assert_eq!(
+        (
+            account.subject.kind.as_str(),
+            account.subject.label.as_str()
+        ),
+        ("account", "Sam")
+    );
     assert_eq!(by("policy_loaded").kind, "policy.changed");
     // What Singularr may do with an integration: the owner's change, about the integration.
     let allowed = by("integration_access_changed");
@@ -939,4 +972,69 @@ fn an_event_answers_the_page_s_shape() {
             assert!(ours[part].get(key).is_some(), "`{part}` has no `{key}`");
         }
     }
+}
+
+/// Seerr approves a request and sets its media to processing in one step: the journal files the
+/// move out of pending as the approval, whatever word it moved to.
+#[test]
+fn an_approval_reads_as_one_whatever_word_seerr_moved_to() {
+    let names = names();
+    let moved = |from: &str, to: &str| {
+        let e = ev(
+            "request_status_changed",
+            "request",
+            "9",
+            "sync:seerr",
+            json!({"from": from, "to": to, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396}),
+        );
+        let j = journal_event(&e, &names);
+        (j.kind, j.summary)
+    };
+    let pair = |kind: &str, summary: &str| (kind.to_string(), summary.to_string());
+    assert_eq!(
+        moved("pending", "processing"),
+        pair("request.approved", "Approved and downloading, was pending")
+    );
+    assert_eq!(
+        moved("pending", "available"),
+        pair("request.approved", "Approved and available, was pending")
+    );
+    assert_eq!(
+        moved("pending", "approved"),
+        pair("request.approved", "Approved, was pending")
+    );
+    assert_eq!(
+        moved("processing", "available"),
+        pair("request.available", "Available, was downloading")
+    );
+    assert_eq!(
+        moved("pending", "declined"),
+        pair("request.declined", "Declined, was pending")
+    );
+}
+
+/// Nit 3 of the re-review of #178: an account the start removed with the Seerr integration (taken
+/// out of the configuration) reads as that, not as removed from Seerr.
+#[test]
+fn an_account_removed_with_the_integration_reads_as_that() {
+    let names = names();
+    let removed = |access: &str| {
+        let e = ev(
+            "request_account_removed",
+            "account",
+            "4",
+            "config",
+            json!({"site": "plex", "seerr_user_id": 4, "display_name": "Sam", "portal_access": access, "pruned": true}),
+        );
+        journal_event(&e, &names).summary
+    };
+    assert_eq!(
+        removed("ended"),
+        "Removed with the Seerr integration, no longer allowed on Family Requests"
+    );
+    assert_eq!(
+        removed("kept"),
+        "Removed with the Seerr integration, still allowed on Family Requests"
+    );
+    assert_eq!(removed("none"), "Removed with the Seerr integration");
 }

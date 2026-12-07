@@ -161,16 +161,19 @@ pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
             since: r.since,
             act: None,
             page: None,
+            holds: Vec::new(),
         })
         .collect())
 }
 
 /// What else needs the owner's look: the processing runs of [`run_attention`], the acts of
-/// [`crate::api::acts::attention`] and the flows of [`crate::api::processing_flows::attention`].
+/// [`crate::api::acts::attention`], the flows of [`crate::api::processing_flows::attention`]
+/// and the request site's removals on hold ([`crate::api::portal_viewers::attention`]).
 pub async fn more_attention(state: &AppState) -> AppResult<Vec<Attention>> {
     let mut out = run_attention(state).await?;
     out.extend(crate::api::acts::attention(state).await?);
     out.extend(crate::api::processing_flows::attention(state).await?);
+    out.extend(crate::api::portal_viewers::attention(state).await?);
     Ok(out)
 }
 
@@ -202,6 +205,7 @@ pub fn attention(
                 since: a.since,
                 act: None,
                 page: None,
+                holds: Vec::new(),
             })
         })
         .collect();
@@ -218,6 +222,7 @@ pub fn attention(
                 .and_then(|(_, at)| *at),
             act: None,
             page: None,
+            holds: Vec::new(),
         }
     }));
     out.extend(runs);

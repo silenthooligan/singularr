@@ -84,6 +84,28 @@ pub fn number(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
+/// A name or a title a service sent, fit to keep: its control characters out (a line break or a
+/// tab becomes a space), the space around it trimmed, at most `max` characters. PostgreSQL
+/// refuses U+0000 in text, so one such name would fail every write of the row that carries it,
+/// and an escape sequence garbles each page and log line it reaches. Every pass that keeps a
+/// service's names and titles reads them through this.
+pub fn plain_text(text: &str, max: usize) -> String {
+    let kept: String = text
+        .chars()
+        .filter_map(|c| match c {
+            c if c.is_control() && c.is_whitespace() => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    kept.trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
 /// Text that is not empty, trimmed.
 pub fn text(v: Option<&serde_json::Value>) -> Option<String> {
     v?.as_str()
@@ -111,4 +133,27 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_keeps_no_control_character() {
+        assert_eq!(plain_text("maple\u{0}reed\n", 80), "maplereed");
+        assert_eq!(
+            plain_text(" Fight\u{0} Club\u{1b}[31m ", 80),
+            "Fight Club[31m"
+        );
+        assert_eq!(plain_text("a\tb\r\nc", 80), "a b  c");
+        assert_eq!(plain_text("\u{85}x\u{9f}", 80), "x");
+        assert_eq!(
+            plain_text("Am\u{e9}lie \u{6771}\u{4eac}", 80),
+            "Am\u{e9}lie \u{6771}\u{4eac}"
+        );
+        assert_eq!(plain_text("abcdef", 3), "abc");
+        assert_eq!(plain_text("ab cdef", 3), "ab");
+        assert_eq!(plain_text("\u{0}\u{7}", 80), "");
+    }
 }

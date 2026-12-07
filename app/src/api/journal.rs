@@ -60,8 +60,8 @@ pub struct JournalActor {
 /// What an event is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JournalSubject {
-    /// `title`, `download`, `integration`, `policy`, `key`, `request`, `album`, `tape`,
-    /// `setting`.
+    /// `title`, `download`, `integration`, `policy`, `key`, `request`, `account` (a Seerr
+    /// account, by its id at the site), `album`, `tape`, `setting`.
     #[serde(rename = "type")]
     pub kind: String,
     /// A title's id is the pages' own: `movie-603`, `show-1396`.
@@ -311,6 +311,8 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_status_changed", "request.updated"),
     ("request_removed", "request.withdrawn"),
     ("request_intent_shadowed", "request.asked"),
+    ("request_intent_failed", "request.unreadable"),
+    ("request_account_removed", "account.removed"),
     ("album_added", "album.added"),
     ("album_removed", "album.removed"),
     ("tape_added", "tape.added"),
@@ -328,7 +330,11 @@ fn page_kind(e: &Event) -> String {
         }
         "request_status_changed" => {
             let to = text(&e.body, "to").unwrap_or("");
+            let from = text(&e.body, "from").unwrap_or("");
             match to {
+                _ if crate::requests::rules::is_approval(from, to) => {
+                    "request.approved".to_string()
+                }
                 "approved" | "processing" | "available" | "declined" | "failed" | "removed"
                 | "pending" => format!("request.{to}"),
                 _ => "request.updated".to_string(),
@@ -496,6 +502,12 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             "request",
             format!("intent-{}", e.subject_id),
             text(b, "title").unwrap_or("A request").to_string(),
+        ),
+        // A Seerr account, by its id at the site and the name Seerr gives it.
+        "account" => make(
+            "account",
+            e.subject_id.clone(),
+            text(b, "display_name").unwrap_or("An account").to_string(),
         ),
         "album" => make(
             "album",
@@ -1120,13 +1132,37 @@ pub fn summary(e: &Event, names: &Names) -> String {
         ),
         "request_status_changed" => {
             let to = text(b, "to").unwrap_or("");
-            let mut line = capital(status_words(to));
-            if let Some(from) = text(b, "from").filter(|f| *f != to) {
+            let from = text(b, "from");
+            // An approval reads as one, whatever word Seerr moved the request to.
+            let mut line = match from {
+                Some(from) if crate::requests::rules::is_approval(from, to) && to != "approved" => {
+                    format!("Approved and {}", status_words(to))
+                }
+                Some(from) if crate::requests::rules::is_approval(from, to) => {
+                    "Approved".to_string()
+                }
+                _ => capital(status_words(to)),
+            };
+            if let Some(from) = from.filter(|f| *f != to) {
                 line.push_str(&format!(", was {}", status_words(from)));
             }
             line
         }
         "request_removed" => "Removed from Seerr".to_string(),
+        "request_account_removed" => {
+            // Taken out with the Seerr integration at the start, or no longer listed by Seerr.
+            let gone = if b.get("pruned").and_then(Value::as_bool) == Some(true) {
+                "Removed with the Seerr integration"
+            } else {
+                "Removed from Seerr"
+            };
+            match text(b, "portal_access") {
+                Some("ended") => format!("{gone}, no longer allowed on {}", names.portal),
+                Some("kept") => format!("{gone}, still allowed on {}", names.portal),
+                _ => gone.to_string(),
+            }
+        }
+        "request_intent_failed" => format!("Set failed, unreadable on {}", names.portal),
         "request_intent_shadowed" => {
             let gate = match b.get("gate").and_then(Value::as_str) {
                 Some("approve") => ", within the season limit",

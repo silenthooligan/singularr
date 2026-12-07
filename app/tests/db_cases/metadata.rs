@@ -561,9 +561,16 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
         && r.via == "plex"
         && r.score == 8.3
         && r.url.as_deref() == Some("https://www.imdb.com/title/tt1234567")));
-    for (status, body) in [
-        (503, "{}"),
-        (200, r#"{"error":"temporary provider failure"}"#),
+    // A failed read keeps the scores it had, says why, and waits longer the second time. A 500 is
+    // the site's answer; a gateway's 502 to 504 is none and backs nothing off (`requests_holds`).
+    for (status, body, reason, wait) in [
+        (500, "{}", "Service error", "5 minutes"),
+        (
+            200,
+            r#"{"error":"temporary provider failure"}"#,
+            "Provider error",
+            "1 hour",
+        ),
     ] {
         sqlx::query("UPDATE request_rating_sets SET retry_at=now() WHERE kind='movie'")
             .execute(&t.pool)
@@ -574,9 +581,17 @@ async fn cached_ratings_keep_kind_counts_stale_success_and_public_fields() {
             .await
             .unwrap();
         assert_eq!(before, face_ratings(&t.pool, &keys).await.unwrap());
-        let retry_soon: bool = sqlx::query_scalar("SELECT retry_at BETWEEN now() AND now()+interval '5 minutes' FROM request_rating_sets WHERE connector='seerr' AND kind='movie' AND tmdb_id=42")
-            .fetch_one(&t.pool).await.unwrap();
-        assert!(retry_soon);
+        let (said, waits): (String, bool) = sqlx::query_as(
+            "SELECT error, retry_at BETWEEN now() + $1::interval - interval '1 minute'
+                                    AND now() + $1::interval
+             FROM request_rating_sets WHERE connector='seerr' AND kind='movie' AND tmdb_id=42",
+        )
+        .bind(wait)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(said, reason);
+        assert!(waits, "{wait}");
     }
     t.drop_db().await;
 }

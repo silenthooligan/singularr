@@ -890,7 +890,8 @@ impl Handler for ServerJob {
 }
 
 /// `requests.pass`: one read of a Seerr site's requests ([`requests_pass`]). Its writes go
-/// through a journal fenced by the run's lease.
+/// through a journal fenced by the run's lease. Its line names what it could not read and the
+/// removals it holds.
 pub struct RequestsJob(pub Arc<SyncJobs>);
 
 #[async_trait]
@@ -901,22 +902,33 @@ impl Handler for RequestsJob {
         let id = site.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
-        let outcome = requests_pass(&sync.deps.pool, &journal, &site, PassConfig::default())
-            .await
-            .map(|(ok, _)| ok);
+        let outcome = requests_pass(&sync.deps.pool, &journal, &site, PassConfig::default()).await;
+        let line = outcome.as_ref().ok().map(|(ok, report)| report.line(ok));
         let run = Run {
             cx: &cx,
             journal: &journal,
             engine: &id,
             pass: "requests",
         };
-        sync.end(&run, started, outcome, Last::Nothing).await.1
+        end_run(
+            &sync.deps.pool,
+            &sync.deps.engines,
+            &run,
+            started,
+            outcome.map(|(ok, _)| ok),
+            line,
+            Last::Nothing,
+        )
+        .await
+        .1
     }
 }
 
 /// `requests.accounts`: one read of a Seerr site's accounts ([`users_pass`]): who may sign in
 /// to Singularr Requests. It writes no pass row, as the loop wrote none. Its rows replace what the
-/// site no longer lists. A run that lost its lease writes the same rows the next run writes.
+/// site no longer lists, by the passes' rules (`requests::sync`): its line names the removals it
+/// holds. Its writes go through a journal fenced by the run's lease: a run that lost it writes
+/// nothing, and the next run reads the site again.
 pub struct AccountsJob(pub Arc<SyncJobs>);
 
 #[async_trait]
@@ -924,12 +936,9 @@ impl Handler for AccountsJob {
     async fn run(&self, cx: Cx) -> Result<Done, Failed> {
         let sync = &self.0;
         let site = sync.site(&cx)?;
-        match users_pass(&sync.deps.pool, &site, &sync.rules).await {
-            Ok(r) => Ok(Done::from(format!(
-                "{}, {} removed",
-                units::counted(r.read as i64, "account", "accounts"),
-                units::count(r.removed as i64)
-            ))),
+        let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
+        match users_pass(&sync.deps.pool, &journal, &site, &sync.rules).await {
+            Ok(r) => Ok(Done::from(r.line())),
             Err(e) => {
                 tracing::warn!(site = %site.id(), error = %e, "the accounts were not read");
                 Err(Failed::from(e.to_string()))

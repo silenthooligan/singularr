@@ -4,7 +4,7 @@
 
 use crate::engines::model::IntegrationView;
 use chrono::{DateTime, NaiveDate, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 // Shared pieces ---------------------------------------------------------------------------------
@@ -181,9 +181,11 @@ pub struct Portal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Attention {
     /// `q-<hash>` for a download, the integration's id for an integration, the run's id for a
-    /// processing run, `act-<id>` for an act.
+    /// processing run, `act-<id>` for an act, `removals-requests` for the removals the request
+    /// site's passes hold.
     pub id: String,
-    /// `queue`, `integration`, `processing` or `act`.
+    /// `queue`, `integration`, `processing`, `act` or `removals` (applied with
+    /// `POST /api/v1/requests/removals`).
     pub kind: String,
     /// A processing run or an act: its title's name with the episode (`S01 E03`). Its file's name
     /// when no title holds it.
@@ -202,6 +204,26 @@ pub struct Attention {
     /// The page of the title an act is about: `movie-603`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+    /// A `removals` item: what each pass holds, as Remove sends it back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<RemovalHold>,
+}
+
+/// Removals one pass of the request site holds, as the bell's item names them and as Remove
+/// (`POST /api/v1/requests/removals`) names them back: only a hold that still holds as many
+/// rows since the same times is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalHold {
+    /// `requests` or `accounts`.
+    pub pass: String,
+    /// The rows it holds.
+    pub count: i64,
+    /// When holding began.
+    pub since: DateTime<Utc>,
+    /// When the rows it holds now were first lacked together: other rows of the same number are
+    /// another hold.
+    pub set_since: DateTime<Utc>,
 }
 
 /// A profile of the policy (a lane in the code).
@@ -578,7 +600,7 @@ pub struct Stat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct HomeAttention {
     pub id: String,
-    /// `request`, `queue`, `integration`, `processing` or `act`.
+    /// `request`, `queue`, `integration`, `processing`, `act` or `removals`.
     pub kind: String,
     pub title: String,
     pub reason: String,
@@ -592,6 +614,9 @@ pub struct HomeAttention {
     /// The page of the title an act is about: `movie-603`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+    /// A `removals` item: what each pass holds, as Remove sends it back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<RemovalHold>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
