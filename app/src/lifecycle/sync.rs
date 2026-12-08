@@ -238,9 +238,24 @@ pub async fn titles_pass_with(
     let (titles, formats) = engine.titles_with(book).await.map_err(|e| e.to_string())?;
     let listed = titles.len();
     let shows = titles.iter().any(|t| t.files.is_none());
-    let mut total = apply_titles(&deps.pool, &deps.journal, &me, titles, deps.assess.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+    // The configured Plex servers: a title one of them lists stays when the manager drops it.
+    let servers: Vec<String> = deps
+        .engines
+        .media_servers
+        .iter()
+        .filter(|s| s.kind() == "plex")
+        .map(|s| s.id().to_string())
+        .collect();
+    let mut total = apply_titles(
+        &deps.pool,
+        &deps.journal,
+        &me,
+        titles,
+        deps.assess.clone(),
+        &servers,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let mut files_read = 0usize;
     let mut files_failed = 0usize;

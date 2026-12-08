@@ -77,9 +77,9 @@
 
       const pathField = fields.find(f => f.key === 'general.managementPath');
       const pathNames = { native: 'Singularr Native', connected: 'Connected stack' };
-      /* The types whose configuration selects the Connected stack, as the server says per type: the managers. */
-      const managerTypes = new Set([...types.values()].filter(t => t.selectsConnected).map(t => t.type));
-      const installedManagers = () => integrations().filter(i => managerTypes.has(i.type) && i.configured !== false);
+      /* The managers configured: the integrations of a type whose configuration selects the Connected stack, as the
+         server says per type. */
+      const installedManagers = () => MQ.stack.managersOf({ types: [...types.values()], integrations: integrations() });
       const currentPath = () => pathField?.value || (installedManagers().length ? 'connected' : 'native');
       let picked = currentPath();
       let savingPath = false;
@@ -129,6 +129,7 @@
           </fieldset>
           <div class="su-path-details" aria-live="polite"></div>
           ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
+          ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
           <div role="alert" data-path-error></div>`);
         /* The stack of the path picked: what each role needs on it, in the words Settings uses. Import is built in
            only where the server imports; until then it is Off on Native, as in Settings, since only a manager would
@@ -143,10 +144,16 @@
           if (kicker) kicker.textContent = `Step 1 of ${ids().length}`;
           const next = $('[data-continue-path]', root);
           next.disabled = savingPath || (locked && picked !== active);
+          /* A switch to the Connected stack needs a configured manager; a Connected stack saved before stays. */
+          const refused = !!$('[data-path-need]', body) && picked === 'connected' && picked !== active;
+          $('[data-path-need]', body)?.toggleAttribute('hidden', !refused);
+          if (refused) { next.setAttribute('aria-disabled', 'true'); next.dataset.tip = MQ.stack.NEEDS_MANAGER; }
+          else { next.removeAttribute('aria-disabled'); delete next.dataset.tip; }
         }
         body.addEventListener('change', e => {
           if (e.target.name !== 'managementPath') return;
           picked = e.target.value;
+          $('[data-path-error]', body).textContent = '';
           describe();
         });
         describe();
@@ -472,6 +479,8 @@
           const tracking = !!progress && progress !== 'complete';
           if (pathChanges && !skip) {
             if (!pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'))) { say('Select the current management path to continue.'); return; }
+            if (picked === 'connected' && !installedManagers().length) { $('[data-path-error]', root).textContent = MQ.stack.NEEDS_MANAGER; return; }
+            if (!await MQ.stack.confirmPath(picked, !!ints?.nativeImport)) return;
             savingPath = true;
             for (const radio of $$('input[name="managementPath"]', root)) radio.disabled = true;
             if (!tracking) {

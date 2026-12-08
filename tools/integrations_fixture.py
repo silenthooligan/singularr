@@ -165,11 +165,11 @@ def settings(native=False):
                                               "editable": True, "restart": False, "scope": "instance", "help": "", **more}
     path = field("general.managementPath", "Management path", "select", value="native" if native else "connected", default="native",
                  source="default" if native else "integration", editable=native, help="A configured Radarr or Sonarr selects the Connected stack",
-                 options=[{"value": "native", "label": "Native"}, {"value": "connected", "label": "Connected stack"}])
+                 options=[{"value": "native", "label": "Singularr Native"}, {"value": "connected", "label": "Connected stack"}])
     return {"sections": [
         {"id": "general", "label": "General", "summary": "", "panels": [], "groups": [
             {"id": "names", "label": "Names", "help": "", "fields": [field("general.name", "Workspace name", "text", value="Workspace")]},
-            {"id": "management", "label": "Library management", "help": "Choose the setup guide for the services you run", "fields": [path]}]},
+            {"id": "management", "label": "Library management", "help": "Who decides what to grab and who writes the files", "fields": [path]}]},
         {"id": "integrations", "label": "Integrations", "summary": "Services and metadata providers", "panels": ["integrations"], "groups": [
             {"id": "metadata", "label": "Metadata providers", "help": "", "fields": [
                 field("integrations.tmdbToken", "TMDB read access token", "secret", set=True, source="environment", env="SINGULARR_TMDB_TOKEN", editable=False, restart=True),

@@ -117,9 +117,9 @@ pub async fn upsert_title(
     t: &TitleFacts,
 ) -> Result<(i64, bool), sqlx::Error> {
     let key = ingest::ext_key(t, engine);
-    // A show first identified by TMDB can arrive at Sonarr with a TVDB key. Move the
-    // eligible Native row to the manager's canonical key before its normal upsert.
-    // Multiple matching rows or contradictory secondary ids cannot establish adoption.
+    // A title Plex holds and no manager links takes the manager's key and ids before the
+    // upsert (a show first identified by TMDB arrives at Sonarr with a TVDB key), keeping its id
+    // and what hangs on it. Several titles sharing an id are left as they are: none is removed.
     sqlx::query(include_str!("adopt_native_title.sql"))
         .bind(&key)
         .bind(t.kind.as_str())
@@ -314,6 +314,35 @@ pub async fn delete_link(
         .execute(conn)
         .await
         .map(|_| ())
+}
+
+/// Hold these titles again through their rows on these Plex servers (the configured ones) when
+/// no manager links them any more: a title Plex lists and no manager links stays, whether one
+/// manager stops listing it or a whole manager goes.
+pub async fn hold_through_plex(
+    conn: &mut PgConnection,
+    servers: &[String],
+    titles: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE title_server ts SET native_holding = true
+         WHERE ts.server_kind = 'plex' AND NOT ts.native_holding
+           AND ts.server = ANY($1) AND ts.title_id = ANY($2)
+           AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = ts.title_id)",
+    )
+    .bind(servers)
+    .bind(titles)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Whether a manager still links the title.
+pub async fn linked(conn: &mut PgConnection, title_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM title_engines WHERE title_id = $1)")
+        .bind(title_id)
+        .fetch_one(conn)
+        .await
 }
 
 pub async fn links_left(conn: &mut PgConnection, title_id: i64) -> Result<i64, sqlx::Error> {
@@ -626,7 +655,8 @@ pub struct Pruned {
 
 /// Remove what engines outside `keep` reported: their copies, untracked files and title
 /// links, the titles no engine holds any more, the worked-out editions no file holds, and the
-/// libraries of integrations outside `keep` that nothing names.
+/// libraries of integrations outside `keep` that nothing names. A title a kept Plex server lists
+/// is held by it again and stays ([`hold_through_plex`]).
 pub async fn prune_engines(
     conn: &mut PgConnection,
     keep: &[String],
@@ -670,6 +700,9 @@ pub async fn prune_engines(
         .fetch_all(&mut *conn)
         .await?;
         pruned.title_links = links.len() as u64;
+        // A title a kept Plex server lists stays when its last manager goes, as a Plex pass holds
+        // a title no manager links. A title only the removed managers tracked leaves with them.
+        hold_through_plex(conn, keep, &links).await?;
         removed.extend(links);
         sqlx::query(
             "DELETE FROM title_editions te

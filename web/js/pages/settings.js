@@ -91,7 +91,11 @@
             <div>${Object.entries(MQ.ratingDisplay.sources).map(([id, source]) => html`<label><input type="checkbox" data-card-source="${id}" ${MQ.ratingDisplay.selected().includes(id) ? 'checked' : ''}>${source.label}</label>`)}</div></fieldset>` : ''}
           <div data-panels="bottom"></div>`);
         $('#st-section', root).replaceChildren(host);
-        ctl = wire(host, groups, { locked, widgets: WIDGETS, userSection: s.id === 'appearance', onChange: preview, onDiscard: undoPreview, onSaved: applySaved });
+        ctl = wire(host, groups, { locked, widgets: WIDGETS, userSection: s.id === 'appearance', confirm: confirmSave,
+          onChange: (f, v) => { preview(f, v); if (f.key === PATH) pathNeed(v); },
+          onDiscard: g => { undoPreview(g); pathNeed(); },
+          onSaved: (...saved) => { applySaved(...saved); pathNeed(); } });
+        pathNeed();
         host.querySelector('.mq-rating-prefs')?.addEventListener('change', () => {
           MQ.ratingDisplay.save($$('[data-card-source]:checked', host).map(input => input.dataset.cardSource));
         });
@@ -160,6 +164,37 @@
       });
       function preview(f, v) { if (f.widget === 'theme' || f.key === 'appearance.theme') setTheme(v); }
       function undoPreview() { setTheme(storedTheme()); }
+      /* The management path. The integrations answer it is judged by: live, a fresh read (null when it fails, never the
+         sample); in the demo, the sample. */
+      const PATH = 'general.managementPath';
+      const pathFacts = () => (MQ.live ? MQ.fetchJson('/integrations').catch(() => null) : MQ.maybe('integrations.json'));
+      /* A change of path before it is saved: refused for the Connected stack without a configured manager, as the server
+         refuses it, and asked about first. */
+      async function confirmSave(values) {
+        const to = values[PATH];
+        if (to === undefined) return true;
+        const d = await pathFacts();
+        if (!d) return { message: "Couldn't load Integrations" };
+        if (to === 'connected' && !MQ.stack.managersOf(d).length) return { errors: { [PATH]: MQ.stack.NEEDS_MANAGER }, message: "Couldn't save" };
+        return MQ.stack.confirmPath(to, !!d.nativeImport);
+      }
+      /* The Connected stack, saved or picked, with no manager configured: the need line under the path, with the managers
+         to add. Drawn again after a save or a discard draws the group again. value: the value picked. */
+      let pathRead = null;
+      async function pathNeed(value) {
+        const row = () => $(`.st-row[data-key="${PATH}"]`, root);
+        if (!row()) return;
+        pathRead ??= pathFacts();
+        const d = await pathRead;
+        const r = row();
+        if (!r || !d || MQ.stack.managersOf(d).length) return;
+        let need = $('[data-path-need]', r);
+        if (!need) {
+          $('.st-row-foot', r).insertAdjacentHTML('afterend', String(html`<p class="st-need" data-path-need><span class="st-need-text">${MQ.stack.NEEDS_MANAGER}</span><span class="st-need-links">${MQ.stack.managerLinks(d.types)}</span></p>`));
+          need = $('[data-path-need]', r);
+        }
+        need.hidden = (value ?? $('select', r)?.value ?? allFields().find(f => f.key === PATH)?.value) !== 'connected';
+      }
       /* What the browser applies at once after a save of an appearance value. */
       function applySaved(g, keys, res, values) {
         const put = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };

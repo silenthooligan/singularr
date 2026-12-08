@@ -60,6 +60,8 @@ Read the screen with a single item, with several similar items, and with informa
 | Optional integrations | Recommended, suggested (the integrations a role Singularr fills can take) |
 | Off | Disabled, inactive, Not connected (an optional role with nothing in it, or an integration not configured in a role that does not require it) |
 | Connected stack | Connected path (the management path where managers keep the catalog, search and import) |
+| Singularr Native | Native alone, Native path (the management path where Singularr keeps the catalog, search and grabs) |
+| In Plex | Not managed, Unmanaged (a title Plex lists and no manager links) |
 
 ## Before and after
 

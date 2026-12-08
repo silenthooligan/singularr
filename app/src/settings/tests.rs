@@ -599,7 +599,8 @@ fn the_registry_names_no_installation() {
 }
 
 /// The words follow `docs/copy.md`: no label, summary or help ends with a period, a help is
-/// one line of twelve words at most, and none speaks of the product or its version.
+/// one line of twelve words at most, and none speaks of the product or its version. The
+/// glossary's "Singularr Native" names a management path, not the product.
 #[test]
 fn the_registry_s_words_follow_the_copy_rules() {
     for s in SECTIONS {
@@ -625,6 +626,7 @@ fn the_registry_s_words_follow_the_copy_rules() {
         for t in texts.into_iter().chain(helps) {
             assert!(!t.ends_with('.'), "`{t}` ends with a period");
             let words: Vec<String> = t
+                .replace("Singularr Native", "Native")
                 .split(|c: char| !c.is_alphanumeric())
                 .map(str::to_lowercase)
                 .collect();
@@ -671,6 +673,7 @@ fn a_settings_editor_requires_separate_grants_for_privileged_fields() {
         crate::processing::flows::SOURCE,
         "general.url",
         "general.signOutUrl",
+        "general.managementPath",
     ] {
         assert!(!Config::need_of(field).allows(&editor), "{field}");
         assert!(Config::need_of(field).allows(&owner()));

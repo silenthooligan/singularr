@@ -73,11 +73,27 @@ pub async fn legacy_plex_servers(conn: &mut PgConnection) -> Result<Vec<String>,
     ).fetch_all(conn).await
 }
 
-/// A different Plex authority must not inherit the previous token's sections or ratings.
-/// Preserve rows that also anchor manager-owned files, but strip their server attribution.
+/// A different Plex authority must not inherit the previous token's sections or ratings, and a
+/// change of credential or address removes no title. A row that holds a title keeps holding it,
+/// with nothing the old credential said (section, ratings, plays, edition, added date), until the
+/// new credential's first accepted pass reconciles it ([`write_title_server`]): a title that pass
+/// no longer finds leaves then, with its event. The rows that hold nothing go. Libraries that
+/// anchor manager-owned files stay, without their server attribution.
 pub async fn clear_server_inventory(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
     lock_inventory(conn).await?;
-    write_title_server(conn, id, &[], false).await?;
+    sqlx::query("DELETE FROM title_server WHERE server = $1 AND NOT native_holding")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE title_server SET library_id = NULL, critic_rating = NULL, critic_image = NULL,
+                audience_rating = NULL, audience_image = NULL, plays = 0, last_played = NULL,
+                edition = NULL, added_at = NULL, rating_sources = '[]'
+         WHERE server = $1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
     write_server_libraries(conn, id, &[]).await?;
     sqlx::query(
         "UPDATE libraries SET section_key=NULL, machine_id=NULL, locations='{}', managed_by=NULL,
@@ -115,12 +131,17 @@ pub struct TitleServerWrite {
 }
 
 /// How many sections and how many matched items of a media server the read model holds: what
-/// a new listing is compared with before it may replace them.
-pub async fn server_counts(pool: &PgPool, server: &str) -> Result<(i64, i64), sqlx::Error> {
-    sqlx::query_as::<_, (i64, i64)>(
+/// a new listing is compared with before it may replace them; and how many rows a change of
+/// credential or address kept that still hold a title ([`clear_server_inventory`], no section).
+/// Those count as no section and no item, so the new credential's first listing starts from an
+/// empty baseline; while they hold titles, a listing with nothing in it is no answer.
+pub async fn server_counts(pool: &PgPool, server: &str) -> Result<(i64, i64, i64), sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT (SELECT count(*) FROM libraries
                  WHERE integration = $1 AND section_key IS NOT NULL),
-                (SELECT count(*) FROM title_server WHERE server = $1)",
+                (SELECT count(*) FROM title_server WHERE server = $1 AND library_id IS NOT NULL),
+                (SELECT count(*) FROM title_server
+                 WHERE server = $1 AND library_id IS NULL AND native_holding)",
     )
     .bind(server)
     .fetch_one(pool)
@@ -154,14 +175,16 @@ pub struct ServerInventory {
 
 /// Reconcile the complete listing for one server, inside the inventory transaction.
 /// Connected listings identify existing titles. Native Plex can additionally introduce a
-/// navigable title whose media kind and TMDB identity are known.
+/// navigable title whose media kind and TMDB identity are known. A Plex row holds its title on
+/// the Native path, and on either path while no manager links the title: a title leaves when the
+/// server no longer lists it, never because the path changed.
 pub async fn write_title_server(
     conn: &mut PgConnection,
     server: &str,
     rows: &[TitleServerWrite],
     native: bool,
 ) -> Result<ServerInventory, sqlx::Error> {
-    // Include replaced rating keys and a switch to Connected, as well as removed items.
+    // Include replaced rating keys as well as removed items.
     let previous: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT title_id FROM title_server WHERE server = $1 AND native_holding",
     )
@@ -210,6 +233,7 @@ pub async fn write_title_server(
                 .bind(description.title.trim())
                 .bind(ingest::sort_name(description.title.trim()))
                 .bind(description.year.filter(|y| *y > 0))
+                .bind(r.server_kind == "plex")
                 .fetch_optional(&mut *conn)
                 .await?;
         if let Some((id, added, updated)) = record {

@@ -11,7 +11,7 @@ On the development build, sign in through your workspace proxy as the configured
 
 On **Singularr Native**, the default, work through Management, Media server, Download client, Indexers, Libraries and People, then review the result. A media server, a download client and at least one indexer are what Native needs from outside; Singularr keeps the catalog, searches, sends grabs, takes requests and records plays itself. On the **Connected stack**, a Managers step for Radarr, Sonarr and the services beside them takes the place of Download client and Indexers. Optional services can wait: Settings → Integrations lists each role, what fills it and what an added service changes. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
 
-The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Native) or `{"from":"server","step":"integrations"}` (Connected). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"connected"}`. Omit `managementPath` to keep the active choice. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
+The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Native) or `{"from":"server","step":"integrations"}` (Connected). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"native"}`. Omit `managementPath` to keep the active choice. Without a configured Radarr or Sonarr, `"managementPath":"connected"` returns HTTP 422 and saves neither the path nor the step. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
 
 ### Connect Plex from setup
 
@@ -33,7 +33,11 @@ PostgreSQL holds the encrypted Plex credential. By default the owner service kee
 
 ## Management path
 
-Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. Choose **Connected stack** to set up existing services. The choice is stored for the workspace. Changing the setup path does not install software or grant write access.
+Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. A configured Radarr or Sonarr selects the **Connected stack** (see the table below); until one is configured, the Connected stack cannot be chosen. The choice is stored for the workspace, and only the owner can change it: an API key cannot, whatever its grants. Setup and Settings ask before a switch and say who decides what to grab and who writes the files on the new path. Changing the path does not install software or grant write access.
+
+A change of path never removes a title. Every title keeps its seasons, episodes, editions, requests, plays and processing runs. On the Connected stack, a title Plex lists and no manager tracks stays in the catalog and reads **In Plex**, without monitoring or file details; a title a manager stops tracking stays the same way while Plex lists it. Setting or clearing `SINGULARR_MANAGEMENT_PATH` and a new Plex token or address remove no title. When Radarr or Sonarr starts tracking a title Plex lists, the title keeps everything on it under the manager's ids. Removing the last Radarr or Sonarr keeps every title Plex lists; a title only that service tracked leaves with it. A title no manager tracks leaves the catalog when Plex no longer lists it.
+
+If the stored path is the Connected stack and no Radarr or Sonarr is configured, the choice stays. Home and Settings report **Needs a configured Radarr or Sonarr** with links to add one, and the configuration check warns that the Connected stack needs one.
 
 | Path | Configure |
 |---|---|
@@ -105,7 +109,7 @@ For the equivalent API flow, read `GET /api/v1/requests/intents?scope=episode`, 
 
 A Radarr or Sonarr connection with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Seerr selects no path: it supplies requests and publisher ratings on either one. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
 
-`GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, send `{"values":{"general.managementPath":"connected"}}` to `PATCH /api/v1/settings`. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
+`GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, the owner can send `{"values":{"general.managementPath":"native"}}` to `PATCH /api/v1/settings`. An API key receives HTTP 403 for this field, on any installation. A change to `connected` without a configured Radarr or Sonarr returns HTTP 422; the active value sent again is accepted. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
 
 ## The server
 

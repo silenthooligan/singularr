@@ -102,7 +102,7 @@
                   : MQ.to('activity', null, { state: 'attention', q: a.title });
       return { ...a, reason: a.reason || a.detail, q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
-    const rows = [...roleAttention(d.roles), ...listed];
+    const rows = [...roleAttention(d.roles, d.types), ...listed];
     host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open Activity'), html`<div data-t></div>`, 'home-tablepanel'));
     const what = r => {
       if (r.q) return MQ.titleCell(r.q.title, r.q.episode ? epText(r.q.episode) : r.q.pack ? `Season ${r.q.pack.season}` : r.q.edition && r.q.edition !== 'Theatrical' ? r.q.edition : 'Movie', { href: r.href });
@@ -113,7 +113,7 @@
       id: 'attention', toolbar: false, sticky: false, pageSize: 0, rows, rowHref: r => r.href,
       columns: [
         { key: 'title', label: 'Item', always: true, sort: false, width: '36%', render: what },
-        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.kind === 'role' ? 'warn' : r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act' || r.kind === 'removals') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}${r.kind === 'removals' ? html` <button type="button" class="mq-btn mq-btn--sm" data-removals>Remove</button>` : ''}` },
+        { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.kind === 'role' ? 'warn' : r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act' || r.kind === 'removals') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}${r.links?.length ? html`<span class="home-need-links">${r.links}</span>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}${r.kind === 'removals' ? html` <button type="button" class="mq-btn mq-btn--sm" data-removals>Remove</button>` : ''}` },
         { key: 'since', label: 'Since', m: 'side', sort: false, align: 'end', render: r => (r.since ? html`<span class="c-dim" data-tip="${fmt.datetime(r.since)}">${fmt.rel(r.since)}</span>` : '') },
       ],
       empty: d.real || d.queueKnown
@@ -334,10 +334,15 @@
   }
   /* The required roles of the stack that need attention for what they hold, not for an integration that fails
      (the server lists those): an empty role, a role whose clients take no grab, indexers all paused
-     (MQ.stack.lacking). One row each, named as the Integrations panel names them. */
-  function roleAttention(roles) {
+     (MQ.stack.lacking). One row each, named as the Integrations panel names them. The Connected stack with no manager
+     says what it needs, with the managers to add as Setup offers them (types: the integrations answer's). */
+  function roleAttention(roles, types) {
     return MQ.stack.lacking(roles).filter(r => SHOWN.includes(r.id))
-      .map(r => ({ kind: 'role', id: r.id, title: EMPTY[r.id] || r.label, reason: r.state === 'gap' ? r.line || r.word : r.word, href: MQ.to('settings', null, { tab: 'integrations', role: r.id }) }));
+      .map(r => {
+        const manager = r.id === 'catalog' && r.state === 'missing';
+        return { kind: 'role', id: r.id, title: EMPTY[r.id] || r.label, reason: manager ? MQ.stack.NEEDS_MANAGER : r.state === 'gap' ? r.line || r.word : r.word,
+          links: manager ? MQ.stack.managerLinks(types) : null, href: MQ.to('settings', null, { tab: 'integrations', role: r.id }) };
+      });
   }
   function integrationsPanel(ws, roles) {
     const settings = MQ.to('settings', null, { tab: 'integrations' });
@@ -395,7 +400,7 @@
       const queue = act?.queue || [];
       const waitIds = new Set(home.requests || []);
       const d = {
-        home, queue, moving: queue.filter(q => !['seeding', 'completed', 'failed'].includes(q.stage)), real, ws, queueKnown: !!act, requestsKnown: !!req, roles,
+        home, queue, moving: queue.filter(q => !['seeding', 'completed', 'failed'].includes(q.stage)), real, ws, queueKnown: !!act, requestsKnown: !!req, roles, types: stackFacts?.types || [],
         waiting: (req?.requests || []).filter(r => r.title && (r.status === 'requested' || r.status === 'pending' || waitIds.has(r.id))).sort((a, b) => new Date(b.at) - new Date(a.at)),
       };
       /* Playing now: the server's sessions when live, the sample's in the demo. */
@@ -420,7 +425,7 @@
         ${real ? addedRows(home.added) : ''}</div>`);
       attentionPanel($('#attention', root), d, ws);
       /* The sidebar's Services line counts the roles Needs attention lists. */
-      MQ.servicesLine?.(ws, roleAttention(roles).length);
+      MQ.servicesLine?.(ws, roleAttention(roles, stackFacts?.types).length);
       requestsPanel($('#waiting', root), d);
       queuePanel($('#queue', root), d);
     },

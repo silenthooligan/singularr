@@ -669,6 +669,8 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
             &app,
             r#"{"from":"review","step":"complete","managementPath":"native"}"#,
         ),
+        // The Connected stack needs a configured Radarr or Sonarr.
+        (&app, connected),
     ] {
         let (s, _, v) = call(router, "PATCH", path, &owner, Some(payload)).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -689,13 +691,27 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
         json!({"step":"path"})
     );
 
+    // The path an earlier version let the owner save: the Connected stack with no manager. The
+    // way back to Native stays open.
+    sqlx::query(
+        r#"INSERT INTO settings (scope, key, value, saved_by)
+           VALUES ('instance', $1, '"connected"', 'user:owner@example.com')"#,
+    )
+    .bind(KEY)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    one.settings.reload(&t.pool).await.unwrap();
+    two.settings.reload(&t.pool).await.unwrap();
+
     // Fail after setup and setting writes but before their common commit.
     sqlx::raw_sql("CREATE FUNCTION test_setup_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
                      IF NEW.kind='setting_changed' THEN RAISE EXCEPTION 'fixture failure'; END IF; RETURN NEW;
                    END $$; CREATE TRIGGER test_setup_failure BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION test_setup_failure();")
         .execute(&t.pool).await.unwrap();
     let before = one.settings.value(KEY);
-    let (status, _, failure) = call(&app, "PATCH", path, &owner, Some(connected)).await;
+    assert_eq!(before, json!("connected"));
+    let (status, _, failure) = call(&app, "PATCH", path, &owner, Some(native)).await;
     assert_eq!(
         (status, &failure["code"]),
         (
@@ -703,7 +719,7 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
             &json!("singularr.database")
         )
     );
-    assert_eq!(current().await.unwrap(), None);
+    assert_eq!(current().await.unwrap(), Some(json!("connected")));
     assert_eq!(one.settings.value(KEY), before);
     assert!(actors_of(&t.pool, "setup_step_changed").await.is_empty());
     assert_eq!(
@@ -715,15 +731,18 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
         .await
         .unwrap();
 
+    // One tab switches to Native, the other leaves the step without a choice.
     let (a, b) = tokio::join!(
         call(&app, "PATCH", path, &owner, Some(native)),
-        call(&other, "PATCH", path, &owner, Some(connected))
+        call(&other, "PATCH", path, &owner, Some(skip))
     );
-    let (won, lost, winner, accepted, declined, cache) = if a.0 == StatusCode::OK {
-        (a, b, "native", native, connected, &one.settings)
+    let (won, lost, switched, accepted, declined, cache) = if a.0 == StatusCode::OK {
+        (a, b, true, native, skip, &one.settings)
     } else {
-        (b, a, "connected", connected, native, &two.settings)
+        (b, a, false, skip, native, &two.settings)
     };
+    let winner = if switched { "native" } else { "connected" };
+    let changes = i64::from(switched);
     assert_eq!((won.0, won.2), (StatusCode::OK, json!({"step":"server"})));
     assert_eq!(
         (lost.0, lost.2),
@@ -731,7 +750,7 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
     );
     assert_eq!(current().await.unwrap(), Some(json!(winner)));
     assert_eq!(cache.value(KEY), json!(winner));
-    let losing = if winner == "native" { &other } else { &app };
+    let losing = if switched { &other } else { &app };
     let pinned = routes::router(make(&[("SINGULARR_MANAGEMENT_PATH", "connected")]));
     for (router, expected, source) in [
         (losing, winner, "saved"),
@@ -752,18 +771,18 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
             (Some(&json!(expected)), source)
         );
     }
-    assert_eq!(events().await.unwrap(), 1);
+    assert_eq!(events().await.unwrap(), changes);
     for (payload, status) in [
         (accepted, StatusCode::OK),
         (declined, StatusCode::CONFLICT),
-        (skip, StatusCode::CONFLICT),
+        (connected, StatusCode::CONFLICT),
     ] {
         assert_eq!(
             call(&other, "PATCH", path, &owner, Some(payload)).await.0,
             status
         );
     }
-    assert_eq!(events().await.unwrap(), 1);
+    assert_eq!(events().await.unwrap(), changes);
     assert_eq!(actors_of(&t.pool, "setup_step_changed").await.len(), 1);
     assert_eq!(
         call(&other, "PATCH", path, &owner, Some(back)).await.0,
@@ -780,10 +799,10 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
     // The last step was accepted without a choice. Even an explicit request matching the
     // effective value is a different request. It cannot rewrite either row or publish a cache.
     assert_eq!(
-        call(&other, "PATCH", path, &owner, Some(accepted)).await.0,
+        call(&other, "PATCH", path, &owner, Some(native)).await.0,
         StatusCode::CONFLICT
     );
-    assert_eq!(events().await.unwrap(), 1);
+    assert_eq!(events().await.unwrap(), changes);
     assert_eq!(current().await.unwrap(), Some(json!(winner)));
     assert_eq!(
         call(&app, "PATCH", path, &owner, Some(back)).await.0,
@@ -791,21 +810,14 @@ async fn setup_management_path_and_its_step_are_one_transaction() {
     );
     let (keep, change) = tokio::join!(
         call(&app, "PATCH", path, &owner, Some(skip)),
-        call(&other, "PATCH", path, &owner, Some(declined))
+        call(&other, "PATCH", path, &owner, Some(native))
     );
     let (new_value, new_events) = if keep.0 == StatusCode::OK {
         assert_eq!(change.0, StatusCode::CONFLICT);
-        (winner, 1)
+        (winner, changes)
     } else {
         assert_eq!((keep.0, change.0), (StatusCode::CONFLICT, StatusCode::OK));
-        (
-            if winner == "native" {
-                "connected"
-            } else {
-                "native"
-            },
-            2,
-        )
+        ("native", changes + i64::from(!switched))
     };
     assert_eq!(current().await.unwrap(), Some(json!(new_value)));
     assert_eq!(events().await.unwrap(), new_events);

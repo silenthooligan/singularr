@@ -113,6 +113,8 @@ mod outbound_calls;
 mod outbox_and_jobs;
 #[path = "db_cases/pages.rs"]
 mod pages;
+#[path = "db_cases/path_change.rs"]
+mod path_change;
 #[path = "db_cases/plays.rs"]
 mod plays;
 #[path = "db_cases/portal_sign_in.rs"]

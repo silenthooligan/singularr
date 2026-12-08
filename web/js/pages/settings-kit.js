@@ -259,7 +259,8 @@
   }
 
   /** Wires the groups drawn in host. groups: [{id, fields}]. opts: widgets, onSaved(group, keys, result), onChange(field, value),
-      onDiscard(group), redraw(group) -> markup (to draw a group again after a save). */
+      onDiscard(group), redraw(group) -> markup (to draw a group again after a save), confirm(values, group) -> true to
+      save, false to keep the changes unsaved, or {errors, message} to refuse them as the server would. */
   function wire(host, groups, opts = {}) {
     const byId = new Map(groups.map(g => [g.id, g]));
     const fieldOf = (g, key) => g.fields.find(f => f.key === key);
@@ -336,6 +337,11 @@
       el.replaceWith(next); prime(next); refresh(next);
       return next;
     }
+    /* A save that did not happen: each field's reason under it, the message in the bar. */
+    function refused(el, res) {
+      for (const [k, why] of Object.entries(res.errors || {})) { const r = $$('.st-row', el).find(x => x.dataset.key === k); if (r) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; } }
+      const note = $('.st-bar-note', el); note.textContent = res.message || ''; note.dataset.tone = 'bad';
+    }
     async function commit(el, g, btn) {
       const dirty = refresh(el);
       const values = {}; let bad = 0;
@@ -345,14 +351,12 @@
         values[r._f.key] = v;
       }
       if (bad) { $('.st-bar-note', el).textContent = MQ.plural(bad, 'invalid value'); return; }
+      const asked = opts.confirm ? await opts.confirm(values, g) : true;
+      if (asked !== true) { if (asked) refused(el, asked); return; }
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Saving`);
       const res = await (opts.save || save)(values);
       btn.disabled = false; btn.innerHTML = String(html`${icon('check', 'mq-icon--sm')}Save`);
-      if (!res.ok) {
-        for (const [k, why] of Object.entries(res.errors || {})) { const r = $$('.st-row', el).find(x => x.dataset.key === k); if (r) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; } }
-        const note = $('.st-bar-note', el); note.textContent = res.message || ''; note.dataset.tone = 'bad';
-        return;
-      }
+      if (!res.ok) { refused(el, res); return; }
       for (const k of res.saved) {
         const f = fieldOf(g, k); if (!f) continue;
         if (f.type === 'secret') f.set = values[k] !== '' && values[k] != null; else f.value = values[k];

@@ -1,5 +1,8 @@
 -- A single unambiguous same-kind match may receive the observation. Different IDs for a
 -- provider disagree even when another provider happens to match. Never pick a row by order.
+-- $18: the Native path, which alone introduces and refreshes titles. $22: a Plex row. A Plex
+-- row holds its title on the Native path, and on any path while no manager links the title, so
+-- a change of path never removes one.
 WITH candidates AS MATERIALIZED (
     SELECT id, tmdb_id, tvdb_id, imdb_id FROM titles
     WHERE kind = $12 AND (tmdb_id = $13 OR tvdb_id = $14 OR imdb_id = $15)
@@ -31,7 +34,9 @@ WITH candidates AS MATERIALIZED (
 ), written AS (
 INSERT INTO title_server(server,rating_key,title_id,library_id,critic_rating,critic_image,
     audience_rating,audience_image,plays,last_played,edition,added_at,seen_at,server_kind,rating_sources,native_holding)
-SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp(),$16,$17,$18 FROM resolved
+SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp(),$16,$17,
+    $18 OR ($22 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=resolved.id))
+FROM resolved
 ON CONFLICT (server,rating_key) DO UPDATE SET
     title_id=EXCLUDED.title_id, library_id=EXCLUDED.library_id, seen_at=EXCLUDED.seen_at,
     critic_rating=EXCLUDED.critic_rating, critic_image=EXCLUDED.critic_image,

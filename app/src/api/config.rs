@@ -1449,7 +1449,10 @@ async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
             Err(e) => check(&id, label, "warn", format!("{root} unreadable: {e}")),
         });
     }
-    checks.extend(panels::config_checks(config));
+    checks.extend(panels::config_checks_with(
+        config,
+        crate::settings::path_warning(&state.settings),
+    ));
     Ok(Json(SystemView {
         version: env!("CARGO_PKG_VERSION").to_string(),
         build: env!("SINGULARR_BUILD_ID").to_string(),

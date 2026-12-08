@@ -64,7 +64,7 @@ fn region(text: &str) -> Result<String, String> {
 }
 
 const MANAGEMENT_PATHS: &[Choice] = &[
-    choice("native", "Native"),
+    choice("native", "Singularr Native"),
     choice("connected", "Connected stack"),
 ];
 
@@ -233,7 +233,7 @@ pub static SECTIONS: &[Section] = &[
             Group {
                 id: "management",
                 label: "Library management",
-                help: "Choose the setup guide for the services you run",
+                help: "Who decides what to grab and who writes the files",
                 fields: &[Field::new(
                     "general.managementPath",
                     "Management path",

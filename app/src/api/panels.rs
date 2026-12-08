@@ -1154,14 +1154,21 @@ pub fn worst<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
 
 /// The checks a configuration gives on its own: its warnings and the edge token.
 pub fn config_checks(config: &Config) -> Vec<CheckView> {
-    let mut out = vec![if config.warnings.is_empty() {
+    config_checks_with(config, None)
+}
+
+/// [`config_checks`] with a warning the configuration alone cannot give
+/// ([`crate::settings::path_warning`]).
+pub fn config_checks_with(config: &Config, more: Option<String>) -> Vec<CheckView> {
+    let warnings: Vec<String> = config.warnings.iter().cloned().chain(more).collect();
+    let mut out = vec![if warnings.is_empty() {
         check("configuration", "Configuration", "ok", "No warnings")
     } else {
         check(
             "configuration",
             "Configuration",
             "warn",
-            config.warnings.join("; "),
+            warnings.join("; "),
         )
     }];
     out.push(

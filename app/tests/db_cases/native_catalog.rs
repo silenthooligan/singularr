@@ -151,7 +151,10 @@ async fn native_catalog_inventory_deduplicates_editions_and_keeps_media_kinds_an
         gone.removed.iter().map(|t| t.id).collect::<Vec<_>>(),
         vec![movie_id]
     );
-    let gone = listing(p, "plex", &[show], false).await;
+    // A listing on the Connected stack keeps the show no manager links: a change of path
+    // removes nothing. The server no longer listing it does.
+    assert!(listing(p, "plex", &[show], false).await.removed.is_empty());
+    let gone = listing(p, "plex", &[], false).await;
     assert_eq!(gone.removed.len(), 1);
     db.drop_db().await;
 }
@@ -211,14 +214,24 @@ async fn native_catalog_rejects_conflicts_and_preserves_manager_metadata_and_lin
         .unwrap();
     assert_eq!(evidence, 0);
     assert_eq!(listing(p, "plex", &[with_tvdb], true).await.matched, 0);
-    // A native-only record with a shared TMDB id and a contradicting canonical TVDB
-    // id is retired before the manager inserts, leaving one navigable show.
+    // A native-only record with a shared TMDB id and a contradicting canonical TVDB id is taken
+    // by the manager under its key and ids, keeping its id; the Plex row the manager's ids
+    // contradict is detached, leaving one navigable show.
     let mut native_only = item("49", "show", "plex-shows", Some(499));
     native_only.tvdb = Some(700);
     let first = listing(p, "plex", &[native_only], true).await;
     assert_eq!(first.added.len(), 1);
     let replacing = manager(p, 499, 701).await;
-    assert_ne!(first.added[0].id, replacing);
+    assert_eq!(first.added[0].id, replacing);
+    let taken: (String, Option<i64>, i64) = sqlx::query_as(
+        "SELECT ext_key, tvdb_id, (SELECT count(*) FROM title_server WHERE title_id = $1)
+         FROM titles WHERE id = $1",
+    )
+    .bind(replacing)
+    .fetch_one(p)
+    .await
+    .unwrap();
+    assert_eq!(taken, ("show:tvdb:701".into(), Some(701), 0));
     let canonicals: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM titles WHERE kind='show' AND tmdb_id=499")
             .fetch_all(p)

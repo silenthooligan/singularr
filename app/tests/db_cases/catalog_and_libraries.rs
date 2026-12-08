@@ -624,12 +624,12 @@ async fn a_short_listing_is_refused_and_removes_nothing() {
         files: Some(vec![]),
     };
     let all: Vec<_> = (1..=30).map(title).collect();
-    let report = catalog_sync::apply_titles(&t.pool, &journal, &engine, all, assess.clone())
+    let report = catalog_sync::apply_titles(&t.pool, &journal, &engine, all, assess.clone(), &[])
         .await
         .unwrap();
     assert_eq!(report.titles_added, 30);
     let short: Vec<_> = (1..=5).map(title).collect();
-    let err = catalog_sync::apply_titles(&t.pool, &journal, &engine, short, assess.clone())
+    let err = catalog_sync::apply_titles(&t.pool, &journal, &engine, short, assess.clone(), &[])
         .await
         .unwrap_err();
     assert!(matches!(
@@ -649,7 +649,7 @@ async fn a_short_listing_is_refused_and_removes_nothing() {
     );
     // A plausible shrink is applied.
     let most: Vec<_> = (1..=28).map(title).collect();
-    let report = catalog_sync::apply_titles(&t.pool, &journal, &engine, most, assess)
+    let report = catalog_sync::apply_titles(&t.pool, &journal, &engine, most, assess, &[])
         .await
         .unwrap();
     assert_eq!(report.titles_removed, 2);

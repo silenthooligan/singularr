@@ -46,7 +46,8 @@
   .su-path-details + .su-note { display: grid; gap: 4px; }
   [data-path-error]:empty { display: none; }
   /* what a Native step requires */
-  .su-need { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--text-2); font-size: var(--fs-md); }
+  .su-need { display: grid; gap: 8px; color: var(--text-2); font-size: var(--fs-md); }
+  .su-need-links { display: flex; flex-wrap: wrap; gap: 8px; }
   .su-int { display: inline-flex; align-items: center; min-block-size: 32px; padding-inline-end: 4px; }
 
   /* the media server */

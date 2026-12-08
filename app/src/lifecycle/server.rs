@@ -90,15 +90,30 @@ pub fn section_library(
 /// holds: no section where there were some, or fewer than half of the items of a server
 /// that had 20 or more matched. A small library may really be emptied, and a section may
 /// really go; a server does not lose every section or half its titles between two passes.
+/// After a change of credential or address nothing is known yet, but `kept` rows still hold
+/// titles: a listing with no section, or no movie or show, is refused while they do. A shorter
+/// listing is taken (a new token may see fewer libraries).
 fn implausible_listing(
     known_sections: i64,
     known_items: i64,
+    kept: i64,
     sections: usize,
     items: usize,
 ) -> Option<String> {
     if known_sections > 0 && sections == 0 {
         return Some(format!(
             "the server listed no section where {known_sections} are known; the answer was not applied"
+        ));
+    }
+    if kept > 0 && items == 0 {
+        let what = if sections == 0 {
+            "no section"
+        } else {
+            "no movie or show"
+        };
+        return Some(format!(
+            "the server listed {what} where {kept} items are kept from its previous credential or \
+             address; the answer was not applied"
         ));
     }
     let items = i64::try_from(items).unwrap_or(i64::MAX);
@@ -167,12 +182,16 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
     // A server that answers an empty or a cut listing (it is starting, its answer changed
     // shape) must not empty the read model: an answer far shorter than what is stored is
     // refused whole, the way a manager's listing is. The next pass tries again.
-    let (known_sections, known_items) = catalog_store::server_counts(&deps.pool, server.id())
+    let (known_sections, known_items, kept) = catalog_store::server_counts(&deps.pool, server.id())
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(why) =
-        implausible_listing(known_sections, known_items, libraries.len(), titles.len())
-    {
+    if let Some(why) = implausible_listing(
+        known_sections,
+        known_items,
+        kept,
+        libraries.len(),
+        titles.len(),
+    ) {
         return Err(why);
     }
     let write = async {
@@ -345,12 +364,19 @@ mod tests {
         assert!(!plain_video(Some("music"), true, false));
         assert!(!plain_video(None, true, false));
         // A listing far shorter than what is stored is refused; a small or a real change is not.
-        assert!(implausible_listing(4, 4700, 0, 0).is_some_and(|w| w.contains("no section")));
-        assert!(implausible_listing(4, 4700, 4, 2000).is_some_and(|w| w.contains("2000 items")));
-        assert!(implausible_listing(4, 4700, 3, 4600).is_none());
-        assert!(implausible_listing(4, 12, 4, 0).is_none());
-        assert!(implausible_listing(0, 0, 0, 0).is_none());
-        assert!(implausible_listing(0, 0, 4, 4700).is_none());
+        assert!(implausible_listing(4, 4700, 0, 0, 0).is_some_and(|w| w.contains("no section")));
+        assert!(implausible_listing(4, 4700, 0, 4, 2000).is_some_and(|w| w.contains("2000 items")));
+        assert!(implausible_listing(4, 4700, 0, 3, 4600).is_none());
+        assert!(implausible_listing(4, 12, 0, 4, 0).is_none());
+        assert!(implausible_listing(0, 0, 0, 0, 0).is_none());
+        assert!(implausible_listing(0, 0, 0, 4, 4700).is_none());
+        // After a change of credential or address, rows kept from before still hold titles: a
+        // listing with nothing in it is refused, a shorter one is taken.
+        assert!(implausible_listing(0, 0, 12, 0, 0).is_some_and(|w| w.contains("no section")));
+        assert!(
+            implausible_listing(0, 0, 12, 3, 0).is_some_and(|w| w.contains("no movie or show"))
+        );
+        assert!(implausible_listing(0, 0, 12, 3, 1).is_none());
         let music = section_library(
             "plex",
             &section("6", "artist", "Music", "tv.plex.agents.music", &["/music"]),

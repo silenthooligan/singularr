@@ -38,7 +38,9 @@ def check(browser, base, width, locked):
     page = browser.new_page(viewport={"width": width, "height": 850})
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    state = {"value": "connected" if locked else "native"}
+    # Locked: a configured Radarr selects the Connected stack. Open: a Connected stack saved before a manager was
+    # required, with none configured.
+    state = {"value": "connected"}
     writes = []
     types = [
         {"type": "radarr", "label": "Radarr", "group": "manager", "selectsConnected": True},
@@ -62,7 +64,7 @@ def check(browser, base, width, locked):
             route.fulfill(json={"saved": ["general.managementPath"]})
             return
         field = {"key": "general.managementPath", "type": "select", "value": state["value"],
-                 "source": "integration" if locked else "default", "editable": not locked}
+                 "source": "integration" if locked else "saved", "editable": not locked}
         replies = {"whoami": {"kind": "owner"}, "workspace": {"name": "Test", "libraries": []},
                    "settings": {"sections": [{"id": "general", "groups": [{"id": "management", "fields": [field]}]}]},
                    "integrations": {"integrations": [{"id": "movies", "name": "Movies service", "type": "radarr", "configured": True}] if locked else [],
@@ -85,19 +87,23 @@ def check(browser, base, width, locked):
         go.press("Enter")
         assert not writes
     else:
-        expect(native).to_be_checked()
-        native.focus()
-        page.keyboard.press("ArrowRight")
+        # The saved path stays without a question; a switch away from it is asked about first, and Cancel keeps it.
         expect(connected).to_be_checked()
         expect(page.locator(".su-stack [data-need='Required'] dt")).to_have_text(["Media server", "Catalog", "Search", "Import"])
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        connected.focus()
+        page.keyboard.press("ArrowLeft")
+        expect(native).to_be_checked()
         go.press("Enter")
-        expect(page.get_by_role("alert")).to_have_text("Please retry")
+        page.get_by_role("dialog", name="Switch to Singularr Native?").get_by_role("button", name="Cancel").click()
+        native.focus()
+        page.keyboard.press("ArrowRight")
+        expect(connected).to_be_checked()
         go.press("Enter")
     heading = page.get_by_role("heading", name="Connect the media server")
     expect(heading).to_be_focused()
     if not locked:
-        assert writes == [{"general.managementPath": "connected"}] * 2
+        assert not writes, writes
     page.get_by_role("link", name="Managers", exact=True).click()
     expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
     expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
@@ -112,7 +118,14 @@ def check(browser, base, width, locked):
         page.goto(base + "/setup.html")
         expect(connected).to_be_checked()
         native.check()
+        switch = page.get_by_role("dialog", name="Switch to Singularr Native?").get_by_role("button", name="Switch path")
         go.click()
+        switch.click()
+        expect(page.get_by_role("alert")).to_have_text("Please retry")
+        go.click()
+        switch.click()
+        expect(heading).to_be_focused()
+        assert writes == [{"general.managementPath": "native"}] * 2
         # Native asks for what Singularr cannot do by itself: no manager, and no optional service, in its steps.
         expect(page.get_by_role("link", name="Managers", exact=True)).to_have_count(0)
         page.get_by_role("link", name="Indexers", exact=True).click()
@@ -122,6 +135,14 @@ def check(browser, base, width, locked):
         expect(page.get_by_role("link", name="Tautulli", exact=True)).to_have_count(0)
         expect(page.get_by_text("Indexer helpers", exact=True)).to_be_visible()
         expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=indexers#tab=integrations&configure=prowlarr")
+        # Native saved, the Connected stack needs a configured manager first.
+        page.goto(base + "/setup.html")
+        expect(native).to_be_checked()
+        connected.check()
+        expect(go).to_have_attribute("aria-disabled", "true")
+        go.press("Enter")
+        expect(page.get_by_role("heading", name="Choose the management path")).to_be_visible()
+        assert len(writes) == 2, writes
     assert not errors, errors
     page.close()
 
@@ -321,13 +342,16 @@ def onboarding(browser, base, width):
         {"id":"integrations","label":"Integrations","groups":[],"panels":["integrations"]},
         {"id":"people","label":"People","groups":[]},
     ]
-    groups = [{"id":"server","label":"Media servers"},{"id":"metadata","label":"Metadata"}]
+    # A configured Radarr, so that the Connected stack can be picked: here the path is written with its step; `check`
+    # has the refusal without a manager.
+    groups = [{"id":"server","label":"Media servers"},{"id":"managers","label":"Managers"},{"id":"metadata","label":"Metadata"}]
     types = [
         {"type":"plex","label":"Plex","group":"server","max":1,"available":True,"fields":[
             {"key":"address","type":"url","placeholder":"http://plex:32400"},
             {"key":"token","type":"secret"}]},
         {"type":"tmdb","label":"TMDB","group":"metadata","max":1,"available":True,"fields":[]},
         {"type":"tvdb","label":"TVDB","group":"metadata","max":1,"available":True,"fields":[]},
+        {"type":"radarr","label":"Radarr","group":"managers","available":True,"selectsConnected":True,"fields":[]},
     ]
     state = {"step": "path", "kind": "owner", "fail": False, "legacy": False, "plex": False, "path":"native","probe":False}
     reads, writes, errors = [], [], []
@@ -379,7 +403,9 @@ def onboarding(browser, base, width):
                                     {"id":"tmdb","type":"tmdb","name":"TMDB","state":"warn",
                                      "configured":False,"group":"metadata"},
                                     {"id":"tvdb","type":"tvdb","name":"TVDB","state":"warn",
-                                     "configured":False,"group":"metadata"}]
+                                     "configured":False,"group":"metadata"},
+                                    {"id":"radarr","type":"radarr","name":"Radarr","state":"ok",
+                                     "configured":True,"group":"managers"}]
             return route.fulfill(json=data)
         if name == "integrations/studio-plex/test": return route.fulfill(json={"ok":state["probe"],"ms":8})
         if name == "integrations/studio-plex":
@@ -409,7 +435,9 @@ def onboarding(browser, base, width):
     page.bring_to_front()
     page.get_by_role("radio",name="Connected stack",exact=False).check()
     state["fail"] = True
+    switch = page.get_by_role("dialog",name="Switch to the Connected stack?").get_by_role("button",name="Switch path")
     page.get_by_role("button",name="Continue").click()
+    switch.click()
     expect(page.get_by_role("status")).to_contain_text("Could not save")
     assert state["step"] == "path"
     expect(page.get_by_role("radio",name="Connected stack",exact=False)).to_be_checked()
@@ -417,10 +445,12 @@ def onboarding(browser, base, width):
     assert ("PATCH", "settings") not in reads
     state["pinned"] = True
     page.get_by_role("button",name="Continue").click()
+    switch.click()
     expect(page.get_by_role("alert")).to_have_text("This deployment fixes the path")
     expect(page.get_by_role("radio",name="Connected stack",exact=False)).to_be_checked()
     assert state["step"] == "path" and ("PATCH","settings") not in reads
     page.get_by_role("button",name="Continue").click()
+    switch.click()
     expect(page.get_by_role("heading",name="Connect the media server")).to_be_focused()
     stale_choice.bring_to_front()
     stale_choice.get_by_role("button",name="Continue").click()
