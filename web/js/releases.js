@@ -226,7 +226,8 @@
       else if (['failed', 'cancelled'].includes(act.state)) {
         show('Failed', 'bad');
         MQ.toast(grabAnswer(act).data.detail, 'bad'); return;
-      } else show('Grabbed', 'ok');
+      } else if (['pending', 'sending'].includes(act.state)) show('Waiting', 'info');
+      else show('Grabbed', 'ok');
     }
   }
   async function nativeGrab(t, ask, row, ctl, alive, again = false) {
@@ -446,5 +447,138 @@
     readCollected();
   }
 
-  MQ.releases = { open, button, search, nativeLibraries, openNative };
+  /* Native automatic search: the same search as the list above, the decision's choice sent through the grab. */
+  const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
+  /** Where a Native search can read its offers: the drawer's own choices. */
+  function nativeSources() {
+    const prowlarr = (MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false);
+    return [{ id: 'collected', name: SOURCES.collected, detail: 'Releases already collected' },
+      { id: 'direct', name: SOURCES.direct, detail: 'Live search of each direct indexer' },
+      ...(prowlarr ? [{ id: 'prowlarr', name: SOURCES.prowlarr, detail: 'Live search through Prowlarr' }] : [])];
+  }
+  /** Why no automatic search can send anything, in a control's words; empty when one can. */
+  function autoUnavailable() {
+    const clients = (MQ.workspace?.integrations || []).filter(i => i.role === 'downloads' && (i.actions || []).some(a => a.id === 'grab'));
+    if (!clients.length) return 'Needs a download client';
+    if (clients.some(c => c.actions.some(a => a.id === 'grab' && a.access === 'act'))) return '';
+    return clients.length === 1 ? `Needs write access to ${clients[0].name}` : 'Needs write access to a download client';
+  }
+  const GRAB_STATES = { pending: ['Waiting', 'info'], sending: ['Waiting', 'info'], sent: ['Grabbed', 'ok'], confirmed: ['Grabbed', 'ok'],
+    unknown: ['Unconfirmed', 'warn'], failed: ['Failed', 'bad'], cancelled: ['Canceled', 'bad'] };
+  /* What a run of each source does while it runs. */
+  const SEARCHING = { collected: 'Searching collected releases', direct: 'Searching indexers', prowlarr: 'Searching Prowlarr' };
+  /* The download a hold names, by its release, and its row in Activity: the queue narrowed to that release, on the
+     chip that lists it (a done download is not among the active ones). */
+  const DONE_STAGES = ['seeding', 'completed', 'failed'];
+  function heldDownload(why) {
+    const state = DONE_STAGES.includes(why.stage) ? why.stage : null;
+    return html`<span class="mq-native-download"><code>${why.release}</code><a class="mq-link" href="${MQ.to('activity', null, { q: why.release, state })}">Open in Activity</a></span>`;
+  }
+  /* One result: the choice and its reason, then the grab or why nothing was sent; or why it was not searched, with the
+     download that holds it. A failed one, and one held by a client that couldn't be read, offers Retry once its run
+     ended: a new press, in which what the run sent is held. */
+  function autoResult(one, episode) {
+    const again = html` <button type="button" class="mq-btn mq-btn--sm" data-retry hidden>${icon('refresh', 'mq-icon--sm')}Retry</button>`;
+    if (!one.decision) {
+      const held = one.held;
+      const failed = !held || held.reason.startsWith("Couldn't");
+      const why = held ? held.reason : "Couldn't search";
+      return html`<div class="mq-native-decision" data-action="${failed ? 'failed' : 'hold'}">${MQ.kv([
+        episode ? ['Episode', episode] : null,
+        ['Automatic choice', 'None'],
+        ['Reason', html`${!held && one.error ? html`<span data-tip="${one.error}" aria-description="${one.error}">${why}</span>` : why}${failed ? again : ''}`],
+        held?.release ? ['Download', heldDownload(held)] : null])}</div>`;
+    }
+    const take = one.decision.action === 'take';
+    const reason = one.decision.reason;
+    const grab = one.grab;
+    return html`<div class="mq-native-decision" data-action="${take && grab ? 'take' : 'hold'}">${MQ.kv([
+      episode ? ['Episode', episode] : null,
+      ['Automatic choice', take && one.release ? html`<code>${one.release.name}</code>` : 'None'],
+      ['Reason', !take && reason.detail ? reasonText(reason) : reason.label],
+      ['Release', !take && one.release ? html`<code>${one.release.name}</code>` : ''],
+      ['Grab', grab ? html`<span data-auto-act="${grab.act}">${stateMark(...(GRAB_STATES[grab.state] || GRAB_STATES.pending))}</span>${grab.detail ? html` <small>${grab.detail}</small>` : ''}`
+        : one.notSent ? html`<span class="muted">${one.notSent.reason}</span>` : ''],
+      one.notSent?.release ? ['Download', heldDownload(one.notSent)] : null,
+      ['Releases', fmt.num(one.candidates)]])}</div>`;
+  }
+  /** Search a Native movie, episode or season's wanted episodes and send what the decision takes. The press answers at
+      once with its run; the drawer follows it, each result as soon as it is decided, and a grab to the client's state.
+      A run the server no longer holds (a restart, or long ended) cannot be followed: the journal has every decision. */
+  function autoNative(t, scope, library, source) {
+    const season = scope.season != null && scope.episode == null;
+    const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : season ? scope.label : t.year;
+    const d = MQ.drawer({ title: 'Native automatic search', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-release-drawer' });
+    const body = $('.mq-drawer-body', d.el);
+    const alive = () => d.el.isConnected;
+    const searching = SEARCHING[source] || SEARCHING.collected;
+    const ask = { library: library.id, revision: library.nativeSearchRevision, source };
+    if (scope.season != null) ask.season = scope.season;
+    if (scope.episode != null) ask.episode = scope.episode;
+    const retry = (title, detail) => html`<div class="mq-failed">${MQ.empty(title, '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-retry>${icon('refresh', 'mq-icon--sm')}Retry</button>`)}${detail ? html`<details class="mq-failed-why"><summary>Details</summary><code>${detail}</code></details>` : ''}</div>`;
+    /* A run that cannot be read: forgotten by the server (its decisions are in the journal), or out of reach for now. */
+    const lost = gone => html`<div class="mq-failed">${MQ.empty("Couldn't follow search", '', 'alert', gone
+      ? html`<a class="mq-btn" href="${MQ.to('journal', null, { q: t.title })}">${icon('journal', 'mq-icon--sm')}Open in Journal</a>`
+      : html`<button type="button" class="mq-btn mq-btn--primary" data-follow>${icon('refresh', 'mq-icon--sm')}Retry</button>`)}</div>`;
+    let run = null;
+    let shown = 0;
+    const status = content => { const at = $('[data-auto-status]', body); if (at) at.innerHTML = String(content); };
+    /* The results decided since the last read, added below the others: a grab already followed keeps its state. */
+    function paint() {
+      const searches = run.searches || [];
+      $('[data-auto-count]', body).textContent = season ? (run.episodes?.length ? MQ.plural(run.episodes.length, 'wanted episode') : 'Wanted episodes') : 'Result';
+      const list = $('[data-auto-results]', body);
+      for (const x of searches.slice(shown)) {
+        list.insertAdjacentHTML('beforeend', String(autoResult(x, season ? fmt.ep(x.season, x.episode) : '')));
+        if (x.grab && !['failed', 'cancelled'].includes(x.grab.state)) {
+          const show = (label, tone) => { const at = body.querySelector(`[data-auto-act="${x.grab.act}"]`); if (at) at.innerHTML = String(stateMark(label, tone)); };
+          followNative(x.grab.act, alive, show);
+        }
+      }
+      shown = searches.length;
+      for (const again of list.querySelectorAll('[data-retry]')) again.hidden = run.state === 'running';
+      const next = season && run.episodes ? run.episodes[searches.length] : null;
+      if (run.state === 'running') status(html`<div class="mq-loading" role="status">${next != null ? `Searching ${fmt.ep(scope.season, next)}` : searching}</div>`);
+      else if (run.state === 'failed') status(retry("Couldn't search", run.error));
+      else status(html`${season && run.episodes && !run.episodes.length ? MQ.empty('No wanted episodes', '', 'search') : ''}${searches.some(x => x.grab) ? html`<p><a class="mq-link" href="${MQ.to('activity')}">Open Activity</a></p>` : ''}`);
+    }
+    async function follow() {
+      let misses = 0;
+      while (alive() && run.state === 'running') {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (!alive()) return;
+        try {
+          run = await MQ.fetchJson(`/titles/${encodeURIComponent(t.id)}/native-search/${encodeURIComponent(run.run)}`, { tries: 1, cache: 'no-store' });
+          misses = 0;
+        } catch (e) {
+          if (!alive()) return;
+          if (e?.kind === 'auth') { status(MQ.failed(e, 'search')); return; }
+          if (e?.status === 404 || ++misses >= 20) { status(lost(e?.status === 404)); return; }
+          continue;
+        }
+        if (alive()) paint();
+      }
+    }
+    async function start() {
+      body.innerHTML = String(html`<div class="mq-loading" role="status">${searching}</div>`);
+      const r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/native-search`, ask);
+      if (!alive()) return;
+      /* A refusal says what it needs; a failure on the way offers Retry. */
+      if (!r.ok) { body.innerHTML = String(r.status >= 400 && r.status < 500 && r.data?.title ? MQ.callout(r.data.title, r.data.detail || '', 'bad') : retry("Couldn't search", r.data?.detail || r.data?.title || '')); return; }
+      run = r.data;
+      shown = 0;
+      body.innerHTML = String(html`<div class="mq-release-head"><h3 data-auto-count></h3><span>${[library.name, run.profile, SOURCES[run.source]].filter(Boolean).join(' · ')}</span></div>
+        <div data-auto-results></div><div data-auto-status></div>`);
+      paint();
+      follow();
+    }
+    body.addEventListener('click', e => {
+      if (e.target.closest('[data-retry]:not([data-signin])')) { e.stopPropagation(); start(); }
+      else if (e.target.closest('[data-follow]')) { e.stopPropagation(); status(html`<div class="mq-loading" role="status">${searching}</div>`); follow(); }
+    });
+    start();
+    return d;
+  }
+
+  MQ.releases = { open, button, search, nativeLibraries, openNative, nativeSources, autoUnavailable, autoNative };
 })();

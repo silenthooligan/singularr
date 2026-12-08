@@ -39,6 +39,9 @@ pub struct Inner {
     pub settings: Arc<crate::settings::Settings>,
     /// What the page routes keep a short time (`api::pages`).
     pub pages: super::pages::PageCache,
+    /// The Native searches' slots, and the runs of the automatic search: going on (the same
+    /// caller's second press joins the first), and ended within minutes, read by their caller.
+    pub native_searches: super::native_auto::Running,
     /// Search: built in, or Meilisearch when configured.
     pub search: Arc<crate::search::Search>,
     /// The notification channels: their changes, their tests and their deliveries.

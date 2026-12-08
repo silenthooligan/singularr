@@ -127,6 +127,18 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of(
         "post",
+        "/titles/{id}/native-search",
+        ACQUIRE,
+        Does::Act(&["grab"]),
+    ),
+    gate_of(
+        "get",
+        "/titles/{id}/native-search/{run}",
+        ACQUIRE,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
         "/titles/{id}/search",
         ACQUIRE,
         Does::Act(&["search"]),

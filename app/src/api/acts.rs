@@ -103,13 +103,18 @@ pub fn same_ask(act: &Act, integration: &str, action: &str, ask: &Value) -> bool
 
 /// The answer to a key sent with another request than its act's.
 pub fn mismatch(act: &Act) -> Response {
+    mismatch_problem(act).into_response()
+}
+
+/// [`mismatch`] as a problem, for a step that answers with one.
+pub fn mismatch_problem(act: &Act) -> Problem {
     let mut p = Problem::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         "singularr.idempotency_mismatch",
         "Key in use",
     );
     p.detail = Some("This Idempotency-Key was sent with another request.".to_string());
-    p.with_act(act.id).into_response()
+    p.with_act(act.id)
 }
 
 /// What an act is about.

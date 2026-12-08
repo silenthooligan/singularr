@@ -399,8 +399,10 @@ fn prowlarr_answers(release: &str) -> Arc<Recorded> {
     let indexers = json!([{"id": 1, "name": "Fixture", "enable": true, "appProfileId": 7,
         "protocol": "torrent", "supportsSearch": true,
         "capabilities": {"movieSearchParams": ["q"], "tvSearchParams": []}}]);
+    // Set for both searches: the list's automatic choice takes only an offer of an indexer set for
+    // automatic search.
     let profiles =
-        json!([{"id": 7, "enableInteractiveSearch": true, "enableAutomaticSearch": false}]);
+        json!([{"id": 7, "enableInteractiveSearch": true, "enableAutomaticSearch": true}]);
     let offers = json!([{"indexerId": 1, "guid": "fixture-1", "title": release, "size": 10 * GB, "tmdbId": 4242}]);
     answers.answer(
         Method::Get,

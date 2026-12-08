@@ -820,6 +820,7 @@ async fn owner_generation(
         home_movies,
         settings,
         pages: Default::default(),
+        native_searches: Default::default(),
         search,
         guides,
     })

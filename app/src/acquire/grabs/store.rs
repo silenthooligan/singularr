@@ -197,7 +197,7 @@ pub struct Searched {
     /// `movie` or `show`.
     pub kind: String,
     pub tmdb: i64,
-    /// The title's scope: a movie's edition, a show's episodes ([`super::scope_of`]).
+    /// The title's scope: a movie's cut, a show's episodes ([`super::scope_of`]).
     pub scope: String,
 }
 
@@ -451,6 +451,26 @@ pub async fn unsettled(pool: &PgPool, client: &str) -> Result<Vec<GrabRow>, sqlx
     )))
     .bind(client)
     .bind(OPEN.to_vec())
+    .fetch_all(pool)
+    .await
+}
+
+/// The grabs of a title's scope (their act's open key) confirmed with their download named,
+/// newest first, by act, client, download and release name: each holds the scope while its
+/// client lists the download (`api::native_auto`). A grab no read named, done by hand, holds
+/// nothing.
+pub async fn named_of_scope(
+    pool: &PgPool,
+    open_key: &str,
+) -> Result<Vec<(i64, String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.act_id, g.client, g.download_id, g.release
+         FROM acts a JOIN native_grabs g ON g.act_id = a.id
+         WHERE a.open_key = $1 AND a.state = 'confirmed' AND g.download_id IS NOT NULL
+         ORDER BY a.id DESC
+         LIMIT 20",
+    )
+    .bind(open_key)
     .fetch_all(pool)
     .await
 }

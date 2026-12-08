@@ -82,7 +82,7 @@
   }
 
   function choiceMenu(anchor, heading, options) {
-    const items = [{ heading }, ...options.map(o => ({
+    const items = [{ heading }, ...options.map(o => (o.heading ? { heading: o.heading } : {
       label: html`<span class="mq-search-option"><b>${o.name}</b>${o.detail ? html`<small>${o.detail}</small>` : ''}</span>`,
       icon: o.icon, disabled: !!o.disabled, onClick: () => { menu.close(); anchor.focus({ preventScroll: true }); o.run(); },
     }))];
@@ -152,6 +152,34 @@
     return searchOptions(null, t, scopes).map((o, i) => html`<button type="button" class="mq-btn${compact ? ' mq-btn--sm mq-btn--icon' : ''}" data-title-search="${level}" data-mode="${i ? 'interactive' : 'automatic'}" aria-label="${compact ? o.name + ' for ' + subject : o.name}" data-tip="${o.name} · ${o.detail}" aria-description="${o.detail}"${raw(o.disabled ? ' disabled' : '')}>${icon(o.icon, 'mq-icon--sm')}${compact ? '' : o.name}</button>`);
   }
 
+  /* Native automatic search: the search of a Native library, its quality profile's choice sent to the download
+     client. A movie, one episode, or a season's wanted episodes; never a whole show at once, nor an episode not aired. */
+  const AUTO = 'Native automatic search';
+  function nativeAutoButton(t, scope, compact = false) {
+    if (!MQ.releases.nativeLibraries(t).length) return '';
+    const why = scope.unaired ? 'Not aired' : MQ.releases.autoUnavailable();
+    const detail = scope.season != null && scope.episode == null
+      ? 'Searches each wanted episode, sends what the quality profile takes' : 'Sends the release the quality profile takes';
+    const name = compact ? `${AUTO} for ${scope.label}` : AUTO;
+    return html`<button type="button" class="mq-btn${compact ? ' mq-btn--sm mq-btn--icon' : ''}" data-native-auto${raw(scope.season != null ? ` data-season="${Number(scope.season)}"` : '')}${raw(scope.episode != null ? ` data-episode="${Number(scope.episode)}"` : '')} aria-label="${name}" data-tip="${why || `${AUTO} · ${detail}`}" aria-description="${why || detail}"${raw(why ? ' aria-disabled="true"' : '')}>${icon('search', 'mq-icon--sm')}${compact ? '' : AUTO}</button>`;
+  }
+
+  /* The library and the source, as the Native list chooses them. Which episodes of a season are wanted is the
+     server's to say: the drawer shows them. */
+  function nativeAuto(anchor, t, scope) {
+    if (anchor.getAttribute('aria-disabled') === 'true') return;
+    const libraries = MQ.releases.nativeLibraries(t);
+    if (!libraries.length) return;
+    const season = scope.season != null && scope.episode == null;
+    const run = async (library, source) => {
+      if (season && !await MQ.ask('Start automatic search?', `Searches the wanted episodes of ${t.title}, ${scope.label}, and sends each release the quality profile takes.`, 'Start search')) return;
+      MQ.releases.autoNative(t, scope, library, source);
+    };
+    const sources = library => MQ.releases.nativeSources().map(src => ({ name: src.name, detail: src.detail, run: () => run(library, src.id) }));
+    choiceMenu(anchor, 'Search with', libraries.length === 1 ? sources(libraries[0])
+      : libraries.flatMap(library => [{ heading: library.name }, ...sources(library)]));
+  }
+
   async function runSearch(anchor, t, scopes) {
     if (!scopes.length) return;
     const auto = anchor.dataset.mode === 'automatic';
@@ -189,7 +217,8 @@
       have && show ? html`<button class="mq-btn" data-request>${icon('plus')}Request more</button>` : '',
       have && !show && !uhd && !plexOnly(t) ? html`<button class="mq-btn" data-request="4K">${icon('plus')}Request in 4K</button>` : '',
       lib && !plexOnly(t) ? searchButtons('title', t, titleScope(t)) : '',
-      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('search')}Native interactive search</button>` : '',
+      show ? '' : nativeAutoButton(t, { label: t.title }),
+      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('table')}Native interactive search</button>` : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
@@ -648,7 +677,7 @@
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
         <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
-        <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Native interactive search for ${fmt.ep(s.number,e.number)}">${icon('search','mq-icon--sm')}</button>` : ''}</td></tr>`;
+        <td class="c-actions m-sub">${tracksEpisodes && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: st === 'unaired' }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Native interactive search for ${fmt.ep(s.number,e.number)}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
     };
     const pickedScopes = () => seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
     const seasonBlock = (s, only) => {
@@ -666,7 +695,7 @@
           <span class="hide-md" style="inline-size:190px">${tracksEpisodes ? MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`) : ''}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fileSize(size) : ''}</span>
           <span class="mq-season-state">${st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
-          <span class="mq-season-actions">${tracksEpisodes ? searchButtons('season', t, [seasonScope(s)], true) : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
+          <span class="mq-season-actions">${tracksEpisodes ? searchButtons('season', t, [seasonScope(s)], true) : ''}${nativeAutoButton(t, { season: s.number, label: s.name }, true)}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
         ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"><span class="sr">Select</span></th><th>Episode</th><th>Status</th><th>Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th><span class="sr">Actions</span></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;
@@ -734,6 +763,18 @@
       }
       if (el.closest('[data-clear]')) { picked.clear(); wholeSeasons.clear(); paint(); return; }
       if (el.closest('[data-reqsel]')) { MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset: presetOf(picked.keys()) }); return; }
+      /* Native automatic search of an episode, or of a season's wanted episodes: aired, no file in the library. */
+      const auto = el.closest('[data-native-auto]');
+      if (auto) {
+        e.stopPropagation();
+        const s = seasons.find(x => x.number === Number(auto.dataset.season));
+        if (!s) return;
+        if (auto.dataset.episode != null) {
+          const n = Number(auto.dataset.episode);
+          nativeAuto(auto, t, { season: s.number, episode: n, label: fmt.ep(s.number, n) }); return;
+        }
+        nativeAuto(auto, t, { season: s.number, label: s.name }); return;
+      }
       const search = el.closest('[data-title-search]');
       if (search?.dataset.titleSearch === 'picked') {
         const scopes = pickedScopes();
@@ -782,11 +823,13 @@
         ${ep.overview ? html`<h4>Episode overview</h4><p>${ep.overview}</p>` : ''}
         ${ep.still ? html`<img class="mq-episode-image" src="${MQ.img(ep.still, 'w780')}" alt="">` : ''}`,
       foot: f
-        ? html`${searchButtons('episode', t, [episodeScope(s, ep)])}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
-        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library && !plexOnly(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}`,
+        ? html`${searchButtons('episode', t, [episodeScope(s, ep)])}${nativeAutoButton(t, { ...episodeScope(s, ep), unaired: st === 'unaired' })}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
+        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${t.library && !plexOnly(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}${nativeAutoButton(t, { ...episodeScope(s, ep), unaired: st === 'unaired' })}`,
     });
     d.el.querySelector('[data-one]')?.addEventListener('click', () => MQ.request.open(t, { preset: { [s.number]: [ep.number] } }));
     d.el.addEventListener('click', e => {
+      const auto = e.target.closest('[data-native-auto]');
+      if (auto) { nativeAuto(auto, t, episodeScope(s, ep)); return; }
       const run = e.target.closest('[data-run]');
       if (run) { const r = (t.processing?.runs || []).find(x => x.id === run.dataset.run); if (r) MQ.proc.drawer(r); return; }
       const search = e.target.closest('[data-title-search="episode"]');
@@ -978,6 +1021,8 @@
         if (e.target.closest('[data-credits]')) { fullCredits(t); return; }
         const native = e.target.closest('[data-native-search]');
         if (native) { MQ.releases.openNative(t, native.dataset); return; }
+        const auto = e.target.closest('[data-native-auto]');
+        if (auto) { nativeAuto(auto, t, { label: t.title }); return; }
         const search = e.target.closest('[data-title-search="title"]');
         if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');

@@ -10,10 +10,11 @@
 //!   [`VERDICT_MINUTES`], by the same policy, against the same files held. A key grabs only an
 //!   accepted release; the owner another one by confirming it. The record keeps when, and the
 //!   verdict.
-//! - **Identity.** The ask is the library and its revision, the title (and episode), the edition
-//!   and the release: its info hash when its magnet or its indexer names one, else its source,
+//! - **Identity.** The ask is the library and its revision, the title (and episode), the cut and
+//!   the release: its info hash when its magnet or its indexer names one, else its source,
 //!   indexer and identifier ([`Grab::ask`]). The open key is the library and the title's scope
 //!   ([`Grab::open_key`]): another release for it while one is open is refused with the open one.
+//!   A movie's scope is its cut ([`cut_of`]): `Director's Cut` and `directors-cut` are one.
 //! - **The send.** Once, within an hour of the ask. Right before the add goes out, after every
 //!   wait of the way out, the client's `grab` access is read again from the saved grants under
 //!   the shared lock an owner's change takes exclusively, held until the answer is in, and the
@@ -48,6 +49,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use singularr_core::decision::Wanted;
+use singularr_core::edition::EditionList;
 use singularr_sdk::indexers::{
     IndexerInventory, IndexerPage, IndexerPreferences, IndexerQuery, IndexerSource, ReleaseLink,
 };
@@ -144,7 +147,11 @@ pub struct Grab {
     pub title: TitleRef,
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
+    /// A movie's edition, as asked.
     pub edition: Option<String>,
+    /// Its cut, as the scope names it ([`cut_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<String>,
     /// The quality profile, by its id.
     pub profile: String,
     /// The open request of the title (`requests.id`).
@@ -171,35 +178,44 @@ pub struct Grab {
     pub again: bool,
 }
 
-/// A title's scope in a library: a movie's edition (`any` without one), a show's episodes.
-pub fn scope_of(
-    kind: &str,
-    season: Option<i32>,
-    episodes: &[i32],
-    edition: Option<&str>,
-) -> String {
+/// A movie's cut, as its scope names it: the decision's key for the edition asked
+/// ([`Wanted::cut`]): the edition list's (`Director's Cut` and `directors-cut` are both
+/// `directors-cut`), else the key of the edition its text names (`other:qwertyuiop`). None
+/// without an edition, and for an edition with no letter or digit (`!`): the decision takes any
+/// cut for it, so its scope is any cut's, as a press without an edition has.
+pub fn cut_of(editions: &EditionList, edition: Option<&str>) -> Option<String> {
+    let text = edition.map(str::trim).filter(|t| !t.is_empty())?;
+    let wanted = Wanted {
+        edition: Some(text.to_string()),
+        ..Wanted::default()
+    };
+    wanted.cut(editions)
+}
+
+/// A title's scope in a library: a movie's cut ([`cut_of`]; `any` without one), a show's
+/// episodes.
+pub fn scope_of(kind: &str, season: Option<i32>, episodes: &[i32], cut: Option<&str>) -> String {
     if kind == "show" {
         let episodes: Vec<String> = episodes.iter().map(i32::to_string).collect();
         format!("s{}e{}", season.unwrap_or(0), episodes.join(","))
     } else {
-        edition
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| !e.is_empty())
+        cut.map(|c| c.trim().to_lowercase())
+            .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "any".to_string())
     }
 }
 
 /// What holds while a grab is open: one grab of a title's scope in a library at a time. The
-/// scope is a movie and its edition, or a show's episodes.
+/// scope is a movie and its cut, or a show's episodes.
 pub fn open_key_of(
     library: &str,
     kind: &str,
     tmdb: i64,
     season: Option<i32>,
     episodes: &[i32],
-    edition: Option<&str>,
+    cut: Option<&str>,
 ) -> String {
-    let scope = scope_of(kind, season, episodes, edition);
+    let scope = scope_of(kind, season, episodes, cut);
     format!("grab:{library}:{kind}-{tmdb}:{scope}")
 }
 
@@ -248,12 +264,12 @@ impl Grab {
             self.title.tmdb_id,
             self.season,
             &self.episodes,
-            self.edition.as_deref(),
+            self.cut.as_deref(),
         )
     }
 
-    /// The ask's identity: the library and its revision, the title and episodes, the edition,
-    /// and the release by its info hash, else by its source, indexer and identifier.
+    /// The ask's identity: the library and its revision, the title and episodes, the cut, and
+    /// the release by its info hash, else by its source, indexer and identifier.
     pub fn ask(&self) -> Value {
         let release = match &self.release.info_hash {
             Some(hash) => json!({"info_hash": hash}),
@@ -270,7 +286,7 @@ impl Grab {
             "tmdb": self.title.tmdb_id,
             "season": self.season,
             "episodes": self.episodes,
-            "edition": self.edition,
+            "edition": self.cut,
             "release": release,
         });
         if self.again {
@@ -914,6 +930,7 @@ mod tests {
             season: (kind == "show").then_some(1),
             episodes: if kind == "show" { vec![2] } else { Vec::new() },
             edition: None,
+            cut: None,
             profile: "hd".into(),
             request: None,
             release: ReleaseRef {
@@ -953,9 +970,34 @@ mod tests {
         keyed.library.revision = 4;
         assert_ne!(keyed.ask(), grab("movie", None).ask());
         assert_eq!(keyed.open_key(), a.open_key());
+        // A movie's scope and ask are its cut, however its edition is written.
+        let editions = EditionList::shipped();
         let mut cut = a.clone();
         cut.edition = Some(" Director's Cut ".into());
-        assert_eq!(cut.open_key(), "grab:lib-1:movie-603:director's cut");
+        cut.cut = cut_of(editions, cut.edition.as_deref());
+        let mut written = cut.clone();
+        written.edition = Some("directors-cut".into());
+        written.cut = cut_of(editions, written.edition.as_deref());
+        assert_eq!(cut.open_key(), "grab:lib-1:movie-603:directors-cut");
+        assert_eq!(
+            (written.open_key(), written.ask()),
+            (cut.open_key(), cut.ask())
+        );
+        assert_ne!(cut.ask(), a.ask());
+        assert_eq!(
+            cut_of(editions, Some(" Qwertyuiop ")).as_deref(),
+            Some("other:qwertyuiop")
+        );
+        assert_eq!(cut_of(editions, Some("  ")), None);
+        assert_eq!(cut_of(editions, None), None);
+        // An edition with no letter or digit names no cut: the decision takes any cut for it, so
+        // its scope and ask are those of a press without an edition.
+        assert_eq!(cut_of(editions, Some("!")), None);
+        assert_eq!(cut_of(editions, Some(" - ")), None);
+        let mut marks = a.clone();
+        marks.edition = Some("!".into());
+        marks.cut = cut_of(editions, marks.edition.as_deref());
+        assert_eq!((marks.open_key(), marks.ask()), (a.open_key(), a.ask()));
         assert_eq!(grab("show", None).open_key(), "grab:lib-1:show-603:s1e2");
         let mut again = a.clone();
         again.again = true;

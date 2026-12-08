@@ -1,0 +1,1949 @@
+//! The automatic search of a Native title (GitHub #12): the search the interactive list runs, the
+//! decision's automatic choice, and the grab's act. A press answers with its run, which its
+//! caller follows to the end. A fake qBittorrent, a fake SABnzbd and a fake Prowlarr answer from
+//! the recorded transport; a hook on it acts while a call is on its way (a library edited while
+//! the search runs, an add the client holds until a second press came). The releases come in as a
+//! direct search keeps them (`inbox::Remember`), or from Prowlarr. Nothing here reaches a real
+//! service.
+
+use super::{
+    Allowlist, AppState, Area, BUILTIN, Grant, Journal, Method, Outbound, Recorded, StatusCode,
+    TestDb, Transport, acts_rest, acts_runtime, call, deliver_acts, fixture, get_ok, granted,
+    routes, state_over,
+};
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use singularr::acquire::inbox;
+use singularr::core::outbound::{Access, Body, OutRequest, OutResponse};
+use singularr::engines::EngineError;
+use singularr::engines::feeds::Sealer;
+use singularr::policy::{ActivePolicy, PolicySource};
+use singularr_sdk::indexers::{
+    IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource, ReleaseLink,
+};
+use sqlx::PgPool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const QBIT: &str = "http://192.0.2.62:8080";
+const SAB: &str = "http://192.0.2.66:8080";
+const ADD: &str = "/api/v2/torrents/add";
+const TMDB: &str = "https://api.themoviedb.org/3";
+const PROWLARR: &str = "http://192.0.2.63:9696";
+const OWNER: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+/// The show of the season fixture (`tmdb_tv_1396_season_1.json`: episodes 1 and 2 aired, 3 not).
+const SHOW_TVDB: i64 = 81189;
+/// A torrent qBittorrent lists, by its hash.
+const HASH_1: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
+/// The release of the fixture's film the first grab sends.
+const WEB_DL: &str = "Fixture.Film.1999.1080p.WEB-DL.x265-GRP";
+
+/// What a hook does when its call arrives: the call waits for it, then is answered.
+type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+fn hook(work: impl std::future::Future<Output = ()> + Send + 'static) -> Hook {
+    let work = work.boxed();
+    Box::new(move || work)
+}
+
+/// The recorded transport with one hook at a time: the first call whose address holds the
+/// hook's text runs the hook before it is answered.
+struct Hooked {
+    recorded: Arc<Recorded>,
+    hook: Mutex<Option<(String, Hook)>>,
+}
+
+impl Hooked {
+    fn on(&self, part: &str, hook: Hook) {
+        *self.hook.lock().unwrap() = Some((part.to_string(), hook));
+    }
+}
+
+#[singularr_sdk::async_trait]
+impl Transport for Hooked {
+    async fn send(&self, url: reqwest::Url, req: &OutRequest) -> Result<OutResponse, String> {
+        let fired = {
+            let mut armed = self.hook.lock().unwrap();
+            let fires = armed
+                .as_ref()
+                .is_some_and(|(part, _)| url.as_str().contains(part.as_str()));
+            if fires { armed.take() } else { None }
+        };
+        if let Some((_, hook)) = fired {
+            hook().await;
+        }
+        self.recorded.send(url, req).await
+    }
+
+    fn sleeps(&self) -> bool {
+        false
+    }
+
+    fn waited(&self, wait: Duration) {
+        self.recorded.waited(wait);
+    }
+}
+
+/// An indexer that answers every search with its offers.
+struct Offers(Vec<IndexerOffer>);
+
+#[singularr_sdk::async_trait]
+impl IndexerSource for Offers {
+    fn id(&self) -> &str {
+        "fixture-feed"
+    }
+
+    async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
+        Ok(IndexerInventory {
+            connector_id: "fixture-feed".into(),
+            profiles_available: false,
+            status_available: false,
+            indexers: Vec::new(),
+        })
+    }
+
+    async fn search(&self, _query: &IndexerQuery) -> Result<IndexerPage, EngineError> {
+        Ok(IndexerPage {
+            offers: self.0.clone(),
+            has_more: Some(false),
+            ..IndexerPage::default()
+        })
+    }
+}
+
+/// Prowlarr with three torrent indexers of movies and episodes: `Both`, set for interactive and
+/// automatic search; `Listed`, for interactive search only; `Automatic`, for automatic search
+/// only. Each offers its own release of the fixture's film: `Listed` the best (a Blu-ray), then
+/// `Automatic` (a WEB-DL), then `Both` (an HDTV). `Both` also offers the show's first two
+/// episodes.
+fn prowlarr(recorded: &Recorded) {
+    let at = |path: &str| format!("{PROWLARR}{path}");
+    let caps = json!({"movieSearchParams": ["q"], "tvSearchParams": ["q", "season", "ep"]});
+    let indexer = |id: i64, name: &str, profile: i64| {
+        json!({"id": id, "name": name, "enable": true, "appProfileId": profile,
+            "protocol": "torrent", "supportsSearch": true, "capabilities": caps})
+    };
+    let indexers = json!([
+        indexer(1, "Both", 7),
+        indexer(2, "Listed", 8),
+        indexer(3, "Automatic", 9)
+    ]);
+    let profiles = json!([
+        {"id": 7, "enableInteractiveSearch": true, "enableAutomaticSearch": true},
+        {"id": 8, "enableInteractiveSearch": true, "enableAutomaticSearch": false},
+        {"id": 9, "enableInteractiveSearch": false, "enableAutomaticSearch": true}
+    ]);
+    let row = |indexer: i64, guid: &str, title: &str, tmdb: Option<i64>, tvdb: Option<i64>| {
+        json!({"indexerId": indexer, "guid": guid, "title": title, "size": 4_294_967_296_u64,
+            "tmdbId": tmdb, "tvdbId": tvdb, "protocol": "torrent",
+            "downloadUrl": format!("{PROWLARR}/{indexer}/download?apikey=fixture&file={guid}")})
+    };
+    let offers = json!([
+        row(
+            1,
+            "p-hdtv",
+            "Fixture.Film.1999.1080p.HDTV.x265-GRP",
+            Some(603),
+            None
+        ),
+        row(
+            2,
+            "p-bluray",
+            "Fixture.Film.1999.1080p.BluRay.x265-GRP",
+            Some(603),
+            None
+        ),
+        row(
+            3,
+            "p-webdl",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None
+        ),
+        row(
+            1,
+            "p-s01e01",
+            "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+            None,
+            Some(SHOW_TVDB)
+        ),
+        row(
+            1,
+            "p-s01e02",
+            "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+            None,
+            Some(SHOW_TVDB)
+        )
+    ]);
+    recorded.answer(
+        Method::Get,
+        &at("/api/v1/indexer"),
+        200,
+        &indexers.to_string(),
+    );
+    recorded.answer(
+        Method::Get,
+        &at("/api/v1/appprofile"),
+        200,
+        &profiles.to_string(),
+    );
+    recorded.answer(Method::Get, &at("/api/v1/indexerstatus"), 200, "[]");
+    recorded.answer(Method::Get, &at("/api/v1/search"), 200, &offers.to_string());
+}
+
+/// The state, its router, the recorded transport and its hook, and the torrent feed of the
+/// fixture's releases. Two Native libraries: `films` (movies, category `movies`) and `series`
+/// (shows, category `tv`), neither read from a media server section, so each holds nothing.
+struct Fx {
+    t: TestDb,
+    st: AppState,
+    app: axum::Router,
+    recorded: Arc<Recorded>,
+    hooked: Arc<Hooked>,
+    journal: Journal,
+    /// The feed's id in `native_indexers`.
+    feed: String,
+}
+
+/// A Native library's definition.
+fn native(kind: &str, name: &str, profile: &str, category: &str) -> Value {
+    json!({"kind": kind, "choices": {"displayName": name, "mode": "native", "manager": null,
+        "profile": profile, "visible": true}, "destinations": [], "downloadCategory": category})
+}
+
+async fn setup(name: &str) -> Option<Fx> {
+    let t = TestDb::new(name).await?;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    recorded.answer_with(
+        Method::Post,
+        "/api/v2/auth/login",
+        200,
+        "Ok.",
+        &[("set-cookie", "SID=fixture; path=/")],
+    );
+    recorded.answer(
+        Method::Get,
+        "/api/v2/torrents/categories",
+        200,
+        r#"{"movies":{"name":"movies"},"tv":{"name":"tv"}}"#,
+    );
+    // qBittorrent holds no torrent of a release's hash and none carrying a grab's mark.
+    recorded.answer(Method::Get, "/api/v2/torrents/info", 200, "[]");
+    recorded.answer(Method::Post, ADD, 200, "Ok.");
+    recorded.answer(
+        Method::Get,
+        "mode=get_cats",
+        200,
+        r#"{"categories":["*","movies","tv"]}"#,
+    );
+    recorded.answer(Method::Get, "mode=queue", 200, r#"{"queue":{"slots":[]}}"#);
+    recorded.answer(
+        Method::Get,
+        "mode=history",
+        200,
+        r#"{"history":{"slots":[]}}"#,
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{TMDB}/tv/1396/season/1"),
+        200,
+        &fixture("tmdb_tv_1396_season_1.json"),
+    );
+    prowlarr(&recorded);
+    let hooked = Arc::new(Hooked {
+        recorded: recorded.clone(),
+        hook: Mutex::new(None),
+    });
+    let mut allow = Allowlist::with_metadata_providers();
+    allow
+        .allow_integration("qbittorrent", QBIT, singularr::engines::qbit::calls())
+        .unwrap();
+    allow
+        .allow_integration("sabnzbd", SAB, singularr::engines::sabnzbd::calls())
+        .unwrap();
+    allow
+        .allow_integration("prowlarr", PROWLARR, singularr_connector_prowlarr::calls())
+        .unwrap();
+    let out = Outbound::with_transport(allow, hooked.clone());
+    let key = "34".repeat(32);
+    let env = [
+        ("QBIT_URL", QBIT),
+        ("QBIT_PASS", "fixture"),
+        ("SABNZBD_URL", SAB),
+        ("SABNZBD_API_KEY", "fixture-sab-key"),
+        ("PROWLARR_URL", PROWLARR),
+        ("PROWLARR_API_KEY", "fixture-prowlarr-key"),
+        ("SINGULARR_CONNECTION_KEY", key.as_str()),
+        ("SINGULARR_TMDB_TOKEN", "test-token"),
+    ];
+    let st = state_over(&t.pool, journal.clone(), &env, &out);
+    for client in ["qbittorrent", "sabnzbd"] {
+        access(&st, &t.pool, &journal, client, Access::Act).await;
+    }
+    sqlx::raw_sql(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year) VALUES
+           ('movie:603', 'movie', 603, 'Fixture Film', 'fixture film', 1999),
+           ('movie:604', 'movie', 604, 'Second Film', 'second film', 1999),
+           ('movie:605', 'movie', 605, 'Third Film', 'third film', 1999),
+           ('movie:606', 'movie', 606, 'Fourth Film', 'fourth film', 1999);
+         INSERT INTO titles (ext_key, kind, tmdb_id, tvdb_id, title, sort_title, year) VALUES
+           ('show:1396', 'show', 1396, 81189, 'Breaking Bad', 'breaking bad', 2008);",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO defined_libraries (id, creation_key, definition)
+         VALUES ('films', 'films', $1), ('series', 'series', $2)",
+    )
+    .bind(native("movie", "Films", "movies-hd", "movies"))
+    .bind(native("show", "Series", "shows-hd", "tv"))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let feed: String = sqlx::query_scalar(
+        "INSERT INTO native_indexers (name, protocol, endpoint)
+         VALUES ('Fixture torrents', 'torznab', 'https://fixture-torrents.example/api')
+         RETURNING id::text",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let app = routes::router(st.clone());
+    Some(Fx {
+        t,
+        st,
+        app,
+        recorded,
+        hooked,
+        journal,
+        feed,
+    })
+}
+
+/// A download client's `grab` switched by the owner.
+async fn access(st: &AppState, pool: &PgPool, journal: &Journal, client: &str, to: Access) {
+    st.engines
+        .access
+        .set(pool, journal, "user:owner@example.com", client, to)
+        .await
+        .unwrap();
+}
+
+/// A torrent release with its link and the provider IDs its indexer gives.
+fn offer(item: &str, name: &str, tmdb: Option<i64>, tvdb: Option<i64>) -> IndexerOffer {
+    let offer = IndexerOffer {
+        item_key: item.into(),
+        published: None,
+        attributes: Default::default(),
+        name: name.into(),
+        size: Some(4_194_304),
+        tmdb,
+        tvdb,
+        imdb: None,
+        flags: None,
+        link: ReleaseLink::new(&format!("https://tracker.example/dl/{item}"), true, None),
+    };
+    assert!(offer.link.is_some());
+    offer
+}
+
+/// Offers a direct search of the fixture's feed found: their observations and their links kept
+/// as such a search keeps them, so the collected releases of a title hold them.
+async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
+    let remember = inbox::Remember {
+        pool: fx.t.pool.clone(),
+        id: fx.feed.clone(),
+        revision: 1,
+        name: "Fixture feed".into(),
+        sealer: Sealer::of(&fx.st.config),
+        inner: Arc::new(Offers(offers)),
+    };
+    let query = IndexerQuery {
+        indexer: 1,
+        text: "fixture".into(),
+        title: "fixture".into(),
+        year: None,
+        episode: None,
+        tmdb: 0,
+        tvdb: None,
+        imdb: None,
+        movie: true,
+        limit: 50,
+    };
+    assert!(!remember.search(&query).await.unwrap().offers.is_empty());
+}
+
+/// One press of the automatic search of a title, by the owner or under these headers: the run it
+/// started or joined (202), followed to its end, with `joined` as the press answered it. A press
+/// refused before anything runs answers its problem, and one answered in full its answer.
+async fn press_as(
+    app: &axum::Router,
+    headers: &[(&str, &str)],
+    title: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let path = format!("/api/v1/titles/{title}/native-search");
+    let (status, _, answer) = call(app, "POST", &path, headers, Some(&body.to_string())).await;
+    if status != StatusCode::ACCEPTED {
+        return (status, answer);
+    }
+    let run = answer["run"].as_u64().expect("the press names its run");
+    let mut ended = follow(app, headers, title, run).await;
+    ended["joined"] = answer["joined"].clone();
+    (StatusCode::OK, ended)
+}
+
+async fn press(fx: &Fx, title: &str, body: Value) -> (StatusCode, Value) {
+    press_as(&fx.app, &OWNER, title, body).await
+}
+
+/// A run read by its caller until it ended.
+async fn follow(app: &axum::Router, headers: &[(&str, &str)], title: &str, run: u64) -> Value {
+    let path = format!("/api/v1/titles/{title}/native-search/{run}");
+    for _ in 0..1200 {
+        let (status, _, view) = call(app, "GET", &path, headers, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {view}");
+        if view["state"] != "running" {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{path} did not end within 60 s");
+}
+
+/// A press of `movie-603` on a task of its own.
+fn pressing(
+    app: &axum::Router,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let app = app.clone();
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect();
+    tokio::spawn(async move {
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        press_as(&app, &headers, "movie-603", body).await
+    })
+}
+
+/// The adds qBittorrent was sent.
+fn adds(recorded: &Recorded) -> usize {
+    recorded
+        .calls_sent()
+        .iter()
+        .filter(|c| c.method == Method::Post && c.url.contains(ADD))
+        .count()
+}
+
+/// The text of one part of the last add qBittorrent was sent.
+fn part(recorded: &Recorded, name: &str) -> String {
+    let calls = recorded.calls_sent();
+    let call = calls.iter().rev().find(|c| c.url.ends_with(ADD)).unwrap();
+    let Body::Multipart(parts) = &call.body else {
+        panic!("{:?}", call.body);
+    };
+    String::from_utf8(parts.iter().find(|p| p.name == name).unwrap().bytes.clone()).unwrap()
+}
+
+/// The grabs of download clients made so far.
+async fn grabs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM acts WHERE kind = 'client' AND action = 'grab'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The decided searches the journal holds: who started each, and its body.
+async fn decided(pool: &PgPool) -> Vec<(String, Value)> {
+    sqlx::query_as("SELECT actor, body FROM events WHERE kind = 'search_decided' ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The one search of an answer.
+fn only(answer: &Value) -> &Value {
+    let searches = answer["searches"].as_array().unwrap();
+    assert_eq!(searches.len(), 1, "{answer}");
+    &searches[0]
+}
+
+/// A Native movie: the search the interactive list runs, its automatic choice taken and sent
+/// through the grab's act, the grab's record, the Activity row at once and the journal's entry by
+/// who started it. A scope no title can have is refused before anything is searched.
+#[tokio::test]
+async fn a_movie_s_automatic_search_takes_the_choice_and_sends_it() {
+    let Some(fx) = setup("native_auto_movie").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![
+            offer(
+                "rel-1",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+                Some(603),
+                None,
+            ),
+            offer(
+                "rel-2",
+                "Fixture.Film.1999.720p.HDTV.x264-GRP",
+                Some(603),
+                None,
+            ),
+        ],
+    )
+    .await;
+    // The interactive list of the same search, and its automatic choice.
+    let listed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    assert_eq!(listed["decision"]["action"], "take", "{listed}");
+    let index = listed["decision"]["offer"].as_u64().unwrap() as usize;
+    let chosen = &listed["results"]["offers"][index];
+    assert_eq!(chosen["release"], "rel-1", "{listed}");
+
+    let (status, refused) = press(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "revision": 1, "season": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, refused) =
+        press(&fx, "movie-603", json!({"library": "films", "revision": 2})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["title"], "Library changed");
+    assert_eq!((grabs(pool).await, decided(pool).await.len()), (0, 0));
+
+    let running = acts_runtime(&fx.st);
+    let (status, answer) =
+        press(&fx, "movie-603", json!({"library": "films", "revision": 1})).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["joined"], false);
+    assert_eq!(answer["source"], "collected");
+    let one = only(&answer);
+    assert_eq!(one["candidates"], 2, "{answer}");
+    assert_eq!(one["decision"]["action"], "take");
+    assert_eq!(
+        one["decision"]["reason"]["code"],
+        listed["decision"]["reason"]["code"]
+    );
+    assert_eq!(one["release"]["name"], chosen["name"]);
+    assert_eq!(one["release"]["key"], "rel-1");
+    assert_eq!(one["notSent"], Value::Null, "{answer}");
+    assert_eq!(
+        (
+            one["grab"]["state"].as_str(),
+            one["grab"]["client"].as_str()
+        ),
+        (Some("sent"), Some("qbittorrent")),
+        "{answer}"
+    );
+    let act = one["grab"]["act"].as_i64().unwrap();
+    // One add, of the chosen release, under the library's category.
+    assert_eq!(adds(&fx.recorded), 1);
+    assert_eq!(part(&fx.recorded, "category"), "movies");
+    // The grab's own record, as its route writes it: the release its search accepted.
+    let kept: (String, String, String) = sqlx::query_as(
+        "SELECT g.release_key, g.verdict, a.actor FROM native_grabs g JOIN acts a ON a.id = g.act_id
+         WHERE g.act_id = $1",
+    )
+    .bind(act)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        kept,
+        (
+            "rel-1".to_string(),
+            "accepted".to_string(),
+            "user:owner@example.com".to_string()
+        )
+    );
+    // Activity shows the grab under its title at once.
+    let queue = get_ok(&fx.app, "/api/v1/activity/queue").await;
+    assert!(
+        queue["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == format!("g-{act}")),
+        "{queue}"
+    );
+    // The journal: who started it, the offers judged, the choice and its act.
+    let events = decided(pool).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let (actor, body) = &events[0];
+    assert_eq!(actor, "user:owner@example.com");
+    assert_eq!(
+        (
+            &body["candidates"],
+            &body["action"],
+            &body["act"],
+            &body["release"]
+        ),
+        (
+            &json!(2),
+            &json!("take"),
+            &json!(act),
+            &json!("Fixture.Film.1999.1080p.WEB-DL.x265-GRP")
+        ),
+        "{body}"
+    );
+    fx.t.drop_db().await;
+}
+
+/// A Native episode: the search of that one episode, its release taken and sent under the show
+/// library's category. A season's wanted episodes (aired, without a file in the library) are
+/// searched one at a time, each sent; the episode that has not aired is not searched, and the one
+/// whose grab is open is held.
+#[tokio::test]
+async fn an_episode_and_a_season_s_wanted_episodes_are_taken_and_sent() {
+    let Some(fx) = setup("native_auto_episodes").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![
+            offer(
+                "ep-1",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "ep-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "series", "revision": 1, "season": 1, "episode": 2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!((&one["season"], &one["episode"]), (&json!(1), &json!(2)));
+    assert_eq!(one["decision"]["action"], "take", "{answer}");
+    // The offer of the other episode is no candidate of this one.
+    assert_eq!(one["candidates"], 1, "{answer}");
+    assert_eq!(one["release"]["key"], "ep-2");
+    assert_eq!(one["grab"]["state"], "sent", "{answer}");
+    let second = one["grab"]["act"].as_i64().unwrap();
+    assert_eq!(adds(&fx.recorded), 1);
+    assert_eq!(part(&fx.recorded, "category"), "tv");
+
+    // The season: episodes 1 and 2 aired and the library has no file of either.
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "series", "revision": 1, "season": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let searches = answer["searches"].as_array().unwrap();
+    let episodes: Vec<&Value> = searches.iter().map(|s| &s["episode"]).collect();
+    assert_eq!(episodes, vec![&json!(1), &json!(2)], "{answer}");
+    assert_eq!(searches[0]["release"]["key"], "ep-1", "{answer}");
+    assert!(searches[0]["grab"]["act"].is_i64(), "{answer}");
+    // Episode 2 was sent by the first press and its grab is open: it is held, and nothing is
+    // searched, sent or journaled for it.
+    assert_eq!(
+        held(&searches[1]),
+        (Some("Grab open"), Some(second)),
+        "{answer}"
+    );
+    assert_eq!(searches[1]["decision"], Value::Null, "{answer}");
+    acts_rest(pool).await;
+    running.stop().await;
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (2, 2));
+    assert_eq!(decided(pool).await.len(), 2);
+    fx.t.drop_db().await;
+}
+
+/// The library the hold cases are read from: a Native movie library over the media server
+/// section `s1`, which holds `Night Harbor` as one remux, `Kept Tide` as one WEB-DL (tagged `keep`
+/// in its manager) and `Quiet Shore` with no file read.
+async fn linked(pool: &PgPool) {
+    let mut definition = native("movie", "Linked", "movies-hd", "movies");
+    definition["plexSource"] = json!({"source": "plex-a", "machine": "m1", "section": "1",
+        "kind": "movie"});
+    sqlx::raw_sql(
+        "INSERT INTO titles (ext_key, kind, title, sort_title, tmdb_id, year) VALUES
+           ('movie:tmdb:4242', 'movie', 'Night Harbor', 'night harbor', 4242, 2019),
+           ('movie:tmdb:4343', 'movie', 'Quiet Shore', 'quiet shore', 4343, 2020),
+           ('movie:tmdb:4444', 'movie', 'Kept Tide', 'kept tide', 4444, 2021);
+         INSERT INTO engine_state (engine, kind) VALUES ('plex-a', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+           VALUES ('s1', 'Cinema', 'movie', 'plex-a', '1', 'm1');
+         INSERT INTO title_server (server, rating_key, library_id, title_id)
+           SELECT 'plex-a', tmdb_id::text, 's1', id FROM titles WHERE tmdb_id IN (4242, 4343, 4444);
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, size_bytes, parsed, held)
+           SELECT id, 's1', 'plex-a', 1, 1,
+                  'Night Harbor (2019)/Night.Harbor.2019.1080p.BluRay.REMUX.x265-GRP.mkv',
+                  'Night.Harbor.2019.1080p.BluRay.REMUX.x265-GRP', 'scene', 8589934592, '{}', '{}'
+           FROM titles WHERE tmdb_id = 4242;
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, size_bytes, parsed, held)
+           SELECT id, 's1', 'plex-a', 3, 3,
+                  'Kept Tide (2021)/Kept.Tide.2021.1080p.WEB-DL.x265-GRP.mkv',
+                  'Kept.Tide.2021.1080p.WEB-DL.x265-GRP', 'scene', 8589934592, '{}', '{}'
+           FROM titles WHERE tmdb_id = 4444;
+         INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, tags)
+           SELECT 'radarr', 44, id, 's1', '{keep}' FROM titles WHERE tmdb_id = 4444;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO defined_libraries (id, creation_key, definition) VALUES ('linked', 'linked', $1)",
+    )
+    .bind(definition)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Every hold of the decision sends nothing and says why in the decision's words: no release, none
+/// accepted, the first release's identity unconfirmed, the cutoff met, a protected file, a file the
+/// library holds and did not read. Each is journaled with the hold.
+#[tokio::test]
+async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
+    let Some(fx) = setup("native_auto_holds").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    linked(pool).await;
+    // The built-in policy with a cutoff score for movies and a protection for the tag `keep`.
+    let text = format!(
+        "{}\n[[protections]]\nid = \"keep\"\nlabel = \"a title tagged keep is left as it is\"\nwhy = \"Kept as it was imported.\"\ntags = [\"keep\"]\n",
+        BUILTIN.replacen(
+            "id = \"movies-hd\"",
+            "id = \"movies-hd\"\ncutoff_score = 100",
+            1
+        )
+    );
+    fx.st
+        .policy
+        .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+    found(
+        &fx,
+        vec![
+            offer(
+                "refused",
+                "Third.Film.1999.720p.HDTV.x264-GRP",
+                Some(605),
+                None,
+            ),
+            // A name without a year and no provider ID: the title is unconfirmed.
+            offer("named", "Fourth.Film.1080p.WEB-DL.x265-GRP", None, None),
+            offer(
+                "repack",
+                "Night.Harbor.2019.REPACK.1080p.BluRay.REMUX.x265-GRP",
+                Some(4242),
+                None,
+            ),
+            offer(
+                "shore",
+                "Quiet.Shore.2020.1080p.WEB-DL.x265-GRP",
+                Some(4343),
+                None,
+            ),
+            offer(
+                "tide",
+                "Kept.Tide.2021.1080p.BluRay.x265-GRP",
+                Some(4444),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    for (title, library, code) in [
+        ("movie-604", "films", "no_releases"),
+        ("movie-605", "films", "none_accepted"),
+        ("movie-606", "films", "identity"),
+        ("movie-4242", "linked", "cutoff_met"),
+        ("movie-4444", "linked", "protected"),
+        ("movie-4343", "linked", "current_unknown"),
+    ] {
+        let (status, answer) = press(&fx, title, json!({"library": library, "revision": 1})).await;
+        assert_eq!(status, StatusCode::OK, "{title}: {answer}");
+        let one = only(&answer);
+        assert_eq!(one["decision"]["action"], "hold", "{title}: {answer}");
+        let reason = &one["decision"]["reason"];
+        if code == "identity" {
+            assert_eq!(reason["kind"], "identity", "{title}: {answer}");
+            assert_eq!(one["release"]["key"], "named", "{title}: {answer}");
+        } else {
+            assert_eq!(reason["code"], code, "{title}: {answer}");
+        }
+        assert!(reason["label"].as_str().is_some_and(|l| !l.is_empty()));
+        assert_eq!(
+            (&one["grab"], &one["notSent"]),
+            (&Value::Null, &Value::Null),
+            "{title}: {answer}"
+        );
+    }
+    running.stop().await;
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    let events = decided(pool).await;
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().all(|(_, b)| b["action"] == "hold"
+        && b["act"].is_null()
+        && b["reason"]["label"].is_string()));
+    fx.t.drop_db().await;
+}
+
+/// The grab action starts read-only per download client: a release taken whose client is
+/// read-only is not sent, and the answer says what it needs. With every client read-only, nothing
+/// is searched.
+#[tokio::test]
+async fn a_read_only_client_is_sent_nothing_and_the_reason_is_shown() {
+    let Some(fx) = setup("native_auto_read_only").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    access(&fx.st, pool, &fx.journal, "qbittorrent", Access::Read).await;
+    let body = json!({"library": "films", "revision": 1});
+    let (status, answer) = press(&fx, "movie-603", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["decision"]["action"], "take", "{answer}");
+    assert_eq!(one["grab"], Value::Null, "{answer}");
+    assert_eq!(
+        one["notSent"]["reason"], "Needs write access to qBittorrent",
+        "{answer}"
+    );
+    assert_eq!(
+        decided(pool).await[0].1["not_sent"],
+        "Needs write access to qBittorrent"
+    );
+    // Every client read-only: refused before anything is searched.
+    access(&fx.st, pool, &fx.journal, "sabnzbd", Access::Read).await;
+    let (status, refused) = press(&fx, "movie-603", body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "singularr.not_allowed", "{refused}");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    assert_eq!(decided(pool).await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// One automatic search per title at a time: a second press while the first runs joins it and is
+/// answered with the same grab. One add, one journal entry.
+#[tokio::test]
+async fn a_second_press_while_the_first_runs_joins_it() {
+    let Some(fx) = setup("native_auto_join").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    // The add waits until it is let go: the first search waits for its send meanwhile.
+    let arrived = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    {
+        let (arrived, gate) = (arrived.clone(), gate.clone());
+        fx.hooked.on(
+            ADD,
+            hook(async move {
+                arrived.notify_one();
+                gate.notified().await;
+            }),
+        );
+    }
+    let running = acts_runtime(&fx.st);
+    let body = json!({"library": "films", "revision": 1});
+    let first = {
+        let (app, body) = (fx.app.clone(), body.clone());
+        tokio::spawn(async move { press_as(&app, &OWNER, "movie-603", body).await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), arrived.notified())
+        .await
+        .expect("the first search sends its grab");
+    let second = {
+        let (app, body) = (fx.app.clone(), body.clone());
+        tokio::spawn(async move { press_as(&app, &OWNER, "movie-603", body).await })
+    };
+    // The second press joined the search that runs.
+    for _ in 0..400 {
+        if fx.st.native_searches.joined() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(fx.st.native_searches.joined(), 1);
+    gate.notify_one();
+    let (status, a) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{a}");
+    let (status, b) = second.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{b}");
+    running.stop().await;
+    assert_eq!((&a["joined"], &b["joined"]), (&json!(false), &json!(true)));
+    assert_eq!(only(&a)["grab"]["act"], only(&b)["grab"]["act"]);
+    assert!(only(&a)["grab"]["act"].is_i64(), "{a}");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    assert_eq!(decided(pool).await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// A key starts an automatic search only with the grants the grab needs: without the `acquire`
+/// grant, or with the area's reads alone, it is refused before anything is searched. A key granted
+/// another client's grab searches, and a release whose client its grants leave out is not sent. A
+/// key granted the client's grab sends it, and the journal names the key.
+#[tokio::test]
+async fn a_key_starts_an_automatic_search_only_with_the_grab_s_grant() {
+    let Some(fx) = setup("native_auto_keys").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let body = json!({"library": "films", "revision": 1});
+    for grants in [
+        vec![Grant::whole(Area::Library)],
+        vec![Grant::only(Area::Acquire, &[])],
+    ] {
+        let (key, _) = granted(&fx.st, "Reader", grants).await;
+        let (status, refused) = press_as(
+            &fx.app,
+            &[("authorization", key.as_str())],
+            "movie-603",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "singularr.forbidden", "{refused}");
+    }
+    assert_eq!(decided(pool).await.len(), 0);
+    let (usenet, _) = granted(
+        &fx.st,
+        "Usenet",
+        vec![Grant::only(Area::Acquire, &[("sabnzbd", &["grab"])])],
+    )
+    .await;
+    let (status, answer) = press_as(
+        &fx.app,
+        &[("authorization", usenet.as_str())],
+        "movie-603",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(only(&answer)["decision"]["action"], "take", "{answer}");
+    assert_eq!(
+        only(&answer)["notSent"]["reason"],
+        "Not in this key's grants",
+        "{answer}"
+    );
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    let (torrents, id) = granted(
+        &fx.st,
+        "Torrents",
+        vec![Grant::only(Area::Acquire, &[("qbittorrent", &["grab"])])],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press_as(
+        &fx.app,
+        &[("authorization", torrents.as_str())],
+        "movie-603",
+        body,
+    )
+    .await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(only(&answer)["grab"]["state"], "sent", "{answer}");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    let events = decided(pool).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].0, format!("key:{id}:Torrents"));
+    fx.t.drop_db().await;
+}
+
+/// The library, or its quality profile, changed while the search ran: the decision holds and
+/// nothing is sent. The title is not in the catalog, so the search reads it from the metadata
+/// provider after the library was checked, and the change comes meanwhile.
+#[tokio::test]
+async fn a_library_or_profile_changed_during_the_search_is_held() {
+    let Some(fx) = setup("native_auto_changed").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for tmdb in [608, 609] {
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{TMDB}/movie/{tmdb}?append_to_response="),
+            200,
+            &fixture("tmdb_movie_603.json").replacen("\"id\": 603", &format!("\"id\": {tmdb}"), 1),
+        );
+    }
+    found(
+        &fx,
+        vec![
+            offer(
+                "m-608",
+                "The.Matrix.1999.1080p.WEB-DL.x265-GRP",
+                Some(608),
+                None,
+            ),
+            offer(
+                "m-609",
+                "The.Matrix.1999.1080p.BluRay.x265-GRP",
+                Some(609),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    {
+        let pool = pool.clone();
+        fx.hooked.on(
+            "/movie/608",
+            hook(async move {
+                sqlx::query(
+                    "UPDATE defined_libraries SET revision = revision + 1 WHERE id = 'films'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }),
+        );
+    }
+    let (status, answer) =
+        press(&fx, "movie-608", json!({"library": "films", "revision": 1})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["decision"]["action"], "hold", "{answer}");
+    assert_eq!(
+        one["decision"]["reason"]["code"], "library_changed",
+        "{answer}"
+    );
+    {
+        let st = fx.st.clone();
+        fx.hooked.on(
+            "/movie/609",
+            hook(async move {
+                let other = format!("{BUILTIN}\n# Another version of the rules.\n");
+                st.policy
+                    .replace(ActivePolicy::from_text(&other, PolicySource::Builtin).unwrap());
+            }),
+        );
+    }
+    let (status, answer) =
+        press(&fx, "movie-609", json!({"library": "films", "revision": 2})).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["decision"]["action"], "hold", "{answer}");
+    assert_eq!(
+        one["decision"]["reason"]["code"], "profile_changed",
+        "{answer}"
+    );
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    assert_eq!(decided(pool).await.len(), 2);
+    fx.t.drop_db().await;
+}
+
+/// A torrent as qBittorrent lists it.
+fn torrent(hash: &str, tags: &str, state: &str) -> Value {
+    json!({"hash": hash.to_lowercase(), "state": state, "name": "Fixture.Film", "tags": tags,
+        "progress": 0.25})
+}
+
+/// What qBittorrent lists from now on: these torrents.
+fn lists(fx: &Fx, torrents: &[Value]) {
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/torrents/info",
+        200,
+        &json!(torrents).to_string(),
+    );
+}
+
+/// An act's state.
+async fn state_of(pool: &PgPool, act: i64) -> String {
+    sqlx::query_scalar("SELECT state FROM acts WHERE id = $1")
+        .bind(act)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The grab `act` confirmed as a read of qBittorrent confirms it: its torrent, carrying its mark,
+/// is `hash`. The queued jobs of the acts run at once.
+async fn confirm(fx: &Fx, act: i64, hash: &str) {
+    let mark: String = sqlx::query_scalar("SELECT mark FROM native_grabs WHERE act_id = $1")
+        .bind(act)
+        .fetch_one(&fx.t.pool)
+        .await
+        .unwrap();
+    fx.recorded.answer(
+        Method::Get,
+        &format!("tag={mark}"),
+        200,
+        &json!([torrent(hash, &format!("singularr,{mark}"), "downloading")]).to_string(),
+    );
+    deliver_acts(&fx.st).await;
+    assert_eq!(state_of(&fx.t.pool, act).await, "confirmed");
+}
+
+/// A grab sent and confirmed two days ago.
+async fn aged(pool: &PgPool, act: i64) {
+    sqlx::query(
+        "UPDATE acts SET created_at = now() - interval '2 days', sent_at = now() - interval '2 days',
+                         settled_at = now() - interval '2 days'
+         WHERE id = $1",
+    )
+    .bind(act)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Why a search was not made, and the act it names.
+fn held(one: &Value) -> (Option<&str>, Option<i64>) {
+    (one["held"]["reason"].as_str(), one["held"]["act"].as_i64())
+}
+
+/// A grab holds its movie while it is open, and once confirmed while its client lists its
+/// download in any status, failed included, however long ago it was confirmed: a press then
+/// searches, sends and journals nothing and says why, naming the act and its release. While the
+/// client cannot be read the movie stays held. Once the client no longer lists the download, a
+/// press searches and sends again.
+#[tokio::test]
+async fn a_grab_holds_its_movie_while_its_download_is_in_the_client() {
+    let Some(fx) = setup("native_auto_held_movie").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let body = json!({"library": "films", "revision": 1});
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(&fx, "movie-603", body.clone()).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let first = only(&answer)["grab"]["act"].as_i64().unwrap();
+    confirm(&fx, first, HASH_1).await;
+    // Confirmed two days ago, its torrent still in qBittorrent; a better release found since.
+    aged(pool, first).await;
+    lists(&fx, &[torrent(HASH_1, "singularr", "downloading")]);
+    found(
+        &fx,
+        vec![offer(
+            "rel-2",
+            "Fixture.Film.1999.1080p.BluRay.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let (status, answer) = press(&fx, "movie-603", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(adds(&fx.recorded), 1, "nothing more is sent: {answer}");
+    let one = only(&answer);
+    assert_eq!(
+        held(one),
+        (Some("Downloading in qBittorrent"), Some(first)),
+        "{answer}"
+    );
+    // The hold names the download by its release, and where Activity's queue lists it.
+    assert_eq!(
+        (&one["held"]["release"], &one["held"]["stage"]),
+        (&json!(WEB_DL), &json!("downloading")),
+        "{answer}"
+    );
+    assert_eq!(
+        (&one["decision"], &one["grab"]),
+        (&Value::Null, &Value::Null),
+        "{answer}"
+    );
+    // Failed in qBittorrent, the download still holds the movie, and the hold names it.
+    lists(&fx, &[torrent(HASH_1, "singularr", "error")]);
+    let (_, answer) = press(&fx, "movie-603", body.clone()).await;
+    let one = only(&answer);
+    assert_eq!(
+        (held(one), &one["held"]["release"]),
+        ((Some("Failed in qBittorrent"), Some(first)), &json!(WEB_DL)),
+        "{answer}"
+    );
+    // qBittorrent cannot be read: a read that cannot tell decides nothing.
+    fx.recorded
+        .fail(Method::Get, "/api/v2/torrents/info", "connection refused");
+    let (_, answer) = press(&fx, "movie-603", body.clone()).await;
+    let one = only(&answer);
+    assert_eq!(
+        (held(one), &one["held"]["release"], &one["held"]["stage"]),
+        (
+            (Some("Couldn't read qBittorrent"), Some(first)),
+            &json!(WEB_DL),
+            &Value::Null
+        ),
+        "{answer}"
+    );
+    assert_eq!((adds(&fx.recorded), decided(pool).await.len()), (1, 1));
+    // The download left qBittorrent: the movie is searched again and the better release sent.
+    lists(&fx, &[]);
+    let running = acts_runtime(&fx.st);
+    let (_, answer) = press(&fx, "movie-603", body.clone()).await;
+    assert_eq!(only(&answer)["release"]["key"], "rel-2", "{answer}");
+    let second = only(&answer)["grab"]["act"].as_i64().unwrap();
+    assert_ne!(second, first);
+    // Its grab open, the movie is held again.
+    let (_, answer) = press(&fx, "movie-603", body).await;
+    running.stop().await;
+    let one = only(&answer);
+    assert_eq!(
+        (held(one), &one["held"]["release"]),
+        (
+            (Some("Grab open"), Some(second)),
+            &json!("Fixture.Film.1999.1080p.BluRay.x265-GRP")
+        ),
+        "{answer}"
+    );
+    assert_eq!((adds(&fx.recorded), decided(pool).await.len()), (2, 2));
+    fx.t.drop_db().await;
+}
+
+/// A season leaves out the episodes a grab holds: one whose download qBittorrent lists (its grab
+/// confirmed two days ago, a better release found since) and one whose grab is open. Each says
+/// why with its act; nothing is searched, sent or journaled.
+#[tokio::test]
+async fn a_season_leaves_out_the_episodes_a_grab_holds() {
+    let Some(fx) = setup("native_auto_held_season").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![
+            offer(
+                "ep-1",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "ep-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    let episode = |n: i32| json!({"library": "series", "revision": 1, "season": 1, "episode": n});
+    let running = acts_runtime(&fx.st);
+    let (_, answer) = press(&fx, "show-1396", episode(1)).await;
+    running.stop().await;
+    let first = only(&answer)["grab"]["act"].as_i64().unwrap();
+    confirm(&fx, first, HASH_1).await;
+    aged(pool, first).await;
+    let running = acts_runtime(&fx.st);
+    let (_, answer) = press(&fx, "show-1396", episode(2)).await;
+    running.stop().await;
+    let second = only(&answer)["grab"]["act"].as_i64().unwrap();
+    assert_eq!(state_of(pool, second).await, "sent");
+    lists(&fx, &[torrent(HASH_1, "singularr", "downloading")]);
+    found(
+        &fx,
+        vec![offer(
+            "ep-1-better",
+            "Breaking.Bad.S01E01.1080p.BluRay.x265-GRP",
+            None,
+            Some(SHOW_TVDB),
+        )],
+    )
+    .await;
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "series", "revision": 1, "season": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(adds(&fx.recorded), 2, "nothing more is sent: {answer}");
+    let searches = answer["searches"].as_array().unwrap();
+    let seen: Vec<(Value, Option<&str>, Option<i64>)> = searches
+        .iter()
+        .map(|s| {
+            let (reason, act) = held(s);
+            (s["episode"].clone(), reason, act)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (json!(1), Some("Downloading in qBittorrent"), Some(first)),
+            (json!(2), Some("Grab open"), Some(second)),
+        ],
+        "{answer}"
+    );
+    assert_eq!(decided(pool).await.len(), 2);
+    fx.t.drop_db().await;
+}
+
+/// A Native show library over the media server section `s2`, which holds `Breaking Bad` with a
+/// file of its first episode.
+async fn shows_linked(pool: &PgPool) {
+    let mut definition = native("show", "Linked shows", "shows-hd", "tv");
+    definition["plexSource"] = json!({"source": "plex-a", "machine": "m1", "section": "2",
+        "kind": "show"});
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex-a', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+           VALUES ('s2', 'Shows', 'show', 'plex-a', '2', 'm1');
+         INSERT INTO title_server (server, rating_key, library_id, title_id)
+           SELECT 'plex-a', '1396', 's2', id FROM titles WHERE ext_key = 'show:1396';
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             season_number, episode_numbers, relative_path, release_name,
+                             name_source, size_bytes, parsed, held)
+           SELECT id, 's2', 'plex-a', 1, 1, 1, '{1}',
+                  'Breaking Bad/Season 01/Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP.mkv',
+                  'Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP', 'scene', 1073741824, '{}', '{}'
+           FROM titles WHERE ext_key = 'show:1396';",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO defined_libraries (id, creation_key, definition)
+         VALUES ('linked-series', 'linked-series', $1)",
+    )
+    .bind(definition)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A season leaves out the episodes its library holds: the first with a file in the media server
+/// section, the second of a show the section holds with no file of it read. Nothing is searched,
+/// sent or journaled.
+#[tokio::test]
+async fn a_season_leaves_out_the_episodes_its_library_holds() {
+    let Some(fx) = setup("native_auto_held_files").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    shows_linked(pool).await;
+    found(
+        &fx,
+        vec![
+            offer(
+                "ep-1",
+                "Breaking.Bad.S01E01.1080p.BluRay.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "ep-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "linked-series", "revision": 1, "season": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["searches"], json!([]), "{answer}");
+    assert_eq!((adds(&fx.recorded), decided(pool).await.len()), (0, 0));
+    fx.t.drop_db().await;
+}
+
+/// An episode of a season whose search fails (here the database refuses to keep its offers) is
+/// reported with why, and the season goes on: the next episode is searched and sent. Nothing was
+/// decided for the failed one, so the journal has only the other.
+#[tokio::test]
+async fn a_season_episode_that_fails_is_reported_and_the_rest_go_on() {
+    let Some(fx) = setup("native_auto_episode_fails").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![
+            offer(
+                "ep-1",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "ep-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fixture_refused() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.scope = 's1e1' THEN
+             RAISE EXCEPTION 'the fixture refuses this search';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER fixture_refused BEFORE INSERT ON native_search_offers
+           FOR EACH ROW EXECUTE FUNCTION fixture_refused();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "series", "revision": 1, "season": 1}),
+    )
+    .await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["state"], "done", "{answer}");
+    let searches = answer["searches"].as_array().unwrap();
+    assert_eq!(searches.len(), 2, "{answer}");
+    assert_eq!(
+        (
+            &searches[0]["episode"],
+            &searches[0]["decision"],
+            &searches[0]["grab"]
+        ),
+        (&json!(1), &Value::Null, &Value::Null),
+        "{answer}"
+    );
+    assert!(
+        searches[0]["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{answer}"
+    );
+    assert_eq!(searches[1]["episode"], 2, "{answer}");
+    assert!(searches[1]["grab"]["act"].is_i64(), "{answer}");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    assert_eq!(decided(pool).await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// A press joins only a run of its own caller and source. Another caller's press, and the same
+/// caller's from another source, each run on their own and meet the first at its grab: while that
+/// grab is open, they search nothing and say why.
+#[tokio::test]
+async fn a_press_by_another_caller_or_from_another_source_runs_on_its_own() {
+    let Some(fx) = setup("native_auto_own_runs").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let (key, _) = granted(
+        &fx.st,
+        "Torrents",
+        vec![Grant::only(Area::Acquire, &[("qbittorrent", &["grab"])])],
+    )
+    .await;
+    // The add waits until it is let go: the first search's grab stays open meanwhile.
+    let arrived = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    {
+        let (arrived, gate) = (arrived.clone(), gate.clone());
+        fx.hooked.on(
+            ADD,
+            hook(async move {
+                arrived.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(20), gate.notified()).await;
+            }),
+        );
+    }
+    let running = acts_runtime(&fx.st);
+    let body = json!({"library": "films", "revision": 1});
+    let first = pressing(&fx.app, &OWNER, body.clone());
+    tokio::time::timeout(Duration::from_secs(20), arrived.notified())
+        .await
+        .expect("the first search sends its grab");
+    let other = pressing(&fx.app, &[("authorization", key.as_str())], body);
+    let elsewhere = pressing(
+        &fx.app,
+        &OWNER,
+        json!({"library": "films", "revision": 1, "source": "prowlarr"}),
+    );
+    for _ in 0..400 {
+        if (other.is_finished() && elsewhere.is_finished()) || fx.st.native_searches.joined() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    gate.notify_one();
+    let (_, a) = first.await.unwrap();
+    let (b, c) = (other.await.unwrap(), elsewhere.await.unwrap());
+    running.stop().await;
+    assert_eq!(fx.st.native_searches.joined(), 0, "{a} {} {}", b.1, c.1);
+    let act = only(&a)["grab"]["act"].as_i64().unwrap();
+    for (status, answer) in [b, c] {
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["joined"], false, "{answer}");
+        assert_eq!(
+            held(only(&answer)),
+            (Some("Grab open"), Some(act)),
+            "{answer}"
+        );
+    }
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    assert_eq!(decided(pool).await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// A movie's cut is one scope however its edition is written: `Director's Cut` and
+/// `directors-cut` are the one cut, which its one grab holds, in the automatic search and in the
+/// grab of another release of the cut.
+#[tokio::test]
+async fn a_cut_is_one_scope_however_its_edition_is_written() {
+    let Some(fx) = setup("native_auto_cut").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![
+            offer(
+                "dc-1",
+                "Fixture.Film.1999.Directors.Cut.1080p.WEB-DL.x265-GRP",
+                Some(603),
+                None,
+            ),
+            offer(
+                "dc-2",
+                "Fixture.Film.1999.Directors.Cut.1080p.HDTV.x265-GRP",
+                Some(603),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "revision": 1, "edition": "Director's Cut"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(only(&answer)["release"]["key"], "dc-1", "{answer}");
+    let act = only(&answer)["grab"]["act"].as_i64().unwrap();
+    let (_, answer) = press(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "revision": 1, "edition": "directors-cut"}),
+    )
+    .await;
+    assert_eq!(adds(&fx.recorded), 1, "the cut is not sent twice: {answer}");
+    assert_eq!(
+        held(only(&answer)),
+        (Some("Grab open"), Some(act)),
+        "{answer}"
+    );
+    // The grab of the cut's other release, as the list shows it, waits for the open one.
+    let listed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1&edition=directors-cut",
+    )
+    .await;
+    let other = listed["results"]["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["release"] == "dc-2")
+        .cloned()
+        .unwrap();
+    let grab = json!({"library": "films", "revision": 1, "edition": "directors-cut",
+        "source": other["connector"], "indexer": other["indexer"], "release": "dc-2"});
+    let (status, _, refused) = call(
+        &fx.app,
+        "POST",
+        "/api/v1/titles/movie-603/native-grab",
+        &OWNER,
+        Some(&grab.to_string()),
+    )
+    .await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        (refused["code"].as_str(), refused["act"].as_i64()),
+        (Some("singularr.busy"), Some(act)),
+        "{refused}"
+    );
+    assert_eq!(adds(&fx.recorded), 1);
+    fx.t.drop_db().await;
+}
+
+/// Prowlarr's indexers are asked as Prowlarr sets them. The interactive list asks those set for
+/// interactive search, and its automatic choice takes an offer only of one also set for automatic
+/// search. The automatic search asks those set for automatic search, never one set for
+/// interactive search alone.
+#[tokio::test]
+async fn prowlarr_s_indexers_are_asked_as_prowlarr_sets_them() {
+    let Some(fx) = setup("native_auto_prowlarr").await else {
+        return;
+    };
+    let asked = |id: i64| {
+        fx.recorded
+            .calls_sent()
+            .iter()
+            .filter(|c| {
+                c.url.contains("/api/v1/search") && c.url.contains(&format!("indexerIds={id}"))
+            })
+            .count()
+    };
+    let listed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1&source=prowlarr",
+    )
+    .await;
+    assert_eq!((asked(1), asked(2), asked(3)), (1, 1, 0));
+    assert_eq!(listed["decision"]["action"], "take", "{listed}");
+    let index = listed["decision"]["offer"].as_u64().unwrap() as usize;
+    assert_eq!(
+        listed["results"]["offers"][index]["name"], "Fixture.Film.1999.1080p.HDTV.x265-GRP",
+        "{listed}"
+    );
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "revision": 1, "source": "prowlarr"}),
+    )
+    .await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!((asked(1), asked(2), asked(3)), (2, 1, 1), "{answer}");
+    let one = only(&answer);
+    assert_eq!(
+        (
+            one["release"]["name"].as_str(),
+            one["release"]["source"].as_str()
+        ),
+        (
+            Some("Fixture.Film.1999.1080p.WEB-DL.x265-GRP"),
+            Some("Automatic")
+        ),
+        "{answer}"
+    );
+    assert_eq!(one["grab"]["state"], "sent", "{answer}");
+    assert_eq!(adds(&fx.recorded), 1);
+    fx.t.drop_db().await;
+}
+
+/// A file the library gets while the search runs holds the choice: the decision reads what the
+/// library holds once the search is done, not what it held when the search began.
+#[tokio::test]
+async fn a_file_that_arrives_during_the_search_holds_the_choice() {
+    let Some(fx) = setup("native_auto_held_now").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    linked(pool).await;
+    {
+        let pool = pool.clone();
+        fx.hooked.on(
+            "/api/v1/search",
+            hook(async move {
+                sqlx::raw_sql(
+                    "INSERT INTO copies (title_id, library_id, engine, engine_title_id,
+                                         engine_file_id, relative_path, release_name, name_source,
+                                         size_bytes, parsed, held)
+                     SELECT id, 's1', 'plex-a', 9, 9,
+                            'Fixture Film (1999)/Fixture.Film.1999.720p.HDTV.x264-GRP.mkv',
+                            'Fixture.Film.1999.720p.HDTV.x264-GRP', 'scene', 4294967296, '{}', '{}'
+                     FROM titles WHERE ext_key = 'movie:603'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }),
+        );
+    }
+    let (status, answer) = press(
+        &fx,
+        "movie-603",
+        json!({"library": "linked", "revision": 1, "source": "prowlarr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(
+        (
+            &one["decision"]["action"],
+            &one["decision"]["reason"]["code"]
+        ),
+        (&json!("hold"), &json!("current_changed")),
+        "{answer}"
+    );
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    fx.t.drop_db().await;
+}
+
+/// What holds the scope is read again right before the send. An earlier grab's download had left
+/// qBittorrent (two days after its grab), so the movie is searched; while the search runs,
+/// qBittorrent lists that download again. The release taken is not sent: the result says why,
+/// naming that act and its release, and nothing is added.
+#[tokio::test]
+async fn a_download_listed_again_during_the_search_holds_the_send() {
+    let Some(fx) = setup("native_auto_held_send").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let running = acts_runtime(&fx.st);
+    let (status, answer) =
+        press(&fx, "movie-603", json!({"library": "films", "revision": 1})).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let first = only(&answer)["grab"]["act"].as_i64().unwrap();
+    confirm(&fx, first, HASH_1).await;
+    aged(pool, first).await;
+    lists(&fx, &[]);
+    {
+        let recorded = fx.recorded.clone();
+        fx.hooked.on(
+            "/api/v1/search",
+            hook(async move {
+                recorded.answer(
+                    Method::Get,
+                    "/api/v2/torrents/info",
+                    200,
+                    &json!([torrent(HASH_1, "singularr", "downloading")]).to_string(),
+                );
+            }),
+        );
+    }
+    let (status, answer) = press(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "revision": 1, "source": "prowlarr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["decision"]["action"], "take", "{answer}");
+    assert_eq!(
+        (
+            one["notSent"]["reason"].as_str(),
+            one["notSent"]["act"].as_i64(),
+            &one["grab"]
+        ),
+        (
+            Some("Downloading in qBittorrent"),
+            Some(first),
+            &Value::Null
+        ),
+        "{answer}"
+    );
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    assert_eq!(one["notSent"]["release"], WEB_DL, "{answer}");
+    fx.t.drop_db().await;
+}
+
+/// One episode is searched only once it has aired, by the rule a season's episodes follow: an
+/// episode with no air date yet is held as not aired, and nothing is searched, sent or journaled.
+#[tokio::test]
+async fn an_episode_not_aired_is_not_searched() {
+    let Some(fx) = setup("native_auto_not_aired").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "series", "revision": 1, "season": 1, "episode": 3, "source": "prowlarr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(held(one), (Some("Not aired"), None), "{answer}");
+    assert_eq!(
+        (&one["decision"], &one["release"], &one["held"]["release"]),
+        (&Value::Null, &Value::Null, &Value::Null),
+        "{answer}"
+    );
+    let searched = fx
+        .recorded
+        .calls_sent()
+        .iter()
+        .filter(|c| c.url.contains("/api/v1/search"))
+        .count();
+    assert_eq!(searched, 0);
+    assert_eq!(
+        (
+            grabs(pool).await,
+            adds(&fx.recorded),
+            decided(pool).await.len()
+        ),
+        (0, 0, 0)
+    );
+    fx.t.drop_db().await;
+}
+
+/// A press answers at once (202) with its run, which only its caller reads, under its own title,
+/// until it ends. A season's run shows each episode's result as soon as it is decided.
+#[tokio::test]
+async fn a_press_answers_with_its_run_and_its_caller_follows_it() {
+    let Some(fx) = setup("native_auto_runs").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let at = |title: &str, run: u64| format!("/api/v1/titles/{title}/native-search/{run}");
+    let start = |title: &str, body: Value| {
+        let path = format!("/api/v1/titles/{title}/native-search");
+        let app = fx.app.clone();
+        async move { call(&app, "POST", &path, &OWNER, Some(&body.to_string())).await }
+    };
+    let (status, _, started) = start("movie-603", json!({"library": "films", "revision": 1})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(
+        (&started["title"], &started["joined"]),
+        (&json!("movie-603"), &json!(false)),
+        "{started}"
+    );
+    let run = started["run"].as_u64().unwrap();
+    let (key, _) = granted(
+        &fx.st,
+        "Torrents",
+        vec![Grant::only(Area::Acquire, &[("qbittorrent", &["grab"])])],
+    )
+    .await;
+    let bearer = [("authorization", key.as_str())];
+    for (headers, path) in [
+        (&bearer[..], at("movie-603", run)),
+        (&OWNER[..], at("movie-604", run)),
+        (&OWNER[..], at("movie-603", run + 1000)),
+    ] {
+        let (status, _, body) = call(&fx.app, "GET", &path, headers, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    let ended = follow(&fx.app, &OWNER, "movie-603", run).await;
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(only(&ended)["grab"]["state"], "sent", "{ended}");
+    // A season through Prowlarr: the run is read while its second episode is searched.
+    let arrived = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    {
+        let (arrived, gate) = (arrived.clone(), gate.clone());
+        fx.hooked.on(
+            "S01E02",
+            hook(async move {
+                arrived.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(20), gate.notified()).await;
+            }),
+        );
+    }
+    let (status, _, started) = start(
+        "show-1396",
+        json!({"library": "series", "revision": 1, "season": 1, "source": "prowlarr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let run = started["run"].as_u64().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), arrived.notified())
+        .await
+        .expect("the second episode is searched");
+    let (status, _, now) = call(&fx.app, "GET", &at("show-1396", run), &OWNER, None).await;
+    gate.notify_one();
+    assert_eq!(status, StatusCode::OK, "{now}");
+    assert_eq!(
+        (&now["state"], &now["episodes"]),
+        (&json!("running"), &json!([1, 2])),
+        "{now}"
+    );
+    let searches = now["searches"].as_array().unwrap();
+    assert_eq!(searches.len(), 1, "{now}");
+    assert_eq!(
+        (&searches[0]["episode"], &searches[0]["decision"]["action"]),
+        (&json!(1), &json!("take")),
+        "{now}"
+    );
+    let ended = follow(&fx.app, &OWNER, "show-1396", run).await;
+    running.stop().await;
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(ended["searches"].as_array().unwrap().len(), 2, "{ended}");
+    assert_eq!(adds(&fx.recorded), 3);
+    fx.t.drop_db().await;
+}

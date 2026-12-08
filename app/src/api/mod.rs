@@ -30,6 +30,8 @@ mod library_configuration;
 #[cfg(feature = "ssr")]
 pub mod metadata;
 pub mod naming;
+#[cfg(feature = "ssr")]
+pub mod native_auto;
 mod native_grab;
 mod native_search;
 #[cfg(feature = "ssr")]

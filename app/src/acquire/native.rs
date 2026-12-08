@@ -5,6 +5,12 @@
 //! quality profile and the current file. [`rank`] settles the title of a release name across the
 //! sources that offer it and orders the candidates. [`decide`] reads the same candidates for the
 //! automatic choice, so the interactive list and the automatic search agree.
+//!
+//! Prowlarr sets each of its indexers for interactive search, automatic search, or both. The
+//! interactive list asks those set for interactive search ([`Asked::Interactive`]); the automatic
+//! search asks those set for automatic search ([`Asked::Automatic`]), and the list's automatic
+//! choice takes only their offers. A direct feed's inventory sets interactive search alone: both
+//! ask it as the list does, and its offers count for the automatic choice.
 
 use futures::future::join_all;
 use serde::Serialize;
@@ -23,6 +29,20 @@ use utoipa::ToSchema;
 const PER_SOURCE: usize = 50;
 const OVERALL: usize = 60;
 const SOURCE_LIMIT: usize = 24;
+/// The id of Prowlarr's integration: its indexers are set for interactive and automatic search.
+const PROWLARR: &str = "prowlarr";
+/// Why the automatic search does not ask an indexer, and why its choice holds when every offer
+/// is of such an indexer: Prowlarr does not set it for automatic search.
+pub const NOT_AUTOMATIC: &str = "Not for automatic search";
+
+/// Which indexers a search asks, as Prowlarr sets them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Those set for interactive search: the interactive list.
+    Interactive,
+    /// Those set for automatic search: the automatic search.
+    Automatic,
+}
 
 /// What a search is for: the title, its year and IDs, the episode, the edition asked for.
 pub type Target = Wanted;
@@ -42,6 +62,9 @@ pub struct Found {
     pub release: String,
     /// `torrent` or `usenet`: how the release travels, when its link is kept.
     pub protocol: Option<String>,
+    /// The automatic choice may take it: its Prowlarr indexer is set for automatic search, or it
+    /// comes from a direct feed or the collected releases.
+    pub automatic: bool,
     pub candidate: Candidate,
 }
 
@@ -276,7 +299,9 @@ fn offer_view(f: &Found) -> Offer {
     }
 }
 
-type SourceJob = (Arc<dyn IndexerSource>, i64, String);
+/// One indexer to ask: its source, its id and name, and whether the automatic choice may take
+/// its offers.
+type SourceJob = (Arc<dyn IndexerSource>, i64, String, bool);
 impl Results {
     pub(crate) fn report(
         &mut self,
@@ -295,11 +320,6 @@ impl Results {
         });
     }
 
-    /// The candidates, as the decision reads them.
-    pub fn candidates(&self) -> Vec<Candidate> {
-        self.offers.iter().map(|f| f.candidate.clone()).collect()
-    }
-
     /// What the answer shows.
     pub fn view(self) -> ResultsView {
         ResultsView {
@@ -311,7 +331,9 @@ impl Results {
 
 /// The automatic choice among the candidates of one search (`singularr_core::decision::choose`):
 /// the profile now with its policy's hash, what the library holds now, the library revision
-/// searched at and now.
+/// searched at and now. Only the offers the automatic choice may take are candidates (an offer
+/// of a Prowlarr indexer not set for automatic search is not); when there were offers and none
+/// of them is, it holds on [`NOT_AUTOMATIC`].
 pub fn decide(
     results: &Results,
     profile: Option<Profile<'_>>,
@@ -319,21 +341,50 @@ pub fn decide(
     searched: i64,
     current: i64,
 ) -> DecisionView {
-    match decision::choose(&results.candidates(), profile, holding, searched, current) {
+    // The candidates by their place among the offers.
+    let places: Vec<usize> = (0..results.offers.len())
+        .filter(|i| results.offers[*i].automatic)
+        .collect();
+    let candidates: Vec<Candidate> = places
+        .iter()
+        .map(|i| results.offers[*i].candidate.clone())
+        .collect();
+    let place = |index: usize| places.get(index).copied();
+    match decision::choose(&candidates, profile, holding, searched, current) {
         Choice::Take { index, reason } => DecisionView {
             action: "take".into(),
             reason: reason_view(&reason),
-            offer: Some(index),
+            offer: place(index),
         },
+        Choice::Hold { reason, .. }
+            if reason.code == "no_releases" && !results.offers.is_empty() =>
+        {
+            DecisionView {
+                action: "hold".into(),
+                reason: ReasonView {
+                    kind: "source".into(),
+                    code: "not_automatic".into(),
+                    label: NOT_AUTOMATIC.into(),
+                    detail: None,
+                },
+                offer: None,
+            }
+        }
         Choice::Hold { reason, index } => DecisionView {
             action: "hold".into(),
             reason: reason_view(&reason),
-            offer: index,
+            offer: index.and_then(place),
         },
     }
 }
 
-pub async fn lookup(sources: &[Arc<dyn IndexerSource>], judge: &Judge<'_>) -> Results {
+/// Every offer the sources' indexers give for what is searched, judged: the indexers `asked`
+/// as Prowlarr sets them, a direct feed's as the list asks them.
+pub async fn lookup(
+    sources: &[Arc<dyn IndexerSource>],
+    judge: &Judge<'_>,
+    asked: Asked,
+) -> Results {
     let target = judge.wanted;
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut inventories = Vec::new();
@@ -370,32 +421,37 @@ pub async fn lookup(sources: &[Arc<dyn IndexerSource>], judge: &Judge<'_>) -> Re
                 continue;
             }
         };
+        // Prowlarr sets each indexer for interactive and for automatic search; a direct feed's
+        // inventory sets interactive search alone.
+        let prowlarr = source.id() == PROWLARR;
         for indexer in inventory.indexers {
             let capable = if target.episode.is_some() {
                 indexer.episodes
             } else {
                 indexer.movies
             };
+            let automatic = !prowlarr || indexer.automatic == Some(true);
             let skip = if capable != Some(true) {
                 Some("Unsupported")
+            } else if prowlarr && asked == Asked::Automatic {
+                (!automatic).then_some(NOT_AUTOMATIC)
             } else if indexer.interactive != Some(true) {
                 Some("Unavailable")
-            } else if jobs.len() >= SOURCE_LIMIT {
-                Some("Source limit reached")
             } else {
                 None
             };
+            let skip = skip.or((jobs.len() >= SOURCE_LIMIT).then_some("Source limit reached"));
             if let Some(status) = skip {
                 result.report(source.id(), Some(indexer.id), indexer.name, status)
             } else {
-                jobs.push((source.clone(), indexer.id, indexer.name))
+                jobs.push((source.clone(), indexer.id, indexer.name, automatic))
             }
         }
     }
     let mut answers = Vec::new();
     for batch in jobs.chunks(4) {
         let mut reads = Vec::new();
-        for (source, indexer, name) in batch {
+        for (source, indexer, name, automatic) in batch {
             if Instant::now() >= deadline {
                 result.report(
                     source.id(),
@@ -416,7 +472,7 @@ pub async fn lookup(sources: &[Arc<dyn IndexerSource>], judge: &Judge<'_>) -> Re
                     tvdb: target.tvdb,
                     imdb: target.imdb,
                     movie: target.episode.is_none(),
-                    limit: if source.id() == "prowlarr" {
+                    limit: if source.id() == PROWLARR {
                         15
                     } else {
                         PER_SOURCE
@@ -432,12 +488,12 @@ pub async fn lookup(sources: &[Arc<dyn IndexerSource>], judge: &Judge<'_>) -> Re
                     source.search(&q),
                 )
                 .await;
-                (source, *indexer, name.clone(), answer)
+                (source, *indexer, name.clone(), *automatic, answer)
             });
         }
         answers.extend(join_all(reads).await);
     }
-    for (source, indexer, name, answer) in answers {
+    for (source, indexer, name, automatic, answer) in answers {
         let page = match answer {
             Ok(Ok(p)) => p,
             other => {
@@ -466,11 +522,9 @@ pub async fn lookup(sources: &[Arc<dyn IndexerSource>], judge: &Judge<'_>) -> Re
         });
         let prefs = source.preferences();
         for offer in page.offers {
-            result.offers.push(score_offer(
-                offer,
-                (&name, source.id(), indexer, &prefs),
-                judge,
-            ));
+            let mut found = score_offer(offer, (&name, source.id(), indexer, &prefs), judge);
+            found.automatic = automatic;
+            result.offers.push(found);
         }
     }
     rank(&mut result, OVERALL);
@@ -527,6 +581,7 @@ pub(super) fn score_offer(
         indexer,
         release,
         protocol,
+        automatic: true,
         candidate: decision::assess(judge, &offered),
     }
 }
@@ -702,5 +757,57 @@ mod tests {
             &judge,
         );
         assert_eq!(silent.candidate.reasons[0].label, "Seeder count unknown");
+    }
+
+    /// The automatic choice takes only an offer it may take, named by its place among every
+    /// offer; when there are offers and it may take none, it holds on why.
+    #[test]
+    fn the_automatic_choice_skips_offers_not_set_for_automatic_search() {
+        let active = ActivePolicy::builtin();
+        let lane = active.policy.lane("movies-hd").unwrap();
+        let w = wanted();
+        let judge = Judge {
+            wanted: &w,
+            policy: &active.policy,
+            policy_hash: &active.hash,
+            lane,
+            editions: EditionList::shipped(),
+            holding: &Holding::Nothing,
+        };
+        let prefs = IndexerPreferences::default();
+        let mut result = Results::default();
+        for group in ["GRP", "OTHER"] {
+            let name = format!("North.Road.2020.1080p.BluRay.x265-{group}");
+            result.offers.push(score_offer(
+                offer(&name),
+                ("Prowlarr", "prowlarr", 1, &prefs),
+                &judge,
+            ));
+        }
+        rank(&mut result, 60);
+        let profile = || Profile {
+            lane,
+            policy: &active.hash,
+        };
+        let d = decide(&result, Some(profile()), &Holding::Nothing, 1, 1);
+        assert_eq!((d.action.as_str(), d.offer), ("take", Some(0)));
+        result.offers[0].automatic = false;
+        let d = decide(&result, Some(profile()), &Holding::Nothing, 1, 1);
+        assert_eq!((d.action.as_str(), d.offer), ("take", Some(1)));
+        result.offers[1].automatic = false;
+        let d = decide(&result, Some(profile()), &Holding::Nothing, 1, 1);
+        assert_eq!(
+            (d.action.as_str(), d.reason.code.as_str(), d.offer),
+            ("hold", "not_automatic", None)
+        );
+        assert_eq!(d.reason.label, NOT_AUTOMATIC);
+        let d = decide(
+            &Results::default(),
+            Some(profile()),
+            &Holding::Nothing,
+            1,
+            1,
+        );
+        assert_eq!(d.reason.code, "no_releases");
     }
 }

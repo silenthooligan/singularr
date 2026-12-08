@@ -688,6 +688,7 @@ async fn enqueued(fx: &Fx, feed: &Feed, tmdb: i64, release: &str, actor: &str) -
         season: None,
         episodes: Vec::new(),
         edition: None,
+        cut: None,
         profile: "hd".into(),
         request: None,
         tags: Grab::tags_for(&link.protocol, &mark),

@@ -266,6 +266,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("download_queue_removed", "download.dropped"),
     ("search_sent", "release.searched"),
     ("release_grabbed", "release.grabbed"),
+    ("search_decided", "release.decided"),
     ("engine_down", "integration.down"),
     ("engine_up", "integration.up"),
     ("integration_access_changed", "integration.access"),
@@ -744,6 +745,22 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 &format!("Grabbed by {who}"),
                 text(b, "release").map(str::to_string),
             )
+        }
+        // A Native automatic search: the release it took and sent, the reason it was not sent,
+        // or why the decision took nothing.
+        "search_decided" => {
+            let n = int(b, "candidates").unwrap_or(0);
+            let judged = units::counted(n, "release", "releases");
+            let reason = b
+                .get("reason")
+                .and_then(|r| text(r, "label"))
+                .map(str::to_string);
+            match (text(b, "action"), text(b, "release"), text(b, "not_sent")) {
+                (Some("take"), _, Some(why)) => format!("Chosen from {judged}, not sent: {why}"),
+                (Some("take"), Some(release), None) => format!("Chosen from {judged}: {release}"),
+                _ if n == 0 => labeled("Nothing chosen", reason),
+                _ => labeled(&format!("Nothing chosen from {judged}"), reason),
+            }
         }
         "download_import_forced" => format!("Import requested from {}", integration("manager")),
         "download_queue_removed" => {

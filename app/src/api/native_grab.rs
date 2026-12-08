@@ -14,12 +14,16 @@
 //! Another release for the same title while one is open answers 409 `singularr.busy` naming it.
 //! The route waits for the send as long as a slow client takes at most, then answers what the
 //! client said, or 202 with the act.
+//!
+//! [`take`] is the grab from the search's tie to the act, and the automatic search
+//! (`native_auto`) sends the release its decision took through it: the same checks, in the same
+//! order, and the same act.
 
 use super::acquire::not_asked;
-use super::acts::{ActView, key_of, mismatch};
+use super::acts::{ActView, key_of, mismatch_problem};
 use super::config::conflict_of;
 use super::native_search::{holding, target};
-use super::processing::{SEND_WAIT, SYNC_OFF, not_allowed, problem, titled};
+use super::processing::{SEND_WAIT, SYNC_OFF, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::acquire::grabs::{
@@ -28,9 +32,14 @@ use crate::acquire::grabs::{
     store::{Searched as SearchedFor, SearchedOffer},
 };
 use crate::acquire::native::{Results, Verdict};
-use crate::catalog::{configuration::Mode, defined, model::TitleKind};
+use crate::catalog::{
+    configuration::Mode,
+    defined::{self, DefinedLibrary},
+    model::TitleKind,
+};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
+use crate::core::http::Problem;
 use crate::core::model::{Area, Need};
 use crate::core::outbox::{self, Act, EnqueueError, Enqueued};
 use crate::core::schema::ProblemDoc;
@@ -45,6 +54,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use singularr_core::policy::Lane;
 use std::collections::HashMap;
 use std::time::Duration;
 use utoipa::ToSchema;
@@ -134,7 +144,7 @@ fn answer(act: &Act, earlier: bool) -> NativeGrabAnswer {
     }
 }
 
-fn client_name(s: &AppState, id: &str) -> String {
+pub(super) fn client_name(s: &AppState, id: &str) -> String {
     s.config
         .integration(id)
         .map(|i| i.name.clone())
@@ -143,7 +153,7 @@ fn client_name(s: &AppState, id: &str) -> String {
 
 /// The answer for a grab the client did not take, or took without a clear answer: the problem of
 /// each way it ends, naming the act.
-fn not_taken(s: &AppState, act: &Act) -> Response {
+pub(super) fn not_taken(s: &AppState, act: &Act) -> Problem {
     let name = client_name(s, &act.integration);
     let error = act.error.clone().unwrap_or_default();
     let p = match (act.state.as_str(), act.error_class.as_deref().unwrap_or("")) {
@@ -223,7 +233,277 @@ fn not_taken(s: &AppState, act: &Act) -> Response {
         ),
         _ => AppError::Upstream(format!("Could not reach {name}.")).problem(),
     };
-    p.with_act(act.id).into_response()
+    p.with_act(act.id)
+}
+
+/// A problem of the grab's own: `singularr.conflict` with its title and why, as
+/// [`conflict_of`] answers it.
+fn conflict(title: &str, why: &str) -> Problem {
+    titled(StatusCode::CONFLICT, "singularr.conflict", title, why)
+}
+
+/// A release one Native search returned, for a title's scope in a library: what a grab names.
+pub(super) struct Offered<'a> {
+    pub kind: TitleKind,
+    /// `movie` or `show`.
+    pub k: &'a str,
+    pub tmdb: i64,
+    pub episode: Option<(i32, i32)>,
+    pub edition: Option<String>,
+    /// The library as the grab read it: Native, at the revision the search was made under.
+    pub library: &'a DefinedLibrary,
+    /// Its quality profile in the policy in force.
+    pub lane: &'a Lane,
+    /// The hash of the policy in force.
+    pub policy: &'a str,
+    /// The offer: its source, indexer and identifier as the search answered them.
+    pub source: String,
+    pub indexer: i64,
+    pub release: String,
+    pub again: bool,
+    pub confirmed: bool,
+}
+
+/// What a grab came to.
+pub(super) enum Taken {
+    /// Its act as it rests after the wait. `earlier`: the same grab went through within the last
+    /// day and nothing was sent.
+    Act { act: Box<Act>, earlier: bool },
+    /// Refused before anything was written or sent, or another grab of the title is open: the
+    /// problem, naming the act it is about.
+    Refused(Problem),
+}
+
+/// The grab of a release a search returned, from the search's tie to the act: the release
+/// returned by the search for this title, library and revision, its verdict still true and
+/// accepted (or the owner's confirmation), its link, the client of its protocol, the caller's
+/// grant, the client's access, the category, then the act, written once and waited for `wait`.
+pub(super) async fn take(
+    s: &AppState,
+    caller: &Caller,
+    headers: &HeaderMap,
+    o: Offered<'_>,
+    wait: Duration,
+) -> AppResult<Taken> {
+    let Offered {
+        kind,
+        k,
+        tmdb,
+        episode,
+        edition,
+        library,
+        lane,
+        policy,
+        source,
+        indexer,
+        release,
+        again,
+        confirmed,
+    } = o;
+    let choices = &library.definition.choices;
+    let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    // A movie's scope is its cut, however its edition is written.
+    let cut = grabs::cut_of(&editions.list, edition.as_deref());
+    // Only a release the search for this title, library and revision returned.
+    let (season, episodes) = match episode {
+        Some((season, ep)) => (Some(season), vec![ep]),
+        None => (None, Vec::new()),
+    };
+    let searched_for = SearchedFor {
+        library: library.id.clone(),
+        revision: library.revision,
+        kind: k.to_string(),
+        tmdb,
+        scope: scope_of(k, season, &episodes, cut.as_deref()),
+    };
+    let Some(tie) =
+        grabs::store::searched(&s.pool, &searched_for, &source, indexer, &release).await?
+    else {
+        return Ok(Taken::Refused(
+            AppError::not_found("This release is not in a search of this title. Search again.")
+                .problem(),
+        ));
+    };
+    // The search's verdict holds while the search does: within its minutes, judged by the
+    // policy in force now, against the files the library holds now.
+    let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
+    let held = holding(s, library, title_id, episode, &editions.list, &wanted.tags).await?;
+    let since = chrono::Utc::now() - chrono::Duration::minutes(VERDICT_MINUTES);
+    if tie.searched_at < since || tie.policy_hash != policy || tie.held != held.fingerprint() {
+        return Ok(Taken::Refused(conflict(
+            "Search again",
+            "Verdict out of date. Search again.",
+        )));
+    }
+    // A key grabs only a release its search accepted; the owner another one only on purpose.
+    if tie.verdict != Verdict::Accepted.as_str() {
+        if matches!(caller, Caller::Key { .. }) {
+            return Ok(Taken::Refused(titled(
+                StatusCode::FORBIDDEN,
+                "singularr.forbidden",
+                "Not accepted",
+                "Only the owner grabs a release its search did not accept.",
+            )));
+        }
+        if !confirmed {
+            return Ok(Taken::Refused(conflict(
+                "Confirmation needed",
+                "Not accepted by its search.",
+            )));
+        }
+    }
+    let Some(link) = grabs::store::link_of(&s.pool, &source, indexer, &release).await? else {
+        return Ok(Taken::Refused(
+            AppError::not_found("This release is not kept. Search again.").problem(),
+        ));
+    };
+    let client = match grabs::client_for(&s.engines, &link.protocol) {
+        Ok(client) => client.clone(),
+        Err(None) => {
+            return Ok(Taken::Refused(conflict(
+                "No download client",
+                &format!("No {} download client is configured.", link.protocol),
+            )));
+        }
+        Err(Some(id)) => {
+            return Ok(Taken::Refused(titled(
+                StatusCode::CONFLICT,
+                "singularr.not_offered",
+                "Not supported",
+                format!("Not supported by {}.", client_name(s, &id)),
+            )));
+        }
+    };
+    let client_id = client.id().to_string();
+    let name = client_name(s, &client_id);
+    if let Err(e) = caller.may(Need::act(Area::Acquire, &client_id, GRAB)) {
+        return Ok(Taken::Refused(e.problem()));
+    }
+    let access = s.engines.access.of(&client_id);
+    if !access.allows(GRAB) {
+        return Ok(Taken::Refused(titled(
+            StatusCode::FORBIDDEN,
+            "singularr.not_allowed",
+            "Not allowed",
+            read_only_words(access.label(GRAB), &name),
+        )));
+    }
+    // In SABnzbd the category is the only mark of Singularr's jobs: none, no usenet grab.
+    let category = library.definition.download_category.clone();
+    if link.protocol == "usenet" && category.is_none() {
+        return Ok(Taken::Refused(conflict(
+            NEEDS_CATEGORY,
+            "Choose a download category in the library's settings.",
+        )));
+    }
+    let request = requests_store::open_requests(&s.pool, &[tmdb])
+        .await?
+        .into_iter()
+        .find(|(kind, _, _)| kind == k)
+        .map(|(_, _, id)| id);
+    let mark = grabs::new_mark();
+    let g = Grab {
+        library: LibraryRef {
+            id: library.id.clone(),
+            revision: library.revision,
+            name: choices.display_name.clone().unwrap_or_default(),
+        },
+        title: TitleRef {
+            id: title_id,
+            kind: k.to_string(),
+            tmdb_id: tmdb,
+            title: wanted.title.clone(),
+            year: wanted.year,
+        },
+        season,
+        episodes,
+        edition,
+        cut,
+        profile: lane.id.clone(),
+        request,
+        tags: Grab::tags_for(&link.protocol, &mark),
+        mark,
+        release: ReleaseRef {
+            name: link.name,
+            indexer: link.indexer_name,
+            source,
+            indexer_id: indexer,
+            key: release,
+            size: link.size_bytes,
+            protocol: link.protocol,
+            info_hash: link.info_hash,
+        },
+        searched_at: tie.searched_at,
+        verdict: tie.verdict,
+        client: client_id,
+        client_name: name,
+        category,
+        again,
+    };
+    let actor = caller.actor();
+    let mut new = g.act(&actor);
+    let hash = outbox::request_hash(
+        &new.integration,
+        &new.action,
+        new.ask.as_ref().unwrap_or(&new.request),
+    );
+    new.key = key_of(headers, &actor, &hash)?;
+    // The same grab confirmed within the last day answers for it: nothing is sent. A key that
+    // names an act already is that act.
+    if !g.again {
+        let mut conn = s.pool.acquire().await?;
+        let keyed = outbox::store::by_key(&mut conn, &new.key).await?;
+        if keyed.is_none() {
+            let since = chrono::Utc::now() - chrono::Duration::hours(KEPT_HOURS);
+            if let Some(earlier) =
+                outbox::store::confirmed_since(&mut *conn, &g.open_key(), since).await?
+                && earlier.request_hash == hash
+            {
+                return Ok(Taken::Act {
+                    act: Box::new(earlier),
+                    earlier: true,
+                });
+            }
+        }
+    }
+    let outbox = s.outbox();
+    let mut tx = s.journal.begin(&s.pool).await?;
+    let act = match outbox.enqueue(&mut tx, new).await {
+        Ok(Enqueued::New(act)) => {
+            grabs::store::insert(tx.conn(), act.id, &g).await?;
+            act
+        }
+        Ok(Enqueued::Same(act)) => act,
+        // The same ask while it is open is that act. Another release for the title is not sent.
+        Ok(Enqueued::Open(open)) if open.request_hash == hash => open,
+        Ok(Enqueued::Open(open)) => {
+            let release = Grab::of(&open)
+                .map(|o| o.release.name)
+                .unwrap_or_else(|| "another release".to_string());
+            return Ok(Taken::Refused(
+                titled(
+                    StatusCode::CONFLICT,
+                    "singularr.busy",
+                    "Grab open",
+                    format!("Grab open: {release}."),
+                )
+                .with_act(open.id),
+            ));
+        }
+        Err(EnqueueError::Mismatch(found)) => {
+            return Ok(Taken::Refused(mismatch_problem(&found)));
+        }
+        Err(EnqueueError::Db(e)) => return Err(e.into()),
+    };
+    tx.commit().await?;
+    let rested = outbox::rested(&s.pool, act.id, Duration::ZERO, wait)
+        .await?
+        .ok_or_else(|| AppError::Internal(format!("act {} is gone", act.id)))?;
+    Ok(Taken::Act {
+        act: Box::new(rested),
+        earlier: false,
+    })
 }
 
 /// Grab a release a Native search found: an act of the outbox, sent once to the download client of
@@ -319,205 +599,34 @@ pub(super) async fn native_grab(
             "Select an available quality profile in the library settings.",
         ));
     };
-    // Only a release the search for this title, library and revision returned.
-    let (season, episodes) = match episode {
-        Some((season, ep)) => (Some(season), vec![ep]),
-        None => (None, Vec::new()),
-    };
-    let searched_for = SearchedFor {
-        library: library.id.clone(),
-        revision: library.revision,
-        kind: k.to_string(),
+    let offered = Offered {
+        kind,
+        k,
         tmdb,
-        scope: scope_of(k, season, &episodes, edition.as_deref()),
-    };
-    let tie = grabs::store::searched(
-        &s.pool,
-        &searched_for,
-        &body.source,
-        body.indexer,
-        &body.release,
-    )
-    .await?
-    .ok_or_else(|| {
-        AppError::not_found("This release is not in a search of this title. Search again.")
-    })?;
-    // The search's verdict holds while the search does: within its minutes, judged by the
-    // policy in force now, against the files the library holds now.
-    let (wanted, title_id) = target(&s, kind, tmdb, episode, edition.clone()).await?;
-    let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
-        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
-    let held = holding(
-        &s,
-        &library,
-        title_id,
         episode,
-        &editions.list,
-        &wanted.tags,
-    )
-    .await?;
-    let since = chrono::Utc::now() - chrono::Duration::minutes(VERDICT_MINUTES);
-    if tie.searched_at < since || tie.policy_hash != policy.hash || tie.held != held.fingerprint() {
-        return Ok(conflict_of(
-            "Search again",
-            "Verdict out of date. Search again.",
-        ));
-    }
-    // A key grabs only a release its search accepted; the owner another one only on purpose.
-    if tie.verdict != Verdict::Accepted.as_str() {
-        if matches!(caller, Caller::Key { .. }) {
-            return Ok(problem(
-                StatusCode::FORBIDDEN,
-                "singularr.forbidden",
-                "Not accepted",
-                "Only the owner grabs a release its search did not accept.",
-            ));
-        }
-        if !body.confirmed {
-            return Ok(conflict_of(
-                "Confirmation needed",
-                "Not accepted by its search.",
-            ));
-        }
-    }
-    let link = grabs::store::link_of(&s.pool, &body.source, body.indexer, &body.release)
-        .await?
-        .ok_or_else(|| AppError::not_found("This release is not kept. Search again."))?;
-    let client = match grabs::client_for(&s.engines, &link.protocol) {
-        Ok(client) => client.clone(),
-        Err(None) => {
-            return Ok(conflict_of(
-                "No download client",
-                &format!("No {} download client is configured.", link.protocol),
-            ));
-        }
-        Err(Some(id)) => {
-            return Ok(problem(
-                StatusCode::CONFLICT,
-                "singularr.not_offered",
-                "Not supported",
-                format!("Not supported by {}.", client_name(&s, &id)),
-            ));
-        }
-    };
-    let client_id = client.id().to_string();
-    let name = client_name(&s, &client_id);
-    caller.may(Need::act(Area::Acquire, &client_id, GRAB))?;
-    let access = s.engines.access.of(&client_id);
-    if !access.allows(GRAB) {
-        return Ok(not_allowed(read_only_words(access.label(GRAB), &name)));
-    }
-    // In SABnzbd the category is the only mark of Singularr's jobs: none, no usenet grab.
-    let category = library.definition.download_category.clone();
-    if link.protocol == "usenet" && category.is_none() {
-        return Ok(conflict_of(
-            NEEDS_CATEGORY,
-            "Choose a download category in the library's settings.",
-        ));
-    }
-    let request = requests_store::open_requests(&s.pool, &[tmdb])
-        .await?
-        .into_iter()
-        .find(|(kind, _, _)| kind == k)
-        .map(|(_, _, id)| id);
-    let mark = grabs::new_mark();
-    let g = Grab {
-        library: LibraryRef {
-            id: library.id.clone(),
-            revision: library.revision,
-            name: choices.display_name.clone().unwrap_or_default(),
-        },
-        title: TitleRef {
-            id: title_id,
-            kind: k.to_string(),
-            tmdb_id: tmdb,
-            title: wanted.title.clone(),
-            year: wanted.year,
-        },
-        season,
-        episodes,
         edition,
-        profile: lane.id.clone(),
-        request,
-        tags: Grab::tags_for(&link.protocol, &mark),
-        mark,
-        release: ReleaseRef {
-            name: link.name,
-            indexer: link.indexer_name,
-            source: body.source,
-            indexer_id: body.indexer,
-            key: body.release,
-            size: link.size_bytes,
-            protocol: link.protocol,
-            info_hash: link.info_hash,
-        },
-        searched_at: tie.searched_at,
-        verdict: tie.verdict,
-        client: client_id,
-        client_name: name,
-        category,
+        library: &library,
+        lane,
+        policy: &policy.hash,
+        source: body.source,
+        indexer: body.indexer,
+        release: body.release,
         again: body.again,
+        confirmed: body.confirmed,
     };
-    let actor = caller.actor();
-    let mut new = g.act(&actor);
-    let hash = outbox::request_hash(
-        &new.integration,
-        &new.action,
-        new.ask.as_ref().unwrap_or(&new.request),
-    );
-    new.key = key_of(&headers, &actor, &hash)?;
-    // The same grab confirmed within the last day answers for it: nothing is sent. A key that
-    // names an act already is that act.
-    if !g.again {
-        let mut conn = s.pool.acquire().await?;
-        let keyed = outbox::store::by_key(&mut conn, &new.key).await?;
-        if keyed.is_none() {
-            let since = chrono::Utc::now() - chrono::Duration::hours(KEPT_HOURS);
-            if let Some(earlier) =
-                outbox::store::confirmed_since(&mut *conn, &g.open_key(), since).await?
-                && earlier.request_hash == hash
-            {
-                return Ok(Json(answer(&earlier, true)).into_response());
-            }
-        }
-    }
-    let outbox = s.outbox();
-    let mut tx = s.journal.begin(&s.pool).await?;
-    let act = match outbox.enqueue(&mut tx, new).await {
-        Ok(Enqueued::New(act)) => {
-            grabs::store::insert(tx.conn(), act.id, &g).await?;
-            act
-        }
-        Ok(Enqueued::Same(act)) => act,
-        // The same ask while it is open is that act. Another release for the title is not sent.
-        Ok(Enqueued::Open(open)) if open.request_hash == hash => open,
-        Ok(Enqueued::Open(open)) => {
-            let release = Grab::of(&open)
-                .map(|o| o.release.name)
-                .unwrap_or_else(|| "another release".to_string());
-            return Ok(titled(
-                StatusCode::CONFLICT,
-                "singularr.busy",
-                "Grab open",
-                format!("Grab open: {release}."),
-            )
-            .with_act(open.id)
-            .into_response());
-        }
-        Err(EnqueueError::Mismatch(found)) => return Ok(mismatch(&found)),
-        Err(EnqueueError::Db(e)) => return Err(e.into()),
-    };
-    tx.commit().await?;
-    let rested = outbox::rested(&s.pool, act.id, Duration::ZERO, SEND_WAIT)
-        .await?
-        .ok_or_else(|| AppError::Internal(format!("act {} is gone", act.id)))?;
-    Ok(match rested.state.as_str() {
-        outbox::PENDING | outbox::SENDING => {
-            (StatusCode::ACCEPTED, Json(ActView::of(&rested))).into_response()
-        }
-        outbox::SENT | outbox::CONFIRMED => Json(answer(&rested, false)).into_response(),
-        _ => not_taken(&s, &rested),
-    })
+    Ok(
+        match take(&s, &caller, &headers, offered, SEND_WAIT).await? {
+            Taken::Act { act, earlier: true } => Json(answer(&act, true)).into_response(),
+            Taken::Act { act, .. } => match act.state.as_str() {
+                outbox::PENDING | outbox::SENDING => {
+                    (StatusCode::ACCEPTED, Json(ActView::of(&act))).into_response()
+                }
+                outbox::SENT | outbox::CONFIRMED => Json(answer(&act, false)).into_response(),
+                _ => not_taken(&s, &act).into_response(),
+            },
+            Taken::Refused(p) => p.into_response(),
+        },
+    )
 }
 
 /// Where the releases of one protocol go, and why they cannot when they cannot.
@@ -525,11 +634,11 @@ pub(super) async fn native_grab(
 #[serde(rename_all = "camelCase")]
 pub(super) struct GrabRoute {
     /// The download client, by integration id, and its name.
-    client: Option<String>,
-    client_name: Option<String>,
+    pub(super) client: Option<String>,
+    pub(super) client_name: Option<String>,
     /// Why a release of the protocol cannot be grabbed, in the interface's words: `Needs write
     /// access to qBittorrent`. Absent when it can.
-    unavailable: Option<String>,
+    pub(super) unavailable: Option<String>,
 }
 
 /// The grab of the title open now in the library: a grab of another release waits for it.
@@ -549,9 +658,20 @@ pub(super) struct OpenGrab {
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GrabOptions {
-    torrent: GrabRoute,
-    usenet: GrabRoute,
-    open: Option<OpenGrab>,
+    pub(super) torrent: GrabRoute,
+    pub(super) usenet: GrabRoute,
+    pub(super) open: Option<OpenGrab>,
+}
+
+impl GrabOptions {
+    /// Where a release of this protocol goes.
+    pub(super) fn of(&self, protocol: &str) -> Option<&GrabRoute> {
+        match protocol {
+            "torrent" => Some(&self.torrent),
+            "usenet" => Some(&self.usenet),
+            _ => None,
+        }
+    }
 }
 
 /// The title and library a search was for, as the grab options read them.
@@ -564,7 +684,8 @@ pub(super) struct Searched<'a> {
     /// The library's download category: a usenet release needs one.
     pub category: Option<&'a str>,
     pub episode: Option<(i32, i32)>,
-    pub edition: Option<&'a str>,
+    /// A movie's cut ([`grabs::cut_of`]): its scope.
+    pub cut: Option<&'a str>,
 }
 
 /// The protocol of each offer, from the link kept for it (an offer without one cannot be
@@ -619,7 +740,7 @@ pub(super) async fn options(
         revision: searched.revision,
         kind: searched.kind.to_string(),
         tmdb: searched.tmdb,
-        scope: scope_of(searched.kind, season, &episodes, searched.edition),
+        scope: scope_of(searched.kind, season, &episodes, searched.cut),
     };
     grabs::store::remember_search(&s.pool, &tie, &returned).await?;
     let route = |protocol: &str| {
@@ -657,7 +778,7 @@ pub(super) async fn options(
         searched.tmdb,
         season,
         &episodes,
-        searched.edition,
+        searched.cut,
     );
     let open = {
         let mut conn = s.pool.acquire().await?;

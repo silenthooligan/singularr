@@ -354,6 +354,7 @@ pub(super) fn state_over(
         home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
         settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         pages: Default::default(),
+        native_searches: Default::default(),
         guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, out)),
         notify: singularr::notify::service::Notifier::new(

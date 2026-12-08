@@ -525,6 +525,15 @@ fn every_kind() -> Vec<Event> {
             ),
         ),
         ev(
+            "search_decided",
+            "title",
+            "7",
+            "user:owner@example.org",
+            with(
+                json!({"kind": "show", "tmdb_id": 1396, "edition": null, "library_name": "Series", "source": "collected", "candidates": 12, "action": "take", "reason": {"code": "no_file", "label": "No file held", "detail": null}, "release": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP", "indexer": "Indexer", "act": 31, "client": "qbittorrent", "not_sent": null}),
+            ),
+        ),
+        ev(
             "download_import_forced",
             "download",
             "AB12",
@@ -605,6 +614,41 @@ fn what_the_owner_asked_of_a_manager_reads_in_words() {
         "{}",
         dropped.summary
     );
+}
+
+/// A Native automatic search reads as what it decided: the release it took and sent, why the
+/// release it took was not sent, or the decision's hold.
+#[test]
+fn an_automatic_search_reads_as_its_choice_or_its_hold() {
+    let names = names();
+    let mut e = every_kind()
+        .into_iter()
+        .find(|e| e.kind == "search_decided")
+        .unwrap();
+    let taken = journal_event(&e, &names);
+    assert_eq!(taken.kind, "release.decided");
+    assert_eq!(
+        taken.summary,
+        "Chosen from 12 releases: Breaking.Bad.S01E03.1080p.WEB-DL-GRP"
+    );
+    assert_eq!(taken.subject.label, "Breaking Bad S01E03");
+    e.body["not_sent"] = json!("Needs write access to qBittorrent");
+    e.body["act"] = Value::Null;
+    assert_eq!(
+        summary(&e, &names),
+        "Chosen from 12 releases, not sent: Needs write access to qBittorrent"
+    );
+    e.body["action"] = json!("hold");
+    e.body["not_sent"] = Value::Null;
+    e.body["release"] = Value::Null;
+    e.body["reason"] = json!({"code": "cutoff_met", "label": "Cutoff met"});
+    assert_eq!(
+        summary(&e, &names),
+        "Nothing chosen from 12 releases: Cutoff met"
+    );
+    e.body["candidates"] = json!(0);
+    e.body["reason"] = json!({"code": "no_releases", "label": "No releases"});
+    assert_eq!(summary(&e, &names), "Nothing chosen: No releases");
 }
 
 #[test]
