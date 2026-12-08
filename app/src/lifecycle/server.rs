@@ -160,6 +160,7 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
                         tmdb: item.tmdb,
                         tvdb: item.tvdb,
                         imdb: item.imdb,
+                        listed: item.listed,
                         critic_rating: item.critic_rating,
                         critic_image: item.critic_image,
                         audience_rating: item.audience_rating,

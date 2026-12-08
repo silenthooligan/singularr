@@ -546,6 +546,8 @@ pub fn item(v: &Value) -> Option<ServerItem> {
         imdb,
         tmdb,
         tvdb,
+        // ProviderIds holds one id per provider.
+        listed: Default::default(),
         critic_rating: critic.map(|c| c / 10.0),
         critic_image: critic.map(|c| if c >= 60.0 { RT_FRESH } else { RT_ROTTEN }.to_string()),
         audience_rating: None,

@@ -1081,6 +1081,24 @@ pub struct ServerSection {
     pub locations: Vec<String>,
 }
 
+/// The ids of each provider a media server lists with two or more different values for one
+/// item: Plex can merge two TMDB entries into one of its own. Such a provider has no single id
+/// on the item; the catalog links the item only to a title whose id for that provider, if it has
+/// one, is one of these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListedIds {
+    pub imdb: Vec<String>,
+    pub tmdb: Vec<i64>,
+    pub tvdb: Vec<i64>,
+}
+
+impl ListedIds {
+    /// No provider was listed with two different ids.
+    pub fn is_empty(&self) -> bool {
+        self.imdb.is_empty() && self.tmdb.is_empty() && self.tvdb.is_empty()
+    }
+}
+
 /// One movie or show of a section, with its provider ids and what the server knows of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerItem {
@@ -1092,6 +1110,8 @@ pub struct ServerItem {
     pub imdb: Option<String>,
     pub tmdb: Option<i64>,
     pub tvdb: Option<i64>,
+    /// A provider listed with two or more different ids: its ids, and `None` above.
+    pub listed: ListedIds,
     /// The critic rating, 0 to 10, and its source's image key
     /// (`rottentomatoes://image.rating.ripe`).
     pub critic_rating: Option<f64>,

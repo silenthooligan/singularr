@@ -17,6 +17,7 @@ fn item(key: &str, kind: &str, library: &str, tmdb: Option<i64>) -> TitleServerW
         tmdb,
         tvdb: None,
         imdb: None,
+        listed: Default::default(),
         critic_rating: None,
         critic_image: None,
         audience_rating: None,
@@ -243,6 +244,148 @@ async fn native_catalog_rejects_conflicts_and_preserves_manager_metadata_and_lin
     let mut ambiguous = item("31", "movie", "plex", Some(500));
     ambiguous.imdb = Some("tt500".into());
     assert_eq!(listing(p, "plex", &[ambiguous], true).await.matched, 0);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_item_listing_two_ids_for_a_provider_only_links_one_title_on_its_own() {
+    use singularr_sdk::kinds::ListedIds;
+    let Some(db) = TestDb::new("native_catalog_listed_ids").await else {
+        return;
+    };
+    let p = &db.pool;
+    sqlx::query(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,tvdb_id,imdb_id,title,sort_title) VALUES
+         ('movie:tmdb:1002','movie',1002,NULL,'tt1001','Merged','merged'),
+         ('movie:tmdb:2002','movie',2002,NULL,'tt2001','Kept','kept'),
+         ('movie:tmdb:3002','movie',3002,NULL,'tt3001','Elsewhere','elsewhere'),
+         ('show:tvdb:7001','show',7000,7001,NULL,'Series','series'),
+         ('show:tvdb:7101','show',NULL,7101,'tt7100','Other series','other series'),
+         ('movie:imdb:tt8001','movie',NULL,NULL,'tt8001','By IMDb','by imdb'),
+         ('movie:tmdb:9302','movie',9302,NULL,NULL,'Shared','shared')",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    let listed = |key: &str, kind: &str, imdb: Option<&str>, ids: ListedIds| {
+        let mut row = item(key, kind, "plex-main", None);
+        row.imdb = imdb.map(str::to_owned);
+        row.listed = ids;
+        row
+    };
+    let tmdbs = |ids: Vec<i64>| ListedIds {
+        tmdb: ids,
+        ..Default::default()
+    };
+    let tvdbs = |ids: Vec<i64>| ListedIds {
+        tvdb: ids,
+        ..Default::default()
+    };
+    let imdbs = |ids: &[&str]| ListedIds {
+        imdb: ids.iter().map(|id| id.to_string()).collect(),
+        ..Default::default()
+    };
+    // The catalog holds one of the listed ids: that title, found by the IMDb id or by a listed id
+    // alone, for listed TMDB, TVDB and IMDb ids.
+    let merged = listed("10", "movie", Some("tt1001"), tmdbs(vec![1002, 1003]));
+    let by_list = listed("11", "movie", None, tmdbs(vec![1002, 5000]));
+    let series = listed("70", "show", None, tvdbs(vec![7001, 7002]));
+    let by_imdb = listed("80", "movie", None, imdbs(&["tt8001", "tt8002"]));
+    // The title found holds another id of the listed provider: it is not taken.
+    let contradicted = listed("20", "movie", Some("tt3001"), tmdbs(vec![3003, 3004]));
+    let other_series = listed("71", "show", Some("tt7100"), tvdbs(vec![7102, 7103]));
+    let mut other_imdb = listed("81", "movie", None, imdbs(&["tt2005", "tt2006"]));
+    other_imdb.tmdb = Some(2002);
+    // No title found: nothing is introduced, even on the Native path and with a single TMDB id.
+    let unknown = listed("30", "movie", None, tmdbs(vec![4001, 4002]));
+    let mut lone = listed("50", "movie", None, tvdbs(vec![1, 2]));
+    lone.tmdb = Some(6001);
+    // Invalid IMDb ids are no ids: an ordinary item, which the Native path introduces.
+    let mut invalid = listed("60", "movie", None, imdbs(&["", "tt0"]));
+    invalid.tmdb = Some(9001);
+    // A plain item and an item with listed ids share an IMDb id and contradict each other's
+    // TMDB id. The one with listed ids stands alone: the plain item still takes its title.
+    let mut kept = item("40", "movie", "plex-main", Some(2002));
+    kept.imdb = Some("tt2001".into());
+    let mut spoiler = listed("41", "movie", Some("tt2001"), tvdbs(vec![1, 2]));
+    spoiler.tmdb = Some(2099);
+    let rows = [
+        merged.clone(),
+        by_list,
+        series,
+        by_imdb,
+        contradicted,
+        other_series,
+        other_imdb,
+        unknown,
+        lone,
+        invalid,
+        kept,
+        spoiler,
+    ];
+    let report = listing(p, "plex", &rows, true).await;
+    assert_eq!((report.matched, report.added.len()), (6, 1));
+    // Only the plain item refreshes its title: an item with listed ids only links.
+    let updated: Vec<&str> = report.updated.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(updated, vec!["The movie 40"]);
+    let linked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ts.rating_key, t.ext_key FROM title_server ts
+         JOIN titles t ON t.id = ts.title_id ORDER BY 1",
+    )
+    .fetch_all(p)
+    .await
+    .unwrap();
+    assert_eq!(
+        linked,
+        vec![
+            ("10".into(), "movie:tmdb:1002".into()),
+            ("11".into(), "movie:tmdb:1002".into()),
+            ("40".into(), "movie:tmdb:2002".into()),
+            ("60".into(), "movie:tmdb:9001".into()),
+            ("70".into(), "show:tvdb:7001".into()),
+            ("80".into(), "movie:imdb:tt8001".into())
+        ]
+    );
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT title FROM titles WHERE ext_key IN
+         ('movie:tmdb:1002','show:tvdb:7001','movie:imdb:tt8001') ORDER BY ext_key",
+    )
+    .fetch_all(p)
+    .await
+    .unwrap();
+    assert_eq!(names, vec!["By IMDb", "Merged", "Series"]);
+    let titles: i64 = sqlx::query_scalar("SELECT count(*) FROM titles")
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert_eq!(titles, 8);
+    // The same listing again changes nothing.
+    let again = listing(p, "plex", &rows, true).await;
+    let changes = again.added.len() + again.updated.len() + again.removed.len();
+    assert_eq!((again.matched, changes), (6, 0));
+    // An item with listed ids never fills in a title's ids, so it cannot take the title from a
+    // plain item listed after it: the plain item still links and fills in the IMDb id. At the
+    // next pass the item with listed ids, which says another IMDb id, no longer links.
+    let shared = listed("90", "movie", Some("tt9301"), tmdbs(vec![9301, 9302]));
+    let mut plain = item("91", "movie", "plex-main", Some(9302));
+    plain.imdb = Some("tt9302".into());
+    let pair = [shared, plain];
+    assert_eq!(listing(p, "shared", &pair, true).await.matched, 2);
+    let imdb: Option<String> = sqlx::query_scalar("SELECT imdb_id FROM titles WHERE tmdb_id=9302")
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert_eq!(imdb.as_deref(), Some("tt9302"));
+    assert_eq!(listing(p, "shared", &pair, true).await.matched, 1);
+    // Both listed TMDB ids in the catalog: two candidates, and neither is taken.
+    sqlx::query(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+         VALUES ('movie:tmdb:1003','movie',1003,'Other','other')",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    assert_eq!(listing(p, "other", &[merged], false).await.matched, 0);
     db.drop_db().await;
 }
 

@@ -1,6 +1,8 @@
 //! Validate the external identities in a complete server snapshot before choosing catalog rows.
 //! Several editions can share one provider id and contribute different secondary ids. If those
-//! observations contradict each other, no member of that group can establish a holding.
+//! observations contradict each other, no member of that group can establish a holding. An item
+//! the server lists with two ids for one provider stands alone: it joins no group, so it cannot
+//! change how another item matches.
 use super::store::TitleServerWrite;
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +14,21 @@ pub(super) fn imdb_id(id: Option<&str>) -> Option<&str> {
                 && n.bytes().any(|b| b != b'0')
         })
     })
+}
+
+/// The valid IMDb ids of a list.
+pub(super) fn imdb_ids(ids: &[String]) -> Vec<&str> {
+    ids.iter()
+        .filter_map(|id| imdb_id(Some(id.as_str())))
+        .collect()
+}
+
+/// Whether the server listed two or more valid ids for one of the row's providers. Such a row
+/// stands alone and only links: to a title whose id for that provider, if it has one, is listed.
+pub(super) fn lists_ids(row: &TitleServerWrite) -> bool {
+    !row.listed.tmdb.is_empty()
+        || !row.listed.tvdb.is_empty()
+        || !imdb_ids(&row.listed.imdb).is_empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,6 +71,9 @@ pub(super) fn identities(rows: &[TitleServerWrite]) -> Vec<Option<Identity<'_>>>
     let mut parents: Vec<_> = (0..rows.len()).collect();
     let mut providers = HashMap::new();
     for (i, row) in rows.iter().enumerate() {
+        if lists_ids(row) {
+            continue;
+        }
         for id in [
             row.tmdb.filter(|n| *n > 0).map(Provider::Tmdb),
             row.tvdb.filter(|n| *n > 0).map(Provider::Tvdb),

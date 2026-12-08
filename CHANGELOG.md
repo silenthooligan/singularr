@@ -5,6 +5,8 @@ change settings or behavior.
 
 ## Unreleased
 
+- A Plex movie or show whose Plex entry lists two ids for one provider (Plex can merge two TMDB entries into one) links to its title again. Any of its ids can find the title, and a title with an id for that provider must hold one of the listed ones. When its ids find two titles it links to neither, and such an item never adds a title or changes a title's details. Before, every id of such an item was ignored, so its title did not read In Plex.
+
 - Processing places files only through the placement worker. An import an earlier version sent to Radarr or Sonarr and that has not run yet is withdrawn after the upgrade, also when Tdarr does not answer, and its run needs a new plan. Without the placement worker, flows that replace or move a file do not start and nothing replaces a library file.
 - A plan is refused when its output name gives Radarr or Sonarr no quality, or another than planned, and a run completes once the manager records the planned quality. Output running time must match the source's within 0.1%, at most two seconds.
 - Retry waits while a Tdarr worker is on the file, and a retry of an import needs no Tdarr. A processing import cannot be settled by hand, and a queued file cannot be settled by hand while its check is pending.

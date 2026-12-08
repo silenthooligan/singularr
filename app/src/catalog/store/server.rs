@@ -120,6 +120,10 @@ pub struct TitleServerWrite {
     pub tmdb: Option<i64>,
     pub tvdb: Option<i64>,
     pub imdb: Option<String>,
+    /// A provider the server listed with two or more different ids: its ids. The item then
+    /// stands alone (`server_identity::lists_ids`) and only links, to a title whose id for that
+    /// provider, if it has one, is one of them; it never introduces or refreshes a title.
+    pub listed: singularr_sdk::kinds::ListedIds,
     pub critic_rating: Option<f64>,
     pub critic_image: Option<String>,
     pub audience_rating: Option<f64>,
@@ -207,9 +211,11 @@ pub async fn write_title_server(
         if !matches!(r.kind.as_str(), "movie" | "show") {
             continue;
         }
-        if tmdb.is_none() && tvdb.is_none() && imdb.is_none() {
+        let lists_ids = super::server_identity::lists_ids(r);
+        if tmdb.is_none() && tvdb.is_none() && imdb.is_none() && !lists_ids {
             continue;
         }
+        let listed_imdb = super::server_identity::imdb_ids(&r.listed.imdb);
         let record =
             sqlx::query_as::<_, (i64, bool, bool)>(include_str!("record_server_title.sql"))
                 .bind(server)
@@ -234,6 +240,9 @@ pub async fn write_title_server(
                 .bind(ingest::sort_name(description.title.trim()))
                 .bind(description.year.filter(|y| *y > 0))
                 .bind(r.server_kind == "plex")
+                .bind(&r.listed.tmdb)
+                .bind(&r.listed.tvdb)
+                .bind(&listed_imdb)
                 .fetch_optional(&mut *conn)
                 .await?;
         if let Some((id, added, updated)) = record {

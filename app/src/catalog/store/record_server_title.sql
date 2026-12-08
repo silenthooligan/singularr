@@ -3,20 +3,32 @@
 -- $18: the Native path, which alone introduces and refreshes titles. $22: a Plex row. A Plex
 -- row holds its title on the Native path, and on any path while no manager links the title, so
 -- a change of path never removes one.
+-- $23 (TMDB), $24 (TVDB), $25 (IMDb): the valid ids of a provider the server listed with two or
+-- more values for this item; that provider's single id ($13, $14 or $15) is then NULL. Any
+-- listed id finds a candidate, a candidate with an id for that provider must hold one of them,
+-- and such an item only links: it never introduces or refreshes a title, so it cannot change how
+-- another item matches.
 WITH candidates AS MATERIALIZED (
     SELECT id, tmdb_id, tvdb_id, imdb_id FROM titles
-    WHERE kind = $12 AND (tmdb_id = $13 OR tvdb_id = $14 OR imdb_id = $15)
+    WHERE kind = $12 AND (tmdb_id = $13 OR tvdb_id = $14 OR imdb_id = $15
+        OR tmdb_id = ANY($23::bigint[]) OR tvdb_id = ANY($24::bigint[])
+        OR imdb_id = ANY($25::text[]))
 ), matched AS (
     SELECT id FROM candidates
     WHERE (SELECT count(*) FROM candidates) = 1
-      AND (tmdb_id IS NULL OR $13::bigint IS NULL OR tmdb_id = $13)
-      AND (tvdb_id IS NULL OR $14::bigint IS NULL OR tvdb_id = $14)
-      AND (imdb_id IS NULL OR $15::text IS NULL OR imdb_id = $15)
+      AND (tmdb_id IS NULL OR tmdb_id = ANY($23::bigint[])
+           OR (cardinality($23::bigint[]) = 0 AND ($13::bigint IS NULL OR tmdb_id = $13)))
+      AND (tvdb_id IS NULL OR tvdb_id = ANY($24::bigint[])
+           OR (cardinality($24::bigint[]) = 0 AND ($14::bigint IS NULL OR tvdb_id = $14)))
+      AND (imdb_id IS NULL OR imdb_id = ANY($25::text[])
+           OR (cardinality($25::text[]) = 0 AND ($15::text IS NULL OR imdb_id = $15)))
 ), refreshed AS (
     UPDATE titles t SET title=$19, sort_title=$20, year=COALESCE($21,t.year),
         tmdb_id=COALESCE(t.tmdb_id,$13), tvdb_id=COALESCE(t.tvdb_id,$14),
         imdb_id=COALESCE(t.imdb_id,$15), updated_at=now()
     WHERE $18 AND t.id IN (SELECT id FROM matched) AND $19 <> ''
+      AND cardinality($23::bigint[]) = 0 AND cardinality($24::bigint[]) = 0
+      AND cardinality($25::text[]) = 0
       AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id)
       AND (t.title,t.sort_title,t.year,t.tmdb_id,t.tvdb_id,t.imdb_id) IS DISTINCT FROM
           ($19,$20,COALESCE($21,t.year),COALESCE(t.tmdb_id,$13),
@@ -27,6 +39,8 @@ WITH candidates AS MATERIALIZED (
     SELECT CASE WHEN $12='show' AND $14::bigint IS NOT NULL THEN 'show:tvdb:' || $14::bigint
                 ELSE $12 || ':tmdb:' || $13::bigint END, $12,$13,$14,$15,$19,$20,$21
     WHERE $18 AND $13::bigint IS NOT NULL AND $19 <> '' AND NOT EXISTS (SELECT 1 FROM candidates)
+      AND cardinality($23::bigint[]) = 0 AND cardinality($24::bigint[]) = 0
+      AND cardinality($25::text[]) = 0
     ON CONFLICT (ext_key) DO NOTHING
     RETURNING id
 ), resolved AS (
