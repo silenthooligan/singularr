@@ -362,7 +362,10 @@ pub(super) fn state_over(
         owners: singularr::core::identity::Allowlist::parse(&config.bootstrap.owner_emails),
         requests: Arc::new(Requests::new(&config.request_rules)),
         music: Arc::new(MusicLibrary::new(&config.music.root)),
-        home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
+        home_movies: Arc::new(HomeMovies::new(
+            &config.home_movies.root,
+            &config.videos.root,
+        )),
         settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         pages: Default::default(),
         native_searches: Default::default(),
@@ -441,6 +444,31 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A library of Singularr's of this kind whose folders are these mounts, written as Add library
+/// writes one, and its id.
+pub(super) async fn folder_library(
+    pool: &PgPool,
+    kind: &str,
+    name: &str,
+    folders: &[&str],
+) -> String {
+    let destinations: Vec<serde_json::Value> = folders
+        .iter()
+        .map(|f| serde_json::json!({"root": f, "relative": ""}))
+        .collect();
+    sqlx::query_scalar(
+        "INSERT INTO defined_libraries (creation_key, definition) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(format!("test:{kind}:{name}"))
+    .bind(
+        serde_json::json!({"kind": kind, "choices": {"displayName": name, "mode": "catalog",
+        "manager": null, "profile": null, "visible": true}, "destinations": destinations}),
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// Record a Seerr site's answers: status, counts, the request list in pages of `page`, the
@@ -681,6 +709,15 @@ pub(super) async fn give_password(admin: &PgPool, role: &str, password: &str) {
 /// migrations are applied as that login. Also a pool of the server's superuser on that
 /// database, for what only a superuser reads (pg_authid). `None` without a test server.
 pub(super) async fn owned_db(test: &str, createrole: bool) -> Option<(TestDb, String, PgPool)> {
+    let (t, owner, superuser) = owned_bare(test, createrole).await?;
+    db::migrate(&t.pool)
+        .await
+        .expect("the migrations apply as the database's owner");
+    Some((t, owner, superuser))
+}
+
+/// [`owned_db`] with no migration applied.
+pub(super) async fn owned_bare(test: &str, createrole: bool) -> Option<(TestDb, String, PgPool)> {
     let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
         // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
         assert!(
@@ -712,9 +749,6 @@ pub(super) async fn owned_db(test: &str, createrole: bool) -> Option<(TestDb, St
     .await
     .unwrap();
     let pool = sign_in(&name, &owner, LOGIN_PASSWORD).await;
-    db::migrate(&pool)
-        .await
-        .expect("the migrations apply as the database's owner");
     let base = url.rsplit_once('/').map(|(b, _)| b).unwrap_or(&url);
     let superuser = PgPoolOptions::new()
         .max_connections(1)

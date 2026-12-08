@@ -4,6 +4,7 @@
 //! hint. The exit status is 1 when a check failed. Every call it makes to an engine is a
 //! read (and a download client's sign-in), through the same outbound allowlist as the server.
 
+use singularr::catalog::folders;
 use singularr::core::config::{
     Config, FACE_PROXIES_VAR, Face, Integration, ProcessEnv, RequestsFaceConfig, redact_url,
 };
@@ -45,6 +46,71 @@ impl Report {
         }
         self.failed |= level == Level::Fail;
     }
+}
+
+/// One line of the report: its level, what was checked, what was found, and the hint.
+type Line = (Level, String, String, Option<&'static str>);
+
+/// The mounts music, home video and other video libraries choose their folders under, then each
+/// folder of those libraries as their scans read it: under its type's mount, no link. A mount
+/// that is not mounted is a warning: the server runs without it and those libraries stay empty.
+fn media_lines(config: &Config, libraries: &[folders::FolderLibrary]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for (what, root) in [
+        ("Music mount", &config.music.root),
+        ("Home videos mount", &config.home_movies.root),
+        ("Other videos mount", &config.videos.root),
+    ] {
+        out.push(match std::fs::read_dir(root) {
+            Ok(entries) => (
+                Level::Ok,
+                what.to_string(),
+                format!(
+                    "{root}, {}",
+                    units::counted(entries.count() as i64, "entry", "entries")
+                ),
+                None,
+            ),
+            Err(e) => (
+                Level::Warn,
+                what.to_string(),
+                format!("{root} unreadable: {e}"),
+                Some("Mount it read-only, readable by uid 10001"),
+            ),
+        });
+    }
+    for library in libraries {
+        let mount = match library.kind.as_str() {
+            "music" => &config.music.root,
+            "video" => &config.videos.root,
+            _ => &config.home_movies.root,
+        };
+        for folder in &library.folders {
+            let what = format!("Library {}", library.name);
+            let read = folders::resolve(mount, folder)
+                .and_then(|path| std::fs::read_dir(path).map_err(|e| format!("{folder}: {e}")));
+            out.push(match read {
+                Ok(entries) => (
+                    Level::Ok,
+                    what,
+                    format!(
+                        "{folder}, {}",
+                        units::counted(entries.count() as i64, "entry", "entries")
+                    ),
+                    None,
+                ),
+                Err(e) => (
+                    Level::Warn,
+                    what,
+                    e,
+                    Some(
+                        "Choose the folder again under its mount, mounted read-only for uid 10001",
+                    ),
+                ),
+            });
+        }
+    }
+    out
 }
 
 /// Where an integration's address and sign-in are set, as its source names them:
@@ -291,7 +357,9 @@ pub async fn run() -> ExitCode {
         );
     }
 
-    // Database and migrations.
+    // Database and migrations. The libraries whose folders Singularr reads, for the folder checks
+    // below.
+    let mut folder_libraries = Vec::new();
     match db::connect(&config).await {
         Err(e) => report.line(
             Level::Fail,
@@ -343,6 +411,10 @@ pub async fn run() -> ExitCode {
                     &e.to_string(),
                     Some("Check the database user's rights"),
                 ),
+            }
+            // Before the migrations of library types are applied there are none to read.
+            if let Ok(libraries) = folders::active(&pool, &folders::FOLDER_KINDS).await {
+                folder_libraries = libraries;
             }
         }
     }
@@ -557,29 +629,8 @@ pub async fn run() -> ExitCode {
         }
     }
 
-    // The two folders Singularr reads. A folder that is not mounted is a warning: the server
-    // runs without it and its section stays empty.
-    for (what, root) in [
-        ("Music folder", &config.music.root),
-        ("Home movies folder", &config.home_movies.root),
-    ] {
-        match std::fs::read_dir(root) {
-            Ok(entries) => report.line(
-                Level::Ok,
-                what,
-                &format!(
-                    "{root}, {}",
-                    units::counted(entries.count() as i64, "entry", "entries")
-                ),
-                None,
-            ),
-            Err(e) => report.line(
-                Level::Warn,
-                what,
-                &format!("{root} unreadable: {e}"),
-                Some("Mount it read-only, readable by uid 10001"),
-            ),
-        }
+    for (level, what, found, hint) in media_lines(&config, &folder_libraries) {
+        report.line(level, &what, &found, hint);
     }
 
     // The data folder: the one folder the server writes to (the location database, the media
@@ -722,5 +773,67 @@ mod tests {
             needs(plex, "PLEX_URL", None, "PLEX_TOKEN"),
             "PLEX_URL and PLEX_TOKEN"
         );
+    }
+
+    /// N4. The doctor reads each media mount, then each folder of a music, home video or other
+    /// video library under its own type's mount: a mount that is not there, a folder outside its
+    /// mount and a folder that is gone are each a warning with its hint.
+    #[test]
+    fn the_doctor_reads_each_mount_and_each_library_folder_under_its_mount() {
+        let base = std::env::temp_dir().join(format!("mq-doctor-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("music/a/Artist")).unwrap();
+        std::fs::create_dir_all(base.join("videos/c")).unwrap();
+        let path = |p: &str| base.join(p).display().to_string();
+        let (music, home, videos) = (path("music"), path("home"), path("videos"));
+        let env = std::collections::BTreeMap::from([
+            ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+            ("SINGULARR_MUSIC_ROOT", music.as_str()),
+            ("SINGULARR_HOME_MOVIES_ROOT", home.as_str()),
+            ("SINGULARR_VIDEOS_ROOT", videos.as_str()),
+        ]);
+        let config = Config::from(&env).unwrap();
+        let library = |kind: &str, name: &str, folder: String| folders::FolderLibrary {
+            id: format!("lib-{name}"),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            folders: vec![folder],
+            overlap: None,
+        };
+        let lines = media_lines(
+            &config,
+            &[
+                library("music", "Records", path("music/a")),
+                library("video", "Clips", path("videos/c")),
+                library("video", "Elsewhere", path("music/a")),
+                library("music", "Gone", path("music/gone")),
+            ],
+        );
+        let seen: Vec<(Level, &str)> = lines.iter().map(|(l, w, _, _)| (*l, w.as_str())).collect();
+        assert_eq!(
+            seen,
+            [
+                (Level::Ok, "Music mount"),
+                (Level::Warn, "Home videos mount"),
+                (Level::Ok, "Other videos mount"),
+                (Level::Ok, "Library Records"),
+                (Level::Ok, "Library Clips"),
+                (Level::Warn, "Library Elsewhere"),
+                (Level::Warn, "Library Gone"),
+            ]
+        );
+        assert_eq!(lines[0].2, format!("{music}, 1 entry"));
+        assert_eq!(lines[3].2, format!("{}, 1 entry", path("music/a")));
+        assert!(lines[5].2.contains("outside the mount"), "{}", lines[5].2);
+        assert!(lines[6].2.contains("cannot be read"), "{}", lines[6].2);
+        assert_eq!(
+            lines[1].3,
+            Some("Mount it read-only, readable by uid 10001")
+        );
+        assert!(
+            lines[5]
+                .3
+                .is_some_and(|h| h.starts_with("Choose the folder again"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

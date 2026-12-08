@@ -24,7 +24,9 @@ async fn the_music_folder_becomes_artists_albums_and_tracks() {
     folder.file("Various/Mixed Bag (0000)/01 - One.mp3", 30);
     folder.file("Various/Mixed Bag (0000)/02 - Two.flac", 40);
     folder.file("Various/Mixed Bag (0000)/front.png", 4);
-    let lib = MusicLibrary::new(&folder.root());
+    let root = folder.root();
+    let library = folder_library(&t.pool, "music", "Music", &[root.as_str()]).await;
+    let lib = MusicLibrary::new(&root);
 
     let report = music::scan(&t.pool, &journal, &lib, "test").await.unwrap();
     assert_eq!((report.found, report.added, report.removed), (4, 4, 0));
@@ -140,13 +142,10 @@ async fn the_music_folder_becomes_artists_albums_and_tracks() {
     assert_eq!(artists.total, 1, "an artist without albums is gone");
 
     // An empty folder (a mount that is down) removes nothing.
-    let empty = Folder::new("music-empty");
-    let unmounted = MusicLibrary::new(&empty.root());
-    assert!(
-        music::scan(&t.pool, &journal, &unmounted, "test")
-            .await
-            .is_err()
-    );
+    let away = format!("{root}-away");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(music::scan(&t.pool, &journal, &lib, "test").await.is_err());
     assert_eq!(
         music::albums(&t.pool, &AlbumQuery::default())
             .await
@@ -154,11 +153,20 @@ async fn the_music_folder_becomes_artists_albums_and_tracks() {
             .total,
         3
     );
-    let scan_state = music::state(&t.pool, &unmounted).await.unwrap();
+    let states = singularr::catalog::folders::states(&t.pool).await.unwrap();
+    let scan_state = states
+        .iter()
+        .find(|s| s.library.as_deref() == Some(library.as_str()))
+        .unwrap();
     assert!(!scan_state.ok && scan_state.error.is_some());
+    assert_eq!(
+        scan_state.counts["albums"], 3,
+        "the last good scan's counts"
+    );
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
 
-    // The routes. A scan from the API is a run of the folder's job: the runtime runs it.
-    let root = folder.root();
+    // The routes. A scan from the API is a run of the libraries' job: the runtime runs it.
     let st = state_with(
         &t.pool,
         journal.clone(),
@@ -256,7 +264,9 @@ async fn home_movies_are_read_annotated_and_kept_through_a_rename() {
     folder.file("1986 - montana - reptile gardens - bear country.mp4", 120);
     folder.file("1988-1991 - easter 88 - easter 91.mp4", 80);
     folder.file("montana - san jose - xmas.mp4", 60);
-    let lib = HomeMovies::new(&folder.root());
+    let root = folder.root();
+    folder_library(&t.pool, "homevideo", "Home videos", &[root.as_str()]).await;
+    let lib = HomeMovies::new(&root, &root);
 
     let report = homemovies::scan(&t.pool, &journal, &lib, "test")
         .await
@@ -379,7 +389,6 @@ async fn home_movies_are_read_annotated_and_kept_through_a_rename() {
     assert_eq!(back[0].body["returned"], true);
 
     // The routes.
-    let root = folder.root();
     let app = routes::router(state_with(
         &t.pool,
         journal.clone(),
@@ -485,9 +494,10 @@ async fn home_movies_are_read_annotated_and_kept_through_a_rename() {
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["home_movies_inbox"], 1);
     assert_eq!(summary["requests_pending"], 0);
-    assert_eq!(summary["folders"].as_array().unwrap().len(), 2);
-    assert_eq!(summary["folders"][1]["folder"], "home_movies");
-    assert_eq!(summary["folders"][1]["ok"], true);
+    assert_eq!(summary["folders"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["folders"][0]["folder"], "home_movies");
+    assert_eq!(summary["folders"][0]["name"], "Home videos");
+    assert_eq!(summary["folders"][0]["ok"], true);
     assert_eq!(summary["engines"].as_array().unwrap().len(), 4);
     t.drop_db().await;
 }

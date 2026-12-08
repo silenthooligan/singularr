@@ -1,4 +1,5 @@
-//! Gather the installation's configured native and optional scanner folders.
+//! Gather the installation's Native folders, the folders of the libraries Singularr reads, and
+//! the movie scan's folders.
 use super::config::Config;
 pub use singularr_platform::storage::{
     DownloadEvidence, MappingAssessment, StorageObservation, StoragePurpose, StorageReport,
@@ -54,7 +55,14 @@ async fn local(
     row
 }
 
-pub async fn local_observations(config: &Config, native: bool) -> Vec<StorageObservation> {
+/// What the workspace sees of each folder: the Native mounts and the completed downloads folder,
+/// each folder of a library Singularr reads (`folders`: its name and its folders), and each
+/// folder of the movie scan.
+pub async fn local_observations(
+    config: &Config,
+    native: bool,
+    folders: &[(String, Vec<String>)],
+) -> Vec<StorageObservation> {
     use StoragePurpose::{Downloads, Library, Optional};
     let roots = &config.native_storage;
     let mut jobs = Vec::new();
@@ -91,18 +99,16 @@ pub async fn local_observations(config: &Config, native: bool) -> Vec<StorageObs
             ));
         }
     }
-    jobs.push((
-        "Music",
-        Optional,
-        Some(config.music.root.as_str()),
-        "Music scan folder.".into(),
-    ));
-    jobs.push((
-        "Home movies",
-        Optional,
-        Some(config.home_movies.root.as_str()),
-        "Home video scan folder.".into(),
-    ));
+    for (name, paths) in folders {
+        for path in paths {
+            jobs.push((
+                name.as_str(),
+                Optional,
+                Some(path.as_str()),
+                "Library folder.".into(),
+            ));
+        }
+    }
     for root in &config.movie_folders.roots {
         jobs.push((
             "Movies",

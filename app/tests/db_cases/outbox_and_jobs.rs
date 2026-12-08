@@ -131,7 +131,7 @@ async fn the_runtimes_jobs_leave_the_pass_rows_alone() {
         .iter()
         .find(|j| j["id"] == "folder:music")
         .unwrap();
-    assert_eq!(music["label"], "Music folder scan");
+    assert_eq!(music["label"], "Music library scan");
     assert!(music["lastResult"].is_string(), "{music}");
     assert_eq!(music["runs"], 1);
     let (status, _, _) = call(&app, "POST", "/api/v1/jobs/folder:music/run", &owner, None).await;

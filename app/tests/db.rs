@@ -77,6 +77,10 @@ mod catalog_and_libraries;
 mod episode_workflow;
 #[path = "db_cases/library_configuration.rs"]
 mod library_configuration;
+#[path = "db_cases/library_folders.rs"]
+mod library_folders;
+#[path = "db_cases/library_types.rs"]
+mod library_types;
 #[path = "db_cases/manager_acts.rs"]
 mod manager_acts;
 #[path = "db_cases/manager_imports.rs"]

@@ -558,7 +558,7 @@ pub struct LibraryPanel {
     pub management: Option<crate::catalog::configuration::Mode>,
     pub id: String,
     pub name: String,
-    /// `movie`, `show`, `music`, `homevideo` or `photo`.
+    /// `movie`, `show`, `music`, `homevideo`, `photo`, or `video` (a library of other videos).
     pub kind: String,
     /// The media server's section key; absent for a manager's own library.
     pub plex_key: Option<String>,
@@ -582,8 +582,20 @@ pub struct LibraryPanel {
     pub profile: Option<String>,
     /// Every profile the policy gives its manager.
     pub profiles: Vec<String>,
-    /// When what it holds was last read: the server's or the manager's last pass.
+    /// When what it holds was last read: the server's or the manager's last pass, or the last
+    /// scan of its folders.
     pub scanned: Option<DateTime<Utc>>,
+    /// Why the last scan of its folders failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+    /// The folder whose short listing its last scan refused, with the counts: the scan was not
+    /// applied, and the owner may apply it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_refused: Option<crate::catalog::folders::ScanRefusal>,
+    /// The folders of the movie scan for files no manager tracks that lie in or over its
+    /// folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -597,6 +609,10 @@ pub struct LibraryPanels {
     pub libraries: Vec<LibraryPanel>,
     /// The number of libraries.
     pub total: i64,
+    /// The mount each kind of library takes its folders from, with where it comes from, and the
+    /// movie scan's folders; for the owner and keys with the settings grant.
+    #[serde(default)]
+    pub mounts: Vec<crate::catalog::folders::LibraryMount>,
 }
 
 /// The profiles (lanes) the policy gives a manager, by id.
@@ -674,6 +690,9 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
             profile: profiles.first().cloned(),
             profiles,
             scanned: last(Some(manager.as_str())),
+            scan_error: None,
+            scan_refused: None,
+            scan_folders: Vec::new(),
             manager: Some(manager),
         }
     };
@@ -715,6 +734,9 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                     profile: None,
                     profiles: Vec::new(),
                     scanned: last(s.integration.as_deref()),
+                    scan_error: None,
+                    scan_refused: None,
+                    scan_folders: Vec::new(),
                     kind,
                 });
             }
@@ -972,14 +994,14 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
         ),
         "plays" => (format!("{of} play history"), "Plays, people and devices"),
         "music" => (
-            "Music folder scan".to_string(),
+            "Music library scan".to_string(),
             "Artists, albums, covers and formats",
         ),
-        "home-movies" => ("Home movies folder scan".to_string(), "Video files"),
-        "movie-folders" => (
-            "Movie root folder scan".to_string(),
-            "Files no manager tracks",
+        "home-movies" => (
+            "Video library scan".to_string(),
+            "Home videos and other videos",
         ),
+        "movie-folders" => ("Movie folder scan".to_string(), "Files no manager tracks"),
         "locations" => (
             "Location database".to_string(),
             "DB-IP City Lite, monthly while the download is on",

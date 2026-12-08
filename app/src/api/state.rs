@@ -31,9 +31,9 @@ pub struct Inner {
     pub owners: Allowlist,
     /// The request rules and the discover cache.
     pub requests: Arc<crate::requests::service::Requests>,
-    /// The music folder.
+    /// The lock of the music libraries' scan.
     pub music: Arc<crate::music::service::MusicLibrary>,
-    /// The home movies folder.
+    /// The lock of the scan of the home video and other video libraries.
     pub home_movies: Arc<crate::homemovies::service::HomeMovies>,
     /// Every setting with its source, and the values saved here.
     pub settings: Arc<crate::settings::Settings>,

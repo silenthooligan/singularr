@@ -18,6 +18,7 @@ use super::panels::{
 };
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
+use crate::catalog::folders;
 use crate::catalog::store as catalog_store;
 use crate::core::auth::{self, Caller};
 use crate::core::checks::{self, Check};
@@ -360,6 +361,35 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
             i.url_var.strip_suffix("_URL").unwrap_or(&i.url_var)
         );
         out.insert(2, fixed(user, i.user.is_some(), Some(user_var)));
+    }
+    // A download client's completed downloads, as the workspace sees them: where a Native import
+    // reads from. The environment names the folder, for the owner and keys with the settings
+    // grant.
+    if i.kind.manifest().group == singularr_sdk::manifest::Group::Downloads {
+        let folder = &state.config.native_storage.downloads;
+        let mut f = own_field(
+            &i.id,
+            "downloadsFolder",
+            "Completed downloads folder",
+            "path",
+            "connection",
+        );
+        // Nothing names it when the variable is unset: there is no default.
+        f.source = if folder.is_some() {
+            "environment"
+        } else {
+            "unset"
+        }
+        .to_string();
+        f.env = Some("SINGULARR_NATIVE_DOWNLOAD_ROOT".to_string());
+        f.help = "As the workspace sees it".to_string();
+        if caller.allows(Need::read(Area::Settings)) {
+            f.value = Some(json!(folder));
+        } else {
+            f.withheld = true;
+            f.value = Some(serde_json::Value::Null);
+        }
+        out.push(f);
     }
     // How often it is read: its passes, the main one first, with the setting that holds each
     // interval.
@@ -872,8 +902,10 @@ async fn integration_sync(
 }
 
 /// The libraries: the media servers' sections with what each section's manager holds (titles,
-/// files, size, the profiles the policy gives it), the servers' music, and a manager's own
-/// library that no section stands for.
+/// files, size, the profiles the policy gives it), the servers' music, a manager's own library
+/// that no section stands for, and the owner's libraries with their folders (what a music, home
+/// video or other video library's folders hold, and their last scan); the mount each kind takes
+/// its folders from.
 #[utoipa::path(get, path = "/api/v1/libraries", tag = "catalog",
     responses((status = 200, body = LibraryPanels), (status = 401, body = ProblemDoc)))]
 async fn libraries(
@@ -918,13 +950,38 @@ async fn libraries(
             }
         }
     }
+    for library in libraries.iter_mut().filter(|l| l.kind == "movie") {
+        library.scan_folders = folders::scanned_in(&state.config, &library.roots);
+    }
     let can_create = caller.allows(Need::change(Area::Library, "configuration"));
+    let music_totals = crate::music::store::library_totals(&state.pool).await?;
+    let recordings = crate::homemovies::store::library_totals(&state.pool).await?;
+    let scans = folders::scans(&state.pool).await?;
     for record in crate::catalog::defined::active(&state.pool).await? {
         if let Some(source) = &record.section_library {
             libraries.retain(|row| row.id != *source);
         }
         let d = record.definition;
         let c = d.choices;
+        let roots: Vec<String> = d
+            .destinations
+            .iter()
+            .map(|p| folders::folder_path(&p.root, &p.relative))
+            .collect();
+        let scan = folders::reads_folders(&d.kind)
+            .then(|| scans.iter().find(|s| s.library_id == record.id))
+            .flatten();
+        let (titles, albums, tracks, size) = match d.kind.as_str() {
+            "music" => {
+                let t = music_totals.get(&record.id).copied().unwrap_or_default();
+                (t.albums, Some(t.albums), Some(t.tracks), Some(t.size_bytes))
+            }
+            "homevideo" | "video" => {
+                let (n, bytes) = recordings.get(&record.id).copied().unwrap_or((0, 0));
+                (n, None, None, Some(bytes))
+            }
+            _ => (record.titles, None, None, None),
+        };
         libraries.push(super::panels::LibraryPanel {
             owner_defined: true,
             can_configure: can_create,
@@ -933,35 +990,40 @@ async fn libraries(
             management: Some(c.mode),
             id: record.id,
             name: c.display_name.unwrap_or_default(),
-            kind: d.kind,
             manager: c.manager,
             profiles: c.profile.clone().into_iter().collect(),
             profile: c.profile,
-            roots: d
-                .destinations
-                .iter()
-                .map(|p| {
-                    std::path::Path::new(&p.root)
-                        .join(&p.relative)
-                        .display()
-                        .to_string()
-                })
-                .collect(),
+            scan_folders: if d.kind == "movie" {
+                folders::scanned_in(&state.config, &roots)
+            } else {
+                Vec::new()
+            },
+            kind: d.kind,
+            roots,
             locations: vec![],
             plex_key: record.section_key,
-            titles: Some(record.titles),
-            have: None,
+            titles: Some(titles),
+            have: albums.or(size.map(|_| titles)),
             episodes: None,
-            albums: None,
-            tracks: None,
-            size: None,
-            scanned: None,
+            albums,
+            tracks,
+            size,
+            scanned: scan.map(|s| s.last_scan_at),
+            scan_error: scan.filter(|s| !s.ok).and_then(|s| s.error.clone()),
+            scan_refused: scan.and_then(|s| s.refusal()),
         });
     }
     Ok(Json(LibraryPanels {
         can_create,
         total: libraries.len() as i64,
         libraries,
+        // The mounts name folders of the container: the owner's and the settings grant's, as the
+        // Native mounts were as settings.
+        mounts: if caller.allows(Need::read(Area::Settings)) {
+            folders::mounts(&state.config)
+        } else {
+            Vec::new()
+        },
     }))
 }
 
@@ -1353,27 +1415,27 @@ async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
                 )
             }),
     );
-    let mut folders = vec![
-        ("music", "Music folder", config.music.root.clone()),
+    // The folders Singularr reads: each folder of a music, home video or other video library,
+    // then the movie scan's folders.
+    let mut read: Vec<(String, String, String)> = Vec::new();
+    for library in folders::active(&state.pool, &folders::FOLDER_KINDS).await? {
+        for (n, root) in library.folders.iter().enumerate() {
+            read.push((
+                format!("folder-{}-{n}", library.id),
+                library.name.clone(),
+                root.clone(),
+            ));
+        }
+    }
+    read.extend(config.movie_folders.roots.iter().enumerate().map(|(n, r)| {
         (
-            "home-movies",
-            "Home movies folder",
-            config.home_movies.root.clone(),
-        ),
-    ];
-    folders.extend(
-        config
-            .movie_folders
-            .roots
-            .iter()
-            .map(|r| ("movie-folder", "Movie root folder", r.clone())),
-    );
-    for (n, (id, label, root)) in folders.into_iter().enumerate() {
-        let id = if id == "movie-folder" {
-            format!("folder-{id}-{n}")
-        } else {
-            format!("folder-{id}")
-        };
+            format!("folder-movie-folder-{n}"),
+            "Movie scan folder".to_string(),
+            r.clone(),
+        )
+    }));
+    for (id, label, root) in read {
+        let label = label.as_str();
         checks.push(match std::fs::read_dir(&root) {
             Ok(entries) => check(
                 &id,
@@ -1442,6 +1504,10 @@ pub fn router() -> Router<AppState> {
             "/libraries/{id}/configuration",
             get(super::library_configuration::read).patch(super::library_configuration::update),
         )
+        .route(
+            "/libraries/{id}/apply-scan",
+            post(super::defined_libraries::apply_scan),
+        )
         .route("/people", get(people))
         .route("/jobs", get(jobs_list))
         .route("/jobs/{id}/run", post(job_run))
@@ -1452,7 +1518,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         settings_view, settings_patch, integrations, integration_one, integration_patch,
-        integration_test, integration_indexers, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
+        integration_test, integration_indexers, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::apply_scan, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
     ),
     tags((name = "settings", description = "Every setting with its value and its source, and saving them"))
 )]

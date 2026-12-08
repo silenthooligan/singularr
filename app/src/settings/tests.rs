@@ -337,25 +337,28 @@ fn secrets_are_never_sent() {
     assert_eq!(s.value("integrations.tmdbToken"), Value::Null);
 }
 
+/// The folders of libraries are set on the libraries, not as settings: no field of the registry
+/// names a library mount or the completed downloads folder, and the Libraries section has no
+/// group of folders. Their variables are shown where they are used (`SHOWN_WHERE_USED`).
 #[test]
-fn native_folder_settings_show_the_mounted_paths_to_an_administrator() {
-    let s = settings(&[
-        ("SINGULARR_NATIVE_MOVIE_ROOT", "/library/movies"),
-        ("SINGULARR_NATIVE_SHOW_ROOT", "/library/shows"),
-        ("SINGULARR_NATIVE_DOWNLOAD_ROOT", "/downloads/complete"),
-    ]);
-    let admin = s.view(&owner());
-    let restricted = s.view(&reader());
-    for (key, path) in [
-        ("libraries.nativeMovieRoot", "/library/movies"),
-        ("libraries.nativeShowRoot", "/library/shows"),
-        ("libraries.nativeDownloadRoot", "/downloads/complete"),
+fn library_folders_are_no_settings() {
+    for key in [
+        "libraries.nativeMovieRoot",
+        "libraries.nativeShowRoot",
+        "libraries.nativeDownloadRoot",
+        "libraries.musicRoot",
+        "libraries.homeMoviesRoot",
+        "libraries.movieRoots",
     ] {
-        let field = find(&admin, key);
-        assert_eq!(field.value, Some(json!(path)));
-        assert!(!field.editable);
-        let hidden = find(&restricted, key);
-        assert!(hidden.withheld && hidden.value == Some(Value::Null));
+        assert!(registry::field(key).is_none(), "{key} is a setting");
+    }
+    let libraries = SECTIONS.iter().find(|s| s.id == "libraries").unwrap();
+    assert!(libraries.groups.iter().all(|g| g.id != "folders"));
+    for var in crate::core::config::SHOWN_WHERE_USED {
+        assert!(
+            registry::fields().all(|f| !f.env.contains(&var)),
+            "{var} is shown as a setting"
+        );
     }
 }
 
@@ -514,8 +517,11 @@ fn everything_the_configuration_reads_is_visible() {
         include_str!("../core/config.rs"),
         include_str!("../../../crates/singularr-platform/src/config.rs"),
     ];
+    // The libraries' mounts are shown on the libraries, the completed downloads folder on each
+    // download client.
     let listed: BTreeSet<&str> = registry::fields()
         .flat_map(|f| f.env.iter().copied())
+        .chain(crate::core::config::SHOWN_WHERE_USED)
         .collect();
     let mut names = BTreeSet::new();
     for source in sources {

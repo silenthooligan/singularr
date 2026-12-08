@@ -237,6 +237,10 @@
 .st-library-folders li code { flex:1 1 12rem; }
 .st-library-folders code { overflow-wrap:anywhere; }
 .st-library-folders [data-browser] > code { display:block; margin-block:.5rem; }
+.st-library-folders [data-clash]:empty { display:none; }
+/* A library's last scan: the status, its folder and counts in a disclosure. */
+.st-scan { margin-block:.75rem; }
+.st-scan .mq-why .mq-facts { margin-block-start:6px; }
 
 .st-indexers { margin-block: 1rem; }
 .st-indexers header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }

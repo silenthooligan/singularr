@@ -402,10 +402,12 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
             id: id.to_string(),
             name: names.integration(id),
         },
-        Some(("scan", "music")) => system("scan:music", "Music folder scan"),
-        Some(("scan", "home_movies")) => system("scan:home_movies", "Home movies folder scan"),
-        Some(("scan", "movies")) => system("scan:movies", "Movie root folder scan"),
+        Some(("scan", "music")) => system("scan:music", "Music library scan"),
+        Some(("scan", "home_movies")) => system("scan:home_movies", "Video library scan"),
+        Some(("scan", "movies")) => system("scan:movies", "Movie folder scan"),
         Some(("requests", _)) => system("portal", &names.portal),
+        // What a migration made (`upgrade:0067`): its key stays the id, for the filter.
+        Some(("upgrade", _)) => system(stored, "Upgrade"),
         _ => match stored {
             "policy" => system("policy", "Policy"),
             "config" => system("config", "Configuration"),

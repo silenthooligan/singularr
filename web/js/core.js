@@ -39,6 +39,7 @@
     show: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>',
     music: '<path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
     homevideo: '<rect x="3" y="7" width="12" height="10" rx="2"/><path d="m15 10.5 6-3v9l-6-3z"/>',
+    video: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
     requests: '<path d="M4 13h4l1.5 3h5l1.5-3h4"/><path d="M6.5 5h11L20 13v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5z"/>',
     activity: '<path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>',
     calendar: '<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
@@ -979,12 +980,25 @@
     if (copy && copy.dataset.copy) { e.preventDefault(); e.stopPropagation(); MQ.copy(copy.dataset.copy, copy.dataset.copied); return; }
   });
   /** Asks the server to read a folder of its own again (the button names the route) and says what it found. Singularr's own
-      catalog changes; no service does. In the demo, where no server can scan, the button becomes a control that cannot act. */
+      catalog changes; no service does. In the demo, where no server can scan, the button becomes a control that cannot act.
+      A button that scans libraries names their kinds (data-scan-kinds="homevideo video") and its page's library
+      (data-scan-library): a scan one of them refused or failed says so in a few words with a link to that library's
+      drawer in Settings, the page's own first, where the folder and the counts are. */
   MQ.scan = async btn => {
     if (!MQ.live) { btn.setAttribute('aria-disabled', 'true'); btn.dataset.tip = 'Not available'; showTip(btn); return; }
     btn.disabled = true;
     const r = await MQ.send('POST', btn.dataset.scan);
     btn.disabled = false;
+    const kinds = (btn.dataset.scanKinds || '').split(' ').filter(Boolean);
+    if (r.status === 502 && kinds.length) {
+      const libs = ((await api('/libraries'))?.libraries || []).filter(l => kinds.includes(l.kind) && (l.scanRefused || l.scanError));
+      const l = libs.find(x => x.id === btn.dataset.scanLibrary) || libs.find(x => x.scanRefused) || libs[0];
+      if (l) {
+        const to = MQ.to('settings', null, { tab: 'libraries', open: l.id });
+        MQ.toast(html`${l.scanRefused ? 'Scan not applied' : 'Scan failed'} <a class="mq-link" href="${to}">Library settings</a>`, 'bad');
+      } else MQ.toast("Couldn't scan", 'bad');
+      return;
+    }
     if (!r.ok) { MQ.toast(r.status === 403 ? 'Scan needs the library scope' : r.data?.detail || r.data?.title || "Couldn't scan", 'bad'); return; }
     const d = r.data || {};
     const parts = [d.added ? `${fmtNum(d.added)} added` : '', d.changed ? `${fmtNum(d.changed)} changed` : '', d.removed ? `${fmtNum(d.removed)} removed` : ''].filter(Boolean);

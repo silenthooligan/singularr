@@ -15,7 +15,7 @@ use crate::core::error::AppError;
 use crate::core::outbound::encode_component;
 use crate::core::schema::ProblemDoc;
 use crate::engines::{MediaServer, ServerSession};
-use crate::homemovies::model::{Tape, TapeQuery};
+use crate::homemovies::model::Tape;
 use crate::homemovies::service as homemovies;
 use crate::lifecycle::server::plain_video;
 use crate::music::model::{AlbumDetail, ArtistDetail, parse_server_music_id, server_music_id};
@@ -152,7 +152,7 @@ pub struct Music {
     pub artists: Vec<MusicArtist>,
     /// What each problem key means, in words.
     pub problem_labels: BTreeMap<String, String>,
-    /// Audio files of the music folder that the server's music does not name, as
+    /// Audio files of the music libraries' folders that the server's music does not name, as
     /// `album folder/file`. At most 500 are listed.
     pub files_not_on_server: Vec<String>,
     pub files_not_on_server_total: usize,
@@ -674,7 +674,7 @@ async fn album(
 
 /// One artist with their albums, from their media server (`artist-<item key>` on the first
 /// media server, `artist-<server>_<item key>` on another). A numeric id is an artist of the
-/// music folder's scan and answers in that model (`ArtistDetail`).
+/// music libraries' scan and answers in that model (`ArtistDetail`).
 #[utoipa::path(get, path = "/api/v1/music/artists/{id}", tag = "server",
     params(("id" = String, Path, description = "`artist-<item key>`, `artist-<server>_<item key>`, or the folder artist's number")),
     responses((status = 200, body = ArtistRecord), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -733,7 +733,8 @@ async fn artist_photo(
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct VideosQuery {
-    /// The library's id (`<server>-<section key>`). The first plain video library when absent.
+    /// The library's id: a media server's section (`<server>-<section key>`) or a home video or
+    /// other video library of Singularr's. The first plain video library when absent.
     pub id: Option<String>,
 }
 
@@ -741,7 +742,7 @@ pub struct VideosQuery {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct VideoLibrary {
     pub id: String,
-    /// `homevideo`.
+    /// `homevideo`, or `video` for a library of other videos.
     pub kind: String,
     pub name: String,
     /// Bytes over its recordings.
@@ -817,28 +818,6 @@ fn file_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
-/// Every tape of the home movies folder, page by page.
-async fn all_tapes(pool: &sqlx::PgPool) -> Result<Vec<Tape>, AppError> {
-    let mut out: Vec<Tape> = Vec::new();
-    for page in 1..=50u32 {
-        let got = homemovies::list(
-            pool,
-            &TapeQuery {
-                page: Some(page),
-                per_page: Some(200),
-                ..TapeQuery::default()
-            },
-        )
-        .await?;
-        let done = got.items.len() < 200 || out.len() + got.items.len() >= got.total as usize;
-        out.extend(got.items);
-        if done {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 fn events_of(t: &Tape) -> Vec<VideoEvent> {
     t.chapters
         .iter()
@@ -849,10 +828,12 @@ fn events_of(t: &Tape) -> Vec<VideoEvent> {
         .collect()
 }
 
-/// A plain video library (a media server's library of personal media, or a video library no
-/// manager looks after) with its recordings: each file as its server has it, with the owner's
-/// notes on the tape of the same name from the home movies folder (title, years, events,
-/// people, places). Without its media server the tapes alone are listed.
+/// A plain video library (a media server's library of personal media, a video library no
+/// manager looks after, or a home video or other video library of Singularr's) with its
+/// recordings: each file as its server has it, with the owner's notes on the recording of the
+/// same name (title, years, events, people, places). Without a media server section the
+/// library's recordings alone are listed. A section of the server reads the notes of every home
+/// video library; a library of Singularr's reads its own.
 #[utoipa::path(get, path = "/api/v1/library/videos", tag = "server", params(VideosQuery),
     responses((status = 200, body = Videos), (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn videos(
@@ -860,6 +841,12 @@ async fn videos(
     ApiQuery(q): ApiQuery<VideosQuery>,
 ) -> ApiResult<Videos> {
     let libraries = catalog_store::library_names(&state.pool).await?;
+    let owned: Vec<crate::catalog::defined::ActiveLibrary> =
+        crate::catalog::defined::active(&state.pool)
+            .await?
+            .into_iter()
+            .filter(|l| homemovies::KINDS.contains(&l.definition.kind.as_str()))
+            .collect();
     let wanted = q.id.as_deref().map(str::trim).filter(|i| !i.is_empty());
     // An explicit id can still open recordings in older unmanaged video libraries.
     let plain = |l: &&catalog_store::LibraryName| {
@@ -869,27 +856,71 @@ async fn videos(
             l.managed_by.is_some(),
         )
     };
-    let library = match wanted {
-        Some(id) => libraries
-            .iter()
-            .find(|l| l.id == id)
-            .filter(plain)
-            .ok_or_else(|| AppError::not_found(format!("`{id}` is not a plain video library.")))?,
+    let section = match wanted {
+        Some(id) if owned.iter().any(|l| l.id == id) => None,
+        Some(id) => Some(
+            libraries
+                .iter()
+                .find(|l| l.id == id)
+                .filter(plain)
+                .ok_or_else(|| {
+                    AppError::not_found(format!("`{id}` is not a plain video library."))
+                })?,
+        ),
         None => libraries
             .iter()
             .find(|l| l.kind.as_deref() == Some("homevideo"))
-            .or_else(|| libraries.iter().find(plain))
-            .ok_or_else(|| AppError::not_found("The server has no plain video library."))?,
+            .or_else(|| libraries.iter().find(plain)),
     };
-    let tapes = all_tapes(&state.pool).await?;
-    let by_file: HashMap<String, &Tape> = tapes
-        .iter()
-        .map(|t| (t.file_name.to_lowercase(), t))
-        .collect();
+    let (library, server_section, tapes) = match section {
+        Some(l) => {
+            let tapes = homemovies::of_kinds(&state.pool, &["homevideo"]).await?;
+            let library = VideoLibrary {
+                id: l.id.clone(),
+                kind: "homevideo".to_string(),
+                name: l.name.clone(),
+                size: 0,
+                titles: 0,
+            };
+            (library, Some(l), tapes)
+        }
+        None => {
+            let own = match wanted {
+                Some(id) => owned.iter().find(|l| l.id == id),
+                None => owned.first(),
+            }
+            .ok_or_else(|| AppError::not_found("The server has no plain video library."))?;
+            let tapes = homemovies::of_library(&state.pool, &own.id).await?;
+            let linked = own
+                .section_library
+                .as_deref()
+                .and_then(|s| libraries.iter().find(|l| l.id == s));
+            let library = VideoLibrary {
+                id: own.id.clone(),
+                kind: own.definition.kind.clone(),
+                name: own
+                    .definition
+                    .choices
+                    .display_name
+                    .clone()
+                    .unwrap_or_default(),
+                size: 0,
+                titles: 0,
+            };
+            (library, linked, tapes)
+        }
+    };
+    let present: Vec<&Tape> = tapes.iter().filter(|t| !t.missing).collect();
+    let mut by_file: HashMap<String, Vec<&Tape>> = HashMap::new();
+    for t in &present {
+        by_file
+            .entry(t.file_name.to_lowercase())
+            .or_default()
+            .push(*t);
+    }
     // The library's own server; a still names it unless it is the first media server.
-    let server = library
-        .integration
-        .as_deref()
+    let server = server_section
+        .and_then(|l| l.integration.as_deref())
         .and_then(|id| state.engines.media_server_of(id));
     let first = state.engines.media_server().map(|s| s.id().to_string());
     let still_of = |key: &str, server: &str| {
@@ -902,7 +933,10 @@ async fn videos(
             )
         }
     };
-    let mut recordings: Vec<Recording> = match (server, library.section_key.as_deref()) {
+    let mut recordings: Vec<Recording> = match (
+        server,
+        server_section.and_then(|l| l.section_key.as_deref()),
+    ) {
         (Some(server), Some(section)) => server
             .videos(section)
             .await
@@ -910,7 +944,7 @@ async fn videos(
             .into_iter()
             .map(|v| {
                 let file = v.file.as_deref().map(file_name).unwrap_or_default();
-                let tape = by_file.get(&file.to_lowercase()).copied();
+                let tape = recording_of(&by_file, v.file.as_deref());
                 let year = tape.and_then(|t| t.year_from).or(v.year);
                 Recording {
                     id: format!("video-{}", v.rating_key),
@@ -943,9 +977,8 @@ async fn videos(
                 }
             })
             .collect(),
-        _ => tapes
+        _ => present
             .iter()
-            .filter(|t| !t.missing)
             .map(|t| Recording {
                 id: format!("tape-{}", t.id),
                 title: t.title.clone(),
@@ -979,14 +1012,38 @@ async fn videos(
     });
     Ok(Json(Videos {
         library: VideoLibrary {
-            id: library.id.clone(),
-            kind: "homevideo".to_string(),
-            name: library.name.clone(),
             size: recordings.iter().map(|r| r.size).sum(),
             titles: recordings.len(),
+            ..library
         },
         recordings,
     }))
+}
+
+/// The recording a media server's file is: of the recordings with its file name, the one whose
+/// path ends the file's path in the most folders. None when two end it alike.
+fn recording_of<'a>(
+    by_file: &HashMap<String, Vec<&'a Tape>>,
+    file: Option<&str>,
+) -> Option<&'a Tape> {
+    let parts: Vec<String> = file?
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let candidates = by_file.get(parts.last()?)?;
+    let ends = |t: &Tape| {
+        t.path
+            .split('/')
+            .rev()
+            .zip(parts.iter().rev())
+            .take_while(|(a, b)| a.to_lowercase() == **b)
+            .count()
+    };
+    let best = candidates.iter().map(|&t| ends(t)).max()?;
+    let mut top = candidates.iter().copied().filter(|&t| ends(t) == best);
+    let one = top.next()?;
+    top.next().is_none().then_some(one)
 }
 
 /// A recording's still, made by its media server at `?size=` pixels. `?server=` names the

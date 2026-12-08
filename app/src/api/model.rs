@@ -78,7 +78,7 @@ pub struct Summary {
     pub home_movies_inbox: i64,
     /// Every engine of the configuration with its last sync.
     pub engines: Vec<EngineSync>,
-    /// The last scan of the music and the home movies folders.
+    /// The last scan of each library whose folders Singularr reads.
     pub folders: Vec<FolderScan>,
     pub latest_event_id: i64,
     pub sync_enabled: bool,

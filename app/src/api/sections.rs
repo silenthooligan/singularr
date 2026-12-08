@@ -87,7 +87,7 @@ async fn music_albums(
 }
 
 /// The album's cover image from its folder, with the content type of its extension. Only a
-/// file under the music folder is served, at most 16 MiB.
+/// file under the album's library folder is served, at most 16 MiB.
 /// An album of a media server (`album-<item key>`, `album-<server>_<item key>`) has its cover
 /// made by that server, resized to `?size=` pixels (64 to 1200, default 600).
 #[utoipa::path(get, path = "/api/v1/music/albums/{id}/cover", tag = "music", params(("id" = String, Path, description = "`album-<item key>` or `album-<server>_<item key>` (a media server), or the folder album's id"), super::server::ImageQuery),
@@ -115,7 +115,7 @@ async fn music_cover(
         .into_response())
 }
 
-/// Scan the music folder now. Answers when the scan is done.
+/// Scan every music library's folders now. Answers when the scan is done.
 #[utoipa::path(post, path = "/api/v1/music/scan", tag = "music",
     responses((status = 200, body = ScanReport), (status = 403, body = ProblemDoc), (status = 502, description = "The folder could not be read", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn music_scan(
@@ -171,7 +171,7 @@ async fn home_movie_patch(
     ))
 }
 
-/// Scan the home movies folder now. Answers when the scan is done.
+/// Scan every home video and other video library's folders now. Answers when the scan is done.
 #[utoipa::path(post, path = "/api/v1/home-movies/scan", tag = "home_movies",
     responses((status = 200, body = ScanReport), (status = 403, body = ProblemDoc), (status = 502, description = "The folder could not be read", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn home_movies_scan(
@@ -190,8 +190,8 @@ async fn home_movies_scan(
 }
 
 /// What the sidebar counts: pending requests, stuck downloads, orphans, the Native imports that
-/// need attention, the home movies inbox, every engine's last sync and the last scan of each
-/// folder.
+/// need attention, the home video inbox, every engine's last sync and the last scan of each
+/// library whose folders Singularr reads.
 #[utoipa::path(get, path = "/api/v1/summary", tag = "system",
     responses((status = 200, body = Summary), (status = 401, body = ProblemDoc)))]
 async fn summary(State(state): State<AppState>) -> ApiResult<Summary> {
@@ -218,10 +218,7 @@ async fn summary(State(state): State<AppState>) -> ApiResult<Summary> {
         downloads_active: counts.active,
         home_movies_inbox: homemovies::inbox_count(&state.pool).await?,
         engines,
-        folders: vec![
-            music::state(&state.pool, &state.music).await?,
-            homemovies::state(&state.pool, &state.home_movies).await?,
-        ],
+        folders: crate::catalog::folders::states(&state.pool).await?,
         latest_event_id: core_store::latest_event_id(&state.pool).await?,
         sync_enabled: state.config.sync.enabled,
     }))
@@ -252,8 +249,8 @@ pub fn router() -> Router<AppState> {
     ),
     tags(
         (name = "requests", description = "Requests on both Seerr sites, the season gate and the cleanup"),
-        (name = "music", description = "Artists, albums, tracks and covers from the music folder"),
-        (name = "home_movies", description = "The family tapes and the owner's annotations")
+        (name = "music", description = "Artists, albums, tracks and covers from the music libraries' folders"),
+        (name = "home_movies", description = "Recordings of the home video and other video libraries, and the owner's annotations")
     )
 )]
 struct SectionsDoc;

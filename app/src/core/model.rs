@@ -48,14 +48,24 @@ pub const EVENT_KINDS: [&str; 33] = [
     "tape_annotated",
 ];
 
-/// The last scan of a folder Singularr reads: the music library or the home movies.
+/// The last scan of a library whose folders Singularr reads: a music, home video or other video
+/// library.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct FolderScan {
-    /// `music` or `home_movies`.
+    /// The scan that reads it: `music`, or `home_movies` for home videos and other videos.
     pub folder: String,
-    /// Where the folder is mounted in the container.
+    /// The library's first folder in the container.
     pub root: String,
+    /// The library's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The library's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Every folder of the library, in its order.
+    #[serde(default)]
+    pub folders: Vec<String>,
     /// The last scan succeeded. False before the first scan.
     pub ok: bool,
     pub last_scan_at: Option<DateTime<Utc>>,
@@ -68,13 +78,13 @@ pub struct FolderScan {
     pub counts: serde_json::Value,
 }
 
-/// What one scan of a folder did.
+/// What one scan of the music libraries, or of the home video and other video libraries, did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct ScanReport {
     /// `music` or `home_movies`.
     pub folder: String,
-    /// Albums or tapes in the folder.
+    /// Albums or recordings in the libraries' folders.
     pub found: i64,
     pub added: i64,
     /// Albums deleted from the catalog, or tapes marked missing.

@@ -18,7 +18,8 @@ pub fn valid_relative(relative: &str) -> bool {
             }))
 }
 
-/// No file is opened for writing. Child components must be real directories.
+/// No file is opened for writing. The root, the installation's mount, is resolved once: it may be
+/// a link. Child components must be real directories, never links.
 #[cfg(target_os = "linux")]
 pub fn folder(root: &Path, relative: &str, prefix: &str, list: bool) -> Option<FolderPage> {
     use rustix::fs::{Mode, OFlags, open, openat};
@@ -26,8 +27,9 @@ pub fn folder(root: &Path, relative: &str, prefix: &str, list: bool) -> Option<F
     if !valid_relative(relative) {
         return None;
     }
+    let root = std::fs::canonicalize(root).ok()?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let mut fd = open(root, flags, Mode::empty()).ok()?;
+    let mut fd = open(&root, flags, Mode::empty()).ok()?;
     for part in relative.split('/').filter(|part| !part.is_empty()) {
         fd = openat(&fd, part, flags, Mode::empty()).ok()?;
     }
@@ -90,6 +92,15 @@ mod tests {
         ] {
             assert!(folder(&root, p, "", false).is_none());
         }
+        // A mount that is itself a link is read; links below it still are not.
+        let mount = root.with_extension("mount");
+        std::os::unix::fs::symlink(&root, &mount).unwrap();
+        assert_eq!(
+            folder(&mount, "Movies", "", true).unwrap().children,
+            ["Family"]
+        );
+        assert!(folder(&mount, "Movies/link", "", false).is_none());
+        std::fs::remove_file(mount).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

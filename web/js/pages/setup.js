@@ -25,7 +25,11 @@
     native: ['path', 'server', 'downloads', 'indexers', 'libraries', 'people', 'review'],
     connected: ['path', 'server', 'integrations', 'libraries', 'people', 'review'],
   };
-  const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home video' };
+  const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home videos', video: 'Other videos' };
+  /* What a library holds, in its own word: albums, recordings, titles. */
+  const held = l => (l.kind === 'music' ? MQ.plural(l.albums ?? l.titles ?? 0, 'album')
+    : ['homevideo', 'video'].includes(l.kind) ? MQ.plural(l.have ?? l.titles ?? 0, 'recording')
+    : MQ.plural(l.titles ?? 0, 'title'));
   const humanize = k => fmt.cap(String(k || '').replace(/[._-]+/g, ' '));
 
   MQ.page({
@@ -282,7 +286,7 @@
           id: 'su-libs', rows: libraryRows, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false,
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
-            { key: 'name', label: 'Library', always: true, m: 'main', render: l => html`<span class="su-lib">${icon(l.kind, 'mq-icon--sm')}<span class="mq-cell-two"><b>${l.name}</b><small>${MQ.join([l.name === KIND[l.kind] ? '' : KIND[l.kind] || humanize(l.kind), `${fmt.num(l.titles)} titles`, fmt.size(l.size)], ' · ')}</small></span></span>` },
+            { key: 'name', label: 'Library', always: true, m: 'main', render: l => html`<span class="su-lib">${icon(l.kind, 'mq-icon--sm')}<span class="mq-cell-two"><b>${l.name}</b><small>${MQ.join([l.name === KIND[l.kind] ? '' : KIND[l.kind] || humanize(l.kind), held(l), fmt.size(l.size)], ' · ')}</small></span></span>` },
             { key: 'manager', label: 'Manager', m: 'side', render: l => (l.manager ? name(l.manager) : l.management === 'native' ? 'Singularr Native' : html`<span class="muted">None</span>`) },
             { key: 'folders', label: 'Folders', m: 'sub', sort: false, td: 'c-wrap', render: l => html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-md', render: l => (l.profile ? profileName(l.profile) : html`<span class="faint">None</span>`) },

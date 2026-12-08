@@ -1,5 +1,6 @@
-//! SQL over the tables `music` owns: `music_artists`, `music_albums`, `music_tracks` and
-//! `music_scan`.
+//! SQL over the tables `music` owns: `music_artists`, `music_albums` and `music_tracks`. Each
+//! artist belongs to a music library and to the library folder it was found in; the reads see the
+//! rows of active libraries only.
 
 use super::model::{AlbumRef, AlbumSummary, ArtistSummary, FormatCount, MusicCounts, Track};
 use super::scan::{ScannedAlbum, ScannedTrack};
@@ -17,6 +18,9 @@ fn like(word: &str) -> String {
 
 // Reads for the API ------------------------------------------------------------------------------
 
+/// The artists of active libraries: joined after `music_artists ar`.
+const ACTIVE: &str = " JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived";
+
 const ARTIST_SELECT: &str = "SELECT ar.id, ar.name, ar.folder,
         count(a.id) AS album_count,
         COALESCE(sum(a.track_count), 0)::bigint AS track_count,
@@ -28,7 +32,9 @@ const ARTIST_SELECT: &str = "SELECT ar.id, ar.name, ar.folder,
         (SELECT a3.id FROM music_albums a3
          WHERE a3.artist_id = ar.id AND a3.cover_path IS NOT NULL
          ORDER BY a3.year DESC NULLS LAST, a3.id LIMIT 1) AS cover_album_id
-     FROM music_artists ar LEFT JOIN music_albums a ON a.artist_id = ar.id";
+     FROM music_artists ar
+     JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived
+     LEFT JOIN music_albums a ON a.artist_id = ar.id";
 
 /// The checked filters of the artist list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +61,7 @@ pub async fn artists(
     paging: Paging,
 ) -> Result<(Vec<ArtistSummary>, i64), sqlx::Error> {
     let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM music_artists ar");
+    count.push(ACTIVE);
     artist_filters(&mut count, f);
     let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
     let mut list = QueryBuilder::<Postgres>::new(ARTIST_SELECT);
@@ -86,7 +93,8 @@ const ALBUM_SELECT: &str = "SELECT a.id, a.artist_id, ar.name AS artist, a.name,
                 WHERE d.artist_id = a.artist_id AND d.name_key = a.name_key AND d.id <> a.id)
             AS duplicate,
         a.other_files, a.first_seen_at, a.updated_at
-     FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id";
+     FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id
+     JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived";
 
 const DUPLICATE: &str = " EXISTS (SELECT 1 FROM music_albums d
         WHERE d.artist_id = a.artist_id AND d.name_key = a.name_key AND d.id <> a.id)";
@@ -175,6 +183,7 @@ pub async fn albums(
     let mut count = QueryBuilder::<Postgres>::new(
         "SELECT count(*) FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id",
     );
+    count.push(ACTIVE);
     album_filters(&mut count, f);
     let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
     let mut list = QueryBuilder::<Postgres>::new(ALBUM_SELECT);
@@ -248,7 +257,8 @@ pub async fn duplicates_of(pool: &PgPool, album_id: i64) -> Result<Vec<AlbumRef>
 
 pub async fn counts(pool: &PgPool) -> Result<MusicCounts, sqlx::Error> {
     let mut counts = sqlx::query_as::<_, MusicCounts>(
-        "SELECT (SELECT count(*) FROM music_artists) AS artists,
+        "SELECT (SELECT count(*) FROM music_artists ar
+                 JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived) AS artists,
                 count(*) AS albums,
                 COALESCE(sum(a.track_count), 0)::bigint AS tracks,
                 COALESCE(sum(a.size_bytes), 0)::bigint AS size_bytes,
@@ -259,25 +269,73 @@ pub async fn counts(pool: &PgPool) -> Result<MusicCounts, sqlx::Error> {
                       AND d.id <> a.id)) AS duplicates,
                 count(*) FILTER (WHERE a.track_count = 0) AS empty,
                 count(*) FILTER (WHERE cardinality(a.formats) > 1) AS mixed_formats
-         FROM music_albums a",
+         FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id
+         JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived",
     )
     .fetch_one(pool)
     .await?;
     counts.formats = sqlx::query_as::<_, FormatCount>(
         "SELECT f AS format, count(*) AS albums
-         FROM music_albums, unnest(formats) AS f GROUP BY f ORDER BY count(*) DESC, f",
+         FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id
+         JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived,
+         unnest(a.formats) AS f GROUP BY f ORDER BY count(*) DESC, f",
     )
     .fetch_all(pool)
     .await?;
     Ok(counts)
 }
 
-/// `None`: no such album. `Some(None)`: the album has no cover.
-pub async fn cover_path(pool: &PgPool, id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT cover_path FROM music_albums WHERE id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
+/// The library folder an album was found in and its cover there. `None`: no such album.
+/// `Some((_, None))`: the album has no cover.
+pub async fn cover_path(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT ar.root, a.cover_path FROM music_albums a
+         JOIN music_artists ar ON ar.id = a.artist_id
+         JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived
+         WHERE a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// What each music library holds: artists, albums, tracks and bytes, by library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct LibraryTotals {
+    pub artists: i64,
+    pub albums: i64,
+    pub tracks: i64,
+    pub size_bytes: i64,
+}
+
+pub async fn library_totals(
+    pool: &PgPool,
+) -> Result<std::collections::HashMap<String, LibraryTotals>, sqlx::Error> {
+    let rows: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT ar.library_id, count(DISTINCT ar.id), count(a.id),
+                COALESCE(sum(a.track_count), 0)::bigint, COALESCE(sum(a.size_bytes), 0)::bigint
+         FROM music_artists ar LEFT JOIN music_albums a ON a.artist_id = ar.id
+         GROUP BY ar.library_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, artists, albums, tracks, size_bytes)| {
+            (
+                id,
+                LibraryTotals {
+                    artists,
+                    albums,
+                    tracks,
+                    size_bytes,
+                },
+            )
+        })
+        .collect())
 }
 
 // The scan's writes ---------------------------------------------------------------------------
@@ -285,31 +343,45 @@ pub async fn cover_path(pool: &PgPool, id: i64) -> Result<Option<Option<String>>
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct StoredAlbum {
     pub id: i64,
+    /// The library folder the album was found in.
+    pub root: String,
     pub artist_folder: String,
     pub folder: String,
     pub name: String,
     pub facts_hash: String,
 }
 
-pub async fn stored_albums(conn: &mut PgConnection) -> Result<Vec<StoredAlbum>, sqlx::Error> {
+/// Every album of one library, in any of its folders, those it no longer has included.
+pub async fn stored_albums(
+    conn: &mut PgConnection,
+    library_id: &str,
+) -> Result<Vec<StoredAlbum>, sqlx::Error> {
     sqlx::query_as::<_, StoredAlbum>(
-        "SELECT a.id, ar.folder AS artist_folder, a.folder, a.name, a.facts_hash
-         FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id",
+        "SELECT a.id, ar.root, ar.folder AS artist_folder, a.folder, a.name, a.facts_hash
+         FROM music_albums a JOIN music_artists ar ON ar.id = a.artist_id
+         WHERE ar.library_id = $1",
     )
+    .bind(library_id)
     .fetch_all(conn)
     .await
 }
 
 pub async fn upsert_artist(
     conn: &mut PgConnection,
+    library_id: &str,
+    root: &str,
     folder: &str,
     sort_name: &str,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "INSERT INTO music_artists (folder, name, sort_name) VALUES ($1, $2, $3)
-         ON CONFLICT (folder) DO UPDATE SET name = EXCLUDED.name, sort_name = EXCLUDED.sort_name
+        "INSERT INTO music_artists (library_id, root, folder, name, sort_name)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (library_id, root, folder)
+         DO UPDATE SET name = EXCLUDED.name, sort_name = EXCLUDED.sort_name
          RETURNING id",
     )
+    .bind(library_id)
+    .bind(root)
     .bind(folder)
     .bind(folder.trim())
     .bind(sort_name)
@@ -414,6 +486,45 @@ pub async fn delete_album(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::
         .map(|_| ())
 }
 
+/// An album of an archived library, deleted with its library's rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneAlbum {
+    pub id: i64,
+    pub artist_folder: String,
+    pub name: String,
+    pub folder: String,
+    pub library: String,
+}
+
+/// The rows of archived music libraries: an archived library is no longer read, and its folders
+/// are read again when they are added to a library. The albums deleted, for the journal.
+pub async fn forget_archived(conn: &mut PgConnection) -> Result<Vec<GoneAlbum>, sqlx::Error> {
+    let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+        "WITH gone AS (
+             SELECT a.id, ar.folder AS artist, a.name, a.folder, ar.library_id
+             FROM music_albums a
+             JOIN music_artists ar ON ar.id = a.artist_id
+             JOIN defined_libraries l ON l.id = ar.library_id AND l.archived
+         ), forgotten AS (
+             DELETE FROM music_artists ar USING defined_libraries l
+             WHERE l.id = ar.library_id AND l.archived
+         )
+         SELECT id, artist, name, folder, library_id FROM gone ORDER BY id",
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, artist_folder, name, folder, library)| GoneAlbum {
+            id,
+            artist_folder,
+            name,
+            folder,
+            library,
+        })
+        .collect())
+}
+
 /// Artists left without an album.
 pub async fn delete_empty_artists(conn: &mut PgConnection) -> Result<u64, sqlx::Error> {
     sqlx::query(
@@ -423,54 +534,6 @@ pub async fn delete_empty_artists(conn: &mut PgConnection) -> Result<u64, sqlx::
     .execute(conn)
     .await
     .map(|r| r.rows_affected())
-}
-
-// The scan's state ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct ScanRow {
-    pub root: String,
-    pub ok: bool,
-    pub last_scan_at: DateTime<Utc>,
-    pub last_ok_at: Option<DateTime<Utc>>,
-    pub took_ms: Option<i64>,
-    pub error: Option<String>,
-    pub counts: serde_json::Value,
-}
-
-pub async fn record_scan(
-    pool: &PgPool,
-    root: &str,
-    ok: bool,
-    took_ms: i64,
-    error: Option<&str>,
-    counts: &serde_json::Value,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO music_scan (id, root, ok, last_scan_at, last_ok_at, took_ms, error, counts)
-         VALUES (1, $1, $2, now(), CASE WHEN $2 THEN now() END, $3, $4, $5)
-         ON CONFLICT (id) DO UPDATE SET
-             root = EXCLUDED.root, ok = EXCLUDED.ok, last_scan_at = now(),
-             last_ok_at = COALESCE(EXCLUDED.last_ok_at, music_scan.last_ok_at),
-             took_ms = EXCLUDED.took_ms, error = EXCLUDED.error,
-             counts = CASE WHEN EXCLUDED.ok THEN EXCLUDED.counts ELSE music_scan.counts END",
-    )
-    .bind(root)
-    .bind(ok)
-    .bind(took_ms)
-    .bind(error)
-    .bind(counts)
-    .execute(pool)
-    .await
-    .map(|_| ())
-}
-
-pub async fn scan_state(pool: &PgPool) -> Result<Option<ScanRow>, sqlx::Error> {
-    sqlx::query_as::<_, ScanRow>(
-        "SELECT root, ok, last_scan_at, last_ok_at, took_ms, error, counts FROM music_scan WHERE id = 1",
-    )
-    .fetch_optional(pool)
-    .await
 }
 
 // The media server's music ----------------------------------------------------------------------
@@ -807,13 +870,15 @@ pub async fn server_totals(pool: &PgPool) -> Result<Option<MusicTotals>, sqlx::E
     Ok((t.albums + t.artists + t.tracks > 0).then_some(t))
 }
 
-/// Every audio file of the music folder, as `album folder/file name` under the root.
+/// Every audio file of the music libraries, as `artist folder/album folder/file name` under its
+/// library folder.
 pub async fn folder_track_paths(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT ar.folder || '/' || al.folder || '/' || t.file_name
          FROM music_tracks t
          JOIN music_albums al ON al.id = t.album_id
          JOIN music_artists ar ON ar.id = al.artist_id
+         JOIN defined_libraries ml ON ml.id = ar.library_id AND NOT ml.archived
          ORDER BY 1",
     )
     .fetch_all(pool)

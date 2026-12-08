@@ -358,6 +358,12 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of("get", "/libraries/{id}/configuration", LIBRARY, Does::Read),
     gate_of(
+        "post",
+        "/libraries/{id}/apply-scan",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of(
         "patch",
         "/libraries/{id}/configuration",
         LIBRARY,

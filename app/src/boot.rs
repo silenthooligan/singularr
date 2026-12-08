@@ -736,7 +736,10 @@ async fn owner_generation(
     .await
     .map_err(|e| format!("the request face's settings could not be written: {e}"))?;
     let music_library = Arc::new(MusicLibrary::new(&config.music.root));
-    let home_movies = Arc::new(HomeMovies::new(&config.home_movies.root));
+    let home_movies = Arc::new(HomeMovies::new(
+        &config.home_movies.root,
+        &config.videos.root,
+    ));
 
     // Notifications: every channel's address into the way out. The dispatcher is a job of the
     // runtime (below). Mail leaves through core::smtp.

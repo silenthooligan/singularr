@@ -455,13 +455,29 @@ pub struct Workspace {
     pub sign_out_url: Option<String>,
 }
 
-/// A folder Singularr reads (the music library, the home movies): where it is mounted and how
-/// often it is scanned.
+/// A mount a kind of library takes its folders from (music, home videos, other videos): where it
+/// is mounted in the container, whether the environment names it, and how often the libraries of
+/// the kind are scanned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderConfig {
     pub root: String,
+    /// The environment names the folder; else it is the default.
+    pub from_environment: bool,
     pub interval: Duration,
 }
+
+/// The variables shown where they are used rather than as settings: each kind's mount on the
+/// libraries of the kind, the movie scan's folders on the movie libraries that hold them, and the
+/// completed downloads folder on each download client.
+pub const SHOWN_WHERE_USED: [&str; 7] = [
+    "SINGULARR_NATIVE_MOVIE_ROOT",
+    "SINGULARR_NATIVE_SHOW_ROOT",
+    "SINGULARR_NATIVE_DOWNLOAD_ROOT",
+    "SINGULARR_MUSIC_ROOT",
+    "SINGULARR_HOME_MOVIES_ROOT",
+    "SINGULARR_VIDEOS_ROOT",
+    "SINGULARR_MOVIE_ROOTS",
+];
 
 /// The movie folders the catalog's read-only scan looks in for files no engine tracks (other
 /// editions already on disk): the roots, as the engines name them and as they are mounted,
@@ -689,6 +705,8 @@ pub struct Config {
     pub request_rules: RequestRulesConfig,
     pub music: FolderConfig,
     pub home_movies: FolderConfig,
+    /// The mount of the other video libraries; scanned with the home videos.
+    pub videos: FolderConfig,
     pub movie_folders: MovieFoldersConfig,
     /// Explicit import folders in the workspace's own mount namespace.
     pub native_storage: NativeStorageRoots,
@@ -1588,6 +1606,7 @@ impl Config {
         let folder =
             |root: &str, default: &str, secs: &str, warnings: &mut Vec<String>| FolderConfig {
                 root: set(env, root).unwrap_or_else(|| default.to_string()),
+                from_environment: set(env, root).is_some(),
                 interval: seconds(env, secs, 21_600, 600, warnings),
             };
         let music = folder(
@@ -1602,6 +1621,12 @@ impl Config {
             "SINGULARR_HOME_MOVIES_SCAN_SECS",
             &mut warnings,
         );
+        // Other videos are scanned with the home videos, by the one job of both.
+        let videos = FolderConfig {
+            root: set(env, "SINGULARR_VIDEOS_ROOT").unwrap_or_else(|| "/media/videos".to_string()),
+            from_environment: set(env, "SINGULARR_VIDEOS_ROOT").is_some(),
+            interval: home_movies.interval,
+        };
         // The roots the Radarr integrations keep movies under, mounted read-only at the same
         // paths, so an engine's folder is a path in the container as it stands.
         let movie_folders = MovieFoldersConfig {
@@ -1817,6 +1842,7 @@ impl Config {
             request_rules,
             music,
             home_movies,
+            videos,
             movie_folders,
             native_storage: NativeStorageRoots {
                 movies: native_root(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
@@ -1999,6 +2025,7 @@ impl fmt::Display for Config {
             self.home_movies.root,
             self.home_movies.interval.as_secs()
         )?;
+        writeln!(f, "  SINGULARR_VIDEOS_ROOT          {}", self.videos.root)?;
         writeln!(
             f,
             "  SINGULARR_MOVIE_ROOTS          {} (scanned every {} s)",

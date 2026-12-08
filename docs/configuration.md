@@ -44,7 +44,7 @@ Both paths include Plex playback statistics. Choose **Integrations → Playback 
 
 ### Check storage before an import
 
-Open **Setup → Libraries** or **Activity** to check folder visibility. On a Native installation, set the movie and show destinations you use and the source of completed downloads in `.env`. Each value is an absolute path as seen by the Singularr workspace container.
+Open **Setup → Libraries** or **Activity** to check folder visibility. On a Native installation, set the movie and show mounts and the source of completed downloads in `.env`, then choose each library's destination folders under its mount in **Settings → Libraries**. The completed downloads folder shows on each download client. Each value is an absolute path as seen by the Singularr workspace container.
 
 ```dotenv
 SINGULARR_NATIVE_MOVIE_ROOT=/library/movies
@@ -356,12 +356,16 @@ at `GET /api/v1/search/status`.
 | `SINGULARR_REQUEST_MAX_SEASONS` | 2 | the number of seasons of a show a viewer may have at a time |
 | `SINGULARR_REQUEST_SEASON_GATE` | on | `off` turns the season limit off |
 
-## Folders
+## Library mounts
+
+A library's folders are chosen on the library (**Settings → Libraries**), under the mount its type declares. Each mount
+shows on the library editor with where it comes from.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_MUSIC_ROOT`, `SINGULARR_MUSIC_SCAN_SECS` | `/media/music`, 21600 | the music folder in the container and its scan interval |
-| `SINGULARR_HOME_MOVIES_ROOT`, `SINGULARR_HOME_MOVIES_SCAN_SECS` | `/media/homemovies`, 21600 | the home video folder and its scan interval |
+| `SINGULARR_MUSIC_ROOT`, `SINGULARR_MUSIC_SCAN_SECS` | `/media/music`, 21600 | the mount of music libraries and their scan interval |
+| `SINGULARR_HOME_MOVIES_ROOT`, `SINGULARR_HOME_MOVIES_SCAN_SECS` | `/media/homemovies`, 21600 | the mount of home video libraries, and the scan interval of home video and other video libraries |
+| `SINGULARR_VIDEOS_ROOT` | `/media/videos` | the mount of other video libraries |
 
 ## Sync intervals
 

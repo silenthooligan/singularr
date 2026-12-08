@@ -1,4 +1,4 @@
-//! Read the music folder: `Artist/Album (Year)/tracks`. File names and sizes only; no tag and
+//! Read a music library's folder: `Artist/Album (Year)/tracks`. File names and sizes only; no tag and
 //! no audio is read in this pass. Plain parsing and a walk with `std::fs`, so it is tested on
 //! any machine.
 //!
@@ -301,7 +301,7 @@ fn album(artist: &str, folder: &Entry, skipped: &mut usize) -> ScannedAlbum {
     }
 }
 
-/// Walk the music folder. Fails when the folder itself cannot be read; a sub-folder that
+/// Walk a music folder. Fails when the folder itself cannot be read; a sub-folder that
 /// cannot be read is counted in `skipped`.
 pub fn scan(root: &Path) -> Result<MusicTree, String> {
     let meta = fs::metadata(root).map_err(|e| format!("{} cannot be read: {e}", root.display()))?;

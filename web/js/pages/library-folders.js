@@ -1,16 +1,43 @@
-/* Destination selection for owner-defined libraries. Only installation-declared mounts are browsable. */
+/* The folders of an owner-defined library: destinations of a movie or show library, the folders Singularr reads for
+   music, home videos and other videos. Only the mount the installation declares for the kind is browsable; the mount
+   says where it comes from, as settings do. A folder that is read is read once: it may not be, hold or lie in another
+   folder of the library or of another library of a read kind (`others`: their names and folders). */
 (() => {
   'use strict';
-  const {html, $, fmt} = MQ;
-  MQ.libraryFolders = (host, mediaKind, initial) => {
-    let kind = mediaKind, chosen = initial.slice(), folder = null, seq = 0;
+  const {html, $, fmt, icon} = MQ;
+  /* Movies and shows take imports into their folders; the other kinds are read from theirs. */
+  const imports = k => k === 'movie' || k === 'show';
+  const NOUN = { movie: 'movie', show: 'show', music: 'music', homevideo: 'home video', video: 'other video' };
+  const VARIABLE = { movie: 'SINGULARR_NATIVE_MOVIE_ROOT', show: 'SINGULARR_NATIVE_SHOW_ROOT', music: 'SINGULARR_MUSIC_ROOT',
+    homevideo: 'SINGULARR_HOME_MOVIES_ROOT', video: 'SINGULARR_VIDEOS_ROOT' };
+  /* A path without its last slash; the root stays `/`. */
+  const trimmed = p => (p.replace(/\/+$/, '') || (p.startsWith('/') ? '/' : ''));
+  /* Two folders are one, or one lies inside the other, by whole components. */
+  const overlaps = (a, b) => {
+    [a, b] = [trimmed(a), trimmed(b)];
+    return a === b || a === '/' || b === '/' || b.startsWith(a + '/') || a.startsWith(b + '/');
+  };
+  MQ.libraryFolders = (host, mediaKind, initial, others = []) => {
+    let kind = mediaKind, chosen = initial.slice(), folder = null, seq = 0, mountRoot = null;
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
-    host.innerHTML = String(html`<fieldset class="st-library-folders"><legend>Destination folders</legend>
-      <ol data-destinations aria-label="Destination order"></ol><span data-order-note class="sr" aria-live="polite" aria-atomic="true"></span>
+    /* Why the folder in view cannot be added: it overlaps a chosen folder, or a folder of another library. */
+    const clashOf = d => {
+      if (imports(kind)) return '';
+      const path = pathOf(d);
+      if (chosen.some(c => trimmed(pathOf(c)) !== trimmed(path) && overlaps(pathOf(c), path))) return 'Choose folders that do not overlap each other.';
+      const other = others.find(o => (o.folders || []).some(f => overlaps(f, path)));
+      return other ? 'Choose a folder that does not overlap ' + other.name + '.' : '';
+    };
+    /* A saved folder outside the mount the kind takes its folders from now is not read. */
+    const outside = d => mountRoot != null && trimmed(d.root) !== trimmed(mountRoot);
+    host.innerHTML = String(html`<fieldset class="st-library-folders"><legend data-legend>${imports(kind) ? 'Destination folders' : 'Folders'}</legend>
+      <ol data-destinations aria-label="Folder order"></ol><span data-order-note class="sr" aria-live="polite" aria-atomic="true"></span>
       <div data-folder-status class="st-fine" role="status"></div>
+      <p class="st-fine" data-mount hidden></p>
       <div data-browser hidden>
         <code data-current></code>
+        <p class="st-fine tone-warn" data-clash role="alert"></p>
         <label class="mq-field" data-filter hidden>Find a subfolder<input class="mq-input" type="search" maxlength="128" data-prefix></label>
         <label class="mq-field" data-child-field><span id="lc-child-label">Subfolder</span><select class="mq-input" aria-labelledby="lc-child-label" data-child></select></label>
         <div class="st-folder-actions"><button type="button" class="mq-btn mq-btn--sm" data-parent>Up one folder</button>
@@ -23,10 +50,12 @@
     const prefix = $('[data-prefix]', host), pick = $('[data-pick]', host), retry = $('[data-retry]', host);
     const orderNote = $('[data-order-note]', host);
     function updatePick() {
-      pick.disabled = browser.getAttribute('aria-busy') === 'true' || !folder?.visible || chosen.length >= 16 || chosen.some(d => d.root === folder.root && d.relative === folder.relative);
+      const clash = folder?.visible ? clashOf(folder) : '';
+      $('[data-clash]', host).textContent = clash;
+      pick.disabled = browser.getAttribute('aria-busy') === 'true' || !folder?.visible || !!clash || chosen.length >= 16 || chosen.some(d => d.root === folder.root && d.relative === folder.relative);
     }
     function drawSelected() {
-      selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>
+      selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>${outside(d) ? html`<span class="tone-warn" title="Outside the mount">Unavailable</span>` : ''}
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
       selected.hidden = !chosen.length;
@@ -59,16 +88,22 @@
       if (ticket !== seq || !host.isConnected) return;
       browser.removeAttribute('aria-busy');
       folder = result.ok ? result.data : null;
+      if (folder?.root && !relative) { mountRoot = folder.root; drawSelected(); }
       browser.hidden = !folder?.visible;
+      /* The mount and where it comes from: the environment's variable, or the default. */
+      const mount = $('[data-mount]', host);
+      mount.hidden = !folder?.root;
+      if (folder?.root) mount.innerHTML = String(html`Mount <code>${folder.root}</code> ${folder.source === 'environment' ? html`<span class="st-src" data-src="environment">${icon('code', 'mq-icon--sm')}<span>Environment: </span><code>${folder.variable}</code></span>` : html`<span class="st-src" data-src="default"><span>Default</span></span>`}`);
       if (!folder?.visible) {
         retry.hidden = false;
         status.textContent = !result.ok ? (result.data?.detail || 'Could not read this folder.') :
-          folder.root ? 'This folder is unavailable to Singularr. You can save the library without a destination.' :
-          'No ' + (kind === 'movie' ? 'movie' : 'show') + ' mount is configured. Set ' + (kind === 'movie' ? 'SINGULARR_NATIVE_MOVIE_ROOT' : 'SINGULARR_NATIVE_SHOW_ROOT') + ' to a mounted directory, or save without a destination.';
+          folder.root ? "Couldn't read this folder. Retry, or save without a folder." :
+          'No ' + (NOUN[kind] || kind) + ' mount is configured. Set ' + (folder.variable || VARIABLE[kind]) + ' to a mounted folder, or save without a folder.';
         return;
       }
       $('[data-current]', host).textContent = pathOf(folder);
-      status.textContent = (folder.workspaceWritable === false ? 'Workspace access is read-only' : 'Visible to the workspace') + (folder.availableBytes != null ? ' · ' + fmt.size(folder.availableBytes) + ' free' : '') + '. The placement worker must verify write access before import.';
+      /* Folders that are read only: read-only is their state, and free space says nothing. */
+      status.textContent = !imports(kind) ? '' : (folder.workspaceWritable === false ? 'Workspace access is read-only' : 'Visible to the workspace') + (folder.availableBytes != null ? ' · ' + fmt.size(folder.availableBytes) + ' free' : '') + '. The placement worker must verify write access before import.';
       child.replaceChildren(new Option('Choose a subfolder…', ''), ...folder.children.map(name => new Option(name, name)));
       child.disabled = !folder.children.length;
       $('[data-child-field]', host).hidden = !folder.children.length;
@@ -120,8 +155,10 @@
         clearTimeout(timer);
         selections.set(kind, chosen);
         kind = next;
+        $('[data-legend]', host).textContent = imports(kind) ? 'Destination folders' : 'Folders';
         chosen = selections.get(next) || [];
         folder = null;
+        mountRoot = null;
         orderNote.textContent = '';
         browser.hidden = true;
         drawSelected();

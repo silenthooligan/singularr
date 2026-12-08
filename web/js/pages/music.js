@@ -101,7 +101,7 @@
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: lib?.name || 'Music',
         meta: MQ.join([MQ.plural(albums.length, 'album'), MQ.plural(artists.length, 'artist'), tracks ? MQ.plural(tracks, 'track') : '', fmt.size(size)], ', '),
-        actions: html`<button type="button" class="mq-btn mq-btn--ghost" data-scan="/music/scan">${icon('refresh')}Scan library</button>`,
+        actions: html`<button type="button" class="mq-btn mq-btn--ghost" data-scan="/music/scan" data-scan-kinds="music" data-scan-library="${lib?.id || ''}">${icon('refresh')}Scan library</button>`,
       })}<div id="tabs"></div><div id="view"></div></div>`);
       const view = $('#view', root);
       MQ.tabs.mount($('#tabs', root), [{ id: 'albums', label: 'Albums', count: albums.length }, { id: 'artists', label: 'Artists', count: artists.length }], tab => {

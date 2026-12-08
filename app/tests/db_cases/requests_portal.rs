@@ -61,7 +61,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
         "request_session_ends",
         "request_intents",
         "home_movies",
-        "home_movie_scan",
+        "library_scans",
         "music_albums",
         "music_tracks",
         "title_editions",

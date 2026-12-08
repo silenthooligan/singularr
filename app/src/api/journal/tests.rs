@@ -1164,3 +1164,21 @@ fn an_account_removed_with_the_integration_reads_as_that() {
     );
     assert_eq!(removed("none"), "Removed with the Seerr integration");
 }
+
+/// Nit f of the re-review of #181: the libraries the upgrade made name it in a plain word, not by
+/// its key.
+#[test]
+fn the_upgrade_reads_as_a_plain_word() {
+    let e = ev(
+        "library_created",
+        "library",
+        "lib-1",
+        "upgrade:0067",
+        json!({"kind": "music", "revision": 1}),
+    );
+    let actor = journal_event(&e, &names()).actor;
+    assert_eq!(
+        (actor.kind.as_str(), actor.id.as_str(), actor.name.as_str()),
+        ("system", "upgrade:0067", "Upgrade")
+    );
+}

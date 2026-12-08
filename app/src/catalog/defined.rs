@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, types::Json};
 use utoipa::ToSchema;
 
+/// The kinds of library the owner adds, in the order Add library offers them: movies, shows,
+/// music, home videos (personal recordings) and other videos (folders with no metadata source).
+pub const KINDS: [&str; 5] = ["movie", "show", "music", "homevideo", "video"];
+
+/// The kind of media server section a library of this kind stands for: home videos and other
+/// videos both stand for a section of personal media.
+pub fn section_kind(kind: &str) -> &str {
+    if kind == "video" { "homevideo" } else { kind }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LibraryDestination {
@@ -16,6 +26,7 @@ pub struct LibraryDestination {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryDefinition {
+    /// `movie`, `show`, `music`, `homevideo` or `video`.
     pub kind: String,
     pub choices: Choices,
     pub destinations: Vec<LibraryDestination>,

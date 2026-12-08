@@ -681,6 +681,16 @@ pub async fn start_with(
     if config.movie_folders.roots.is_empty() {
         tracing::info!("SINGULARR_MOVIE_ROOTS is empty: the movie folders are not scanned");
     }
+    // A music or home video mount that holds folders, with no library of its type: one is made,
+    // once, before the first scans.
+    match crate::catalog::folders::adopt_mounts(&deps.pool, &deps.journal, config).await {
+        Ok(made) => {
+            for id in made {
+                tracing::info!(library = %id, "a library was made for a mounted folder");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "the mounted folders could not become libraries"),
+    }
     let engines = deps.sync.as_ref().map(|s| s.deps.engines.clone());
     if let Some(engines) = &engines {
         let arrs: Vec<String> = engines.arrs.iter().map(|e| e.engine().id.clone()).collect();

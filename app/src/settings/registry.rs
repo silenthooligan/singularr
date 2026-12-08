@@ -324,92 +324,23 @@ pub static SECTIONS: &[Section] = &[
     Section {
         id: "libraries",
         label: "Libraries",
-        summary: "Media server libraries and folders",
+        summary: "Libraries and their folders",
         panels: &["libraries"],
-        groups: &[
-            Group {
-                id: "folders",
-                label: "Folders",
-                help: "",
-                fields: &[
-                    Field::new(
-                        "libraries.nativeMovieRoot",
-                        "Movie import folder",
-                        Kind::Path,
-                        "Mounted destination for native movie imports",
-                    )
-                    .env(&["SINGULARR_NATIVE_MOVIE_ROOT"])
-                    .read(|c| opt(&c.native_storage.movies))
-                    .private()
-                    .restart(),
-                    Field::new(
-                        "libraries.nativeShowRoot",
-                        "Show import folder",
-                        Kind::Path,
-                        "Mounted destination for native episode imports",
-                    )
-                    .env(&["SINGULARR_NATIVE_SHOW_ROOT"])
-                    .read(|c| opt(&c.native_storage.shows))
-                    .private()
-                    .restart(),
-                    Field::new(
-                        "libraries.nativeDownloadRoot",
-                        "Completed downloads folder",
-                        Kind::Path,
-                        "Mounted source of completed downloads for native imports",
-                    )
-                    .env(&["SINGULARR_NATIVE_DOWNLOAD_ROOT"])
-                    .read(|c| opt(&c.native_storage.downloads))
-                    .private()
-                    .restart(),
-                    Field::new(
-                        "libraries.musicRoot",
-                        "Music folder",
-                        Kind::Path,
-                        "Artist and album folders",
-                    )
-                    .by_default(Fallback::Text("/media/music"))
-                    .env(&["SINGULARR_MUSIC_ROOT"])
-                    .read(|c| json!(c.music.root))
-                    .restart(),
-                    Field::new(
-                        "libraries.homeMoviesRoot",
-                        "Home movies folder",
-                        Kind::Path,
-                        "One video file per recording",
-                    )
-                    .by_default(Fallback::Text("/media/homemovies"))
-                    .env(&["SINGULARR_HOME_MOVIES_ROOT"])
-                    .read(|c| json!(c.home_movies.root))
-                    .restart(),
-                    Field::new(
-                        "libraries.movieRoots",
-                        "Movie root folders",
-                        Kind::List,
-                        "Scanned for untracked files; empty turns the scan off",
-                    )
-                    .by_default(Fallback::List(&[]))
-                    .env(&["SINGULARR_MOVIE_ROOTS"])
-                    .read(|c| json!(c.movie_folders.roots))
-                    .restart(),
-                ],
-            },
-            Group {
-                id: "editions",
-                label: "Editions",
-                help: "",
-                fields: &[Field::new(
-                    "libraries.editionsFile",
-                    "Edition list",
-                    Kind::Path,
-                    "Falls back to the built-in list when missing",
-                )
-                .by_default(Fallback::Text("/app/rules/editions.toml"))
-                .env(&["SINGULARR_EDITIONS"])
-                .read(|c| json!(c.editions_path))
-                .restart()],
-            },
-        ],
+        groups: &[Group {
+            id: "editions",
+            label: "Editions",
+            help: "",
+            fields: &[Field::new(
+                "libraries.editionsFile",
+                "Edition list",
+                Kind::Path,
+                "Falls back to the built-in list when missing",
+            )
+            .by_default(Fallback::Text("/app/rules/editions.toml"))
+            .env(&["SINGULARR_EDITIONS"])
+            .read(|c| json!(c.editions_path))
+            .restart()],
+        }],
     },
     Section {
         id: "people",
@@ -778,7 +709,7 @@ pub static SECTIONS: &[Section] = &[
                 fields: &[
                     Field::new(
                         "jobs.musicScan",
-                        "Music folder",
+                        "Music libraries",
                         Kind::Duration { min: 600 },
                         "",
                     )
@@ -788,9 +719,9 @@ pub static SECTIONS: &[Section] = &[
                     .restart(),
                     Field::new(
                         "jobs.homeMoviesScan",
-                        "Home movies folder",
+                        "Video libraries",
                         Kind::Duration { min: 600 },
-                        "",
+                        "Home videos and other videos",
                     )
                     .by_default(Fallback::Int(21_600))
                     .env(&["SINGULARR_HOME_MOVIES_SCAN_SECS"])
@@ -798,7 +729,7 @@ pub static SECTIONS: &[Section] = &[
                     .restart(),
                     Field::new(
                         "jobs.movieScan",
-                        "Movie root folders",
+                        "Movie scan folders",
                         Kind::Duration { min: 600 },
                         "Files no manager tracks",
                     )

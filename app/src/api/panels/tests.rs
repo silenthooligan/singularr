@@ -473,7 +473,7 @@ fn a_job_is_named_for_what_it_reads() {
     let v = schedule_view(&state("folder:music", None, 21_600), "music", "");
     assert_eq!(
         (v.label.as_str(), v.integration),
-        ("Music folder scan", None)
+        ("Music library scan", None)
     );
     // The plays jobs: a media server's sessions and the histories by the name of what they read.
     let v = schedule_view(&state("plex:sessions", None, 60), "sessions", "Plex");
@@ -645,7 +645,7 @@ fn a_schedule_reads_as_its_loop_did() {
         ),
         (
             "folder:music",
-            "Music folder scan",
+            "Music library scan",
             21_600,
             None,
             Some(now),

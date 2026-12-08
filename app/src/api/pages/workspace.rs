@@ -303,13 +303,15 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
             for item in &mut items {
                 item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
             }
+            let albums = music_store::library_totals(pool).await?;
+            let recordings = crate::homemovies::store::library_totals(pool).await?;
             for record in crate::catalog::defined::active(pool).await? {
                 if let Some(source) = &record.section_library {
                     items.retain(|row| row.id != *source);
                 }
                 let d = record.definition;
                 let c = d.choices;
-                items.push(WorkspaceLibrary {
+                let mut item = WorkspaceLibrary {
                     native_search_revision: (c.mode == crate::catalog::configuration::Mode::Native)
                         .then_some(record.revision),
                     owner_defined: true,
@@ -327,8 +329,29 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                     albums: None,
                     artists: None,
                     tracks: None,
-                });
+                };
+                // What the folders of a music, home video or other video library hold.
+                match item.kind.as_str() {
+                    "music" => {
+                        let t = albums.get(&item.id).copied().unwrap_or_default();
+                        item.titles = Some(t.albums);
+                        item.albums = Some(t.albums);
+                        item.artists = Some(t.artists);
+                        item.tracks = Some(t.tracks);
+                        item.size = Some(t.size_bytes);
+                    }
+                    "homevideo" | "video" => {
+                        let (n, bytes) = recordings.get(&item.id).copied().unwrap_or((0, 0));
+                        item.titles = Some(n);
+                        item.have = Some(n);
+                        item.size = Some(bytes);
+                    }
+                    _ => {}
+                }
+                items.push(item);
             }
+            // By kind, the media server's sections of a kind first: a stable sort.
+            items.sort_by_key(|item| kind_order(&item.kind));
             items
         },
         counts: WorkspaceCounts {

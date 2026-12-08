@@ -878,11 +878,10 @@ fn app_state(pool: &PgPool, journal: Journal, out: &Outbound, mails: Arc<Mails>)
         requests: Arc::new(singularr::requests::service::Requests::new(
             &config.request_rules,
         )),
-        music: Arc::new(singularr::music::service::MusicLibrary::new(
-            &config.music.root,
-        )),
+        music: Arc::new(singularr::music::service::MusicLibrary::new("/media/music")),
         home_movies: Arc::new(singularr::homemovies::service::HomeMovies::new(
-            &config.home_movies.root,
+            "/media/homemovies",
+            "/media/videos",
         )),
         settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
         pages: Default::default(),
