@@ -1,0 +1,442 @@
+//! SQL over `native_imports` and `native_import_files`, and what the import reads of the grabs,
+//! the downloads and the libraries.
+
+use super::model::{FileRow, ImportQuery, ImportRow};
+use crate::core::model::Paging;
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
+
+const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.library_id,
+        i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season, i.episodes,
+        i.edition, i.profile, i.request_id, i.release, i.protocol, i.content_path, i.size_bytes,
+        i.save_path, i.state, i.wait_class, i.wait_reason, i.waiting_since, i.revision,
+        i.created_at, i.updated_at, i.closed_at, i.closed_why
+    FROM native_imports i";
+
+const FILE: &str = "SELECT f.import_id, f.ordinal, f.relative, f.source, f.size_bytes, f.version,
+        f.print, f.links, f.kind, f.probe, f.season, f.episodes, f.cut, f.cut_label, f.matched_by,
+        f.decision, f.destination, f.convention, f.state, f.reason
+    FROM native_import_files f";
+
+/// An import for every completed download a confirmed grab names that no import names yet, with
+/// the grab's facts and the download's save folder, in the caller's transaction. A grab for a
+/// library whose revision is not Native is left alone, and so is a download that is not the
+/// grab's own: one a manager's queue claims (its grab history alone claims nothing), one in
+/// another category. A torrent added again under the hash gets its import, which holds at its
+/// first step. The grab's act is the key: what another pass wrote first is not written again.
+/// Returns the imports written.
+pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ImportRow>(
+        "INSERT INTO native_imports AS i (grab_act_id, client, download_id, library_id,
+             library_revision, kind, tmdb_id, title_id, title, year, season, episodes, edition,
+             profile, request_id, release, protocol, content_path, size_bytes, save_path)
+         SELECT g.act_id, g.client, g.download_id, g.library_id, g.library_revision, g.kind,
+             g.tmdb_id, g.title_id, g.title, g.year, g.season, g.episodes, g.edition, g.profile,
+             g.request_id, g.release, g.protocol, d.content_path, d.size_bytes, d.save_path
+         FROM native_grabs g
+         JOIN acts a ON a.id = g.act_id AND a.state = 'confirmed'
+         JOIN downloads d ON d.client = g.client AND d.hash = g.download_id
+             AND d.absent_since IS NULL
+         JOIN defined_library_revisions r ON r.library_id = g.library_id
+             AND r.revision = g.library_revision
+         WHERE g.download_id IS NOT NULL
+           AND (d.owner IS NULL OR d.owner_source IS DISTINCT FROM 'queue')
+           AND nullif(d.category, '') IS NOT DISTINCT FROM nullif(g.category, '')
+           AND r.definition->'choices'->>'mode' = 'native'
+           AND (CASE WHEN d.protocol = 'usenet' THEN coalesce(d.status = 'completed', false)
+                ELSE d.progress >= 1 END)
+           AND NOT EXISTS (SELECT 1 FROM native_imports n WHERE n.grab_act_id = g.act_id)
+         ORDER BY g.act_id
+         ON CONFLICT (grab_act_id) DO NOTHING
+         RETURNING i.id, i.grab_act_id, i.client, i.download_id, i.library_id,
+             i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season,
+             i.episodes, i.edition, i.profile, i.request_id, i.release, i.protocol,
+             i.content_path, i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason,
+             i.waiting_since, i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+/// The open imports a pass takes: those looked at longest ago first, at most `limit`, but none
+/// before its next look.
+pub async fn take_open(pool: &PgPool, limit: i64) -> Result<Vec<ImportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(format!(
+        "{IMPORT} WHERE i.closed_at IS NULL
+           AND (i.next_look_at IS NULL OR i.next_look_at <= now())
+         ORDER BY i.looked_at NULLS FIRST, i.id LIMIT $1"
+    )))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// An import a pass steps now: the next pass takes the others first.
+pub async fn looked(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE native_imports SET looked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+/// An import whose wait is read again later: no pass looks at it for `seconds`. A Retry asked
+/// since the pass looked at it keeps its look now.
+pub async fn look_later(pool: &PgPool, id: i64, seconds: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE native_imports SET next_look_at = now() + make_interval(secs => $2::float8)
+         WHERE id = $1 AND (retried_at IS NULL OR retried_at <= looked_at)",
+    )
+    .bind(id)
+    .bind(seconds as f64)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// The owner's Retry of an import, in the caller's transaction: `false` when another was asked
+/// within `seconds`. A pass looks at it at once.
+pub async fn retried(conn: &mut PgConnection, id: i64, seconds: i64) -> Result<bool, sqlx::Error> {
+    let done: Option<i64> = sqlx::query_scalar(
+        "UPDATE native_imports SET retried_at = now(), next_look_at = NULL
+         WHERE id = $1
+           AND (retried_at IS NULL OR retried_at <= now() - make_interval(secs => $2::float8))
+         RETURNING id",
+    )
+    .bind(id)
+    .bind(seconds as f64)
+    .fetch_optional(conn)
+    .await?;
+    Ok(done.is_some())
+}
+
+/// One import.
+pub async fn one(pool: &PgPool, id: i64) -> Result<Option<ImportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(format!("{IMPORT} WHERE i.id = $1")))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// One import, its row locked until the caller's transaction ends.
+pub async fn lock(conn: &mut PgConnection, id: i64) -> Result<Option<ImportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(format!(
+        "{IMPORT} WHERE i.id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Whether the import is still at `revision`, its row locked for the caller's transaction. A row
+/// another writer holds is skipped: `false`.
+pub async fn hold(conn: &mut PgConnection, id: i64, revision: i64) -> Result<bool, sqlx::Error> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM native_imports WHERE id = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(found == Some(revision))
+}
+
+/// The files of an import, in their order.
+pub async fn files(pool: &PgPool, id: i64) -> Result<Vec<FileRow>, sqlx::Error> {
+    sqlx::query_as::<_, FileRow>(sqlx::AssertSqlSafe(format!(
+        "{FILE} WHERE f.import_id = $1 ORDER BY f.ordinal"
+    )))
+    .bind(id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The files of these imports, each with its import.
+pub async fn files_of(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, FileRow)>, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Owned {
+        import_id: i64,
+        #[sqlx(flatten)]
+        file: FileRow,
+    }
+    let rows = sqlx::query_as::<_, Owned>(sqlx::AssertSqlSafe(format!(
+        "{FILE} WHERE f.import_id = ANY($1) ORDER BY f.import_id, f.ordinal"
+    )))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|o| (o.import_id, o.file)).collect())
+}
+
+/// What one step writes of an import.
+#[derive(Debug, Clone)]
+pub struct Write<'a> {
+    pub state: &'a str,
+    /// The wait's class and reason; none clears it. A wait of the same class keeps its start.
+    pub wait: Option<(&'a str, &'a str)>,
+    /// Why it closed, with a closed state.
+    pub closed_why: Option<&'a str>,
+    pub content_path: Option<&'a str>,
+    pub size_bytes: Option<i64>,
+    pub library_revision: i64,
+    /// Seconds until a pass looks at it again; none: the next pass.
+    pub next_look: Option<i64>,
+}
+
+/// Write an import's state, its wait and its download's content, in the caller's transaction.
+pub async fn write(conn: &mut PgConnection, id: i64, w: &Write<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE native_imports SET state = $2,
+             waiting_since = CASE WHEN $3::text IS NULL THEN NULL
+                 WHEN wait_class IS NOT DISTINCT FROM $3 THEN waiting_since ELSE now() END,
+             wait_class = $3, wait_reason = $4,
+             closed_at = CASE WHEN $2 = ANY($5) THEN coalesce(closed_at, now()) END,
+             closed_why = CASE WHEN $2 = ANY($5) THEN $6 END,
+             content_path = $7, size_bytes = $8, library_revision = $9,
+             next_look_at = CASE WHEN retried_at IS NULL OR retried_at <= looked_at
+                                 THEN now() + make_interval(secs => $10::float8) END,
+             revision = revision + 1, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(w.state)
+    .bind(w.wait.map(|(class, _)| class))
+    .bind(w.wait.map(|(_, reason)| reason))
+    .bind(super::model::CLOSED.as_slice())
+    .bind(w.closed_why)
+    .bind(w.content_path)
+    .bind(w.size_bytes)
+    .bind(w.library_revision)
+    .bind(w.next_look.map(|s| s as f64))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Replace an import's files, in the caller's transaction.
+pub async fn put_files(
+    conn: &mut PgConnection,
+    id: i64,
+    files: &[FileRow],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM native_import_files WHERE import_id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    for chunk in files.chunks(500) {
+        let mut qb = QueryBuilder::<Postgres>::new(
+            "INSERT INTO native_import_files (import_id, ordinal, relative, source, size_bytes,
+                 version, print, links, kind, probe, season, episodes, cut, cut_label, matched_by,
+                 decision, destination, convention, state, reason) ",
+        );
+        qb.push_values(chunk, |mut b, f| {
+            b.push_bind(id)
+                .push_bind(f.ordinal)
+                .push_bind(&f.relative)
+                .push_bind(&f.source)
+                .push_bind(f.size_bytes)
+                .push_bind(&f.version)
+                .push_bind(&f.print)
+                .push_bind(f.links)
+                .push_bind(&f.kind)
+                .push_bind(&f.probe)
+                .push_bind(f.season)
+                .push_bind(&f.episodes)
+                .push_bind(&f.cut)
+                .push_bind(&f.cut_label)
+                .push_bind(&f.matched_by)
+                .push_bind(&f.decision)
+                .push_bind(&f.destination)
+                .push_bind(&f.convention)
+                .push_bind(&f.state)
+                .push_bind(&f.reason);
+        });
+        qb.build().execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// A download as the client last listed it, for an import that reads it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Listed {
+    pub content_path: Option<String>,
+    pub save_path: Option<String>,
+    pub size_bytes: i64,
+    pub state: String,
+    pub status: Option<String>,
+    /// The manager whose queue claims it: its grab history alone claims nothing.
+    pub owner: Option<String>,
+    /// In the category the grab sent it to.
+    pub category_kept: bool,
+    /// The instance the grab named: for a torrent, added when its first listing said. A time
+    /// that reads as none on one side only is unknown: not the same. A client that gives no time
+    /// at all ties nothing, and the import goes on.
+    pub same: bool,
+}
+
+/// The download an import names, while its client lists it.
+pub async fn listed(pool: &PgPool, row: &ImportRow) -> Result<Option<Listed>, sqlx::Error> {
+    sqlx::query_as::<_, Listed>(
+        "SELECT d.content_path, d.save_path, d.size_bytes, d.state, d.status,
+                CASE WHEN d.owner_source = 'queue' THEN d.owner END AS owner,
+                (g.act_id IS NULL
+                 OR nullif(d.category, '') IS NOT DISTINCT FROM nullif(g.category, ''))
+                    AS category_kept,
+                (g.act_id IS NULL OR g.protocol = 'usenet'
+                 OR g.download_added_at IS NOT DISTINCT FROM d.added_at) AS same
+         FROM downloads d
+         LEFT JOIN native_grabs g ON g.act_id = $3
+         WHERE d.client = $1 AND d.hash = $2 AND d.absent_since IS NULL",
+    )
+    .bind(&row.client)
+    .bind(&row.download_id)
+    .bind(row.grab_act_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether another listed download's content is at `content` or below it: the folder is not
+/// this download's alone.
+pub async fn shared(pool: &PgPool, row: &ImportRow, content: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM downloads
+           WHERE absent_since IS NULL AND NOT (client = $1 AND hash = $2)
+             AND content_path IS NOT NULL
+             AND (rtrim(content_path, '/') = $3
+                  OR starts_with(rtrim(content_path, '/'), $3 || '/')))",
+    )
+    .bind(&row.client)
+    .bind(&row.download_id)
+    .bind(content.trim_end_matches('/'))
+    .fetch_one(pool)
+    .await
+}
+
+/// The open imports that wait on something their owner can act on, and the refused and failed
+/// ones, of downloads listed and neither stuck nor without a manager: what Activity marks
+/// as needing attention. `expected`: the wait classes that need nothing of the owner.
+pub async fn attention(pool: &PgPool, expected: &[&str]) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM downloads d
+         JOIN LATERAL (SELECT n.state, n.wait_class, n.closed_at FROM native_imports n
+                       WHERE n.client = d.client AND n.download_id = d.hash
+                       ORDER BY n.id DESC LIMIT 1) i ON true
+         WHERE d.absent_since IS NULL AND NOT d.stuck AND NOT d.orphan
+           AND ((i.closed_at IS NULL AND i.wait_class IS NOT NULL
+                 AND i.wait_class <> ALL($1))
+                OR i.state IN ('refused', 'failed'))",
+    )
+    .bind(expected)
+    .fetch_one(pool)
+    .await
+}
+
+/// A library's name at a revision, and its revision now, whether it is archived and whether it
+/// is Native now.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LibraryNow {
+    pub id: String,
+    pub revision: i64,
+    pub name: Option<String>,
+    pub current: Option<i64>,
+    pub archived: Option<bool>,
+    pub native: Option<bool>,
+}
+
+/// The libraries of these imports: each at the revision named, with its revision now.
+pub async fn libraries(
+    pool: &PgPool,
+    at: &[(String, i64)],
+) -> Result<Vec<LibraryNow>, sqlx::Error> {
+    let ids: Vec<String> = at.iter().map(|(id, _)| id.clone()).collect();
+    let revisions: Vec<i64> = at.iter().map(|(_, r)| *r).collect();
+    sqlx::query_as::<_, LibraryNow>(
+        "SELECT x.id, x.revision, r.definition->'choices'->>'displayName' AS name,
+                d.revision AS current, d.archived,
+                (d.definition->'choices'->>'mode' = 'native') AS native
+         FROM unnest($1::text[], $2::bigint[]) AS x(id, revision)
+         LEFT JOIN defined_library_revisions r ON r.library_id = x.id AND r.revision = x.revision
+         LEFT JOIN defined_libraries d ON d.id = x.id",
+    )
+    .bind(&ids)
+    .bind(&revisions)
+    .fetch_all(pool)
+    .await
+}
+
+/// The newest import of each of these downloads, by client and download id.
+pub async fn of_downloads(
+    pool: &PgPool,
+    pairs: &[(String, String)],
+) -> Result<Vec<ImportRow>, sqlx::Error> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clients: Vec<String> = pairs.iter().map(|(c, _)| c.clone()).collect();
+    let ids: Vec<String> = pairs.iter().map(|(_, d)| d.clone()).collect();
+    sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(format!(
+        "{IMPORT} JOIN (SELECT DISTINCT ON (n.client, n.download_id) n.id
+                FROM native_imports n
+                JOIN unnest($1::text[], $2::text[]) AS p(client, download_id)
+                  ON p.client = n.client AND p.download_id = n.download_id
+                ORDER BY n.client, n.download_id, n.id DESC) newest ON newest.id = i.id"
+    )))
+    .bind(&clients)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// The imports the filters name, newest first, and how many in all.
+pub async fn list(
+    pool: &PgPool,
+    q: &ImportQuery,
+    paging: Paging,
+) -> Result<(Vec<ImportRow>, i64), sqlx::Error> {
+    fn filters(qb: &mut QueryBuilder<Postgres>, q: &ImportQuery) {
+        qb.push(" WHERE true");
+        if let Some(state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND i.state = ").push_bind(state.to_string());
+        }
+        match q.open {
+            Some(true) => {
+                qb.push(" AND i.closed_at IS NULL");
+            }
+            Some(false) => {
+                qb.push(" AND i.closed_at IS NOT NULL");
+            }
+            None => {}
+        }
+        if let Some(library) = q
+            .library
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            qb.push(" AND i.library_id = ")
+                .push_bind(library.to_string());
+        }
+    }
+    let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM native_imports i");
+    filters(&mut count, q);
+    let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
+    let mut qb = QueryBuilder::<Postgres>::new(IMPORT);
+    filters(&mut qb, q);
+    qb.push(" ORDER BY i.id DESC LIMIT ")
+        .push_bind(paging.limit())
+        .push(" OFFSET ")
+        .push_bind(paging.offset());
+    let rows = qb.build_query_as::<ImportRow>().fetch_all(pool).await?;
+    Ok((rows, total))
+}
+
+/// The tags of a title in its managers, for the protections that key on them.
+pub async fn title_tags(pool: &PgPool, title_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    let mut tags: Vec<String> = Vec::new();
+    for engine in crate::catalog::store::title_engines(pool, title_id).await? {
+        for tag in engine.tags {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                tags.push(tag);
+            }
+        }
+    }
+    Ok(tags)
+}

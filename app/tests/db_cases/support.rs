@@ -207,6 +207,7 @@ pub(super) fn listed(
         added_at: None,
         completed_at: None,
         save_path: None,
+        content_path: None,
         speed: None,
         upload_speed: None,
         eta: None,
@@ -304,6 +305,16 @@ pub(super) async fn start_jobs_with(
                     policy: st.policy.clone(),
                     flows: st.config.flows_path.clone(),
                 }),
+            imports: sync.as_ref().map(|_| {
+                singularr::import::ImportDeps::of(
+                    &st.config,
+                    st.pool.clone(),
+                    st.journal.clone(),
+                    st.policy.clone(),
+                    Arc::new(singularr_core::EditionList::shipped().clone()),
+                    st.metadata.clone(),
+                )
+            }),
             sync,
             intents: request_rules(),
         },
@@ -1459,6 +1470,7 @@ pub(super) async fn refused_in_queue(t: &TestDb, journal: &Journal, recorded: &R
         added_at: None,
         completed_at: None,
         save_path: Some("/downloads".to_string()),
+        content_path: None,
         speed: None,
         upload_speed: None,
         eta: None,

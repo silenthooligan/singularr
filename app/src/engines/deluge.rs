@@ -214,6 +214,7 @@ fn download(key: String, t: RawTorrent) -> ClientDownload {
             .or(t.save_path)
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty()),
+        content_path: None,
         speed: count(whole(t.download_payload_rate)),
         upload_speed: count(whole(t.upload_payload_rate)),
         // Deluge writes 0 for a time left it cannot tell.

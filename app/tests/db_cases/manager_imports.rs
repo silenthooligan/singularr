@@ -466,6 +466,7 @@ async fn a_season_pack_s_queue_entries_answer_for_one_download() {
         added_at: None,
         completed_at: None,
         save_path: Some("/downloads".to_string()),
+        content_path: None,
         speed: None,
         upload_speed: None,
         eta: None,

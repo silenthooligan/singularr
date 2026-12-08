@@ -18,6 +18,8 @@ use crate::core::config::ArrKind;
 use crate::core::error::AppResult;
 use crate::core::model::Event;
 use crate::core::store as core_store;
+use crate::import::model::ImportRow;
+use crate::import::store as import_store;
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
 use crate::requests::store as requests_store;
@@ -105,6 +107,30 @@ fn timeline(events: &[&Event], client: &str, owned: bool, usenet: bool) -> Vec<T
                 "download_orphaned" => ("unassigned", reason.unwrap_or_default()),
                 // The owner had the manager import it as it is.
                 "download_import_forced" => ("importing", "Import anyway".to_string()),
+                // Its Native import: each step with its words, its waits, how it closed.
+                "import_moved" => {
+                    let detail = text(e, "detail");
+                    match text(e, "to").as_str() {
+                        "examined" => ("examined", detail),
+                        "decided" => ("decided", detail),
+                        "named" => ("named", detail),
+                        "found" => ("importing", detail),
+                        _ => return None,
+                    }
+                }
+                // A wait that needs nothing of the owner reads as Waiting; any other needs
+                // attention.
+                "import_waiting" if crate::import::expected(&text(e, "class")) => {
+                    ("waiting", text(e, "reason"))
+                }
+                "import_waiting" | "import_unmatched" => ("attention", text(e, "reason")),
+                "import_refused" => ("refused", text(e, "reason")),
+                "import_failed" => ("failed", text(e, "reason")),
+                "import_closed" if text(e, "to") == "cancelled" => {
+                    ("canceled", "Import canceled".to_string())
+                }
+                "import_closed" if text(e, "to") == "not_needed" => ("declined", text(e, "reason")),
+                "import_closed" => ("completed", text(e, "reason")),
                 _ => return None,
             };
             Some(TimelineStep {
@@ -114,6 +140,51 @@ fn timeline(events: &[&Event], client: &str, owned: bool, usenet: bool) -> Vec<T
             })
         })
         .collect()
+}
+
+/// A text field of an event's body, empty when it has none.
+fn text(e: &Event, key: &str) -> String {
+    e.body
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The stage of a download whose Native import stands so: importing while it is open, refused
+/// or failed as it closed; else the download's own.
+fn import_stage(import: &ImportRow) -> Option<&'static str> {
+    match import.state.as_str() {
+        _ if import.open() => Some("importing"),
+        "refused" => Some("refused"),
+        "failed" => Some("failed"),
+        _ => None,
+    }
+}
+
+/// What needs the owner of a download's Native import: what it waits for when the owner can act
+/// on it, or why it was refused or failed. The stop of this part and the waits that clear on
+/// their own or wait for a later part need nothing.
+fn import_attention(import: &ImportRow) -> Option<QueueAttention> {
+    let (reason, since) = if import.open() {
+        if import
+            .wait_class
+            .as_deref()
+            .is_some_and(crate::import::expected)
+        {
+            return None;
+        }
+        (import.wait_reason.clone()?, import.waiting_since)
+    } else if matches!(import.state.as_str(), "refused" | "failed") {
+        (import.closed_why.clone()?, import.closed_at)
+    } else {
+        return None;
+    };
+    Some(QueueAttention {
+        reason,
+        since,
+        message: None,
+    })
 }
 
 /// The last time one of these events happened.
@@ -287,6 +358,7 @@ async fn grab_rows(
                     Vec::new()
                 },
                 request: g.request_id.map(|id| format!("r-{id}")),
+                import: None,
             },
         });
     }
@@ -344,6 +416,18 @@ async fn queue_rows(
         grabbed.entry(key).or_insert(g);
     }
     let grab_of = |d: &Download| grabbed.get(&(d.client.clone(), d.hash.clone()));
+    // The Native import of each, and with `full` what it holds: its files and what it waits for.
+    let import_rows = import_store::of_downloads(pool, &pairs).await?;
+    let import_views = if full {
+        crate::import::views(pool, &import_rows).await?
+    } else {
+        Vec::new()
+    };
+    let imports: HashMap<(String, String), &ImportRow> = import_rows
+        .iter()
+        .map(|i| ((i.client.clone(), i.download_id.clone()), i))
+        .collect();
+    let import_of = |d: &Download| imports.get(&(d.client.clone(), d.hash.clone())).copied();
     let title_ids: Vec<i64> = downloads
         .iter()
         .filter_map(|d| d.title_id.or_else(|| grab_of(d).and_then(|g| g.title_id)))
@@ -460,7 +544,7 @@ async fn queue_rows(
                 message: None,
             })
         } else {
-            None
+            import_of(d).and_then(import_attention)
         };
         let facts = HeldFacts::from_release(p);
         let season = p.season.map(i32::from);
@@ -543,14 +627,18 @@ async fn queue_rows(
                     .or_else(|| grab.map(|g| g.indexer.clone())),
                 client: Some(client.clone()),
                 manager: integration_name(state, d.owner.as_deref()),
-                stage: labels::queue_stage(
-                    d.orphan,
-                    d.progress,
-                    d.queue_state.is_some(),
-                    d.usenet(),
-                    d.status.as_deref(),
-                )
-                .to_string(),
+                stage: import_of(d)
+                    .and_then(import_stage)
+                    .unwrap_or_else(|| {
+                        labels::queue_stage(
+                            d.orphan,
+                            d.progress,
+                            d.queue_state.is_some(),
+                            d.usenet(),
+                            d.status.as_deref(),
+                        )
+                    })
+                    .to_string(),
                 attention,
                 refusal,
                 progress,
@@ -569,6 +657,9 @@ async fn queue_rows(
                 trace,
                 timeline: steps,
                 request,
+                import: import_of(d)
+                    .and_then(|i| import_views.iter().find(|v| v.id == i.id))
+                    .cloned(),
             },
         });
     }

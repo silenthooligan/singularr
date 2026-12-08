@@ -12,7 +12,7 @@ pub use singularr_platform::model::{
 };
 
 /// The kinds of event the journal holds, for filters and for stream listeners.
-pub const EVENT_KINDS: [&str; 26] = [
+pub const EVENT_KINDS: [&str; 33] = [
     "title_added",
     "title_removed",
     "copy_added",
@@ -25,6 +25,13 @@ pub const EVENT_KINDS: [&str; 26] = [
     "download_stuck",
     "download_orphaned",
     "download_removed",
+    "import_started",
+    "import_moved",
+    "import_waiting",
+    "import_unmatched",
+    "import_refused",
+    "import_failed",
+    "import_closed",
     "engine_down",
     "engine_up",
     "policy_loaded",

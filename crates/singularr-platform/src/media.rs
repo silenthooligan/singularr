@@ -91,6 +91,14 @@ pub enum MediaError {
     Relative(String),
     #[error("{0} climbs out of its folder (..)")]
     Upward(String),
+    /// A file of another's making in a container off [`VIDEO_FORMATS`]: its first name, when
+    /// ffprobe said which.
+    #[error("the container {} is not one of a video file's", container_label(.0))]
+    Container(Option<String>),
+}
+
+fn container_label(name: &Option<String>) -> &str {
+    name.as_deref().unwrap_or("read")
 }
 
 /// Runs `program` with `args`: no shell, stdin closed, an empty environment, `dir` as the
@@ -299,6 +307,9 @@ pub struct Stream {
     pub height: Option<u32>,
     #[serde(default)]
     pub pix_fmt: Option<String>,
+    /// The picture's transfer: `smpte2084` (PQ, HDR10), `arib-std-b67` (HLG), `bt709`.
+    #[serde(default)]
+    pub color_transfer: Option<String>,
     #[serde(default)]
     pub sample_rate: Option<String>,
     #[serde(default)]
@@ -517,24 +528,107 @@ pub async fn probe_open(file: std::fs::File) -> Result<Probe, MediaError> {
     .await
 }
 
+/// The containers a video file of another's making is read as: no playlist (HLS, concat) that
+/// would name other files, no image sequence.
+pub const VIDEO_FORMATS: &str = "matroska,mov,avi,mpegts,mpeg,mpegvideo,asf,flv,ogg";
+/// The largest block ffprobe allocates at once for such a file: 256 MiB.
+const UNTRUSTED_ALLOC: &str = "268435456";
+
+/// The options of a probe of a file of another's making (a download): its container one of
+/// [`VIDEO_FORMATS`], no single allocation past 256 MiB.
+pub fn untrusted_args() -> Vec<OsString> {
+    words(&[
+        "-max_alloc",
+        UNTRUSTED_ALLOC,
+        "-format_whitelist",
+        VIDEO_FORMATS,
+    ])
+}
+
+/// [`probe_open`] for a file of another's making, with [`untrusted_args`]. A container off the
+/// list is [`MediaError::Container`]: a second read, which stops where the first did, names it.
+#[cfg(target_os = "linux")]
+pub async fn probe_untrusted(file: std::fs::File) -> Result<Probe, MediaError> {
+    let again = file.try_clone();
+    let probed = probe_input_with(
+        Path::new(FFPROBE),
+        Path::new("/proc/self/fd/0"),
+        Limits::default(),
+        Stdio::from(file),
+        untrusted_args(),
+        "error",
+    )
+    .await;
+    match (probed, again) {
+        (Err(MediaError::Container(None)), Ok(again)) => {
+            let named = probe_input_with(
+                Path::new(FFPROBE),
+                Path::new("/proc/self/fd/0"),
+                Limits::default(),
+                Stdio::from(again),
+                untrusted_args(),
+                "debug",
+            )
+            .await;
+            Err(MediaError::Container(match named {
+                Err(MediaError::Container(name)) => name,
+                _ => None,
+            }))
+        }
+        (probed, _) => probed,
+    }
+}
+
+/// The container ffprobe detected, from what it says at the level `debug`: "Format
+/// matroska,webm probed with size=2048 and score=100" names `matroska`.
+fn container_named(said: &str) -> Option<String> {
+    said.lines().find_map(|line| {
+        let (_, rest) = line.split_once("Format ")?;
+        let (names, _) = rest
+            .split_once(" probed with ")
+            .or_else(|| rest.split_once(" detected only with low score"))?;
+        let name = names.split(',').next()?.trim();
+        (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .then(|| name.to_string())
+    })
+}
+
 async fn probe_input(
     ffprobe: &Path,
     path: &Path,
     limits: Limits,
     stdin: Stdio,
 ) -> Result<Probe, MediaError> {
+    probe_input_with(ffprobe, path, limits, stdin, Vec::new(), "error").await
+}
+
+/// A probe at the log `level`: `error`, or `debug` to read which container ffprobe detected.
+async fn probe_input_with(
+    ffprobe: &Path,
+    path: &Path,
+    limits: Limits,
+    stdin: Stdio,
+    options: Vec<OsString>,
+    level: &str,
+) -> Result<Probe, MediaError> {
     let mut args = words(&[
         "-hide_banner",
         "-v",
-        "error",
+        level,
         "-print_format",
         "json",
         "-show_format",
         "-show_streams",
     ]);
+    args.extend(options);
     args.extend(input_args(path)?);
     let out = run_with_stdin(ffprobe, &args, None, limits, stdin).await?;
     if out.code != Some(0) {
+        // FFmpeg's words when the container it detected is off `-format_whitelist`.
+        let said = String::from_utf8_lossy(&out.stderr);
+        if said.contains("Format not on whitelist") {
+            return Err(MediaError::Container(container_named(&said)));
+        }
         return Err(MediaError::Failed {
             program: ffprobe.display().to_string(),
             status: status_text(out.code),
@@ -593,6 +687,27 @@ mod tests {
         assert_eq!(
             input_args(Path::new("/media/a.mkv")).unwrap(),
             words(&["-protocol_whitelist", "file", "-i", "file:/media/a.mkv"])
+        );
+        // A download's file: its container one of a video file's, no playlist.
+        let untrusted = untrusted_args();
+        assert!(untrusted.windows(2).any(|w| w[0] == "-format_whitelist"
+            && w[1] == VIDEO_FORMATS
+            && !VIDEO_FORMATS.contains("hls")
+            && !VIDEO_FORMATS.contains("concat")));
+        assert!(untrusted.windows(2).any(|w| w[0] == "-max_alloc"));
+        // The container ffprobe detected, in its words at the level debug.
+        let said = "[AVFormatContext @ 0x1] Opening 'file:/proc/self/fd/0' for reading\n\
+            [in#0 @ 0x2] Format concat probed with size=2048 and score=100\n\
+            [in#0 @ 0x2] Format not on whitelist 'matroska,mov'\n";
+        assert_eq!(container_named(said).as_deref(), Some("concat"));
+        let low = "Format mp3 detected only with low score of 25, misdetection possible!";
+        assert_eq!(container_named(low).as_deref(), Some("mp3"));
+        let many = "Format mov,mp4,m4a,3gp,3g2,mj2 probed with size=2048 and score=100";
+        assert_eq!(container_named(many).as_deref(), Some("mov"));
+        assert_eq!(container_named("Format not on whitelist 'matroska'"), None);
+        assert_eq!(
+            MediaError::Container(Some("concat".into())).to_string(),
+            "the container concat is not one of a video file's"
         );
         let e = run(
             Path::new("/no/such/ffmpeg"),

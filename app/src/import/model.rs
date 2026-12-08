@@ -1,0 +1,463 @@
+//! Imports as stored and as the API shows them.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+
+/// The states an import closes in.
+pub const CLOSED: [&str; 5] = ["imported", "not_needed", "refused", "failed", "cancelled"];
+
+/// One import as stored.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ImportRow {
+    pub id: i64,
+    pub grab_act_id: Option<i64>,
+    pub client: String,
+    pub download_id: String,
+    pub library_id: String,
+    pub library_revision: i64,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title_id: Option<i64>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub edition: Option<String>,
+    pub profile: String,
+    pub request_id: Option<i64>,
+    pub release: String,
+    pub protocol: String,
+    pub content_path: Option<String>,
+    pub size_bytes: Option<i64>,
+    /// The download's save folder as listed when the import was made.
+    pub save_path: Option<String>,
+    pub state: String,
+    pub wait_class: Option<String>,
+    pub wait_reason: Option<String>,
+    pub waiting_since: Option<DateTime<Utc>>,
+    pub revision: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_why: Option<String>,
+}
+
+impl ImportRow {
+    /// Not closed.
+    pub fn open(&self) -> bool {
+        !CLOSED.contains(&self.state.as_str())
+    }
+
+    /// A show's import.
+    pub fn show(&self) -> bool {
+        self.kind == "show"
+    }
+}
+
+/// One file of an import as stored.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct FileRow {
+    pub ordinal: i32,
+    pub relative: String,
+    pub source: String,
+    pub size_bytes: Option<i64>,
+    pub version: Option<String>,
+    pub print: Option<String>,
+    /// How many names the file had when read: no part of its version.
+    pub links: Option<i32>,
+    pub kind: String,
+    pub probe: Option<Value>,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub cut: Option<String>,
+    pub cut_label: Option<String>,
+    pub matched_by: Option<String>,
+    pub decision: Option<Value>,
+    pub destination: Option<String>,
+    pub convention: Option<Value>,
+    pub state: String,
+    pub reason: Option<String>,
+}
+
+impl FileRow {
+    /// A file of the download as listed, before anything is read of it.
+    pub fn listed(ordinal: i32, relative: &str, source: &str, kind: &str, size: i64) -> FileRow {
+        FileRow {
+            ordinal,
+            relative: relative.to_string(),
+            source: source.to_string(),
+            size_bytes: Some(size),
+            version: None,
+            print: None,
+            links: None,
+            kind: kind.to_string(),
+            probe: None,
+            season: None,
+            episodes: Vec::new(),
+            cut: None,
+            cut_label: None,
+            matched_by: None,
+            decision: None,
+            destination: None,
+            convention: None,
+            state: "listed".to_string(),
+            reason: None,
+        }
+    }
+
+    /// The file's name: the last part of its path.
+    pub fn name(&self) -> &str {
+        self.relative.rsplit('/').next().unwrap_or(&self.relative)
+    }
+
+    /// What its probe read.
+    pub fn probed(&self) -> Option<Probed> {
+        self.probe
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+    }
+
+    /// Its decision.
+    pub fn decided(&self) -> Option<Decided> {
+        self.decision
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+    }
+
+    /// Where its name came from.
+    pub fn named(&self) -> Option<Named> {
+        self.convention
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+    }
+
+    /// A file to import: a video the steps carry on, whatever step it stands at.
+    pub fn to_import(&self) -> bool {
+        self.kind == "video" && !matches!(self.state.as_str(), "skipped" | "refused")
+    }
+
+    /// Set aside as no file to import, with why.
+    pub fn skip(&mut self, why: &str) {
+        self.state = "skipped".to_string();
+        self.reason = Some(why.to_string());
+    }
+
+    /// Refused, with why: never placed.
+    pub fn refuse(&mut self, why: &str) {
+        self.state = "refused".to_string();
+        self.reason = Some(why.to_string());
+    }
+}
+
+/// What a probe of a video read, in the words the managers use for a file's media.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Probed {
+    /// The running time in seconds: the container's, else the picture's.
+    pub seconds: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `HEVC`, `AVC`, `AV1`.
+    pub video_codec: Option<String>,
+    /// `DV HDR10`, `HDR10`, `HLG`; empty for SDR.
+    pub dynamic_range: Option<String>,
+    /// `EAC3 Atmos`, `TrueHD Atmos`, `DTS-HD MA`, `AAC`.
+    pub audio_codec: Option<String>,
+    /// `5.1`.
+    pub audio_channels: Option<f64>,
+    /// The audio tracks' languages as the file tags them: `eng`.
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+/// A part of a decision's score.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScorePart {
+    pub label: String,
+    pub points: i32,
+    /// False: the rule read a fact nobody stated, and its points do not count.
+    pub counted: bool,
+}
+
+/// A reason of a decision, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasonWords {
+    pub code: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The current file a replacement names, as the decision read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Replaced {
+    pub path: String,
+    pub size: i64,
+    pub version: String,
+    pub print: String,
+}
+
+/// The decision on one file of an import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Decided {
+    /// `no_file`, `edition_not_held`, `better_quality`, `better_score`, `held_outside`,
+    /// `not_better`, `cutoff_met`, `lower_quality`, `protected`, or a refusal's code.
+    pub outcome: String,
+    /// The outcome in words: `No file held`, `Not an upgrade`.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Taken by the profile over the current file.
+    pub accepted: bool,
+    pub score: Option<i32>,
+    pub quality: Option<String>,
+    /// The quality profile, by its id.
+    pub lane: Option<String>,
+    /// The name the decision read: the file's, or the release's where the file's names no
+    /// quality.
+    pub name: String,
+    #[serde(default)]
+    pub parts: Vec<ScorePart>,
+    #[serde(default)]
+    pub reasons: Vec<ReasonWords>,
+    /// The policy's hash and the fingerprint of the files the library held.
+    pub policy: String,
+    pub held: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<Replaced>,
+}
+
+/// Where a file would go and what its name was rendered from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Named {
+    /// The destination's root, and the folders below it: the title's folder, a season's.
+    pub root: String,
+    pub folders: Vec<String>,
+    pub file: String,
+    /// The title's folder was there already.
+    pub held_folder: bool,
+    /// The convention: its kind (`movieFile`), template and revision.
+    pub kind: String,
+    pub template: String,
+    pub rev: u32,
+    /// The facts the name was rendered from.
+    pub facts: Value,
+}
+
+/// The library an import is for, as it stands.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportLibrary {
+    pub id: String,
+    pub name: String,
+    /// The revision the import goes by: the grab's, or the current one the owner chose.
+    pub revision: i64,
+    /// The library's revision now.
+    pub current: Option<i64>,
+    pub archived: bool,
+    /// The library is Native now.
+    pub native: bool,
+}
+
+/// One file of an import as the API shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFileView {
+    pub ordinal: i32,
+    /// The file's name, in full.
+    pub name: String,
+    /// Below the download's content.
+    pub relative: String,
+    /// The path as the workspace sees it.
+    pub source: String,
+    pub size: Option<i64>,
+    /// `video`, `sample`, `extra`, `subtitle`, `archive`, `disc`, `executable`, `incomplete`,
+    /// `other`, `link`, `special`.
+    pub kind: String,
+    /// `listed`, `examined`, `matched`, `unmatched`, `decided`, `named`, `skipped`,
+    /// `not_needed`, `refused`.
+    pub state: String,
+    pub reason: Option<String>,
+    /// Its reason to wait needs nothing of the owner: an upgrade held, a protected file.
+    pub expected: bool,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    /// The cut, in words.
+    pub edition: Option<String>,
+    /// `id`, `name` or `release`: what identified the title.
+    pub matched_by: Option<String>,
+    pub decision: Option<Decided>,
+    /// The name the file would have in the library, in full.
+    pub target: Option<String>,
+    /// Where it would go, in full.
+    pub destination: Option<String>,
+    pub probe: Option<Probed>,
+}
+
+/// One import as the API shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportView {
+    pub id: i64,
+    /// `found`, `examined`, `unmatched`, `matched`, `decided`, `named`; closed: `imported`,
+    /// `not_needed`, `refused`, `failed`, `cancelled`.
+    pub state: String,
+    /// The state in words: `Importing`, `Waiting`, `Declined` (the library holds as good),
+    /// `Refused`, `Failed`, `Canceled`, `Imported`.
+    pub status: String,
+    /// Why it waits, or why it closed.
+    pub reason: Option<String>,
+    /// What it waits for, as a stable code: `no_placement_worker`, `library_archived`.
+    pub wait: Option<String>,
+    /// It waits for nothing the owner can do (the stop of this part, a download its client
+    /// finishes, an upgrade held): Activity reads it as Waiting, not as needing attention.
+    pub expected: bool,
+    pub since: Option<DateTime<Utc>>,
+    /// `movie` or `show`.
+    pub kind: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub tmdb_id: i64,
+    pub title_id: Option<i64>,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    /// The cut the grab asked for.
+    pub edition: Option<String>,
+    pub profile: String,
+    pub library: ImportLibrary,
+    /// The download client, by integration id, and the download's id there.
+    pub client: String,
+    pub download_id: String,
+    pub release: String,
+    pub content_path: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub files: Vec<ImportFileView>,
+    /// What the owner can do now: `retry`, `cancel`, `use-current`.
+    pub actions: Vec<String>,
+}
+
+/// The state of an import in words.
+pub fn status(row: &ImportRow) -> &'static str {
+    match row.state.as_str() {
+        "imported" => "Imported",
+        "not_needed" => "Declined",
+        "refused" => "Refused",
+        "failed" => "Failed",
+        "cancelled" => "Canceled",
+        "unmatched" => "Waiting",
+        _ if row.wait_reason.is_some() => "Waiting",
+        _ => "Importing",
+    }
+}
+
+/// What the owner can do with an import now. Use current settings is offered while the library,
+/// changed since, is Native and not archived.
+pub fn actions(row: &ImportRow, library: &ImportLibrary) -> Vec<String> {
+    let mut out = Vec::new();
+    if row.state != "imported" {
+        out.push("retry".to_string());
+    }
+    if row.open() {
+        out.push("cancel".to_string());
+        if !library.archived
+            && library.native
+            && library.current.is_some_and(|c| c != row.library_revision)
+        {
+            out.push("use-current".to_string());
+        }
+    }
+    out
+}
+
+impl ImportFileView {
+    pub fn of(f: &FileRow) -> ImportFileView {
+        let named = f.named();
+        ImportFileView {
+            ordinal: f.ordinal,
+            name: f.name().to_string(),
+            relative: f.relative.clone(),
+            source: f.source.clone(),
+            size: f.size_bytes,
+            kind: f.kind.clone(),
+            state: f.state.clone(),
+            reason: f.reason.clone(),
+            expected: f
+                .reason
+                .as_deref()
+                .is_some_and(|r| f.state == "decided" && super::expected(super::class_of(r))),
+            season: f.season,
+            episodes: f.episodes.clone(),
+            edition: f.cut_label.clone(),
+            matched_by: f.matched_by.clone(),
+            decision: f.decided(),
+            target: named.map(|n| n.file),
+            destination: f.destination.clone(),
+            probe: f.probed(),
+        }
+    }
+}
+
+impl ImportView {
+    pub fn of(row: &ImportRow, files: &[FileRow], library: ImportLibrary) -> ImportView {
+        let closed = !row.open();
+        ImportView {
+            id: row.id,
+            state: row.state.clone(),
+            status: status(row).to_string(),
+            reason: if closed {
+                row.closed_why.clone()
+            } else {
+                row.wait_reason.clone()
+            },
+            wait: row.wait_class.clone().filter(|_| !closed),
+            expected: !closed && row.wait_class.as_deref().is_some_and(super::expected),
+            since: if closed {
+                row.closed_at
+            } else {
+                row.waiting_since
+            },
+            kind: row.kind.clone(),
+            title: row.title.clone(),
+            year: row.year,
+            tmdb_id: row.tmdb_id,
+            title_id: row.title_id,
+            season: row.season,
+            episodes: row.episodes.clone(),
+            edition: row.edition.clone(),
+            profile: row.profile.clone(),
+            actions: actions(row, &library),
+            library,
+            client: row.client.clone(),
+            download_id: row.download_id.clone(),
+            release: row.release.clone(),
+            content_path: row.content_path.clone(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            closed_at: row.closed_at,
+            files: files.iter().map(ImportFileView::of).collect(),
+        }
+    }
+}
+
+/// The filters of `GET /api/v1/imports`.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ImportQuery {
+    /// One state: `found`, `named`, `refused`, ...
+    pub state: Option<String>,
+    /// `true`: open imports alone; `false`: closed ones alone.
+    pub open: Option<bool>,
+    /// A library, by its id.
+    pub library: Option<String>,
+    pub page: Option<u32>,
+    pub per_page: Option<u32>,
+}

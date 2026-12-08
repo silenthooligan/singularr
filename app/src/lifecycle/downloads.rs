@@ -266,8 +266,10 @@ fn same(a: &Download, b: &Download) -> bool {
         && a.state == b.state
         && a.progress == b.progress
         && a.size_bytes == b.size_bytes
+        && a.added_at == b.added_at
         && a.completed_at == b.completed_at
         && a.save_path == b.save_path
+        && a.content_path == b.content_path
         && a.owner == b.owner
         && a.owner_source == b.owner_source
         && a.title_id == b.title_id
@@ -425,6 +427,7 @@ pub async fn reconcile(
             completed_at: t.completed_at,
             seeding_seconds: t.seeding_seconds,
             save_path: t.save_path.clone(),
+            content_path: t.content_path.clone(),
             owner: j.owner,
             owner_source: j.owner_source.map(str::to_string),
             title_id,
@@ -651,6 +654,7 @@ mod tests {
             completed_at: None,
             seeding_seconds: 0,
             save_path: None,
+            content_path: None,
             owner: Some("radarr".to_string()),
             owner_source: Some("queue".to_string()),
             title_id: None,
@@ -779,6 +783,10 @@ mod tests {
         assert!(same(&a, &b));
         b.progress = 0.6;
         assert!(!same(&a, &b));
+        // Removed and added again under its hash between two passes: another instance.
+        let mut again = a.clone();
+        again.added_at = Some(Utc::now() + chrono::TimeDelta::hours(1));
+        assert!(!same(&a, &again));
         // A row stored before the product's status was kept is written once, to add it.
         let mut older = a.clone();
         older.status = None;

@@ -38,7 +38,7 @@ const SELECT: &str =
         d.completed_at, d.seeding_seconds, d.save_path, d.owner, d.owner_source, d.title_id,
         t.title, d.queue_status, d.queue_state, d.queue_health, d.queue_messages, d.stuck,
         d.stuck_reason, d.orphan, d.orphan_reason, d.first_seen_at, d.updated_at,
-        d.speed_bytes, d.eta_seconds, d.seeds, d.peers, d.indexer
+        d.speed_bytes, d.eta_seconds, d.seeds, d.peers, d.indexer, d.content_path
      FROM downloads d LEFT JOIN titles t ON t.id = d.title_id";
 
 /// Every stored download, of every client.
@@ -304,11 +304,11 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
                                 title_id, queue_status, queue_state, queue_health, queue_messages,
                                 stuck, stuck_reason, orphan, orphan_reason, speed_bytes,
                                 eta_seconds, seeds, peers, indexer, client, protocol, item_id,
-                                status, first_seen_at)
+                                status, first_seen_at, content_path)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
          ON CONFLICT (client, hash) DO UPDATE SET
-             absent_since = NULL,
+             absent_since = NULL, content_path = EXCLUDED.content_path,
              protocol = EXCLUDED.protocol, item_id = EXCLUDED.item_id, status = EXCLUDED.status,
              speed_bytes = EXCLUDED.speed_bytes, eta_seconds = EXCLUDED.eta_seconds,
              seeds = EXCLUDED.seeds, peers = EXCLUDED.peers, indexer = EXCLUDED.indexer,
@@ -354,6 +354,7 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
     .bind(&d.item_id)
     .bind(&d.status)
     .bind(d.first_seen_at)
+    .bind(&d.content_path)
     .execute(conn)
     .await
     .map(|_| ())

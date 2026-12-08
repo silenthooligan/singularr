@@ -69,6 +69,9 @@ pub struct Summary {
     pub requests_pending: i64,
     pub downloads_stuck: i64,
     pub downloads_orphans: i64,
+    /// Downloads whose Native import waits on something the owner can act on, was refused or
+    /// failed.
+    pub imports_attention: i64,
     /// Downloads in progress.
     pub downloads_active: i64,
     /// Tapes never annotated.

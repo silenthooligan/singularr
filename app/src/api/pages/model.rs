@@ -343,6 +343,10 @@ pub struct QueueRow {
     /// `r-<id>`: an open request for the title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
+    /// The Native import of the download: its state, what it waits for, its files and what the
+    /// owner can do with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import: Option<crate::import::model::ImportView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]

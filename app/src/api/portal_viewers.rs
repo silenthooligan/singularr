@@ -73,7 +73,7 @@ fn label(id: i64, name: Option<&str>) -> AppResult<String> {
 
 /// The owner site can be served directly over HTTP or through its configured public address.
 /// Browser fetch metadata also identifies a same-origin request behind a TLS-terminating proxy.
-fn same_site_write(headers: &HeaderMap, owner_url: Option<&str>) -> bool {
+pub(super) fn same_site_write(headers: &HeaderMap, owner_url: Option<&str>) -> bool {
     let fetch_site = headers.get("sec-fetch-site");
     if fetch_site.is_some_and(|v| v != "same-origin") {
         return false;

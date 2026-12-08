@@ -264,6 +264,13 @@ pub const KINDS: &[(&str, &str)] = &[
     ("download_removed", "download.removed"),
     ("download_import_forced", "download.forced"),
     ("download_queue_removed", "download.dropped"),
+    ("import_started", "import.started"),
+    ("import_moved", "import.moved"),
+    ("import_waiting", "import.waiting"),
+    ("import_unmatched", "import.unmatched"),
+    ("import_refused", "import.refused"),
+    ("import_failed", "import.failed"),
+    ("import_closed", "import.closed"),
     ("search_sent", "release.searched"),
     ("release_grabbed", "release.grabbed"),
     ("search_decided", "release.decided"),
@@ -403,6 +410,7 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
             "policy" => system("policy", "Policy"),
             "config" => system("config", "Configuration"),
             "guides" => system("guides", "Guide catalog"),
+            "imports" => system("imports", "Native import"),
             other => system(other, &humanize(other)),
         },
     }
@@ -723,6 +731,28 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "download_stuck" => labeled("Stuck", text(b, "reason").map(str::to_string)),
         "download_orphaned" => labeled("Unassigned", text(b, "reason").map(str::to_string)),
         "download_removed" => "Removed from download client".to_string(),
+        // A Native import of the download: its steps, its waits and how it closed.
+        "import_started" => format!(
+            "Import started for {}",
+            text(b, "title").unwrap_or("a title")
+        ),
+        "import_moved" => {
+            let step = match text(b, "to") {
+                Some("found") => "Examined again",
+                Some("examined") => "Examined",
+                Some("matched") => "Matched",
+                Some("decided") => "Decided",
+                Some("named") => "Named",
+                _ => "Import moved",
+            };
+            labeled(step, text(b, "detail").map(str::to_string))
+        }
+        "import_waiting" => labeled("Import waiting", text(b, "reason").map(str::to_string)),
+        "import_unmatched" => labeled("Import unmatched", text(b, "reason").map(str::to_string)),
+        "import_refused" => labeled("Import refused", text(b, "reason").map(str::to_string)),
+        "import_failed" => labeled("Import failed", text(b, "reason").map(str::to_string)),
+        "import_closed" if text(b, "to") == Some("cancelled") => "Import canceled".to_string(),
+        "import_closed" => labeled("Import closed", text(b, "reason").map(str::to_string)),
         // What the owner asked of a manager.
         "search_sent" => {
             let who = integration("manager");

@@ -547,7 +547,89 @@ fn every_kind() -> Vec<Event> {
             "user:owner@example.org",
             json!({"hash": "AB12", "name": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP", "title_id": 7, "title": "Breaking Bad", "manager": "sonarr", "manager_name": "Sonarr", "blocklist": true}),
         ),
+        ev(
+            "import_started",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"revision": 2, "edition": null})),
+        ),
+        ev(
+            "import_moved",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "found", "to": "examined", "detail": "1 video file, 2 skipped"})),
+        ),
+        ev(
+            "import_waiting",
+            "download",
+            "AB12",
+            "imports",
+            import(
+                json!({"state": "named", "class": "no_placement_worker", "reason": "Needs the library placement worker"}),
+            ),
+        ),
+        ev(
+            "import_unmatched",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "examined", "to": "unmatched", "reason": "Needs a match"})),
+        ),
+        ev(
+            "import_refused",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "found", "to": "refused", "reason": "Executable in download"})),
+        ),
+        ev(
+            "import_failed",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "named", "to": "failed", "reason": "Download removed"})),
+        ),
+        ev(
+            "import_closed",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "decided", "to": "not_needed", "reason": "Not an upgrade"})),
+        ),
     ]
+}
+
+/// The body every event of an import carries, with what the event adds.
+fn import(extra: Value) -> Value {
+    let mut b = json!({"import": 5, "name": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP", "client": "qbittorrent",
+                       "title": "Breaking Bad", "title_id": 7, "kind": "show", "tmdb_id": 1396, "season": 1,
+                       "episodes": [3], "library": "lib-shows"});
+    b.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    b
+}
+
+/// An import's events read as its steps, its wait and how it closed.
+#[test]
+fn an_import_reads_by_its_steps() {
+    let names = names();
+    let line = |kind: &str| {
+        every_kind()
+            .into_iter()
+            .find(|e| e.kind == kind)
+            .map(|e| journal_event(&e, &names).summary)
+            .unwrap()
+    };
+    assert_eq!(line("import_started"), "Import started for Breaking Bad");
+    assert_eq!(line("import_moved"), "Examined: 1 video file, 2 skipped");
+    assert_eq!(
+        line("import_waiting"),
+        "Import waiting: Needs the library placement worker"
+    );
+    assert_eq!(line("import_closed"), "Import closed: Not an upgrade");
 }
 
 /// A manager's act reads by its label: what it does, then why it failed.

@@ -37,8 +37,10 @@ pub const DELETE_TAGS_PATH: &str = "/api/v2/torrents/deleteTags";
 pub const CATEGORIES_PATH: &str = "/api/v2/torrents/categories";
 const SAVE_PATH: &str = "/api/v2/app/defaultSavePath";
 const MAIN_DATA: &str = "/api/v2/sync/maindata";
-/// The parts of an add, each once and no other.
-const ADD_PARTS: [&str; 3] = ["urls", "category", "tags"];
+/// The parts of an add, each once and no other. A torrent gets a folder of its own whatever the
+/// client's layout: qBittorrent 4.3.2 and later read `contentLayout` alone, earlier versions
+/// `root_folder` alone.
+const ADD_PARTS: [&str; 5] = ["urls", "category", "tags", "contentLayout", "root_folder"];
 /// What every mark of a grab begins with.
 const MARK_PREFIX: &str = "singularr-";
 
@@ -108,6 +110,8 @@ struct RawTorrent {
     completion_on: Option<i64>,
     seeding_time: Option<i64>,
     save_path: Option<String>,
+    /// The torrent's root folder, or its one file.
+    content_path: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     tags: String,
     dlspeed: Option<i64>,
@@ -276,6 +280,10 @@ fn download(t: RawTorrent) -> ClientDownload {
             .save_path
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty()),
+        content_path: t
+            .content_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty()),
         speed: count(t.dlspeed),
         upload_speed: count(t.upspeed),
         eta: count(t.eta.filter(|e| *e < ETA_UNKNOWN)),
@@ -385,6 +393,8 @@ impl DownloadClient for Qbit {
             field("urls", &release.url),
             field("category", release.category.as_deref().unwrap_or_default()),
             field("tags", &release.tags.join(",")),
+            field("contentLayout", "Subfolder"),
+            field("root_folder", "true"),
         ]);
         let req = self.act_request(ADD_PATH, body).await;
         let res = self.out.send_checked(req, check).await?;
@@ -829,6 +839,10 @@ mod tests {
         assert_eq!(value("urls"), link);
         assert_eq!(value("category"), "movies");
         assert_eq!(value("tags"), format!("singularr,{MARK}"));
+        // A folder of its own whatever the client's layout: qBittorrent 4.3.2 and later read
+        // `contentLayout` alone, earlier versions `root_folder` alone.
+        assert_eq!(value("contentLayout"), "Subfolder");
+        assert_eq!(value("root_folder"), "true");
         assert!(sent.iter().all(|c| !c.url.contains("K3Y")));
         assert!(!format!("{release:?}").contains("K3Y"));
         for (status, body, answer) in [

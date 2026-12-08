@@ -325,9 +325,9 @@ pub fn queue_stage(
 }
 
 /// A queue stage that is no longer in motion: a torrent that seeds, a usenet download its
-/// client is done with, completed or failed.
+/// client is done with, completed or failed, a download whose import was refused.
 pub fn queue_done(stage: &str) -> bool {
-    matches!(stage, "seeding" | "completed" | "failed")
+    matches!(stage, "seeding" | "completed" | "failed" | "refused")
 }
 
 /// A request's status in the client's words, from Seerr's words and where the title's download

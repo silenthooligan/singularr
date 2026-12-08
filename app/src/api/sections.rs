@@ -189,8 +189,9 @@ async fn home_movies_scan(
     ))
 }
 
-/// What the sidebar counts: pending requests, stuck downloads, orphans, the home movies
-/// inbox, every engine's last sync and the last scan of each folder.
+/// What the sidebar counts: pending requests, stuck downloads, orphans, the Native imports that
+/// need attention, the home movies inbox, every engine's last sync and the last scan of each
+/// folder.
 #[utoipa::path(get, path = "/api/v1/summary", tag = "system",
     responses((status = 200, body = Summary), (status = 401, body = ProblemDoc)))]
 async fn summary(State(state): State<AppState>) -> ApiResult<Summary> {
@@ -212,6 +213,8 @@ async fn summary(State(state): State<AppState>) -> ApiResult<Summary> {
         requests_pending: requests::pending(&state.pool).await?,
         downloads_stuck: counts.stuck,
         downloads_orphans: counts.orphans,
+        imports_attention: crate::import::store::attention(&state.pool, &crate::import::EXPECTED)
+            .await?,
         downloads_active: counts.active,
         home_movies_inbox: homemovies::inbox_count(&state.pool).await?,
         engines,

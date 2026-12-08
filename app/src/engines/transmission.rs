@@ -211,6 +211,7 @@ fn download(t: RawTorrent) -> ClientDownload {
             .download_dir
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty()),
+        content_path: None,
         speed: count(t.rate_download),
         upload_speed: count(t.rate_upload),
         // -1: not known yet; -2: it cannot tell.

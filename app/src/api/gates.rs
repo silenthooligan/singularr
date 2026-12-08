@@ -162,6 +162,25 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Act(&["remove"]),
     ),
+    // Native import: Singularr's own changes of an import; none writes a file.
+    gate_of(
+        "post",
+        "/imports/{id}/retry",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
+    gate_of(
+        "post",
+        "/imports/{id}/cancel",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
+    gate_of(
+        "post",
+        "/imports/{id}/use-current",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
     // The acts of the outbox: of the act's own area, integration and action.
     gate_of("get", "/acts/{id}", ACTS, Does::Read),
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
@@ -478,6 +497,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
 
 /// Singularr's own changes, area by area, that a grant can be narrowed to (`singularr: [...]`).
 pub const CHANGES: &[(Area, &str, &str)] = &[
+    (Area::Acquire, "imports", "Retry, cancel and update imports"),
     (Area::Processing, "flows", "Change processing flows"),
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),

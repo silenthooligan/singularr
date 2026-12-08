@@ -173,6 +173,7 @@ fn queue_job(v: &Value, speed: Option<i64>) -> Option<ClientDownload> {
         added_at: unix(int(v, "time_added")),
         completed_at: None,
         save_path: None,
+        content_path: None,
         speed: speed
             .filter(|_| downloading)
             .map(|s| i32::try_from(s).unwrap_or(i32::MAX)),
@@ -224,6 +225,9 @@ fn history_job(v: &Value) -> Option<ClientDownload> {
         completed_at: completed
             .filter(|_| matches!(status, DownloadStatus::Completed | DownloadStatus::Failed)),
         save_path: text(v.get("storage")).or_else(|| text(v.get("path"))),
+        // Where the job's files are once it is done: its `storage`, never the folder it was
+        // downloaded in.
+        content_path: text(v.get("storage")),
         speed: None,
         upload_speed: None,
         eta: None,

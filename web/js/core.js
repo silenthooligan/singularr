@@ -357,7 +357,7 @@
     }).sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || a.name.localeCompare(b.name));
     return {
       name: 'Singularr', mode: 'observe', user: { name: who.name, role: who.kind }, libraries, integrations: ints?.integrations || [],
-      counts: { requestsPending: sum?.requests_pending || 0, attention: (sum?.downloads_stuck || 0) + (sum?.downloads_orphans || 0), queue: sum?.downloads_active || 0 },
+      counts: { requestsPending: sum?.requests_pending || 0, attention: (sum?.downloads_stuck || 0) + (sum?.downloads_orphans || 0) + (sum?.imports_attention || 0), queue: sum?.downloads_active || 0 },
     };
   }
   const bucket = (id, n) => [...id].reduce((s, c) => s + c.charCodeAt(0), 0) % n;

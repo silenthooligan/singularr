@@ -941,17 +941,17 @@ async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
             );
         }
         if let Does::Change(change) = g.does {
+            // A key narrowed to another of Singularr's changes of the area is refused; in an area
+            // with one change (acquire's `imports`), a key narrowed to the area's reads alone.
             let other = CHANGES
                 .iter()
                 .find(|(a, id, _)| *a == g.areas[0] && *id != change)
-                .map(|(_, id, _)| *id)
-                .unwrap();
-            let (narrowed, _) = granted(
-                &st,
-                "narrowed",
-                vec![Grant::only(g.areas[0], &[(SINGULARR, &[other])])],
-            )
-            .await;
+                .map(|(_, id, _)| *id);
+            let narrowing = match other {
+                Some(other) => Grant::only(g.areas[0], &[(SINGULARR, &[other])]),
+                None => Grant::only(g.areas[0], &[]),
+            };
+            let (narrowed, _) = granted(&st, "narrowed", vec![narrowing]).await;
             let (status, _, problem) = call(
                 &app,
                 &method,

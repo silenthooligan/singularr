@@ -101,6 +101,8 @@ mod native_catalog;
 mod native_decision;
 #[path = "db_cases/native_grab.rs"]
 mod native_grab;
+#[path = "db_cases/native_import.rs"]
+mod native_import;
 #[path = "db_cases/outbound_calls.rs"]
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]

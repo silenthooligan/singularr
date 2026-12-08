@@ -522,7 +522,10 @@ pub async fn unmarked(pool: &PgPool, act: i64) -> Result<(), sqlx::Error> {
         .map(|_| ())
 }
 
-/// The downloads of a client the pass lists: their grabs are listed from now on.
+/// The downloads of a client the pass lists: their grabs are listed from now on, each with when
+/// the client added its download, which ties the grab to this instance of it. A grab without
+/// that time (listed before it was kept, or when it read as none) gets it from the next listing
+/// that reads one.
 pub async fn listed(
     conn: &mut PgConnection,
     client: &str,
@@ -532,8 +535,16 @@ pub async fn listed(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE native_grabs SET listed_at = now()
-         WHERE client = $1 AND download_id = ANY($2) AND listed_at IS NULL",
+        "UPDATE native_grabs g SET listed_at = coalesce(g.listed_at, now()),
+             download_added_at = coalesce(g.download_added_at,
+                 (SELECT d.added_at FROM downloads d
+                  WHERE d.client = g.client AND d.hash = g.download_id))
+         WHERE g.client = $1 AND g.download_id = ANY($2)
+           AND (g.listed_at IS NULL
+                OR (g.download_added_at IS NULL
+                    AND EXISTS (SELECT 1 FROM downloads d
+                                WHERE d.client = g.client AND d.hash = g.download_id
+                                  AND d.added_at IS NOT NULL)))",
     )
     .bind(client)
     .bind(ids)

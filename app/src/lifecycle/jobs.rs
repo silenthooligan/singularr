@@ -337,6 +337,21 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             lease: LEASE,
             source: Source::Default,
         });
+        // The imports every 15 s with the sync; a completed download asks for a run at once
+        // (`import::spawn_trigger`). A pass with no Native grab to import reads two rows.
+        out.push(Schedule {
+            key: crate::import::JOB.to_string(),
+            kind: crate::import::KIND.to_string(),
+            integration: None,
+            queue: "default".to_string(),
+            every: crate::import::EVERY,
+            floor: crate::import::EVERY,
+            first: Duration::ZERO,
+            jitter: Duration::ZERO,
+            on_start: true,
+            lease: LEASE,
+            source: Source::Default,
+        });
     }
     if !config.movie_folders.roots.is_empty() {
         // No scan comes sooner than a few minutes after a start: the titles of a fresh start are in
@@ -618,6 +633,8 @@ pub struct JobsDeps {
     pub sync: Option<Arc<SyncJobs>>,
     /// The processing services' passes and the processing rules, when the sync runs.
     pub processing: Option<processing::ProcessingDeps>,
+    /// The import pass, when the sync runs.
+    pub imports: Option<crate::import::ImportDeps>,
     /// The plays passes, when the sync runs.
     pub plays: Option<PlaysDeps>,
     /// The location database's job, once plays are read. It runs whether or not the sync does.
@@ -756,6 +773,12 @@ pub async fn start_with(
                 )),
             );
     }
+    if let Some(i) = &deps.imports {
+        runtime = runtime.handle(
+            crate::import::KIND,
+            Arc::new(crate::import::ImportJob(i.clone())),
+        );
+    }
     if let Some(p) = &deps.plays {
         runtime = runtime
             .handle(
@@ -834,11 +857,17 @@ pub async fn start_with(
         .per_integration(outbox::QUEUE, outbox::PER_INTEGRATION)
         .per_integration(outbox::READ_QUEUE, outbox::PER_INTEGRATION);
     let running = runtime.start();
-    let triggers = vec![
+    let mut triggers = vec![
         index::spawn_trigger(deps.pool.clone(), &deps.journal),
         notify::spawn_trigger(deps.pool.clone(), &deps.journal),
         intents::spawn_trigger(deps.pool.clone()),
     ];
+    if deps.imports.is_some() {
+        triggers.push(crate::import::spawn_trigger(
+            deps.pool.clone(),
+            &deps.journal,
+        ));
+    }
     Ok(Jobs { running, triggers })
 }
 

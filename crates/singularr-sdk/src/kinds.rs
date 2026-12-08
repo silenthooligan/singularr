@@ -781,6 +781,10 @@ pub struct ClientDownload {
     pub added_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub save_path: Option<String>,
+    /// Where its content is: a torrent's root folder, or the file of a torrent of one file
+    /// (qBittorrent's `content_path`); a usenet job's folder (SABnzbd's `storage`). Absent where
+    /// the client does not say.
+    pub content_path: Option<String>,
     /// Bytes per second down and up, and seconds left; absent when the client cannot tell.
     pub speed: Option<i32>,
     pub upload_speed: Option<i32>,

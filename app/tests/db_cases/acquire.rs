@@ -865,16 +865,22 @@ async fn the_download_clients_migration_keeps_the_rows_before_it() {
     db::migrate(&t.pool).await.expect("0019 applies");
     assert!(db::pending_migrations(&t.pool).await.unwrap().is_empty());
     let mut new = row(&t.pool).await;
-    let added: Vec<(String, serde_json::Value)> =
-        ["client", "protocol", "item_id", "status", "absent_since"]
-            .iter()
-            .map(|c| {
-                (
-                    c.to_string(),
-                    new.as_object_mut().unwrap().remove(*c).unwrap(),
-                )
-            })
-            .collect();
+    let added: Vec<(String, serde_json::Value)> = [
+        "client",
+        "protocol",
+        "item_id",
+        "status",
+        "absent_since",
+        "content_path",
+    ]
+    .iter()
+    .map(|c| {
+        (
+            c.to_string(),
+            new.as_object_mut().unwrap().remove(*c).unwrap(),
+        )
+    })
+    .collect();
     assert_eq!(new, old, "every value the row had is kept");
     assert_eq!(
         added,
@@ -884,6 +890,7 @@ async fn the_download_clients_migration_keeps_the_rows_before_it() {
             ("item_id".to_string(), serde_json::Value::Null),
             ("status".to_string(), serde_json::Value::Null),
             ("absent_since".to_string(), serde_json::Value::Null),
+            ("content_path".to_string(), serde_json::Value::Null),
         ]
     );
     // The key is the client and the hash: another client can hold the same torrent, the same

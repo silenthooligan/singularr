@@ -1517,6 +1517,7 @@ mod tests {
                 added_at: None,
                 completed_at: None,
                 save_path: None,
+                content_path: None,
                 speed: None,
                 upload_speed: None,
                 eta: None,

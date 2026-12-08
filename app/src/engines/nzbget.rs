@@ -148,6 +148,7 @@ fn job(v: &Value, status: DownloadStatus, word: String) -> Option<ClientDownload
         added_at: None,
         completed_at: None,
         save_path: text(v.get("FinalDir")).or_else(|| text(v.get("DestDir"))),
+        content_path: None,
         speed: None,
         upload_speed: None,
         eta: None,

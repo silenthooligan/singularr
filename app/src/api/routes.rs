@@ -315,7 +315,8 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
         .merge_from(super::acts::openapi())
-        .merge_from(super::guides::openapi());
+        .merge_from(super::guides::openapi())
+        .merge_from(super::imports::openapi());
     // Each operation says which grant it needs.
     super::gates::annotate(&mut doc);
     doc
@@ -385,6 +386,7 @@ pub fn router_with_plex_authority(
         .merge(super::acquire::router())
         .merge(super::acts::router())
         .merge(super::guides::router())
+        .merge(super::imports::router())
         .fallback(|| async { AppError::not_found("Unknown route.") });
     let protected = match plex {
         Some((id, authority)) => protected.layer(axum::middleware::from_fn_with_state(

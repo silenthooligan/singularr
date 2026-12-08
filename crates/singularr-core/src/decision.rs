@@ -15,7 +15,7 @@
 
 use crate::edition::{EditionList, EditionRead, normalize};
 use crate::policy::{
-    Action, Decision, EvalContext, Fact, Lane, Policy, Truth, Verdict, compare, evaluate,
+    Action, Decision, EvalContext, Fact, Lane, MediaInfo, Policy, Truth, Verdict, compare, evaluate,
 };
 use crate::release::{self, EpisodeCoverage, MediaKind, ParsedRelease};
 use serde::Serialize;
@@ -746,6 +746,27 @@ pub fn assess(judge: &Judge<'_>, offer: &Offer) -> Candidate {
 
 /// [`assess`] on a name already parsed.
 fn assess_parsed(judge: &Judge<'_>, offer: &Offer, parsed: ParsedRelease) -> Candidate {
+    assess_in(judge, offer, parsed, None)
+}
+
+/// [`assess`] of a file on disk, its name already parsed: what a probe of the file read stands
+/// where the name is silent, as it does for a held file. Native import judges each file of a
+/// download with it.
+pub fn assess_file(
+    judge: &Judge<'_>,
+    offer: &Offer,
+    parsed: ParsedRelease,
+    media: Option<MediaInfo>,
+) -> Candidate {
+    assess_in(judge, offer, parsed, media)
+}
+
+fn assess_in(
+    judge: &Judge<'_>,
+    offer: &Offer,
+    parsed: ParsedRelease,
+    media: Option<MediaInfo>,
+) -> Candidate {
     let Judge {
         wanted,
         policy,
@@ -761,6 +782,7 @@ fn assess_parsed(judge: &Judge<'_>, offer: &Offer, parsed: ParsedRelease) -> Can
         title_tags: wanted.tags.clone(),
         original_language: wanted.language.clone(),
         indexer_flags: offer.flags.clone(),
+        media,
         ..EvalContext::default()
     };
     let mut c = Candidate {

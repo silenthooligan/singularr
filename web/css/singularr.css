@@ -620,6 +620,7 @@
   .mq-cell-two small { color: var(--text-2); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; }
   .mq-cell-note { color: var(--bad); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; }
   .mq-cell-note[data-tone="warn"] { color: var(--warn); }
+  .mq-cell-note[data-tone="mute"] { color: var(--text-2); }
   .mq-cell-user { display: inline-flex; align-items: center; gap: 8px; }
   .mq-qual { display: inline-flex; align-items: center; gap: 6px; }
   .mq-qual b { font-weight: 550; }
