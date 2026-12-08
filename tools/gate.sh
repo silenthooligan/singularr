@@ -14,10 +14,15 @@
 # sets it, and last `GATE_OK in <s> s` or `GATE_FAILED in <s> s: ...`. The exit status is 0 only
 # when every step passed.
 #
-# The quick check (SINGULARR_GATE_MODE=quick) builds what the gate builds and runs nothing: fmt,
+# The quick check (SINGULARR_GATE_MODE=quick) builds what the gate builds and runs one test: fmt,
 # both clippy steps, every test binary (`cargo test --no-run`), the core for wasm32 and the guide
-# sample's program, with the gate's flags. No PostgreSQL. It ends with `QUICK_OK` or
-# `QUICK_FAILED`, never with GATE_OK: no test ran, so it is no gate.
+# sample's program, with the gate's flags; then the OpenAPI document's pin (a unit test, no
+# database), so a changed document shows its new pin without a gate. No PostgreSQL. It ends with
+# `QUICK_OK` or `QUICK_FAILED`, never with GATE_OK: it is no gate.
+#
+# Extra features (SINGULARR_GATE_FEATURES): clippy over every target with them on, then the
+# tests again. For bridge-parity, only the tests of what the feature changes run again: the
+# feature reaches the files in PARITY_FILES alone, and a step fails when another file names it.
 #
 # PostgreSQL: when SINGULARR_TEST_DATABASE_URL is not set and the server binaries are found
 # (SINGULARR_GATE_PG_BIN, default /usr/lib/postgresql/18/bin, which the check stage installs),
@@ -153,9 +158,44 @@ step fmt "fmt" cargo fmt --all --check
 step build "clippy (ssr, workspace, all targets)" \
   cargo clippy --locked --workspace --all-targets --no-default-features --features ssr -- -D warnings
 tests "ssr, workspace" --workspace --no-default-features --features ssr
+# The quick check runs one test: the OpenAPI document's pin, from the test binary the step above
+# built (the same packages and flags, so nothing compiles again). A changed document fails it, and
+# the summary prints the new pin with the command that sets it. The step also fails when no test of
+# that name ran, so a renamed or moved test cannot leave it passing on nothing.
+PIN_TEST=api::routes::tests::the_openapi_document_is_the_pinned_one
+openapi_pin() {
+  cargo test --locked --workspace --lib --no-default-features --features ssr -- --exact "$PIN_TEST" 2>&1 \
+    | tee "$GATE_LOGS/pin.out" || return 1
+  if ! grep -q "^test $PIN_TEST \.\.\. ok\$" "$GATE_LOGS/pin.out"; then
+    echo "no test named $PIN_TEST ran: if it has a new name or place, set PIN_TEST in tools/gate.sh to it"
+    return 1
+  fi
+}
+if [ "$MODE" = quick ]; then
+  step test "the OpenAPI pin" openapi_pin
+fi
+# bridge-parity changes the app in these files and nowhere else. The feature's tests below are the
+# tests of these files. A file that names the feature, or READS_WORKER_FLOWS (whether the build
+# reads the bridge's worker flows), and is not in this list fails the step below until its tests
+# join the feature's tests and it joins the list.
+PARITY_FILES="app/src/api/processing_flows.rs app/src/engines/hush_flows.rs app/src/engines/mod.rs
+app/src/processing/flows.rs app/tests/flows_db.rs app/tests/flows_parity.rs"
+parity_footprint() {
+  local f bad=0
+  while IFS= read -r f; do
+    case " $(printf '%s' "$PARITY_FILES" | tr '\n' ' ') " in
+      *" $f "*) ;;
+      *)
+        echo "bridge-parity reaches $f: add the tests of what it changes there to the bridge-parity steps of tools/gate.sh, and the file to PARITY_FILES" >&2
+        bad=1
+        ;;
+    esac
+  done < <(grep -rlE --include='*.rs' 'bridge-parity|READS_WORKER_FLOWS' app/src app/tests crates | sort)
+  return "$bad"
+}
 # The app's features beyond the public tree's (SINGULARR_GATE_FEATURES, comma separated, which a
-# tree that has them sets): clippy and the app's tests again with them on. The steps above are
-# the build without them, as the public tree makes it.
+# tree that has them sets): clippy over every target with them on, and the app's tests again. The
+# steps above are the build without them, as the public tree makes it.
 if [ -n "$FEATURES" ]; then
   # A feature's own module that `cargo fmt` skips because the public tree lacks its file.
   if [ -f app/src/engines/hush_flows.rs ]; then
@@ -164,7 +204,24 @@ if [ -n "$FEATURES" ]; then
   step build "clippy (ssr, $FEATURES, all targets)" \
     cargo clippy --locked -p singularr --all-targets --no-default-features \
     --features "ssr,$FEATURES" -- -D warnings
-  tests "ssr, $FEATURES" -p singularr --no-default-features --features "ssr,$FEATURES"
+  if [ "$FEATURES" = bridge-parity ]; then
+    # Only the tests of what the feature changes run again with it on: the unit tests of the
+    # flows modules, and the test files of the flows and of the processing controller, which read
+    # the flows' parity. Every other test gives the same result with or without the feature.
+    step other "bridge-parity reaches only the files of its tests" parity_footprint
+    BP=(-p singularr --no-default-features --features "ssr,bridge-parity")
+    BP_FILES=(--test flows_parity --test flows_db --test controller_db --test controller_runs_db)
+    if [ "$MODE" = quick ]; then
+      step build "tests build (ssr, bridge-parity: the flows' tests)" \
+        cargo test --locked --no-run "${BP[@]}" --lib "${BP_FILES[@]}"
+    else
+      tests "ssr, bridge-parity: the flows modules" "${BP[@]}" --lib \
+        -- engines::hush_flows processing::flows api::processing_flows
+      tests "ssr, bridge-parity: the flows' test files" "${BP[@]}" "${BP_FILES[@]}"
+    fi
+  else
+    tests "ssr, $FEATURES" -p singularr --no-default-features --features "ssr,$FEATURES"
+  fi
 fi
 # The SDK alone, with no feature: what a connector built on it compiles against. Each connector
 # alone, with its own features.

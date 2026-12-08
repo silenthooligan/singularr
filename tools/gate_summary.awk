@@ -377,7 +377,7 @@ END {
     if (unlisted > 0) print "  and " plural(unlisted, "more failing test", "more failing tests") ": the job's log has each one"
     show_pin(pin_test && !other_test && !others && ntests == 1)
     if (mode == "quick") {
-        if (failed == 0) print "QUICK_OK in " took " s: no test ran, so this is no gate"
+        if (failed == 0) print "QUICK_OK in " took " s: only the OpenAPI pin test ran, so this is no gate"
         else print "QUICK_FAILED in " took " s: " failed " of " plural(nstep, "step", "steps") " failed"
     } else if (failed == 0) {
         print "GATE_OK in " took " s"
