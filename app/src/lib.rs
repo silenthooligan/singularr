@@ -76,3 +76,9 @@ pub mod api;
 /// The web client's files (`web/` in the repository), handed out at clean addresses.
 #[cfg(feature = "ssr")]
 pub mod client;
+
+/// The router the owner's process serves: the routes that outlast a connection change, the
+/// request metrics, and the hand-off to the workspace in force. Above `api` and `client`, which
+/// it assembles.
+#[cfg(feature = "ssr")]
+pub mod front;

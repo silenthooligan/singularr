@@ -398,9 +398,17 @@ pub static SECTIONS: &[Section] = &[
                         "people.edgeToken",
                         "Edge token",
                         Kind::Secret,
-                        "Sent by the proxy as X-Edge-Token",
+                        "Sent by the proxy as X-Edge-Token; without it identity headers are refused",
                     )
                     .env(&["SINGULARR_EDGE_TOKEN"])
+                    .restart(),
+                    Field::new(
+                        "people.metricsToken",
+                        "Metrics token",
+                        Kind::Secret,
+                        "The bearer token /metrics answers to; unset, it answers anyone",
+                    )
+                    .env(&["SINGULARR_METRICS_TOKEN"])
                     .restart(),
                 ],
             },
@@ -982,7 +990,7 @@ pub static SECTIONS: &[Section] = &[
                         "system.database",
                         "Database address",
                         Kind::Text,
-                        "Shown without the password",
+                        "Shown without the user, password or query",
                     )
                     .env(&["DATABASE_URL"])
                     .read(|c| json!(redact_url(&c.bootstrap.database_url)))
@@ -1034,7 +1042,7 @@ pub static SECTIONS: &[Section] = &[
                         "Needs the API key; empty uses built-in search",
                     )
                     .env(&["SINGULARR_SEARCH_URL"])
-                    .read(|c| opt(&c.search.url))
+                    .read(|c| json!(c.search.url.as_deref().map(redact_url)))
                     .restart(),
                     Field::new(
                         "system.searchKey",

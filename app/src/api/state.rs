@@ -154,7 +154,8 @@ impl AppState {
         }
     }
 
-    /// Liveness and engine reachability. Public, so the reasons for a failure are left out.
+    /// Liveness and engine reachability, whole but for the reasons of a failure. The public
+    /// route answers a caller that is not signed in with its states and numbers alone.
     pub async fn health(&self) -> Health {
         let database = core_store::ping(&self.pool).await.is_ok();
         let mut engines = if database {
@@ -168,13 +169,14 @@ impl AppState {
             e.last_error = None;
         }
         let all_up = engines.iter().filter(|e| e.configured).all(|e| e.ok);
+        let policy = self.policy.current();
         Health {
             status: if database && all_up { "ok" } else { "degraded" }.to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             database,
             sync_enabled: self.config.sync.enabled,
-            policy_hash: self.policy.current().hash.clone(),
-            policy_source: self.policy.current().source.label(),
+            policy_hash: Some(policy.hash.clone()),
+            policy_source: Some(policy.source.label()),
             engines,
         }
     }

@@ -60,9 +60,9 @@ impl Described for Config {
     /// The fields another change than Singularr's `settings` decides: the processing queue's
     /// limits and pauses (`processing: queue`, as `PATCH /api/v1/processing/queue`), the policy's
     /// source (`settings: profiles`, as its import), the flows' source (`processing: flows`, as
-    /// theirs); the workspace's address the portal links to, the sign-out link and the
-    /// management path (who decides what to grab and who writes the files) stay the owner's
-    /// alone.
+    /// theirs); the workspace's address the portal links to, the portal's address the workspace
+    /// links to, the sign-out link and the management path (who decides what to grab and who
+    /// writes the files) stay the owner's alone.
     fn need_of(key: &str) -> FieldNeed {
         use crate::processing::runs;
         const QUEUE: [&str; 8] = [
@@ -83,7 +83,12 @@ impl Described for Config {
             crate::processing::flows::SOURCE => {
                 FieldNeed::Grant(Need::change(Area::Processing, "flows"))
             }
-            "general.url" | "general.signOutUrl" | "general.managementPath" => FieldNeed::Owner,
+            // Where the owner's sign-out and the links between the workspace and the portal
+            // lead: a key that saves settings must not point them at another site. The
+            // management path decides who grabs and who writes the files.
+            "general.url" | "general.signOutUrl" | "portal.url" | "general.managementPath" => {
+                FieldNeed::Owner
+            }
             _ => FieldNeed::Grant(crate::core::model::SAVE_SETTINGS),
         }
     }

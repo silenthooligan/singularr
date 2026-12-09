@@ -5,8 +5,10 @@
 # Optional VPN for acquisition traffic: compose.acquisition-vpn.yml (docs/acquisition-vpn.md).
 # For connectors in singularr.toml, the optional compose.instance.yml mounts the file read-only.
 # See docs/configuration.md for the environment and recreate command.
-# The workspace listens on SINGULARR_PORT. Put your sign-in proxy in front of it: Singularr trusts the
-# signed-in address only from that proxy (README, "Sign-in").
+# The workspace is published on 127.0.0.1:SINGULARR_PORT, so only this host reaches it. Put your
+# sign-in proxy in front of it: Singularr takes the signed-in address only from that proxy, and only
+# with the edge token (README, "Sign-in"). For a proxy on another host, set SINGULARR_BIND to the
+# address the proxy reaches this host on.
 #
 # Singularr Requests, the viewer portal, is optional:
 #   docker compose --profile requests up -d
@@ -45,7 +47,7 @@ services:
       SINGULARR_SEARCH_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
       SINGULARR_SEARCH_PREFIX: singularr_
     ports:
-      - "${SINGULARR_PORT:-7300}:3000"
+      - "${SINGULARR_BIND:-127.0.0.1}:${SINGULARR_PORT:-7300}:3000"
     volumes:
       # Keep this volume with the database backup. The owner service stores its local
       # connection encryption key and downloaded location database here (uid 10001).

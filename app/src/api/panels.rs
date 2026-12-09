@@ -397,25 +397,13 @@ fn kind_of(m: &Manifest) -> IntegrationKind {
     }
 }
 
-/// An address without a user name or password in it.
-pub fn without_credentials(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let host_end = rest.find('/').unwrap_or(rest.len());
-            match rest[..host_end].rsplit_once('@') {
-                Some((_, host)) => format!("{scheme}://{host}{}", &rest[host_end..]),
-                None => url.to_string(),
-            }
-        }
-        None => url.to_string(),
-    }
-}
-
+/// An integration's address as shown: without a user, a password or a query
+/// (`core::config::redact_url`), and Plex's without its token.
 pub(super) fn integration_address(i: &Integration) -> Option<String> {
     if i.kind == IntegrationType::Plex {
         crate::core::config::visible_plex_url(i.url.as_deref(), i.secret.as_deref())
     } else {
-        i.url.as_deref().map(without_credentials)
+        i.url.as_deref().map(crate::core::config::redact_url)
     }
 }
 
@@ -1185,11 +1173,12 @@ pub fn config_checks_with(config: &Config, more: Option<String>) -> Vec<CheckVie
                 "ok",
                 "Not set; no trusted proxy",
             ),
+            // A listed proxy without a token: its identity headers are refused (r9-2).
             (false, false) => check(
                 "edge-token",
                 "Edge token",
-                "warn",
-                "Not set; identity headers trusted by proxy address",
+                "down",
+                "Not set; identity headers from the trusted proxy are refused",
             ),
         },
     );

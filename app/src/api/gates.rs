@@ -465,6 +465,8 @@ pub const GATES: &[Gate] = &[
     gate_of("get", "/stats/players", STATS, Does::Read),
     gate_of("get", "/stats/graphs", STATS, Does::Read),
     gate_of("get", "/stats/options", STATS, Does::Read),
+    // Who watches what now: a person, a player, a title, live.
+    gate_of("get", "/server/sessions", STATS, Does::Read),
 ];
 
 /// The routes that read with a POST: every key may call them.
@@ -900,6 +902,19 @@ mod tests {
         }
         assert!(decide(&reader, "get", Some("/titles")).is_ok());
         assert!(decide(&reader, "head", Some("/titles")).is_ok());
+        // Who watches what now is the `stats` grant's, as the play statistics are.
+        assert!(matches!(
+            decide(&reader, "get", Some("/server/sessions")),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(
+            decide(
+                &key(vec![Grant::whole(Area::Stats)]),
+                "get",
+                Some("/server/sessions")
+            )
+            .is_ok()
+        );
         assert!(decide(&reader, "post", Some("/no-such-route")).is_err());
         assert!(decide(&everything, "post", Some("/no-such-route")).is_err());
         // No route named: the fallback answers a read; a key's change is refused, the owner's not.
@@ -915,6 +930,7 @@ mod tests {
         assert!(grant_line("get", "/api/v1/health").contains("no sign-in"));
         assert!(grant_line("post", "/api/v1/keys").contains("owner's alone"));
         assert!(grant_line("get", "/api/v1/stats/plays").contains("`stats`"));
+        assert!(grant_line("get", "/api/v1/server/sessions").contains("`stats`"));
         assert!(
             grant_line("patch", "/api/v1/settings").contains("`singularr: settings`"),
             "{}",

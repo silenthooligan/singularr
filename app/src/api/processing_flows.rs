@@ -1356,10 +1356,13 @@ async fn flows_tdarr(
         id,
     };
     let setup = worker.as_ref().and_then(|(p, _)| p.setup());
+    // The link to open Tdarr: never with a user, a password or a query in it.
     let open = service
         .as_deref()
         .and_then(|s| state.config.integration(s))
-        .and_then(|i| i.web_url.clone().or_else(|| i.url.clone()));
+        .and_then(|i| i.web_url.as_deref().or(i.url.as_deref()))
+        .map(crate::core::config::redact_url)
+        .filter(|url| url != crate::core::config::NOT_AN_ADDRESS);
     Ok(Json(TdarrCard {
         key,
         read: held.is_some(),

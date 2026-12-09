@@ -25,7 +25,7 @@
 
 use super::outbound::Grant;
 pub use singularr_platform::config::{
-    Bootstrap, ConfigError, Env, Face, PLACEHOLDER, ProcessEnv, redact_url,
+    Bootstrap, ConfigError, Env, Face, NOT_AN_ADDRESS, PLACEHOLDER, ProcessEnv, redact_url,
 };
 use singularr_platform::config::{seconds, set};
 use singularr_sdk::manifest::Manifest;
@@ -921,7 +921,11 @@ impl fmt::Display for RequestsFaceConfig {
                 proxies.join(", ")
             }
         )?;
-        write!(f, "  SINGULARR_REQUESTS_PUBLIC_URL     {}", self.public_url)
+        write!(
+            f,
+            "  SINGULARR_REQUESTS_PUBLIC_URL     {}",
+            redact_url(&self.public_url)
+        )
     }
 }
 
@@ -1301,9 +1305,9 @@ fn env_integrations(
         let web_url = match set(env, &web_var).map(|u| base_url(&u)) {
             Some(_) if !m.web_url => None,
             Some(u) if u.starts_with("http://") || u.starts_with("https://") => Some(u),
-            Some(u) => {
+            Some(_) => {
                 warnings.push(format!(
-                    "{web_var}={u:?} is not an http:// or https:// address; item links open at {prefix}_URL"
+                    "{web_var} is not an http:// or https:// address; item links open at {prefix}_URL"
                 ));
                 None
             }
@@ -1669,9 +1673,10 @@ impl Config {
                 if u.starts_with("http://") || u.starts_with("https://") {
                     Some(base_url(&u))
                 } else {
-                    warnings.push(format!(
-                        "SINGULARR_SEARCH_URL={u:?} is not an http:// or https:// address; built-in search in use"
-                    ));
+                    warnings.push(
+                        "SINGULARR_SEARCH_URL is not an http:// or https:// address; built-in search in use"
+                            .to_string(),
+                    );
                     None
                 }
             }),
@@ -1952,18 +1957,24 @@ impl fmt::Display for Config {
             f,
             "  workspace                      {} at {}",
             w.name,
-            w.url.as_deref().unwrap_or("no public address")
+            w.url
+                .as_deref()
+                .map_or_else(|| "no public address".to_string(), redact_url)
         )?;
         writeln!(
             f,
             "  portal                         {} at {}",
             w.portal,
-            w.portal_url.as_deref().unwrap_or("no public address")
+            w.portal_url
+                .as_deref()
+                .map_or_else(|| "no public address".to_string(), redact_url)
         )?;
         writeln!(
             f,
             "  SINGULARR_SIGN_OUT_URL         {}",
-            w.sign_out_url.as_deref().unwrap_or("unset")
+            w.sign_out_url
+                .as_deref()
+                .map_or_else(|| "unset".to_string(), redact_url)
         )?;
         if self.integrations.is_empty() {
             writeln!(f, "  integrations                   none")?;
@@ -1980,7 +1991,7 @@ impl fmt::Display for Config {
                     visible_plex_url(Some(value), i.secret.as_deref())
                         .or_else(|| Some("(withheld)".to_owned()))
                 }
-                (_, value) => value.map(str::to_owned),
+                (_, value) => value.map(redact_url),
             };
             let web = printable(&i.web_url)
                 .map(|web| format!(", web app at {web}"))
@@ -2047,7 +2058,11 @@ impl fmt::Display for Config {
             secret(&self.tvdb_key)
         )?;
         writeln!(f, "  SINGULARR_WATCH_REGION         {}", self.watch_region)?;
-        writeln!(f, "  SINGULARR_PLEX_WEB_URL         {}", self.plex_web_url)?;
+        writeln!(
+            f,
+            "  SINGULARR_PLEX_WEB_URL         {}",
+            redact_url(&self.plex_web_url)
+        )?;
         writeln!(
             f,
             "  SINGULARR_SEARCH_URL           {}",
@@ -2132,6 +2147,15 @@ impl fmt::Display for Config {
             f,
             "  SINGULARR_TRUSTED_PROXY_IPS    {}",
             self.bootstrap.trusted_proxies.as_deref().unwrap_or("unset")
+        )?;
+        writeln!(
+            f,
+            "  SINGULARR_METRICS_TOKEN        {}",
+            if self.bootstrap.metrics_token_placeholder {
+                "still the placeholder".to_string()
+            } else {
+                secret(&self.bootstrap.metrics_token)
+            }
         )?;
         let s = &self.sync;
         writeln!(f, "  SINGULARR_SYNC_ENABLED         {}", s.enabled)?;

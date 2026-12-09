@@ -8,9 +8,52 @@ use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
+/// The parameters of a database address's query that the driver reads (sqlx-postgres 0.9), with
+/// `options[<name>]`. The driver writes any other one to the log with its value, a passphrase
+/// (`sslpassword`) or a misspelt `password` among them.
+const PARAMETERS: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// The first parameter of the address's query that the driver does not read, by its name.
+fn unread_parameter(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    url.query_pairs()
+        .map(|(name, _)| name.into_owned())
+        .find(|name| !PARAMETERS.contains(&name.as_str()) && !name.starts_with("options["))
+}
+
 /// A pool over a login: the owner's (`DATABASE_URL`), or Singularr Requests' role
-/// (`deploy/requests-role.sql`).
+/// (`deploy/requests-role.sql`). An address whose query holds a parameter the driver does not
+/// read is refused by the parameter's name before the driver sees it, and its value is never
+/// passed on or printed.
 pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+    if let Some(name) = unread_parameter(url) {
+        return Err(sqlx::Error::Configuration(
+            format!(
+                "the database address {} holds the parameter {name:?}, which the driver does not read; remove it from the address",
+                super::config::redact_url(url)
+            )
+            .into(),
+        ));
+    }
     PgPoolOptions::new()
         .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(10))
@@ -129,4 +172,64 @@ pub fn ready_check(pool: PgPool, migrator: &'static Migrator) -> ReadyCheck {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A subscriber that writes down every event of the thread it is the default of: each field
+    /// as ` name=value`, one event a line.
+    struct Written(Arc<Mutex<String>>);
+
+    impl tracing::Subscriber for Written {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields<'a>(&'a mut String);
+            impl tracing::field::Visit for Fields<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    let _ = write!(self.0, " {}={value:?}", field.name());
+                }
+            }
+            let mut text = self.0.lock().unwrap();
+            event.record(&mut Fields(&mut text));
+            text.push('\n');
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A parameter of the database address that the driver does not read is refused by its name
+    /// before the driver sees the address: the driver would write it to the log with its value
+    /// (sqlx logs `sslpassword=<the passphrase>` at WARN). The refusal prints the address
+    /// without its query, and nothing in the log holds the value.
+    #[tokio::test]
+    async fn a_parameter_the_driver_does_not_read_is_refused_by_its_name() {
+        let written = Arc::new(Mutex::new(String::new()));
+        let _default = tracing::subscriber::set_default(Written(written.clone()));
+        let refused = connect("postgres://127.0.0.1:1/x?sslpassword=key-password", 1)
+            .await
+            .expect_err("an address with sslpassword is refused")
+            .to_string();
+        let log = written.lock().unwrap().clone();
+        assert!(!log.contains("key-password"), "the log holds it: {log}");
+        assert!(!refused.contains("key-password"), "{refused}");
+        assert!(
+            refused.contains("sslpassword") && refused.contains("postgres://127.0.0.1:1/x"),
+            "{refused}"
+        );
+    }
 }

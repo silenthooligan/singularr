@@ -140,7 +140,7 @@ docker compose up -d
 ```
 
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
-builds the development version from the checkout. Point the proxy at port 7300. In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. The `search` volume holds a rebuildable index.
+builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: point the proxy there and give it the edge token (Sign-in, below). In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. The `search` volume holds a rebuildable index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
 To run Native indexer searches through a WireGuard VPN, add the optional acquisition Compose overlay. It supports multiple provider endpoints and a shared VPN namespace for acquisition clients. [Optional acquisition VPN](docs/acquisition-vpn.md)
@@ -180,11 +180,39 @@ Built-in sign-in is on the roadmap. Until then, a reverse proxy signs the owner 
 owner's address in `X-Auth-Request-Email`. Singularr accepts that header only when:
 
 - the request comes from an address in `SINGULARR_TRUSTED_PROXY_IPS`;
-- `X-Edge-Token` matches `SINGULARR_EDGE_TOKEN` (when that is set);
+- `X-Edge-Token` matches `SINGULARR_EDGE_TOKEN`;
 - the address is in `SINGULARR_OWNER_EMAILS`.
+
+The edge token is required. Any program on the host that calls the published port arrives from the
+same address as a proxy on that host, so the address alone proves nothing. Generate the token with
+`openssl rand -hex 32`, set it as `SINGULARR_EDGE_TOKEN`, and have the proxy send it as
+`X-Edge-Token` on every request it forwards, replacing any value a client sent. With Caddy:
+`header_up X-Edge-Token {env.EDGE_TOKEN}`. While a proxy is listed without the token, Singularr
+refuses the identity headers: the workspace shows Sign in, the start logs one line and
+`singularrd doctor` fails "Edge token". A proxy on the same host connects to `127.0.0.1:7300` and
+arrives from the gateway address of the compose network; a proxy container on the compose network
+arrives from its own address. A proxy container of another compose project joins Singularr's
+network, or reaches the port through `SINGULARR_BIND`. For a proxy on another host, set
+`SINGULARR_BIND` to the address of this host's interface the proxy reaches; write an IPv6 address
+in brackets (`[::1]`). List single addresses: a range or a host name in
+`SINGULARR_TRUSTED_PROXY_IPS` is skipped. The gateway address can change when the network is made
+again; `docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}' "$(docker compose ps -q singularr)"`
+prints it, whatever the project's name. This is rootful Docker: rootless Docker and Docker Desktop
+show Singularr other source addresses.
+
+The proxy must remove `X-Auth-Request-Email` and `X-Auth-Request-User` from every request it does
+not sign in itself, such as preflights and a path that lets API keys past its sign-in, and such a
+path must match `Authorization: Bearer mq_`. Singularr ignores identity headers on OPTIONS, and a
+request that sends `Authorization` or an identity header twice is no one's.
 
 Singularr trusts no identity header while `SINGULARR_TRUSTED_PROXY_IPS` is empty. Programs use API keys
 from Settings, API. A key reads; its grants say what more it may do (an area whole, or listed actions of it), and a key never makes another.
+Who is watching now needs the `stats` grant. Without a sign-in, `/api/v1/health` gives states and
+counts only; any key reads it whole but for why a call failed.
+A change made with the owner's sign-in must come from the workspace's own pages: a browser's write
+from another site is refused. The proxy passes `Origin` and `Sec-Fetch-Site` through. Over plain
+HTTP behind a proxy that rewrites `Host`, set `SINGULARR_OWNER_URL` to the address the browser
+uses, or the owner's changes are refused.
 
 ## Security
 

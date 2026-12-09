@@ -17,7 +17,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::State,
-    http::{HeaderMap, header},
+    http::header,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -71,35 +71,6 @@ fn label(id: i64, name: Option<&str>) -> AppResult<String> {
     })
 }
 
-/// The owner site can be served directly over HTTP or through its configured public address.
-/// Browser fetch metadata also identifies a same-origin request behind a TLS-terminating proxy.
-pub(super) fn same_site_write(headers: &HeaderMap, owner_url: Option<&str>) -> bool {
-    let fetch_site = headers.get("sec-fetch-site");
-    if fetch_site.is_some_and(|v| v != "same-origin") {
-        return false;
-    }
-    let Some(origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    if origin == "null" {
-        return false;
-    }
-    let public_origin = owner_url
-        .and_then(|url| reqwest::Url::parse(url).ok())
-        .map(|url| url.origin().ascii_serialization());
-    if public_origin.as_deref() == Some(origin) {
-        return true;
-    }
-    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
-        return false;
-    };
-    origin == format!("http://{host}")
-        || (fetch_site.is_some() && origin == format!("https://{host}"))
-}
-
 fn reply<T: Serialize>(data: T) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
 }
@@ -129,15 +100,10 @@ async fn update(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
-    headers: HeaderMap,
     ApiJson(change): ApiJson<ChangeAccess>,
 ) -> AppResult<Response> {
+    // Another site's page cannot make this change: `api::origin` refuses it first.
     caller.owner_only("Viewer portal access")?;
-    if !same_site_write(&headers, state.config.workspace.url.as_deref()) {
-        return Err(AppError::Forbidden(
-            "Change viewer access from the owner workspace.".into(),
-        ));
-    }
     let name = label(id, change.display_name.as_deref())?;
     let viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
     Ok(reply(ViewerAccess::from(viewer)))
@@ -199,15 +165,10 @@ fn named_holds(holds: Vec<RemovalHold>) -> AppResult<Vec<sync::NamedHold>> {
 async fn apply_removals(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    headers: HeaderMap,
     ApiJson(asked): ApiJson<ApplyRemovals>,
 ) -> AppResult<Response> {
+    // Another site's page cannot apply removals: `api::origin` refuses it first.
     caller.owner_only("Request and account removals")?;
-    if !same_site_write(&headers, state.config.workspace.url.as_deref()) {
-        return Err(AppError::Forbidden(
-            "Apply removals from the owner workspace.".into(),
-        ));
-    }
     let named = named_holds(asked.holds)?;
     match sync::apply_held(
         &state.pool,
@@ -331,20 +292,5 @@ mod tests {
         for name in ["a@example.org", "a\nb", &"x".repeat(121)] {
             assert!(label(1, Some(name)).is_err());
         }
-    }
-
-    #[test]
-    fn writes_check_browser_origin_and_accept_authenticated_non_browser_clients() {
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "workspace.example".parse().unwrap());
-        assert!(same_site_write(&h, None));
-        h.insert(header::ORIGIN, "http://workspace.example".parse().unwrap());
-        assert!(same_site_write(&h, None));
-        h.insert(header::ORIGIN, "https://other.example".parse().unwrap());
-        assert!(!same_site_write(&h, None));
-        h.insert(header::ORIGIN, "https://workspace.example".parse().unwrap());
-        assert!(same_site_write(&h, Some("https://workspace.example/")));
-        h.insert("sec-fetch-site", "cross-site".parse().unwrap());
-        assert!(!same_site_write(&h, Some("https://workspace.example/")));
     }
 }

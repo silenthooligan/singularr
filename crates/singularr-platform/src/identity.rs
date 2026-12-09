@@ -8,15 +8,16 @@
 //! [`Allowlist`] is the exact, lower-cased list of addresses that may sign in.
 //!
 //! "From the edge" means two things at once: the TCP peer is a listed proxy
-//! (`SINGULARR_TRUSTED_PROXY_IPS`) and, when `SINGULARR_EDGE_TOKEN` is set, the request carries
-//! that value in `X-Edge-Token`. The token is for networks where the proxy's address is not the
-//! proxy's alone: a VPN router on the same host that source-NATs its clients to that address
-//! would otherwise pass for the proxy. The proxy sets the header on every request it forwards
-//! and overwrites any value a client sent.
+//! (`SINGULARR_TRUSTED_PROXY_IPS`) and the request carries the edge token
+//! (`SINGULARR_EDGE_TOKEN`) in `X-Edge-Token`. Both are required: a proxy's address is seldom
+//! the proxy's alone (a VPN router on the same host that source-NATs its clients to that
+//! address, another container on the same bridge, a published port), so with no token set no
+//! request is from the edge and every identity header is removed. The proxy sets the header on
+//! every request it forwards and overwrites any value a client sent.
 //!
-//! No proxy is trusted until one is listed: a fresh install honors no identity header, and the
-//! start says so in the log. This module says who the caller is and whether the address is
-//! listed; what the caller may do is `core::auth`'s.
+//! No proxy is trusted until one is listed and the token is set: a fresh install honors no
+//! identity header, and the start says so in the log. This module says who the caller is and
+//! whether the address is listed; what the caller may do is `core::auth`'s.
 
 use super::config::Env;
 use axum::{
@@ -60,24 +61,21 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The whole trust decision, pure for tests: the peer must be a listed proxy and, when a token
-/// is configured, the request must carry it.
+/// The whole trust decision, pure for tests: the peer must be a listed proxy and the request
+/// must carry the configured token. With no token configured, no request is from the edge.
 pub fn is_edge_request(
     peer: IpAddr,
     headers: &HeaderMap,
     trusted: &[IpAddr],
     token: Option<&str>,
 ) -> bool {
-    if !is_trusted_proxy(peer, trusted) {
+    let Some(expected) = token else {
         return false;
-    }
-    match token {
-        None => true,
-        Some(expected) => headers
+    };
+    is_trusted_proxy(peer, trusted)
+        && headers
             .get(EDGE_TOKEN_HEADER)
-            .map(|v| same(v.as_bytes(), expected.as_bytes()))
-            .unwrap_or(false),
-    }
+            .is_some_and(|v| same(v.as_bytes(), expected.as_bytes()))
 }
 
 /// The edge as this process trusts it: the listed proxies and the token, read once at the
@@ -101,7 +99,7 @@ impl Edge {
     }
 
     /// From `SINGULARR_TRUSTED_PROXY_IPS` and `SINGULARR_EDGE_TOKEN`. Unset, the list is
-    /// empty: no proxy is trusted.
+    /// empty: no proxy is trusted. Without the token no listed proxy is trusted either.
     pub fn from_env(env: &dyn Env) -> Edge {
         let trusted = env
             .get(TRUSTED_PROXIES_VAR)
@@ -115,7 +113,7 @@ impl Edge {
         &self.trusted
     }
 
-    /// Whether an edge token is configured (for the start's log).
+    /// Whether an edge token is configured: without one, identity headers are refused.
     pub fn token_configured(&self) -> bool {
         self.token.is_some()
     }
@@ -149,7 +147,8 @@ fn strip(headers: &mut HeaderMap, from_edge: bool) {
 
 /// Axum middleware, with the [`Edge`] as its state
 /// (`axum::middleware::from_fn_with_state(edge, strip_untrusted_identity)`): remove the identity
-/// headers unless the request comes from the edge, and the edge token header always. Requires
+/// headers unless the request comes from the edge (an OPTIONS request never does), and the edge
+/// token header always. Requires
 /// the router to be served with `into_make_service_with_connect_info::<SocketAddr>()`.
 pub async fn strip_untrusted_identity(
     State(edge): State<Edge>,
@@ -157,7 +156,10 @@ pub async fn strip_untrusted_identity(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let from_edge = edge.is_edge_request(peer.ip(), req.headers());
+    // A preflight carries no identity: a sign-in proxy lets OPTIONS past its sign-in, so its
+    // identity headers would be the client's own.
+    let from_edge = *req.method() != axum::http::Method::OPTIONS
+        && edge.is_edge_request(peer.ip(), req.headers());
     strip(req.headers_mut(), from_edge);
     next.run(req).await
 }
@@ -222,8 +224,10 @@ mod tests {
         wrong.insert(EDGE_TOKEN_HEADER, "s3cre7".parse().unwrap());
         let none = HeaderMap::new();
 
-        // No token configured: the peer alone decides.
-        assert!(is_edge_request(proxy, &none, &trusted, None));
+        // No token configured: no request is from the edge, whatever it carries. The proxy's
+        // address alone is not the proxy's alone.
+        assert!(!is_edge_request(proxy, &none, &trusted, None));
+        assert!(!is_edge_request(proxy, &with, &trusted, None));
         assert!(!is_edge_request(lan, &with, &trusted, None));
         // Token configured: both are required.
         assert!(is_edge_request(proxy, &with, &trusted, Some("s3cret")));
@@ -326,7 +330,23 @@ mod tests {
             );
         }
 
-        // A listed proxy with the token keeps it; anyone else, or a wrong token, loses it.
+        // A listed proxy and no token set: the identity goes too.
+        let tokenless = Router::new()
+            .route("/", get(echo))
+            .layer(from_fn_with_state(
+                Edge::new(parse_trusted("192.0.2.10"), None),
+                strip_untrusted_identity,
+            ));
+        for token in ["", "s3cret"] {
+            assert_eq!(
+                send(tokenless.clone(), "192.0.2.10:5000", token).await,
+                "none token-gone",
+                "token {token:?}"
+            );
+        }
+
+        // A listed proxy with the token keeps it; anyone else, or a wrong token, loses it. (An
+        // OPTIONS request loses it from the proxy too: `an_options_request_carries_no_identity`.)
         let edge = Edge::new(parse_trusted("192.0.2.10"), Some("s3cret"));
         let app = Router::new()
             .route("/", get(echo))
@@ -340,6 +360,46 @@ mod tests {
                 send(app.clone(), peer, token).await,
                 expect,
                 "peer {peer}, token {token}"
+            );
+        }
+    }
+
+    /// An OPTIONS request carries no identity, from the listed proxy with its token too: a sign-in
+    /// proxy lets preflights past its sign-in, so a client's identity header would reach the
+    /// server as the owner's on the day a route answers OPTIONS.
+    #[tokio::test]
+    async fn an_options_request_carries_no_identity() {
+        use axum::{Router, body::Body, middleware::from_fn_with_state, routing::get};
+        use tower::ServiceExt;
+
+        async fn echo(headers: HeaderMap) -> String {
+            headers
+                .get("x-auth-request-email")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("none")
+                .to_string()
+        }
+        let edge = Edge::new(parse_trusted("192.0.2.10"), Some("s3cret"));
+        let app = Router::new()
+            .route("/", get(echo).options(echo))
+            .layer(from_fn_with_state(edge, strip_untrusted_identity));
+        for (method, expect) in [("GET", "devon@example.org"), ("OPTIONS", "none")] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri("/")
+                .header("x-auth-request-email", "devon@example.org")
+                .header(EDGE_TOKEN_HEADER, "s3cret")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "192.0.2.10:5000".parse::<SocketAddr>().unwrap(),
+            ));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                String::from_utf8(body.to_vec()).unwrap(),
+                expect,
+                "{method}"
             );
         }
     }

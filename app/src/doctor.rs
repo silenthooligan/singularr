@@ -148,6 +148,68 @@ fn needs(m: &Manifest, url: &str, user: Option<&str>, secret: &str) -> String {
     }
 }
 
+/// The edge token and who may read `/metrics`, as the workspace's configuration sets them.
+/// A listed proxy without the token fails: its identity headers are refused, so nobody signs in
+/// as the owner through it. Either token still the placeholder fails, as does one value for
+/// both. Pure, for its test; no token is ever printed.
+fn edge_and_metrics(config: &Config) -> Vec<Line> {
+    let b = &config.bootstrap;
+    let edge_fix = "Set SINGULARR_EDGE_TOKEN (openssl rand -hex 32) and have the proxy send it as \
+                    X-Edge-Token on every request";
+    let (level, found) = match (b.edge_token_set, b.edge_token_placeholder) {
+        (true, _) => (Level::Ok, "Set"),
+        (false, true) => (Level::Fail, "Still the placeholder"),
+        (false, false) if b.trusted_proxies.is_some() => (
+            Level::Fail,
+            "Not set: identity headers from the listed proxy are refused, so nobody signs in as \
+             the owner",
+        ),
+        (false, false) => (Level::Ok, "Not set; no trusted proxy"),
+    };
+    let metrics = if b.metrics_token_placeholder {
+        (
+            Level::Fail,
+            "Metrics".to_string(),
+            "SINGULARR_METRICS_TOKEN is still the placeholder".to_string(),
+            Some("Set it to the token the scraper sends, or leave it empty for an open /metrics"),
+        )
+    } else if b.metrics_token_is_edge_token {
+        (
+            Level::Fail,
+            "Metrics".to_string(),
+            "SINGULARR_METRICS_TOKEN is the edge token: whoever scrapes /metrics holds it"
+                .to_string(),
+            Some("Give SINGULARR_METRICS_TOKEN a value of its own (openssl rand -hex 32)"),
+        )
+    } else if b.metrics_token.is_some() {
+        (
+            Level::Ok,
+            "Metrics".to_string(),
+            "/metrics answers only to SINGULARR_METRICS_TOKEN".to_string(),
+            None,
+        )
+    } else {
+        (
+            Level::Warn,
+            "Metrics".to_string(),
+            "/metrics answers anyone who reaches the port".to_string(),
+            Some(
+                "Set SINGULARR_METRICS_TOKEN and give the scraper that bearer token, or keep the \
+                 port private",
+            ),
+        )
+    };
+    vec![
+        (
+            level,
+            "Edge token".to_string(),
+            found.to_string(),
+            Some(edge_fix),
+        ),
+        metrics,
+    ]
+}
+
 /// The proxies a listener trusts, as a line: `SINGULARR_TRUSTED_PROXY_IPS` for the workspace,
 /// `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS` for the portal.
 fn proxies(
@@ -367,13 +429,8 @@ pub async fn run() -> ExitCode {
         );
     }
 
-    if config.bootstrap.edge_token_placeholder {
-        report.line(
-            Level::Fail,
-            "Edge token",
-            "Still the placeholder",
-            Some("Set SINGULARR_EDGE_TOKEN to the token the proxy sends as X-Edge-Token"),
-        );
+    for (level, what, found, hint) in edge_and_metrics(&config) {
+        report.line(level, &what, &found, hint);
     }
 
     // Database and migrations. The libraries whose folders Singularr reads, for the folder checks
@@ -383,10 +440,14 @@ pub async fn run() -> ExitCode {
         Err(e) => report.line(
             Level::Fail,
             "Database",
-            &format!(
-                "{} unreachable: {e}",
-                redact_url(&config.bootstrap.database_url)
-            ),
+            &match e {
+                // The address itself cannot be used: the words say why and show it bare.
+                sqlx::Error::Configuration(why) => why.to_string(),
+                e => format!(
+                    "{} unreachable: {e}",
+                    redact_url(&config.bootstrap.database_url)
+                ),
+            },
             Some("Check DATABASE_URL and that the database exists"),
         ),
         Ok(pool) => {
@@ -792,6 +853,64 @@ mod tests {
             needs(plex, "PLEX_URL", None, "PLEX_TOKEN"),
             "PLEX_URL and PLEX_TOKEN"
         );
+    }
+
+    /// The edge token and `/metrics` as the doctor reads them: a proxy listed without a token
+    /// fails, since its identity headers are refused and nobody signs in as the owner through
+    /// it; `/metrics` open to anyone who reaches the port is a warning, behind its token it is
+    /// fine. No line shows a token.
+    #[test]
+    fn the_doctor_reports_the_edge_token_and_who_reads_the_metrics() {
+        use std::collections::BTreeMap;
+        let line = |vars: &[(&'static str, &'static str)], what: &str| {
+            let mut env = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
+            env.extend(vars.iter().copied());
+            let config = Config::from(&env).unwrap();
+            edge_and_metrics(&config)
+                .into_iter()
+                .find(|l| l.1 == what)
+                .map(|l| (l.0, format!("{} {}", l.2, l.3.unwrap_or_default())))
+        };
+        let proxy = ("SINGULARR_TRUSTED_PROXY_IPS", "192.0.2.10");
+        let (level, text) = line(&[proxy], "Edge token").expect("an edge token line");
+        assert_eq!(level, Level::Fail, "{text}");
+        assert!(
+            text.contains("refused") && text.contains("X-Edge-Token"),
+            "{text}"
+        );
+        let token = ("SINGULARR_EDGE_TOKEN", "edge-s3cret");
+        let (level, text) = line(&[proxy, token], "Edge token").expect("an edge token line");
+        assert_eq!(level, Level::Ok, "{text}");
+        assert!(!text.contains("edge-s3cret"), "{text}");
+        let (level, _) = line(&[proxy, ("SINGULARR_EDGE_TOKEN", "CHANGEME")], "Edge token")
+            .expect("an edge token line");
+        assert_eq!(level, Level::Fail);
+
+        let (level, text) = line(&[], "Metrics").expect("a metrics line");
+        assert_eq!(level, Level::Warn, "{text}");
+        assert!(text.contains("SINGULARR_METRICS_TOKEN"), "{text}");
+        let scrape = ("SINGULARR_METRICS_TOKEN", "scrape-s3cret");
+        let (level, text) = line(&[scrape], "Metrics").expect("a metrics line");
+        assert_eq!(level, Level::Ok, "{text}");
+        assert!(!text.contains("scrape-s3cret"), "{text}");
+
+        // The placeholder, in any case, fails for either token: it is no token.
+        for placeholder in ["CHANGEME", "changeme"] {
+            let (level, text) = line(
+                &[proxy, ("SINGULARR_EDGE_TOKEN", placeholder)],
+                "Edge token",
+            )
+            .expect("an edge token line");
+            assert_eq!(level, Level::Fail, "{placeholder}: {text}");
+            let (level, text) = line(&[("SINGULARR_METRICS_TOKEN", placeholder)], "Metrics")
+                .expect("a metrics line");
+            assert_eq!(level, Level::Fail, "{placeholder}: {text}");
+        }
+        // One value for both tokens fails: whoever scrapes /metrics would hold the edge's token.
+        let same = ("SINGULARR_METRICS_TOKEN", "edge-s3cret");
+        let (level, text) = line(&[proxy, token, same], "Metrics").expect("a metrics line");
+        assert_eq!(level, Level::Fail, "{text}");
+        assert!(!text.contains("edge-s3cret"), "{text}");
     }
 
     /// N4. The doctor reads each media mount, then each folder of a music, home video or other

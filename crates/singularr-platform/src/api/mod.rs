@@ -44,8 +44,9 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 #[async_trait]
 pub trait Report: Send + Sync + 'static {
     /// What `GET /api/v1/health` answers: the database, every integration's last call, the sync
-    /// and the policy in force. The answer is public: anyone who reaches the route reads it. The
-    /// route clears each integration's `last_error` before it answers.
+    /// and the policy in force. The route is public: it clears each integration's `last_error`
+    /// before it answers, and a caller that is not signed in reads the states and numbers alone
+    /// ([`Health::states_and_numbers`]).
     async fn health(&self) -> Health;
 
     /// What a key can be granted, area by area, with what each grant can be narrowed to:
@@ -101,16 +102,24 @@ pub fn hidden_for(caller: &Caller) -> &'static [&'static str] {
 
 // Handlers ---------------------------------------------------------------------------------------
 
-/// Liveness and engine reachability. No sign-in needed.
+/// Liveness and engine reachability. No sign-in needed: without one the answer holds states and
+/// numbers only (no version, policy, library or name).
 #[utoipa::path(get, path = "/api/v1/health", tag = "system", security(()),
     responses((status = 200, description = "The program is up. `status` says whether everything it depends on is.", body = Health)))]
-async fn health(State(state): State<PlatformState>) -> Json<Health> {
+async fn health(State(state): State<PlatformState>, headers: HeaderMap) -> Json<Health> {
     let mut health = state.report.health().await;
     // Why a call failed may name a host, a status or a path: never on the public route.
     for e in &mut health.engines {
         e.last_error = None;
     }
-    Json(health)
+    let signed_in = auth::identify(&headers, &state.pool, &state.owners)
+        .await
+        .is_ok();
+    Json(if signed_in {
+        health
+    } else {
+        health.states_and_numbers()
+    })
 }
 
 /// Who the caller is and what they may do beyond reading: a key's grants; the owner holds `all`.
@@ -370,26 +379,48 @@ mod tests {
         async fn health(&self) -> Health {
             Health {
                 status: "degraded".into(),
-                version: "test".into(),
+                version: Some("test".into()),
                 database: false,
                 sync_enabled: true,
-                policy_hash: "h".into(),
-                policy_source: "builtin".into(),
-                engines: vec![EngineStatus {
-                    engine: "radarr".into(),
-                    kind: "radarr".into(),
-                    library: None,
-                    configured: true,
-                    ok: false,
-                    version: None,
-                    last_sync_at: None,
-                    last_ok_at: None,
-                    last_error: Some("10.0.0.5 answered 500 for /api/v3/system/status".into()),
-                    latency_ms: None,
-                    latency_ms_history: Vec::new(),
-                    counts: serde_json::json!({}),
-                    failures: 3,
-                }],
+                policy_hash: Some("h".into()),
+                policy_source: Some("builtin".into()),
+                engines: vec![
+                    EngineStatus {
+                        engine: "radarr".into(),
+                        kind: "radarr".into(),
+                        library: None,
+                        configured: true,
+                        ok: false,
+                        version: None,
+                        last_sync_at: None,
+                        last_ok_at: None,
+                        last_error: Some("10.0.0.5 answered 500 for /api/v3/system/status".into()),
+                        latency_ms: None,
+                        latency_ms_history: Vec::new(),
+                        counts: serde_json::json!({}),
+                        failures: 3,
+                    },
+                    EngineStatus {
+                        engine: "plex".into(),
+                        kind: "plex".into(),
+                        library: Some("Films".into()),
+                        configured: true,
+                        ok: true,
+                        version: Some("1.41.3.9314".into()),
+                        last_sync_at: None,
+                        last_ok_at: None,
+                        last_error: None,
+                        latency_ms: Some(12),
+                        latency_ms_history: vec![10, 12],
+                        counts: serde_json::json!({
+                            "titles": 10,
+                            "server": "Living Room",
+                            "platform": "Linux",
+                            "plex_pass": true
+                        }),
+                        failures: 0,
+                    },
+                ],
             }
         }
     }
@@ -427,11 +458,22 @@ mod tests {
     }
 
     async fn ask(app: &Router, method: &str, path: &str) -> (StatusCode, serde_json::Value) {
-        let req = axum::http::Request::builder()
+        ask_with(app, method, path, &[]).await
+    }
+
+    async fn ask_with(
+        app: &Router,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = axum::http::Request::builder()
             .method(method.to_ascii_uppercase().as_str())
-            .uri(path)
-            .body(Body::empty())
-            .unwrap();
+            .uri(path);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let req = req.body(Body::empty()).unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
@@ -493,20 +535,84 @@ mod tests {
         assert!(asked >= 6, "{asked} operations asked");
     }
 
-    /// The public health answers without a caller and never says why a call failed.
+    /// The public health answers without a caller in states and numbers: never why a call
+    /// failed, and no version, policy, library or name an integration counted (the media
+    /// server's name, its platform). A signed-in caller reads the rest but the reason.
     #[tokio::test]
-    async fn the_public_health_names_no_failure_s_reason() {
+    async fn the_public_health_answers_states_and_numbers() {
+        use serde_json::json;
         let app = Router::new().nest("/api/v1", public()).with_state(state());
         let (status, health) = ask(&app, "get", "/api/v1/health").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             (
-                &health["engines"][0]["engine"],
-                &health["engines"][0]["failures"]
+                &health["status"],
+                &health["database"],
+                &health["sync_enabled"]
             ),
-            (&serde_json::json!("radarr"), &serde_json::json!(3))
+            (&json!("degraded"), &json!(false), &json!(true))
         );
-        assert!(health["engines"][0]["last_error"].is_null(), "{health}");
+        let (radarr, plex) = (&health["engines"][0], &health["engines"][1]);
+        assert_eq!(
+            (&radarr["engine"], &radarr["ok"], &radarr["failures"]),
+            (&json!("radarr"), &json!(false), &json!(3))
+        );
+        assert_eq!(
+            (
+                &plex["engine"],
+                &plex["ok"],
+                &plex["latency_ms"],
+                &plex["counts"]
+            ),
+            (
+                &json!("plex"),
+                &json!(true),
+                &json!(12),
+                &json!({"titles": 10})
+            )
+        );
+        for field in ["version", "policy_hash", "policy_source"] {
+            assert!(health.get(field).is_none(), "{field}: {health}");
+        }
+        for engine in [radarr, plex] {
+            for field in ["version", "library", "last_error"] {
+                assert!(engine[field].is_null(), "{field}: {health}");
+            }
+        }
+        let text = health.to_string();
+        for word in ["Living Room", "Linux", "Films", "1.41.3", "10.0.0.5"] {
+            assert!(
+                !text.contains(word),
+                "the public health says {word}: {text}"
+            );
+        }
+
+        let owner = [("x-auth-request-email", "owner@example.com")];
+        let (status, full) = ask_with(&app, "get", "/api/v1/health", &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&full["version"], &full["policy_source"]),
+            (&json!("test"), &json!("builtin"))
+        );
+        let plex = &full["engines"][1];
+        assert_eq!(
+            (
+                &plex["version"],
+                &plex["library"],
+                &plex["counts"]["server"]
+            ),
+            (
+                &json!("1.41.3.9314"),
+                &json!("Films"),
+                &json!("Living Room")
+            )
+        );
+        assert!(full["engines"][0]["last_error"].is_null(), "{full}");
+        // An address that is not an owner's is not signed in.
+        let stranger = [("x-auth-request-email", "guest@example.com")];
+        let (status, guest) = ask_with(&app, "get", "/api/v1/health", &stranger).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(guest.get("version").is_none(), "{guest}");
     }
 
     /// The keys' routes refuse every key, one granted every area too, before the database is

@@ -398,6 +398,11 @@ pub fn router_with_plex_authority(
     let protected = protected
         // What a key needs beyond reading, after the read check identified the caller.
         .layer(axum::middleware::from_fn(super::gates::gate))
+        // A session's writes come from the workspace itself, never from another site's page.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::origin::same_origin_writes,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             auth,
             singularr_platform::api::require_read,

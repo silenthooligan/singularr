@@ -294,10 +294,7 @@ fn read_only_views_show_what_the_environment_fixes() {
     );
     assert_eq!(find(&v, "people.requestOwners").value, Some(json!(["1"])));
     let db = find(&v, "system.database");
-    assert_eq!(
-        db.value,
-        Some(json!("postgres://singularr:***@10.0.0.83:5432/singularr"))
-    );
+    assert_eq!(db.value, Some(json!("postgres://10.0.0.83:5432/singularr")));
 }
 
 #[test]
@@ -305,6 +302,7 @@ fn secrets_are_never_sent() {
     let s = settings(&[
         ("SINGULARR_TMDB_TOKEN", "tmdb-secret-value"),
         ("SINGULARR_EDGE_TOKEN", "edge-secret-value"),
+        ("SINGULARR_METRICS_TOKEN", "metrics-secret-value"),
         ("SINGULARR_CONNECTION_KEY", "deployment-key-value"),
         ("SINGULARR_TVDB_KEY", "CHANGEME"),
     ]);
@@ -314,6 +312,7 @@ fn secrets_are_never_sent() {
         for secret in [
             "tmdb-secret-value",
             "edge-secret-value",
+            "metrics-secret-value",
             "deployment-key-value",
             "db-password-here",
         ] {
@@ -331,8 +330,13 @@ fn secrets_are_never_sent() {
         );
         // The placeholder is no value.
         assert_eq!(find(&v, "integrations.tvdbKey").set, Some(false));
-        let json = serde_json::to_value(find(&v, "people.edgeToken")).unwrap();
-        assert!(json.get("value").is_none() && json["set"] == json!(true));
+        for key in ["people.edgeToken", "people.metricsToken"] {
+            let json = serde_json::to_value(find(&v, key)).unwrap();
+            assert!(
+                json.get("value").is_none() && json["set"] == json!(true),
+                "{key}"
+            );
+        }
     }
     assert_eq!(s.value("integrations.tmdbToken"), Value::Null);
 }
@@ -673,6 +677,7 @@ fn a_settings_editor_requires_separate_grants_for_privileged_fields() {
         crate::processing::flows::SOURCE,
         "general.url",
         "general.signOutUrl",
+        "portal.url",
         "general.managementPath",
     ] {
         assert!(!Config::need_of(field).allows(&editor), "{field}");

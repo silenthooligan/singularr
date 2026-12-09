@@ -129,8 +129,9 @@ impl IntoResponse for Problem {
 pub type ReadyCheck =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
-/// `/healthz` answers 200 while the process runs; `/readyz` runs the check and answers 200 or
-/// 503 with the reason. Mount with `Router::merge`.
+/// `/healthz` answers 200 while the process runs; `/readyz` runs the check and answers 200
+/// `ready` or 503 `not ready`. Both need no sign-in, so they answer in fixed words: the reason
+/// goes to the log. Mount with `Router::merge`.
 pub fn health_routes<S: Clone + Send + Sync + 'static>(ready: ReadyCheck) -> Router<S> {
     Router::new()
         .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
@@ -140,11 +141,11 @@ pub fn health_routes<S: Clone + Send + Sync + 'static>(ready: ReadyCheck) -> Rou
                 let ready = ready.clone();
                 async move {
                     match ready().await {
-                        Ok(()) => (StatusCode::OK, "ready".to_string()),
-                        Err(reason) => (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            format!("not ready: {reason}"),
-                        ),
+                        Ok(()) => (StatusCode::OK, "ready"),
+                        Err(reason) => {
+                            tracing::warn!(reason = %reason, "not ready");
+                            (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+                        }
                     }
                 }
             }),
@@ -982,8 +983,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Fixed words: the reason is the log's, never the answer's.
         let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
-        assert_eq!(&body[..], b"not ready: db down");
+        assert_eq!(&body[..], b"not ready");
 
         let up: ReadyCheck = Arc::new(|| Box::pin(async { Ok(()) }));
         let res = health_routes::<()>(up)
@@ -1502,7 +1504,9 @@ mod tests {
         up.store(false, Ordering::SeqCst);
         let err = check_health(&addr.to_string(), wait).await.unwrap_err();
         assert!(
-            err.contains("503") && err.contains("the database does not answer"),
+            err.contains("503")
+                && err.contains("not ready")
+                && !err.contains("the database does not answer"),
             "{err}"
         );
         // The way out of the health command: that address with that one GET. Every other path

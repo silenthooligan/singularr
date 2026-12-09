@@ -61,6 +61,342 @@ async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
     assert!(asked > 100, "{asked} operations asked");
 }
 
+/// Every write of the API's document, sent with the owner's session from another site, is
+/// refused before it does anything (403 `singularr.cross_origin`): an `Origin` that is not the
+/// workspace's, or a `Sec-Fetch-Site` that is not `same-origin` or `none`. The same write from
+/// the workspace's own page, or from a client that sends neither header, goes on. No database:
+/// the refusal comes before the pool is touched.
+#[tokio::test]
+async fn every_write_of_the_owner_from_another_site_is_refused() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://x@127.0.0.1:1/x")
+        .unwrap();
+    let app = routes::router(state_with(
+        &pool,
+        Journal::new(),
+        &[("SINGULARR_OWNER_URL", "https://media.example.org")],
+    ));
+    let doc = serde_json::to_value(routes::openapi()).unwrap();
+    let owner = ("x-auth-request-email", "owner@example.com");
+    let elsewhere: [Vec<(&'static str, &'static str)>; 4] = [
+        vec![owner, ("origin", "https://elsewhere.example")],
+        vec![owner, ("origin", "null")],
+        vec![owner, ("sec-fetch-site", "cross-site")],
+        vec![owner, ("sec-fetch-site", "same-site")],
+    ];
+    let mut asked = tokio::task::JoinSet::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in ["post", "put", "patch", "delete"] {
+            if item.get(method).is_none() {
+                continue;
+            }
+            for headers in &elsewhere {
+                let (app, headers) = (app.clone(), headers.clone());
+                let (method, uri) = (method.to_ascii_uppercase(), filled(path));
+                asked.spawn(async move {
+                    let answer = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        call(&app, &method, &uri, &headers, None),
+                    )
+                    .await;
+                    let what = format!("{method} {uri} {headers:?}");
+                    match answer {
+                        Ok((status, _, problem))
+                            if status == StatusCode::FORBIDDEN
+                                && problem["code"] == "singularr.cross_origin" =>
+                        {
+                            None
+                        }
+                        Ok((status, _, problem)) => {
+                            Some(format!("{what}: {status} {}", problem["code"]))
+                        }
+                        Err(_) => Some(format!("{what}: no answer in 5 s")),
+                    }
+                });
+            }
+        }
+    }
+    let mut writes = 0;
+    let mut through = Vec::new();
+    while let Some(done) = asked.join_next().await {
+        writes += 1;
+        match done {
+            Ok(None) => {}
+            Ok(Some(line)) => through.push(line),
+            Err(e) => through.push(format!("a call panicked: {e}")),
+        }
+    }
+    through.sort();
+    assert!(writes > 4 * 50, "{writes} writes asked");
+    assert!(
+        through.is_empty(),
+        "{} of {writes} writes from another site were not refused, among them:\n{}",
+        through.len(),
+        through
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // A write the owner may make without a database, from each kind of caller.
+    let parse = r#"{"name": "Movie.2004.1080p.BluRay.x265-QxR"}"#;
+    for headers in [
+        vec![owner],
+        vec![
+            owner,
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "https://media.example.org"),
+        ],
+        vec![owner, ("sec-fetch-site", "none")],
+        vec![owner, ("origin", "https://media.example.org")],
+        vec![
+            owner,
+            ("origin", "http://10.0.0.5:7300"),
+            ("host", "10.0.0.5:7300"),
+        ],
+    ] {
+        let (status, _, answer) = call(
+            &app,
+            "POST",
+            "/api/v1/releases/parse",
+            &headers,
+            Some(parse),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{headers:?}: {answer}");
+    }
+    for headers in elsewhere {
+        let (status, _, answer) = call(
+            &app,
+            "POST",
+            "/api/v1/releases/parse",
+            &headers,
+            Some(parse),
+        )
+        .await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("singularr.cross_origin")),
+            "{headers:?}"
+        );
+    }
+}
+
+/// A key is no browser's session: no origin check holds it, whatever its request says of where
+/// it comes from. Every write of the API's document, sent with a key granted everything and
+/// another site's marks, is refused (403) only where it is refused without them: a route the
+/// owner alone may use. (A refusal changes nothing, so the second call finds what the first did.)
+#[tokio::test]
+async fn a_key_s_write_is_not_held_to_an_origin() {
+    let Some(t) = TestDb::new("key_origin").await else {
+        return;
+    };
+    let st = state(&t.pool, Journal::new());
+    let (everything, _) = granted(&st, "everything", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(st);
+    let doc = serde_json::to_value(routes::openapi()).unwrap();
+    let key = ("authorization", everything.as_str());
+    let elsewhere = [
+        key,
+        ("origin", "https://evil.example"),
+        ("sec-fetch-site", "cross-site"),
+    ];
+    let (mut writes, mut held) = (0, Vec::new());
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in ["post", "put", "patch", "delete"] {
+            if item.get(method).is_none() {
+                continue;
+            }
+            writes += 1;
+            let (method, uri) = (method.to_ascii_uppercase(), filled(path));
+            let body = (method != "DELETE").then_some("{}");
+            let (status, _, problem) = call(&app, &method, &uri, &elsewhere, body).await;
+            if status != StatusCode::FORBIDDEN {
+                continue;
+            }
+            let (plain, _, _) = call(&app, &method, &uri, &[key], body).await;
+            if plain != StatusCode::FORBIDDEN {
+                held.push(format!(
+                    "{method} {uri}: {status} {} with another site's marks, {plain} without",
+                    problem["code"]
+                ));
+            }
+        }
+    }
+    assert!(writes > 50, "{writes} writes asked");
+    assert!(
+        held.is_empty(),
+        "a key's write was held to where it comes from:\n{}",
+        held.join("\n")
+    );
+    let (status, _, answer) = call(
+        &app,
+        "POST",
+        "/api/v1/releases/parse",
+        &[
+            ("authorization", everything.as_str()),
+            ("origin", "https://elsewhere.example"),
+            ("sec-fetch-site", "cross-site"),
+        ],
+        Some(r#"{"name": "Movie.2004.1080p.BluRay.x265-QxR"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    t.drop_db().await;
+}
+
+/// A request to the served router from `peer`, as the listener hands it over: its status, its
+/// headers and its text.
+async fn served(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    peer: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut req = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let mut req = req.body(Body::empty()).unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        peer.parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// The series of the request metrics in a scrape, without their values.
+fn request_series(scrape: &str) -> std::collections::BTreeSet<String> {
+    scrape
+        .lines()
+        .filter(|l| l.starts_with("axum_http_requests"))
+        .map(|l| {
+            l.rsplit_once(' ')
+                .map_or(l, |(series, _)| series)
+                .to_string()
+        })
+        .collect()
+}
+
+/// The router the start serves, built as the start builds it (`front`): addresses that match no
+/// route are counted under one label however many there are, `/metrics` answers only to its
+/// token when one is set, and the owner is believed only from the listed proxy with the edge
+/// token.
+#[tokio::test]
+async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape() {
+    let Some(t) = TestDb::new("front").await else {
+        return;
+    };
+    let web = Folder::new("front-web");
+    web.file("index.html", 16);
+    // The process's one recorder: no other test of this binary installs one.
+    let metrics = singularr::front::Metrics::install().with_token(Some("scrape-token"));
+    let current = Arc::new(tokio::sync::RwLock::new(singularr::front::Current {
+        router: singularr::front::workspace(
+            state(&t.pool, Journal::new()),
+            None,
+            &metrics,
+            web.root(),
+        ),
+        authority: None,
+        replacing: false,
+    }));
+    let ready: singularr::core::http::ReadyCheck = Arc::new(|| Box::pin(async { Ok(()) }));
+    let listed = || vec!["192.0.2.10".parse::<std::net::IpAddr>().unwrap()];
+    let edge = singularr::core::identity::Edge::new(listed(), Some("edge-token"));
+    let app = singularr::front::router(current.clone(), edge, ready.clone(), &metrics);
+    let (proxy, stranger) = ("192.0.2.10:40000", "198.51.100.7:40000");
+    let owner = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("x-edge-token", "edge-token"),
+    ];
+    let scrape = [("authorization", "Bearer scrape-token")];
+
+    // Addresses no route answers, each a new one, asked by a stranger and by the owner.
+    async fn unknown(
+        app: &axum::Router,
+        numbers: std::ops::Range<usize>,
+        from: [(&str, &[(&str, &str)]); 2],
+    ) {
+        let long = "x".repeat(200);
+        for i in numbers {
+            for method in ["GET", "POST"] {
+                for (peer, headers) in from {
+                    let path = format!("/api/v1/nothing-{i}/{long}");
+                    served(app, method, &path, peer, headers).await;
+                }
+            }
+        }
+    }
+    let from = [(stranger, &[][..]), (proxy, &owner[..])];
+    unknown(&app, 0..5, from).await;
+    let (status, _, first) = served(&app, "GET", "/metrics", stranger, &scrape).await;
+    assert_eq!(status, StatusCode::OK);
+    let before = request_series(&first);
+    assert!(
+        before.iter().any(|s| s.contains(r#"endpoint="unmatched""#)),
+        "{first}"
+    );
+    unknown(&app, 5..305, from).await;
+    let (_, _, second) = served(&app, "GET", "/metrics", stranger, &scrape).await;
+    assert!(!second.contains("nothing-"), "an address became a label");
+    let after = request_series(&second);
+    // The first scrape counted itself after it answered; nothing else is new.
+    let grown: Vec<&String> = after
+        .difference(&before)
+        .filter(|s| !s.contains(r#"endpoint="/metrics""#))
+        .collect();
+    assert!(grown.is_empty(), "series added: {grown:?}");
+
+    // The owner is believed from the listed proxy with the edge token, and from nowhere else.
+    let whoami = "/api/v1/whoami";
+    let (status, _, me) = served(&app, "GET", whoami, proxy, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert!(me.contains(r#""kind":"owner""#), "{me}");
+    let (status, _, _) = served(&app, "GET", whoami, stranger, &owner).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let guessed = [owner[0], ("x-edge-token", "guess")];
+    let (status, _, _) = served(&app, "GET", whoami, proxy, &guessed).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // `/metrics` answers only to its token.
+    let guess = [("authorization", "Bearer scrape-tokem")];
+    for (peer, headers) in [
+        (stranger, &[][..]),
+        (stranger, &guess[..]),
+        (proxy, &owner[..]),
+    ] {
+        let (status, answer, text) = served(&app, "GET", "/metrics", peer, headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer} {headers:?}");
+        assert_eq!(answer["www-authenticate"], "Bearer");
+        assert!(!text.contains("axum_http_requests"), "{text}");
+    }
+
+    // A proxy listed without an edge token: its identity headers are refused.
+    let tokenless = singularr::front::router(
+        current,
+        singularr::core::identity::Edge::new(listed(), None),
+        ready,
+        &metrics,
+    );
+    let (status, _, _) = served(&tokenless, "GET", whoami, proxy, &owner[..1]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    t.drop_db().await;
+}
+
 #[tokio::test]
 async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     let Some(t) = TestDb::new("api").await else {

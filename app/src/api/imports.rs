@@ -3,7 +3,6 @@
 //! changes (`acquire`, narrowed to `imports`), taken from the owner's workspace alone when a
 //! browser sends them; none of them writes a file or asks a service anything.
 
-use super::portal_viewers::same_site_write;
 use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
@@ -13,7 +12,7 @@ use crate::core::schema::ProblemDoc;
 use crate::import::model::{ImportQuery, ImportView};
 use crate::import::{self, Asked, store};
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -69,18 +68,6 @@ async fn answered(state: &AppState, asked: Asked, id: i64) -> AppResult<Response
     }
 }
 
-/// A change a browser sends from a page of another site is refused: the owner's session rides
-/// along with any form. A request with no browser's marks (a key's) passes.
-fn from_workspace(state: &AppState, headers: &HeaderMap) -> AppResult<()> {
-    if same_site_write(headers, state.config.workspace.url.as_deref()) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(
-            "Change imports from the owner workspace.".into(),
-        ))
-    }
-}
-
 /// Retry: an import that closed refused, failed, not needed or canceled, or that needs a match,
 /// is examined again from the start; any other open one is looked at now. A canceled import is
 /// opened again by the owner alone, and a Retry asked again within moments is refused. Nothing
@@ -95,9 +82,7 @@ async fn import_retry(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    from_workspace(&state, &headers)?;
     // Reopening a canceled import is the owner's alone: the import says whether it is one.
     let owner = caller.owner_only("Reopening a canceled import").is_ok();
     let asked = import::retry(&state.pool, &state.journal, id, &caller.actor(), owner).await?;
@@ -114,9 +99,7 @@ async fn import_cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    from_workspace(&state, &headers)?;
     let asked = import::cancel(&state.pool, &state.journal, id, &caller.actor()).await?;
     answered(&state, asked, id).await
 }
@@ -132,9 +115,7 @@ async fn import_use_current(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    from_workspace(&state, &headers)?;
     let asked = import::use_current(&state.pool, &state.journal, id, &caller.actor()).await?;
     answered(&state, asked, id).await
 }

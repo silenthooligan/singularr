@@ -442,6 +442,99 @@ async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network
     assert!(hidden["sessions"][0]["network"].is_null());
 }
 
+/// Who watches what now is the `stats` grant's: a key without it, every other area granted, is
+/// refused the live sessions and reads the home page without a person or a player; a key with
+/// it reads both whole, as the owner does.
+#[tokio::test]
+async fn who_watches_now_needs_the_stats_grant() {
+    let Some(t) = TestDb::new("plays_session_grant").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        &session("playing", 60),
+    );
+    let journal = Journal::new();
+    let app = app(&t.pool, &journal, &recorded);
+    let owner = Caller::Owner {
+        email: OWNER.1.into(),
+    };
+    let mut bearer = BTreeMap::new();
+    for (name, grants) in [
+        (
+            "without stats",
+            Area::EACH
+                .into_iter()
+                .filter(|a| *a != Area::Stats)
+                .map(Grant::whole)
+                .collect::<Vec<_>>(),
+        ),
+        ("stats", vec![Grant::whole(Area::Stats)]),
+    ] {
+        let key = auth::create_key(
+            &t.pool,
+            &journal,
+            &owner,
+            &NewApiKey {
+                name: name.into(),
+                grants,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        bearer.insert(name, format!("Bearer {}", key.secret));
+    }
+    let sessions = "/api/v1/server/sessions";
+    let as_key = |name: &str| [("authorization", bearer[name].clone())];
+
+    let [(h, v)] = as_key("without stats");
+    let (status, refused) = get(&app, sessions, &[(h, v.as_str())]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "singularr.forbidden");
+    let (status, home) = get(&app, "/api/v1/home", &[(h, v.as_str())]).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let playing = &home["nowPlaying"][0];
+    assert!(playing["title"]["title"].is_string(), "{home}");
+    assert!(
+        playing["user"].is_null() && playing["player"].is_null(),
+        "{home}"
+    );
+
+    let mine = owner_get(&app, sessions).await;
+    assert!(mine["sessions"][0]["person"].is_string(), "{mine}");
+    let my_home = owner_get(&app, "/api/v1/home").await;
+    assert!(
+        my_home["nowPlaying"][0]["user"]["name"].is_string(),
+        "{my_home}"
+    );
+    assert!(my_home["nowPlaying"][0]["player"].is_string(), "{my_home}");
+
+    let [(h, v)] = as_key("stats");
+    let (status, granted) = get(&app, sessions, &[(h, v.as_str())]).await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    assert_eq!(
+        granted["sessions"][0]["person"],
+        mine["sessions"][0]["person"]
+    );
+    let (status, home) = get(&app, "/api/v1/home", &[(h, v.as_str())]).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert_eq!(
+        (
+            &home["nowPlaying"][0]["user"],
+            &home["nowPlaying"][0]["player"]
+        ),
+        (
+            &my_home["nowPlaying"][0]["user"],
+            &my_home["nowPlaying"][0]["player"]
+        )
+    );
+    t.drop_db().await;
+}
+
 #[tokio::test]
 async fn a_session_is_one_play_from_start_through_a_pause_to_its_end() {
     let Some(t) = TestDb::new("plays_live").await else {

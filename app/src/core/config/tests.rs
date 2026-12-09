@@ -246,6 +246,17 @@ fn a_placeholder_edge_token_is_told_apart_from_none() {
     let c = Config::from(&e).unwrap();
     assert!(c.bootstrap.edge_token_set && !c.bootstrap.edge_token_placeholder);
     assert!(!c.to_string().contains("a-real-token"));
+    // The placeholder in another case is the placeholder still, for both tokens: never a token.
+    for placeholder in ["changeme", "ChangeMe"] {
+        e.insert("SINGULARR_EDGE_TOKEN", placeholder);
+        e.insert("SINGULARR_METRICS_TOKEN", placeholder);
+        let c = Config::from(&e).unwrap();
+        assert!(
+            !c.bootstrap.edge_token_set && c.bootstrap.edge_token_placeholder,
+            "{placeholder}"
+        );
+        assert!(c.bootstrap.metrics_token.is_none(), "{placeholder}");
+    }
 }
 
 #[test]
@@ -273,10 +284,85 @@ fn the_printout_holds_no_secret() {
     ] {
         assert!(!text.contains(secret), "the printout leaks {secret}");
     }
-    assert!(text.contains("postgres://singularr:***@10.0.0.83:5432/singularr"));
+    assert!(
+        text.contains("postgres://10.0.0.83:5432/singularr"),
+        "{text}"
+    );
     assert!(text.contains("http://10.0.0.61:7979"));
     assert!(text.contains("RADARR_API_KEY set (32 characters)"));
     assert!(text.contains("SINGULARR_REQUESTS_DB_PASSWORD set (18 characters)"));
+
+    // An integration address with a user and a password in it, and a database address with its
+    // passwords in the query: each is printed without them.
+    let mut e = env();
+    e.insert(
+        "RADARR_URL",
+        "http://radarr-admin:radarr-url-password@10.0.0.61:7979/",
+    );
+    e.insert(
+        "DATABASE_URL",
+        "postgres://10.0.0.83:5432/singularr?user=singularr&password=query-password&sslpassword=key-password",
+    );
+    let text = Config::from(&e).unwrap().to_string();
+    for secret in [
+        "radarr-admin",
+        "radarr-url-password",
+        "query-password",
+        "key-password",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "the printout leaks {secret}: {text}"
+        );
+    }
+    assert!(text.contains("http://10.0.0.61:7979"), "{text}");
+    assert!(
+        text.contains("postgres://10.0.0.83:5432/singularr"),
+        "{text}"
+    );
+    // A database address whose `@` was lost: what is left does not read as an address, and
+    // none of it is printed.
+    e.insert(
+        "DATABASE_URL",
+        "postgres://singularr:typo-password10.0.0.83:5432/singularr",
+    );
+    let text = Config::from(&e).unwrap().to_string();
+    assert!(
+        !text.contains("typo-password"),
+        "the printout leaks it: {text}"
+    );
+    assert!(
+        text.contains("DATABASE_URL                   not an address"),
+        "{text}"
+    );
+    // The sign-out address and Plex's web app are printed the same way.
+    e.insert(
+        "SINGULARR_SIGN_OUT_URL",
+        "https://signout-user:signout-password@auth.example.org/oauth2/sign_out?rd=signout-query",
+    );
+    e.insert(
+        "SINGULARR_PLEX_WEB_URL",
+        "https://plex-user:plex-password@plex.example.org/web?token=plex-query",
+    );
+    let text = Config::from(&e).unwrap().to_string();
+    for secret in [
+        "signout-user",
+        "signout-password",
+        "signout-query",
+        "plex-user",
+        "plex-password",
+        "plex-query",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "the printout leaks {secret}: {text}"
+        );
+    }
+    assert!(
+        text.contains("https://auth.example.org/oauth2/sign_out"),
+        "{text}"
+    );
+    assert!(text.contains("https://plex.example.org/web"), "{text}");
 }
 
 #[test]

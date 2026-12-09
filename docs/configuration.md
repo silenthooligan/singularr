@@ -138,6 +138,13 @@ its database role can read its views. The call goes straight to the listen addre
 the environment (`HTTP_PROXY`, `ALL_PROXY`) does not carry it. The image holds no curl.
 `docker exec <container> /app/singularrd health` asks the same.
 
+`/healthz`, `/readyz` and `GET /api/v1/health` need no sign-in, so they answer in fixed words and
+numbers: `/readyz` says `ready` or `not ready` (the reason goes to the log), and the health answer
+without a sign-in or a key gives each part's state and its counts, with each integration's id and
+times of its last pass. The owner or any key, one without grants too, also reads the version, the
+policy and each integration's version, library and server name. No one reads why a call failed
+there.
+
 ## Notifications
 
 Before each message Singularr resolves the channel's destination, checks every address it gets, and sends to
@@ -207,8 +214,10 @@ To exercise both modes against the built image, run `python3 tools/test_stock_td
 | Setting | Default | Meaning |
 |---|---|---|
 | `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner |
-| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the sign-in proxy. Identity headers from any other peer are ignored. With none set, no identity header is trusted |
-| `SINGULARR_EDGE_TOKEN` | unset | a shared secret the proxy sends as `X-Edge-Token` with every request |
+| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the sign-in proxy, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted |
+| `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner, the start logs it and `singularrd doctor` fails "Edge token". `CHANGEME`, in any case, stops the start |
+| `SINGULARR_METRICS_TOKEN` | unset | the bearer token `/metrics` answers to (`Authorization: Bearer <token>`). Unset, `/metrics` answers anyone who reaches the port and `singularrd doctor` warns. `CHANGEME`, in any case, stops the start. Give it a value of its own: the doctor fails the edge token's value here |
+| `SINGULARR_BIND` | `127.0.0.1` | read by the compose file, not by Singularr: the host address the workspace's port is published on. Set it to the address a proxy on another host reaches; an IPv6 address goes in brackets (`[::1]`) |
 
 The proxy signs the person in and passes the address in `X-Auth-Request-Email`. That is
 oauth2-proxy's header. Authelia, Authentik and Caddy's `forward_auth` can set it too. Programs use API

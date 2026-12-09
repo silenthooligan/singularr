@@ -3341,7 +3341,7 @@ async fn the_platform_s_routes_answer_on_their_own() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use singularr_platform::api::{self, PlatformState, Report};
-    use singularr_platform::model::Health;
+    use singularr_platform::model::{EngineStatus, Health};
     use tower::ServiceExt;
     let Some(t) = TestDb::new("platform_api").await else {
         return;
@@ -3352,12 +3352,26 @@ async fn the_platform_s_routes_answer_on_their_own() {
         async fn health(&self) -> Health {
             Health {
                 status: "ok".into(),
-                version: "test".into(),
+                version: Some("test".into()),
                 database: true,
                 sync_enabled: false,
-                policy_hash: "h".into(),
-                policy_source: "builtin".into(),
-                engines: Vec::new(),
+                policy_hash: Some("h".into()),
+                policy_source: Some("builtin".into()),
+                engines: vec![EngineStatus {
+                    engine: "plex".into(),
+                    kind: "plex".into(),
+                    library: Some("Films".into()),
+                    configured: true,
+                    ok: false,
+                    version: Some("1.41.3.9314".into()),
+                    last_sync_at: None,
+                    last_ok_at: None,
+                    last_error: Some("10.0.0.5 answered 500 for /status".into()),
+                    latency_ms: None,
+                    latency_ms_history: Vec::new(),
+                    counts: json!({"titles": 10, "server": "Living Room"}),
+                    failures: 1,
+                }],
             }
         }
     }
@@ -3408,10 +3422,20 @@ async fn the_platform_s_routes_answer_on_their_own() {
         |method: &'static str, path: &str, as_owner: bool, body: Option<serde_json::Value>| {
             ask_as(method, path, as_owner.then(owner).flatten(), body)
         };
+    // Without a caller the health is states and numbers; signed in, it is whole.
     let (status, health) = ask("GET", "/api/v1/health", false, None).await;
     assert_eq!(
-        (status, &health["status"], &health["policy_source"]),
-        (StatusCode::OK, &json!("ok"), &json!("builtin"))
+        (status, &health["status"], &health["database"]),
+        (StatusCode::OK, &json!("ok"), &json!(true))
+    );
+    assert!(
+        health.get("policy_source").is_none() && health.get("version").is_none(),
+        "{health}"
+    );
+    let (status, health) = ask("GET", "/api/v1/health", true, None).await;
+    assert_eq!(
+        (status, &health["policy_source"], &health["version"]),
+        (StatusCode::OK, &json!("builtin"), &json!("test"))
     );
     let (status, _) = ask("GET", "/api/v1/whoami", false, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -3439,6 +3463,24 @@ async fn the_platform_s_routes_answer_on_their_own() {
         "{page}"
     );
     let reader = format!("Bearer {}", made["secret"].as_str().unwrap());
+    // A key, one without grants too, reads the health whole but for why a call failed.
+    let (status, health) = ask_as(
+        "GET",
+        "/api/v1/health",
+        Some(("authorization", reader.clone())),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (
+            status,
+            &health["version"],
+            &health["engines"][0]["counts"]["server"]
+        ),
+        (StatusCode::OK, &json!("test"), &json!("Living Room")),
+        "{health}"
+    );
+    assert!(health["engines"][0]["last_error"].is_null(), "{health}");
     let (status, refused) = ask_as(
         "DELETE",
         &format!("/api/v1/keys/{id}"),

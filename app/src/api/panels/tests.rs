@@ -34,17 +34,21 @@ fn row(ok: bool) -> EngineStateRow {
     }
 }
 
+/// The integrations answer shows an address as the start's printout does: without its user,
+/// its password or its query.
 #[test]
 fn an_address_loses_its_credentials() {
+    use crate::core::config::redact_url;
     assert_eq!(
-        without_credentials("http://admin:pw@10.0.0.61:7878/api"),
+        redact_url("http://admin:pw@10.0.0.61:7878/api"),
         "http://10.0.0.61:7878/api"
     );
+    assert_eq!(redact_url("http://10.0.0.61:7878"), "http://10.0.0.61:7878");
     assert_eq!(
-        without_credentials("http://10.0.0.61:7878"),
-        "http://10.0.0.61:7878"
+        redact_url("http://10.0.0.61:7878/api?apikey=0123456789abcdef#part"),
+        "http://10.0.0.61:7878/api"
     );
-    assert_eq!(without_credentials("not an address"), "not an address");
+    assert_eq!(redact_url("not an address"), "not an address");
 }
 
 #[test]
@@ -514,19 +518,21 @@ fn the_configuration_s_own_checks() {
         checks.iter().any(|c| c.state == "warn"),
         "the owner list is empty"
     );
-    // No token: a warning only when a proxy is trusted, since only then is a header honored.
+    // No token: down when a proxy is listed, since its identity headers are then refused and
+    // nobody signs in as the owner through it; with no proxy listed no header is honored anyway.
     let edge_state = |e: &BTreeMap<&str, &str>| {
         let checks = config_checks(&Config::from(e).unwrap());
-        checks
-            .into_iter()
-            .find(|c| c.id == "edge-token")
-            .unwrap()
-            .state
+        let edge = checks.into_iter().find(|c| c.id == "edge-token").unwrap();
+        (edge.state, edge.detail)
     };
     let mut e = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
-    assert_eq!(edge_state(&e), "ok");
+    assert_eq!(edge_state(&e).0, "ok");
     e.insert("SINGULARR_TRUSTED_PROXY_IPS", "192.0.2.10");
-    assert_eq!(edge_state(&e), "warn");
+    let (state, detail) = edge_state(&e);
+    assert_eq!(state, "down");
+    assert!(detail.contains("refused"), "{detail}");
+    e.insert("SINGULARR_EDGE_TOKEN", "s3cret");
+    assert_eq!(edge_state(&e).0, "ok");
     assert_eq!(worst(["ok", "warn", "ok"]), "warn");
     assert_eq!(worst(["warn", "down"]), "down");
     assert_eq!(worst([]), "ok");

@@ -477,19 +477,46 @@ pub struct EngineStatus {
     pub failures: i32,
 }
 
-/// The answer of `GET /api/v1/health`.
+/// The answer of `GET /api/v1/health`. A caller that is not signed in reads states and numbers
+/// alone: no version, no policy, and of each integration no version, library or counted word.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Health {
     /// `ok` when the database answers and every configured engine answered its last call,
     /// otherwise `degraded`.
     pub status: String,
-    pub version: String,
+    /// This build's version. Signed in only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub database: bool,
     /// False when `SINGULARR_SYNC_ENABLED` is off: the catalog is served but not refreshed.
     pub sync_enabled: bool,
-    pub policy_hash: String,
-    pub policy_source: String,
+    /// The policy in force. Signed in only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_hash: Option<String>,
+    /// Where the policy in force comes from. Signed in only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_source: Option<String>,
     pub engines: Vec<EngineStatus>,
+}
+
+impl Health {
+    /// What a caller that is not signed in reads: the states and the numbers. Never why a call
+    /// failed, and no version, policy, library or word an integration counted (a media server's
+    /// name or platform).
+    pub fn states_and_numbers(mut self) -> Health {
+        self.version = None;
+        self.policy_hash = None;
+        self.policy_source = None;
+        for e in &mut self.engines {
+            e.version = None;
+            e.library = None;
+            e.last_error = None;
+            if let Some(counts) = e.counts.as_object_mut() {
+                counts.retain(|_, v| v.is_number());
+            }
+        }
+        self
+    }
 }
 
 #[cfg(test)]

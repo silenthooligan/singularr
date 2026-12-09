@@ -527,7 +527,7 @@ async fn photo(
 /// bitrate) and the bandwidth it takes. 502 when no server answers; a server that does not
 /// answer while another does plays nothing as far as the answer knows.
 #[utoipa::path(get, path = "/api/v1/server/sessions", tag = "server",
-    responses((status = 200, body = Sessions), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = Sessions), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Sessions> {
     if state.engines.media_servers.is_empty() {
         return Ok(Json(Sessions {

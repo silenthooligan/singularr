@@ -73,6 +73,11 @@ async fn serve(
     let Some(path) = decode(uri.path()) else {
         return not_found(&client, &method).await;
     };
+    // An address a browser would read as another site's (two slashes, a backslash, or a
+    // control character it drops) leads nowhere: no answer moves the browser to it.
+    if path.starts_with("//") || path.contains('\\') || path.chars().any(char::is_control) {
+        return not_found(&client, &method).await;
+    }
     if let Some(to) = moved(&path) {
         return redirect(StatusCode::FOUND, to, uri.query());
     }
@@ -541,6 +546,32 @@ mod tests {
             assert!(text(res).await.contains("Not here"), "{uri}");
         }
         let _ = std::fs::remove_file(dir.parent().unwrap().join("singularr-client-secret.html"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An address a browser would read as another site's (two slashes, a backslash, or a
+    /// control character it drops) leads nowhere: no answer moves the browser there.
+    #[tokio::test]
+    async fn no_address_moves_the_browser_to_another_site() {
+        let dir = site("elsewhere");
+        for uri in [
+            "//evil.example/x.html",
+            "/%2f%2fevil.example/x.html",
+            "/%2F/evil.example/x.html",
+            "/%5Cevil.example/x.html",
+            "/%5C%5Cevil.example/x.html",
+            "/%09/evil.example/x.html",
+            "/%0d%0a/evil.example/x.html",
+            "//guide",
+            "//movies/42",
+        ] {
+            let res = get(&dir, uri, &[]).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+            assert!(!res.headers().contains_key(header::LOCATION), "{uri}");
+        }
+        // The client's own addresses still move.
+        let res = get(&dir, "/movies.html", &[]).await;
+        assert_eq!(res.headers()[header::LOCATION], "/movies");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
