@@ -1612,6 +1612,9 @@ pub struct Target {
     /// Who posts there, for logs and metrics: `notify:slack`.
     pub label: String,
     url: Url,
+    /// The name its waits are kept under (a `Retry-After`, the rate's spacing), when it is not
+    /// its label: a target made for one call waits alone and is counted with its kind.
+    waits: Option<String>,
 }
 
 impl Target {
@@ -1626,7 +1629,20 @@ impl Target {
         Ok(Target {
             label: label.to_string(),
             url: parsed,
+            waits: None,
         })
+    }
+
+    /// The same target, its waits kept under `name` while logs and metrics count it under its
+    /// label: a target made for one call (a test's) waits for no other.
+    pub fn waiting_as(mut self, name: &str) -> Target {
+        self.waits = Some(name.to_string());
+        self
+    }
+
+    /// The name its waits are kept under: its own, or its label.
+    pub fn waits(&self) -> &str {
+        self.waits.as_deref().unwrap_or(&self.label)
     }
 
     /// `host:port`, for the startup log. The rest of the address is not shown.
@@ -1678,6 +1694,16 @@ impl Targets {
             .iter()
             .map(|(key, target)| (key.clone(), target.clone()))
             .collect()
+    }
+
+    /// The target listed under `key`, when it takes this call.
+    pub fn taking(&self, key: &str, method: Method, url: &Url) -> Option<Target> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .filter(|target| target.takes(method, url))
+            .cloned()
     }
 
     /// The target that takes this call.
@@ -1751,6 +1777,27 @@ pub trait Transport: Send + Sync {
             return Err(format!("{TOO_LARGE}: more than {limit} bytes"));
         }
         Ok(res)
+    }
+
+    /// The addresses a host name resolves to at `port`, for a call judged by its addresses
+    /// before it goes (a notification's). A transport that resolves nothing refuses.
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        Err(format!("{host}:{port} is not resolved here"))
+    }
+
+    /// Send to the URL's host at these addresses only (those it was judged at), then read the
+    /// answer up to `limit` bytes. A transport that cannot connect by address refuses: sent by
+    /// name, the call would skip the judgment of its addresses. A test's transport that records
+    /// the addresses says so itself.
+    async fn send_pinned(
+        &self,
+        url: Url,
+        req: &OutRequest,
+        limit: usize,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<OutResponse, String> {
+        let _ = (url, req, limit, addrs);
+        Err("This way out cannot send to the addresses judged".to_string())
     }
 
     /// Whether the sender sleeps through its waits: a `Retry-After`, a backoff, the rate's

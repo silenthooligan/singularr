@@ -69,6 +69,9 @@ pub struct Server {
     /// The sign-in name. `None`: the server is not signed in to.
     pub user: Option<String>,
     pub password: Option<String>,
+    /// The addresses the host was judged at: the connection goes to these and to no other.
+    /// None: nothing is sent.
+    pub addrs: Vec<std::net::SocketAddr>,
 }
 
 /// A server shows whether it has a password, never the password.
@@ -80,6 +83,7 @@ impl fmt::Debug for Server {
             .field("security", &self.security)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "set"))
+            .field("addrs", &self.addrs)
             .finish()
     }
 }
@@ -567,14 +571,15 @@ async fn secure(
         .map_err(|e| Failure::Io(format!("TLS: {e}")))
 }
 
-/// Connect to the channel's server, protect the connection as the channel says, and hand
-/// the message over.
+/// Connect to the channel's server at the addresses judged, protect the connection as the
+/// channel says (TLS checks the host name as written), and hand the message over.
 async fn deliver(server: &Server, mail: &Mail) -> Result<String, Failure> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let message = mail.render(Utc::now(), &token);
-    let tcp = TcpStream::connect((server.host.as_str(), server.port))
-        .await
-        .map_err(io)?;
+    if server.addrs.is_empty() {
+        return Err(Failure::Io("Host not found".to_string()));
+    }
+    let tcp = TcpStream::connect(&server.addrs[..]).await.map_err(io)?;
     match server.security {
         Security::Plain => converse(tcp, server, mail, &message).await,
         Security::Tls => {
@@ -700,7 +705,6 @@ pub mod recorded {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::DuplexStream;
 
     fn decoded(encoded: &str) -> String {
         let mut bytes = Vec::new();
@@ -727,6 +731,7 @@ mod tests {
             security: Security::StartTls,
             user: user.map(str::to_string),
             password: user.map(|_| "hunter2-password".to_string()),
+            addrs: Vec::new(),
         }
     }
 
@@ -873,7 +878,11 @@ mod tests {
 
     /// A mail server in memory: it answers as the script says and keeps every line it is
     /// sent. `refuse` names the command it says no to, with the words it says.
-    async fn serve(stream: DuplexStream, offer: &str, refuse: Option<(&str, &str)>) -> Vec<String> {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        offer: &str,
+        refuse: Option<(&str, &str)>,
+    ) -> Vec<String> {
         let mut io = BufReader::new(stream);
         let mut seen = Vec::new();
         io.write_all(b"220 mail.example.org ESMTP ready\r\n")
@@ -937,6 +946,55 @@ mod tests {
         let message = mail().render(at, "abc123");
         let result = converse(ours, &server, &mail(), &message).await;
         (result, serving.await.unwrap())
+    }
+
+    /// The mail goes to the addresses judged, by no name: a server named `mail.invalid`, which
+    /// never resolves, takes it at the address it was judged at. With TLS the certificate is asked
+    /// for by the name as written: the hello names `mail.invalid`, not the address.
+    #[tokio::test]
+    async fn a_message_goes_to_the_addresses_judged_and_tls_asks_for_the_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve(stream, "AUTH LOGIN", None).await
+        });
+        let mut server = Server {
+            host: "mail.invalid".to_string(),
+            port: addr.port(),
+            security: Security::Plain,
+            user: None,
+            password: None,
+            addrs: vec![addr],
+        };
+        let sent = Smtp::new(Duration::from_secs(10))
+            .send(&server, &mail())
+            .await;
+        assert!(sent.is_ok(), "{sent:?}");
+        assert!(serving.await.unwrap().iter().any(|line| line == "QUIT"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hello = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut seen)
+                .await
+                .unwrap_or(0);
+            seen.truncate(n);
+            seen
+        });
+        server.port = addr.port();
+        server.addrs = vec![addr];
+        server.security = Security::Tls;
+        let refused = Smtp::new(Duration::from_secs(10))
+            .send(&server, &mail())
+            .await;
+        assert!(refused.is_err(), "the stub speaks no TLS");
+        let hello = hello.await.unwrap();
+        let names = |text: &[u8]| hello.windows(text.len()).any(|w| w == text);
+        assert!(names(b"mail.invalid"), "the hello names no host");
+        assert!(!names(b"127.0.0.1"));
     }
 
     #[tokio::test]

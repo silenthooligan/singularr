@@ -28,6 +28,8 @@ pub struct ChannelRow {
     pub created_by: String,
     pub updated_at: DateTime<Utc>,
     pub updated_by: String,
+    /// Who set where it sends, as the journal names them: what its destination is judged by.
+    pub destination_by: String,
 }
 
 /// A channel shows its secrets' names, never their values.
@@ -48,7 +50,7 @@ impl std::fmt::Debug for ChannelRow {
 }
 
 const CHANNEL: &str = "id, type, name, enabled, settings, secrets, events, kinds, last_event,
-    created_at, created_by, updated_at, updated_by";
+    created_at, created_by, updated_at, updated_by, destination_by";
 
 /// What a channel is written with.
 pub struct ChannelWrite<'a> {
@@ -61,6 +63,8 @@ pub struct ChannelWrite<'a> {
     pub kinds: &'a [String],
     /// Who writes it, as the journal names them.
     pub by: &'a str,
+    /// Who set where it sends: the writer when the destination is new, else as it was.
+    pub destination_by: &'a str,
 }
 
 pub async fn insert_channel(
@@ -69,8 +73,9 @@ pub async fn insert_channel(
 ) -> Result<ChannelRow, sqlx::Error> {
     sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO notification_channels
-             (type, name, enabled, settings, secrets, events, kinds, created_by, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+             (type, name, enabled, settings, secrets, events, kinds, created_by, updated_by,
+              destination_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
          RETURNING {CHANNEL}"
     )))
     .bind(c.kind)
@@ -81,6 +86,7 @@ pub async fn insert_channel(
     .bind(c.events)
     .bind(c.kinds)
     .bind(c.by)
+    .bind(c.destination_by)
     .fetch_one(conn)
     .await
 }
@@ -94,7 +100,7 @@ pub async fn update_channel(
     sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE notification_channels
          SET type = $2, name = $3, enabled = $4, settings = $5, secrets = $6, events = $7,
-             kinds = $8, updated_by = $9, updated_at = now()
+             kinds = $8, updated_by = $9, updated_at = now(), destination_by = $10
          WHERE id = $1
          RETURNING {CHANNEL}"
     )))
@@ -107,6 +113,7 @@ pub async fn update_channel(
     .bind(c.events)
     .bind(c.kinds)
     .bind(c.by)
+    .bind(c.destination_by)
     .fetch_optional(conn)
     .await
 }
@@ -264,19 +271,28 @@ pub async fn insert_attempt(
     .await
 }
 
-/// The deliveries due at `now`, the longest waiting first.
+/// A round's deliveries of one channel at most: one channel's backlog leaves the others room.
+const PER_CHANNEL: i64 = 10;
+
+/// The deliveries due at `now`, the longest waiting first, [`PER_CHANNEL`] of each channel at
+/// most.
 pub async fn due(
     pool: &PgPool,
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<DeliveryRow>, sqlx::Error> {
     sqlx::query_as::<_, DeliveryRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {DELIVERY} FROM notification_deliveries
-         WHERE state = 'pending' AND next_at <= $1
+        "SELECT {DELIVERY} FROM (
+             SELECT *, row_number() OVER (PARTITION BY channel_id ORDER BY next_at, id) AS place
+             FROM notification_deliveries
+             WHERE state = 'pending' AND next_at <= $1
+         ) due
+         WHERE place <= $3
          ORDER BY next_at, id LIMIT $2"
     )))
     .bind(now)
     .bind(limit)
+    .bind(PER_CHANNEL)
     .fetch_all(pool)
     .await
 }
@@ -288,6 +304,24 @@ pub async fn next_due(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Erro
     )
     .fetch_one(pool)
     .await
+}
+
+/// A channel's waiting deliveries wait until `until` at least: its destination asked to wait.
+/// No attempt is counted.
+pub async fn postpone(
+    pool: &PgPool,
+    channel_id: i64,
+    until: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE notification_deliveries SET next_at = $2
+         WHERE channel_id = $1 AND state = 'pending' AND next_at < $2",
+    )
+    .bind(channel_id)
+    .bind(until)
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected())
 }
 
 /// Take a waiting delivery for an attempt, before anything is sent. Returns the number of the

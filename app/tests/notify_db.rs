@@ -581,7 +581,7 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
         .await
         .unwrap();
     recorded.answer(Method::Post, SLACK, 404, "no_service");
-    let tested = n.test_saved(slack.id).await.unwrap();
+    let tested = n.test_saved(slack.id, OWNER).await.unwrap();
     assert!(!tested.ok);
     assert_eq!(
         (tested.status, tested.detail.as_str()),
@@ -592,7 +592,7 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
     assert!(recorded_test[0].test && recorded_test[0].state == "failed");
     assert_eq!(Some(recorded_test[0].id), tested.delivery);
     recorded.answer(Method::Post, SLACK, 200, "ok");
-    assert!(n.test_saved(slack.id).await.unwrap().ok);
+    assert!(n.test_saved(slack.id, OWNER).await.unwrap().ok);
     let posted = recorded.calls_sent();
     let Body::Json(text) = &posted.last().unwrap().body else {
         panic!("Slack is sent JSON");
@@ -606,7 +606,7 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
     .unwrap();
     let mut previews = std::collections::HashSet::new();
     for _ in 0..2 {
-        let outcome = n.test_unsaved(&signed).await.unwrap();
+        let outcome = n.test_unsaved(&signed, OWNER).await.unwrap();
         assert!(!outcome.ok && !outcome.detail.contains(SIGNING));
         let sent = recorded.calls_sent();
         let req = sent.last().unwrap();
@@ -647,6 +647,7 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
                 json!({"type": "discord", "name": "New", "settings": {"url": DISCORD_NEW}}),
             )
             .unwrap(),
+            OWNER,
         )
         .await
         .unwrap();
@@ -673,13 +674,14 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
         1
     );
     // A change is tested before it is saved, with the stored secret where the form left it
-    // empty; the mail server's refusal comes back in its words.
+    // empty while the destination stays; the mail server's refusal comes back in its words.
     mails.refuse("535 5.7.8 Authentication failed");
     let refused = n
         .test_unsaved(
             &serde_json::from_value::<TestInput>(json!({"type": "email", "channel": mail.id,
-                "settings": {"password": "", "port": 465, "security": "tls"}}))
+                "settings": {"password": "", "from": "media@example.org"}}))
             .unwrap(),
+            OWNER,
         )
         .await
         .unwrap();
@@ -689,8 +691,27 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
     );
     let tried = mails.sent();
     assert_eq!(tried.len(), 1);
-    assert_eq!(tried[0].0.port, 465);
+    assert_eq!(tried[0].0.port, 587);
     assert_eq!(tried[0].0.password.as_deref(), Some("mail-password-value"));
+    // Another port and transport is another destination: the stored password does not go
+    // there, and nothing is sent.
+    let errors = invalid(
+        n.test_unsaved(
+            &serde_json::from_value::<TestInput>(json!({"type": "email", "channel": mail.id,
+                "settings": {"password": "", "port": 465, "security": "tls"}}))
+            .unwrap(),
+            OWNER,
+        )
+        .await,
+    );
+    assert_eq!(
+        errors,
+        BTreeMap::from([(
+            "settings.password".to_string(),
+            "Required for a new destination".to_string()
+        )])
+    );
+    assert_eq!(mails.sent().len(), 1);
     // What is not a channel is refused before anything is sent.
     let errors = invalid(
         n.test_unsaved(
@@ -698,6 +719,7 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
                 json!({"type": "gotify", "settings": {"server": "not a url"}}),
             )
             .unwrap(),
+            OWNER,
         )
         .await,
     );
@@ -888,7 +910,9 @@ fn app_state(pool: &PgPool, journal: Journal, out: &Outbound, mails: Arc<Mails>)
         native_searches: Default::default(),
         guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, out)),
-        notify: Notifier::new(pool.clone(), journal.clone(), out.clone(), mails),
+        // Listening where no test sends but the one that checks it is refused.
+        notify: Notifier::new(pool.clone(), journal.clone(), out.clone(), mails)
+            .listening("203.0.113.50:3000".parse().unwrap()),
         config,
         pool: pool.clone(),
         journal,
@@ -1386,3 +1410,8 @@ async fn a_round_gives_back_the_attempts_a_dropped_round_left_sending() {
     assert_eq!(state, ("sent".into(), 2, 200));
     t.drop_db().await;
 }
+
+// Where a channel's messages may go ------------------------------------------------------------
+
+#[path = "notify_cases/destinations.rs"]
+mod destinations;

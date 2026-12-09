@@ -8,7 +8,7 @@
 //! has one) and, when the channel has a secret, `Authorization: Bearer <secret>`.
 
 use super::model::{
-    ChannelType, Checked, EVENTS, Notice, Tone, group_of, label_of, target, tone_of,
+    ChannelType, Checked, EVENTS, Notice, Tone, artwork, group_of, label_of, target, tone_of,
 };
 use crate::core::smtp::{Mail, Mailbox};
 use chrono::SecondsFormat;
@@ -70,12 +70,12 @@ fn text_of(n: &Notice) -> String {
     if about.is_empty() { headline(n) } else { about }
 }
 
-/// The poster's address, when it is one a destination can fetch.
+/// The poster's address, when it is on an artwork host the page's content policy allows.
 fn poster(n: &Notice) -> Option<&str> {
     n.title
         .as_ref()
         .and_then(|t| t.poster.as_deref())
-        .filter(|p| p.starts_with("https://") || p.starts_with("http://"))
+        .filter(|p| artwork(p))
 }
 
 /// The time in words every destination reads alike.
@@ -183,12 +183,12 @@ fn slack(n: &Notice) -> Value {
             ),
         }],
     }));
-    json!({"text": cut(&headline(n), 3000), "blocks": blocks})
+    json!({"text": cut(&slack_text(&headline(n)), 3000), "blocks": blocks})
 }
 
 fn discord(n: &Notice) -> Value {
     let mut embed = json!({
-        "title": cut(&headline(n), 256),
+        "title": cut(&markdown(&headline(n)), 256),
         "description": cut(&markdown(&text_of(n)), 4096),
         "color": tone_of(&n.event).color(),
         "timestamp": n.at.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -231,8 +231,12 @@ pub fn webhook_signature(secret: &str, delivery: &str, timestamp: i64, body: &[u
     format!("v1={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-/// The webhook's document.
+/// The webhook's document. Its title card keeps a poster from an artwork host only.
 pub fn webhook(n: &Notice) -> Value {
+    let title = n.title.clone().map(|mut card| {
+        card.poster = card.poster.filter(|p| artwork(p));
+        card
+    });
     json!({
         "event": n.event,
         "label": label_of(&n.event),
@@ -242,7 +246,7 @@ pub fn webhook(n: &Notice) -> Value {
         "kind": n.kind,
         "summary": n.summary,
         "subject": n.subject,
-        "title": n.title,
+        "title": title,
         "facts": n.facts,
         "link": n.link,
         "journal": n.journal,

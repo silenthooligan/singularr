@@ -394,3 +394,65 @@ fn a_destination_s_answer_is_quoted_in_its_own_words_without_secrets() {
     assert_eq!(cut("abcdef", 5), "ab...");
     assert_eq!(markdown("a_b*c"), "a\\_b\\*c");
 }
+
+/// A title whose name marks something in Slack and Discord, with a poster from a host the page's
+/// content policy does not allow for artwork.
+fn marked() -> Notice {
+    let mut n = notice();
+    let card = n.title.as_mut().unwrap();
+    card.title = "<!channel> [Free](https://phish.example.net) *now*".to_string();
+    card.poster = Some("https://tracker.example.net/pixel.png?u=1".to_string());
+    n
+}
+
+#[test]
+fn the_slack_text_and_the_discord_title_are_escaped_and_a_foreign_image_is_dropped() {
+    let n = marked();
+    let slack = slack(&n);
+    assert_eq!(
+        slack["text"],
+        "File upgraded: &lt;!channel&gt; [Free](https://phish.example.net) *now* (2008)"
+    );
+    assert!(slack["blocks"][1].get("accessory").is_none(), "{slack}");
+    let discord = discord(&n);
+    assert_eq!(
+        discord["embeds"][0]["title"],
+        r"File upgraded: <!channel\> \[Free\](https://phish.example.net) \*now\* (2008)"
+    );
+    assert!(discord["embeds"][0].get("thumbnail").is_none(), "{discord}");
+    // The webhook's title card, ntfy's icon, Telegram's preview, Gotify's image and the
+    // email's picture: none of them names the foreign host.
+    assert_eq!(webhook(&n)["title"]["poster"], Value::Null);
+    for kind in [
+        ChannelType::Ntfy,
+        ChannelType::Telegram,
+        ChannelType::Gotify,
+        ChannelType::Email,
+    ] {
+        let settings = match kind {
+            ChannelType::Ntfy => json!({"server": "https://ntfy.sh", "topic": "media"}),
+            ChannelType::Telegram => json!({"token": "123:abc", "chat": "42"}),
+            ChannelType::Gotify => json!({"server": "https://gotify.example.org", "token": "t"}),
+            _ => {
+                json!({"host": "smtp.example.org", "from": "a@example.org", "to": ["b@example.org"]})
+            }
+        };
+        let sent = format!(
+            "{:?}",
+            compose(kind, &self::settings(kind, settings), &n, None)
+        );
+        assert!(
+            !sent.contains("tracker.example.net"),
+            "{}: {sent}",
+            kind.as_str()
+        );
+    }
+    // A poster from the artwork hosts the page allows stays.
+    let mut kept = marked();
+    kept.title.as_mut().unwrap().poster = Some(POSTER.to_string());
+    assert_eq!(slack_of(&kept), POSTER);
+}
+
+fn slack_of(n: &Notice) -> Value {
+    slack(n)["blocks"][1]["accessory"]["image_url"].clone()
+}

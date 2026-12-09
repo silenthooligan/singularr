@@ -507,6 +507,13 @@ fn every_kind() -> Vec<Event> {
             json!({"channel_id": 3, "name": "Ops", "type": "slack", "enabled": false, "events": [], "kinds": [], "changed": []}),
         ),
         ev(
+            "notification_channel_tested",
+            "notification_channel",
+            "3",
+            "key:7:notifier",
+            json!({"channel_id": 3, "name": "Ops", "type": "slack", "host": "hooks.slack.com", "outcome": "failed"}),
+        ),
+        ev(
             "search_sent",
             "title",
             "7",
@@ -779,6 +786,9 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let tested = by("notification_channel_tested");
+    assert_eq!(tested.kind, "notification.tested");
+    assert_eq!(tested.summary, "Slack test to hooks.slack.com failed");
     let guides = by("guides_updated");
     assert_eq!(guides.kind, "guide.updated");
     assert_eq!(

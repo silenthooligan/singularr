@@ -28,6 +28,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+/// Where the server listens: `SINGULARR_LISTEN`, `0.0.0.0:3000` when it is not set. The one
+/// reader of the variable, so the server and the judgment of notification addresses agree.
+fn listen_address() -> Result<SocketAddr, String> {
+    std::env::var("SINGULARR_LISTEN")
+        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
+        .parse()
+        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))
+}
+
 pub fn init_logging() {
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
@@ -95,10 +104,7 @@ async fn serve_requests() -> Result<(), String> {
         tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, "outbound allowlist");
     }
     let outbound = Outbound::new(allow, config.http_timeout).map_err(|e| e.to_string())?;
-    let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")
-        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
-        .parse()
-        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
+    let addr = listen_address()?;
     let public = config.public_url.clone();
     let limits = singularr::face::routes::serve_limits(&config);
     let app = singularr::face::routes::router(singularr::face::routes::FaceState::new(
@@ -151,10 +157,7 @@ async fn serve_owner() -> Result<(), String> {
     singularr::requests::role::keep(&pool, &config.portal_role)
         .await
         .log();
-    let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")
-        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
-        .parse()
-        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
+    let addr = listen_address()?;
     // No proxy is trusted until one is listed, and a fresh install says so here.
     let edge = Edge::from_env(&ProcessEnv);
     // The listed proxies share the listener's places for proxies, and none counts as a peer.
@@ -742,7 +745,15 @@ async fn owner_generation(
     ));
 
     // Notifications: every channel's address into the way out. The dispatcher is a job of the
-    // runtime (below). Mail leaves through core::smtp.
+    // runtime (below). Mail leaves through core::smtp. No channel sends to the address the
+    // server listens at. The home's own networks count as the installation's.
+    let home = std::env::var("SINGULARR_HOME_NETWORKS").unwrap_or_default();
+    let home = singularr::notify::service::home_networks(&home)
+        .map_err(|e| format!("SINGULARR_HOME_NETWORKS: {e}"))?;
+    let proxy = singularr::notify::service::proxy_variable();
+    if let Some(variable) = &proxy {
+        tracing::warn!(variable = %variable, "notifications do not go through the proxy: each is sent to the address it was judged at");
+    }
     let notify = singularr::notify::service::Notifier::new(
         pool.clone(),
         journal.clone(),
@@ -750,7 +761,11 @@ async fn owner_generation(
         Arc::new(singularr::core::smtp::Smtp::new(
             config.bootstrap.http_timeout,
         )),
-    );
+    )
+    .listening(listen_address()?)
+    .home_networks(home)
+    .test_limit(singularr::notify::service::TESTS_PER_MINUTE)
+    .proxy_set(proxy);
     let channels = notify
         .load()
         .await

@@ -120,6 +120,7 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 | `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
 | `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
 | `SINGULARR_LISTEN` | `0.0.0.0:3000` | the address the server listens on |
+| `SINGULARR_HOME_NETWORKS` | unset | the home's own networks beyond the private ranges, separated by commas: a global IPv6 prefix such as `2001:db8:5:6::/64`, a public IPv4 address or range of the home's own. A notification destination there counts as one on the home network (Notifications, below). A network that cannot be read stops the start; `singularrd doctor` names it |
 | `SINGULARR_FACE` | `owner` | `requests` starts Singularr Requests, the viewer portal (below) |
 | `SINGULARR_WORKSPACE_NAME`, `SINGULARR_PORTAL_NAME` | `Singularr`, `Singularr Requests` | the names shown in the workspace and the portal |
 | `SINGULARR_OWNER_URL` | unset | the workspace's public address, linked for the owner on the portal |
@@ -136,6 +137,41 @@ answers and the migrations are applied. Singularr Requests (`SINGULARR_FACE=requ
 its database role can read its views. The call goes straight to the listen address: a proxy set in
 the environment (`HTTP_PROXY`, `ALL_PROXY`) does not carry it. The image holds no curl.
 `docker exec <container> /app/singularrd health` asks the same.
+
+## Notifications
+
+Before each message Singularr resolves the channel's destination, checks every address it gets, and sends to
+those addresses only. It follows no redirect, and a proxy set in the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`) does not carry notifications. Where only a proxy reaches the internet, deliveries fail and say that
+notifications do not go through the proxy; `singularrd doctor` warns when such a variable is set.
+
+- **Never, whoever sets it:** loopback (`localhost`), link-local, multicast and reserved addresses, the cloud
+  platforms' metadata addresses, Singularr's own listening address, and an integration's address and port. A
+  name that resolves to no address is refused too.
+- **The home network:** the private ranges of RFC 1918, the shared range of RFC 6598, unique local IPv6
+  addresses, every address of the server itself at any port, and the networks of `SINGULARR_HOME_NETWORKS`.
+  Only a destination the owner set may be there. A destination an API key set, and an API key's test, reach
+  public addresses only. A channel shows who set its destination: **Allow private addresses** on the channel (or,
+  for a URL kept secret, the URL typed again) saves the destination as the owner's. Enabling, disabling or renaming
+  a channel and changing its events keep who set it.
+- **Every other address:** anyone who may change notifications.
+
+A destination refused for its address fails its delivery at once, with the reason on the channel. A change is
+checked against these rules only when it moves the destination, changes who set it or turns the channel on:
+turning a channel off, renaming it or changing its events is never refused. Changing a channel's server, host,
+port, security or URL asks for its saved secrets again; for an API key, so does changing an email's user, sender
+or recipients, the topic, the chat or Pushover's user key. These are compared as written (`Media` is another topic
+than `media`), an email address's domain in any case. A test sends one message: six a minute per caller, and an
+API key's email test names at most five recipients. A delivery round starts no new delivery after 15 s; the rest
+waits for the next round, with no attempt counted.
+
+What the server cannot see for itself:
+
+- In a container on a bridge network, Singularr sees its container address only, not the host's global IPv6
+  prefix or the home's public IPv4 address. List those in `SINGULARR_HOME_NETWORKS`, and update the list when the
+  provider changes them; until then, a destination at one of them counts as public.
+- An integration at a public name is recognized by its name and port. The same service under its IP address or
+  another name counts as any public destination.
 
 ## Check file health with stock Tdarr
 

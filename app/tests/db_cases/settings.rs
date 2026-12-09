@@ -943,6 +943,164 @@ async fn the_native_setup_steps_roll_back_to_the_integrations_step() {
     db.drop_db().await;
 }
 
+/// Who set a notification channel's destination: a channel saved before takes its last writer,
+/// and the rollback takes the column away.
+#[tokio::test]
+async fn a_saved_channel_s_destination_is_its_last_writer_s_and_rolls_back() {
+    let Some(db) = TestDb::bare("notify_destination_by").await else {
+        return;
+    };
+    let p = &db.pool;
+    singularr::core::db::MIGRATOR.run_to(66, p).await.unwrap();
+    sqlx::query(
+        "INSERT INTO notification_channels (type, name, created_by, updated_by)
+         VALUES ('webhook', 'Hook', 'user:owner@example.com', 'key:7:notifier'),
+                ('ntfy', 'Phone', 'key:7:notifier', 'user:owner@example.com')",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    singularr::core::db::MIGRATOR.run_to(69, p).await.unwrap();
+    let by = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT destination_by FROM notification_channels ORDER BY id",
+        )
+        .fetch_all(p)
+    };
+    assert_eq!(
+        by().await.unwrap(),
+        ["key:7:notifier", "user:owner@example.com"]
+    );
+    sqlx::raw_sql(include_str!(
+        "../../rollback/0069_notification_destination_by.sql"
+    ))
+    .execute(p)
+    .await
+    .unwrap();
+    assert!(by().await.is_err(), "the column is gone");
+    let names: i64 = sqlx::query_scalar("SELECT count(*) FROM notification_channels")
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert_eq!(names, 2);
+    singularr::core::db::MIGRATOR.run_to(69, p).await.unwrap();
+    assert_eq!(by().await.unwrap().len(), 2);
+    db.drop_db().await;
+}
+
+/// Who set a saved channel's destination, read from the journal: the newest add, or the newest
+/// change that moved the destination (for a key, one that named an email's user or recipients, a
+/// topic, a chat or a secret too); the last writer when the journal says nothing.
+#[tokio::test]
+async fn a_saved_channel_s_destination_is_whoever_last_set_it() {
+    let Some(db) = TestDb::bare("notify_destination_journal").await else {
+        return;
+    };
+    let p = &db.pool;
+    singularr::core::db::MIGRATOR.run_to(66, p).await.unwrap();
+    const OWNER: &str = "user:owner@example.com";
+    const KEY: &str = "key:7:notifier";
+    type Changes<'a> = &'a [(&'a str, &'a str, &'a [&'a str])];
+    let channels: [(&str, &str, Changes); 7] = [
+        // The owner's, a key renamed and enabled it: the owner's.
+        (
+            "ntfy",
+            KEY,
+            &[
+                ("notification_channel_added", OWNER, &[]),
+                ("notification_channel_changed", KEY, &["name", "enabled"]),
+            ],
+        ),
+        // The owner's, a key moved its server: the key's.
+        (
+            "ntfy",
+            KEY,
+            &[
+                ("notification_channel_added", OWNER, &[]),
+                ("notification_channel_changed", KEY, &["settings.server"]),
+            ],
+        ),
+        // A key's, the owner disabled it: the key's.
+        (
+            "webhook",
+            OWNER,
+            &[
+                ("notification_channel_added", KEY, &[]),
+                ("notification_channel_changed", OWNER, &["enabled"]),
+            ],
+        ),
+        // The owner's, a key named new recipients: the key's.
+        (
+            "email",
+            KEY,
+            &[
+                ("notification_channel_added", OWNER, &[]),
+                ("notification_channel_changed", KEY, &["settings.to"]),
+            ],
+        ),
+        // A key's, the owner named new recipients: still the key's.
+        (
+            "email",
+            OWNER,
+            &[
+                ("notification_channel_added", KEY, &[]),
+                ("notification_channel_changed", OWNER, &["settings.to"]),
+            ],
+        ),
+        // The owner's, a key gave a bearer of its own: the key's.
+        (
+            "webhook",
+            KEY,
+            &[
+                ("notification_channel_added", OWNER, &[]),
+                ("notification_channel_changed", KEY, &["secret.secret"]),
+            ],
+        ),
+        // The owner's, a key named another user to send as: the key's.
+        (
+            "email",
+            KEY,
+            &[
+                ("notification_channel_added", OWNER, &[]),
+                ("notification_channel_changed", KEY, &["settings.user"]),
+            ],
+        ),
+    ];
+    for (i, (kind, last_writer, changes)) in channels.iter().enumerate() {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO notification_channels (type, name, created_by, updated_by)
+             VALUES ($1, $2, $3, $3) RETURNING id",
+        )
+        .bind(*kind)
+        .bind(format!("Channel {i}"))
+        .bind(*last_writer)
+        .fetch_one(p)
+        .await
+        .unwrap();
+        for (event_kind, actor, changed) in changes.iter() {
+            sqlx::query(
+                "INSERT INTO events (kind, subject_type, subject_id, actor, body)
+                 VALUES ($1, 'notification_channel', $2, $3, $4)",
+            )
+            .bind(*event_kind)
+            .bind(id.to_string())
+            .bind(*actor)
+            .bind(serde_json::json!({"channel_id": id, "changed": changed}))
+            .execute(p)
+            .await
+            .unwrap();
+        }
+    }
+    singularr::core::db::MIGRATOR.run_to(69, p).await.unwrap();
+    let by: Vec<String> =
+        sqlx::query_scalar("SELECT destination_by FROM notification_channels ORDER BY id")
+            .fetch_all(p)
+            .await
+            .unwrap();
+    assert_eq!(by, [OWNER, KEY, KEY, KEY, KEY, KEY, KEY]);
+    db.drop_db().await;
+}
+
 /// The integrations answer says whether the library placement worker is configured
 /// (`SINGULARR_PLACEMENT_SOCKET`): the one writer of library files, which the import of a
 /// Native library needs. Nothing is asked of the worker to say it.

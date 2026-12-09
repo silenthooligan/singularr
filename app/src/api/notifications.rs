@@ -18,8 +18,10 @@ use crate::catalog::store as catalog_store;
 use crate::core::auth::Caller;
 use crate::core::config::Config;
 use crate::core::error::{AppError, AppResult};
+use crate::core::http::Problem;
 use crate::core::model::Event;
 use crate::core::schema::ProblemDoc;
+use crate::notify::address::Scope;
 use crate::notify::message;
 use crate::notify::model::{
     self, Card, ChannelType, EVENTS, Fact, GROUPS, KINDS, Notice, label_of,
@@ -31,7 +33,7 @@ use crate::notify::store::{ChannelRow, DeliveryRow};
 use crate::settings::Settings;
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
@@ -69,6 +71,10 @@ pub struct FieldView {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     #[schema(value_type = Object)]
     pub default: Value,
+    /// Part of where the channel sends: once it moves, a saved channel's secrets are given
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destination: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -163,6 +169,10 @@ pub struct ChannelView {
     pub updated_at: DateTime<Utc>,
     #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
     pub updated_by: String,
+    /// Who set where it sends (`user:` the owner, else a key). Only a destination the owner
+    /// set may be a private address; the owner takes one by saving the destination.
+    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
+    pub destination_by: String,
 }
 
 /// `GET /api/v1/notifications`: the types, the events, the channels and the newest
@@ -266,6 +276,7 @@ fn type_view(kind: ChannelType) -> TypeView {
                     Some(model::Fallback::Int(n)) => Value::from(n),
                     None => Value::Null,
                 },
+                destination: f.destination,
             })
             .collect(),
     }
@@ -296,7 +307,15 @@ pub fn catalog() -> (Vec<TypeView>, Vec<Named>, Vec<EventView>, Vec<Named>) {
     )
 }
 
-fn delivery_view(d: &DeliveryRow, names: &HashMap<i64, String>) -> DeliveryView {
+/// Whether a caller reads a delivery's answer in the destination's words: the owner does; a key
+/// reads its outcome and its time, of a test and of any delivery.
+fn reads_words(caller: &Caller) -> bool {
+    Scope::of(&caller.actor()) == Scope::Owner
+}
+
+/// A delivery as an answer shows it. `words`: its status and the destination's words are shown.
+fn delivery_view(d: &DeliveryRow, names: &HashMap<i64, String>, words: bool) -> DeliveryView {
+    let shown = words;
     let notice: Option<Notice> = serde_json::from_value(d.notice.clone()).ok();
     DeliveryView {
         id: d.id,
@@ -314,8 +333,8 @@ fn delivery_view(d: &DeliveryRow, names: &HashMap<i64, String>) -> DeliveryView 
         at: d.created_at,
         next_at: (d.state == "pending").then_some(d.next_at),
         finished_at: d.finished_at,
-        status: d.status,
-        detail: d.detail.clone(),
+        status: d.status.filter(|_| shown),
+        detail: d.detail.clone().filter(|_| shown),
         test: d.test,
     }
 }
@@ -324,6 +343,7 @@ fn channel_view(
     row: &ChannelRow,
     last: Option<&DeliveryRow>,
     names: &HashMap<i64, String>,
+    words: bool,
 ) -> ChannelView {
     let kind = ChannelType::parse(&row.kind);
     let checked = checked_of(row);
@@ -347,11 +367,12 @@ fn channel_view(
             .map(|k| model::destination(k, &checked))
             .unwrap_or_default(),
         state: state.to_string(),
-        last_delivery: last.map(|d| delivery_view(d, names)),
+        last_delivery: last.map(|d| delivery_view(d, names, words)),
         created_at: row.created_at,
         created_by: row.created_by.clone(),
         updated_at: row.updated_at,
         updated_by: row.updated_by.clone(),
+        destination_by: row.destination_by.clone(),
     }
 }
 
@@ -366,10 +387,15 @@ async fn channel_names(state: &AppState) -> AppResult<HashMap<i64, String>> {
 }
 
 /// One channel's record, with its last delivery.
-async fn one(state: &AppState, row: &ChannelRow) -> AppResult<ChannelView> {
+async fn one(state: &AppState, row: &ChannelRow, caller: &Caller) -> AppResult<ChannelView> {
     let last = state.notify.last_ended().await?;
     let names = HashMap::from([(row.id, row.name.clone())]);
-    Ok(channel_view(row, last.get(&row.id), &names))
+    Ok(channel_view(
+        row,
+        last.get(&row.id),
+        &names,
+        reads_words(caller),
+    ))
 }
 
 // Routes -----------------------------------------------------------------------------------------
@@ -385,6 +411,15 @@ fn refused(e: ChangeError) -> Result<Response, AppError> {
         ChangeError::NotFound => Err(AppError::not_found(
             "There is no such notification channel.",
         )),
+        ChangeError::Busy(wait) => {
+            let mut p = Problem::new(StatusCode::TOO_MANY_REQUESTS, "singularr.busy", "Busy");
+            p.detail = Some("Too many test messages this minute. Try again shortly.".to_string());
+            let mut res = p.into_response();
+            if let Ok(value) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            Ok(res)
+        }
         ChangeError::Db(e) => Err(AppError::Db(e)),
     }
 }
@@ -394,7 +429,11 @@ fn refused(e: ChangeError) -> Result<Response, AppError> {
 /// newest deliveries.
 #[utoipa::path(get, path = "/api/v1/notifications", tag = "notifications",
     responses((status = 200, body = NotificationsView), (status = 401, body = ProblemDoc)))]
-async fn overview(State(state): State<AppState>) -> AppResult<Json<NotificationsView>> {
+async fn overview(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Json<NotificationsView>> {
+    let words = reads_words(&caller);
     let rows = state.notify.channels().await?;
     let last = state.notify.last_ended().await?;
     let names: HashMap<i64, String> = rows.iter().map(|c| (c.id, c.name.clone())).collect();
@@ -407,9 +446,12 @@ async fn overview(State(state): State<AppState>) -> AppResult<Json<Notifications
         kinds,
         channels: rows
             .iter()
-            .map(|r| channel_view(r, last.get(&r.id), &names))
+            .map(|r| channel_view(r, last.get(&r.id), &names, words))
             .collect(),
-        deliveries: newest.iter().map(|d| delivery_view(d, &names)).collect(),
+        deliveries: newest
+            .iter()
+            .map(|d| delivery_view(d, &names, words))
+            .collect(),
     }))
 }
 
@@ -424,7 +466,9 @@ async fn create(
     ApiJson(input): ApiJson<ChannelInput>,
 ) -> Result<Response, AppError> {
     match state.notify.create(&input, &caller.actor()).await {
-        Ok(row) => Ok((StatusCode::CREATED, Json(one(&state, &row).await?)).into_response()),
+        Ok(row) => {
+            Ok((StatusCode::CREATED, Json(one(&state, &row, &caller).await?)).into_response())
+        }
         Err(e) => refused(e),
     }
 }
@@ -443,7 +487,7 @@ async fn change(
     ApiJson(patch): ApiJson<ChannelPatch>,
 ) -> Result<Response, AppError> {
     match state.notify.change(id, &patch, &caller.actor()).await {
-        Ok(row) => Ok(Json(one(&state, &row).await?).into_response()),
+        Ok(row) => Ok(Json(one(&state, &row, &caller).await?).into_response()),
         Err(e) => refused(e),
     }
 }
@@ -460,37 +504,44 @@ async fn remove(
     match state.notify.remove(id, &caller.actor()).await {
         Ok(row) => {
             let names = HashMap::from([(row.id, row.name.clone())]);
-            Ok(Json(channel_view(&row, None, &names)).into_response())
+            Ok(Json(channel_view(&row, None, &names, reads_words(&caller))).into_response())
         }
         Err(e) => refused(e),
     }
 }
 
 /// Send one test message to a channel now. The answer says whether the destination took it,
-/// in its own words when it did not; the delivery log keeps it.
+/// in its own words when it did not to the owner; a key reads the outcome and its time. The
+/// delivery log and the journal keep it.
 #[utoipa::path(post, path = "/api/v1/notifications/channels/{id}/test", tag = "notifications",
     params(("id" = i64, Path, description = "The channel's id")),
-    responses((status = 200, body = TestOutcome), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = TestOutcome), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 429, description = "Too many tests this minute: `Retry-After` says when", body = ProblemDoc)))]
 async fn test_saved(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, AppError> {
-    match state.notify.test_saved(id).await {
+    match state.notify.test_saved(id, &caller.actor()).await {
         Ok(outcome) => Ok(Json(outcome).into_response()),
         Err(e) => refused(e),
     }
 }
 
 /// Send one test message to a channel that is not saved yet: a form is tested before it is
-/// saved. With `channel`, a saved channel's secrets fill the ones the form left empty.
+/// saved. With `channel`, a saved channel's secrets fill the ones the form left empty while its
+/// destination stays; a moved destination needs every secret again (422). An address refused
+/// for the caller sends nothing (422).
 #[utoipa::path(post, path = "/api/v1/notifications/test", tag = "notifications", request_body = TestInput,
     responses((status = 200, body = TestOutcome), (status = 422, description = "Not a channel: why, by key", body = ChannelRefused),
-        (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 429, description = "Too many tests this minute: `Retry-After` says when", body = ProblemDoc)))]
 async fn test_unsaved(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiJson(input): ApiJson<TestInput>,
 ) -> Result<Response, AppError> {
-    match state.notify.test_unsaved(&input).await {
+    match state.notify.test_unsaved(&input, &caller.actor()).await {
         Ok(outcome) => Ok(Json(outcome).into_response()),
         Err(e) => refused(e),
     }
@@ -501,8 +552,10 @@ async fn test_unsaved(
     responses((status = 200, body = DeliveriesPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn deliveries(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<DeliveryQuery>,
 ) -> AppResult<Json<DeliveriesPage>> {
+    let words = reads_words(&caller);
     let limit = i64::from(q.limit.unwrap_or(100).clamp(1, MAX_LIMIT));
     let mut rows = state
         .notify
@@ -517,7 +570,10 @@ async fn deliveries(
         } else {
             None
         },
-        deliveries: rows.iter().map(|d| delivery_view(d, &names)).collect(),
+        deliveries: rows
+            .iter()
+            .map(|d| delivery_view(d, &names, words))
+            .collect(),
     }))
 }
 

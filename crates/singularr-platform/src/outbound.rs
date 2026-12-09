@@ -44,6 +44,8 @@ pub struct Checked {
     pub url: Url,
     /// Who is called, for logs and metrics: the label of the host rule or of the target.
     pub label: String,
+    /// The name its waits are kept under: the label, or the target's own (a test's).
+    pub waits: String,
     /// The call passed as a POST to a notification target, not by a host rule.
     pub target: bool,
     /// What the call is: a read, an act, or a call of Singularr's own.
@@ -52,46 +54,53 @@ pub struct Checked {
 
 struct ReqwestTransport {
     client: reqwest::Client,
+    /// The client's time limit, for a client made for one call to the addresses judged.
+    timeout: Duration,
 }
 
 impl ReqwestTransport {
     /// The request of a call: its method, time limit, headers and body.
     fn request(&self, url: Url, req: &OutRequest) -> reqwest::RequestBuilder {
-        let method = match req.method {
-            Method::Get => reqwest::Method::GET,
-            Method::Post => reqwest::Method::POST,
-            Method::Put => reqwest::Method::PUT,
-            Method::Delete => reqwest::Method::DELETE,
-        };
-        let mut builder = self.client.request(method, url);
-        if let Some(limit) = req.timeout {
-            builder = builder.timeout(limit);
-        }
-        for (name, value) in &req.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        builder = match &req.body {
-            Body::None => builder,
-            Body::Form(pairs) => {
-                let encoded = pairs
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", encode_component(k), encode_component(v)))
-                    .collect::<Vec<_>>()
-                    .join("&");
-                builder
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(encoded)
-            }
-            Body::Json(text) => builder
-                .header("content-type", "application/json")
-                .body(text.clone()),
-            Body::Multipart(parts) => {
-                let (kind, bytes) = multipart(parts);
-                builder.header("content-type", kind).body(bytes)
-            }
-        };
-        builder
+        request(&self.client, url, req)
     }
+}
+
+/// The request of a call on `client`: its method, time limit, headers and body.
+fn request(client: &reqwest::Client, url: Url, req: &OutRequest) -> reqwest::RequestBuilder {
+    let method = match req.method {
+        Method::Get => reqwest::Method::GET,
+        Method::Post => reqwest::Method::POST,
+        Method::Put => reqwest::Method::PUT,
+        Method::Delete => reqwest::Method::DELETE,
+    };
+    let mut builder = client.request(method, url);
+    if let Some(limit) = req.timeout {
+        builder = builder.timeout(limit);
+    }
+    for (name, value) in &req.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder = match &req.body {
+        Body::None => builder,
+        Body::Form(pairs) => {
+            let encoded = pairs
+                .iter()
+                .map(|(k, v)| format!("{}={}", encode_component(k), encode_component(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+            builder
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(encoded)
+        }
+        Body::Json(text) => builder
+            .header("content-type", "application/json")
+            .body(text.clone()),
+        Body::Multipart(parts) => {
+            let (kind, bytes) = multipart(parts);
+            builder.header("content-type", kind).body(bytes)
+        }
+    };
+    builder
 }
 
 /// An answer's status and headers.
@@ -159,29 +168,91 @@ impl Transport for ReqwestTransport {
         req: &OutRequest,
         limit: usize,
     ) -> Result<OutResponse, String> {
-        let too_large = || format!("{TOO_LARGE}: more than {limit} bytes");
-        let mut res = self
-            .request(url, req)
-            .send()
+        capped(&self.client, url, req, limit).await
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
             .await
-            .map_err(|e| describe(&e))?;
-        if res.content_length().is_some_and(|n| n > limit as u64) {
+            .map_err(|_| NOT_FOUND.to_string())?
+            .collect();
+        if found.is_empty() {
+            return Err(NOT_FOUND.to_string());
+        }
+        Ok(found)
+    }
+
+    /// A client for this one call ([`pinned_client`]).
+    async fn send_pinned(
+        &self,
+        url: Url,
+        req: &OutRequest,
+        limit: usize,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<OutResponse, String> {
+        if addrs.is_empty() {
+            return Err(NOT_FOUND.to_string());
+        }
+        let client = pinned_client(reqwest::Client::builder(), &url, addrs, self.timeout)?;
+        capped(&client, url, req, limit).await
+    }
+}
+
+/// A client for one call to `url`'s host at the addresses judged: past any proxy, one `builder`
+/// carries too (a proxy resolves the name itself), the host resolved to those addresses and to
+/// no other. An IP literal is its own address. Each client loads the TLS roots again; at the
+/// fifty notifications of a round at most, that costs little.
+fn pinned_client(
+    builder: reqwest::ClientBuilder,
+    url: &Url,
+    addrs: &[std::net::SocketAddr],
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = builder.no_proxy();
+    if let Some(domain) = url.domain() {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+    reqwest_client(builder, timeout).map_err(|e| e.to_string())
+}
+
+/// Where a call's answer goes: written into a sink as it arrives, or read up to a size, the
+/// call sent to the addresses its caller judged when it names them.
+enum Sink<'a> {
+    Into(&'a mut (dyn std::io::Write + Send)),
+    Capped(Option<&'a [std::net::SocketAddr]>),
+}
+
+/// What a name that resolves to no address fails with.
+const NOT_FOUND: &str = "Host not found";
+
+/// Send on `client`, and read the answer as it arrives. It is dropped once it passes `limit`.
+async fn capped(
+    client: &reqwest::Client,
+    url: Url,
+    req: &OutRequest,
+    limit: usize,
+) -> Result<OutResponse, String> {
+    let too_large = || format!("{TOO_LARGE}: more than {limit} bytes");
+    let mut res = request(client, url, req)
+        .send()
+        .await
+        .map_err(|e| describe(&e))?;
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let (status, headers) = head_of(&res);
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| describe(&e))? {
+        if body.len() + chunk.len() > limit {
             return Err(too_large());
         }
-        let (status, headers) = head_of(&res);
-        let mut body = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|e| describe(&e))? {
-            if body.len() + chunk.len() > limit {
-                return Err(too_large());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(OutResponse {
-            status,
-            headers,
-            body,
-        })
+        body.extend_from_slice(&chunk);
     }
+    Ok(OutResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// A reqwest error without its URL (the URL can carry a query that is not for logs).
@@ -252,7 +323,7 @@ impl BoundQuery {
         if once && matches!(self.api_key, Some(BoundKey::Query(_))) {
             return self
                 .outbound
-                .send_with_retries(request, 4 * 1024 * 1024, false)
+                .send_with_retries(request, 4 * 1024 * 1024, false, None)
                 .await;
         }
         let reply = if let Some(BoundKey::Header(key)) = &self.api_key {
@@ -554,6 +625,7 @@ impl Outbound {
             allow,
             Arc::new(ReqwestTransport {
                 client: reqwest_client(reqwest::Client::builder(), timeout)?,
+                timeout,
             }),
         ))
     }
@@ -571,6 +643,7 @@ impl Outbound {
             label.to_owned(),
             Arc::new(ReqwestTransport {
                 client: reqwest_client(builder, timeout)?,
+                timeout,
             }),
         ));
         Ok(self)
@@ -606,6 +679,7 @@ impl Outbound {
             allow,
             Arc::new(ReqwestTransport {
                 client: reqwest_client(reqwest::Client::builder().no_proxy(), timeout)?,
+                timeout,
             }),
         ))
     }
@@ -642,23 +716,40 @@ impl Outbound {
     /// ([`Allowlist::check_call`]). A call to any other host passes only as a POST to the
     /// exact address of a target.
     pub fn check(&self, method: Method, url: &str, body: &Body) -> Result<Checked, OutboundError> {
+        self.check_under(method, url, body, None)
+    }
+
+    /// [`Outbound::check`], a call to a host without a rule passing only as the target listed
+    /// under `key`: a channel's call goes under its own label, whatever else is listed at the
+    /// same address.
+    fn check_under(
+        &self,
+        method: Method,
+        url: &str,
+        body: &Body,
+        key: Option<&str>,
+    ) -> Result<Checked, OutboundError> {
         match self.allow.classify(method, url, body) {
             Ok((url, rule, class)) => Ok(Checked {
                 url,
                 label: rule.label.clone(),
+                waits: rule.label.clone(),
                 target: false,
                 class,
             }),
             Err(OutboundError::HostNotAllowed { host }) => {
                 let found = Url::parse(url).ok().and_then(|mut asked| {
                     asked.set_fragment(None);
-                    self.targets
-                        .find(method, &asked)
-                        .map(|target| (asked, target))
+                    match key {
+                        Some(key) => self.targets.taking(key, method, &asked),
+                        None => self.targets.find(method, &asked),
+                    }
+                    .map(|target| (asked, target))
                 });
                 match found {
                     Some((url, target)) => Ok(Checked {
                         url,
+                        waits: target.waits().to_string(),
                         label: target.label,
                         target: true,
                         class: Class::Own,
@@ -685,7 +776,54 @@ impl Outbound {
         req: OutRequest,
         max_body: usize,
     ) -> Result<OutResponse, OutboundError> {
-        self.send_with_retries(req, max_body, true).await
+        self.send_with_retries(req, max_body, true, None).await
+    }
+
+    /// The addresses a host name resolves to at `port`, by the transport's resolver.
+    pub async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        self.transport.resolve(host, port).await
+    }
+
+    /// [`Outbound::send`] to the URL's host at these addresses only, those its caller judged,
+    /// as the target listed under `key` (its label, its waits). The same guard, log and count.
+    pub async fn send_pinned(
+        &self,
+        req: OutRequest,
+        addrs: &[std::net::SocketAddr],
+        key: &str,
+    ) -> Result<OutResponse, OutboundError> {
+        self.send_with_retries(req, usize::MAX, true, Some((addrs, key)))
+            .await
+    }
+
+    /// Forget the waits kept under `name`: those of a target made for one call (a test's) are
+    /// not kept.
+    pub fn forget(&self, name: &str) {
+        self.guards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
+
+    /// How long a call whose waits are kept under `name` (its label, or a target's own) would
+    /// wait now for its turn (a `Retry-After`, the rate's spacing); zero when it would go at
+    /// once. The turn is not taken.
+    pub fn turn_in(&self, name: &str) -> Duration {
+        let guard = self
+            .guards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned();
+        guard
+            .and_then(|g| g.state().next)
+            .map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
+            })
     }
 
     async fn send_with_retries(
@@ -693,9 +831,11 @@ impl Outbound {
         req: OutRequest,
         max_body: usize,
         retry_reads: bool,
+        pin: Option<(&[std::net::SocketAddr], &str)>,
     ) -> Result<OutResponse, OutboundError> {
-        let checked = self.admit(&req)?;
-        let guard = self.guard(&checked.label);
+        let checked = self.admit(&req, pin.map(|(_, key)| key))?;
+        let pin = pin.map(|(addrs, _)| addrs);
+        let guard = self.guard(&checked.waits);
         // A notification's post and a call of Singularr's own count toward no pause. Their
         // callers have their own attempts.
         let breaks = checked.class != Class::Own;
@@ -721,7 +861,7 @@ impl Outbound {
                 .dispatch(
                     &req,
                     &checked,
-                    None,
+                    Sink::Capped(pin),
                     max_body.min(guard.profile.max_body),
                     attempt,
                 )
@@ -760,19 +900,25 @@ impl Outbound {
         req: OutRequest,
         check: &dyn SendCheck,
     ) -> Result<OutResponse, OutboundError> {
-        let checked = self.admit(&req)?;
-        let guard = self.guard(&checked.label);
+        let checked = self.admit(&req, None)?;
+        let guard = self.guard(&checked.waits);
         let breaks = checked.class != Class::Own;
         self.wait(guard.turn()).await;
         let trial = if breaks { guard.admit()? } else { None };
         let permit = guard.permits.acquire().await.ok();
         // The waits are over: what they may have changed is read again.
-        let checked = self.admit(&req)?;
+        let checked = self.admit(&req, None)?;
         if !check.allows().await {
             return Err(OutboundError::AuthorityUnavailable);
         }
         let result = self
-            .dispatch(&req, &checked, None, guard.profile.max_body, 0)
+            .dispatch(
+                &req,
+                &checked,
+                Sink::Capped(None),
+                guard.profile.max_body,
+                0,
+            )
             .await;
         drop(permit);
         let host = checked.url.host_str().unwrap_or_default();
@@ -794,14 +940,14 @@ impl Outbound {
         req: OutRequest,
         sink: &mut (dyn std::io::Write + Send),
     ) -> Result<OutResponse, OutboundError> {
-        let checked = self.admit(&req)?;
-        let guard = self.guard(&checked.label);
+        let checked = self.admit(&req, None)?;
+        let guard = self.guard(&checked.waits);
         let breaks = checked.class != Class::Own;
         self.wait(guard.turn()).await;
         let trial = if breaks { guard.admit()? } else { None };
         let permit = guard.permits.acquire().await.ok();
         let result = self
-            .dispatch(&req, &checked, Some(sink), usize::MAX, 0)
+            .dispatch(&req, &checked, Sink::Into(sink), usize::MAX, 0)
             .await;
         drop(permit);
         let host = checked.url.host_str().unwrap_or_default();
@@ -837,9 +983,11 @@ impl Outbound {
         }
     }
 
-    /// A call checked, or refused: a refusal is logged and counted.
-    fn admit(&self, req: &OutRequest) -> Result<Checked, OutboundError> {
-        self.check(req.method, &req.url, &req.body).inspect_err(|e| {
+    /// A call checked (as the target under `key`, when one is named), or refused: a refusal is
+    /// logged and counted.
+    fn admit(&self, req: &OutRequest, key: Option<&str>) -> Result<Checked, OutboundError> {
+        self.check_under(req.method, &req.url, &req.body, key)
+            .inspect_err(|e| {
             tracing::warn!(target: "singularr::outbound", method = req.method.as_str(), error = %e, "refused");
             metrics::counter!("singularr_outbound_refused_total").increment(1);
         })
@@ -850,7 +998,7 @@ impl Outbound {
         &self,
         req: &OutRequest,
         checked: &Checked,
-        sink: Option<&mut (dyn std::io::Write + Send)>,
+        sink: Sink<'_>,
         max_body: usize,
         attempt: u32,
     ) -> Result<OutResponse, OutboundError> {
@@ -876,8 +1024,13 @@ impl Outbound {
         };
         let started = Instant::now();
         let result = match sink {
-            Some(sink) => transport.send_into(checked.url.clone(), req, sink).await,
-            None => {
+            Sink::Into(sink) => transport.send_into(checked.url.clone(), req, sink).await,
+            Sink::Capped(Some(addrs)) => {
+                transport
+                    .send_pinned(checked.url.clone(), req, max_body, addrs)
+                    .await
+            }
+            Sink::Capped(None) => {
                 transport
                     .send_capped(checked.url.clone(), req, max_body)
                     .await
@@ -969,6 +1122,8 @@ pub fn expect_ok(url: &str, res: &OutResponse) -> Result<(), OutboundError> {
 mod tests {
     use super::recorded::Recorded;
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::SeqCst;
 
     #[tokio::test]
     async fn only_the_selected_integration_uses_the_direct_resolver() {
@@ -1301,7 +1456,185 @@ mod tests {
         assert_eq!(recorded.methods_seen(), vec![Method::Get; 4]);
     }
 
+    /// A listener on 127.0.0.1 that answers every request with `answer`, and counts the requests
+    /// that reached it.
+    async fn listener(answer: String) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = socket.accept().await {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                counted.fetch_add(1, SeqCst);
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    const ANSWERED: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    fn real() -> ReqwestTransport {
+        let timeout = Duration::from_secs(5);
+        ReqwestTransport {
+            client: reqwest_client(reqwest::Client::builder().no_proxy(), timeout).unwrap(),
+            timeout,
+        }
+    }
+
+    fn posted(url: &Url) -> OutRequest {
+        OutRequest::post(url.as_str(), Body::Json("{}".into()))
+    }
+
+    /// The real way out sends a pinned call to the addresses judged and to no other: a name that
+    /// never resolves reaches the listener it is pinned to (with its closing dot too), a closed
+    /// port fails without the name being asked for, a redirect is not followed, and a proxy is
+    /// not used.
+    #[tokio::test]
+    async fn a_pinned_call_goes_to_its_addresses_only() {
+        let t = real();
+        let at = |addr: std::net::SocketAddr| {
+            Url::parse(&format!("http://pinned.invalid:{}/hook", addr.port())).unwrap()
+        };
+        let (first, reached) = listener(ANSWERED.to_string()).await;
+        let res = t
+            .send_pinned(at(first), &posted(&at(first)), 1024, &[first])
+            .await
+            .unwrap();
+        assert_eq!((res.status, res.body.as_slice()), (200, b"ok".as_slice()));
+        assert_eq!(reached.load(SeqCst), 1);
+        // With its closing dot the name is pinned as written: it is not looked up again.
+        let dotted = Url::parse(&format!("http://pinned.invalid.:{}/hook", first.port())).unwrap();
+        let res = t
+            .send_pinned(dotted.clone(), &posted(&dotted), 1024, &[first])
+            .await
+            .unwrap();
+        assert_eq!((res.status, reached.load(SeqCst)), (200, 2));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let refused = t
+            .send_pinned(at(closed), &posted(&at(closed)), 1024, &[closed])
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+
+        let (second, followed) = listener(ANSWERED.to_string()).await;
+        let (moved, _) = listener(format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            second.port()
+        ))
+        .await;
+        let res = t
+            .send_pinned(at(moved), &posted(&at(moved)), 1024, &[moved])
+            .await
+            .unwrap();
+        assert_eq!((res.status, followed.load(SeqCst)), (302, 0));
+
+        let (proxy, proxied) = listener(ANSWERED.to_string()).await;
+        let builder = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap());
+        let client = pinned_client(builder, &at(first), &[first], Duration::from_secs(5)).unwrap();
+        let res = capped(&client, at(first), &posted(&at(first)), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            (res.status, proxied.load(SeqCst), reached.load(SeqCst)),
+            (200, 0, 3)
+        );
+    }
+
+    /// The system's resolver reads an IPv4 address written in octal, in hex or as one number
+    /// without asking anyone: a mail server named so is judged as the address it names.
+    #[tokio::test]
+    async fn the_resolver_reads_numeric_forms_as_their_address() {
+        for written in ["0177.0.0.1", "0x7f.1", "2130706433"] {
+            let found = real().resolve(written, 25).await.unwrap();
+            assert_eq!(
+                found,
+                vec![std::net::SocketAddr::from(([127, 0, 0, 1], 25))],
+                "{written}"
+            );
+        }
+    }
+
+    /// A transport that does not connect by address itself refuses a pinned call: sent by name,
+    /// it would skip the judgment of its addresses.
+    #[tokio::test]
+    async fn a_transport_that_cannot_pin_refuses_a_pinned_call() {
+        struct ByName;
+        #[async_trait]
+        impl Transport for ByName {
+            async fn send(&self, _url: Url, _req: &OutRequest) -> Result<OutResponse, String> {
+                Ok(OutResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+        let url = Url::parse("https://hooks.example.com/in").unwrap();
+        let addrs = [std::net::SocketAddr::from(([203, 0, 113, 10], 443))];
+        let sent = ByName
+            .send_pinned(url.clone(), &posted(&url), 1024, &addrs)
+            .await;
+        assert!(sent.is_err(), "sent by name");
+    }
+
     const HOOK: &str = "https://hooks.example.com/services/T000/B000/secret-token";
+
+    /// A target made for one call waits alone: the `Retry-After` it gets is kept under its own
+    /// name, holds nothing counted under its label, and goes with it when it is forgotten.
+    #[tokio::test]
+    async fn a_target_that_waits_alone_keeps_its_waits_under_its_own_name() {
+        let recorded = Recorded::new();
+        recorded.answer_with(
+            Method::Post,
+            "hooks.example.com",
+            429,
+            "",
+            &[("retry-after", "30")],
+        );
+        let out = Outbound::with_transport(allow(), recorded.clone());
+        out.targets().put(
+            "test:a",
+            Target::new("notify:slack:test", HOOK)
+                .unwrap()
+                .waiting_as("notify:slack:test:a"),
+        );
+        let checked = out
+            .check(Method::Post, HOOK, &Body::Json("{}".into()))
+            .unwrap();
+        assert_eq!(
+            (checked.label.as_str(), checked.waits.as_str()),
+            ("notify:slack:test", "notify:slack:test:a")
+        );
+        let addrs = [std::net::SocketAddr::from(([203, 0, 113, 11], 443))];
+        let answered = out
+            .send_pinned(
+                OutRequest::post(HOOK.to_string(), Body::Json("{}".into())),
+                &addrs,
+                "test:a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(answered.status, 429);
+        assert!(out.turn_in("notify:slack:test:a") > Duration::ZERO);
+        assert_eq!(out.turn_in("notify:slack:test"), Duration::ZERO);
+        out.forget("notify:slack:test:a");
+        assert_eq!(out.turn_in("notify:slack:test:a"), Duration::ZERO);
+    }
 
     /// A notification channel's address: POST to exactly that address passes, and nothing
     /// else on its host does.
@@ -1560,6 +1893,38 @@ mod tests {
             waits[0] > Duration::from_secs(6) && waits[0] <= Duration::from_secs(7),
             "{waits:?}"
         );
+    }
+
+    /// A `Retry-After` is the wait of its label's next call, and of that label's only. Asking
+    /// takes no turn.
+    #[tokio::test]
+    async fn a_label_s_turn_shows_its_retry_after() {
+        let recorded = Recorded::new();
+        recorded.answer_once(
+            Method::Get,
+            "/api/v3/queue",
+            429,
+            "slow down",
+            &[("retry-after", "7")],
+        );
+        let mut allow = allow();
+        allow.set_profile("radarr", quick(1));
+        let out = Outbound::with_transport(allow, recorded.clone());
+        assert_eq!(out.turn_in("radarr"), Duration::ZERO);
+        let res = out
+            .send(OutRequest::get(format!("{RADARR}/queue")))
+            .await
+            .unwrap();
+        assert_eq!(res.status, 429);
+        for _ in 0..2 {
+            let turn = out.turn_in("radarr");
+            assert!(
+                turn > Duration::from_secs(6) && turn <= Duration::from_secs(7),
+                "{turn:?}"
+            );
+        }
+        assert_eq!(out.turn_in("sonarr"), Duration::ZERO);
+        assert!(recorded.waits().is_empty(), "{:?}", recorded.waits());
     }
 
     /// Five calls that fail in a row pause the host: the sixth is refused before anything is

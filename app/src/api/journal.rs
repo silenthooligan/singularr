@@ -295,6 +295,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("notification_channel_added", "notification.added"),
     ("notification_channel_changed", "notification.changed"),
     ("notification_channel_removed", "notification.removed"),
+    ("notification_channel_tested", "notification.tested"),
     ("processing_worker_changed", "processing.worker"),
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
@@ -1083,6 +1084,22 @@ pub fn summary(e: &Event, names: &Names) -> String {
             }
         }
         "notification_channel_removed" => "Deleted".to_string(),
+        "notification_channel_tested" => {
+            let kind = text(b, "type")
+                .and_then(crate::notify::model::ChannelType::parse)
+                .map_or("Channel", |kind| kind.label());
+            let host = text(b, "host").unwrap_or_default();
+            let outcome = if text(b, "outcome") == Some("sent") {
+                "sent"
+            } else {
+                "failed"
+            };
+            if host.is_empty() {
+                format!("{kind} test {outcome}")
+            } else {
+                format!("{kind} test to {host} {outcome}")
+            }
+        }
         "integrations_pruned" => {
             let gone = list(&b["catalog"], "engines");
             let copies = int(&b["catalog"], "copies").unwrap_or(0);

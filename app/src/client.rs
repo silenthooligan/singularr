@@ -329,6 +329,23 @@ mod tests {
         dir
     }
 
+    /// A notification keeps an image only from a host the page may show artwork from.
+    #[test]
+    fn every_artwork_host_a_notification_keeps_is_one_the_page_allows() {
+        let images = CSP
+            .split(';')
+            .map(str::trim)
+            .find_map(|rule| rule.strip_prefix("img-src "))
+            .unwrap();
+        let allowed: Vec<&str> = images.split_whitespace().collect();
+        for host in crate::notify::model::ARTWORK_HOSTS {
+            assert!(
+                allowed.contains(&format!("https://{host}").as_str()),
+                "{host}: {images}"
+            );
+        }
+    }
+
     async fn get(dir: &Path, uri: &str, headers: &[(&str, &str)]) -> Response {
         let mut req = Request::builder().uri(uri);
         for (k, v) in headers {

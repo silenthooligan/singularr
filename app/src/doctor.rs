@@ -347,6 +347,25 @@ pub async fn run() -> ExitCode {
             Some("See the environment table in the README"),
         );
     }
+    // A notification goes to the address it was judged at, so never through a proxy.
+    if let Some(variable) = singularr::notify::service::proxy_variable() {
+        report.line(
+            Level::Warn,
+            "Notifications",
+            &format!("{variable} is set, and notifications do not go through it"),
+            Some("Let the server reach each channel's destination directly"),
+        );
+    }
+    if let Err(e) = singularr::notify::service::home_networks(
+        &std::env::var("SINGULARR_HOME_NETWORKS").unwrap_or_default(),
+    ) {
+        report.line(
+            Level::Fail,
+            "SINGULARR_HOME_NETWORKS",
+            &e,
+            Some("List networks such as 2001:db8:5:6::/64, separated by commas"),
+        );
+    }
 
     if config.bootstrap.edge_token_placeholder {
         report.line(

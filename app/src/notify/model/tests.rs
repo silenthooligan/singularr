@@ -389,6 +389,217 @@ fn settings_are_checked_by_their_type() {
 }
 
 #[test]
+fn a_stored_secret_stays_with_the_destination_it_was_saved_for() {
+    // The settings that say where each type sends.
+    let marked: Vec<(&str, Vec<&str>)> = ChannelType::ALL
+        .iter()
+        .map(|kind| {
+            let keys = kind.fields().iter().filter(|f| f.destination);
+            (kind.as_str(), keys.map(|f| f.key).collect())
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            ("slack", vec!["url"]),
+            ("discord", vec!["url"]),
+            ("email", vec!["host", "port", "security"]),
+            ("webhook", vec!["url"]),
+            ("ntfy", vec!["server"]),
+            ("telegram", vec![]),
+            ("pushover", vec![]),
+            ("gotify", vec!["server"]),
+        ]
+    );
+    let check = |kind, sent: Value, stored: Option<&Checked>| {
+        check_settings(kind, Some(&map(sent)), stored)
+    };
+    let again = |key: &str| {
+        Errors::from([(
+            format!("settings.{key}"),
+            "Required for a new destination".to_string(),
+        )])
+    };
+
+    // A webhook's address written another way is the same address: its token stays.
+    let hook = check(
+        ChannelType::Webhook,
+        json!({"url": "https://hooks.example.com/in/", "secret": "bearer-token-value"}),
+        None,
+    )
+    .unwrap();
+    for same in [
+        "https://HOOKS.example.com/in",
+        "https://hooks.example.com:443/in/",
+        " https://hooks.example.com/in ",
+        "",
+    ] {
+        let kept = check(
+            ChannelType::Webhook,
+            json!({"url": same, "secret": ""}),
+            Some(&hook),
+        )
+        .unwrap();
+        assert!(
+            same_destination(ChannelType::Webhook, &kept, &hook),
+            "{same}"
+        );
+        assert_eq!(kept.text("secret"), Some("bearer-token-value"), "{same}");
+    }
+    // Another scheme, host, port, path or query moves it: the token is given again, or taken
+    // away. A closing dot names another host: where a search list applies, the name without it
+    // is the installation's and the name with it is anyone's.
+    for moved in [
+        "https://hooks.example.com./in",
+        "http://hooks.example.com/in",
+        "https://hooks.example.net/in",
+        "https://hooks.example.com:8443/in",
+        "https://hooks.example.com/out",
+        "https://hooks.example.com/in?to=elsewhere",
+    ] {
+        for kept in [json!({"url": moved}), json!({"url": moved, "secret": ""})] {
+            assert_eq!(
+                check(ChannelType::Webhook, kept, Some(&hook)).unwrap_err(),
+                again("secret"),
+                "{moved}"
+            );
+        }
+        let given = json!({"url": moved, "secret": "another-token-value"});
+        let given = check(ChannelType::Webhook, given, Some(&hook)).unwrap();
+        assert_eq!(given.text("secret"), Some("another-token-value"));
+        let dropped = json!({"url": moved, "secret": null});
+        let dropped = check(ChannelType::Webhook, dropped, Some(&hook)).unwrap();
+        assert_eq!(dropped.text("secret"), None);
+    }
+    // An address that does not read is refused for that alone.
+    let err = check(
+        ChannelType::Webhook,
+        json!({"url": "ftp://hooks.example.com/in"}),
+        Some(&hook),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        Errors::from([(
+            "settings.url".to_string(),
+            "Not an http or https address".to_string()
+        )])
+    );
+
+    // Email: its host, port and security. A weaker security to the same host is a move.
+    let mail = check(
+        ChannelType::Email,
+        json!({"host": "smtp.example.org", "from": "singularr@example.org",
+               "to": ["owner@example.org"], "user": "singularr",
+               "password": "mail-password-value"}),
+        None,
+    )
+    .unwrap();
+    let kept = check(
+        ChannelType::Email,
+        json!({"host": "SMTP.example.org", "port": "587", "security": "STARTTLS",
+               "user": "another", "password": ""}),
+        Some(&mail),
+    )
+    .unwrap();
+    assert_eq!(kept.text("password"), Some("mail-password-value"));
+    for moved in [
+        json!({"host": "smtp.example.org."}),
+        json!({"host": "smtp.example.net"}),
+        json!({"port": 2525}),
+        json!({"port": 465, "security": "tls"}),
+        json!({"security": "none"}),
+    ] {
+        assert_eq!(
+            check(ChannelType::Email, moved.clone(), Some(&mail)).unwrap_err(),
+            again("password"),
+            "{moved}"
+        );
+    }
+    // A host given as an address is compared as one.
+    let by_ip = check(
+        ChannelType::Email,
+        json!({"host": "2001:db8:0:0:0:0:0:25", "from": "singularr@example.org",
+               "to": ["owner@example.org"], "password": "mail-password-value"}),
+        None,
+    )
+    .unwrap();
+    let same = check(
+        ChannelType::Email,
+        json!({"host": "2001:DB8::25"}),
+        Some(&by_ip),
+    );
+    assert_eq!(same.unwrap().text("password"), Some("mail-password-value"));
+    // A setting stored before it had a value counts as its default.
+    let older = Checked {
+        settings: map(json!({"host": "smtp.example.org"})),
+        secrets: map(json!({"password": "mail-password-value"})),
+    };
+    assert!(same_destination(ChannelType::Email, &mail, &older));
+    let weaker = Checked {
+        settings: map(json!({"host": "smtp.example.org", "security": "none"})),
+        ..older.clone()
+    };
+    assert!(!same_destination(ChannelType::Email, &mail, &weaker));
+
+    // ntfy and Gotify: their server, the default one when none is given.
+    let ntfy = check(
+        ChannelType::Ntfy,
+        json!({"topic": "media", "token": "ntfy-token-value"}),
+        None,
+    )
+    .unwrap();
+    let kept = check(
+        ChannelType::Ntfy,
+        json!({"server": "https://ntfy.sh/", "topic": "other"}),
+        Some(&ntfy),
+    );
+    assert_eq!(kept.unwrap().text("token"), Some("ntfy-token-value"));
+    let moved = json!({"server": "https://ntfy.example.net"});
+    assert_eq!(
+        check(ChannelType::Ntfy, moved, Some(&ntfy)).unwrap_err(),
+        again("token")
+    );
+    let gotify = check(
+        ChannelType::Gotify,
+        json!({"server": "https://gotify.example.net", "token": "gotify-token-value"}),
+        None,
+    )
+    .unwrap();
+    let moved = json!({"server": "http://gotify.example.net"});
+    assert_eq!(
+        check(ChannelType::Gotify, moved, Some(&gotify)).unwrap_err(),
+        again("token")
+    );
+
+    // Where the address is the secret, a new address is all a move needs. Telegram and
+    // Pushover send to one place only.
+    let slack = check(
+        ChannelType::Slack,
+        json!({"url": "https://hooks.slack.com/services/T0/B0/one"}),
+        None,
+    )
+    .unwrap();
+    let moved = json!({"url": "https://hooks.slack.com/services/T0/B0/two"});
+    assert!(check(ChannelType::Slack, moved, Some(&slack)).is_ok());
+    let telegram = check(
+        ChannelType::Telegram,
+        json!({"token": "123456:telegram-token-value", "chat": "-1001234567890"}),
+        None,
+    )
+    .unwrap();
+    let kept = check(
+        ChannelType::Telegram,
+        json!({"chat": "-1009876543210"}),
+        Some(&telegram),
+    );
+    assert_eq!(
+        kept.unwrap().text("token"),
+        Some("123456:telegram-token-value")
+    );
+}
+
+#[test]
 fn names_events_and_kinds_are_checked() {
     assert_eq!(check_name("  Ops  ").unwrap(), "Ops");
     assert_eq!(check_name(" ").unwrap_err(), "Required");
@@ -611,4 +822,28 @@ fn facts_name_what_matters_of_each_event() {
     assert!(facts_of("title_added", json!({"title": "x"})).is_empty());
     assert_eq!(span(691_200), "8 d");
     assert_eq!(span(-5), "0 min");
+}
+
+#[test]
+fn a_server_s_address_holds_no_user_or_password() {
+    for (kind, settings) in [
+        (
+            ChannelType::Ntfy,
+            json!({"server": "https://user:pass@ntfy.example.org", "topic": "media"}),
+        ),
+        (
+            ChannelType::Gotify,
+            json!({"server": "https://user@gotify.example.org", "token": "app-token"}),
+        ),
+    ] {
+        let refused = check_settings(kind, Some(&map(settings)), None).unwrap_err();
+        assert_eq!(
+            refused,
+            Errors::from([(
+                "settings.server".to_string(),
+                "No user or password in the address".to_string()
+            )]),
+            "{kind:?}"
+        );
+    }
 }

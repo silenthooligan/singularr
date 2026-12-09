@@ -261,6 +261,12 @@ async fn applied(pool: &PgPool, version: i64) -> bool {
         .unwrap()
 }
 
+/// The upgrade to 0067 and no further: once a later migration is applied, the down script of
+/// 0067 refuses, as it should, so its tests stop at 67 whatever migrations come after it.
+async fn upgrade_to_0067(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    db::MIGRATOR.run_to(67, pool).await
+}
+
 /// B1. After the upgrade, the down script gives back the schema and every row, note, cover path
 /// and scan field as the migrations before 0067 left them; the upgrade then applies again.
 #[tokio::test]
@@ -272,7 +278,7 @@ async fn the_down_script_of_0067_gives_back_what_main_left_and_the_upgrade_appli
     db::MIGRATOR.run_to(66, p).await.unwrap();
     sqlx::raw_sql(MAIN_SHAPE).execute(p).await.unwrap();
     let before = snapshot(p).await;
-    db::migrate(p).await.expect("the upgrade applies");
+    upgrade_to_0067(p).await.expect("the upgrade applies");
     let made: Vec<String> = sqlx::query_scalar(
         "SELECT definition->>'kind' FROM defined_libraries
          WHERE creation_key LIKE 'upgrade:0067:%' ORDER BY 1",
@@ -312,7 +318,7 @@ async fn the_down_script_of_0067_refuses_what_main_cannot_hold() {
     let p = &t.pool;
     db::MIGRATOR.run_to(66, p).await.unwrap();
     sqlx::raw_sql(MAIN_SHAPE).execute(p).await.unwrap();
-    db::migrate(p).await.expect("the upgrade applies");
+    upgrade_to_0067(p).await.expect("the upgrade applies");
     let scans_table = move || async move {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'library_scans')",
@@ -389,7 +395,7 @@ async fn the_down_script_of_0067_run_bare_changes_nothing_when_it_refuses() {
     let p = &t.pool;
     db::MIGRATOR.run_to(66, p).await.unwrap();
     sqlx::raw_sql(MAIN_SHAPE).execute(p).await.unwrap();
-    db::migrate(p).await.expect("the upgrade applies");
+    upgrade_to_0067(p).await.expect("the upgrade applies");
     // An other videos library added after the upgrade, with a recording: the guard refuses.
     let clips = folder_library(p, "video", "Clips", &["/media/videos/clips"]).await;
     sqlx::query(
@@ -451,7 +457,7 @@ async fn the_down_script_of_0067_gives_the_scan_states_to_the_owner() {
     let p = &t.pool;
     db::MIGRATOR.run_to(66, p).await.unwrap();
     sqlx::raw_sql(MAIN_SHAPE).execute(p).await.unwrap();
-    db::migrate(p)
+    upgrade_to_0067(p)
         .await
         .expect("the upgrade applies as the owner");
     roll_back(&superuser)
