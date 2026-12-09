@@ -1,8 +1,9 @@
-"""Choose floating release aliases from the version tags in this checkout."""
-import os
+"""Choose floating release aliases from the release tags.
+
+release_gate.py calls it with the tags a release may come from: those on main, and vX.Y.* on
+maintenance/X.Y. The gate decides whether a version may be published at all.
+"""
 import re
-import subprocess
-import sys
 
 
 def channels(version, tags):
@@ -22,10 +23,3 @@ def channels(version, tags):
     family = [v for v in versions if (v[0] == 0) == (current[0] == 0)]
     channel = "beta" if current[0] == 0 else "latest"
     return line, channel if current == max(family) else "", current == max(versions)
-
-
-if __name__ == "__main__":
-    tags = subprocess.check_output(["git", "tag", "--list", "v*"], text=True).splitlines()
-    line, channel, latest = channels(sys.argv[1], tags)
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print(f"line={str(line).lower()}", f"channel={channel}", f"latest={str(latest).lower()}", sep="\n", file=output)

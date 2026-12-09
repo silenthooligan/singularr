@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A maintenance line gets its changes by a push, and its release runs them: tested first.
+    branches: [main, 'maintenance/**']
   pull_request:
   workflow_call:
 
@@ -99,6 +100,17 @@ jobs:
           python tools/test_storage_check.py
           python tools/test_episode_experience.py
           python tools/test_viewer_access_ui.py
+
+  release-scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The scripts that decide what a release publishes, and the workflows that run them, tested
+      # on every change, before the release that needs them.
+      - name: The release scripts' tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
   blocklists:
     name: content blocker lists

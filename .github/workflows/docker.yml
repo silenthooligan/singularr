@@ -5,6 +5,12 @@ name: docker
 # tags on the verified digests, then signs the release and each of its images (cosign, keyless) and
 # records where they were built (a build provenance attestation, pushed to the registry beside them).
 # Both name this workflow, the commit and the run. A release candidate runs the same steps.
+#
+# When publishing, each job asks the registry right before it pushes (.github/scripts/release_gate.py
+# before-push): the version's tag must be as the release plan of this attempt saw it, free for a first
+# publish, or holding the image a replacement started by hand replaces. A job of a partial re-run has
+# the plan of an earlier attempt, and stops there: Re-run all jobs plans again. After the tags are made,
+# promote reads the version's tag back, and signs it only when it holds exactly this run's images.
 
 on:
   pull_request:
@@ -24,6 +30,15 @@ on:
         type: boolean
         default: false
       channel:
+        type: string
+        default: ''
+      replace:
+        type: boolean
+        default: false
+      earlier:
+        type: string
+        default: ''
+      attempt:
         type: string
         default: ''
 
@@ -60,6 +75,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: The version's tag is as this attempt's plan saw it
+        if: inputs.publish
+        env:
+          VERSION: ${{ inputs.version }}
+          REPLACE: ${{ inputs.replace }}
+          EARLIER: ${{ inputs.earlier }}
+          PLAN_ATTEMPT: ${{ inputs.attempt }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/release_gate.py before-push "$VERSION" --attempt "$PLAN_ATTEMPT" \
+            --replace "$REPLACE" --earlier "$EARLIER" --image "$IMAGE_NAME"
       - name: Build the native image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -126,6 +152,20 @@ jobs:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: The version's tag is as this attempt's plan saw it
+        env:
+          VERSION: ${{ inputs.version }}
+          REPLACE: ${{ inputs.replace }}
+          EARLIER: ${{ inputs.earlier }}
+          PLAN_ATTEMPT: ${{ inputs.attempt }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/release_gate.py before-push "$VERSION" --attempt "$PLAN_ATTEMPT" \
+            --replace "$REPLACE" --earlier "$EARLIER" --image "$IMAGE_NAME"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -151,15 +191,14 @@ jobs:
           esac
           docker buildx imagetools create $tags $sources
           docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}"
-      - name: The digest of the release
+      # The digest signed below is the one read here: the tag holds exactly this run's images. Another
+      # writer's images under the tag fail the run before anything is signed.
+      - name: The version's tag holds this run's images
         id: digest
         env:
           VERSION: ${{ inputs.version }}
-        run: |
-          set -eu
-          digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          echo "$digest" | grep -Eq '^sha256:[a-f0-9]{64}$'
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_gate.py read-back "$VERSION" --digests /tmp/digests --image "$IMAGE_NAME"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the release and each of its images
         env:
@@ -185,5 +224,6 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           gh attestation verify "oci://${IMAGE_NAME}@${DIGEST}" \
             --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/docker.yml" > /dev/null
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/docker.yml" \
+            --source-ref "refs/tags/v${VERSION}" > /dev/null
           echo "signed and attested: ${IMAGE_NAME}@${DIGEST}"

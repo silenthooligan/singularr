@@ -36,4 +36,8 @@ should reach the workspace's port. Singularr Requests is the only part meant for
 From 0.2.0 on, every release image at `ghcr.io/silenthooligan/singularr` is signed with Sigstore
 (keyless) and carries a build provenance attestation. Both are made by this repository's release
 workflow at the release's tag. [README, Verify an image](README.md#verify-an-image) has the commands
-that check them. An image that fails either check was not built by this repository's release.
+that check them. An image that fails either check was not built by this repository's release. Write
+access to the repository is release access, and it stays with the owner; a tag ruleset keeps release
+tags (`v*`) to the owner, and release immutability locks a published release. The release workflow
+publishes a version once, and refuses a tag outside `main` and its maintenance line on a commit that
+carries it ([Releases](docs/releases.md)).

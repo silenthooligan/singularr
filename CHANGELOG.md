@@ -38,6 +38,8 @@ change settings or behavior.
 - Webhook retries retain their delivery identifier. A late acknowledgement cannot overwrite a newer attempt.
 - Tautulli playback history uses a standalone connector crate. A malformed entry on a full page no longer hides older plays.
 
+- Releases: a version is published once, from `main` or its maintenance line. A release run for a version whose image is in the registry, or whose GitHub release exists, stops before it pushes anything, also when the tag is pushed again on another commit. Each job that pushes or publishes works only with the plan of its own attempt of the run, so a partial re-run stops with "Re-run all jobs", which plans again. A run started by hand on the version's tag with `replace` and a reason publishes it again from the same commit, and the release notes keep the reason with the digest and commit of the image it replaced. In the workflow of a tagged commit that carries these checks, a tag on a commit of neither `main` nor `maintenance/X.Y` is refused before any job may write to the registry; a tag ruleset keeps everyone else's release tags out, and write access to the repository, which is release access, stays with its owner. The dependency audit is a job of every release, and no image is pushed until it passes. The release scripts' and workflows' tests run in CI on every change. [Releases](https://github.com/silenthooligan/singularr/blob/main/docs/releases.md) describes the channels, the maintenance lines and the repository's settings.
+
 ## 0.2.2 (beta)
 
 - A dedicated placement worker can install verified processing output in selected libraries. The web service reads the library, the worker retains the original, and Radarr or Sonarr rescans the affected title. Existing conversion flows require the [worker setup and flow upgrade](https://github.com/silenthooligan/singularr/blob/v0.2.2/docs/placement-worker.md).
@@ -74,7 +76,7 @@ change settings or behavior.
 - Tables: one search and one Filter button. The Filter panel holds every facet, each value with its count; the chosen values stay under the toolbar, each cleared by its x.
 - Settings: `SINGULARR_FLOWS`, `SINGULARR_FLOWS_SOURCE`, `TDARR_WEB_URL`.
 - Dependency audit: cargo-deny checks every crate of `Cargo.lock` each morning and on every change of the dependencies (RustSec advisories, licenses, sources, version requirements). `bash tools/deps-audit.sh` runs the same check.
-- Release images signed with Sigstore (keyless), with SLSA build provenance (README, Verify an image). A 0.x release is the repository's latest release; only a version with a suffix (0.2.0-rc.1) is a pre-release.
+- Release images signed with Sigstore (keyless), with SLSA build provenance (README, Verify an image). The release with the highest version is the repository's latest release; a version with a suffix (0.2.0-rc.1) is a pre-release and never the latest.
 - Migrations 0029 to 0036. An older build does not start on a database that ran them: restore a backup to go back.
 
 ## 0.1.3 (beta)

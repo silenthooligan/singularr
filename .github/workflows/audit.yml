@@ -1,14 +1,16 @@
 name: audit
 
 # cargo-deny over Cargo.lock under deny.toml: security advisories, licenses, version requirements
-# and sources (tools/deps-audit.sh). Runs every morning, by hand, and when the dependencies or the
-# rules change. An advisory published overnight fails the morning run: the fix is a dependency
-# update or an entry in deny.toml with its reason.
+# and sources (tools/deps-audit.sh). Runs every morning, by hand, when the dependencies or the
+# rules change, and as a job of every release (release.yml), which pushes no image until it passes.
+# An advisory published overnight fails the morning run: the fix is a dependency update or an entry
+# in deny.toml with its reason.
 
 on:
   schedule:
     - cron: '23 10 * * *'
   workflow_dispatch:
+  workflow_call:
   push:
     branches: [main]
     paths:

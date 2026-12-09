@@ -159,10 +159,12 @@ cosign verify ghcr.io/silenthooligan/singularr:0.2.2 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.2.2 \
   --repo silenthooligan/singularr \
-  --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml
+  --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml \
+  --source-ref refs/tags/v0.2.2
 ```
 
-For another release, change the version in the image and in the identity (`@refs/tags/v<version>`).
+For another release, change the version in the image, in the identity (`@refs/tags/v<version>`) and
+in the source ref (`refs/tags/v<version>`).
 A tag that moves from release to release, such as `beta`, is checked against any release tag of the
 workflow:
 
