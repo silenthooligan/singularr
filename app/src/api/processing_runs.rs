@@ -1,4 +1,4 @@
-//! The `/api/v1` routes of the processing controller's runs (`docs/processing-controller.md`,
+//! The `/api/v1` routes of the processing controller's runs (`.agent/topics/processing-controller.md`,
 //! sections 8, 15 and 16, part P4).
 //!
 //! - `POST /processing/plans`: what a run of one file of a title through one flow would do, from

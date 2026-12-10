@@ -1,4 +1,4 @@
-//! The processing controller's flows (`docs/processing-controller.md`, sections 5, 6 and 14):
+//! The processing controller's flows (`.agent/topics/processing-controller.md`, sections 5, 6 and 14):
 //! what a person edits to say what processing does to a file, kept with a version per save.
 //!
 //! Where the flows in force come from is a setting, as the policy's source is

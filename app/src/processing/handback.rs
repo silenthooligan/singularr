@@ -1,4 +1,4 @@
-//! The processing controller's hand-back (`docs/processing-controller.md`, section 8: Plan, Hand
+//! The processing controller's hand-back (`.agent/topics/processing-controller.md`, section 8: Plan, Hand
 //! back, Close, Retry; section 13; part P5): what a run does with its output once Tdarr finished
 //! it.
 //!

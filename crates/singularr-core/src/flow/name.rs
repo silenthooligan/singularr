@@ -1,4 +1,4 @@
-//! The output's name and its release group (`docs/processing-controller.md`, sections 5 and 8,
+//! The output's name and its release group (`.agent/topics/processing-controller.md`, sections 5 and 8,
 //! part P5). No IO here: the caller asks the manager to parse each name this module hands it and
 //! hands back what the manager said.
 //!

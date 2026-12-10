@@ -1,4 +1,4 @@
-//! The processing controller's flows in Tdarr (`docs/processing-controller.md`, section 7): what
+//! The processing controller's flows in Tdarr (`.agent/topics/processing-controller.md`, section 7): what
 //! a flow version writes there, what Tdarr holds under the flow's ids, Apply and Restore, and the
 //! state of each flow in Tdarr.
 //!

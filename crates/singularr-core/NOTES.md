@@ -9,14 +9,14 @@ cargo test -p singularr-core
 cargo clippy -p singularr-core --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo build -p singularr-core --target wasm32-unknown-unknown   # a step of tools/gate.sh
-cargo run -p singularr-core --example corpus_report        # rewrites docs/corpus-report.md, a few minutes in a debug build
+cargo run -p singularr-core --example corpus_report        # rewrites .agent/raw/corpus-report.md, a few minutes in a debug build
 cargo run -p singularr-core --example parse_name -- "Cam.2018.1080p.NF.WEB-DL.DDP5.1.x264-NTG"
 cargo run -p singularr-core --example guide_sample        # rewrites web/data/guides.json and its reduced copy; --check compares
 ```
 
 `corpus_report --dump <dir>` also writes every disagreement as TSV (`parse.tsv`, `scores.tsv`, `replay.tsv`).
 
-## Results on 22 Nov 2026 (docs/corpus-report.md has the detail)
+## Results on 22 Nov 2026 (.agent/raw/corpus-report.md has the detail)
 
 - Parse, raw agreement with the arr record: movies quality 96.4%, group 74.1%, edition 97.8%; episodes quality 81.0%, group 100%, season and episode 100%. Every disagreement is in a bucket where Singularr is right or the name is ambiguous. None is left as a parser miss.
 - Scene names only (Radarr): quality 99.5%, group 93.3%. The low movie group rate comes from the pipeline's relabeled files.
@@ -75,7 +75,7 @@ cargo run -p singularr-core --example guide_sample        # rewrites web/data/gu
 - New parser case: `Black and Chrome`, `Black & Chrome Edition`.
 - `policy::decide_edition`: a lane holds one copy per wanted edition; the candidate is compared with the held copy of its own edition through `decide`, so protections still apply. A candidate of an edition the title does not want is held with that reason. `wanted = None` means the editions held. The open matte protection in `rules/policy.toml` stays, and `decide` keeps honoring it; `open_matte_is_kept_by_the_edition_rule_alone` shows the edition rule gives the same answer without it.
 - `naming::LibraryNaming`: Plex `{edition-Label}` after the ids, Jellyfin ` - Label` after the year. `parse_library_name` reads the Jellyfin form back when the label reads as an edition.
-- Corpus (docs/corpus-report.md, Editions): 600 of 4,409 movie files carry an edition (596 Radarr, 4 Radarr Jellyfin); Singularr's reading of the name alone agrees with Radarr's field on 4,324 of 4,409 files (98.1%).
+- Corpus (.agent/raw/corpus-report.md, Editions): 600 of 4,409 movie files carry an edition (596 Radarr, 4 Radarr Jellyfin); Singularr's reading of the name alone agrees with Radarr's field on 4,324 of 4,409 files (98.1%).
 
 ## Guide data
 

@@ -760,7 +760,7 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .by_default(Fallback::Int(21_600))
                     .saves(),
-                    // The processing controller's queue (docs/processing-controller.md,
+                    // The processing controller's queue (.agent/topics/processing-controller.md,
                     // section 8): runs in Tdarr per class and in all, and its pauses.
                     Field::new(
                         "jobs.processing.limitHand",

@@ -1,4 +1,4 @@
-//! The processing controller's runs (`docs/processing-controller.md`, section 8, part P4): one
+//! The processing controller's runs (`.agent/topics/processing-controller.md`, section 8, part P4): one
 //! file through one flow version, from its plan to its close.
 //!
 //! - **Start.** A run is stored `queued` with its plan (`singularr_core::flow::run::plan`), in

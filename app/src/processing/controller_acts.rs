@@ -1,4 +1,4 @@
-//! The processing controller's acts on Tdarr (`docs/processing-controller.md`, sections 7, 8 and
+//! The processing controller's acts on Tdarr (`.agent/topics/processing-controller.md`, sections 7, 8 and
 //! 13), as acts of the outbox: Singularr's flows and libraries written whole or removed, a run's
 //! file handed to a library at once, a file's record removed. Each is an action of the worker's
 //! adapter (`engines::tdarr`), goes out only while its own action's access is `act` (a new action

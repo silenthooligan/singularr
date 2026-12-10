@@ -101,7 +101,7 @@ The authoring model compiles to the engine's policy. Scoring, verdict traces and
 
 ## Pages
 
-Rules has five tabs in place of the long tables: **Quality profiles** (cards; a profile opens as the five-question editor with the live ranking beside it), **Lists** (cards of chips; Unlisted), **Naming** (templates with the token picker and the live preview), **Guides** (the TRaSH Guides catalog for Radarr and Sonarr, read: custom formats, quality profiles, size tables and naming templates; `docs/guides-import.md`) and **More** (editions, protections, request rules, the compiled policy). Retention, processing rules and download cleanup get their own tabs when they are built.
+Rules has five tabs in place of the long tables: **Quality profiles** (cards; a profile opens as the five-question editor with the live ranking beside it), **Lists** (cards of chips; Unlisted), **Naming** (templates with the token picker and the live preview), **Guides** (the TRaSH Guides catalog for Radarr and Sonarr, read: custom formats, quality profiles, size tables and naming templates; `.agent/topics/guides-import.md`) and **More** (editions, protections, request rules, the compiled policy). Retention, processing rules and download cleanup get their own tabs when they are built.
 
 ## Native interactive search
 

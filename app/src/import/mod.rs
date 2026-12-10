@@ -1,4 +1,4 @@
-//! Native import (GitHub #13, `docs/import-design.md`): a finished download a confirmed grab
+//! Native import (GitHub #13, `.agent/topics/import-design.md`): a finished download a confirmed grab
 //! names, taken into the Native library the grab was for. This part reads: it records the import,
 //! examines the download, matches its files to the title, its exact episodes and its cut, decides
 //! each against what the library holds and names where each would go. It writes nothing outside

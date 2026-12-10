@@ -1,5 +1,5 @@
 //! The `/api/v1/processing/flows` routes: the processing controller's flows
-//! (`docs/processing-controller.md`, section 15), their versions, a flow as a file, what the
+//! (`.agent/topics/processing-controller.md`, section 15), their versions, a flow as a file, what the
 //! compiler writes for Tdarr beside what Tdarr holds, and the parity with the worker flows a
 //! flow replaces.
 //!
