@@ -9,11 +9,13 @@
 use super::html::{self, Card, Here, SeasonRow, Shell};
 use super::plex::PlexSignIn;
 use super::session::{
-    self, Limiter, PIN_COOKIE, PIN_SECS, RATINGS_COOKIE, SESSION_COOKIE, SESSION_DAYS, form_pairs,
-    own_cookies, same_origin, set_cookie, token_sha256,
+    self, LIMITER_KEYS, Limiter, PIN_COOKIE, PIN_SECS, RATINGS_COOKIE, SESSION_COOKIE,
+    SESSION_DAYS, Spent, client_key, form_pairs, own_cookies, same_origin, set_cookie,
+    token_sha256,
 };
 use crate::catalog::model::TitleKind;
-use crate::core::config::RequestsFaceConfig;
+use crate::core::config::{FACE_PROXIES_VAR, RequestsFaceConfig};
+use crate::core::http;
 use crate::engines::model::DiscoverList;
 use crate::metadata::record::RatingSource;
 use crate::metadata::tmdb::Tmdb;
@@ -27,9 +29,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use chrono::Utc;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// The content security policy of every page: no script at all, styles, fonts and the manifest
 /// from this face, images from here and TMDB, forms only to this face and to Plex's sign-in.
@@ -42,16 +46,40 @@ pub const REQUESTS_PER_HOUR: usize = 10;
 /// is refused.
 pub const FOUR_K_KEYS: &[&str] = &["4k", "is4k", "is_4k", "uhd", "quality", "tier"];
 
+/// Sign-in starts one client may make: 5 at once, one more every 2 minutes.
+pub const SIGNINS: (usize, Duration) = (5, Duration::from_secs(600));
+/// Reads of a PIN one client may make: 120 at once, one more every 5 s. The waiting page asks
+/// every 3 s.
+pub const PIN_READS: (usize, Duration) = (120, Duration::from_secs(600));
+/// Sign-in starts one IPv6 /48 may make, over all its /64s: 20 at once, one more every 30 s.
+pub const SIGNINS_SITE: (usize, Duration) = (20, Duration::from_secs(600));
+/// Reads of a PIN one IPv6 /48 may make, over all its /64s: 480 at once, one more every 1.25 s.
+pub const PIN_READS_SITE: (usize, Duration) = (480, Duration::from_secs(600));
+/// Sign-ins this portal has at plex.tv at once, over all clients. More wait their turn.
+pub const PLEX_AT_ONCE: usize = 4;
+/// How long a sign-in waits for its turn at plex.tv before it is told to try again.
+pub const PLEX_TURN: Duration = Duration::from_secs(10);
+
 pub struct FaceInner {
     pub config: RequestsFaceConfig,
     pub pool: sqlx::PgPool,
     pub plex: PlexSignIn,
     pub tmdb: Tmdb,
-    /// Sign-ins started per client, and over all clients.
+    /// Sign-ins started per client ([`SIGNINS`]).
     pub signins: Limiter,
-    pub signins_all: Limiter,
-    /// Checks of a PIN per client.
+    /// Reads of a PIN per client ([`PIN_READS`]).
     pub polls: Limiter,
+    /// Sign-ins started per IPv6 /48 ([`SIGNINS_SITE`]).
+    pub signins_site: Limiter,
+    /// Reads of a PIN per IPv6 /48 ([`PIN_READS_SITE`]).
+    pub polls_site: Limiter,
+    /// Whether a peer that forwards without being listed was named in the log.
+    pub forwarder_named: AtomicBool,
+    /// Turns at plex.tv over all clients ([`PLEX_AT_ONCE`]): a burst of sign-ins waits rather
+    /// than reaching plex.tv all at once, and none is refused for another client's.
+    pub plex_turns: Semaphore,
+    /// Sign-ins whose Plex token was read: their PIN cookies start nothing more.
+    pub spent: Spent,
 }
 
 #[derive(Clone)]
@@ -70,22 +98,91 @@ impl FaceState {
         pool: sqlx::PgPool,
         out: crate::core::outbound::Outbound,
     ) -> FaceState {
-        // A stable name for this installation at Plex, derived from the secret one way.
-        let client_id = token_sha256(&format!(
-            "singularr-requests plex client|{}",
-            config.session_secret
-        ))[..32]
-            .to_string();
         FaceState(Arc::new(FaceInner {
-            plex: PlexSignIn::new(client_id, out.clone()),
+            plex: PlexSignIn::new(out.clone()),
             tmdb: Tmdb::new(config.tmdb_token.clone(), out),
             config,
             pool,
-            signins: Limiter::new(5, Duration::from_secs(600)),
-            signins_all: Limiter::new(60, Duration::from_secs(600)),
-            polls: Limiter::new(120, Duration::from_secs(600)),
+            signins: Limiter::new(SIGNINS.0, SIGNINS.1),
+            polls: Limiter::new(PIN_READS.0, PIN_READS.1),
+            signins_site: Limiter::new(SIGNINS_SITE.0, SIGNINS_SITE.1),
+            polls_site: Limiter::new(PIN_READS_SITE.0, PIN_READS_SITE.1),
+            forwarder_named: AtomicBool::new(false),
+            plex_turns: Semaphore::new(PLEX_AT_ONCE),
+            spent: Spent::new(Duration::from_secs(PIN_SECS as u64), LIMITER_KEYS),
         }))
     }
+
+    /// The client a request's limits count ([`client_key`]).
+    fn client(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    ) -> IpAddr {
+        client_key(
+            headers,
+            peer.map(|p| p.0.0.ip()),
+            &self.config.trusted_proxies,
+        )
+    }
+
+    /// A turn at plex.tv, waited for at most [`PLEX_TURN`].
+    async fn plex_turn(&self) -> Option<SemaphorePermit<'_>> {
+        tokio::time::timeout(PLEX_TURN, self.plex_turns.acquire())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    /// What the log says, the first time only, when a peer that is not a listed proxy sends
+    /// `X-Forwarded-For`: a proxy in front of the portal that is not listed puts every visitor
+    /// in one client.
+    pub fn unlisted_forwarder(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<String> {
+        let peer = peer?.to_canonical();
+        if !headers.contains_key("x-forwarded-for")
+            || self
+                .config
+                .trusted_proxies
+                .iter()
+                .any(|p| p.to_canonical() == peer)
+            || self.forwarder_named.swap(true, Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(format!(
+            "{peer} sent X-Forwarded-For but is not listed in {FACE_PROXIES_VAR}: its header is not read, so every visitor that comes through it counts as one client, for the sign-in limits and for the connections one peer may hold. If it is the proxy in front of the portal, add its address to {FACE_PROXIES_VAR}."
+        ))
+    }
+
+    /// Whether `client` may start a sign-in now: its own allowance first, then its IPv6 /48's.
+    fn may_start(&self, client: IpAddr) -> bool {
+        self.signins.allow(client)
+            && session::client_site(client).is_none_or(|site| self.signins_site.allow(site))
+    }
+
+    /// Whether `client` may read a PIN now: its own allowance first, then its IPv6 /48's.
+    fn may_read_pin(&self, client: IpAddr) -> bool {
+        self.polls.allow(client)
+            && session::client_site(client).is_none_or(|site| self.polls_site.allow(site))
+    }
+}
+
+/// Name in the log, once, a peer that sends `X-Forwarded-For` and is not a listed proxy
+/// ([`FaceState::unlisted_forwarder`]).
+async fn notice_forwarders(State(state): State<FaceState>, req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if let Some(warning) = state.unlisted_forwarder(req.headers(), peer) {
+        tracing::warn!("{warning}");
+    }
+    next.run(req).await
+}
+
+/// The limits of the portal's listener ([`http::serve`]), with its listed proxies.
+pub fn serve_limits(config: &RequestsFaceConfig) -> http::ServeLimits {
+    http::ServeLimits::PORTAL.with_proxies(&config.trusted_proxies)
 }
 
 /// The whole router of the face.
@@ -112,6 +209,10 @@ pub fn router(state: FaceState) -> Router {
         .route("/readyz", get(ready))
         .fallback(not_found)
         .layer(axum::middleware::from_fn(face_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            notice_forwarders,
+        ))
         .with_state(state)
 }
 
@@ -226,18 +327,6 @@ async fn person(
     Ok(requests_store::face_session(&state.pool, &token)
         .await?
         .map(|s| (s, token)))
-}
-
-/// The client a rate limit counts: the first address the edge forwarded, else the peer.
-fn client_key(headers: &HeaderMap, peer: Option<&ConnectInfo<SocketAddr>>) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && v.len() <= 64)
-        .or_else(|| peer.map(|p| p.0.ip().to_string()))
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn is_same_origin(state: &FaceState, headers: &HeaderMap) -> bool {
@@ -682,21 +771,18 @@ async fn episode_page(
     )
 }
 
-/// A request for a title: checked, then recorded as an intent. HD only.
+/// A request for a title from `who`, the signed-in person and their token: checked, then
+/// recorded as an intent. HD only.
 async fn request_title(
     state: &FaceState,
     headers: &HeaderMap,
+    who: &(FaceSession, String),
     raw_query: Option<&str>,
     body: &str,
     kind: TitleKind,
     tmdb_id: i64,
 ) -> Response {
-    if !is_same_origin(state, headers) {
-        return html_response(
-            StatusCode::FORBIDDEN,
-            html::message(None, "Refused", "Request from another site."),
-        );
-    }
+    let (me, token) = (&who.0, who.1.as_str());
     let pairs = form_pairs(body);
     let query = form_pairs(raw_query.unwrap_or(""));
     if query
@@ -722,7 +808,6 @@ async fn request_title(
             html::message(None, "HD only", "Requests are HD only."),
         );
     }
-    let (me, token) = signed_in!(state, headers);
     let mut episodes = pairs.iter().filter(|(k, _)| k == "episode");
     let episode_number = match episodes.next() {
         None => None,
@@ -828,7 +913,7 @@ async fn request_title(
                 Ok(ids) => Some(ids),
                 Err((status, body)) => return html_response(status, body),
             };
-            match requests_store::face_episode_states(&state.pool, &token, tmdb_id, season).await {
+            match requests_store::face_episode_states(&state.pool, token, tmdb_id, season).await {
                 Ok(rows) => match rows
                     .iter()
                     .find(|(n, _)| *n == episode)
@@ -860,7 +945,7 @@ async fn request_title(
         )
         .await;
     }
-    let mine = match requests_store::face_my_requests(&state.pool, &token).await {
+    let mine = match requests_store::face_my_requests(&state.pool, token).await {
         Ok(rows) => rows,
         Err(e) => return failed(e, "the person's requests could not be read"),
     };
@@ -889,7 +974,7 @@ async fn request_title(
         title: Some(&t.title),
         year: t.year,
     };
-    if let Err(e) = requests_store::insert_intent(&state.pool, &token, &write).await {
+    if let Err(e) = requests_store::insert_intent(&state.pool, token, &write).await {
         tracing::warn!(error = %e, person = me.plex_account_id, "an intent was refused");
         return title_page(
             state,
@@ -915,25 +1000,7 @@ async fn movie_request(
     Path(tmdb): Path<i64>,
     req: Request,
 ) -> Response {
-    let query = req.uri().query().map(str::to_string);
-    let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(_) => {
-            return html_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                html::message(None, "Too large", "Form too large."),
-            );
-        }
-    };
-    request_title(
-        &state,
-        &headers,
-        query.as_deref(),
-        &body,
-        TitleKind::Movie,
-        tmdb,
-    )
-    .await
+    request_form(&state, &headers, req, TitleKind::Movie, tmdb).await
 }
 
 async fn show_request(
@@ -942,9 +1009,35 @@ async fn show_request(
     Path(tmdb): Path<i64>,
     req: Request,
 ) -> Response {
+    request_form(&state, &headers, req, TitleKind::Show, tmdb).await
+}
+
+/// A request's form. Where it comes from and who sends it are checked before its body is read:
+/// a stranger's form is answered at once, and its connection closes with the answer. The body
+/// is read within its time ([`http::ServeLimits::body`]).
+async fn request_form(
+    state: &FaceState,
+    headers: &HeaderMap,
+    req: Request,
+    kind: TitleKind,
+    tmdb_id: i64,
+) -> Response {
+    if !is_same_origin(state, headers) {
+        return html_response(
+            StatusCode::FORBIDDEN,
+            html::message(None, "Refused", "Request from another site."),
+        );
+    }
+    let who = signed_in!(state, headers);
     let query = req.uri().query().map(str::to_string);
     let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if http::body_late(&e) => {
+            return html_response(
+                StatusCode::REQUEST_TIMEOUT,
+                html::message(None, "Timed out", "Form not received. Try again."),
+            );
+        }
         Err(_) => {
             return html_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -952,15 +1045,7 @@ async fn show_request(
             );
         }
     };
-    request_title(
-        &state,
-        &headers,
-        query.as_deref(),
-        &body,
-        TitleKind::Show,
-        tmdb,
-    )
-    .await
+    request_title(state, headers, &who, query.as_deref(), &body, kind, tmdb_id).await
 }
 
 async fn my_requests(
@@ -1141,14 +1226,18 @@ async fn signin_start(
             html::signin(Some("Sign-in from another site.")),
         );
     }
-    let client = client_key(&headers, peer.as_ref().map(|p| &p.0));
-    if !state.signins.allow(&client) || !state.signins_all.allow("all") {
+    if !state.may_start(state.client(&headers, peer.as_ref())) {
         return html_response(
             StatusCode::TOO_MANY_REQUESTS,
             html::signin(Some("Too many sign-ins. Try again in a few minutes.")),
         );
     }
-    let pin = match state.plex.create_pin().await {
+    let Some(_turn) = state.plex_turn().await else {
+        return plex_busy();
+    };
+    // This sign-in's own client identifier: its PIN is made and read with it alone.
+    let client_id = session::new_client_id();
+    let pin = match state.plex.create_pin(&client_id).await {
         Ok(pin) => pin,
         Err(e) => {
             tracing::warn!(error = %e, "plex.tv did not make a sign-in PIN");
@@ -1161,15 +1250,41 @@ async fn signin_start(
     let expires = Utc::now().timestamp() + PIN_SECS;
     let cookie = set_cookie(
         PIN_COOKIE,
-        &session::pin_cookie_value(&state.config.session_secret, pin.id, expires),
+        &session::pin_cookie_value(&state.config.session_secret, pin.id, &client_id, expires),
         PIN_SECS,
     );
     let back = format!("{}/signin/plex", state.config.public_url);
-    see_other(&state.plex.auth_url(&pin.code, &back), &[cookie])
+    see_other(
+        &PlexSignIn::auth_url(&client_id, &pin.code, &back),
+        &[cookie],
+    )
 }
 
-/// Plex sends the browser back here. The PIN is checked; once approved, the account is named,
-/// the Plex token is dropped, and a session starts for an admitted viewer.
+/// A PIN cookie that holds no sign-in, an expired one, or one that is spent.
+fn sign_in_expired() -> Response {
+    with_cookies(
+        html_response(
+            StatusCode::OK,
+            html::signin(Some("Sign-in expired. Start again.")),
+        ),
+        &[set_cookie(PIN_COOKIE, "", 0)],
+    )
+}
+
+/// Every turn at plex.tv is taken: the sign-in is not refused for good, only for now.
+fn plex_busy() -> Response {
+    let mut res = html_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        html::signin(Some("Plex busy. Try again in a moment.")),
+    );
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+    res
+}
+
+/// Plex sends the browser back here. The PIN is read with its own sign-in's identifier; once
+/// approved, the sign-in is spent, the account is named, the Plex token is signed out at plex.tv
+/// and dropped, and a session starts for an admitted viewer. One sign-in starts one session.
 async fn signin_back(
     State(state): State<FaceState>,
     headers: HeaderMap,
@@ -1177,28 +1292,25 @@ async fn signin_back(
 ) -> Response {
     let clear_pin = set_cookie(PIN_COOKIE, "", 0);
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    let pin_id = own_cookies(cookie).remove(PIN_COOKIE).and_then(|v| {
+    let pin = own_cookies(cookie).remove(PIN_COOKIE).and_then(|v| {
         session::read_pin_cookie(&state.config.session_secret, &v, Utc::now().timestamp())
     });
-    let Some(pin_id) = pin_id else {
-        return with_cookies(
-            html_response(
-                StatusCode::OK,
-                html::signin(Some("Sign-in expired. Start again.")),
-            ),
-            &[clear_pin],
-        );
+    let Some(pin) = pin else {
+        return sign_in_expired();
     };
-    if !state
-        .polls
-        .allow(&client_key(&headers, peer.as_ref().map(|p| &p.0)))
-    {
+    if state.spent.is_spent(&pin.client_id) {
+        return sign_in_expired();
+    }
+    if !state.may_read_pin(state.client(&headers, peer.as_ref())) {
         return html_response(
             StatusCode::TOO_MANY_REQUESTS,
             html::signin(Some("Too many checks. Start again in a few minutes.")),
         );
     }
-    let token = match state.plex.pin_token(pin_id).await {
+    let Some(turn) = state.plex_turn().await else {
+        return plex_busy();
+    };
+    let token = match state.plex.pin_token(&pin.client_id, pin.pin_id).await {
         Ok(Some(t)) => t,
         Ok(None) => return html_response(StatusCode::OK, html::waiting()),
         Err(e) => {
@@ -1209,8 +1321,18 @@ async fn signin_back(
             );
         }
     };
-    // The Plex token names the account and is dropped here.
-    let account = match state.plex.account(token).await {
+    // The token is read: this sign-in starts nothing more, whatever comes of it. A request that
+    // read it at the same moment and spent it first carries on alone.
+    if !state.spent.spend(&pin.client_id) {
+        return sign_in_expired();
+    }
+    // The Plex token names the account, is signed out at plex.tv and is dropped here.
+    let account = state.plex.account(&pin.client_id, &token).await;
+    if let Err(e) = state.plex.sign_out(&pin.client_id, token).await {
+        tracing::warn!(error = %e, "plex.tv did not sign out the token of a sign-in");
+    }
+    drop(turn);
+    let account = match account {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!(error = %e, "plex.tv did not name the account");
@@ -1239,22 +1361,28 @@ async fn signin_back(
     };
     let token = session::new_token();
     let expires = Utc::now() + chrono::Duration::days(SESSION_DAYS);
-    if let Err(e) = requests_store::insert_session(
+    if let Err(e) = requests_store::start_session(
         &state.pool,
         &token_sha256(&token),
         known.plex_account_id,
         expires,
+        &token_sha256(&pin.client_id),
     )
     .await
     {
-        // Admission can change between the lookup and the database's final check.
-        if e.as_database_error().and_then(|db| db.code()).as_deref() == Some("28000") {
-            return with_cookies(
-                html_response(StatusCode::FORBIDDEN, html::admission_required(account.id)),
-                &[clear_pin],
-            );
+        match e.as_database_error().and_then(|db| db.code()).as_deref() {
+            // Admission can change between the lookup and the database's final check.
+            Some("28000") => {
+                return with_cookies(
+                    html_response(StatusCode::FORBIDDEN, html::admission_required(account.id)),
+                    &[clear_pin],
+                );
+            }
+            // This sign-in started a session already (another portal process, or one before a
+            // restart).
+            Some("23505") => return sign_in_expired(),
+            _ => return failed(&e, "a session could not be started"),
         }
-        return failed(e, "a session could not be started");
     }
     tracing::info!(plex_account = known.plex_account_id, "signed in");
     see_other(
@@ -1273,8 +1401,9 @@ async fn signout(State(state): State<FaceState>, headers: HeaderMap) -> Response
             html::message(None, "Refused", "Sign-out from another site."),
         );
     }
+    // Only a session that exists is ended: a cookie of none writes nothing.
     if let Some(token) = token_of(&headers)
-        && let Err(e) = requests_store::end_session(&state.pool, &token_sha256(&token)).await
+        && let Err(e) = requests_store::end_session(&state.pool, &token).await
     {
         return failed(e, "a session could not be ended");
     }
@@ -1302,11 +1431,13 @@ async fn robots() -> Response {
         .into_response()
 }
 
+/// Ready: the portal's role reads every view the portal reads and may make every insert it
+/// makes ([`requests_store::face_ready`]). The answer's words are fixed; the log says why.
 async fn ready(State(state): State<FaceState>) -> Response {
-    match requests_store::face_rules(&state.pool).await {
-        Ok(_) => (StatusCode::OK, "ready").into_response(),
+    match requests_store::face_ready(&state.pool).await {
+        Ok(()) => (StatusCode::OK, "ready").into_response(),
         Err(e) => {
-            tracing::warn!(error = %e, "not ready");
+            tracing::warn!(error = %e, "not ready: {}", e.words());
             (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
         }
     }
@@ -1323,33 +1454,693 @@ async fn not_found() -> Response {
 mod tests {
     use super::*;
     use crate::core::outbound::recorded::Recorded;
-    use crate::core::outbound::{Allowlist, Outbound};
+    use crate::core::outbound::{Allowlist, Method, OutRequest, Outbound};
     use axum::body::Body;
     use std::collections::BTreeMap;
     use tower::ServiceExt;
 
+    /// The session secret of these tests.
+    const SECRET: &str = "0123456789abcdef0123456789abcdef-test";
+
     /// The face over a database that is never reached: the routes below answer without one.
     fn app() -> Router {
-        let config = RequestsFaceConfig::from(&BTreeMap::from([
+        app_with(Recorded::new())
+    }
+
+    /// [`app`] with plex.tv and TMDB answered by `recorded`. A route that reaches the database
+    /// fails at once.
+    fn app_with(recorded: std::sync::Arc<Recorded>) -> Router {
+        router(state_with(recorded, &[]))
+    }
+
+    /// The face's configuration in these tests, with `extra` set too.
+    fn config_with(extra: &[(&'static str, &'static str)]) -> RequestsFaceConfig {
+        let mut env = BTreeMap::from([
             (
                 "SINGULARR_REQUESTS_DATABASE_URL",
                 "postgres://x@127.0.0.1:1/x",
             ),
-            (
-                "SINGULARR_REQUESTS_SESSION_SECRET",
-                "0123456789abcdef0123456789abcdef-test",
-            ),
+            ("SINGULARR_REQUESTS_SESSION_SECRET", SECRET),
             (
                 "SINGULARR_REQUESTS_PUBLIC_URL",
                 "https://requests.example.org",
             ),
-        ]))
-        .unwrap();
+        ]);
+        env.extend(extra.iter().copied());
+        RequestsFaceConfig::from(&env).unwrap()
+    }
+
+    /// The face's state over a database that is never reached, with plex.tv and TMDB answered
+    /// by `recorded`, and `extra` in its environment.
+    fn state_with(
+        recorded: std::sync::Arc<Recorded>,
+        extra: &[(&'static str, &'static str)],
+    ) -> FaceState {
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://x@127.0.0.1:1/x")
             .unwrap();
-        let out = Outbound::with_transport(Allowlist::for_requests_face(), Recorded::new());
-        router(FaceState::new(config, pool, out))
+        let out = Outbound::with_transport(Allowlist::for_requests_face(), recorded);
+        FaceState::new(config_with(extra), pool, out)
+    }
+
+    /// Everything a connection sends until it ends, or `None` when it is still open after
+    /// `wait`.
+    async fn closed_within(stream: &mut tokio::net::TcpStream, wait: Duration) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        tokio::time::timeout(wait, async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .ok()?;
+        Some(String::from_utf8_lossy(&seen).into_owned())
+    }
+
+    /// A connection to `to` from the loopback address `from` (each address of 127.0.0.0/8 is
+    /// this machine's on Linux, where the gate runs).
+    async fn connect_from(from: &str, to: SocketAddr) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(format!("{from}:0").parse().unwrap()).unwrap();
+        socket.connect(to).await.unwrap()
+    }
+
+    /// A request from `peer`, as the listener hands it over, with these headers.
+    fn from_peer(method: &str, path: &str, peer: &str, headers: &[(&str, &str)]) -> Request {
+        let mut req = Request::builder().method(method).uri(path);
+        for (n, v) in headers {
+            req = req.header(*n, *v);
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        let addr: SocketAddr = peer.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(addr));
+        req
+    }
+
+    /// A sign-in start from `peer`, from the face's own page.
+    fn start_from(peer: &str, forwarded: Option<&str>) -> Request {
+        let mut headers = vec![
+            ("origin", "https://requests.example.org"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        if let Some(f) = forwarded {
+            headers.push(("x-forwarded-for", f));
+        }
+        from_peer("POST", "/signin", peer, &headers)
+    }
+
+    /// The value of a cookie an answer sets.
+    fn set_cookie_value(res: &Response, name: &str) -> Option<String> {
+        res.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|v| v.strip_prefix(&format!("{name}=")))
+            .and_then(|v| v.split(';').next())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }
+
+    /// The client identifier a sign-in start sends the browser to Plex with.
+    fn client_id_of(res: &Response) -> String {
+        let location = res.headers()[header::LOCATION].to_str().unwrap();
+        location
+            .split_once("clientID=")
+            .and_then(|(_, rest)| rest.split('&').next())
+            .unwrap_or_else(|| panic!("no client identifier in {location}"))
+            .to_string()
+    }
+
+    /// The calls sent to plex.tv so far, in order.
+    fn plex_calls(recorded: &Recorded) -> Vec<OutRequest> {
+        recorded
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.starts_with("https://plex.tv/"))
+            .cloned()
+            .collect()
+    }
+
+    fn header_of<'a>(call: &'a OutRequest, name: &str) -> Option<&'a str> {
+        call.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    async fn text_of(res: Response) -> String {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Each sign-in start makes a client identifier of its own: none appears twice, none comes
+    /// from the installation's secret, and the PIN of a start is made and read with its own.
+    #[tokio::test]
+    async fn each_sign_in_has_a_client_identifier_of_its_own() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Post,
+            "https://plex.tv/api/v2/pins",
+            201,
+            r#"{"id": 4242, "code": "abcd1234"}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            "https://plex.tv/api/v2/pins/4242",
+            200,
+            r#"{"id": 4242, "code": "abcd1234", "authToken": null}"#,
+        );
+        let app = app_with(recorded.clone());
+        let mut starts = Vec::new();
+        for n in 1..=4 {
+            let res = app
+                .clone()
+                .oneshot(start_from(&format!("192.0.2.{n}:40000"), None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            let id = client_id_of(&res);
+            let pin = set_cookie_value(&res, PIN_COOKIE).expect("the PIN cookie");
+            starts.push((id, pin));
+        }
+        let ids: std::collections::HashSet<&str> =
+            starts.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            starts.len(),
+            "no identifier appears twice: {starts:?}"
+        );
+        let derived =
+            token_sha256(&format!("singularr-requests plex client|{SECRET}"))[..32].to_string();
+        for (id, _) in &starts {
+            assert!(
+                id.len() >= 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{id}"
+            );
+            assert_ne!(id, &derived, "nothing derived from the secret");
+        }
+        let made: Vec<String> = plex_calls(&recorded)
+            .iter()
+            .filter(|c| c.method == Method::Post)
+            .map(|c| {
+                header_of(c, "X-Plex-Client-Identifier")
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        let started: Vec<String> = starts.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(
+            made, started,
+            "each PIN is made with its own start's identifier"
+        );
+        // The second start's PIN is read with the second start's identifier.
+        let res = app
+            .clone()
+            .oneshot(from_peer(
+                "GET",
+                "/signin/plex",
+                "192.0.2.2:40000",
+                &[("cookie", format!("{PIN_COOKIE}={}", starts[1].1).as_str())],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "waiting for Plex");
+        let read = plex_calls(&recorded)
+            .into_iter()
+            .rfind(|c| c.method == Method::Get)
+            .expect("the PIN was read");
+        assert!(read.url.ends_with("/api/v2/pins/4242"), "{}", read.url);
+        assert_eq!(
+            header_of(&read, "X-Plex-Client-Identifier"),
+            Some(starts[1].0.as_str())
+        );
+    }
+
+    /// Once plex.tv names the account, the Plex token is signed out at plex.tv with the
+    /// sign-in's own identifier. The PIN is spent: its cookie, sent again, is refused without
+    /// another call to plex.tv.
+    #[tokio::test]
+    async fn the_plex_token_is_given_back_and_a_spent_pin_is_refused() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Post,
+            "https://plex.tv/api/v2/pins",
+            201,
+            r#"{"id": 5151, "code": "efgh5678"}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            "https://plex.tv/api/v2/pins/5151",
+            200,
+            r#"{"id": 5151, "code": "efgh5678", "authToken": "token-of-the-sign-in"}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            "https://plex.tv/api/v2/user",
+            200,
+            r#"{"id": 1000007, "username": "brightfriend"}"#,
+        );
+        recorded.answer(
+            Method::Delete,
+            "https://plex.tv/api/v2/users/signout",
+            204,
+            "",
+        );
+        let app = app_with(recorded.clone());
+        let res = app
+            .clone()
+            .oneshot(start_from("192.0.2.30:40000", None))
+            .await
+            .unwrap();
+        let id = client_id_of(&res);
+        let pin = set_cookie_value(&res, PIN_COOKIE).expect("the PIN cookie");
+        let back = || {
+            from_peer(
+                "GET",
+                "/signin/plex",
+                "192.0.2.30:40000",
+                &[("cookie", format!("{PIN_COOKIE}={pin}").as_str())],
+            )
+        };
+        // The database of this face is not reached: the sign-in ends there, after Plex.
+        let _ = app.clone().oneshot(back()).await.unwrap();
+        let calls = plex_calls(&recorded);
+        let given_back = calls
+            .iter()
+            .find(|c| c.method == Method::Delete && c.url == "https://plex.tv/api/v2/users/signout")
+            .expect("the token is signed out at plex.tv");
+        assert_eq!(
+            header_of(given_back, "X-Plex-Token"),
+            Some("token-of-the-sign-in")
+        );
+        assert_eq!(
+            header_of(given_back, "X-Plex-Client-Identifier"),
+            Some(id.as_str())
+        );
+        // The same cookie again: refused, and plex.tv is not asked.
+        let before = plex_calls(&recorded).len();
+        let res = app.clone().oneshot(back()).await.unwrap();
+        assert_eq!(
+            plex_calls(&recorded).len(),
+            before,
+            "a spent PIN asks plex.tv nothing"
+        );
+        assert!(set_cookie_value(&res, SESSION_COOKIE).is_none());
+        assert!(text_of(res).await.contains("Sign-in expired. Start again."));
+    }
+
+    /// The limits count the peer. A header an unlisted peer sends changes nothing. Behind a
+    /// listed proxy they count the address that proxy put last, past each listed proxy before
+    /// it. IPv6 counts by its /64.
+    #[test]
+    fn limits_count_the_peer_or_what_a_listed_proxy_added() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let forwarded = |v: &str| {
+            HeaderMap::from_iter([(
+                header::HeaderName::from_static("x-forwarded-for"),
+                HeaderValue::from_str(v).unwrap(),
+            )])
+        };
+        let stranger = ip("203.0.113.9");
+        let proxy = ip("192.0.2.10");
+        let tunnel = ip("192.0.2.11");
+        let listed = [proxy, tunnel];
+        assert_eq!(
+            client_key(&forwarded("198.51.100.1"), Some(stranger), &listed),
+            stranger
+        );
+        assert_eq!(
+            client_key(&HeaderMap::new(), Some(stranger), &listed),
+            stranger
+        );
+        assert_eq!(
+            client_key(
+                &forwarded("198.51.100.1, 198.51.100.2"),
+                Some(proxy),
+                &listed
+            ),
+            ip("198.51.100.2"),
+            "the address the proxy added, not the one the client wrote"
+        );
+        assert_eq!(
+            client_key(
+                &forwarded("198.51.100.1, 198.51.100.2, 192.0.2.11"),
+                Some(proxy),
+                &listed
+            ),
+            ip("198.51.100.2"),
+            "past each listed proxy"
+        );
+        assert_eq!(
+            client_key(
+                &forwarded("198.51.100.3"),
+                Some(ip("::ffff:192.0.2.10")),
+                &listed
+            ),
+            ip("198.51.100.3")
+        );
+        assert_eq!(
+            client_key(&HeaderMap::new(), Some(ip("2001:db8:1:2:aaaa::1")), &listed),
+            client_key(&HeaderMap::new(), Some(ip("2001:db8:1:2:bbbb::9")), &listed),
+            "one /64 is one client"
+        );
+        assert_ne!(
+            client_key(&HeaderMap::new(), Some(ip("2001:db8:1:2::1")), &listed),
+            client_key(&HeaderMap::new(), Some(ip("2001:db8:1:3::1")), &listed)
+        );
+    }
+
+    /// A stranger who writes another forwarded address into each sign-in is one client: its
+    /// own limit stops it, and nobody else's sign-in is refused because of it.
+    #[tokio::test]
+    async fn a_stranger_cannot_use_up_the_sign_ins_of_others() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Post,
+            "https://plex.tv/api/v2/pins",
+            201,
+            r#"{"id": 6161, "code": "ijkl9012"}"#,
+        );
+        let app = app_with(recorded);
+        let mut refused = 0usize;
+        for n in 0..80 {
+            let res = app
+                .clone()
+                .oneshot(start_from(
+                    "203.0.113.9:50000",
+                    Some(format!("198.51.100.{n}").as_str()),
+                ))
+                .await
+                .unwrap();
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                refused += 1;
+            }
+        }
+        assert!(
+            refused >= 70,
+            "the stranger's own limit holds: {refused} refused"
+        );
+        let res = app
+            .clone()
+            .oneshot(start_from("192.0.2.77:50000", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::SEE_OTHER,
+            "another client signs in"
+        );
+    }
+
+    /// The read of a PIN is limited per client like the start: a forwarded address from an
+    /// unlisted peer does not make another client.
+    #[tokio::test]
+    async fn the_read_of_a_pin_is_limited_per_client() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Post,
+            "https://plex.tv/api/v2/pins",
+            201,
+            r#"{"id": 7171, "code": "mnop3456"}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            "https://plex.tv/api/v2/pins/7171",
+            200,
+            r#"{"id": 7171, "code": "mnop3456", "authToken": null}"#,
+        );
+        let app = app_with(recorded.clone());
+        let res = app
+            .clone()
+            .oneshot(start_from("203.0.113.9:50000", None))
+            .await
+            .unwrap();
+        let pin = set_cookie_value(&res, PIN_COOKIE).expect("the PIN cookie");
+        let cookie = format!("{PIN_COOKIE}={pin}");
+        let mut refused = 0usize;
+        for n in 0..300 {
+            let forwarded = format!("198.51.100.{}", n % 250);
+            let res = app
+                .clone()
+                .oneshot(from_peer(
+                    "GET",
+                    "/signin/plex",
+                    "203.0.113.9:50000",
+                    &[
+                        ("cookie", cookie.as_str()),
+                        ("x-forwarded-for", forwarded.as_str()),
+                    ],
+                ))
+                .await
+                .unwrap();
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                refused += 1;
+            }
+        }
+        let reads = plex_calls(&recorded)
+            .iter()
+            .filter(|c| c.method == Method::Get)
+            .count();
+        assert_eq!(
+            reads + refused,
+            300,
+            "each read is refused or reaches plex.tv"
+        );
+        // The allowance of one client, and at most one more that refilled while the test ran.
+        assert!(
+            (PIN_READS.0..=PIN_READS.0 + 1).contains(&reads),
+            "{reads} reads of one client reached plex.tv, {refused} were refused"
+        );
+    }
+
+    /// The sign-in starts of the /64s of one IPv6 /48 count together: a site of 65,536 /64s
+    /// starts what one /48 may, and another /48 still signs in.
+    #[tokio::test]
+    async fn the_sign_ins_of_one_ipv6_site_are_counted_together() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Post,
+            "https://plex.tv/api/v2/pins",
+            201,
+            r#"{"id": 6262, "code": "uvwx1234"}"#,
+        );
+        let app = app_with(recorded.clone());
+        let mut refused = 0usize;
+        for n in 0..40 {
+            let res = app
+                .clone()
+                .oneshot(start_from(&format!("[2001:db8:1:{n:x}::1]:40000"), None))
+                .await
+                .unwrap();
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                refused += 1;
+            }
+        }
+        assert_eq!(
+            refused,
+            40 - SIGNINS_SITE.0,
+            "forty /64s of one /48 start what the /48 may"
+        );
+        let made = plex_calls(&recorded)
+            .iter()
+            .filter(|c| c.method == Method::Post)
+            .count();
+        assert_eq!(
+            made, SIGNINS_SITE.0,
+            "a PIN at plex.tv for each start allowed"
+        );
+        let res = app
+            .clone()
+            .oneshot(start_from("[2001:db8:2::1]:40000", None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "another /48 signs in");
+    }
+
+    /// The reads of a PIN from the /64s of one IPv6 /48 count together: one sign-in's cookie,
+    /// read from 600 /64s, reaches plex.tv as often as one /48 may.
+    #[tokio::test]
+    async fn the_reads_of_a_pin_from_one_ipv6_site_are_counted_together() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Post,
+            "https://plex.tv/api/v2/pins",
+            201,
+            r#"{"id": 7272, "code": "yzab5678"}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            "https://plex.tv/api/v2/pins/7272",
+            200,
+            r#"{"id": 7272, "code": "yzab5678", "authToken": null}"#,
+        );
+        let app = app_with(recorded.clone());
+        let res = app
+            .clone()
+            .oneshot(start_from("[2001:db8:5::1]:40000", None))
+            .await
+            .unwrap();
+        let pin = set_cookie_value(&res, PIN_COOKIE).expect("the PIN cookie");
+        let cookie = format!("{PIN_COOKIE}={pin}");
+        let mut refused = 0usize;
+        for n in 0..600 {
+            let res = app
+                .clone()
+                .oneshot(from_peer(
+                    "GET",
+                    "/signin/plex",
+                    &format!("[2001:db8:5:{n:x}::1]:40000"),
+                    &[("cookie", cookie.as_str())],
+                ))
+                .await
+                .unwrap();
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                refused += 1;
+            }
+        }
+        let reads = plex_calls(&recorded)
+            .iter()
+            .filter(|c| c.method == Method::Get)
+            .count();
+        assert_eq!(
+            reads + refused,
+            600,
+            "each read is refused or reaches plex.tv"
+        );
+        assert!(
+            (PIN_READS_SITE.0..=PIN_READS_SITE.0 + 4).contains(&reads),
+            "{reads} reads of one /48 reached plex.tv"
+        );
+    }
+
+    /// A peer that is not a listed proxy and sends `X-Forwarded-For` is named in the log once,
+    /// with the setting that lists proxies and what being unlisted does. A listed proxy, or a
+    /// peer without the header, is not named. Any page names it.
+    #[tokio::test]
+    async fn a_peer_that_forwards_without_being_listed_is_named_once() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let forwarded = HeaderMap::from_iter([(
+            header::HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("198.51.100.7"),
+        )]);
+        let state = state_with(Recorded::new(), &[(FACE_PROXIES_VAR, "192.0.2.10")]);
+        assert_eq!(
+            state.unlisted_forwarder(&forwarded, Some(ip("192.0.2.10"))),
+            None,
+            "a listed proxy"
+        );
+        assert_eq!(
+            state.unlisted_forwarder(&HeaderMap::new(), Some(ip("203.0.113.5"))),
+            None,
+            "no header"
+        );
+        let warning = state
+            .unlisted_forwarder(&forwarded, Some(ip("203.0.113.5")))
+            .expect("an unlisted peer that forwards is named");
+        assert!(
+            warning.contains(FACE_PROXIES_VAR) && warning.contains("203.0.113.5"),
+            "{warning}"
+        );
+        assert!(warning.contains("one client"), "what it does: {warning}");
+        assert_eq!(
+            state.unlisted_forwarder(&forwarded, Some(ip("203.0.113.6"))),
+            None,
+            "once"
+        );
+        let fresh = state_with(Recorded::new(), &[]);
+        let res = router(fresh.clone())
+            .oneshot(from_peer(
+                "GET",
+                "/signin",
+                "203.0.113.5:40000",
+                &[("x-forwarded-for", "198.51.100.7")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            fresh.unlisted_forwarder(&forwarded, Some(ip("203.0.113.9"))),
+            None,
+            "the sign-in page named it already"
+        );
+    }
+
+    /// The portal through its listener ([`http::serve`] with [`serve_limits`]): a form's head
+    /// followed by no body is answered at once, before any body, when no session sends it, and
+    /// its connection closes. One peer holds no more than its share of the connections; another
+    /// is still answered.
+    #[tokio::test]
+    async fn the_portal_s_listener_keeps_no_place_for_a_stalled_form_or_for_one_peer() {
+        use tokio::io::AsyncWriteExt;
+        let limits = http::ServeLimits {
+            first_head: Duration::from_secs(10),
+            body: Duration::from_secs(10),
+            per_peer: 2,
+            ..serve_limits(&config_with(&[]))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(http::serve(listener, app(), limits, std::future::pending()));
+        for path in [
+            "/movie/603/request",
+            "/show/1396/request",
+            "/preferences/ratings",
+        ] {
+            let mut form = connect_from("127.0.0.1", addr).await;
+            form.write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nhost: requests.example.org\r\norigin: https://requests.example.org\r\nsec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: 16000\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let seen = closed_within(&mut form, Duration::from_secs(2))
+                .await
+                .unwrap_or_else(|| {
+                    panic!("{path}: a form of no session is answered before its body, and closed")
+                });
+            assert!(
+                seen.starts_with("HTTP/1.1 303") && seen.contains("location: /signin"),
+                "{path}: {seen}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(connect_from("127.0.0.1", addr).await);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut third = connect_from("127.0.0.1", addr).await;
+        assert_eq!(
+            closed_within(&mut third, Duration::from_secs(1))
+                .await
+                .as_deref(),
+            Some(""),
+            "a third connection of one peer is closed at once"
+        );
+        let mut other = connect_from("127.0.0.2", addr).await;
+        other
+            .write_all(
+                b"GET /healthz HTTP/1.1\r\nhost: requests.example.org\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let seen = closed_within(&mut other, Duration::from_secs(2))
+            .await
+            .expect("another peer is answered");
+        assert!(seen.starts_with("HTTP/1.1 200"), "{seen}");
+        drop(held);
     }
 
     async fn get(app: &Router, path: &str, extra: &[(&str, &str)]) -> Response {
@@ -1474,8 +2265,56 @@ mod tests {
         assert_eq!(res.headers()[header::LOCATION], "/signin");
     }
 
+    /// The portal's listener counts its listed proxies together ([`serve_limits`]): a listed
+    /// proxy holds more connections than one peer's share, and each is answered.
     #[tokio::test]
-    async fn requests_are_hd_only_and_same_origin() {
+    async fn the_portal_s_listener_counts_its_listed_proxies_together() {
+        use tokio::io::AsyncWriteExt;
+        let listed = [(FACE_PROXIES_VAR, "127.0.0.3")];
+        let limits = serve_limits(&config_with(&listed));
+        assert_eq!(limits.listed, vec!["127.0.0.3".parse::<IpAddr>().unwrap()]);
+        let limits = http::ServeLimits {
+            first_head: Duration::from_secs(10),
+            per_peer: 1,
+            proxies: 3,
+            ..limits
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(http::serve(
+            listener,
+            router(state_with(Recorded::new(), &listed)),
+            limits,
+            std::future::pending(),
+        ));
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(connect_from("127.0.0.3", addr).await);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut third = connect_from("127.0.0.3", addr).await;
+        third
+            .write_all(
+                b"GET /healthz HTTP/1.1
+host: requests.example.org
+connection: close
+
+",
+            )
+            .await
+            .unwrap();
+        let seen = closed_within(&mut third, Duration::from_secs(2))
+            .await
+            .expect("the proxy's third connection is answered");
+        assert!(seen.starts_with("HTTP/1.1 200"), "{seen}");
+        drop(held);
+    }
+
+    /// A request's form is refused from another site and sent to the sign-in without a
+    /// session, whatever it asks, before its body is read. That a signed-in viewer's request is
+    /// HD only, the database test of the portal holds (`app/tests/db.rs`).
+    #[tokio::test]
+    async fn requests_are_same_origin_and_signed_in_before_their_form_is_read() {
         let app = app();
         let post = |uri: &str, body: &str, site: &str| {
             Request::builder()
@@ -1497,7 +2336,8 @@ mod tests {
                 .oneshot(post(uri, body, "same-origin"))
                 .await
                 .unwrap();
-            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri} {body}");
+            assert_eq!(res.status(), StatusCode::SEE_OTHER, "{uri} {body}");
+            assert_eq!(res.headers()[header::LOCATION], "/signin");
         }
         let res = app
             .clone()

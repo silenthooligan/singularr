@@ -60,7 +60,8 @@ pub const WORKERS: [(&str, usize); 6] = [
 ];
 
 /// The outbox of a process: the deliveries of the actions it sends acts of. Every process
-/// delivers the processing sends, the managers' acts (grab, search, import, remove), the
+/// delivers the processing sends, the managers' acts (grab, search, import, remove), a download
+/// client's grab, the
 /// worker's changes (limits, pause, cancel, requeue, scan, watch, flow), the processing
 /// controller's writes to the worker (its flows and libraries, its runs' files) and its runs'
 /// hand-back to their managers (a processed file's import, a movie's profile change). Without
@@ -75,6 +76,7 @@ pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: 
         sync,
     );
     let acts = crate::acquire::acts::with(acts, pool, engines, sync);
+    let acts = crate::acquire::grabs::with(acts, pool, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, engines, sync);
     let acts = crate::processing::handback::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
@@ -442,6 +444,21 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
         lease: LEASE,
         source: Source::Default,
     });
+    // The portal's old sessions and end markers, whether or not the sync runs: 10 min after the
+    // first start, then every 6 h. A known schedule keeps its next run across starts.
+    out.push(Schedule {
+        key: crate::requests::sessions::JOB.to_string(),
+        kind: crate::requests::sessions::KIND.to_string(),
+        integration: None,
+        queue: "default".to_string(),
+        every: crate::requests::sessions::EVERY,
+        floor: crate::requests::sessions::EVERY,
+        first: crate::requests::sessions::FIRST_WAIT,
+        jitter: Duration::ZERO,
+        on_start: false,
+        lease: LEASE,
+        source: Source::Default,
+    });
     // Each pass of the sync after each start within its jitter, as its loop ran. The floors are
     // those of their settings.
     for (key, integration, pass) in sync.map(sync_keys).unwrap_or_default() {
@@ -764,14 +781,21 @@ pub async fn start_with(
     if let Some(g) = &deps.guides {
         runtime = runtime.handle(guides::KIND, Arc::new(guides::GuidesJob(g.clone())));
     }
-    runtime = runtime.handle(
-        intents::KIND,
-        Arc::new(intents::IntentsJob {
-            pool: deps.pool.clone(),
-            journal: deps.journal.clone(),
-            rules: deps.intents.clone(),
-        }),
-    );
+    runtime = runtime
+        .handle(
+            intents::KIND,
+            Arc::new(intents::IntentsJob {
+                pool: deps.pool.clone(),
+                journal: deps.journal.clone(),
+                rules: deps.intents.clone(),
+            }),
+        )
+        .handle(
+            crate::requests::sessions::KIND,
+            Arc::new(crate::requests::sessions::SessionsJob {
+                pool: deps.pool.clone(),
+            }),
+        );
     // The acts of the outbox, whatever this start runs. Without the sync its sends are held back:
     // each fails before anything is sent. An act of an action no process delivers fails the same
     // way.
@@ -853,12 +877,22 @@ mod tests {
                 ("singularr:index", "search.index", "index", 900),
                 ("singularr:notify-dispatch", "notify.dispatch", "notify", 60),
                 ("singularr:intents", "requests.intents", "default", 15),
+                (
+                    "singularr:portal-sessions",
+                    "requests.sessions",
+                    "default",
+                    21_600
+                ),
                 ("singularr:acts-sweep", "act.sweep", "default", 300),
                 ("singularr:guides", "guides.sync", "default", 86_400),
             ]
         );
+        // The portal's old sessions are pruned 10 min after the first start, then every 6 h;
+        // the Jobs page does not list it.
+        assert!(!all[6].on_start && all[6].first == Duration::from_secs(600));
+        assert_eq!(listed("singularr:portal-sessions"), None);
         // The guide catalog keeps its next run across starts and is on the Jobs page.
-        assert!(!all[7].on_start && all[7].first == Duration::from_secs(90));
+        assert!(!all[8].on_start && all[8].first == Duration::from_secs(90));
         assert_eq!(listed("singularr:guides"), Some("guides"));
         assert!(all.iter().all(|s| s.integration.is_none()));
         assert_eq!(all[0].first, Duration::from_secs(180));

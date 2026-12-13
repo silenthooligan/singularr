@@ -182,11 +182,14 @@ fn the_types_and_groups_are_data() {
         assert!(groups.contains(&k.group), "{}", k.kind);
         // Every type has a secret.
         assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
-        // Only the processing services and the managers have something Singularr can change
-        // in them.
+        // Only the processing services, the managers and the download clients that add a
+        // release have something Singularr can change in them.
         assert_eq!(
             !k.writes.is_empty(),
-            matches!(k.kind.as_str(), "hush" | "tdarr" | "radarr" | "sonarr"),
+            matches!(
+                k.kind.as_str(),
+                "hush" | "tdarr" | "radarr" | "sonarr" | "qbittorrent" | "sabnzbd"
+            ),
             "{}",
             k.kind
         );
@@ -242,7 +245,8 @@ fn the_types_and_groups_are_data() {
 }
 
 /// The five download clients are types of one group, each read, any number of each, each with
-/// the sign-in its program takes and nothing to change in it.
+/// the sign-in its program takes. qBittorrent and SABnzbd add a release; the others change
+/// nothing.
 #[test]
 fn the_download_clients_are_types_of_one_group() {
     let kinds = kinds();
@@ -278,10 +282,13 @@ fn the_download_clients_are_types_of_one_group() {
             (k.label.as_str(), k.group.as_str(), k.max),
             (label, "downloads", None)
         );
-        assert!(
-            k.available && !k.reads.is_empty() && k.writes.is_empty(),
-            "{id}"
-        );
+        assert!(k.available && !k.reads.is_empty(), "{id}");
+        let writes: &[&str] = if matches!(id, "qbittorrent" | "sabnzbd") {
+            &["Add a release"]
+        } else {
+            &[]
+        };
+        assert_eq!(k.writes, writes, "{id}");
         assert_eq!(
             k.fields.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
             fields,

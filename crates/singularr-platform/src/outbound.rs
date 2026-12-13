@@ -31,8 +31,9 @@ pub use singularr_sdk::error::{
 pub use singularr_sdk::http::{
     Access, AccessSwitch, ActCall, Allowlist, Body, BodyRule, BodyTest, Breaker, Calls, Class,
     Expect, GetCall, Grant, HostRule, HttpProfile, Method, OutRequest, OutResponse, PLEX_PIN_PATH,
-    PLEX_TV_HOST, Part, QueryRule, QueryValue, Rate, ReadCall, Retry, TARGET_ADDRESS, TMDB_HOST,
-    TVDB_HOST, TVMAZE_HOST, Target, Targets, Transport, multipart, retry_after,
+    PLEX_SIGN_OUT_PATH, PLEX_TV_HOST, Part, QueryRule, QueryValue, Rate, ReadCall, Retry,
+    SendCheck, TARGET_ADDRESS, TMDB_HOST, TVDB_HOST, TVMAZE_HOST, Target, Targets, Transport,
+    multipart, retry_after,
 };
 /// The recorded transport of the SDK's test kit, at its old path.
 pub use singularr_sdk::testkit as recorded;
@@ -749,6 +750,42 @@ impl Outbound {
         }
     }
 
+    /// [`Outbound::send`] for an act judged once more after its waits: once its turn (a rate, a
+    /// `Retry-After`) and its slot are taken, the access switch and then `check` decide, right
+    /// before it goes out. What the check holds it keeps until its caller lets it go. Refused
+    /// then, nothing is sent: the switch's refusal, or [`OutboundError::AuthorityUnavailable`] for
+    /// the check's. Sent once.
+    pub async fn send_checked(
+        &self,
+        req: OutRequest,
+        check: &dyn SendCheck,
+    ) -> Result<OutResponse, OutboundError> {
+        let checked = self.admit(&req)?;
+        let guard = self.guard(&checked.label);
+        let breaks = checked.class != Class::Own;
+        self.wait(guard.turn()).await;
+        let trial = if breaks { guard.admit()? } else { None };
+        let permit = guard.permits.acquire().await.ok();
+        // The waits are over: what they may have changed is read again.
+        let checked = self.admit(&req)?;
+        if !check.allows().await {
+            return Err(OutboundError::AuthorityUnavailable);
+        }
+        let result = self
+            .dispatch(&req, &checked, None, guard.profile.max_body, 0)
+            .await;
+        drop(permit);
+        let host = checked.url.host_str().unwrap_or_default();
+        let (count, cause, _) = verdict(&result, checked.class, host);
+        if let Some(wait) = asked_wait(&result) {
+            guard.defer(wait);
+        }
+        if breaks {
+            guard.settle(count, cause, trial);
+        }
+        result
+    }
+
     /// [`Outbound::send`] for a file too large to hold: the same check, guard, log and count,
     /// sent once. A 2xx answer's body is written into `sink` as it arrives. The answer comes back
     /// without it.
@@ -1167,6 +1204,70 @@ mod tests {
             vec![("Authorization".to_string(), "Bearer k".to_string())]
         );
         assert!(matches!(&last.body, Body::Json(text) if text.contains("convert")));
+    }
+
+    /// A checked act is judged again once its waits are over: the switch, then the caller's own
+    /// check, right before the call. Either one refuses it, and nothing is sent.
+    #[tokio::test]
+    async fn a_checked_act_is_judged_again_once_its_waits_are_over() {
+        struct Check {
+            recorded: Arc<Recorded>,
+            allows: bool,
+            /// How many waits the sender had taken each time the check was asked.
+            asked: Mutex<Vec<usize>>,
+        }
+        #[async_trait]
+        impl SendCheck for Check {
+            async fn allows(&self) -> bool {
+                let waits = self.recorded.waits().len();
+                self.asked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(waits);
+                self.allows
+            }
+        }
+        let recorded = Recorded::new();
+        recorded.answer_once(Method::Post, "/stage", 429, "", &[("retry-after", "30")]);
+        recorded.answer(Method::Post, "/stage", 201, r#"{"staged": true}"#);
+        let allow = integrations();
+        let switch = allow.switch("bridge").unwrap();
+        switch.set(Access::Act);
+        let out = Outbound::with_transport(allow, recorded.clone());
+        let stage = || {
+            OutRequest::post(
+                format!("{BRIDGE}/stage"),
+                json(r#"{"path": "/library/a.mkv", "flow": "convert"}"#),
+            )
+        };
+        let check = |allows: bool| Check {
+            recorded: recorded.clone(),
+            allows,
+            asked: Mutex::new(Vec::new()),
+        };
+        let yes = check(true);
+        // The 429 asks the next call to wait 30 s. The next call is checked once that wait is
+        // taken.
+        assert_eq!(out.send_checked(stage(), &yes).await.unwrap().status, 429);
+        assert_eq!(out.send_checked(stage(), &yes).await.unwrap().status, 201);
+        let waits = recorded.waits();
+        assert!(
+            waits.len() == 1 && waits[0] > Duration::from_secs(29),
+            "{waits:?}"
+        );
+        assert_eq!(*yes.asked.lock().unwrap(), vec![0, 1]);
+        // A check that refuses sends nothing.
+        let no = check(false);
+        let refused = out.send_checked(stage(), &no).await;
+        assert!(matches!(refused, Err(OutboundError::AuthorityUnavailable)));
+        assert_eq!(no.asked.lock().unwrap().len(), 1);
+        assert_eq!(recorded.calls_sent().len(), 2);
+        // Read-only, the switch refuses it, and the check is not asked.
+        switch.set(Access::Read);
+        let refused = out.send_checked(stage(), &yes).await;
+        assert!(matches!(refused, Err(OutboundError::NotAllowed { .. })));
+        assert_eq!(yes.asked.lock().unwrap().len(), 2);
+        assert_eq!(recorded.calls_sent().len(), 2);
     }
 
     #[tokio::test]

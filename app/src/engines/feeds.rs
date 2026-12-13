@@ -56,6 +56,46 @@ pub struct Saved {
 fn key_error() -> AppError {
     AppError::Internal("Could not use the indexer credential store.".into())
 }
+
+/// The installation's key for what it seals besides an integration's secret: the link of a
+/// release (`release_links`). Where the key is read: the data folder, or the deployment's own.
+#[derive(Clone, Default)]
+pub struct Sealer {
+    dir: String,
+    deployment: Option<String>,
+}
+
+impl std::fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealer").finish_non_exhaustive()
+    }
+}
+
+impl Sealer {
+    pub fn of(c: &Config) -> Sealer {
+        Sealer {
+            dir: c.geoip.data_dir.clone(),
+            deployment: c.connection_key.clone(),
+        }
+    }
+
+    /// The key itself, to seal many values with one read of it. `create`: it is made on first
+    /// use. `None` when it cannot be read or made.
+    pub fn key(&self, create: bool) -> Option<CredentialKey> {
+        CredentialKey::load(Path::new(&self.dir), self.deployment.as_deref(), create).ok()
+    }
+
+    /// A value sealed for a context: the key is made on first use. `None` when the key cannot be
+    /// read or made.
+    pub fn seal(&self, context: &str, value: &[u8]) -> Option<Vec<u8>> {
+        self.key(true)?.seal(context.as_bytes(), value).ok()
+    }
+
+    /// A sealed value opened for its context. `None` when the key or the context differ.
+    pub fn open(&self, context: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.key(false)?.open(context.as_bytes(), sealed).ok()
+    }
+}
 fn credential_key(c: &Config, create: bool) -> AppResult<CredentialKey> {
     CredentialKey::load(
         Path::new(&c.geoip.data_dir),
@@ -331,6 +371,14 @@ type Cached = HashMap<String, (i64, Arc<dyn IndexerSource>)>;
 #[derive(Default)]
 pub struct Sources(Mutex<Cached>);
 impl Sources {
+    /// A source made elsewhere for one revision of a saved feed, held as a source made here
+    /// would be: the database tests' feeds, which call nothing.
+    pub fn hold(&self, id: &str, revision: i64, source: Arc<dyn IndexerSource>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_string(), (revision, source));
+    }
     pub fn get(&self, pool: &PgPool, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
         let mut cache = self
             .0
@@ -377,6 +425,8 @@ impl Sources {
             pool: pool.clone(),
             id: r.id.clone(),
             revision: r.revision,
+            name: r.name.clone(),
+            sealer: Sealer::of(c),
             inner: source,
         });
         cache.insert(r.id.clone(), (r.revision, source.clone()));

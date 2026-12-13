@@ -7,26 +7,46 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 /// A usenet job's name as it is stored. A name that holds an address or a magnet link (a job
-/// named after the link its NZB comes from) loses the link's query and fragment, and the user
-/// and password before its host. An indexer's link carries its key there.
+/// named after the link its NZB comes from) keeps of each address its scheme and its host alone,
+/// and of a magnet link `magnet:` alone. An indexer's link can carry its key anywhere after the
+/// host (`/getnzb/<id>.nzb&r=<key>`, `/fetch/<id>/<key>`, a query) and in a user and password
+/// before it.
 pub fn safe_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     if !(lower.contains("://") || lower.contains("magnet:")) {
         return name.to_string();
     }
-    let mut out = name
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    if let Some(at) = out.find("://") {
-        let host = at + 3;
-        let host_end = out[host..].find('/').map_or(out.len(), |i| host + i);
-        if let Some(user) = out[host..host_end].rfind('@') {
-            out.replace_range(host..=host + user, "");
+    name.split_whitespace()
+        .map(safe_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One word of a name, cut after the host of its first address (or after `magnet:`): what
+/// follows in the word is the address's own, a second address in it included.
+fn safe_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    let magnet = lower.find("magnet:");
+    match lower.find("://") {
+        Some(at) if magnet.is_none_or(|m| at < m) => {
+            let authority = word[at + 3..]
+                .split(['/', '?', '#', '\\'])
+                .next()
+                .unwrap_or_default();
+            // The host follows the last `@`; a port follows the host.
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            let host = if host.starts_with('[') {
+                host.split_inclusive(']').next().unwrap_or_default()
+            } else {
+                host.split(':').next().unwrap_or_default()
+            };
+            format!("{}{host}", &word[..at + 3])
         }
+        _ => match magnet {
+            Some(m) => word[..m + "magnet:".len()].to_string(),
+            None => word.to_string(),
+        },
     }
-    out.trim().to_string()
 }
 
 /// A Unix time as a client writes it. Zero, negative and the 32-bit "never" are no date.

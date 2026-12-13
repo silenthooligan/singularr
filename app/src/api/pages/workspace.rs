@@ -184,6 +184,8 @@ pub fn attention(
 ) -> Vec<Attention> {
     let mut out: Vec<Attention> = queue
         .iter()
+        // A grab no download is listed for yet is in the bell as its act, with its controls.
+        .filter(|q| !q.row.id.starts_with("g-"))
         .filter_map(|q| {
             let a = q.row.attention.as_ref()?;
             Some(Attention {

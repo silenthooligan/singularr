@@ -428,14 +428,16 @@ pub fn downloads_counts(protocol: Protocol, listed: usize, settled: bool) -> ser
     }
 }
 
-/// Judge one client's listing by what the arrs claim of the ids it holds, then store it
-/// ([`reconcile`]).
+/// Judge one client's listing by what the arrs and the native grabs claim of the ids it holds,
+/// then store it ([`reconcile`]). `unnamed`: a grab of the client is not named yet. The grabs
+/// whose downloads it lists are listed from now on.
 async fn store_listing(
     deps: &SyncDeps,
     journal: &Journal,
     client: &str,
     listing: ClientListing,
     settled: bool,
+    unnamed: bool,
 ) -> Result<DownloadsReport, sqlx::Error> {
     let managers: Vec<String> = deps
         .engines
@@ -450,7 +452,15 @@ async fn store_listing(
         .collect();
     let mut claims = claims::of_ids(&deps.pool, &managers, &ids).await?;
     claims.complete = settled;
-    reconcile(&deps.pool, journal, client, listing, &claims).await
+    claims.grabbed = super::downloads::GrabClaim::of(
+        crate::acquire::grabs::store::claimed(&deps.pool, client, &ids).await?,
+    );
+    claims.unnamed_grab = unnamed;
+    let report = reconcile(&deps.pool, journal, client, listing, &claims).await?;
+    let grabbed: Vec<String> = claims.grabbed.keys().cloned().collect();
+    let mut conn = deps.pool.acquire().await?;
+    crate::acquire::grabs::store::listed(&mut conn, client, &grabbed).await?;
+    Ok(report)
 }
 
 /// What a pass writes in the transaction that ends its job, once it succeeded.
@@ -812,7 +822,31 @@ impl Handler for DownloadsJob {
             Ok(listing) => {
                 let latency = started.elapsed();
                 let settled = sync.heard.settled(&sync.deps.engines);
-                match store_listing(&sync.deps, &journal, &id, listing, settled).await {
+                // The grabs not settled yet are read again, the listing first: a download found
+                // settles its grab before the listing is judged.
+                let outbox =
+                    super::jobs::outbox(&sync.deps.pool, &journal, &sync.deps.engines, true);
+                let listed: Vec<String> = listing
+                    .downloads
+                    .iter()
+                    .map(|d| d.download_id.clone())
+                    .collect();
+                let unnamed = match crate::acquire::grabs::settle_unnamed(
+                    &sync.deps.pool,
+                    &outbox,
+                    &sync.deps.engines,
+                    &client,
+                    &listed,
+                )
+                .await
+                {
+                    Ok(left) => left,
+                    Err(e) => {
+                        tracing::warn!(client = %id, error = %e, "the grabs of a client could not be read again");
+                        true
+                    }
+                };
+                match store_listing(&sync.deps, &journal, &id, listing, settled, unnamed).await {
                     Ok(r) => Ok(PassOk::new(
                         latency,
                         downloads_counts(client.protocol(), r.listed, settled),

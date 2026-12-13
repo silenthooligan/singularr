@@ -235,7 +235,9 @@
         "Category and tracker"
       ],
       "type": "qbittorrent",
-      "writes": []
+      "writes": [
+        "Add a release"
+      ]
     },
     {
       "available": true,
@@ -363,7 +365,9 @@
         "Category and folder"
       ],
       "type": "sabnzbd",
-      "writes": []
+      "writes": [
+        "Add a release"
+      ]
     },
     {
       "available": true,

@@ -497,14 +497,9 @@ impl ArrClient {
         Ok(arr_parse(raw))
     }
 
-    /// How the manager names files, and the custom formats it writes into names. A manager
-    /// that cannot list its custom formats still says how it names files.
+    /// How the manager names files.
     async fn naming(&self) -> Result<ArrNaming, EngineError> {
         let raw: RawNaming = self.get("naming", "/config/naming").await?;
-        let formats: Vec<RawFormat> = self
-            .get("custom formats", "/customformat")
-            .await
-            .unwrap_or_default();
         Ok(ArrNaming {
             rename: raw.rename_movies.or(raw.rename_episodes).unwrap_or(false),
             movie_folder: text(raw.movie_folder_format),
@@ -516,13 +511,18 @@ impl ArrClient {
                 serde_json::Value::String(s) => s,
                 other => other.to_string(),
             }),
-            named_formats: formats
-                .into_iter()
-                .filter(|f| f.include_custom_format_when_renaming == Some(true))
-                .map(|f| f.name)
-                .filter(|n| !n.trim().is_empty())
-                .collect(),
         })
+    }
+
+    /// The custom formats the manager writes into names: those it includes when renaming.
+    async fn named_formats(&self) -> Result<Vec<String>, EngineError> {
+        let formats: Vec<RawFormat> = self.get("custom formats", "/customformat").await?;
+        Ok(formats
+            .into_iter()
+            .filter(|f| f.include_custom_format_when_renaming == Some(true))
+            .map(|f| f.name)
+            .filter(|n| !n.trim().is_empty())
+            .collect())
     }
 
     /// The file records of these movies, by file id.
@@ -2325,6 +2325,10 @@ impl LibraryEngine for Radarr {
         self.client.naming().await.map(Some)
     }
 
+    async fn named_formats(&self) -> Result<Option<Vec<String>>, EngineError> {
+        self.client.named_formats().await.map(Some)
+    }
+
     async fn calendar(
         &self,
         start: NaiveDate,
@@ -2590,6 +2594,10 @@ impl LibraryEngine for Sonarr {
 
     async fn naming(&self) -> Result<Option<ArrNaming>, EngineError> {
         self.0.naming().await.map(Some)
+    }
+
+    async fn named_formats(&self) -> Result<Option<Vec<String>>, EngineError> {
+        self.0.named_formats().await.map(Some)
     }
 
     async fn calendar(
@@ -3260,7 +3268,10 @@ mod tests {
             Some("{Movie CleanTitle} ({Release Year}) {tmdb-{TmdbId}}")
         );
         assert_eq!(naming.colon.as_deref(), Some("smart"));
-        assert_eq!(naming.named_formats, ["IMAX Enhanced", "Hybrid"]);
+        assert_eq!(
+            radarr.named_formats().await.unwrap().unwrap(),
+            ["IMAX Enhanced", "Hybrid"]
+        );
         assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
 
         let (sonarr, recorded) = sonarr();
@@ -3270,7 +3281,8 @@ mod tests {
             200,
             include_str!("../../tests/fixtures/sonarr_naming.json"),
         );
-        // A manager whose custom formats cannot be listed still says how it names files.
+        // The naming and the custom formats are two calls: a manager whose formats cannot be
+        // listed still says how it names files.
         recorded.answer(Method::Get, "/api/v3/customformat", 500, "{}");
         let naming = sonarr.naming().await.unwrap().unwrap();
         assert_eq!(naming.season_folder.as_deref(), Some("Season {season:00}"));
@@ -3279,7 +3291,11 @@ mod tests {
             Some("{Series TitleYear} {tvdb-{TvdbId}}")
         );
         assert_eq!(naming.colon.as_deref(), Some("4"));
-        assert!(naming.named_formats.is_empty() && naming.movie_file.is_none());
+        assert!(naming.movie_file.is_none());
+        assert!(
+            sonarr.named_formats().await.is_err(),
+            "the formats were not listed"
+        );
     }
 
     #[tokio::test]

@@ -1,13 +1,25 @@
-//! The qBittorrent adapter (Web API v2), read-only, behind [`DownloadClient`].
+//! The qBittorrent adapter (Web API v2) behind [`DownloadClient`].
 //!
-//! Reads torrents, the default save path, and the free space reported in the main-data snapshot.
+//! Reads torrents, the categories, the default save path, and the free space reported in the
+//! main-data snapshot. One act, `grab`, in two calls, each passed only while the action's
+//! access is `act`: a release added by its link (`POST /api/v2/torrents/add`, a multipart body
+//! of `urls`, `category` and `tags` alone), and its grab's mark deleted once a read named the
+//! torrent (`POST /api/v2/torrents/deleteTags`, `tags` alone). qBittorrent fetches the link
+//! itself. Every torrent of a grab carries its mark, `singularr-` and 16 hexadecimal digits: the
+//! mark alone names the torrent, whatever its hash.
 
 use super::access::Action;
 use super::arr::null_as_default;
 use super::clients::{count, tracker_host, unix};
-use super::{ClientDownload, DownloadClient, DownloadStatus, EngineError, Protocol};
+use super::{
+    AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, DownloadClient, DownloadStatus,
+    EngineError, Protocol,
+};
 use crate::core::config::DownloadClientConfig;
-use crate::core::outbound::{Body, Calls, Method, OutRequest, OutResponse, Outbound, expect_ok};
+use crate::core::outbound::{
+    Body, Calls, Method, OutRequest, OutResponse, Outbound, Part, SendCheck, encode_component,
+    expect_ok,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -16,19 +28,58 @@ use tokio::sync::Mutex;
 pub const ENGINE_ID: &str = "qbittorrent";
 pub const LOGIN_PATH: &str = "/api/v2/auth/login";
 pub const TORRENTS_PATH: &str = "/api/v2/torrents/info";
+/// Where a release is added: the `grab` act.
+pub const ADD_PATH: &str = "/api/v2/torrents/add";
+/// Where a grab's mark is deleted once a read named its torrent: the tag goes from the torrent
+/// and from qBittorrent's list of tags. Part of the `grab` act.
+pub const DELETE_TAGS_PATH: &str = "/api/v2/torrents/deleteTags";
+/// The categories qBittorrent files torrents under.
+pub const CATEGORIES_PATH: &str = "/api/v2/torrents/categories";
 const SAVE_PATH: &str = "/api/v2/app/defaultSavePath";
 const MAIN_DATA: &str = "/api/v2/sync/maindata";
+/// The parts of an add, each once and no other.
+const ADD_PARTS: [&str; 3] = ["urls", "category", "tags"];
+/// What every mark of a grab begins with.
+const MARK_PREFIX: &str = "singularr-";
 
-/// What Singularr can do to qBittorrent beyond reading it: nothing.
-pub const ACTIONS: &[Action] = &[];
+/// What Singularr can do to qBittorrent beyond reading it: add a release.
+pub const ACTIONS: &[Action] = &[Action {
+    id: "grab",
+    label: "Add a release",
+}];
 
-/// The calls qBittorrent is sent beyond GET: the sign-in. It only reads.
+/// The calls qBittorrent is sent beyond GET: the sign-in, and the `grab` act in its two forms,
+/// the add and the deletion of its mark.
 pub fn calls() -> Calls {
     Calls::default()
         .read(Method::Post, LOGIN_PATH)
         .get(TORRENTS_PATH)
+        .get(CATEGORIES_PATH)
         .get(SAVE_PATH)
         .get(MAIN_DATA)
+        .act_parts("grab", Method::Post, ADD_PATH, &ADD_PARTS)
+        .act_parts("grab", Method::Post, DELETE_TAGS_PATH, &["tags"])
+}
+
+/// A grab's mark: `singularr-` and 16 hexadecimal digits in lower case. Only such a tag names a
+/// torrent, and only such a tag is ever deleted.
+fn is_mark(tag: &str) -> bool {
+    tag.strip_prefix(MARK_PREFIX).is_some_and(|rest| {
+        rest.len() == 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// A field of a multipart body: no file name, no content type.
+fn field(name: &str, value: &str) -> Part {
+    Part {
+        name: name.to_string(),
+        file_name: None,
+        content_type: None,
+        bytes: value.as_bytes().to_vec(),
+    }
 }
 
 pub struct Qbit {
@@ -57,6 +108,8 @@ struct RawTorrent {
     completion_on: Option<i64>,
     seeding_time: Option<i64>,
     save_path: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    tags: String,
     dlspeed: Option<i64>,
     upspeed: Option<i64>,
     eta: Option<i64>,
@@ -185,6 +238,21 @@ impl Qbit {
     }
 }
 
+/// What qBittorrent answered an add with. `Fails.` and a 4xx are its no; a 2xx is a yes; a 409
+/// or a 5xx cannot tell.
+fn add_answer(res: &OutResponse) -> Added {
+    match res.status {
+        200..=299 if res.text().trim().eq_ignore_ascii_case("fails.") => {
+            Added::Refused("Not added".to_string())
+        }
+        200..=299 => Added::Taken { id: None },
+        403 => Added::Refused("Sign-in refused".to_string()),
+        415 => Added::Refused("Not a torrent".to_string()),
+        409 | 500..=599 => Added::Unclear,
+        status => Added::Refused(format!("Refused ({status})")),
+    }
+}
+
 fn download(t: RawTorrent) -> ClientDownload {
     let progress = t.progress.clamp(0.0, 1.0);
     let hash = t.hash.trim().to_string();
@@ -269,14 +337,139 @@ impl DownloadClient for Qbit {
     }
 
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
-        let res = self.authenticated(TORRENTS_PATH).await?;
-        let raw: Vec<RawTorrent> =
-            serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
+        let raw = self.torrents(TORRENTS_PATH).await?;
+        Ok(raw.into_iter().map(download).collect())
+    }
+
+    fn adds(&self) -> bool {
+        true
+    }
+
+    async fn categories(&self) -> Result<Option<Vec<String>>, EngineError> {
+        let res = self.authenticated(CATEGORIES_PATH).await?;
+        let listed: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&res.body)
+            .map_err(|e| EngineError::Decode {
                 engine: self.id.clone(),
-                what: "torrents",
+                what: "categories",
                 message: e.to_string(),
             })?;
-        Ok(raw.into_iter().map(download).collect())
+        Ok(Some(listed.keys().cloned().collect()))
+    }
+
+    /// The `grab` act. A read first: it signs in when the session ended, and it finds a torrent
+    /// of the release's hash that qBittorrent holds already, which is not added again. A read
+    /// that fails sends nothing. The add goes once, with a session, once `check` allows it.
+    async fn add(&self, release: &AddRelease, check: &dyn SendCheck) -> Result<Added, EngineError> {
+        let not_sent = |e: EngineError| EngineError::NotSent {
+            engine: self.id.clone(),
+            message: e.to_string(),
+        };
+        match &release.info_hash {
+            Some(hash) => {
+                let path = format!("{TORRENTS_PATH}?hashes={}", hash.to_ascii_lowercase());
+                let held = self.torrents(&path).await.map_err(not_sent)?;
+                if held
+                    .iter()
+                    .any(|t| t.hash.trim().eq_ignore_ascii_case(hash))
+                {
+                    return Ok(Added::Already);
+                }
+            }
+            None => {
+                self.authenticated(CATEGORIES_PATH)
+                    .await
+                    .map_err(not_sent)?;
+            }
+        }
+        let body = Body::Multipart(vec![
+            field("urls", &release.url),
+            field("category", release.category.as_deref().unwrap_or_default()),
+            field("tags", &release.tags.join(",")),
+        ]);
+        let req = self.act_request(ADD_PATH, body).await;
+        let res = self.out.send_checked(req, check).await?;
+        Ok(add_answer(&res))
+    }
+
+    /// The torrents these grabs became, each by the mark it carries alone: a torrent without a
+    /// grab's mark names no grab, whatever its hash. One read for them all: the torrents of the
+    /// one mark asked, else every torrent. A mark that two torrents carry names neither.
+    async fn added(
+        &self,
+        lookups: &[AddedLookup],
+    ) -> Result<Vec<Option<AddedDownload>>, EngineError> {
+        let marks: Vec<Option<&str>> = lookups
+            .iter()
+            .map(|l| l.mark.as_deref().filter(|m| is_mark(m)))
+            .collect();
+        let asked: Vec<&str> = marks.iter().flatten().copied().collect();
+        let path = match asked.as_slice() {
+            [] => return Ok(vec![None; lookups.len()]),
+            [one] => format!("{TORRENTS_PATH}?tag={}", encode_component(one)),
+            _ => TORRENTS_PATH.to_string(),
+        };
+        let listed = self.torrents(&path).await?;
+        Ok(marks
+            .iter()
+            .map(|mark| {
+                let mark = (*mark)?;
+                let carrying: Vec<&RawTorrent> = listed
+                    .iter()
+                    .filter(|t| t.tags.split(',').any(|tag| tag.trim() == mark))
+                    .collect();
+                match carrying.as_slice() {
+                    [one] => Some(AddedDownload {
+                        download_id: one.hash.trim().to_ascii_uppercase(),
+                        state: one.state.clone(),
+                    }),
+                    _ => None,
+                }
+            })
+            .collect())
+    }
+
+    /// A grab's mark deleted once a read named its torrent: the tag goes from the torrent and
+    /// from qBittorrent's list of tags. A read first signs in. A tag that is no mark is never
+    /// sent.
+    async fn unmark(&self, mark: &str, check: &dyn SendCheck) -> Result<(), EngineError> {
+        let not_sent = |message: String| EngineError::NotSent {
+            engine: self.id.clone(),
+            message,
+        };
+        if !is_mark(mark) {
+            return Err(not_sent("the tag is no mark of a grab".to_string()));
+        }
+        self.authenticated(CATEGORIES_PATH)
+            .await
+            .map_err(|e| not_sent(e.to_string()))?;
+        let req = self
+            .act_request(DELETE_TAGS_PATH, Body::Multipart(vec![field("tags", mark)]))
+            .await;
+        let res = self.out.send_checked(req, check).await?;
+        expect_ok(&format!("{}{DELETE_TAGS_PATH}", self.base), &res)?;
+        Ok(())
+    }
+}
+
+impl Qbit {
+    async fn torrents(&self, path: &str) -> Result<Vec<RawTorrent>, EngineError> {
+        let res = self.authenticated(path).await?;
+        serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
+            engine: self.id.clone(),
+            what: "torrents",
+            message: e.to_string(),
+        })
+    }
+
+    /// The POST of an act, with the session of the last sign-in and the Referer qBittorrent
+    /// checks.
+    async fn act_request(&self, path: &str, body: Body) -> OutRequest {
+        let mut req = OutRequest::post(format!("{}{path}", self.base), body)
+            .header("Referer", self.base.clone());
+        if let Some(cookie) = self.session.lock().await.clone() {
+            req = req.header("Cookie", cookie);
+        }
+        req
     }
 }
 
@@ -289,6 +482,29 @@ mod tests {
     use std::sync::Arc;
 
     const BASE: &str = "http://192.0.2.62:8080";
+    const MARK: &str = "singularr-3f9a0c1d2e4b5a6f";
+
+    /// A check that lets every act go, and counts how often it was asked.
+    #[derive(Default)]
+    struct Go(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl SendCheck for Go {
+        async fn allows(&self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    /// A qBittorrent whose `grab` acts.
+    fn acting(recorded: Arc<Recorded>) -> Qbit {
+        let mut q = qbit(recorded.clone(), true);
+        let mut allow = Allowlist::default();
+        allow.allow_integration(ENGINE_ID, BASE, calls()).unwrap();
+        allow.switch(ENGINE_ID).unwrap().set_actions(["grab"]);
+        q.out = Outbound::with_transport(allow, recorded);
+        q
+    }
 
     fn qbit(recorded: Arc<Recorded>, with_login: bool) -> Qbit {
         let mut allow = Allowlist::default();
@@ -470,9 +686,11 @@ mod tests {
         assert_eq!(status_of("unknown", 1.0), DownloadStatus::Completed);
     }
 
-    /// The sign-in is the one call beyond GET. Nothing else that is not a GET passes.
+    /// The sign-in is the one read beyond GET. The add passes in its one form, a multipart body
+    /// of its three fields and no query, only while `grab` acts, and so does the deletion of a
+    /// mark. Nothing else that is not a GET passes.
     #[test]
-    fn the_calls_are_the_sign_in_and_gets() {
+    fn the_calls_are_the_sign_in_gets_and_the_add() {
         let mut allow = Allowlist::default();
         allow.allow_integration(ENGINE_ID, BASE, calls()).unwrap();
         assert!(
@@ -480,16 +698,16 @@ mod tests {
                 .check(Method::Post, &format!("{BASE}{LOGIN_PATH}"))
                 .is_ok()
         );
-        assert!(
-            allow
-                .check(Method::Get, &format!("{BASE}{TORRENTS_PATH}"))
-                .is_ok()
-        );
+        for path in [TORRENTS_PATH, CATEGORIES_PATH] {
+            assert!(allow.check(Method::Get, &format!("{BASE}{path}")).is_ok());
+        }
         for path in [
             "/api/v2/torrents/delete",
             "/api/v2/torrents/pause",
-            "/api/v2/torrents/add",
+            "/api/v2/torrents/removeTags",
+            "/api/v2/torrents/addTags",
             "/api/v2/app/shutdown",
+            "/api/v2/app/setPreferences",
         ] {
             assert!(allow.check(Method::Get, &format!("{BASE}{path}")).is_err());
             assert!(
@@ -497,6 +715,308 @@ mod tests {
                 "{path}"
             );
         }
-        assert!(ACTIONS.is_empty());
+        let part = |name: &str| field(name, "x");
+        let add = format!("{BASE}{ADD_PATH}");
+        let delete = format!("{BASE}{DELETE_TAGS_PATH}");
+        let form = Body::Multipart(ADD_PARTS.iter().map(|n| part(n)).collect());
+        let mark = Body::Multipart(vec![field("tags", MARK)]);
+        // Read-only: the add and the deletion of a mark are refused as acts that do not pass.
+        for (url, body) in [(&add, &form), (&delete, &mark)] {
+            assert!(matches!(
+                allow.check_call(Method::Post, url, body),
+                Err(crate::core::outbound::OutboundError::NotAllowed { .. })
+            ));
+        }
+        allow.switch(ENGINE_ID).unwrap().set_actions(["grab"]);
+        assert!(allow.check_call(Method::Post, &add, &form).is_ok());
+        assert!(allow.check_call(Method::Post, &delete, &mark).is_ok());
+        // Another part, a part twice, a part missing, a file or a plain form is no add.
+        let mut more: Vec<Part> = ADD_PARTS.iter().map(|n| part(n)).collect();
+        more.push(part("savepath"));
+        let mut twice: Vec<Part> = ADD_PARTS.iter().map(|n| part(n)).collect();
+        twice.push(part("urls"));
+        let mut file: Vec<Part> = ADD_PARTS.iter().map(|n| part(n)).collect();
+        file[0].file_name = Some("x.torrent".to_string());
+        let mut typed: Vec<Part> = ADD_PARTS.iter().map(|n| part(n)).collect();
+        typed[2].content_type = Some("application/x-bittorrent".to_string());
+        for body in [
+            Body::Multipart(more),
+            Body::Multipart(twice),
+            Body::Multipart(vec![part("urls")]),
+            Body::Multipart(file),
+            Body::Multipart(typed),
+            Body::Form(vec![("urls".into(), "x".into())]),
+            Body::None,
+        ] {
+            assert!(
+                allow.check_call(Method::Post, &add, &body).is_err(),
+                "{body:?}"
+            );
+        }
+        // qBittorrent reads the query beside the body: an add with any query is none.
+        for query in ["?savepath=/elsewhere", "?root_folder=true", "?urls=x"] {
+            assert!(
+                allow
+                    .check_call(Method::Post, &format!("{add}{query}"), &form)
+                    .is_err(),
+                "{query}"
+            );
+        }
+        assert!(
+            allow
+                .check_call(Method::Post, &format!("{delete}?tags=singularr"), &mark)
+                .is_err()
+        );
+        assert_eq!(ACTIONS.iter().map(|a| a.id).collect::<Vec<_>>(), ["grab"]);
+        assert!(is_mark(MARK) && is_mark(&format!("{MARK_PREFIX}0123456789abcdef")));
+        for tag in [
+            "singularr",
+            "singularr-3F9A0C1D2E4B5A6F",
+            "singularr-3f9a",
+            "singularr-3f9a0c1d2e4b5a6f,movies",
+            "movies",
+        ] {
+            assert!(!is_mark(tag), "{tag}");
+        }
+    }
+
+    /// An add goes once, after a read that signs in, once the check allows it. Its answer is read
+    /// in qBittorrent's words. The link travels in the body alone.
+    #[tokio::test]
+    async fn a_release_is_added_once_with_its_category_and_tags() {
+        let recorded = Recorded::new();
+        recorded.answer_with(
+            Method::Post,
+            LOGIN_PATH,
+            200,
+            "Ok.",
+            &[("set-cookie", "SID=abc; path=/")],
+        );
+        recorded.answer(
+            Method::Get,
+            CATEGORIES_PATH,
+            200,
+            r#"{"movies":{"name":"movies"}}"#,
+        );
+        recorded.answer(Method::Post, ADD_PATH, 200, "Ok.");
+        let q = acting(recorded.clone());
+        assert_eq!(
+            q.categories().await.unwrap(),
+            Some(vec!["movies".to_string()])
+        );
+        let link = "https://tracker.example/dl/7?passkey=K3Y";
+        let release = AddRelease {
+            url: link.to_string(),
+            name: "Some.Release.2020.1080p".to_string(),
+            category: Some("movies".to_string()),
+            tags: vec!["singularr".to_string(), MARK.to_string()],
+            info_hash: None,
+        };
+        let check = Go::default();
+        assert_eq!(
+            q.add(&release, &check).await.unwrap(),
+            Added::Taken { id: None }
+        );
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let sent = recorded.calls_sent();
+        let add = sent.iter().find(|c| c.url.ends_with(ADD_PATH)).unwrap();
+        let Body::Multipart(parts) = &add.body else {
+            panic!("{:?}", add.body);
+        };
+        let value = |n: &str| {
+            String::from_utf8(parts.iter().find(|p| p.name == n).unwrap().bytes.clone()).unwrap()
+        };
+        assert_eq!(value("urls"), link);
+        assert_eq!(value("category"), "movies");
+        assert_eq!(value("tags"), format!("singularr,{MARK}"));
+        assert!(sent.iter().all(|c| !c.url.contains("K3Y")));
+        assert!(!format!("{release:?}").contains("K3Y"));
+        for (status, body, answer) in [
+            (200, "Fails.", Added::Refused("Not added".to_string())),
+            (415, "", Added::Refused("Not a torrent".to_string())),
+            (409, "", Added::Unclear),
+            (503, "", Added::Unclear),
+        ] {
+            let res = OutResponse {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            };
+            assert_eq!(add_answer(&res), answer, "{status}");
+        }
+    }
+
+    /// A release whose hash qBittorrent holds already is not added again: the read names the
+    /// torrent, the check is not asked and nothing is sent.
+    #[tokio::test]
+    async fn a_release_the_client_holds_already_is_not_added() {
+        let hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1";
+        let recorded = Recorded::new();
+        recorded.answer_with(
+            Method::Post,
+            LOGIN_PATH,
+            200,
+            "Ok.",
+            &[("set-cookie", "SID=abc; path=/")],
+        );
+        recorded.answer(
+            Method::Get,
+            "hashes=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+            200,
+            r#"[{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1","state":"uploading","tags":"radarr"}]"#,
+        );
+        recorded.answer(Method::Post, ADD_PATH, 200, "Ok.");
+        let q = acting(recorded.clone());
+        let release = AddRelease {
+            url: format!("magnet:?xt=urn:btih:{}", hash.to_ascii_lowercase()),
+            name: "Some.Release.2020.1080p".to_string(),
+            category: Some("movies".to_string()),
+            tags: vec!["singularr".to_string(), MARK.to_string()],
+            info_hash: Some(hash.to_string()),
+        };
+        let check = Go::default();
+        assert_eq!(q.add(&release, &check).await.unwrap(), Added::Already);
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            recorded
+                .calls_sent()
+                .iter()
+                .all(|c| !c.url.ends_with(ADD_PATH))
+        );
+        // Not listed, the release is added.
+        let recorded = Recorded::new();
+        recorded.answer_with(
+            Method::Post,
+            LOGIN_PATH,
+            200,
+            "Ok.",
+            &[("set-cookie", "SID=abc; path=/")],
+        );
+        recorded.answer(Method::Get, "hashes=", 200, "[]");
+        recorded.answer(Method::Post, ADD_PATH, 200, "Ok.");
+        let q = acting(recorded.clone());
+        assert_eq!(
+            q.add(&release, &check).await.unwrap(),
+            Added::Taken { id: None }
+        );
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            recorded
+                .calls_sent()
+                .iter()
+                .filter(|c| c.url.ends_with(ADD_PATH))
+                .count(),
+            1
+        );
+    }
+
+    /// The download a grab became is found by its mark alone: a torrent of the release's hash
+    /// that carries no mark names no grab. One torrent names it, none or two name nothing. One
+    /// read answers every lookup.
+    #[tokio::test]
+    async fn an_added_torrent_is_found_by_its_mark_alone() {
+        let other = "singularr-0000000000000002";
+        let twice = "singularr-0000000000000003";
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Get,
+            &format!("tag={MARK}"),
+            200,
+            &format!(
+                r#"[{{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2","state":"downloading","tags":"singularr, {MARK}"}}]"#
+            ),
+        );
+        recorded.answer(
+            Method::Get,
+            TORRENTS_PATH,
+            200,
+            &format!(
+                r#"[{{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1","state":"uploading","tags":"radarr"}},
+                    {{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2","state":"downloading","tags":"singularr,{MARK}"}},
+                    {{"hash":"c1","state":"downloading","tags":"{twice}"}},
+                    {{"hash":"c2","state":"downloading","tags":"singularr,{twice}"}}]"#
+            ),
+        );
+        let q = qbit(recorded.clone(), false);
+        let by = |mark: Option<&str>| AddedLookup {
+            mark: mark.map(str::to_string),
+            ..AddedLookup::default()
+        };
+        let found = q.added(&[by(Some(MARK))]).await.unwrap();
+        assert_eq!(
+            found,
+            vec![Some(AddedDownload {
+                download_id: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2".to_string(),
+                state: "downloading".to_string(),
+            })]
+        );
+        // Several lookups: one read of every torrent. A torrent without a mark (the hash's own
+        // torrent of a manager) names none of them, nor does a mark two torrents carry, nor a
+        // tag that is no mark.
+        let reads = recorded.calls_sent().len();
+        let found = q
+            .added(&[
+                by(Some(other)),
+                by(Some(MARK)),
+                by(Some(twice)),
+                by(Some("radarr")),
+                by(None),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(recorded.calls_sent().len(), reads + 1);
+        assert_eq!(
+            found
+                .iter()
+                .map(|d| d.as_ref().map(|d| d.download_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2"),
+                None,
+                None,
+                None
+            ]
+        );
+        // Nothing to look for: nothing is read.
+        assert_eq!(q.added(&[by(None)]).await.unwrap(), vec![None]);
+        assert_eq!(recorded.calls_sent().len(), reads + 1);
+    }
+
+    /// A grab's mark is deleted in its one declared form once the check allows it. A tag that is
+    /// no mark is never sent.
+    #[tokio::test]
+    async fn a_mark_is_deleted_and_no_other_tag() {
+        let recorded = Recorded::new();
+        recorded.answer_with(
+            Method::Post,
+            LOGIN_PATH,
+            200,
+            "Ok.",
+            &[("set-cookie", "SID=abc; path=/")],
+        );
+        recorded.answer(Method::Get, CATEGORIES_PATH, 200, "{}");
+        recorded.answer(Method::Post, DELETE_TAGS_PATH, 200, "");
+        let q = acting(recorded.clone());
+        let check = Go::default();
+        q.unmark(MARK, &check).await.unwrap();
+        let sent = recorded.calls_sent();
+        let deleted = sent
+            .iter()
+            .find(|c| c.url.ends_with(DELETE_TAGS_PATH))
+            .unwrap();
+        assert_eq!(deleted.body, Body::Multipart(vec![field("tags", MARK)]));
+        for tag in ["singularr", "radarr", "singularr-3f9a,radarr"] {
+            assert!(q.unmark(tag, &check).await.is_err(), "{tag}");
+        }
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            recorded
+                .calls_sent()
+                .iter()
+                .filter(|c| c.url.ends_with(DELETE_TAGS_PATH))
+                .count(),
+            1
+        );
     }
 }

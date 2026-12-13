@@ -121,6 +121,12 @@ pub const GATES: &[Gate] = &[
     gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
     gate_of(
         "post",
+        "/titles/{id}/native-grab",
+        ACQUIRE,
+        Does::Act(&["grab"]),
+    ),
+    gate_of(
+        "post",
         "/titles/{id}/search",
         ACQUIRE,
         Does::Act(&["search"]),
@@ -498,9 +504,14 @@ const AREAS: &[(Area, &str, &str)] = &[
 
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
-/// The area of an integration's action: a manager's search, grab, import or removal is acquire's.
+/// The area of an integration's action: a manager's search, grab, import or removal is
+/// acquire's, and so is a download client's grab.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
-    if state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action) {
+    let client_grab = action == crate::acquire::grabs::GRAB
+        && state.config.downloads.iter().any(|c| c.id == integration);
+    if (state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action))
+        || client_grab
+    {
         Area::Acquire
     } else {
         Area::Processing

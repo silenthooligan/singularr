@@ -170,7 +170,7 @@ def exercise(phase):
 
 
 def run(image, catalog=False, ratings=False):
-    label = "singularr-plex-" + secrets.token_hex(6)
+    label = "singularr-plex-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(6)
     pg, app, fixture, volume = (label + suffix for suffix in ("-db", "-app", "-fixture", "-data"))
     password, token, limited, edge = (secrets.token_hex(24) for _ in range(4))
 

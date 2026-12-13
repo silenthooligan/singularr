@@ -201,6 +201,30 @@ fn known_quality(value: &Value) -> bool {
             .is_none_or(|name| !name.eq_ignore_ascii_case("unknown"))
 }
 
+/// A manager's quality id: `{quality: {id}}`, `None` for none or Unknown.
+fn quality_id(value: &Value) -> Option<i64> {
+    known_quality(value)
+        .then(|| value.pointer("/quality/id").and_then(Value::as_i64))
+        .flatten()
+}
+
+/// A manager's quality name: `Bluray-1080p`.
+fn quality_name(value: &Value) -> Option<&str> {
+    value.pointer("/quality/name").and_then(Value::as_str)
+}
+
+/// Why a run waits at its hand-back on an installation without the library placement worker.
+pub const NEEDS_WRITER: &str = "Needs the library placement worker";
+
+/// Why an earlier manual import failed once its output left the path it names.
+pub const WITHDRAWN: &str = "Import withdrawn before it ran";
+/// Why its run is refused then.
+pub const WITHDRAWN_NEW_PLAN: &str = "Import withdrawn before it ran. Review a new plan.";
+/// Why an earlier manual import not sent yet is never sent.
+pub const EARLIER_NOT_SENT: &str = "Review a new plan with the library placement worker";
+/// The name an earlier manual import's output keeps in its run folder once withdrawn.
+const WITHDRAWN_SUFFIX: &str = ".withdrawn";
+
 /// Languages a manager says it does not know.
 fn unknown_languages(v: Option<&Value>) -> bool {
     v.and_then(Value::as_array).is_none_or(|a| {
@@ -258,7 +282,8 @@ fn streams_of(
 }
 
 /// The manager's choice over a naming's names: each parsed once, in order, until `decide` is
-/// done. `Err`: the manager's parse did not answer.
+/// done, with the manager's read of the chosen name (`None` without a manager). `Err`: the
+/// manager's parse did not answer.
 async fn choose(
     manager: Option<&Arc<dyn LibraryEngine>>,
     candidates: &[Candidate],
@@ -266,7 +291,7 @@ async fn choose(
     facts: &name::NameFacts,
     kind: Kind,
     title_id: Option<i64>,
-) -> Result<Naming, String> {
+) -> Result<(Naming, Option<Parsed>), String> {
     // Without a manager nothing is scored and the first entry stands.
     let mut parsed: BTreeMap<String, Parsed> = BTreeMap::new();
     if manager.is_none() {
@@ -276,7 +301,10 @@ async fn choose(
     }
     loop {
         match name::decide(candidates, source, &parsed, facts) {
-            Decision::Done(n) => return Ok(*n),
+            Decision::Done(n) => {
+                let read = manager.and_then(|_| parsed.get(&n.name).cloned());
+                return Ok((*n, read));
+            }
             Decision::Parse(asked) => {
                 let Some(m) = manager else {
                     parsed.insert(asked, Parsed::default());
@@ -293,15 +321,88 @@ async fn choose(
     }
 }
 
+/// Why the plan has no name for an output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameError {
+    /// The manager's parse did not answer.
+    Unreachable(String),
+    /// No name keeps the selected movie edition.
+    Edition,
+    /// The manager reads no quality from the planned name, or one other than planned: what it
+    /// reads and what is planned, by the manager's quality names. A rescan records what a name
+    /// gives, so such a name is never placed.
+    Quality {
+        read: Option<String>,
+        planned: Option<String>,
+    },
+}
+
+impl NameError {
+    /// The words a plan's refusal shows, with the manager's name.
+    pub fn words(&self, manager: &str) -> String {
+        match self {
+            NameError::Unreachable(_) => format!("Couldn't reach {manager}"),
+            NameError::Edition => "No output filename preserved the selected movie edition".into(),
+            NameError::Quality { read, planned } => format!(
+                "{manager} reads {} in the output name. Planned: {}. Add {{quality}} to the flow's name.",
+                read.as_deref().unwrap_or("no quality"),
+                planned.as_deref().unwrap_or("the source's quality"),
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for NameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NameError::Unreachable(e) => f.write_str(e),
+            other => f.write_str(&other.words("The manager")),
+        }
+    }
+}
+
+/// The quality a name must give the manager: its read of the name when it reads the name as this
+/// title and gives a known quality, else the source's as the manager holds it. `None` when the
+/// name gives neither: such a name is not placed. The hand-back and the plan hold a name to it.
+fn planned_quality(read: &Parsed, source: Option<&Value>) -> Option<Value> {
+    let named = read.quality.clone().filter(known_quality);
+    match named {
+        Some(q) if read.matched => Some(q),
+        _ => source
+            .filter(|q| {
+                known_quality(q)
+                    || (q.pointer("/quality/id").is_none()
+                        && quality_name(q).is_some_and(|n| !n.eq_ignore_ascii_case("unknown")))
+            })
+            .cloned(),
+    }
+}
+
+/// A name gives the manager the planned quality: the same quality by the manager's id, or by its
+/// name where a record names no id.
+fn gives_quality(read: &Parsed, planned: &Value) -> bool {
+    let Some(named) = read.quality.as_ref().filter(|q| known_quality(q)) else {
+        return false;
+    };
+    match (quality_id(named), quality_id(planned)) {
+        (Some(a), Some(b)) => a == b,
+        _ => quality_name(named)
+            .zip(quality_name(planned))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+    }
+}
+
 /// The plan's name and group for a run's output. `None` for an output the flow does not name and
 /// no manager takes: the toolkit names it by the source. An output to a manager needs the
-/// manager's parse of each name tried; without an answer there is no name (`Err`).
+/// manager's parse of each name tried; without an answer there is no name
+/// ([`NameError::Unreachable`]). A name that keeps no selected movie edition, or gives the
+/// manager no quality or another than planned, is refused here, before anything is encoded.
 pub async fn name_output(
     manager: Option<&Arc<dyn LibraryEngine>>,
     flow: &Flow,
     plan: &Plan,
     s: &SourceOf<'_>,
-) -> Result<Option<Naming>, String> {
+) -> Result<Option<Naming>, NameError> {
     let to_manager = plan.output.to == To::Manager;
     let template = match flow
         .output
@@ -324,6 +425,7 @@ pub async fn name_output(
         formats: formats.clone(),
     };
     let mut source_languages: Option<Value> = None;
+    let mut source_quality: Option<Value> = None;
     let manager = manager.filter(|_| to_manager);
     // The source as the manager holds it now; the catalog's record when it does not say.
     if let (Some(m), Some(title)) = (manager, s.title_id) {
@@ -351,6 +453,7 @@ pub async fn name_output(
             if let Some(q) = r["quality"]["quality"]["name"].as_str() {
                 quality = Some(q.to_string());
             }
+            source_quality = r.get("quality").filter(|q| q.is_object()).cloned();
             source_languages = r.get("languages").filter(|l| l.is_array()).cloned();
         }
     }
@@ -385,9 +488,28 @@ pub async fn name_output(
         source.group.as_deref(),
         s.own,
     );
-    let mut naming = choose(manager, &candidates, &source, &facts, s.kind, s.title_id).await?;
+    let (mut naming, read) = choose(manager, &candidates, &source, &facts, s.kind, s.title_id)
+        .await
+        .map_err(NameError::Unreachable)?;
     if !facts.accepts_filename(&naming.name) {
-        return Err("No output filename preserved the selected movie edition".into());
+        return Err(NameError::Edition);
+    }
+    // The catalog's quality name stands for the source when the manager's record did not answer.
+    let source_quality =
+        source_quality.or_else(|| quality.as_ref().map(|q| json!({"quality": {"name": q}})));
+    if let Some(read) = &read {
+        let planned = planned_quality(read, source_quality.as_ref());
+        if !planned.as_ref().is_some_and(|p| gives_quality(read, p)) {
+            return Err(NameError::Quality {
+                read: read
+                    .quality
+                    .as_ref()
+                    .filter(|q| known_quality(q))
+                    .and_then(quality_name)
+                    .map(str::to_string),
+                planned: planned.as_ref().and_then(quality_name).map(str::to_string),
+            });
+        }
     }
     naming.template = template;
     // The languages the import names: the manager's of the name, else the source's as it holds
@@ -422,7 +544,7 @@ pub async fn naming_now(
     if candidates.is_empty() || same {
         return Ok(None);
     }
-    let mut naming = choose(
+    let (mut naming, _) = choose(
         Some(engine),
         &candidates,
         &planned.source,
@@ -505,6 +627,28 @@ pub struct Handback {
     /// run's is.
     #[serde(default)]
     pub kept: Option<Value>,
+    /// The original the placement worker keeps for this run's placement: `{bytes}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained: Option<Value>,
+    /// Its release once the owner's retention passed: `{at, bytes}`, or `{at, held}` with why the
+    /// files stay for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<Value>,
+    /// The last time a release could not be asked or answered: the next ones go first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tried: Option<DateTime<Utc>>,
+    /// The imports of this run an earlier hand-back sent, checked once after the upgrade so that
+    /// none of them can land: `{at, acts: {<act>: ended | withdrawn | imported | cancelled |
+    /// not_earlier | no_path}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<Value>,
+    /// The last pass that could not finish that check: the next runs go first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_tried: Option<DateTime<Utc>>,
+    /// The output's verification, kept with the file it read: `{file: {dev, ino, size, modified},
+    /// content: {bytes, sha256}, at}`. A run that waits verifies again only once the file changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Value>,
 }
 
 impl Handback {
@@ -886,6 +1030,9 @@ fn frame_of(plan: &Value) -> Value {
 /// act on its way is the runs pass's (`runs::follow` closes it), unless the run's import went
 /// through: its hand-back goes on to its close. Answers how many moved.
 pub async fn pass(deps: &RunsDeps, worker: &str) -> Result<usize, String> {
+    if let Err(e) = withdraw_settled_earlier(deps).await {
+        tracing::warn!(error = %e, "earlier imports were not checked");
+    }
     let mut moved = 0;
     for run in store::controller_open(&deps.pool).await.map_err(db)? {
         if run.integration != worker || run.state != HANDING_BACK {
@@ -1167,6 +1314,48 @@ async fn recover_missing(
     Ok(())
 }
 
+/// The output's file as its verification read it: device, inode, length and modification time.
+fn file_version(path: &Path) -> std::io::Result<Value> {
+    let m = std::fs::metadata(path)?;
+    let modified = m
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    Ok(json!({"dev": dev, "ino": ino, "size": m.len(),
+              "modified": [modified.as_secs(), modified.subsec_nanos()]}))
+}
+
+/// The output's verification (its running time against the source's, its full digest), taken
+/// from the run's record while the file is the one it read: the same device, inode, length and
+/// modification time. A run that waits for write access, for the placement worker or for its
+/// manager does not hash and scan its output again at every pass.
+async fn verified_output(
+    deps: &RunsDeps,
+    run: &Run,
+    p: &mut Papers,
+    path: &Path,
+) -> Result<singularr_platform::placement::Content, String> {
+    let file = file_version(path).map_err(|e| e.to_string())?;
+    if let Some(kept) = p.hb.verified.as_ref()
+        && kept["file"] == file
+        && let Ok(content) = serde_json::from_value::<singularr_platform::placement::Content>(
+            kept["content"].clone(),
+        )
+    {
+        return Ok(content);
+    }
+    let content = verify_media(deps, run, p, path).await?;
+    p.hb.verified = Some(json!({"file": file, "content": &content, "at": Utc::now()}));
+    Ok(content)
+}
+
 async fn verify_media(
     deps: &RunsDeps,
     run: &Run,
@@ -1279,13 +1468,17 @@ async fn verify_media(
     let seconds = crate::core::media::primary_video_seconds(&file, path)
         .await
         .map_err(|_| "Output video could not be measured".to_string())?;
-    // Allow short container timestamp differences. A flow's requested minimum coverage
-    // may tighten the lower bound but cannot admit a truncated feature.
-    let coverage = verifications
+    // A re-encode keeps each frame's time. The picture's covered time differs from the
+    // source's by the frames an encoder drops before a first keyframe or in an unfinished last
+    // group: a fraction of a second. 0.1% of the source, at least 0.1 s and at most 2 s, takes
+    // that and refuses a lost scene or lost end credits. A flow's `video_coverage` can only
+    // tighten it.
+    let slack = (src * 0.001).clamp(0.1, 2.0);
+    let floor = verifications
         .iter()
         .filter_map(|v| v.settings["video_coverage"].as_f64())
-        .fold(0.98_f64, f64::max);
-    if seconds < (src * coverage).min(src - 0.1) || seconds > src + (src * 0.02).max(0.1) {
+        .fold(src - slack, |floor, share| floor.max(src * share));
+    if seconds < floor || seconds > src + slack {
         return Err("Output running time differs from the source".into());
     }
     tokio::task::spawn_blocking(move || -> std::io::Result<_> {
@@ -1387,7 +1580,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
     let (Some((output, size)), Some(print)) = (output, print) else {
         return fail(deps, run, &p.hb, IMPORT, "No output in the run folder").await;
     };
-    let output_content = match verify_media(deps, run, p, &output).await {
+    let output_content = match verified_output(deps, run, p, &output).await {
         Ok(content) => content,
         Err(why) => return fail(deps, run, &p.hb, IMPORT, &why).await,
     };
@@ -1426,6 +1619,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
     if Path::new(&file).file_name().and_then(|n| n.to_str()) != Some(file.as_str()) {
         return fail(deps, run, &p.hb, IMPORT, "Invalid output filename").await;
     }
+    // The final name keeps the movie edition the plan approved, before anything records it.
     if naming
         .as_ref()
         .is_some_and(|n| !n.facts.accepts_filename(&file))
@@ -1439,7 +1633,20 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         )
         .await;
     }
-    let target = output.with_file_name(&file);
+    let mut target = output.with_file_name(&file);
+    // A path an earlier manual import names stays empty: the worker takes the bytes from the
+    // name they have now.
+    if p.hb
+        .output
+        .as_ref()
+        .and_then(|o| o["withdrawn"].as_array())
+        .is_some_and(|w| {
+            w.iter()
+                .any(|x| x.as_str().map(Path::new) == Some(target.as_path()))
+        })
+    {
+        target = output.clone();
+    }
     let recovery = target.with_file_name(".singularr-recovery");
     if p.hb.output.is_none() {
         p.hb.output = Some(json!({
@@ -1528,24 +1735,57 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
             json!({"path": target.to_string_lossy(), "seriesId": ids.title, "episodeIds": wanted})
         }
     };
-    let mut quality = naming
-        .as_ref()
-        .and_then(|n| n.quality.clone())
-        .filter(known_quality);
-    let mut languages = naming.as_ref().and_then(|n| n.languages.clone());
-    // A run planned before its output was named imports with the source's quality and
-    // languages, as the manager holds them.
-    if quality.is_none() {
-        let wanted = p.frame["manager"]["file"].as_i64();
-        if let Ok(Some(records)) = engine.file_records(ids.title).await
-            && let Some(r) = records.iter().find(|r| r["id"].as_i64() == wanted)
-        {
-            quality = r.get("quality").filter(|q| known_quality(q)).cloned();
-            languages = languages.or_else(|| r.get("languages").cloned());
+    // The manager's rescan records the quality the final name gives, so the name must give the
+    // quality planned: the manager's read of the name when it reads the name as this title, else
+    // the source's as the manager holds it. A name that gives none or another is not placed.
+    let stem = Path::new(&file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&file)
+        .to_string();
+    let read = match engine.parse_record(&stem).await {
+        Ok(rec) => parsed_of(&rec.unwrap_or(Value::Null), ids.kind, Some(ids.title)),
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "a run's final name was not parsed");
+            save(
+                deps,
+                run,
+                &p.hb,
+                Some(format!("Couldn't reach {}", ids.name)),
+            )
+            .await?;
+            return Ok(false);
         }
+    };
+    let mut languages = naming.as_ref().and_then(|n| n.languages.clone());
+    let wanted = p.frame["manager"]["file"].as_i64();
+    let source = match engine.file_records(ids.title).await {
+        Ok(Some(records)) => records.into_iter().find(|r| r["id"].as_i64() == wanted),
+        _ => None,
+    };
+    if let Some(r) = &source
+        && unknown_languages(languages.as_ref())
+    {
+        languages = r.get("languages").cloned().or(languages);
     }
-    let Some(quality) = quality else {
-        return fail(deps, run, &p.hb, IMPORT, "No planned quality").await;
+    let planned = planned_quality(&read, source.as_ref().and_then(|r| r.get("quality")));
+    let Some(quality) = planned.filter(|q| gives_quality(&read, q)) else {
+        // A run planned before the plan held its name to the quality: its name is recorded and
+        // no retry can change it.
+        let why = format!(
+            "{} reads {} in the output name. Planned: {}. Review a new plan.",
+            ids.name,
+            read.quality
+                .as_ref()
+                .filter(|q| known_quality(q))
+                .and_then(quality_name)
+                .unwrap_or("no quality"),
+            planned_quality(&read, source.as_ref().and_then(|r| r.get("quality")))
+                .as_ref()
+                .and_then(quality_name)
+                .unwrap_or("the source's quality"),
+        );
+        return new_plan(deps, run, p, &why).await;
     };
     entry["quality"] =
         json!({"quality": quality.get("quality"), "revision": quality.get("revision")});
@@ -1561,14 +1801,10 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         Some(singularr_core::flow::ImportMode::Copy) => ImportMode::Copy,
         _ => ImportMode::Move,
     };
+    // Without the placement worker nothing replaces the file: the run waits, and no other way
+    // writes into the library.
     if deps.engines.placement_socket.is_none() {
-        save(
-            deps,
-            run,
-            &p.hb,
-            Some("Connect the library placement worker".into()),
-        )
-        .await?;
+        save(deps, run, &p.hb, Some(NEEDS_WRITER.into())).await?;
         return Ok(false);
     }
     let recovering = checked.verdict == "recover_missing";
@@ -1915,6 +2151,7 @@ fn closing(run: &Run, hb: &Handback, plan: Option<&Plan>, jobs: &[String]) -> Va
         "group": group,
         "identity": hb.identity.as_ref().map(|i| i.verdict.clone()),
         "kept": hb.kept,
+        "withdrawn": hb.output.as_ref().and_then(|o| o.get("withdrawn")),
         "handed_at": run.handed_at,
         "took": run.finished_at.map(|f| (f - run.created_at).num_seconds()),
         "jobs": jobs,
@@ -1954,17 +2191,44 @@ async fn refused_in(
     plan: Option<&Plan>,
     why: &str,
 ) -> Result<(), sqlx::Error> {
+    refused_as(tx, run, hb, plan, IDENTITY, why).await
+}
+
+/// Refuse a run with its class, in the caller's transaction.
+async fn refused_as(
+    tx: &mut JournalTx,
+    run: &Run,
+    hb: &mut Handback,
+    plan: Option<&Plan>,
+    class: &str,
+    why: &str,
+) -> Result<(), sqlx::Error> {
     if hb.kept.is_none() {
         let output = hb.output.as_ref().and_then(|o| o["path"].as_str());
         hb.kept = Some(json!({"folder": run.run_folder, "output": output}));
     }
     store::set_handback(tx.conn(), &run.id, &hb.value()).await?;
-    if let Some(r) = store::refuse_run(tx.conn(), &run.id, IDENTITY, why).await? {
+    if let Some(r) = store::refuse_run(tx.conn(), &run.id, class, why).await? {
         let jobs = store::run_jobs(tx.conn(), &run.id).await?;
         tx.append_one(run_event(CLOSED, &r, "sync", closing(&r, hb, plan, &jobs)))
             .await?;
     }
     Ok(())
+}
+
+/// The class of a run that needs a new plan: what it would place cannot be placed as planned, and
+/// a retry would meet the same recorded plan.
+pub const PLAN: &str = "plan";
+
+/// A run refused for a new plan: nothing placed, the run refused with why, its folder with the
+/// output kept.
+async fn new_plan(deps: &RunsDeps, run: &Run, p: &mut Papers, why: &str) -> Result<bool, String> {
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    refused_as(&mut tx, run, &mut p.hb, Some(&p.plan), PLAN, why)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
 }
 
 /// A run its identity check refused: nothing imported, the run refused with why, its folder with
@@ -1996,8 +2260,11 @@ async fn read_again(deps: &RunsDeps, run: &Run, act_id: i64) -> Result<bool, Str
     let Some(act) = outbox::act(&deps.pool, act_id).await.map_err(db)? else {
         return Ok(false);
     };
+    // An earlier hand-back's import is read at every pass, sent or unknown: it is withdrawn at
+    // the first pass after the upgrade, not at the end of its reads.
+    let earlier = act.action == IMPORT_FILE && act.request.get("phase").is_none();
     if !ACTIONS.contains(&act.action.as_str())
-        || act.state != outbox::UNKNOWN
+        || !(act.state == outbox::UNKNOWN || (earlier && act.state == outbox::SENT))
         || act.request["run"].as_str() != Some(run.id.as_str())
     {
         return Ok(false);
@@ -2007,6 +2274,296 @@ async fn read_again(deps: &RunsDeps, run: &Run, act_id: i64) -> Result<bool, Str
         .await?;
     let after = outbox::act(&deps.pool, act_id).await.map_err(db)?;
     Ok(after.is_some_and(|a| a.state != outbox::UNKNOWN))
+}
+
+// Earlier imports ----------------------------------------------------------------------------------
+
+/// The imports an earlier hand-back sent as the manager's manual import, found by the run's own id
+/// (an earlier Retry emptied the record's reference): once per run, after the upgrade, none of
+/// them may land. One that settled failed while its command could still wait in the manager's
+/// queue (it failed an import whose title changed meanwhile) has its command read, and one queued
+/// or no longer reported has its output taken off the path it names (`withdraw`). One still open
+/// is the hand-back's reads' (`earlier_import`): the run's own act at its pass, any other here. A
+/// command that runs, a manager that does not answer or an act still open is read again at a
+/// later pass, after the other runs.
+async fn withdraw_settled_earlier(deps: &RunsDeps) -> Result<(), String> {
+    for id in store::unchecked_imports(&deps.pool, 20).await.map_err(db)? {
+        let Some(run) = store::one(&deps.pool, &id).await.map_err(db)? else {
+            continue;
+        };
+        let mut outcomes = Map::new();
+        let mut withdrawn = Vec::new();
+        let mut done = true;
+        for act_id in store::earlier_imports_of(&deps.pool, &id)
+            .await
+            .map_err(db)?
+        {
+            let Some(act) = outbox::act(&deps.pool, act_id).await.map_err(db)? else {
+                continue;
+            };
+            let outcome = if act.action != IMPORT_FILE || act.request.get("phase").is_some() {
+                "not_earlier"
+            } else if act.state == CONFIRMED {
+                // Its command ran: the title's file was the output.
+                "imported"
+            } else if act.state == CANCELLED {
+                // Never at the manager.
+                "cancelled"
+            } else if act.state != FAILED {
+                // Open: read now, unless it is the run's own act, which its hand-back reads. The
+                // read withdraws it, and the next pass finds it settled.
+                if run.act_id != Some(act.id)
+                    && (act.state == outbox::SENT || act.state == outbox::UNKNOWN)
+                {
+                    deps.outbox()
+                        .confirm(act.id, act.attempts, outbox::READS)
+                        .await?;
+                }
+                done = false;
+                continue;
+            } else {
+                let Some(engine) = deps.engines.arr(&act.integration).cloned() else {
+                    done = false;
+                    continue;
+                };
+                let command = match act.result.as_ref().and_then(|r| r["command"].as_i64()) {
+                    Some(c) => match engine.command(c).await {
+                        Ok(c) => c,
+                        Err(_) => {
+                            done = false;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                match &command {
+                    Some(c) if c.failed() || c.completed() || c.status == "cancelled" => "ended",
+                    Some(c) if c.status != "queued" => {
+                        // It runs: it may be writing now. Read again at a later pass.
+                        done = false;
+                        continue;
+                    }
+                    _ => match (
+                        act.request["file"]["path"].as_str(),
+                        OutputPrint::of(&act.request),
+                    ) {
+                        (Some(path), Some(print)) => {
+                            if !withdraw(&deps.pool, &run, path, &print).await? {
+                                done = false;
+                                continue;
+                            }
+                            withdrawn.push(path.to_string());
+                            "withdrawn"
+                        }
+                        _ => "no_path",
+                    },
+                }
+            };
+            outcomes.insert(act_id.to_string(), json!(outcome));
+        }
+        let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+        let Some(run) = store::run_for_update(tx.conn(), &id).await.map_err(db)? else {
+            continue;
+        };
+        let Some(p) = store::papers_in(tx.conn(), &id).await.map_err(db)? else {
+            continue;
+        };
+        let mut now = Handback::of(p.handback.as_ref());
+        if done {
+            now.earlier = Some(json!({"at": Utc::now(), "acts": outcomes}));
+        } else {
+            now.earlier_tried = Some(Utc::now());
+        }
+        store::set_handback(tx.conn(), &id, &now.value())
+            .await
+            .map_err(db)?;
+        if !withdrawn.is_empty() {
+            tx.append_one(run_event(
+                CHANGED,
+                &run,
+                "sync",
+                json!({"withdrawn": withdrawn}),
+            ))
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+    }
+    Ok(())
+}
+
+// Retained originals ----------------------------------------------------------------------------
+
+/// How long the placement worker keeps the original a placement displaced, counted from the
+/// close of a run whose replacement the manager confirmed. 0: kept until the owner sets a time.
+pub const KEEP_ORIGINALS: &str = "jobs.processing.keepOriginals";
+
+/// Release the originals the placement worker keeps for runs that closed imported or placed, once
+/// the owner's retention passed since the close, the longest unasked first. The manager's title
+/// must still have a file at the path the run confirmed, and the worker releases a placement only
+/// while the installed file is still the one its receipt recorded. A folder move's original is
+/// never released: the title's folder holds no file after the move. Each release is recorded on
+/// the run's hand-back with the bytes freed. One that cannot be (the library file changed, the
+/// title has no file there, the worker has no record of the placement, the record is incomplete)
+/// is recorded with why and not asked again: its files stay for a person. A worker or a manager
+/// that does not answer is asked again after the others (`release_tried`). Answers how many were
+/// released.
+pub async fn release_retained(deps: &RunsDeps) -> Result<usize, String> {
+    let keep = deps
+        .settings
+        .value(KEEP_ORIGINALS)
+        .as_u64()
+        .unwrap_or(0)
+        .min(315_360_000);
+    let Some(socket) = deps.engines.placement_socket.clone().filter(|_| keep > 0) else {
+        return Ok(0);
+    };
+    let before = Utc::now() - chrono::Duration::seconds(keep as i64);
+    let mut released = 0;
+    for (id, act_id) in store::retained_originals(&deps.pool, before, 20)
+        .await
+        .map_err(db)?
+    {
+        let outcome = release_one(deps, &socket, &id, act_id).await?;
+        let record = match &outcome {
+            Release::Done(bytes) => Some(json!({"at": Utc::now(), "bytes": bytes})),
+            Release::Held(why) => Some(json!({"at": Utc::now(), "held": why})),
+            Release::Again(why) => {
+                tracing::warn!(run = %id, error = %why, "a retained original was not released");
+                None
+            }
+        };
+        let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+        let Some(run) = store::run_for_update(tx.conn(), &id).await.map_err(db)? else {
+            continue;
+        };
+        let Some(p) = store::papers_in(tx.conn(), &id).await.map_err(db)? else {
+            continue;
+        };
+        let mut hb = Handback::of(p.handback.as_ref());
+        if hb.released.is_some() {
+            continue;
+        }
+        match record {
+            Some(record) => {
+                if matches!(outcome, Release::Done(_)) {
+                    released += 1;
+                }
+                hb.released = Some(record.clone());
+                tx.append_one(run_event(
+                    CHANGED,
+                    &run,
+                    "sync",
+                    json!({"released": record}),
+                ))
+                .await
+                .map_err(db)?;
+            }
+            None => hb.release_tried = Some(Utc::now()),
+        }
+        store::set_handback(tx.conn(), &id, &hb.value())
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+    }
+    Ok(released)
+}
+
+/// What became of one release.
+enum Release {
+    /// Released: the bytes the worker freed.
+    Done(u64),
+    /// Not released, and not asked again: why.
+    Held(String),
+    /// Not released now: asked again after the others.
+    Again(String),
+}
+
+/// One run's release: its placement act, the manager's file at the confirmed path, the worker.
+async fn release_one(
+    deps: &RunsDeps,
+    socket: &Path,
+    id: &str,
+    act_id: i64,
+) -> Result<Release, String> {
+    const INCOMPLETE: &str = "The placement record is incomplete";
+    let Some(act) = outbox::act(&deps.pool, act_id).await.map_err(db)? else {
+        return Ok(Release::Held(INCOMPLETE.into()));
+    };
+    let Ok(placement) = serde_json::from_value::<singularr_platform::placement::Placement>(
+        act.request["writer"].clone(),
+    ) else {
+        return Ok(Release::Held(INCOMPLETE.into()));
+    };
+    if act.state != CONFIRMED
+        || act.request["phase"] != "place"
+        || act.request["run"].as_str() != Some(id)
+    {
+        return Ok(Release::Held(INCOMPLETE.into()));
+    }
+    if placement.mode == singularr_platform::placement::Destination::MoveToFolder {
+        return Ok(Release::Held("A folder move keeps its original".into()));
+    }
+    // The manager's title still has a file at the path the run confirmed.
+    let Some(p) = store::papers(&deps.pool, id).await.map_err(db)? else {
+        return Ok(Release::Held(INCOMPLETE.into()));
+    };
+    let hb = Handback::of(p.handback.as_ref());
+    let confirmed = hb
+        .imported()
+        .or(hb.placed.as_ref())
+        .and_then(|f| f["path"].as_str())
+        .map(str::to_string);
+    let ids = p.plan.as_ref().map(frame_of).as_ref().and_then(Ids::of);
+    let (Some(confirmed), Some(ids)) = (confirmed, ids) else {
+        return Ok(Release::Held(INCOMPLETE.into()));
+    };
+    let Some(engine) = deps.engines.arr(&ids.manager).cloned() else {
+        return Ok(Release::Again(format!("{} is not configured", ids.name)));
+    };
+    match current_files(&engine, &ids).await {
+        Ok(Some(records))
+            if records
+                .iter()
+                .any(|r| r["path"].as_str() == Some(confirmed.as_str())) => {}
+        Ok(_) => {
+            return Ok(Release::Held(format!(
+                "{} has no file of the title at the placed path",
+                ids.name
+            )));
+        }
+        Err(e) => return Ok(Release::Again(e)),
+    }
+    let at = socket.to_path_buf();
+    let answer = tokio::task::spawn_blocking(move || release_call(&at, &placement))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match answer {
+        Ok(bytes) => Release::Done(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Release::Held(e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+            Release::Held("The placement worker has no record of this placement".into())
+        }
+        Err(e) => Release::Again(e.to_string()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn release_call(
+    socket: &Path,
+    placement: &singularr_platform::placement::Placement,
+) -> std::io::Result<u64> {
+    singularr_platform::placement::socket::release(socket, placement)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn release_call(
+    _socket: &Path,
+    _placement: &singularr_platform::placement::Placement,
+) -> std::io::Result<u64> {
+    Err(std::io::Error::other(
+        "Library placement requires a Linux worker socket",
+    ))
 }
 
 // Retry -----------------------------------------------------------------------------------------
@@ -2332,6 +2889,9 @@ impl HandbackActs {
         engine: &Arc<dyn LibraryEngine>,
         act: &Act,
     ) -> Result<Confirmation, String> {
+        if act.request.get("phase").is_none() {
+            return self.earlier_import(engine, act).await;
+        }
         let result = act.result.as_ref();
         let command = if let Some(id) = result.and_then(|r| r["command"].as_i64()) {
             let Some(c) = engine.command(id).await.map_err(|e| e.to_string())? else {
@@ -2393,6 +2953,27 @@ impl HandbackActs {
             }
         }
         match confirmed_output(&records, &print).await {
+            Ok(Some(r)) if act.request["phase"] == "rescan" => {
+                // The rescan records the quality the file's name gives. A run settles once the
+                // manager holds the quality the hand-back planned; until then it waits, with why.
+                let want = &act.request["file"]["quality"];
+                if quality_id(&r["quality"]) != quality_id(want) {
+                    let note = format!(
+                        "{} recorded {}. Planned: {}",
+                        act.request["manager_name"]
+                            .as_str()
+                            .unwrap_or("The manager"),
+                        quality_name(&r["quality"]).unwrap_or("no quality"),
+                        quality_name(want).unwrap_or("the planned quality"),
+                    );
+                    let mut conn = self.pool.acquire().await.map_err(db)?;
+                    store::note_run(&mut conn, run, Some(&note))
+                        .await
+                        .map_err(db)?;
+                    return Ok(Confirmation::NotYet);
+                }
+                Ok(Confirmation::Done(json!({"file": file_view(r)})))
+            }
             Ok(Some(r)) => Ok(Confirmation::Done(json!({"file": file_view(r)}))),
             Ok(None) => Ok(match command {
                 Some(c) => Confirmation::Failed(
@@ -2409,6 +2990,170 @@ impl HandbackActs {
         }
     }
 
+    /// An import an earlier hand-back sent as the manager's manual import of a path in the run
+    /// folder, still open after the upgrade. None of them may land: an import that waits in the
+    /// manager's queue can run after an upgrade of the title arrived and replace it. It settles
+    /// imported when the title's file is the output, failed when its command ended without it,
+    /// and a command that runs is waited for (it may be writing now). Every other one, queued,
+    /// not reported or never answered, is withdrawn: the output leaves the path the command names
+    /// and a read confirms it (`withdraw`), the command is read again, and only then does the act
+    /// fail. Its run is refused for a new plan (`act_settled`); a new encode is the cost.
+    async fn earlier_import(
+        &self,
+        engine: &Arc<dyn LibraryEngine>,
+        act: &Act,
+    ) -> Result<Confirmation, String> {
+        let Some(print) = OutputPrint::of(&act.request) else {
+            return Ok(Confirmation::NotYet);
+        };
+        let id = act.request["run"]
+            .as_str()
+            .ok_or("Missing controller run")?;
+        let (Some(run), Some(p)) = (
+            store::one(&self.pool, id).await.map_err(db)?,
+            store::papers(&self.pool, id).await.map_err(db)?,
+        ) else {
+            return Ok(Confirmation::NotYet);
+        };
+        let frame = p.plan.as_ref().map(frame_of).unwrap_or(Value::Null);
+        let ids = Ids::of(&frame).ok_or("Missing manager identity")?;
+        if ids.manager != act.integration || Some(ids.title) != act.request["title"].as_i64() {
+            return Ok(Confirmation::NotYet);
+        }
+        let command_id = act.result.as_ref().and_then(|r| r["command"].as_i64());
+        let command = match command_id {
+            Some(c) => engine.command(c).await.map_err(|e| e.to_string())?,
+            None => None,
+        };
+        if let Some(c) = &command {
+            if c.failed() || c.status == "cancelled" {
+                return Ok(Confirmation::Failed(
+                    c.message
+                        .clone()
+                        .unwrap_or_else(|| format!("Import {}", c.status)),
+                ));
+            }
+            if !c.completed() && c.status != "queued" {
+                // It runs: it may be writing the title's file now.
+                return Ok(Confirmation::NotYet);
+            }
+        }
+        let Some(records) = current_files(engine, &ids).await? else {
+            return Ok(Confirmation::NotYet);
+        };
+        match confirmed_output(&records, &print).await {
+            Ok(Some(r)) => return Ok(Confirmation::Done(json!({"file": file_view(r)}))),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(act = act.id, error = %e, "an imported file was not read");
+                return Ok(Confirmation::NotYet);
+            }
+        }
+        if let Some(c) = command.as_ref().filter(|c| c.completed()) {
+            return Ok(Confirmation::Failed(
+                c.message
+                    .clone()
+                    .filter(|m| !m.trim().eq_ignore_ascii_case("completed"))
+                    .unwrap_or_else(|| "Nothing imported".to_string()),
+            ));
+        }
+        // Queued, not reported, or never answered: withdrawn, whatever the title holds now.
+        let Some(path) = act.request["file"]["path"].as_str() else {
+            return Ok(Confirmation::NotYet);
+        };
+        if !withdraw(&self.pool, &run, path, &print).await? {
+            return Ok(Confirmation::NotYet);
+        }
+        // Read again: a command that started meanwhile may have opened the file before it left.
+        if let Some(c) = command_id
+            && engine
+                .command(c)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|c| c.status != "queued")
+        {
+            return Ok(Confirmation::NotYet);
+        }
+        Ok(Confirmation::Failed(WITHDRAWN.to_string()))
+    }
+}
+
+/// Take the output off the path an earlier manual import names, in the run's folder: a second
+/// name keeps its bytes, the named path goes, and a read confirms it is gone. The hand-back's
+/// record follows the bytes, and remembers the path so that no later step names it again.
+/// `false` when it is not confirmed.
+async fn withdraw(
+    pool: &PgPool,
+    run: &Run,
+    path: &str,
+    print: &OutputPrint,
+) -> Result<bool, String> {
+    let Some(folder) = run.run_folder.as_deref() else {
+        return Ok(false);
+    };
+    if !lies_in(path, folder) {
+        return Ok(false);
+    }
+    let named = PathBuf::from(path);
+    let kept = named.with_file_name(format!("{}{WITHDRAWN_SUFFIX}", file_name(path)));
+    let (from, to) = (named.clone(), kept.clone());
+    let gone = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        use std::io::ErrorKind::{AlreadyExists, NotFound};
+        match std::fs::symlink_metadata(&from) {
+            Err(e) if e.kind() == NotFound => {}
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() => return Ok(false),
+            Ok(meta) => {
+                match std::fs::hard_link(&from, &to) {
+                    Ok(()) => {}
+                    // An earlier withdrawal stopped between its two steps: the same file.
+                    Err(e) if e.kind() == AlreadyExists => {
+                        if !singularr_platform::placement::same_version(
+                            &meta,
+                            &std::fs::symlink_metadata(&to)?,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+                std::fs::remove_file(&from)?;
+            }
+        }
+        Ok(matches!(std::fs::symlink_metadata(&from), Err(e) if e.kind() == NotFound))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if !gone {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await.map_err(db)?;
+    store::run_for_update(&mut tx, &run.id).await.map_err(db)?;
+    let Some(p) = store::papers_in(&mut tx, &run.id).await.map_err(db)? else {
+        return Ok(false);
+    };
+    let mut hb = Handback::of(p.handback.as_ref());
+    let output = hb.output.get_or_insert_with(|| {
+        json!({"path": path, "name": file_name(path), "size": print.size,
+               "fingerprint": print.fingerprint})
+    });
+    if output["path"].as_str() == Some(path) && kept.is_file() {
+        output["path"] = json!(kept);
+    }
+    let mut withdrawn = output["withdrawn"].as_array().cloned().unwrap_or_default();
+    if !withdrawn.iter().any(|w| w.as_str() == Some(path)) {
+        withdrawn.push(json!(path));
+    }
+    output["withdrawn"] = Value::Array(withdrawn);
+    store::set_handback(&mut tx, &run.id, &hb.value())
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
+}
+
+impl HandbackActs {
     /// The change took place: the movie's record holds the profile and the path asked.
     async fn changed_movie(
         &self,
@@ -2467,6 +3212,21 @@ impl Deliver for HandbackActs {
             return Some(Held::new("Read-only", ACCESS));
         }
         (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
+    }
+
+    /// A hand-back import is settled by its reads alone: the file's size and fingerprint on the
+    /// title, or a command that ended. A person's word settles neither way.
+    fn accepts_manual_confirmation(&self, act: &Act) -> bool {
+        act.action != IMPORT_FILE
+    }
+
+    fn accepts_manual_failure(&self, act: &Act) -> bool {
+        act.action != IMPORT_FILE
+    }
+
+    /// A profile change waits for its own reads before a person settles it.
+    fn settles_by_hand_while_checking(&self, _act: &Act) -> bool {
+        false
     }
 
     async fn send(&self, act: &Act) -> Delivered {
@@ -2528,10 +3288,7 @@ impl Deliver for HandbackActs {
             };
             (call, json!({}))
         } else {
-            return no(
-                "Review a new plan with the library placement worker",
-                REFUSED,
-            );
+            return no(EARLIER_NOT_SENT, REFUSED);
         };
         match engine.act(&call).await {
             Ok(ManagerActed::Done { command }) => {
@@ -2624,6 +3381,20 @@ pub fn label(act: &Act) -> String {
     }
 }
 
+/// Why an earlier hand-back's import act that failed leaves its run for a new plan: withdrawn
+/// before it ran, or never sent. `None` for any other act, and for an import whose command
+/// ended at the manager (its run may recover the file on Retry).
+fn new_plan_after(act: &Act) -> Option<&'static str> {
+    if act.action != IMPORT_FILE || act.request.get("phase").is_some() {
+        return None;
+    }
+    match act.error.as_deref() {
+        Some(WITHDRAWN) => Some(WITHDRAWN_NEW_PLAN),
+        Some(EARLIER_NOT_SENT) => Some(EARLIER_NOT_SENT),
+        _ => None,
+    }
+}
+
 /// A hand-back act settled, in the transaction that settles it: an import confirmed records the
 /// file and closes the run imported, or leaves the profile change to the next pass; a profile
 /// change confirmed closes it; an import failed because the title's file changed while it waited
@@ -2660,6 +3431,13 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
             .unwrap_or(Value::Null);
         if act.request["phase"] == "place" && found.get("writer").is_some_and(Value::is_object) {
             hb.writer_act = Some(act.id);
+            // The worker keeps a verified copy of the original a replacement or a move displaced.
+            let writer = &act.request["writer"];
+            if writer["mode"] != "copy_to_folder"
+                && let Some(bytes) = writer["expected"]["bytes"].as_u64()
+            {
+                hb.retained = Some(json!({"bytes": bytes}));
+            }
             store::set_handback(tx.conn(), id, &hb.value()).await?;
             store::note_run(
                 tx.conn(),
@@ -2722,6 +3500,11 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
         return close_in(tx, &run, IMPORTED, &hb, plan.as_ref()).await;
     }
     if !confirmed {
+        // An earlier hand-back's import withdrawn, or one never sent: nothing of it can land, and
+        // its run needs a new plan.
+        if let Some(why) = new_plan_after(act) {
+            return refused_as(tx, &run, &mut hb, plan.as_ref(), PLAN, why).await;
+        }
         // The title's file changed while the import waited: refused, nothing imported.
         if act.action == IMPORT_FILE
             && let Some(i) = hb.identity.clone().filter(Identity::refuses)

@@ -905,6 +905,10 @@ pub fn router() -> Router<AppState> {
             "/titles/{id}/native-releases",
             get(super::native_search::releases),
         )
+        .route(
+            "/titles/{id}/native-grab",
+            post(super::native_grab::native_grab),
+        )
         .route("/titles/{id}/releases", get(title_releases))
         .route("/titles/{id}/grab", post(title_grab))
         .route("/titles/{id}/search", post(title_search))
@@ -919,7 +923,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(super::direct_indexers::browse,super::direct_indexers::collectors,super::direct_indexers::configure_collector,super::direct_indexers::changes,super::provider_accounts::list,super::provider_accounts::save,super::provider_accounts::test,super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::direct_indexers::test_edit,super::native_search::releases,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
+    paths(super::direct_indexers::browse,super::direct_indexers::collectors,super::direct_indexers::configure_collector,super::direct_indexers::changes,super::provider_accounts::list,super::provider_accounts::save,super::provider_accounts::test,super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::direct_indexers::test_edit,super::native_search::releases,super::native_grab::native_grab,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
     tags((name = "acquire", description = "Search, grab and import through the managers: the releases of a search with Singularr's verdict beside the manager's, and the acts, each by permission"))
 )]
 struct AcquireDoc;
@@ -938,6 +942,7 @@ mod tests {
         for (path, method) in [
             ("/api/v1/titles/{id}/releases", "get"),
             ("/api/v1/titles/{id}/grab", "post"),
+            ("/api/v1/titles/{id}/native-grab", "post"),
             ("/api/v1/titles/{id}/search", "post"),
             ("/api/v1/activity/queue/{id}/import", "post"),
             ("/api/v1/activity/queue/{id}", "delete"),

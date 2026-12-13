@@ -46,6 +46,11 @@ impl TestDb {
     /// `None` when no test server is configured.
     async fn new(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+            assert!(
+                std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+                "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+            );
             eprintln!(
                 "{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)"
             );

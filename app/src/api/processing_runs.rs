@@ -470,8 +470,9 @@ fn value_words(value: &str) -> String {
     value.split(", ").map(word).collect::<Vec<_>>().join(", ")
 }
 
-/// Why a flow does not take a file, in a few words, with the problem a start answers then.
-const CONNECT_WRITER: &str = "Connect the library placement worker and set SINGULARR_PLACEMENT_SOCKET before starting a conversion.";
+/// Why a flow that replaces or moves a file does not start on an installation without the library
+/// placement worker (`SINGULARR_PLACEMENT_SOCKET` unset): nothing else writes into a library.
+pub const CONNECT_WRITER: &str = "Needs the library placement worker to replace files";
 const CROSS_SEASON_FILE: &str =
     "This file spans multiple seasons. Review its episode mapping in Sonarr.";
 
@@ -706,6 +707,9 @@ async fn planned(
         language: language_code,
         own: &installed.own,
     };
+    // A name the plan refuses (no selected edition kept, no planned quality given to the
+    // manager): the run would encode for nothing.
+    let mut name_refused: Option<crate::processing::handback::NameError> = None;
     let naming_failed = match crate::processing::handback::name_output(
         manager_engine.as_ref(),
         &flow,
@@ -723,10 +727,14 @@ async fn planned(
             plan.output.naming = naming;
             false
         }
-        Err(e) => {
+        Err(e @ crate::processing::handback::NameError::Unreachable(_)) => {
             tracing::warn!(path = %path, error = %e, "a file's output could not be named");
             plan.output.to == singularr_core::flow::To::Manager
                 || (read.kind == Kind::Movie && copy.edition_marked)
+        }
+        Err(refused) => {
+            name_refused = Some(refused);
+            false
         }
     };
     let runtime = read
@@ -774,6 +782,11 @@ async fn planned(
         (Some(words), Some((status, code)))
     } else if let Some((_, words)) = unready(&plan, in_force.version, &standing, probed) {
         (Some(words.to_string()), Some(conflict))
+    } else if let Some(refused) = &name_refused {
+        (
+            Some(refused.words(manager_word)),
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "singularr.refused")),
+        )
     } else if naming_failed || episodes_unread {
         (
             Some(format!("Couldn't reach {manager_word}")),
@@ -1383,6 +1396,30 @@ pub struct QueueView {
     pub handing_back: Vec<ControllerRunView>,
     /// A flow is applied to the worker: the queue can take runs.
     pub applied: bool,
+    /// The originals the placement worker keeps for replaced files.
+    pub retained: RetainedView,
+    /// The outputs failed, refused and canceled runs keep in their run folders.
+    pub kept: KeptView,
+}
+
+/// The outputs failed, refused and canceled runs keep: how many runs and their bytes. None of
+/// them is released by a timer.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptView {
+    pub runs: i64,
+    pub bytes: i64,
+}
+
+/// The originals the placement worker keeps: how many, their bytes, and how long each is kept
+/// once the manager confirmed its replacement (`jobs.processing.keepOriginals`, seconds; 0: until
+/// a time is set).
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RetainedView {
+    pub files: i64,
+    pub bytes: i64,
+    pub keep: u64,
 }
 
 async fn queue(state: &AppState) -> AppResult<QueueView> {
@@ -1431,8 +1468,20 @@ async fn queue(state: &AppState) -> AppResult<QueueView> {
         .await?
         .iter()
         .any(|a| Some(&a.integration) == worker.as_ref());
+    let (files, bytes) = store::retained_space(&state.pool).await?;
+    let (kept_runs, kept_bytes) = store::kept_outputs(&state.pool).await?;
+    let keep = state
+        .settings
+        .value(crate::processing::handback::KEEP_ORIGINALS)
+        .as_u64()
+        .unwrap_or(0);
     Ok(QueueView {
         applied,
+        retained: RetainedView { files, bytes, keep },
+        kept: KeptView {
+            runs: kept_runs,
+            bytes: kept_bytes,
+        },
         in_all: q.in_all(workers.unwrap_or(1)),
         settings: q,
         workers,
@@ -1580,11 +1629,11 @@ async fn processing_retry(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, AppError> {
+    let run = store::one(&state.pool, &id)
+        .await?
+        .filter(|run| run.controller)
+        .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
     if matches!(&caller, Caller::Key { .. }) {
-        let run = store::one(&state.pool, &id)
-            .await?
-            .filter(|run| run.controller)
-            .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
         if !run
             .failure
             .as_deref()
@@ -1605,7 +1654,10 @@ async fn processing_retry(
             .map_err(|_| AppError::bad_request("The saved run plan cannot be read."))?;
         handback_grants(&caller, &plan, stored[runs::FRAME].get("manager"))?;
     }
-    match runs::retry(&deps(&state), &id, &caller.actor()).await {
+    // A hand-back's retry reads the manager alone: a worker that is not configured stops only a
+    // retry in Tdarr.
+    let processor = controller_worker(&state, Some(&run.integration)).ok();
+    match runs::retry(&deps(&state), processor.as_ref(), &id, &caller.actor()).await {
         Ok(run) => Ok(Json(ControllerRunView::of(&run)).into_response()),
         Err(e) => refused(e),
     }
@@ -1700,5 +1752,29 @@ mod grants_tests {
         assert!(handback_grants(&caller(&["import-file", "edit"]), &plan, Some(&manager)).is_ok());
         assert_eq!(runs::requester(Some("hand"), Some("key:1:private")), "key");
         assert_eq!(runs::requester(Some("hand"), Some("user:private")), "owner");
+    }
+
+    /// An output placed in place or into a folder replaces or moves the manager's file: the key
+    /// needs the manager's `import-file` as an import does (r4 finding 11).
+    #[test]
+    fn an_in_place_or_folder_output_needs_the_manager_s_import_grant() {
+        let caller = |actions: &[&str]| Caller::Key {
+            id: 1,
+            name: "Worker".into(),
+            grants: vec![Grant::only(Area::Processing, &[("movies", actions)])],
+        };
+        let manager = json!({"integration":"movies","type":"radarr"});
+        for output in [
+            json!({"to":"in_place"}),
+            json!({"to":"folder","folder":"/media/export"}),
+        ] {
+            let plan: Plan = serde_json::from_value(
+                json!({"fits":true,"outcome":"run","checks":[],"steps":[],"output":output}),
+            )
+            .unwrap();
+            assert!(handback_grants(&caller(&["enqueue"]), &plan, Some(&manager)).is_err());
+            assert!(handback_grants(&caller(&["import-file"]), &plan, Some(&manager)).is_ok());
+            assert!(handback_grants(&caller(&["import-file"]), &plan, None).is_err());
+        }
     }
 }

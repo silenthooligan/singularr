@@ -445,7 +445,7 @@
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
     attention: ['Needs attention', 'bad'], stuck: ['Stuck', 'bad'], failed: ['Failed', 'bad'], declined: ['Declined', 'mute'],
-    unassigned: ['Unassigned', 'warn'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
+    unassigned: ['Unassigned', 'warn'], grabbed: ['Grabbed', 'info'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
     ok: ['Healthy', 'ok'], warn: ['Degraded', 'warn'], down: ['Offline', 'bad'], continuing: ['Continuing', 'ok'], ended: ['Ended', 'mute'], upcoming: ['Upcoming', 'info'],
   };
   STATES.unreleased = ['Not released', 'mute'];
@@ -709,7 +709,7 @@
   MQ.empty = (title, text, iconName = 'info', action) => html`<div class="mq-empty">${icon(iconName)}<b>${title}</b>${text ? html`<p>${text}</p>` : ''}${action ? html`<div class="mq-empty-action">${action}</div>` : ''}</div>`;
   MQ.callout = (title, text, tone = 'info', action) => html`<div class="mq-callout" data-tone="${tone}">${icon(tone === 'bad' || tone === 'warn' ? 'alert' : 'info')}<div><b>${title}</b>${text ? html`<p>${text}</p>` : ''}</div>${action || ''}</div>`;
   /** A score trace: [{label, points, why}] as the "why" table. */
-  MQ.trace = (trace, total) => !trace?.length ? '' : html`<table class="mq-trace"><tbody>${trace.map(t => html`<tr><td data-sign="${t.points > 0 ? '+' : t.points < 0 ? '-' : '0'}">${t.points > 0 ? '+' : ''}${fmtNum(t.points ?? 0)}</td><td>${t.label}<small>${t.why || ''}</small></td></tr>`)}</tbody>${total != null ? html`<tfoot><tr><td>${fmtNum(total)}</td><td>Score</td></tr></tfoot>` : ''}</table>`;
+  MQ.trace = (trace, total) => !trace?.length ? '' : html`<table class="mq-trace"><tbody>${trace.map(t => html`<tr><td data-sign="${t.muted ? '0' : t.points > 0 ? '+' : t.points < 0 ? '-' : '0'}">${t.points > 0 ? '+' : ''}${fmtNum(t.points ?? 0)}</td><td>${t.label}<small>${t.why || ''}</small></td></tr>`)}</tbody>${total != null ? html`<tfoot><tr><td>${fmtNum(total)}</td><td>Score</td></tr></tfoot>` : ''}</table>`;
 
   /* -------------------------------------------------------------------- overlays */
   const closers = [];

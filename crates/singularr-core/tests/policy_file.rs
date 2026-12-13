@@ -461,3 +461,54 @@ fn the_default_policy_is_neutral() {
             > uhd("Movie.2010.2160p.WEB-DL.SDR.DDP5.1.H.265-GRP")
     );
 }
+
+/// The Native decision scores a release as the Connected one does where the name states what the
+/// rules read: the same score, step and rules through `decision::score` as through `evaluate`,
+/// every part counted, nothing left undecided. A name that states no language is not a dub and
+/// one with no HDR word is SDR on both paths.
+#[test]
+fn the_native_decision_scores_as_the_connected_one() {
+    let policy = policy();
+    let ctx = EvalContext {
+        original_language: Some("English".into()),
+        size_bytes: Some(8 << 30),
+        ..EvalContext::default()
+    };
+    for (lane, name) in [
+        ("shows-hd", "Show.S01E02.1080p.WEB-DL.DDP5.1.H.264-GRP"),
+        ("shows-hd", "Show.S01E02.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"),
+        ("shows-hd", "Show.S01E02.1080p.BluRay.x265-SM737"),
+        ("shows-uhd", "Show.S01E02.2160p.WEB-DL.DDP5.1.H.265-NTb"),
+        (
+            "shows-uhd",
+            "Show.S01E02.2160p.WEB-DL.DDP5.1.DV.HDR10.H.265-FLUX",
+        ),
+        ("movies-hd", "Movie.2019.1080p.BluRay.x264-SPARKS"),
+        ("movies-hd", "Movie.2019.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"),
+        ("movies-uhd", "Movie.2019.2160p.UHD.BluRay.x265-GRP"),
+        (
+            "movies-uhd",
+            "Movie.2019.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX",
+        ),
+        ("movies-uhd", "Movie.2019.2160p.GERMAN.UHD.BluRay.x265-GRP"),
+    ] {
+        let lane = policy.lane(lane).expect("lane");
+        let release = parse(name);
+        let connected = evaluate(&policy, lane, &release, &ctx);
+        let native = singularr_core::decision::score(&policy, lane, &release, &ctx);
+        assert_eq!(native.verdict, connected, "{name}");
+        assert!(
+            native
+                .parts
+                .iter()
+                .all(|p| p.counted && p.unknown.is_empty()),
+            "{name}: {:?}",
+            native.parts
+        );
+        assert!(
+            native.undecided.is_empty(),
+            "{name}: {:?}",
+            native.undecided
+        );
+    }
+}

@@ -181,8 +181,12 @@
   const stateMark = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
   /* The profile change's end: done, failed, canceled, else on its way. */
   const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark(a.state === 'unknown' ? 'Unconfirmed' : 'Awaiting confirmation', a.state === 'unknown' ? 'warn' : 'proc'));
+  /* The original the placement worker keeps for a replaced file: its size, its release, or why it is held. */
+  const originalKept = h => h.released?.held ? html`Kept <span class="muted">${h.released.held}</span>`
+    : h.released ? html`Released${h.released.at ? html` <span class="muted">${fmt.datetime(h.released.at)}</span>` : ''}`
+    : h.retained ? html`Kept <span class="muted">${fmt.size(h.retained.bytes)}</span>` : '';
   function handbackBlock(h) {
-    if (!h || (!h.identity && !h.import && !h.placed && !h.kept)) return '';
+    if (!h || (!h.identity && !h.import && !h.placed && !h.kept && !h.retained)) return '';
     const id = h.identity; const imp = h.import; const file = imp?.file; const after = h.after;
     return html`<h4>Import</h4>${MQ.kv([
       ['Identity check', id ? html`${IDENTITY[id.verdict] || fmt.cap(id.verdict)}${id.detail ? html` <span class="muted">${id.detail}</span>` : ''}` : ''],
@@ -192,6 +196,7 @@
       ['Suggested library root', after?.record?.suggested_root ? html`<code>${after.record.suggested_root}</code> <span class="muted">Move the title separately to use this folder.</span>` : ''],
       ['Placed', h.placed ? html`<code>${h.placed.path || ''}</code>` : ''],
       ['Kept in', h.kept?.folder ? html`<code>${h.kept.folder}</code>` : ''],
+      ['Replaced original', originalKept(h)],
     ])}`;
   }
   function controllerBlock(c) {
@@ -330,7 +335,7 @@
     entries.forEach((f, i) => { f.key = String(i); });
     /* Why the service would not take the file now, although the flow fits it; '' when it would. A flow of Singularr's
        says why itself (an open run of the file, Apply, a queue root, write access). */
-    const REFUSAL = { already_staged: 'Already queued', outside_roots: 'Outside service folders', no_mode: 'No queue for this flow', not_found: 'File not found' };
+    const REFUSAL = { already_staged: 'Already queued', outside_roots: 'Outside service folders', no_mode: 'No queue for this flow', not_found: 'File not found', placement_worker: 'Needs the placement worker' };
     /* A queue that no library of the worker watches is a dead end: the service would stage the file and nothing
        would ever pick it up. Known only when a worker's libraries are read. */
     const watched = (s.services || []).some(x => x.role === 'worker' && (x.libraries || []).length);

@@ -368,6 +368,45 @@ mod tests {
         );
     }
 
+    /// The first line of what the migration and the script both take from every login of the
+    /// database (PUBLIC) and give the owner.
+    const POWERS: &str = "-- What PostgreSQL gives every login of a database (PUBLIC)";
+
+    /// The block that starts with [`POWERS`] and ends with its `END $$;`.
+    fn powers_block(text: &str) -> Option<&str> {
+        let start = text.find(POWERS)?;
+        let end = text[start..].find("END $$;")? + start + "END $$;".len();
+        Some(&text[start..end])
+    }
+
+    /// Migration 0062 and the role script take the same powers from PUBLIC and give them to the
+    /// owner: the same block, word for word.
+    #[test]
+    fn the_migration_and_the_role_script_take_the_same_powers() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+        let migration = std::fs::read_dir(folder)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().starts_with("0062_"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .expect("migration 0062");
+        let in_migration = powers_block(&migration).expect("the powers in migration 0062");
+        let in_script = powers_block(SCRIPT).expect("the powers in deploy/requests-role.sql");
+        assert_eq!(in_migration, in_script);
+        for power in [
+            "pg_(try_)?advisory_",
+            "lo_create",
+            "lo_from_bytea",
+            "TEMPORARY",
+        ] {
+            assert!(in_script.contains(power), "{power}");
+        }
+        assert!(
+            !in_script.contains("lo_import"),
+            "no file of the server is given to anyone"
+        );
+    }
+
     #[test]
     fn the_script_names_its_role_and_runs_for_another() {
         let own = script_role();

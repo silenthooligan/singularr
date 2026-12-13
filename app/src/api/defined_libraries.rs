@@ -30,7 +30,49 @@ pub(super) struct LibraryCreationOptions {
     show: LibraryManagementOptions,
     #[serde(rename = "plexSources")]
     plex_sources: Vec<defined::PlexSourceOption>,
+    /// The download clients a grab goes to, each with the categories it lists.
+    #[serde(rename = "downloadClients")]
+    download_clients: Vec<ClientCategories>,
 }
+
+/// A download client that adds releases, and the categories it files them under.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClientCategories {
+    id: String,
+    name: String,
+    /// `torrent` or `usenet`.
+    protocol: String,
+    /// Null when the client did not answer in time or lists none.
+    categories: Option<Vec<String>>,
+}
+
+/// Each download client that adds releases, with the categories it lists now.
+async fn client_categories(s: &AppState) -> Vec<ClientCategories> {
+    let reads = s
+        .engines
+        .download_clients
+        .iter()
+        .filter(|c| c.adds())
+        .map(|c| async move {
+            let listed = tokio::time::timeout(Duration::from_secs(3), c.categories()).await;
+            ClientCategories {
+                id: c.id().to_string(),
+                name: s
+                    .config
+                    .integration(c.id())
+                    .map_or(c.id(), |i| i.name.as_str())
+                    .to_string(),
+                protocol: c.protocol().as_str().to_string(),
+                categories: match listed {
+                    Ok(Ok(categories)) => categories,
+                    _ => None,
+                },
+            }
+        });
+    futures::future::join_all(reads).await
+}
+
 #[utoipa::path(get,path="/api/v1/libraries/options",tag="catalog",responses((status=200,body=LibraryCreationOptions)))]
 pub(super) async fn library_editor_options(
     State(s): State<AppState>,
@@ -39,6 +81,7 @@ pub(super) async fn library_editor_options(
         movie: library_configuration::options(&s, "movie"),
         show: library_configuration::options(&s, "show"),
         plex_sources: defined::source_options(&s.pool).await?,
+        download_clients: client_categories(&s).await,
     }))
 }
 
@@ -131,6 +174,50 @@ pub(super) async fn library_folders(
     Ok(Json(answer))
 }
 
+/// A download category as the owner typed it: trimmed, empty for none. 64 characters at most,
+/// printable, no comma, no backslash, no slash at either end.
+fn category_of(text: Option<String>) -> AppResult<Option<String>> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let c = text.trim();
+    if c.is_empty() {
+        return Ok(None);
+    }
+    if c.chars().count() > 64
+        || c.chars()
+            .any(|ch| ch.is_control() || ch == ',' || ch == '\\')
+        || c.starts_with('/')
+        || c.ends_with('/')
+    {
+        return Err(AppError::bad_request(
+            "Use a download category of up to 64 characters without commas or backslashes.",
+        ));
+    }
+    Ok(Some(c.to_owned()))
+}
+
+/// A new download category, checked against the categories each download client that adds
+/// releases lists. A client that does not answer in time, or lists none, is not asked to agree.
+async fn check_category(s: &AppState, category: &str) -> AppResult<()> {
+    for client in s.engines.download_clients.iter().filter(|c| c.adds()) {
+        let listed = tokio::time::timeout(Duration::from_secs(4), client.categories()).await;
+        if let Ok(Ok(Some(categories))) = listed
+            && !categories.iter().any(|c| c == category)
+        {
+            let name = s
+                .config
+                .integration(client.id())
+                .map_or(client.id(), |i| i.name.as_str())
+                .to_string();
+            return Err(AppError::bad_request(format!(
+                "{name} has no category {category}."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
     let name = d.choices.display_name.as_deref().unwrap_or_default().trim();
     if name.is_empty() || name.chars().count() > 160 || name.chars().any(char::is_control) {
@@ -139,6 +226,7 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
         ));
     }
     d.choices.display_name = Some(name.to_owned());
+    d.download_category = category_of(d.download_category.take())?;
     if !matches!(d.kind.as_str(), "movie" | "show") || d.choices.mode == Mode::Discovery {
         return Err(AppError::bad_request(
             "Choose a movie or show library and its management mode.",
@@ -206,6 +294,10 @@ pub(super) async fn create_library(
     let actor = caller.actor();
     let key = super::acts::key_of(&headers, &actor, "")?;
     normalize(&mut d)?;
+    // Read before the journal is held: a client may take seconds to list its categories.
+    if let Some(category) = &d.download_category {
+        check_category(&s, category).await?;
+    }
     let mut tx = s.journal.begin(&s.pool).await?;
     if d.plex_source.is_some() {
         crate::catalog::store::lock_inventory(tx.conn()).await?;
@@ -280,7 +372,23 @@ pub(super) async fn update_defined_library(
     ApiPath(id): ApiPath<String>,
     ApiJson(mut u): ApiJson<UpdateLibraryDefinition>,
 ) -> AppResult<Response> {
+    // Omitted, the download category is kept for older clients. Empty, it is cleared.
+    let keep_category = u.definition.download_category.is_none();
     normalize(&mut u.definition)?;
+    // A new category is checked before the journal is held.
+    if let Some(category) = u.definition.download_category.clone() {
+        let before = {
+            let mut conn = s.pool.acquire().await?;
+            defined::read(&mut conn, &id).await?
+        };
+        if before
+            .as_ref()
+            .and_then(|b| b.definition.download_category.as_deref())
+            != Some(category.as_str())
+        {
+            check_category(&s, &category).await?;
+        }
+    }
     let mut tx = s.journal.begin(&s.pool).await?;
     let current = defined::read(tx.conn(), &id)
         .await?
@@ -304,6 +412,11 @@ pub(super) async fn update_defined_library(
         u.definition
             .plex_source
             .clone_from(&current.definition.plex_source);
+    }
+    if keep_category {
+        u.definition
+            .download_category
+            .clone_from(&current.definition.download_category);
     }
     if current.definition.plex_source != u.definition.plex_source {
         crate::catalog::store::lock_inventory(tx.conn()).await?;

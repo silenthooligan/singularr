@@ -68,6 +68,8 @@ pub struct EngineSet {
     /// The play history plays are imported from (Tautulli), when it is configured.
     pub play_history: Option<Arc<dyn PlayHistory>>,
     pub feeds: super::feeds::Sources,
+    /// The key the links of releases are sealed with.
+    pub sealer: super::feeds::Sealer,
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
@@ -404,6 +406,7 @@ impl EngineSet {
         set.media_servers = media_servers;
         set.play_history = play_history;
         set.indexers = indexers;
+        set.sealer = super::feeds::Sealer::of(config);
         // The book shares the switches of the allowlist the adapters call through, so what it
         // says is what `core::outbound` enforces.
         set.access = super::access::access_book(config, out.allowlist());
@@ -426,6 +429,7 @@ impl EngineSet {
             play_history: None,
             indexers: Vec::new(),
             feeds: Default::default(),
+            sealer: Default::default(),
             slots,
             access: AccessBook::default(),
             searches: Searches::default(),
@@ -946,6 +950,21 @@ mod tests {
                 assert!(rule.never.iter().any(|p| p == "/api/v3/movie/editor"));
                 assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/{id}"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
+            } else if rule.label == "qbittorrent" {
+                // qBittorrent adds a release and deletes its grab's mark, read-only until the
+                // owner allows it.
+                assert_eq!(
+                    rule.acts
+                        .iter()
+                        .map(|c| (c.action, c.method, c.path.as_str()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        ("grab", Method::Post, "/api/v2/torrents/add"),
+                        ("grab", Method::Post, "/api/v2/torrents/deleteTags")
+                    ],
+                    "{origin}"
+                );
+                assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");
             }
@@ -955,7 +974,7 @@ mod tests {
             if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
             } else if rule.label == "qbittorrent" {
-                assert_eq!(rule.gets.len(), 3, "{origin}");
+                assert_eq!(rule.gets.len(), 4, "{origin}");
             } else if rule.label == guides::LABEL {
                 assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
@@ -1655,7 +1674,8 @@ mod tests {
     }
 
     /// Every download client is an engine of its own: a torrent client and a usenet client side
-    /// by side, each listed with the reads its adapter declares and no act, each read on its own.
+    /// by side, each listed with the reads its adapter declares, each read on its own. qBittorrent
+    /// and SABnzbd declare one act, `grab`, read-only by default; the others none.
     #[test]
     fn download_clients_of_every_type_are_engines_with_reads_alone() {
         let e = BTreeMap::from([
@@ -1687,11 +1707,19 @@ mod tests {
         ] {
             let r = rule(origin);
             assert_eq!(r.label, label);
-            assert!(r.read_only && r.acts.is_empty(), "{label} takes no act");
-            assert!(
-                allow.switch(label).is_none(),
-                "{label} has nothing to switch"
-            );
+            assert!(r.read_only, "{label}");
+            if matches!(label, "qbittorrent" | "sabnzbd") {
+                let mut acts: Vec<&str> = r.acts.iter().map(|a| a.action).collect();
+                acts.dedup();
+                assert_eq!(acts, ["grab"], "{label}");
+                assert!(allow.switch(label).is_some(), "{label} has its switch");
+            } else {
+                assert!(r.acts.is_empty(), "{label} takes no act");
+                assert!(
+                    allow.switch(label).is_none(),
+                    "{label} has nothing to switch"
+                );
+            }
         }
         // The qBittorrent adapter signs in, reads torrents, and reads its default storage.
         let q = rule("http://10.0.0.62:8080");
@@ -1707,6 +1735,7 @@ mod tests {
             q.gets.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
             vec![
                 "/api/v2/torrents/info",
+                "/api/v2/torrents/categories",
                 "/api/v2/app/defaultSavePath",
                 "/api/v2/sync/maindata"
             ]
@@ -1731,10 +1760,19 @@ mod tests {
             ]
         );
         assert_eq!(set.slot("sabnzbd").unwrap().kind, "sabnzbd");
-        // `act` changes nothing for a type without an action: it is read.
+        // `act` in the environment lets SABnzbd's grab through; NZBGet, without an action, stays
+        // read whatever is set.
         let sab = set.access.of("sabnzbd");
-        assert_eq!((sab.access, sab.source), (Access::Read, "default"));
-        assert!(set.access.acting().is_empty());
+        assert_eq!(
+            (sab.access, sab.source, sab.acting.clone()),
+            (Access::Act, "environment", vec!["grab"])
+        );
+        assert_eq!(
+            set.access.acting(),
+            vec![("sabnzbd".to_string(), "SABnzbd".to_string())]
+        );
+        let nzbget = set.access.of("nzbget");
+        assert_eq!((nzbget.access, nzbget.source), (Access::Read, "default"));
         let view = integration_view(
             config.integration("nzbget").unwrap(),
             None,

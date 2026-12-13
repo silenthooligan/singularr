@@ -1,5 +1,5 @@
 //! Durable account allowances and a replayable inbox of provider evidence.
-use super::native::{self, Results, SourceResult, Target};
+use super::native::{self, Judge, Results, SourceResult};
 use crate::core::{
     config::Config,
     error::{AppError, AppResult},
@@ -9,11 +9,7 @@ use crate::engines::feeds;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use singularr_core::{
-    edition::EditionList,
-    policy::{Lane, Policy},
-    release,
-};
+use singularr_core::release;
 use singularr_sdk::{
     error::OutboundError,
     http::{OutResponse, QueryEndpoint},
@@ -217,6 +213,19 @@ async fn record(
     Ok(())
 }
 
+/// The links of a feed's offers, sealed beside its observations: a grab of one finds its link.
+async fn keep_links(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &singularr_platform::credentials::CredentialKey,
+    id: &str,
+    name: &str,
+    offers: &[IndexerOffer],
+) -> AppResult<()> {
+    let source = format!("feed-{id}");
+    super::grabs::store::keep_links(tx, key, &source, 1, name, offers).await?;
+    Ok(())
+}
+
 pub async fn changes(pool: &PgPool, after: i64) -> AppResult<Value> {
     if after < 0 {
         return Err(AppError::bad_request(
@@ -232,14 +241,10 @@ pub async fn changes(pool: &PgPool, after: i64) -> AppResult<Value> {
     )
 }
 
-pub async fn scored(
-    pool: &PgPool,
-    target: &Target,
-    policy: &Policy,
-    lane: &Lane,
-    editions: &EditionList,
-) -> AppResult<Results> {
+/// The collected releases of a title, each judged as a live offer would be.
+pub async fn scored(pool: &PgPool, judge: &Judge<'_>) -> AppResult<Results> {
     use futures::TryStreamExt;
+    let target = judge.wanted;
     let mut rows=sqlx::query("SELECT n.id::text,n.name,n.preferences,o.evidence FROM release_observations o JOIN native_indexers n ON n.id=o.source_id WHERE n.enabled AND coalesce((n.preferences->>CASE WHEN $5 THEN 'episodes' ELSE 'movies' END)::boolean,true) AND (title_key=$1 OR tmdb=$2 OR tvdb=$3 OR imdb=$4) ORDER BY n.id,item_key").bind(native::words(&target.title)).bind(target.tmdb).bind(target.tvdb).bind(target.imdb).bind(target.episode.is_some()).fetch(pool);
     let mut results = Results::default();
     while let Some(row) = rows.try_next().await? {
@@ -265,14 +270,9 @@ pub async fn scored(
             .last_mut()
             .expect("source just inserted")
             .returned += 1;
-        results.offers.push(native::score_offer(
-            offer,
-            (&name, &id, 1, &prefs.0),
-            target,
-            policy,
-            lane,
-            editions,
-        ));
+        results
+            .offers
+            .push(native::score_offer(offer, (&name, &id, 1, &prefs.0), judge));
         if results.offers.len() >= 512 {
             native::rank(&mut results, 250);
         }
@@ -296,7 +296,9 @@ impl Handler for Collector {
     }
 }
 impl Collector {
-    async fn collect(&self) -> AppResult<usize> {
+    /// One round of the collection job: a page of each feed that is due, then the old
+    /// observations, changes and links go. How many pages were collected.
+    pub async fn collect(&self) -> AppResult<usize> {
         let due:Vec<String>=sqlx::query_scalar("SELECT n.id::text FROM release_collectors c JOIN native_indexers n ON n.id=c.source_id WHERE n.enabled AND c.mode<>'off' AND c.next_at<=now() ORDER BY next_at LIMIT 12").fetch_all(&self.pool).await?;
         let mut done = 0;
         for id in due {
@@ -313,6 +315,7 @@ impl Collector {
         sqlx::query("DELETE FROM release_observations WHERE last_seen<now()-interval '30 days'")
             .execute(&self.pool)
             .await?;
+        super::grabs::store::forget_old_links(&self.pool).await?;
         Ok(done)
     }
     async fn page(&self, id: &str) -> AppResult<bool> {
@@ -321,6 +324,8 @@ impl Collector {
         let Some(row) = row else { return Ok(false) };
         let offset: i32 = row.get("page_offset");
         let saved = feeds::one(&self.pool, id).await?;
+        let source_name = saved.view().name;
+        let links = feeds::Sealer::of(&self.config).key(true);
         let source = self.sources.get(&self.pool, &self.config, &saved)?;
         let mode: String = row.get("mode");
         let rss_due: chrono::DateTime<chrono::Utc> = row.get("rss_due");
@@ -370,6 +375,9 @@ impl Collector {
                 for offer in &page.offers {
                     record(&mut tx, id, offer).await?;
                 }
+                if let Some(key) = &links {
+                    keep_links(&mut tx, key, id, &source_name, &page.offers).await?;
+                }
             }
             sqlx::query("UPDATE release_collectors SET push_epoch=$2,push_cursor=$3,coverage=$4,rss_due=CASE WHEN $5 AND (last_snapshot IS NULL OR last_snapshot < now()-make_interval(mins=>interval_minutes)) THEN now() ELSE rss_due END,last_ok=now(),next_at=now()+interval '60 seconds',scan_started=NULL,gap_at=CASE WHEN $5 THEN coalesce(gap_at,now()) ELSE gap_at END WHERE source_id::text=$1").bind(id).bind(delivery.epoch).bind(if reset{0}else{delivery.cursor}).bind(delivery.state).bind(reset||delivery.gap).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -391,6 +399,9 @@ impl Collector {
         let gap = old.is_some() && !overlap && !recover || page.omitted > 0 || page.malformed > 0;
         for offer in &page.offers {
             record(&mut tx, id, offer).await?
+        }
+        if let Some(key) = &links {
+            keep_links(&mut tx, key, id, &source_name, &page.offers).await?;
         }
         let status = if gap {
             "Coverage gap"
@@ -437,6 +448,10 @@ pub struct Remember {
     pub pool: PgPool,
     pub id: String,
     pub revision: i64,
+    /// The source's name, as its offers show it.
+    pub name: String,
+    /// The key the offers' links are sealed with.
+    pub sealer: feeds::Sealer,
     pub inner: Arc<dyn singularr_sdk::indexers::IndexerSource>,
 }
 #[async_trait]
@@ -496,6 +511,9 @@ impl Remember {
             .await?;
         for offer in offers {
             record(&mut tx, &self.id, offer).await?
+        }
+        if let Some(key) = self.sealer.key(true) {
+            keep_links(&mut tx, &key, &self.id, &self.name, offers).await?;
         }
         tx.commit().await?;
         Ok(())

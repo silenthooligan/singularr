@@ -540,6 +540,10 @@ static TLS: LazyLock<Result<Arc<rustls::ClientConfig>, String>> = LazyLock::new(
         // A certificate of the system's that cannot be read is left out.
         let _ = roots.add(cert);
     }
+    // rustls 0.23.48 deprecates the ring provider because it has no post-quantum key exchange.
+    // SMTP keeps ring, as the database connection does, until one provider is chosen for the
+    // whole program (aws-lc-rs is already linked through the HTTP client).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

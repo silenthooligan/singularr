@@ -1,9 +1,11 @@
 //! Downloads hygiene: who owns each download, which are stuck, which are orphans.
 //!
 //! A download's owner is the arr whose queue or grab history has its download id: a torrent's
-//! hash, a usenet client's job id. Each download client is read on its own. Its pass touches
-//! its own rows, and the rows set aside under a download id it lists for the first time. Stage
-//! 1 only reports. Nothing is removed or changed in a download client.
+//! hash, a usenet client's job id. A download a native grab names has no manager: it is no
+//! orphan, its title is the grab's, and it is stored under the grab's release name (a usenet job
+//! whose NZB was not fetched is named after its link by its client). Each download client is read
+//! on its own. Its pass touches its own rows, and the rows set aside under a download id it lists
+//! for the first time. Nothing is removed or changed in a download client.
 
 use super::model::Download;
 use super::store;
@@ -26,6 +28,28 @@ pub struct Claims {
     /// Every configured arr has a queue read and a loaded grab history. Until then a download
     /// nobody claims cannot be called an orphan.
     pub complete: bool,
+    /// The downloads of this client a native grab names, by id.
+    pub grabbed: HashMap<String, GrabClaim>,
+    /// A grab of this client is not named yet: no download of it can be called an orphan.
+    pub unnamed_grab: bool,
+}
+
+/// What a native grab says of the download it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrabClaim {
+    /// The catalog's title the grab was for.
+    pub title_id: Option<i64>,
+    /// The release's name, as the search showed it: the download's name from now on.
+    pub release: String,
+}
+
+impl GrabClaim {
+    /// The claims of a client's downloads, as `grabs::store::claimed` reads them.
+    pub fn of(rows: Vec<(String, Option<i64>, String)>) -> HashMap<String, GrabClaim> {
+        rows.into_iter()
+            .map(|(id, title_id, release)| (id, GrabClaim { title_id, release }))
+            .collect()
+    }
 }
 
 /// What the claims say about one download.
@@ -105,6 +129,13 @@ pub fn judge(hash: &str, claims: &Claims, stored_owner: Option<(&str, &str)>) ->
             ..Judged::default()
         };
     }
+    // Singularr grabbed it itself: it belongs to the grab's title, no manager's.
+    if claims.grabbed.contains_key(hash) {
+        return Judged {
+            orphan: Some(false),
+            ..Judged::default()
+        };
+    }
     if let Some((owner, source)) = stored_owner {
         return Judged {
             owner: Some(owner.to_string()),
@@ -117,11 +148,10 @@ pub fn judge(hash: &str, claims: &Claims, stored_owner: Option<(&str, &str)>) ->
             ..Judged::default()
         };
     }
+    let settled = claims.complete && !claims.unnamed_grab;
     Judged {
-        orphan: claims.complete.then_some(true),
-        orphan_reason: claims
-            .complete
-            .then(|| "Not in any manager's queue or grab history".to_string()),
+        orphan: settled.then_some(true),
+        orphan_reason: settled.then(|| "Not in any manager's queue or grab history".to_string()),
         ..Judged::default()
     }
 }
@@ -366,15 +396,26 @@ pub async fn reconcile(
             (Some(owner), Some(engine_title_id)) => {
                 catalog_store::title_id_of(pool, owner, engine_title_id).await?
             }
-            // No queue item names the title any more: keep what was found earlier.
-            _ => before.and_then(|b| b.title_id),
+            // A native grab names its title. Else no queue item names the title any more: keep
+            // what was found earlier.
+            _ => claims
+                .grabbed
+                .get(&t.download_id)
+                .and_then(|g| g.title_id)
+                .or_else(|| before.and_then(|b| b.title_id)),
         };
+        // A download a native grab names goes by the grab's release name: its client may name
+        // it after the link its file came from.
+        let name = claims
+            .grabbed
+            .get(&t.download_id)
+            .map_or_else(|| t.name.clone(), |g| g.release.clone());
         let row = Download {
             hash: t.download_id.clone(),
             client: client.to_string(),
             protocol: t.protocol.as_str().to_string(),
             item_id: Some(t.id.clone()),
-            name: t.name.clone(),
+            name,
             category: t.category.clone(),
             state: t.state.clone(),
             status: Some(t.status.as_str().to_string()),
@@ -514,6 +555,7 @@ mod tests {
                 ("sonarr".to_string(), HashSet::from([B.to_string()])),
             ]),
             complete,
+            ..Claims::default()
         }
     }
 
@@ -564,6 +606,26 @@ mod tests {
             (kept.owner.as_deref(), kept.orphan),
             (Some("radarr-4k"), Some(false))
         );
+    }
+
+    /// A download a native grab names is no orphan and has no manager. While a grab of the
+    /// client is not named yet, a download nobody claims is not called an orphan.
+    #[test]
+    fn a_grabbed_download_is_no_orphan_and_an_unnamed_grab_holds_the_judgment() {
+        let mut c = claims(true);
+        c.grabbed.insert(
+            D.to_string(),
+            GrabClaim {
+                title_id: Some(42),
+                release: "A.Film.1999.1080p".to_string(),
+            },
+        );
+        let j = judge(D, &c, None);
+        assert_eq!((j.owner, j.orphan), (None, Some(false)));
+        let mut waiting = claims(true);
+        waiting.unnamed_grab = true;
+        let j = judge(D, &waiting, None);
+        assert_eq!((j.owner, j.orphan), (None, None));
     }
 
     #[test]

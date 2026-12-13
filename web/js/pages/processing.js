@@ -126,7 +126,9 @@
         const key = { hand: 'hand', rule: 'rule', batch: 'batch' };
         host.innerHTML = String(html`<section class="pr-card"><header><b>Queue</b><small>${MQ.join([`${q.inAll} in the worker at most`, q.settings.paused ? 'Paused' : ''], ' · ')}</small>
           <button type="button" class="mq-btn mq-btn--sm" data-pause-all="${q.settings.paused ? '0' : '1'}">${q.settings.paused ? 'Resume' : 'Pause'}</button></header>
-          ${MQ.kv(q.classes.map(c => [CLASS_WORDS[c.class] || c.class, html`${MQ.join([`${c.inTdarr} of ${c.limit} in the worker`, c.queued.length ? `${c.queued.length} queued` : '', c.paused ? 'Paused' : ''], ' · ')} <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-pause="${key[c.class]}" data-to="${c.paused ? '0' : '1'}">${c.paused ? 'Resume' : 'Pause'}</button>`]))}</section>`);
+          ${MQ.kv([...q.classes.map(c => [CLASS_WORDS[c.class] || c.class, html`${MQ.join([`${c.inTdarr} of ${c.limit} in the worker`, c.queued.length ? `${c.queued.length} queued` : '', c.paused ? 'Paused' : ''], ' · ')} <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-pause="${key[c.class]}" data-to="${c.paused ? '0' : '1'}">${c.paused ? 'Resume' : 'Pause'}</button>`]),
+            ...(q.retained?.files ? [['Replaced originals', MQ.join([`${fmt.num(q.retained.files)} ${q.retained.files === 1 ? 'file' : 'files'}`, fmt.size(q.retained.bytes), q.retained.keep ? `Kept ${P().span(q.retained.keep)}` : 'Kept until a time is set'], ' · ')]] : []),
+            ...(q.kept?.runs ? [['Kept outputs', MQ.join([`${fmt.num(q.kept.runs)} ${q.kept.runs === 1 ? 'run' : 'runs'}`, fmt.size(q.kept.bytes)], ' · ')]] : [])])}</section>`);
         if (host.dataset.bound) return;
         host.dataset.bound = '1';
         host.addEventListener('click', async e => {

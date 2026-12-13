@@ -1033,6 +1033,24 @@
   .mq-native-sources { margin-block: 8px 14px; font-size: var(--fs-sm); }
   .mq-native-sources summary { cursor: pointer; }
   .mq-native-sources ul { padding-inline-start: 20px; }
+  /* The automatic choice above a Native search's releases, and each release's verdict. */
+  .mq-native-decision { margin-block: 8px 14px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); }
+  .mq-native-decision[data-action="take"] { box-shadow: inset 3px 0 var(--ok); }
+  .mq-native-decision[data-action="hold"] { box-shadow: inset 3px 0 var(--warn); }
+  .mq-native-decision code, .mq-native-current code { white-space: normal; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+  .mq-native-current { display: block; }
+  .mq-native-current + .mq-native-current { margin-block-start: 4px; }
+  .mq-native-current small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-native-reasons { padding-inline-start: 20px; }
+  .mq-release-drawer tr[data-choice="take"] td:first-child { box-shadow: inset 3px 0 var(--ok); }
+  .mq-native-verdict { display: grid; justify-items: start; gap: 2px; }
+  .mq-native-verdict small { color: var(--text-2); font-size: var(--fs-sm); }
+  /* On a phone a row is a card with its own padding: the mark runs along the card's edge. */
+  @media (max-width: 720px) {
+    .mq-release-drawer tr[data-choice="take"] { box-shadow: inset 3px 0 var(--ok); }
+    .mq-release-drawer tr[data-choice="take"] td:first-child { box-shadow: none; }
+    .mq-native-verdict { justify-items: end; }
+  }
   .mq-copy-total, .mq-copy-context { color: var(--text-2); font-size: var(--fs-sm); }
   .mq-copy-table { container-type: inline-size; }
   .mq-copy-table .mq-table { table-layout: fixed; font-size: var(--fs-sm); line-height: 1.3; }
@@ -1290,7 +1308,7 @@
   .mq-trace { inline-size: 100%; font-size: var(--fs-md); }
   .mq-trace td { padding: 6px 0; border-block-start: 1px solid var(--line); vertical-align: top; }
   .mq-trace tr:first-child td { border-block-start: 0; }
-  .mq-trace td:first-child { inline-size: 64px; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  .mq-trace td:first-child { inline-size: 64px; padding-inline-end: 12px; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
   .mq-trace td[data-sign="+"] { color: var(--ok); } .mq-trace td[data-sign="-"] { color: var(--bad); } .mq-trace td[data-sign="0"] { color: var(--text-3); }
   .mq-trace small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
   .mq-trace tfoot td { border-block-start: 1px solid var(--line-2); font-weight: 600; padding-block-start: 8px; }
@@ -1395,6 +1413,7 @@
     .mq-release-drawer tr[data-pinned] td { position: sticky; inset-block-start: 36px; z-index: 8; background: var(--raised); }
     .mq-release-drawer [data-sortbox], .mq-release-name .mq-release-mobile { display: none; }
     .mq-release-drawer .mq-table { min-inline-size: 104rem; }
+    .mq-release-drawer [data-native-offers] .mq-table { min-inline-size: 0; }
     .mq-release-drawer td[data-k="name"] { min-inline-size: 18rem; }
     .mq-release-drawer td[data-k="rejections"] { min-inline-size: 12rem; }
     .mq-release-drawer td[data-k="grab"] { position: sticky; inset-inline-end: 0; background: var(--panel); }

@@ -1,15 +1,19 @@
 //! Read-only candidate discovery. Library configuration and title identity are resolved by the caller.
+//!
+//! Every offer, from a live source or from the collected releases, becomes one candidate through
+//! [`score_offer`] (`singularr_core::decision::assess`): its identity first, then the library's
+//! quality profile and the current file. [`rank`] settles the title of a release name across the
+//! sources that offer it and orders the candidates. [`decide`] reads the same candidates for the
+//! automatic choice, so the interactive list and the automatic search agree.
 
 use futures::future::join_all;
 use serde::Serialize;
-use singularr_core::{
-    edition::EditionList,
-    policy::{Lane, Policy, evaluate},
-    release::{self, EpisodeCoverage, MediaKind},
+use singularr_core::decision::{
+    self, Candidate, Choice, Holding, Kind, MatchedBy, Profile, Wanted,
 };
 use singularr_sdk::{
     error::OutboundError,
-    indexers::{IndexerOffer, IndexerQuery, IndexerSource},
+    indexers::{IndexerOffer, IndexerPreferences, IndexerQuery, IndexerSource},
     kinds::EngineError,
 };
 use std::{sync::Arc, time::Duration};
@@ -20,33 +24,27 @@ const PER_SOURCE: usize = 50;
 const OVERALL: usize = 60;
 const SOURCE_LIMIT: usize = 24;
 
-pub struct Target {
-    pub title: String,
-    pub tmdb: i64,
-    pub tvdb: Option<i64>,
-    pub imdb: Option<i64>,
-    pub year: Option<i32>,
-    pub namesake_years: Vec<Option<i32>>,
-    pub episode: Option<(i32, i32)>,
-    pub language: Option<String>,
-    pub edition: Option<String>,
-}
+/// What a search is for: the title, its year and IDs, the episode, the edition asked for.
+pub type Target = Wanted;
 
-#[derive(Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Offer {
-    pub name: String,
+/// What every offer of one search is judged with: the title, the policy and its hash, the
+/// library's quality profile, the edition list and what the library holds.
+pub use singularr_core::decision::Judge;
+
+/// One offer as found: the source that gave it and its candidate.
+pub struct Found {
+    /// The source's name.
     pub source: String,
-    pub priority: u8,
     pub connector: String,
     pub indexer: i64,
-    pub size: Option<u64>,
-    pub quality: Option<String>,
-    pub edition: Option<String>,
-    pub identity: String,
-    pub score: Option<i32>,
-    pub profile_result: Option<String>,
+    /// The release's identifier at its source: with `connector` and `indexer`, what a grab
+    /// names (`POST /api/v1/titles/{id}/native-grab`).
+    pub release: String,
+    /// `torrent` or `usenet`: how the release travels, when its link is kept.
+    pub protocol: Option<String>,
+    pub candidate: Candidate,
 }
+
 #[derive(Serialize, ToSchema)]
 pub struct SourceResult {
     pub connector: String,
@@ -56,106 +54,149 @@ pub struct SourceResult {
     pub returned: usize,
     pub omitted: usize,
 }
-#[derive(Default, Serialize, ToSchema)]
+
+/// What one search found: the sources' answers and the candidates, best first.
+#[derive(Default)]
 pub struct Results {
+    pub sources: Vec<SourceResult>,
+    pub offers: Vec<Found>,
+}
+
+/// Why an offer is or is not taken, in a few words.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasonView {
+    /// `identity` (the title, the episode, the cut), `profile`, `source` or `current` (the
+    /// current file).
+    pub kind: String,
+    pub code: String,
+    pub label: String,
+    /// The rule an unknown fact leaves undecided, or the comparison with the current file.
+    pub detail: Option<String>,
+}
+
+/// One part of an offer's score.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PartView {
+    /// The rule of the quality profile: `Picture: Dolby Vision`.
+    pub label: String,
+    pub points: i32,
+    /// Why the rule exists.
+    pub why: String,
+    /// What in the release made it match.
+    pub evidence: String,
+    /// False: the points are not in the score, the rule read a fact nobody stated.
+    pub counted: bool,
+    /// The facts it read that nobody stated: `Video codec`.
+    pub unknown: Vec<String>,
+}
+
+/// One offer with its verdict.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Offer {
+    pub name: String,
+    pub source: String,
+    pub priority: u8,
+    pub connector: String,
+    pub indexer: i64,
+    pub size: Option<u64>,
+    pub seeders: Option<u32>,
+    pub quality: Option<String>,
+    /// The cut the name names; `None` when it names none.
+    pub edition: Option<String>,
+    /// The words of the name that named the cut.
+    pub edition_evidence: Option<String>,
+    /// The match, or the first reason against it: `Matched by provider ID`, `Other episode`.
+    pub identity: String,
+    /// `id`: a provider ID agrees; `name`: the parsed name, year and episode agree.
+    pub matched_by: String,
+    /// The season and episodes the name gives.
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    /// The name is a season pack.
+    pub full_season: bool,
+    /// The score in the library's quality profile; `None` for another title, episode or cut.
+    pub score: Option<i32>,
+    /// Taken by the profile, from a matched identity, over the current file.
+    pub accepted: bool,
+    /// Every reason it is not taken.
+    pub reasons: Vec<ReasonView>,
+    /// The score's parts.
+    pub parts: Vec<PartView>,
+    /// What taking it would do to the current file: `No file held`, `Better quality`.
+    pub outcome: Option<ReasonView>,
+    /// The release's identifier at its source: with `connector` and `indexer`, what a grab
+    /// names (`POST /api/v1/titles/{id}/native-grab`).
+    pub release: String,
+    /// `torrent` or `usenet`: how the release travels, when its link is kept.
+    pub protocol: Option<String>,
+}
+
+/// The sources' answers and the offers with their verdicts, best first.
+#[derive(Serialize, ToSchema)]
+pub struct ResultsView {
     pub sources: Vec<SourceResult>,
     pub offers: Vec<Offer>,
 }
 
-pub(super) fn words(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+/// An offer's verdict, as the answer's interface shows it: `Accepted`; `Unconfirmed` when only
+/// its identity stands in its way (it is scored and every reason is about the identity), which
+/// a person may settle; else `Refused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    Unconfirmed,
+    Refused,
 }
 
-impl Target {
-    fn query(&self) -> String {
-        if let Some((s, e)) = self.episode {
-            format!("{} S{s:02}E{e:02}", self.title)
-        } else if let Some(y) = self.year {
-            format!("{} {y}", self.title)
+impl Verdict {
+    pub fn of(c: &Candidate) -> Verdict {
+        if c.accepted {
+            Verdict::Accepted
+        } else if c.score.is_some()
+            && !c.reasons.is_empty()
+            && c.reasons.iter().all(|r| r.kind == Kind::Identity)
+        {
+            Verdict::Unconfirmed
         } else {
-            self.title.clone()
+            Verdict::Refused
         }
     }
-    fn identity(
-        &self,
-        offer: &IndexerOffer,
-        parsed: &release::ParsedRelease,
-    ) -> (&'static str, bool) {
-        let ids = [
-            (Some(self.tmdb), offer.tmdb),
-            (self.imdb, offer.imdb),
-            (self.tvdb, offer.tvdb),
-        ];
-        let mut identified = false;
-        for (a, b) in ids {
-            if let (Some(wanted), Some(found)) = (a, b) {
-                if wanted != found {
-                    return ("Conflicting title ID", false);
-                }
-                identified = true;
-            }
+
+    /// As a grab's record keeps it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Accepted => "accepted",
+            Verdict::Unconfirmed => "unconfirmed",
+            Verdict::Refused => "refused",
         }
-        if !identified {
-            if parsed
-                .title
-                .as_deref()
-                .is_none_or(|p| words(p) != words(&self.title))
-            {
-                return ("Title unconfirmed", false);
-            }
-            if self
-                .year
-                .zip(parsed.year)
-                .is_some_and(|(a, b)| a != i32::from(b))
-            {
-                return ("Different release year", false);
-            }
-            if !self.namesake_years.is_empty() {
-                let year = parsed.year.map(i32::from);
-                if year.is_none()
-                    || year != self.year
-                    || self
-                        .namesake_years
-                        .iter()
-                        .any(|y| y.is_none() || *y == year)
-                {
-                    return ("Title shared by multiple catalog records", false);
-                }
-            }
-            if self.episode.is_none() && (self.year.is_none() || parsed.year.is_none()) {
-                return ("Release year unconfirmed", false);
-            }
-        }
-        if let Some((s, e)) = self.episode {
-            let numbers: Vec<i32> = parsed.episodes.iter().copied().map(i32::from).collect();
-            match EpisodeCoverage::compare(
-                s,
-                Some(e),
-                parsed.season.map(i32::from),
-                &numbers,
-                parsed.kind == MediaKind::SeasonPack,
-            ) {
-                EpisodeCoverage::Matches => (),
-                EpisodeCoverage::Different => return ("Other episode", false),
-                EpisodeCoverage::Unconfirmed => return ("Episode unconfirmed", false),
-                EpisodeCoverage::IncludesOtherEpisodes => {
-                    return ("Includes other episodes", false);
-                }
-            }
-        } else if matches!(parsed.kind, MediaKind::Episode | MediaKind::SeasonPack) {
-            return ("TV release", false);
-        }
-        if identified {
-            ("Matched by provider ID", true)
-        } else {
-            ("Matched by release name", true)
-        }
+    }
+}
+
+/// The automatic choice among the offers.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionView {
+    /// `take` or `hold`.
+    pub action: String,
+    pub reason: ReasonView,
+    /// The offer it takes, or the one that made it hold, by its place in `results.offers`.
+    pub offer: Option<usize>,
+}
+
+pub(super) fn words(s: &str) -> String {
+    decision::title_words(s)
+}
+
+fn query(w: &Wanted) -> String {
+    if let Some((s, e)) = w.episode {
+        format!("{} S{s:02}E{e:02}", w.title)
+    } else if let Some(y) = w.year {
+        format!("{} {y}", w.title)
+    } else {
+        w.title.clone()
     }
 }
 
@@ -173,6 +214,65 @@ fn failure(err: &EngineError) -> &'static str {
             "Timed out"
         }
         _ => "Unavailable",
+    }
+}
+
+pub fn reason_view(r: &decision::Reason) -> ReasonView {
+    ReasonView {
+        kind: match r.kind {
+            Kind::Identity => "identity",
+            Kind::Profile => "profile",
+            Kind::Source => "source",
+            Kind::Current => "current",
+        }
+        .into(),
+        code: r.code.clone(),
+        label: r.label.clone(),
+        detail: r.detail.clone(),
+    }
+}
+
+fn offer_view(f: &Found) -> Offer {
+    let c = &f.candidate;
+    let edition = &c.identity.edition;
+    Offer {
+        name: c.offer.name.clone(),
+        source: f.source.clone(),
+        priority: c.offer.priority,
+        connector: f.connector.clone(),
+        indexer: f.indexer,
+        size: c.offer.size,
+        seeders: c.offer.seeders,
+        quality: c.quality.clone(),
+        edition: edition.marked.then(|| edition.label.clone()),
+        edition_evidence: edition.evidence.clone(),
+        identity: c.identity.label.clone(),
+        matched_by: match c.identity.by {
+            MatchedBy::Id => "id",
+            MatchedBy::Name => "name",
+        }
+        .into(),
+        season: c.identity.season,
+        episodes: c.identity.episodes.clone(),
+        full_season: c.identity.pack,
+        score: c.score,
+        accepted: c.accepted,
+        reasons: c.reasons.iter().map(reason_view).collect(),
+        parts: c
+            .parts
+            .iter()
+            .map(|p| PartView {
+                label: p.label.clone(),
+                points: p.points,
+                why: p.why.clone(),
+                evidence: p.evidence.clone(),
+                counted: p.counted,
+                unknown: p.unknown.iter().map(|f| f.label().to_string()).collect(),
+            })
+            .collect(),
+        outcome: c.outcome.as_ref().map(reason_view),
+        release: f.release.clone(),
+        protocol: f.protocol.clone(),
     }
 }
 
@@ -194,15 +294,47 @@ impl Results {
             omitted: 0,
         });
     }
+
+    /// The candidates, as the decision reads them.
+    pub fn candidates(&self) -> Vec<Candidate> {
+        self.offers.iter().map(|f| f.candidate.clone()).collect()
+    }
+
+    /// What the answer shows.
+    pub fn view(self) -> ResultsView {
+        ResultsView {
+            offers: self.offers.iter().map(offer_view).collect(),
+            sources: self.sources,
+        }
+    }
 }
 
-pub async fn lookup(
-    sources: &[Arc<dyn IndexerSource>],
-    target: &Target,
-    policy: &Policy,
-    lane: &Lane,
-    editions: &EditionList,
-) -> Results {
+/// The automatic choice among the candidates of one search (`singularr_core::decision::choose`):
+/// the profile now with its policy's hash, what the library holds now, the library revision
+/// searched at and now.
+pub fn decide(
+    results: &Results,
+    profile: Option<Profile<'_>>,
+    holding: &Holding,
+    searched: i64,
+    current: i64,
+) -> DecisionView {
+    match decision::choose(&results.candidates(), profile, holding, searched, current) {
+        Choice::Take { index, reason } => DecisionView {
+            action: "take".into(),
+            reason: reason_view(&reason),
+            offer: Some(index),
+        },
+        Choice::Hold { reason, index } => DecisionView {
+            action: "hold".into(),
+            reason: reason_view(&reason),
+            offer: index,
+        },
+    }
+}
+
+pub async fn lookup(sources: &[Arc<dyn IndexerSource>], judge: &Judge<'_>) -> Results {
+    let target = judge.wanted;
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut inventories = Vec::new();
     for group in sources.chunks(4) {
@@ -276,11 +408,11 @@ pub async fn lookup(
             reads.push(async move {
                 let q = IndexerQuery {
                     indexer: *indexer,
-                    text: target.query(),
+                    text: query(target),
                     title: target.title.clone(),
                     year: target.year,
                     episode: target.episode,
-                    tmdb: target.tmdb,
+                    tmdb: target.tmdb.unwrap_or_default(),
                     tvdb: target.tvdb,
                     imdb: target.imdb,
                     movie: target.episode.is_none(),
@@ -337,10 +469,7 @@ pub async fn lookup(
             result.offers.push(score_offer(
                 offer,
                 (&name, source.id(), indexer, &prefs),
-                target,
-                policy,
-                lane,
-                editions,
+                judge,
             ));
         }
     }
@@ -348,20 +477,14 @@ pub async fn lookup(
     result
 }
 
+/// The candidates best first (`singularr_core::decision::prefer`), cut to `limit`: each offer
+/// left out counts as omitted on its source. The title of a release name is settled first across
+/// the sources that offer it (`singularr_core::decision::settle`).
 pub(super) fn rank(result: &mut Results, limit: usize) {
-    result.offers.sort_by(|a, b| {
-        let priority = |o: &Offer| {
-            (
-                o.profile_result.as_deref() == Some("Meets profile"),
-                o.score,
-            )
-        };
-        priority(b)
-            .cmp(&priority(a))
-            .then_with(|| a.priority.cmp(&b.priority))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.source.cmp(&b.source))
-    });
+    decision::settle(result.offers.iter_mut().map(|f| &mut f.candidate));
+    result
+        .offers
+        .sort_by(|a, b| decision::prefer(&a.candidate, &b.candidate));
     for omitted in result.offers.drain(limit.min(result.offers.len())..) {
         if let Some(s) = result
             .sources
@@ -373,168 +496,211 @@ pub(super) fn rank(result: &mut Results, limit: usize) {
     }
 }
 
+/// One offer as a candidate: the same for a live source and for the collected releases.
 pub(super) fn score_offer(
     offer: IndexerOffer,
-    source: (
-        &str,
-        &str,
-        i64,
-        &singularr_sdk::indexers::IndexerPreferences,
-    ),
-    target: &Target,
-    policy: &Policy,
-    lane: &Lane,
-    editions: &EditionList,
-) -> Offer {
+    source: (&str, &str, i64, &IndexerPreferences),
+    judge: &Judge<'_>,
+) -> Found {
     let (name, connector, indexer, prefs) = source;
-    let parsed = release::parse(&offer.name);
-    let (mut identity, mut matches) = target.identity(&offer, &parsed);
-    let edition = editions.read_release(&parsed);
-    if matches
-        && target.edition.as_ref().is_some_and(|e| {
-            editions.key_for(e).as_deref() != Some(&edition.key) || !edition.marked
-        })
-    {
-        identity = "Edition unconfirmed or different";
-        matches = false;
-    }
-    let seed_rejection = if matches && prefs.minimum_seeders > 0 {
-        match offer
-            .attributes
-            .get("seeders")
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            Some(n) if n < prefs.minimum_seeders => Some("Below minimum seeders"),
-            None => Some("Seeder count unconfirmed"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let verdict = (matches && seed_rejection.is_none()).then(|| {
-        let mut ctx = crate::policy::eval_context(offer.size, vec![], target.language.clone());
-        ctx.indexer_flags = offer.flags;
-        evaluate(policy, lane, &parsed, &ctx)
-    });
-    Offer {
+    let release = offer.item_key.clone();
+    let protocol = offer.link.as_ref().map(|l| l.protocol.clone());
+    let seeders = offer
+        .attributes
+        .get("seeders")
+        .and_then(|s| s.parse::<u32>().ok());
+    let offered = decision::Offer {
         name: offer.name,
+        size: offer.size,
+        tmdb: offer.tmdb,
+        imdb: offer.imdb,
+        tvdb: offer.tvdb,
+        flags: offer.flags,
+        seeders,
         source: name.to_owned(),
         priority: prefs.priority,
+        minimum_seeders: prefs.minimum_seeders,
+    };
+    Found {
+        source: name.to_owned(),
         connector: connector.to_owned(),
         indexer,
-        size: offer.size,
-        quality: parsed.quality().map(|q| q.label()),
-        edition: edition.marked.then_some(edition.label),
-        identity: identity.into(),
-        score: verdict.as_ref().map(|v| v.score),
-        profile_result: seed_rejection.map(str::to_owned).or_else(|| {
-            verdict.map(|v| {
-                if v.rank.is_none() {
-                    "Quality outside profile"
-                } else if v.score < lane.min_score {
-                    "Below minimum score"
-                } else {
-                    "Meets profile"
-                }
-                .into()
-            })
-        }),
+        release,
+        protocol,
+        candidate: decision::assess(judge, &offered),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::ActivePolicy;
+    use singularr_core::edition::EditionList;
+
     fn offer(name: &str) -> IndexerOffer {
         IndexerOffer {
             item_key: "fixture".into(),
             published: None,
             attributes: Default::default(),
             name: name.into(),
-            size: None,
+            size: Some(8_000_000_000),
             tmdb: None,
             tvdb: None,
             imdb: None,
             flags: None,
+            link: None,
         }
     }
+
+    fn wanted() -> Wanted {
+        Wanted {
+            title: "North Road".into(),
+            year: Some(2020),
+            tmdb: Some(10),
+            ..Wanted::default()
+        }
+    }
+
     #[test]
     fn a_qualifying_offer_after_the_display_cut_survives() {
+        let active = ActivePolicy::builtin();
+        let lane = active.policy.lane("movies-hd").unwrap();
+        let w = wanted();
+        let judge = Judge {
+            wanted: &w,
+            policy: &active.policy,
+            policy_hash: &active.hash,
+            lane,
+            editions: EditionList::shipped(),
+            holding: &Holding::Nothing,
+        };
+        let prefs = IndexerPreferences::default();
         let mut result = Results::default();
         for n in 0..90 {
-            result.offers.push(Offer {
-                name: format!("release-{n:02}"),
-                source: "feed".into(),
-                priority: 25,
-                connector: "feed-test".into(),
-                indexer: 1,
-                size: None,
-                quality: None,
-                edition: None,
-                identity: "Matched by provider ID".into(),
-                score: Some(if n == 89 { 1850 } else { 0 }),
-                profile_result: Some(
-                    if n == 89 {
-                        "Meets profile"
-                    } else {
-                        "Below minimum score"
-                    }
-                    .into(),
-                ),
-            });
+            let name = if n == 89 {
+                "North.Road.2020.1080p.BluRay.x265-GRP".to_string()
+            } else {
+                format!("North.Road.2020.480p.DVDRip.x264-G{n:02}")
+            };
+            result.offers.push(score_offer(
+                offer(&name),
+                ("feed", "feed-test", 1, &prefs),
+                &judge,
+            ));
         }
         result.report("feed-test", Some(1), "feed".into(), "Answered");
         rank(&mut result, 60);
-        assert_eq!(result.offers[0].name, "release-89");
+        assert_eq!(
+            result.offers[0].candidate.offer.name,
+            "North.Road.2020.1080p.BluRay.x265-GRP"
+        );
+        assert!(result.offers[0].candidate.accepted);
         assert_eq!(result.offers.len(), 60);
         assert_eq!(result.sources[0].omitted, 30);
-    }
-    #[test]
-    fn title_identity_and_episode_scope_precede_scoring() {
-        let mut t = Target {
-            title: "North Road".into(),
-            tmdb: 10,
-            imdb: Some(33),
-            tvdb: None,
-            year: Some(2020),
-            namesake_years: vec![],
-            episode: Some((1, 2)),
-            edition: None,
-            language: None,
+        let profile = Profile {
+            lane,
+            policy: &active.hash,
         };
-        for (name, expected) in [
-            ("North.Road.S01E02.1080p.WEB-DL", "Matched by release name"),
-            ("North.Road.S01E01.1080p.WEB-DL", "Other episode"),
-            ("North.Road.S01.1080p.WEB-DL", "Includes other episodes"),
-            ("Different.Show.S01E02.WEB-DL", "Title unconfirmed"),
-        ] {
-            assert_eq!(
-                t.identity(&offer(name), &release::parse(name)).0,
-                expected,
-                "{name}"
-            );
-        }
-        let mut candidate = offer("North.Road.S01E02.1080p.WEB-DL");
-        candidate.tmdb = Some(10);
-        candidate.imdb = Some(44);
-        assert_eq!(
-            t.identity(&candidate, &release::parse(&candidate.name)),
-            ("Conflicting title ID", false)
+        let d = decide(&result, Some(profile), &Holding::Nothing, 1, 1);
+        assert_eq!((d.action.as_str(), d.offer), ("take", Some(0)));
+        assert_eq!(d.reason.label, "No file held");
+        let view = result.view();
+        assert_eq!(view.offers[0].identity, "Matched by release name");
+        assert_eq!(view.offers[0].matched_by, "name");
+        assert!(view.offers[0].accepted && view.offers[0].reasons.is_empty());
+        assert!(
+            view.offers[0]
+                .parts
+                .iter()
+                .any(|p| p.label == "HEVC" && p.points == 100 && p.counted)
         );
-        t.namesake_years.push(Some(2018));
-        let same = offer("North.Road.S01E02.1080p.WEB-DL");
-        assert_eq!(
-            t.identity(&same, &release::parse(&same.name)),
-            ("Title shared by multiple catalog records", false)
+        assert!(!view.offers[1].accepted);
+        assert_eq!(view.offers[1].reasons[0].label, "Not in quality profile");
+    }
+
+    #[test]
+    fn ranking_settles_one_release_name_across_sources() {
+        let active = ActivePolicy::builtin();
+        let lane = active.policy.lane("movies-hd").unwrap();
+        // The catalog knows a namesake without a year: a copy matched by name could be either.
+        let w = Wanted {
+            namesake_years: vec![None],
+            ..wanted()
+        };
+        let judge = Judge {
+            wanted: &w,
+            policy: &active.policy,
+            policy_hash: &active.hash,
+            lane,
+            editions: EditionList::shipped(),
+            holding: &Holding::Nothing,
+        };
+        let name = "North.Road.2020.1080p.BluRay.x265-GRP";
+        let text = IndexerPreferences {
+            priority: 10,
+            ..IndexerPreferences::default()
+        };
+        let with_ids = IndexerPreferences {
+            priority: 30,
+            ..IndexerPreferences::default()
+        };
+        let mut identified = offer(name);
+        identified.tmdb = Some(10);
+        let mut result = Results::default();
+        result.offers.push(score_offer(
+            offer(name),
+            ("Text", "feed-text", 1, &text),
+            &judge,
+        ));
+        result.offers.push(score_offer(
+            identified,
+            ("Identified", "feed-ids", 1, &with_ids),
+            &judge,
+        ));
+        assert!(result.offers[0].candidate.contends());
+        // The other source's provider ID confirms the copy of the preferred source, which is
+        // then taken.
+        rank(&mut result, 60);
+        let first = &result.offers[0];
+        assert_eq!(first.source, "Text");
+        assert!(first.candidate.accepted, "{:?}", first.candidate.reasons);
+        let profile = Profile {
+            lane,
+            policy: &active.hash,
+        };
+        let d = decide(&result, Some(profile), &Holding::Nothing, 1, 1);
+        assert_eq!((d.action.as_str(), d.offer), ("take", Some(0)));
+        assert_eq!(result.view().offers[0].matched_by, "id");
+    }
+
+    #[test]
+    fn seeders_below_the_source_s_minimum_refuse_a_release() {
+        let active = ActivePolicy::builtin();
+        let lane = active.policy.lane("movies-hd").unwrap();
+        let w = wanted();
+        let judge = Judge {
+            wanted: &w,
+            policy: &active.policy,
+            policy_hash: &active.hash,
+            lane,
+            editions: EditionList::shipped(),
+            holding: &Holding::Nothing,
+        };
+        let prefs = IndexerPreferences {
+            minimum_seeders: 4,
+            ..IndexerPreferences::default()
+        };
+        let mut few = offer("North.Road.2020.1080p.BluRay.x265-GRP");
+        few.attributes.insert("seeders".into(), "3".into());
+        let found = score_offer(few, ("Torrents", "feed-a", 1, &prefs), &judge);
+        assert!(!found.candidate.accepted);
+        assert!(found.candidate.score.is_some());
+        assert_eq!(found.candidate.reasons[0].label, "Below minimum seeders");
+        let silent = score_offer(
+            offer("North.Road.2020.1080p.BluRay.x265-GRP"),
+            ("Torrents", "feed-a", 1, &prefs),
+            &judge,
         );
-        t.namesake_years.clear();
-        t.episode = None;
-        for (name, expected) in [
-            ("North.Road.2020.1080p.BluRay", "Matched by release name"),
-            ("North.Road.2010.1080p.BluRay", "Different release year"),
-            ("North.Road.1080p.BluRay", "Release year unconfirmed"),
-        ] {
-            assert_eq!(t.identity(&offer(name), &release::parse(name)).0, expected);
-        }
+        assert_eq!(silent.candidate.reasons[0].label, "Seeder count unknown");
     }
 }

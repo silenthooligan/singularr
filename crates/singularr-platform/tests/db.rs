@@ -74,6 +74,11 @@ impl TestDb {
     /// A database with no migration applied. `None` when no test server is configured.
     async fn bare(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+            assert!(
+                std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+                "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+            );
             eprintln!(
                 "{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)"
             );
@@ -159,6 +164,133 @@ async fn the_runner_applies_the_migrations_it_is_given_and_reports_ready() {
     assert!(ready().await.is_ok());
     db::migrate(&t.pool, migrator).await.unwrap();
     assert!(ready().await.is_ok());
+    t.drop_db().await;
+}
+
+/// Another session that holds the migration lock (sqlx's own key for this database) stops no
+/// start for ever: the wait ends with words that say so, and once the lock is free the
+/// migrations apply.
+#[tokio::test]
+async fn a_held_migration_lock_ends_the_wait_with_a_plain_error() {
+    use sqlx::migrate::Migrate;
+    let Some(t) = TestDb::bare("migration_wait").await else {
+        return;
+    };
+    let migrator = migrator().await;
+    let mut holder = t.pool.acquire().await.unwrap();
+    holder.lock().await.unwrap();
+    let waited = tokio::time::timeout(
+        Duration::from_secs(20),
+        db::migrate_waiting(&t.pool, migrator, Duration::from_millis(300)),
+    )
+    .await
+    .expect("the wait for the migration lock ends");
+    let e = waited.unwrap_err().to_string();
+    assert!(
+        e.contains("Another database session holds the migration lock"),
+        "{e}"
+    );
+    holder.unlock().await.unwrap();
+    drop(holder);
+    db::migrate(&t.pool, migrator)
+        .await
+        .expect("the migrations apply once the lock is free");
+    t.drop_db().await;
+}
+
+/// A session that read a table and left its transaction open (a portal's could) stops no
+/// migration of that table for ever: the wait ends with words that say so, nothing of the
+/// migration is applied, and once the session ends it the migration applies.
+#[tokio::test]
+async fn a_held_table_ends_a_migration_s_wait_with_a_plain_error() {
+    let Some(t) = TestDb::bare("migration_table_wait").await else {
+        return;
+    };
+    let folder = std::env::temp_dir().join(format!("singularr-migrations-{}", t.name));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("1_make.sql"), "CREATE TABLE held (n integer);").unwrap();
+    let first = Migrator::new(folder.as_path()).await.unwrap();
+    db::migrate(&t.pool, &first).await.unwrap();
+    std::fs::write(
+        folder.join("2_change.sql"),
+        "ALTER TABLE held ADD COLUMN m integer;",
+    )
+    .unwrap();
+    let both = Migrator::new(folder.as_path()).await.unwrap();
+    let mut reader = t.pool.begin().await.unwrap();
+    sqlx::query("SELECT count(*) FROM held")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let waited = tokio::time::timeout(
+        Duration::from_secs(20),
+        db::migrate_waiting(&t.pool, &both, Duration::from_millis(300)),
+    )
+    .await
+    .expect("the migration's wait for the table ends");
+    let e = waited.unwrap_err().to_string();
+    assert!(
+        e.contains("Another database session holds a table this upgrade changes"),
+        "{e}"
+    );
+    reader.rollback().await.unwrap();
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'held'",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, 1, "nothing of the migration was applied");
+    db::migrate(&t.pool, &both)
+        .await
+        .expect("the migration applies once the table is free");
+    let _ = std::fs::remove_dir_all(&folder);
+    t.drop_db().await;
+}
+
+/// Another session that holds the journal's lock (any login that may take its key) stops no
+/// writer for ever: the wait ends with words that say so, and nothing is written. Once the lock
+/// is free the same journal writes.
+#[tokio::test]
+async fn a_held_journal_lock_ends_the_wait_with_a_plain_error() {
+    let Some(t) = TestDb::new("journal_wait").await else {
+        return;
+    };
+    let mut holder = t.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(x'4d514a524e4c'::bigint)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let journal = Journal::new().with_lock_wait(Duration::from_millis(300));
+    let attempt = async {
+        let mut tx = journal.begin(&t.pool).await?;
+        tx.append_one(event("title_removed", "title", 7, "sync:radarr", json!({})))
+            .await?;
+        tx.commit().await
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), attempt)
+        .await
+        .expect("the wait for the journal's lock ends");
+    let e = waited.unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("Another database session holds the journal's lock"),
+        "{e}"
+    );
+    assert!(kinds(&t.pool, 0).await.is_empty(), "nothing was written");
+    holder.rollback().await.unwrap();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    tx.append_one(event("title_removed", "title", 7, "sync:radarr", json!({})))
+        .await
+        .unwrap();
+    // The wait is the lock's alone: the transaction's own setting is as it was.
+    let after: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(after, "0");
+    tx.commit().await.unwrap();
+    assert_eq!(kinds(&t.pool, 0).await, vec!["title_removed"]);
     t.drop_db().await;
 }
 

@@ -48,6 +48,9 @@ pub const TVMAZE_HOST: &str = "api.tvmaze.com";
 pub const PLEX_TV_HOST: &str = "plex.tv";
 /// The one path Singularr Requests may POST to on plex.tv: a new sign-in PIN.
 pub const PLEX_PIN_PATH: &str = "/api/v2/pins";
+/// The one path Singularr Requests may DELETE on plex.tv: the sign-out of the token a sign-in
+/// was given, once the account is read.
+pub const PLEX_SIGN_OUT_PATH: &str = "/api/v2/users/signout";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -852,8 +855,8 @@ pub struct ActCall {
     /// What the query must say, for an act that takes its choices there: every listed key
     /// once, with one of its values, and no other key. `None`: the query is not read.
     pub query: Option<Vec<QueryRule>>,
-    /// The parts of a multipart body, by name: each once and no other. `None`: the body is no
-    /// multipart body.
+    /// The fields of a multipart body, by name: each once and no other, none of them a file (a
+    /// part with a file name or a content type). `None`: the body is no multipart body.
     pub parts: Option<Vec<String>>,
 }
 
@@ -864,6 +867,9 @@ impl ActCall {
             (None, _) => true,
             (Some(names), Body::Multipart(parts)) => {
                 parts.len() == names.len()
+                    && parts
+                        .iter()
+                        .all(|p| p.file_name.is_none() && p.content_type.is_none())
                     && names
                         .iter()
                         .all(|n| parts.iter().filter(|p| p.name == *n).count() == 1)
@@ -1076,8 +1082,9 @@ impl Calls {
         self
     }
 
-    /// The act `action` with a multipart body of these parts, each once and no other: a
-    /// torrent or NZB file upload.
+    /// The act `action` with a multipart body of these fields, each once and no other, none of
+    /// them a file, and no query: a service that reads its query beside its body (qBittorrent
+    /// does) is given nothing more than the fields.
     pub fn act_parts(
         mut self,
         action: &'static str,
@@ -1090,11 +1097,20 @@ impl Calls {
             method,
             path: path.to_string(),
             body: None,
-            query: None,
+            query: Some(Vec::new()),
             parts: Some(parts.iter().map(|p| p.to_string()).collect()),
         });
         self
     }
+}
+
+/// What an act checks once more right before it goes out, after its turn and its slot of the
+/// way out: what may have changed while it waited, such as its access and the grant of who asked
+/// it. `false` refuses it, and nothing is sent. What the check holds to keep its answer true (a
+/// lock) it keeps until its caller lets it go, once the answer is in.
+#[async_trait]
+pub trait SendCheck: Send + Sync {
+    async fn allows(&self) -> bool;
 }
 
 /// How an integration is called: the largest answer, the calls at once and per period, the reads
@@ -1292,18 +1308,22 @@ impl Allowlist {
     }
 
     /// The hosts Singularr Requests may reach, and nothing else: TMDB (search and title facts,
-    /// GET) and plex.tv (GET, plus the POST that makes a sign-in PIN).
+    /// GET) and plex.tv (GET, the POST that makes a sign-in PIN and the DELETE that signs the
+    /// sign-in's token out).
     pub fn for_requests_face() -> Self {
         let mut list = Allowlist::default();
-        for (host, label, pin) in [
-            (TMDB_HOST, "tmdb", None),
-            (PLEX_TV_HOST, "plex.tv", Some(PLEX_PIN_PATH)),
-        ] {
-            list.rules.insert(
-                format!("https://{host}:443"),
-                HostRule::new(label, true, posts(pin.as_slice())),
-            );
-        }
+        list.rules.insert(
+            format!("https://{TMDB_HOST}:443"),
+            HostRule::new("tmdb", true, Calls::default()),
+        );
+        list.rules.insert(
+            format!("https://{PLEX_TV_HOST}:443"),
+            HostRule::new(
+                "plex.tv",
+                true,
+                posts(&[PLEX_PIN_PATH]).read(Method::Delete, PLEX_SIGN_OUT_PATH),
+            ),
+        );
         list
     }
 

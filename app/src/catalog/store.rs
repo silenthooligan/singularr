@@ -3082,33 +3082,131 @@ pub async fn held_files_sample(
     .await
 }
 
-/// Every file of one kind of title, for a naming convention to be checked against: at most
-/// `limit`, by title.
-pub async fn held_files_of_kind(
+/// What one name of a naming convention stands for: a file, a title's folder or a season's
+/// folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameScope {
+    File,
+    Title,
+    Season,
+}
+
+/// The files that stand for the names of one scope, for a kind of title (`$1`, `movie` or
+/// `show`): every file; a title's first file whose folder its manager names; a season's first file
+/// that lies in a folder. `filter` narrows further (to titles). Each row is the file's id and what
+/// the library's order sorts by.
+fn named_files_of(scope: NameScope, filter: &str) -> String {
+    match scope {
+        NameScope::File => format!(
+            "SELECT c.id, t.sort_title, c.season_number, c.episode_numbers
+             FROM copies c JOIN titles t ON t.id = c.title_id
+             WHERE t.kind = $1{filter}"
+        ),
+        NameScope::Title => format!(
+            "SELECT DISTINCT ON (c.title_id) c.id, t.sort_title, c.season_number, c.episode_numbers
+             FROM copies c JOIN titles t ON t.id = c.title_id
+             JOIN title_engines te ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
+             WHERE t.kind = $1 AND te.path IS NOT NULL{filter}
+             ORDER BY c.title_id, c.season_number NULLS FIRST, c.episode_numbers, c.id"
+        ),
+        NameScope::Season => format!(
+            "SELECT DISTINCT ON (c.title_id, c.season_number) c.id, t.sort_title, c.season_number,
+                    c.episode_numbers
+             FROM copies c JOIN titles t ON t.id = c.title_id
+             WHERE t.kind = $1
+               AND (strpos(c.relative_path, '/') > 0 OR strpos(c.relative_path, chr(92)) > 0){filter}
+             ORDER BY c.title_id, c.season_number, c.episode_numbers, c.id"
+        ),
+    }
+}
+
+/// How many names of one scope the library holds for a kind of title: what a naming convention
+/// would name.
+pub async fn names_of_kind(
     pool: &PgPool,
     kind: &str,
-    limit: i64,
+    scope: NameScope,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*)::bigint FROM ({}) named",
+        named_files_of(scope, "")
+    )))
+    .bind(kind)
+    .fetch_one(pool)
+    .await
+}
+
+/// Which of a scope's names to read, for a naming convention to be checked against.
+#[derive(Debug, Clone, Default)]
+pub struct NamePick {
+    /// Titles by TMDB id and by id; both empty for the whole library.
+    pub tmdb_ids: Vec<i64>,
+    pub title_ids: Vec<i64>,
+    /// Spread over the library (by an md5 of each file's id, the same every time) rather than
+    /// the first in the library's order.
+    pub spread: bool,
+    /// A part of the whole library in the order of the files' ids: the names after this id.
+    /// The next part starts after the last id read (keyset paging: no part reads the parts
+    /// before it).
+    pub after: Option<i64>,
+    pub limit: i64,
+}
+
+/// The files that stand for some names of one scope, at most `pick.limit`, in the library's order
+/// (by title, season, episode). Reads only those: a pass over part of a large library.
+pub async fn named_files(
+    pool: &PgPool,
+    kind: &str,
+    scope: NameScope,
+    pick: &NamePick,
 ) -> Result<Vec<HeldFile>, sqlx::Error> {
-    sqlx::query_as::<_, HeldFile>(
-        "SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
+    let narrowed = !(pick.tmdb_ids.is_empty() && pick.title_ids.is_empty());
+    // The parameters: $1 the kind, then the titles when narrowed, then the cursor when walking,
+    // the limit last.
+    let (titles, cursor, limit) = match (narrowed, pick.after.is_some()) {
+        (true, true) => (Some((2, 3)), Some(4), 5),
+        (true, false) => (Some((2, 3)), None, 4),
+        (false, true) => (None, Some(2), 3),
+        (false, false) => (None, None, 2),
+    };
+    let filter = titles
+        .map(|(tmdb, ids)| {
+            format!(" AND (t.tmdb_id = ANY(${tmdb}::bigint[]) OR t.id = ANY(${ids}::bigint[]))")
+        })
+        .unwrap_or_default();
+    let order = match (cursor, pick.spread) {
+        (Some(after), _) => format!("WHERE id > ${after} ORDER BY id"),
+        (None, true) => "ORDER BY md5(id::text), id".to_string(),
+        (None, false) => {
+            "ORDER BY sort_title, season_number NULLS FIRST, episode_numbers, id".to_string()
+        }
+    };
+    let sql = format!(
+        "WITH named AS ({named}),
+         pick AS (SELECT id FROM named {order} LIMIT ${limit})
+         SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
                 c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
-                t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
+                t.original_language, COALESCE(te.tags, '{{}}') AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
-         FROM copies c
+         FROM pick
+         JOIN copies c ON c.id = pick.id
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
          LEFT JOIN episodes e
                 ON e.title_id = c.title_id AND e.season_number = c.season_number
                AND e.episode_number = c.episode_numbers[1]
-         WHERE t.kind = $1
-         ORDER BY t.sort_title, c.season_number NULLS FIRST, c.episode_numbers, c.id
-         LIMIT $2",
-    )
-    .bind(kind)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+         ORDER BY t.sort_title, c.season_number NULLS FIRST, c.episode_numbers, c.id",
+        named = named_files_of(scope, &filter)
+    );
+    let mut query = sqlx::query_as::<_, HeldFile>(sqlx::AssertSqlSafe(sql)).bind(kind);
+    if narrowed {
+        query = query.bind(&pick.tmdb_ids).bind(&pick.title_ids);
+    }
+    if let Some(after) = pick.after {
+        query = query.bind(after);
+    }
+    query.bind(pick.limit.max(0)).fetch_all(pool).await
 }

@@ -11,9 +11,12 @@
 //! - `model`: the answers.
 //! - `service`: the searches, grabs, imports and removals, each made into an act.
 //! - `acts`: their delivery through the outbox: the send, the read that confirms it, the events.
+//! - `grabs`: a release a Native search found, sent to a download client as an act, and the
+//!   record of what it was grabbed for.
 
 pub mod acts;
 pub mod episode;
+pub mod grabs;
 pub mod inbox;
 pub mod model;
 pub mod native;

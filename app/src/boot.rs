@@ -34,6 +34,22 @@ pub fn init_logging() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+/// What a listener allows, said once at its start.
+fn log_limits(limits: &http::ServeLimits) {
+    tracing::info!(
+        first_head_secs = limits.first_head.as_secs(),
+        idle_secs = limits.idle.as_secs(),
+        body_secs = limits.body.as_secs(),
+        send_secs = limits.send.as_secs(),
+        connections = limits.connections,
+        per_peer = limits.per_peer,
+        per_site = limits.per_site,
+        proxies = limits.proxies,
+        listed = limits.listed.len(),
+        "connection limits"
+    );
+}
+
 /// Start the face `SINGULARR_FACE` names: the owner's Singularr (the default) or Singularr Requests.
 pub async fn serve() -> Result<(), String> {
     match Face::from_env(&ProcessEnv).map_err(|e| e.to_string())? {
@@ -48,6 +64,9 @@ async fn serve_requests() -> Result<(), String> {
     init_logging();
     let config = RequestsFaceConfig::from_env().map_err(|e| e.to_string())?;
     println!("{config}");
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     let pool = db::connect_url(&config.database_url, config.db_max_connections)
         .await
         .map_err(|e| {
@@ -56,11 +75,21 @@ async fn serve_requests() -> Result<(), String> {
                 singularr::core::config::redact_url(&config.database_url)
             )
         })?;
-    singularr::requests::store::face_rules(&pool).await.map_err(|e| {
-        format!(
-            "the face's views cannot be read ({e}). Start the full Singularr once (it applies the migrations) and run deploy/requests-role.sql."
-        )
-    })?;
+    // Every view the portal reads and every insert it makes, as its role (the same check as
+    // /readyz): a role behind this version stops the start with fixed words.
+    if let Err(e) = singularr::requests::store::face_ready(&pool).await {
+        tracing::error!(error = %e, "the portal's start check failed");
+        return Err(e.words().to_string());
+    }
+    match singularr::requests::store::face_has_public_powers(&pool).await {
+        Ok(true) => tracing::warn!(
+            "The portal's database role can still take advisory locks, make temporary tables or large objects in this database. Run deploy/requests-role.sql as a superuser (postgres) to take them from every login but the owner."
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "what the portal's role may do in the database was not read")
+        }
+    }
     let allow = Allowlist::for_requests_face();
     for (origin, rule) in allow.hosts() {
         tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, "outbound allowlist");
@@ -71,27 +100,30 @@ async fn serve_requests() -> Result<(), String> {
         .parse()
         .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
     let public = config.public_url.clone();
+    let limits = singularr::face::routes::serve_limits(&config);
     let app = singularr::face::routes::router(singularr::face::routes::FaceState::new(
         config, pool, outbound,
     ));
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    log_limits(&limits);
     tracing::info!("Singularr Requests is listening on http://{addr} for {public}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(http::shutdown_signal())
-    .await
-    .map_err(|e| format!("the server stopped: {e}"))
+    http::serve(listener, app, limits, http::shutdown_signal())
+        .await
+        .map_err(|e| format!("the server stopped: {e}"))
 }
 
 async fn serve_owner() -> Result<(), String> {
     init_logging();
     // /metrics: HTTP requests by route and status from the layer, the rest from the app.
     // The pair installs the recorder, so it comes before anything records a metric.
-    let (prometheus_layer, metric_handle) = axum_prometheus::PrometheusMetricLayer::pair();
+    let (prometheus_layer, metric_handle) = axum_prometheus::PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(axum_prometheus::EndpointLabel::MatchedPathWithFallbackFn(
+            |_| "unmatched".to_owned(),
+        ))
+        .with_default_metrics()
+        .build_pair();
     let config = Config::from_env().map_err(|e| e.to_string())?;
     // The whole configuration, with every secret replaced.
     println!("{config}");
@@ -125,6 +157,8 @@ async fn serve_owner() -> Result<(), String> {
         .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
     // No proxy is trusted until one is listed, and a fresh install says so here.
     let edge = Edge::from_env(&ProcessEnv);
+    // The listed proxies share the listener's places for proxies, and none counts as a peer.
+    let listed_proxies = edge.trusted().to_vec();
     if edge.trusted().is_empty() {
         tracing::warn!(
             "SINGULARR_TRUSTED_PROXY_IPS lists no proxy: no identity header is trusted, so nobody signs in through a proxy until it names the proxy's address"
@@ -239,17 +273,14 @@ async fn serve_owner() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let limits = http::ServeLimits::WORKSPACE.with_proxies(&listed_proxies);
+    log_limits(&limits);
     tracing::info!("Singularr is listening on http://{addr}");
 
     let (stopping, mut stop) = tokio::sync::watch::channel(false);
-    let serve = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let mut serving = tokio::spawn(http::serve(listener, app, limits, async move {
         let _ = stop.wait_for(|s| *s).await;
-    });
-    let mut serving = tokio::spawn(serve.into_future());
+    }));
     let mut shutdown = std::pin::pin!(http::shutdown_signal());
     let mut installed = Some(initial);
     let mut loaded = revision;

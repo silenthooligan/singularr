@@ -12,9 +12,14 @@
 # in the check stage), bound to 127.0.0.1 only, fsync off. Over its socket in that folder no
 # password is asked. Over TCP every login needs a SCRAM-SHA-256 password, as on a real server:
 # the portal role's tests sign in there. It is stopped when the script ends, however it ends.
-# Without either, the database-backed tests skip themselves and say so.
+# Without either the gate fails: it never counts a database-backed test that skipped itself as
+# run. It sets SINGULARR_TEST_DATABASE=required and SINGULARR_TEST_MEDIA=required, so a test that
+# would skip for want of the database server or of ffmpeg and ffprobe fails instead.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+export SINGULARR_TEST_DATABASE=required
+export SINGULARR_TEST_MEDIA=required
 
 PG_BIN="${SINGULARR_GATE_PG_BIN:-/usr/lib/postgresql/18/bin}"
 PG_DIR="${SINGULARR_GATE_PG_DIR:-/run/singularr-pg}"
@@ -67,7 +72,8 @@ if [ -n "${SINGULARR_TEST_DATABASE_URL:-}" ]; then
 elif [ -x "$PG_BIN/initdb" ]; then
   step "PostgreSQL for the database-backed tests" start_pg
 else
-  echo "== no PostgreSQL in $PG_BIN: the database-backed tests skip themselves"
+  echo "== no PostgreSQL in $PG_BIN and no SINGULARR_TEST_DATABASE_URL: the database-backed tests cannot run" >&2
+  exit 1
 fi
 
 rustc --version
@@ -75,8 +81,9 @@ cargo --version
 step "fmt" cargo fmt --all --check
 step "clippy (ssr, workspace, all targets)" \
   cargo clippy --locked --workspace --all-targets --no-default-features --features ssr -- -D warnings
+# Every test binary runs: a failing one does not hide what the others say.
 step "tests (ssr, workspace)" \
-  cargo test --locked --workspace --no-default-features --features ssr
+  cargo test --locked --no-fail-fast --workspace --no-default-features --features ssr
 # The app's features beyond the public tree's (SINGULARR_GATE_FEATURES, comma separated, which a
 # tree that has them sets): clippy and the app's tests again with them on. The two steps above
 # are the build without them, as the public tree makes it.

@@ -26,6 +26,14 @@ pub struct LibraryDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub plex_source: Option<Binding>,
+    /// The category the download client files this library's grabs under. Absent: the client's
+    /// default.
+    #[serde(
+        default,
+        rename = "downloadCategory",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub download_category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]

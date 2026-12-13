@@ -23,7 +23,7 @@ mod requests;
 mod workspace;
 pub use projection::spawn_movie_browse;
 
-pub use cache::PageCache;
+pub use cache::{PARTIAL_KEEP, PageCache};
 
 use super::routes::ApiQuery;
 use super::state::AppState;

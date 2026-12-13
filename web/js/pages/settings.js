@@ -676,6 +676,7 @@
               <p class="st-fine" data-management-note></p>
               <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
               <label class="mq-field" data-profile-field><span id="lc-profile-label">Default quality profile</span><select class="mq-input" aria-labelledby="lc-profile-label" name="profile"></select></label>
+              ${owned ? html`<label class="mq-field" data-category-field>Download category<input class="mq-input" name="downloadCategory" maxlength="64" list="lc-categories" autocomplete="off" value="${current.definition?.downloadCategory || ''}" aria-describedby="lc-category-note"><datalist id="lc-categories"></datalist><small id="lc-category-note" data-category-note></small></label>` : ''}
               ${owned ? html`<div data-library-folders></div>` : ''}
               <label><input type="checkbox" class="mq-check" name="visible"> Show in the workspace sidebar</label>
               ${!owned && current.revision ? html`<button type="button" class="mq-btn mq-btn--ghost" data-library-defaults>Use discovery defaults</button>` : ''}
@@ -728,12 +729,29 @@
             const description = {
               discovery: current.discoveredManager ? 'Discovery currently matches ' + intName(current.discoveredManager) + '.' : 'Discovery has no matching manager for this section.',
               catalog: 'Organize this library without assigning a manager.',
-              native: 'Use this profile to compare Native interactive search results. Download submission is still in development.',
+              native: 'Native search scores releases with this profile.',
               connected: available.managers.length ? 'Choose which integration and profile this library uses in Singularr.' : 'Configure a compatible manager in Settings → Integrations first.',
             };
             note.textContent = usesProfile && !profiles.length && (!connected || manager.value) ? 'No compatible quality profiles are available. Configure a quality profile or choose another management mode.' : description[mode.value];
           };
+          /* The download category: the categories the clients list are offered, and a name a client that lists its
+             categories does not hold is named under the field. */
+          const category = form.elements.downloadCategory;
+          const clients = options?.data?.downloadClients || [];
+          if (category) {
+            const listed = [...new Set(clients.flatMap(cl => cl.categories || []))].sort();
+            $('#lc-categories', form).replaceChildren(...listed.map(name => new Option(name)));
+            const check = () => {
+              const typed = category.value.trim();
+              const missing = typed ? clients.filter(cl => Array.isArray(cl.categories) && !cl.categories.includes(typed)).map(cl => cl.name) : [];
+              $('[data-category-note]', form).textContent = missing.length ? `Not a category of ${missing.join(' or ')}` : '';
+            };
+            category.addEventListener('input', check);
+            check();
+          }
+          const nativeFields = () => { const f = $('[data-category-field]', form); if (f) f.hidden = mode.value !== 'native'; };
           fields(c.profile || l?.profile);
+          nativeFields();
           form.elements.kind?.addEventListener('change', e => {
             kind = e.target.value;
             available = options.data[kind];
@@ -747,7 +765,7 @@
             visible.checked = true;
             fields(null);
           });
-          mode.addEventListener('change', () => fields(null));
+          mode.addEventListener('change', () => { fields(null); nativeFields(); });
           manager.addEventListener('change', () => fields(null));
           form.addEventListener('submit', async e => {
             e.preventDefault();
@@ -755,7 +773,7 @@
             if (save.disabled || !form.reportValidity()) return;
             save.disabled = true;
             const choices = {displayName: displayName.value.trim() || null, mode: mode.value, manager: mode.value === 'connected' ? manager.value : null, profile: profile.disabled ? null : profile.value, visible: visible.checked};
-            const definition = owned ? {kind, choices, destinations: folderPicker.value()} : null;
+            const definition = owned ? {kind, choices, destinations: folderPicker.value(), downloadCategory: category ? category.value.trim() : ''} : null;
             if (sourceSelect?.value) {
               definition.plexSource = sources.find(o => sourceKey(o.binding) === sourceSelect.value)?.binding || savedSource;
             }

@@ -15,6 +15,9 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod truth;
+pub use truth::{Fact, Truth};
+
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error("the policy is not valid TOML: {0}")]
@@ -756,7 +759,25 @@ pub fn decide(
     ctx: &EvalContext,
 ) -> Decision {
     let cv = evaluate(policy, lane, candidate, ctx);
-    let hv = held.map(|(h, hctx)| evaluate(policy, lane, h, hctx));
+    let held = held.map(|(h, hctx)| (h, hctx, evaluate(policy, lane, h, hctx)));
+    compare(policy, lane, held, candidate, ctx, cv)
+}
+
+/// [`decide`] on scores already made: `cv` is the candidate's verdict, the held copy comes with
+/// its own. The same rules: the ladder, the minimum, the protections, the cutoff and the
+/// upgrade step.
+pub fn compare(
+    policy: &Policy,
+    lane: &Lane,
+    held: Option<(&ParsedRelease, &EvalContext, Verdict)>,
+    candidate: &ParsedRelease,
+    ctx: &EvalContext,
+    cv: Verdict,
+) -> Decision {
+    let (held, hv) = match held {
+        Some((h, hctx, v)) => (Some((h, hctx)), Some(v)),
+        None => (None, None),
+    };
     let hold = |reasons: Vec<String>,
                 blocked_by: Option<String>,
                 cv: Verdict,

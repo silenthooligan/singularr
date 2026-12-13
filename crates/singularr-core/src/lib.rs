@@ -3,6 +3,8 @@
 //!
 //! - [`release`]: turn a release name into typed fields, with the evidence for each.
 //! - [`policy`]: the rules model, scoring ([`policy::evaluate`]) and decisions ([`policy::decide`]).
+//! - [`decision`]: one release offered by a source judged as a candidate (identity first, then
+//!   the profile and the current file), and the automatic choice among them.
 //! - [`naming`]: read a library's file names back into fields, and write the edition
 //!   part of a name for each library.
 //! - [`edition`]: the closed list of editions (`rules/editions.toml`) and which edition a name
@@ -18,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod convention;
+pub mod decision;
 pub mod edition;
 pub mod flow;
 pub mod guide;

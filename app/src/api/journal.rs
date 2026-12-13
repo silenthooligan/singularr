@@ -721,6 +721,11 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 None => format!("Search accepted by {who}"),
             }
         }
+        // A native grab names its download client, a manager's grab its manager.
+        "release_grabbed" if text(b, "client").is_some() => labeled(
+            &format!("Sent to {}", integration("client")),
+            text(b, "release").map(str::to_string),
+        ),
         "release_grabbed" => {
             let who = integration("manager");
             labeled(

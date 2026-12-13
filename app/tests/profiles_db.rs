@@ -42,6 +42,11 @@ impl TestDb {
     /// `None` when no test server is configured.
     async fn new(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+            assert!(
+                std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+                "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+            );
             eprintln!(
                 "{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)"
             );
@@ -279,9 +284,20 @@ const OWNER_HEADER: (&str, &str) = ("x-auth-request-email", "owner@example.com")
 
 /// The application state over a test database, with the built-in policy in force.
 fn app_state(pool: &PgPool, journal: Journal, extra: &[(&'static str, &'static str)]) -> AppState {
+    let out = Outbound::with_transport(Allowlist::with_metadata_providers(), Recorded::new());
+    app_state_over(pool, journal, extra, &out)
+}
+
+/// [`app_state`] with the engines calling through `out`.
+fn app_state_over(
+    pool: &PgPool,
+    journal: Journal,
+    extra: &[(&'static str, &'static str)],
+    out: &Outbound,
+) -> AppState {
     let env = env(extra);
     let config = Config::from(&env).unwrap();
-    let out = Outbound::with_transport(Allowlist::with_metadata_providers(), Recorded::new());
+    let out = out.clone();
     let settings = Arc::new(Settings::new(&config, &env, None));
     AppState::new(Inner {
         engines: Arc::new(EngineSet::from_config(&config, &out)),
@@ -857,5 +873,862 @@ async fn naming_is_saved_with_a_version_and_previewed_on_the_library_s_files() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    t.drop_db().await;
+}
+
+/// A library shaped like a real one, for the naming preview: `movies` movies with one file each
+/// (each with the custom format IMAX Enhanced), and `shows` shows of two seasons of `per_season`
+/// episodes each, every file with the release and the media info its manager reports, named the
+/// detailed way. The episode files are stored in the library's order (by title, season, episode),
+/// so their ids follow it, and the first `odd` of them are named with another release group: the
+/// detailed preset finds exactly those. Seeded in a few statements.
+async fn seed_library(pool: &PgPool, movies: i64, shows: i64, per_season: i64, odd: i64) {
+    let movie = "Movie 1 (2001) {imdb-tt0000001} [Bluray-1080p Proper][DV HDR10][EAC3 Atmos 5.1][x265]-GROUP.mkv";
+    let episode = "Show 1 (2001) - S01E01 - Episode 1 [WEBDL-1080p][EAC3 5.1][h264]-GROUP.mkv";
+    let held = |name: &str| {
+        serde_json::to_value(singularr_core::naming::parse_library_name(name).to_release()).unwrap()
+    };
+    let info = json!({
+        "audioBitrate": 768000, "audioChannels": 5.1, "audioCodec": "EAC3 Atmos",
+        "audioLanguages": "eng/ger", "audioStreamCount": 2, "videoBitDepth": 10,
+        "videoBitrate": 9_800_000, "videoCodec": "x265", "videoFps": 23.976,
+        "videoDynamicRange": "HDR", "videoDynamicRangeType": "DV HDR10",
+        "resolution": "1920x800", "runTime": "1:58:12", "scanType": "Progressive",
+        "subtitles": "eng/ger/fre/spa"
+    });
+    let episode_info = json!({
+        "audioBitrate": 640000, "audioChannels": 5.1, "audioCodec": "EAC3",
+        "audioLanguages": "eng", "audioStreamCount": 1, "videoBitDepth": 8,
+        "videoBitrate": 5_200_000, "videoCodec": "h264", "videoFps": 23.976,
+        "videoDynamicRange": "", "resolution": "1920x1080", "runTime": "43:10",
+        "scanType": "Progressive", "subtitles": "eng"
+    });
+    let run = |sql: &'static str, bind: Option<i64>| {
+        let pool = pool.clone();
+        async move {
+            let q = sqlx::query(sql);
+            match bind {
+                Some(n) => q.bind(n),
+                None => q,
+            }
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    run(
+        "INSERT INTO libraries (id, name) VALUES ('seed-movies', 'Movies'), ('seed-shows', 'Shows')
+         ON CONFLICT DO NOTHING",
+        None,
+    )
+    .await;
+    run(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, imdb_id, title, sort_title, year)
+         SELECT 'movie:tmdb:' || g, 'movie', g, 'tt' || lpad(g::text, 7, '0'), 'Movie ' || g,
+                'movie ' || lpad(g::text, 6, '0'), 1950 + g % 70
+         FROM generate_series(1, $1::bigint) g",
+        Some(movies),
+    )
+    .await;
+    run(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, tvdb_id, imdb_id, title, sort_title, year)
+         SELECT 'show:tvdb:' || g, 'show', 500000 + g, 300000 + g,
+                'tt' || lpad((900000 + g)::text, 7, '0'), 'Show ' || g, 'show ' || lpad(g::text, 6, '0'),
+                1990 + g % 30
+         FROM generate_series(1, $1::bigint) g",
+        Some(shows),
+    )
+    .await;
+    run(
+        "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, path)
+         SELECT CASE kind WHEN 'movie' THEN 'radarr' ELSE 'sonarr' END, id, id,
+                CASE kind WHEN 'movie' THEN 'seed-movies' ELSE 'seed-shows' END,
+                CASE kind WHEN 'movie' THEN '/movies/' || title || ' (' || year || ') {tmdb-' || tmdb_id || '}'
+                          ELSE '/tv/' || title || ' (' || year || ') {tvdb-' || tvdb_id || '}' END
+         FROM titles WHERE ext_key LIKE 'movie:tmdb:%' OR ext_key LIKE 'show:tvdb:%'",
+        None,
+    )
+    .await;
+    run(
+        "INSERT INTO episodes (title_id, season_number, episode_number, name)
+         SELECT t.id, s, e, 'Episode ' || e
+         FROM titles t, generate_series(1, 2) s, generate_series(1, $1::bigint) e
+         WHERE t.kind = 'show' AND t.ext_key LIKE 'show:tvdb:%'",
+        Some(per_season),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id, relative_path,
+                             release_name, name_source, parsed, held, media_info, arr_quality,
+                             arr_proper, arr_group, size_bytes, arr_custom_formats)
+         SELECT t.id, 'seed-movies', 'radarr', t.id, t.id, n, n, 'file', $1, $1, $2, 'Bluray-1080p',
+                true, 'GROUP', 8000000000, ARRAY['IMAX Enhanced']
+         FROM titles t,
+              LATERAL (SELECT t.title || ' (' || t.year || ') {imdb-' || t.imdb_id ||
+                              '} [Bluray-1080p Proper][DV HDR10][EAC3 Atmos 5.1][x265]-GROUP.mkv' AS n) x
+         WHERE t.kind = 'movie' AND t.ext_key LIKE 'movie:tmdb:%'",
+    )
+    .bind(held(movie))
+    .bind(&info)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id, relative_path,
+                             release_name, name_source, parsed, held, media_info, arr_quality,
+                             arr_group, season_number, episode_numbers, size_bytes)
+         SELECT t.id, 'seed-shows', 'sonarr', t.id, e.id, n, n, 'file', $1, $1, $2, 'WEBDL-1080p',
+                'GROUP', e.season_number, ARRAY[e.episode_number], 1500000000
+         FROM episodes e JOIN titles t ON t.id = e.title_id,
+              LATERAL (SELECT 'Season ' || lpad(e.season_number::text, 2, '0') || '/' || t.title || ' (' || t.year ||
+                              ') - S' || lpad(e.season_number::text, 2, '0') || 'E' || lpad(e.episode_number::text, 2, '0') ||
+                              ' - ' || e.name || ' [WEBDL-1080p][EAC3 5.1][h264]-GROUP.mkv' AS n) x
+         WHERE t.kind = 'show' AND t.ext_key LIKE 'show:tvdb:%'
+         ORDER BY t.sort_title, e.season_number, e.episode_number",
+    )
+    .bind(held(episode))
+    .bind(&episode_info)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE copies SET relative_path = replace(relative_path, '-GROUP.mkv', '-OTHER.mkv')
+         WHERE id IN (SELECT id FROM copies WHERE engine = 'sonarr' ORDER BY id LIMIT $1)",
+    )
+    .bind(odd)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A line the gate's summary keeps, as `requests-speed` writes its own.
+fn report(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "== naming-preview: {line}");
+}
+
+/// A preview through the router, as the owner: its status, its answer and how long it took.
+async fn preview_answer(
+    app: &axum::Router,
+    body: Value,
+) -> (StatusCode, Value, std::time::Duration) {
+    let at = std::time::Instant::now();
+    let (status, v, _) = call(
+        app,
+        "POST",
+        "/api/v1/naming/preview",
+        &[OWNER_HEADER],
+        Some(body),
+    )
+    .await;
+    (status, v, at.elapsed())
+}
+
+/// A preview that answers: its answer and how long it took.
+async fn preview(app: &axum::Router, body: Value) -> (Value, std::time::Duration) {
+    let (status, v, took) = preview_answer(app, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    (v, took)
+}
+
+/// `GET /api/v1/naming` as the owner: its answer and how long it took.
+async fn naming_page(app: &axum::Router) -> (Value, std::time::Duration) {
+    let at = std::time::Instant::now();
+    let (status, v, _) = call(app, "GET", "/api/v1/naming", &[OWNER_HEADER], None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    (v, at.elapsed())
+}
+
+/// Whether the naming page offers a preset.
+fn offers(page: &Value, preset: &str) -> bool {
+    page["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == preset)
+}
+
+/// Every episode file read whole, every column, in the library's order: what each preview read
+/// before it read a bounded part, and what a preview's time is held against.
+async fn full_read(pool: &PgPool) -> std::time::Duration {
+    let at = std::time::Instant::now();
+    let files = sqlx::query_as::<_, singularr::catalog::store::HeldFile>(
+        "SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
+                t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
+                te.path AS folder, e.name AS episode_title, c.size_bytes,
+                c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
+                t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
+                c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
+         FROM copies c
+         JOIN titles t ON t.id = c.title_id
+         LEFT JOIN title_engines te
+                ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
+         LEFT JOIN episodes e
+                ON e.title_id = c.title_id AND e.season_number = c.season_number
+               AND e.episode_number = c.episode_numbers[1]
+         WHERE t.kind = 'show'
+         ORDER BY t.sort_title, c.season_number NULLS FIRST, c.episode_numbers, c.id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 20_000);
+    at.elapsed()
+}
+
+/// Every preset of each kind previewed on a library of 5,000 movie files and 20,000 episode files
+/// (5,000 movie folders, 400 series folders, 800 season folders), 500 of the episode files named
+/// with another release group. Each preview reads `PASS` names at most: its time is held against
+/// one whole read of the episode files (what each preview did before), not against a clock, so a
+/// busy runner cannot fail it, and the five the Naming tab sends when it opens take less than three
+/// such reads. Titles named by the caller get their own names. The times go to the gate's summary.
+#[tokio::test]
+async fn every_preset_previews_a_bounded_part_of_a_large_library() {
+    let Some(t) = TestDb::new("naming_large").await else {
+        return;
+    };
+    use singularr::api::naming::PASS;
+    use singularr_core::convention::PRESETS;
+    use singularr_core::profile::NameKind;
+    use std::time::Duration;
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    seed_library(&t.pool, 5_000, 400, 25, 500).await;
+    let full = full_read(&t.pool).await.min(full_read(&t.pool).await);
+    report(&format!(
+        "every episode file read whole, as each preview did before: {} ms",
+        full.as_millis()
+    ));
+    let mut episodes = Vec::new();
+    for kind in NameKind::ALL {
+        let total: i64 = match kind {
+            NameKind::MovieFolder | NameKind::MovieFile => 5_000,
+            NameKind::SeriesFolder => 400,
+            NameKind::SeasonFolder => 800,
+            NameKind::EpisodeFile => 20_000,
+        };
+        let mut times = Vec::new();
+        for p in PRESETS {
+            let (v, took) = preview(
+                &app,
+                json!({"kind": kind.key(), "template": p.template(kind), "limit": 8}),
+            )
+            .await;
+            let m = &v["mismatches"];
+            let what = format!("{} {}: {v}", kind.key(), p.id);
+            assert_eq!(v["source"], "library", "{what}");
+            assert_eq!(m["total"], total, "{what}");
+            assert_eq!(m["checked"], total.min(PASS), "{what}");
+            assert!(m["next"].is_null(), "{what}");
+            assert_eq!(v["items"].as_array().unwrap().len(), 8, "{what}");
+            assert!(v["formats"].is_null(), "{what}");
+            // The library was named the detailed way (500 episode files aside); Kodi's names
+            // differ, but for its seasons.
+            if p.id == "detailed" && kind != NameKind::EpisodeFile {
+                assert_eq!(m["count"], 0, "{what}");
+            }
+            if p.id == "kodi" && kind != NameKind::SeasonFolder {
+                assert_eq!(m["count"], m["checked"], "{what}");
+            }
+            if kind == NameKind::EpisodeFile {
+                episodes.push(took);
+            }
+            times.push(format!("{} {} ms", p.id, took.as_millis()));
+            assert!(
+                took < Duration::from_secs(10),
+                "{} {}: {took:?}",
+                kind.key(),
+                p.id
+            );
+        }
+        report(&format!(
+            "{} ({total} names): {}",
+            kind.key(),
+            times.join(", ")
+        ));
+    }
+    // Each reads a part: the median episode-file preview is quicker than one whole read.
+    episodes.sort();
+    let median = episodes[episodes.len() / 2];
+    assert!(median < full, "median {median:?}, a whole read {full:?}");
+
+    // The tab opening: a preview of each kind at once.
+    let at = std::time::Instant::now();
+    let opened = futures::future::join_all(NameKind::ALL.into_iter().map(|kind| {
+        preview(
+            &app,
+            json!({"kind": kind.key(), "template": PRESETS[0].template(kind), "limit": 8}),
+        )
+    }))
+    .await;
+    let together = at.elapsed();
+    assert_eq!(opened.len(), 5);
+    report(&format!(
+        "the tab opening, five at once: {} ms",
+        together.as_millis()
+    ));
+    assert!(together < full * 3, "{together:?}, a whole read {full:?}");
+
+    // Titles named by the caller: their own names, in the library's order.
+    let (v, _) = preview(
+        &app,
+        json!({"kind": "movieFile", "template": "{Title}", "titles": ["movie-42"]}),
+    )
+    .await;
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["titleId"], "movie-42");
+    let (v, _) = preview(
+        &app,
+        json!({"kind": "episodeFile", "template": "{Title}", "titles": ["show-500007"], "limit": 3}),
+    )
+    .await;
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{v}");
+    assert!(items.iter().all(|i| i["titleId"] == "show-500007"), "{v}");
+    assert!(
+        items[0]["current"].as_str().unwrap().contains("S01E01"),
+        "{v}"
+    );
+
+    t.drop_db().await;
+}
+
+/// The sample of a large library is spread over it and the same at every preview. The 500 episode
+/// files named otherwise are the first 500 in the library's order and by id: the first 2,000 names
+/// hold all of them; a sample spread over the 20,000 holds about 50, the same ones each time.
+#[tokio::test]
+async fn the_sample_of_a_large_library_is_spread_and_stable() {
+    let Some(t) = TestDb::new("naming_spread").await else {
+        return;
+    };
+    use singularr_core::convention::PRESETS;
+    use singularr_core::profile::NameKind;
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    seed_library(&t.pool, 5_000, 400, 25, 500).await;
+    let detailed =
+        json!({"kind": "episodeFile", "template": PRESETS[0].template(NameKind::EpisodeFile)});
+    let (a, _) = preview(&app, detailed.clone()).await;
+    let (b, _) = preview(&app, detailed.clone()).await;
+    let found = a["mismatches"]["count"].as_i64().unwrap();
+    assert!((10..=150).contains(&found), "{found} of 2,000: {a}");
+    assert_eq!(
+        a["mismatches"], b["mismatches"],
+        "the same sample each time"
+    );
+
+    t.drop_db().await;
+}
+
+/// The whole of a large library, a part at a time after the last id read (`after`): every file
+/// once, exactly the 500 named otherwise, no part counting the library again, and no empty part
+/// at the end.
+#[tokio::test]
+async fn a_large_library_is_checked_whole_a_part_at_a_time() {
+    let Some(t) = TestDb::new("naming_walk").await else {
+        return;
+    };
+    use singularr_core::convention::PRESETS;
+    use singularr_core::profile::NameKind;
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    seed_library(&t.pool, 5_000, 400, 25, 500).await;
+    let (mut after, mut checked, mut count, mut parts) = (0_i64, 0_i64, 0_i64, 0);
+    let at = std::time::Instant::now();
+    loop {
+        let (v, _) = preview(&app, json!({"kind": "episodeFile", "template": PRESETS[0].template(NameKind::EpisodeFile), "after": after})).await;
+        let m = &v["mismatches"];
+        assert!(m["total"].is_null(), "{v}");
+        checked += m["checked"].as_i64().unwrap();
+        count += m["count"].as_i64().unwrap();
+        parts += 1;
+        match m["next"].as_i64() {
+            Some(next) => {
+                assert!(next > after, "{v}");
+                after = next;
+            }
+            None => break,
+        }
+    }
+    report(&format!(
+        "20,000 episode files in {parts} parts: {} ms",
+        at.elapsed().as_millis()
+    ));
+    assert_eq!((checked, count, parts), (20_000, 500, 10));
+
+    t.drop_db().await;
+}
+
+/// A template longer than a name can be is refused before anything is read.
+#[tokio::test]
+async fn a_template_longer_than_a_name_is_refused() {
+    let Some(t) = TestDb::new("naming_long").await else {
+        return;
+    };
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    let (status, problem, _) = preview_answer(
+        &app,
+        json!({"kind": "movieFile", "template": "{Title}".repeat(147)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    let (status, problem, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &[OWNER_HEADER],
+        Some(json!({"template": "{Title}".repeat(147)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    t.drop_db().await;
+}
+
+/// Radarr's address in these tests.
+const RADARR: &str = "http://192.0.2.61:7979";
+
+/// A Radarr that answers how it names files and its custom formats from the recorded answers, each
+/// after its own delay, or never (`None`), and notes each call as it starts.
+struct Scripted {
+    recorded: Arc<Recorded>,
+    naming: Option<std::time::Duration>,
+    formats: Option<std::time::Duration>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    /// How many calls to a path ending so have started.
+    fn asked(&self, path: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.ends_with(path))
+            .count()
+    }
+}
+
+#[async_trait::async_trait]
+impl singularr::core::outbound::Transport for Scripted {
+    async fn send(
+        &self,
+        url: reqwest::Url,
+        req: &singularr::core::outbound::OutRequest,
+    ) -> Result<singularr::core::outbound::OutResponse, String> {
+        self.calls.lock().unwrap().push(url.path().to_string());
+        let wait = if url.path().ends_with("/config/naming") {
+            self.naming
+        } else if url.path().ends_with("/customformat") {
+            self.formats
+        } else {
+            Some(std::time::Duration::ZERO)
+        };
+        match wait {
+            None => std::future::pending().await,
+            Some(wait) => {
+                tokio::time::sleep(wait).await;
+                singularr::core::outbound::Transport::send(self.recorded.as_ref(), url, req).await
+            }
+        }
+    }
+
+    fn sleeps(&self) -> bool {
+        false
+    }
+}
+
+/// The application state with one Radarr, which says how it names files after `naming` and lists
+/// its custom formats after `formats` (`None`: never); and that Radarr, to count its calls.
+fn with_radarr(
+    pool: &PgPool,
+    naming: Option<std::time::Duration>,
+    formats: Option<std::time::Duration>,
+) -> (AppState, Arc<Scripted>) {
+    use singularr::core::outbound::Method;
+    let recorded = Recorded::new();
+    recorded.answer(
+        Method::Get,
+        "/api/v3/config/naming",
+        200,
+        include_str!("fixtures/radarr_naming.json"),
+    );
+    recorded.answer(
+        Method::Get,
+        "/api/v3/customformat",
+        200,
+        include_str!("fixtures/radarr_customformat.json"),
+    );
+    let mut allow = Allowlist::with_metadata_providers();
+    allow.allow_engine("radarr", RADARR, &[]).unwrap();
+    let radarr = Arc::new(Scripted {
+        recorded,
+        naming,
+        formats,
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let out = Outbound::with_transport(allow, radarr.clone());
+    let state = app_state_over(
+        pool,
+        Journal::new(),
+        &[("RADARR_URL", RADARR), ("RADARR_API_KEY", "fixture")],
+        &out,
+    );
+    assert_eq!(state.engines.arrs.len(), 1, "Radarr is configured");
+    (state, radarr)
+}
+
+/// Radarr's movie folder format in Singularr's tokens (`fixtures/radarr_naming.json`).
+const RADARR_FOLDER: &str = "{Clean Title} ({Year}) {tmdb-{TmdbId}}";
+
+/// A manager slower than the limit: the page answers within the limit with the product's
+/// conventions, the manager's answer is kept when it comes, and the next page has it at once. Its
+/// custom formats are asked apart and kept the same way.
+#[tokio::test]
+async fn a_manager_slower_than_the_limit_is_read_when_its_answer_comes() {
+    let Some(t) = TestDb::new("naming_late").await else {
+        return;
+    };
+    use std::time::Duration;
+    let late = Some(Duration::from_secs(4));
+    let app = routes::router(with_radarr(&t.pool, late, late).0);
+    let (first, took) = naming_page(&app).await;
+    assert!(
+        took >= Duration::from_millis(2500) && took < Duration::from_millis(3900),
+        "{took:?}"
+    );
+    assert_eq!(first["conventions"][0]["preset"], "detailed", "{first}");
+    assert!(!offers(&first, "from-radarr"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (second, took) = naming_page(&app).await;
+    assert!(
+        took < Duration::from_secs(1),
+        "kept, not asked again: {took:?}"
+    );
+    assert_eq!(
+        second["conventions"][0]["preset"], "from-radarr",
+        "{second}"
+    );
+    assert_eq!(second["conventions"][0]["template"], RADARR_FOLDER);
+    assert!(offers(&second, "from-radarr"), "{second}");
+
+    seed_library(&t.pool, 3, 0, 0, 0).await;
+    let formats = json!({"kind": "movieFile", "template": "{Title} {[Custom Formats]}"});
+    let (v, took) = preview(&app, formats.clone()).await;
+    assert!(took < Duration::from_millis(3900), "{took:?}");
+    assert_eq!(v["formats"]["read"], false, "{v}");
+    assert_eq!(v["items"][0]["result"], "Movie 1", "{v}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (v, took) = preview(&app, formats).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(v["formats"]["read"], true, "{v}");
+    assert_eq!(v["items"][0]["result"], "Movie 1 [IMAX Enhanced]", "{v}");
+    t.drop_db().await;
+}
+
+/// A manager that says how it names files but not which custom formats it names: the page has
+/// its naming at once; a preview of a template with custom formats waits the limit once, names
+/// the files without them and says whose could not be read.
+#[tokio::test]
+async fn the_naming_is_kept_when_only_the_custom_formats_do_not_come() {
+    let Some(t) = TestDb::new("naming_formats_silent").await else {
+        return;
+    };
+    use std::time::Duration;
+    let app = routes::router(with_radarr(&t.pool, Some(Duration::ZERO), None).0);
+    let (page, took) = naming_page(&app).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(page["conventions"][0]["preset"], "from-radarr", "{page}");
+    assert_eq!(page["conventions"][0]["template"], RADARR_FOLDER);
+    seed_library(&t.pool, 3, 0, 0, 0).await;
+    let (v, took) = preview(
+        &app,
+        json!({"kind": "movieFile", "template": "{Title} {[Custom Formats]}"}),
+    )
+    .await;
+    assert!(
+        took >= Duration::from_millis(2500) && took < Duration::from_millis(4500),
+        "{took:?}"
+    );
+    assert_eq!(v["formats"]["read"], false, "{v}");
+    assert_eq!(v["formats"]["unread"][0]["id"], "radarr", "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(v["items"][0]["result"], "Movie 1", "{v}");
+    t.drop_db().await;
+}
+
+/// A save asks the managers afresh rather than taking what is kept: one that answers late is
+/// waited for, and the kinds the saved model named not are saved as it names them.
+#[tokio::test]
+async fn a_save_waits_for_the_manager_it_needs() {
+    let Some(t) = TestDb::new("naming_save_late").await else {
+        return;
+    };
+    use std::time::Duration;
+    let app =
+        routes::router(with_radarr(&t.pool, Some(Duration::from_secs(4)), Some(Duration::ZERO)).0);
+    // The page gave up on Radarr after the limit; its answer comes a second later.
+    let (page, _) = naming_page(&app).await;
+    assert_eq!(page["conventions"][0]["preset"], "detailed", "{page}");
+    let plex = "{Title} ({Year}) {edition-{Edition}}";
+    let (status, saved, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &[OWNER_HEADER],
+        Some(json!({"template": plex, "preset": "plex"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (page, _) = naming_page(&app).await;
+    assert_eq!(page["conventions"][1]["template"], plex, "{page}");
+    assert_eq!(page["conventions"][0]["preset"], "from-radarr", "{page}");
+    assert_eq!(page["conventions"][0]["template"], RADARR_FOLDER, "{page}");
+    t.drop_db().await;
+}
+
+/// A save that needs a manager which does not answer is refused with 503, naming the manager, and
+/// nothing is saved.
+#[tokio::test]
+async fn a_save_is_refused_while_a_manager_it_needs_does_not_answer() {
+    let Some(t) = TestDb::new("naming_save_silent").await else {
+        return;
+    };
+    use std::time::Duration;
+    let app = routes::router(with_radarr(&t.pool, None, None).0);
+    let at = std::time::Instant::now();
+    let (status, problem, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &[OWNER_HEADER],
+        Some(json!({"template": "{Title} ({Year})"})),
+    )
+    .await;
+    let took = at.elapsed();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+    assert_eq!(problem["code"], "singularr.manager_unanswered", "{problem}");
+    assert_eq!(problem["managers"][0]["id"], "radarr", "{problem}");
+    assert!(took < Duration::from_millis(4500), "{took:?}");
+    let (page, _) = naming_page(&app).await;
+    assert!(page["version"].is_null(), "nothing was saved: {page}");
+    t.drop_db().await;
+}
+
+/// A template that names custom formats while the manager does not answer at all: an empty library
+/// does not wait for it; a library's preview waits the short limit once and says whose formats
+/// could not be read; within the next seconds it answers at once with the same word; Retry
+/// (`fresh`) asks again; a template without custom formats and the naming page ask nothing of it
+/// they do not need.
+#[tokio::test]
+async fn a_manager_that_does_not_answer_holds_the_preview_only_briefly() {
+    let Some(t) = TestDb::new("naming_no_answer").await else {
+        return;
+    };
+    use std::time::Duration;
+    let app = routes::router(with_radarr(&t.pool, None, None).0);
+    let formats = json!({"kind": "movieFile", "template": "{Title} ({Year}) {[Custom Formats]}"});
+
+    let (empty, took) = preview(&app, formats.clone()).await;
+    assert_eq!(empty["source"], "samples", "{empty}");
+    assert!(
+        took < Duration::from_secs(1),
+        "no wait for an empty library: {took:?}"
+    );
+
+    seed_library(&t.pool, 3, 0, 0, 0).await;
+    let (v, took) = preview(&app, formats.clone()).await;
+    assert!(
+        took >= Duration::from_millis(1500) && took < Duration::from_millis(4500),
+        "{took:?}"
+    );
+    assert_eq!(v["source"], "library", "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(v["formats"]["read"], false, "{v}");
+    let unread = v["formats"]["unread"].as_array().unwrap();
+    assert_eq!(unread.len(), 1, "{v}");
+    assert_eq!(unread[0]["id"], "radarr");
+    assert!(
+        unread[0]["name"].as_str().is_some_and(|n| !n.is_empty()),
+        "{v}"
+    );
+
+    let (again, kept) = preview(&app, formats.clone()).await;
+    assert!(
+        kept < Duration::from_secs(1),
+        "kept, not asked again: {kept:?}"
+    );
+    assert_eq!(again["formats"], v["formats"]);
+    let mut retry = formats.clone();
+    retry["fresh"] = json!(true);
+    let (retried, asked) = preview(&app, retry).await;
+    assert!(
+        asked >= Duration::from_millis(2500),
+        "Retry asks again: {asked:?}"
+    );
+    assert_eq!(retried["formats"]["read"], false, "{retried}");
+    report(&format!(
+        "a manager that does not answer: first {} ms, again {} ms, Retry {} ms",
+        took.as_millis(),
+        kept.as_millis(),
+        asked.as_millis()
+    ));
+
+    let (plain, took) = preview(
+        &app,
+        json!({"kind": "movieFile", "template": "{Title} ({Year})"}),
+    )
+    .await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(plain["formats"].is_null(), "{plain}");
+    // The page asks how it names files, a question of its own: the limit once, then at once.
+    let (page, took) = naming_page(&app).await;
+    assert!(
+        took >= Duration::from_millis(2500) && took < Duration::from_millis(4500),
+        "{took:?}"
+    );
+    assert_eq!(page["conventions"][0]["preset"], "detailed", "{page}");
+    assert!(!offers(&page, "from-radarr"), "{page}");
+    let (_, took) = naming_page(&app).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    t.drop_db().await;
+}
+
+/// At most six previews run at once: a seventh that finds no turn within its wait is refused with
+/// 429 `singularr.busy`, and the six answer.
+#[tokio::test]
+async fn previews_beyond_those_that_may_run_at_once_are_refused() {
+    let Some(t) = TestDb::new("naming_busy").await else {
+        return;
+    };
+    let app = routes::router(with_radarr(&t.pool, None, None).0);
+    seed_library(&t.pool, 3, 0, 0, 0).await;
+    // Each asks the silent manager afresh and holds its turn for the limit.
+    let held =
+        json!({"kind": "movieFile", "template": "{Title} {[Custom Formats]}", "fresh": true});
+    let answers =
+        futures::future::join_all((0..7).map(|_| preview_answer(&app, held.clone()))).await;
+    let refused: Vec<&Value> = answers
+        .iter()
+        .filter(|(status, _, _)| *status == StatusCode::TOO_MANY_REQUESTS)
+        .map(|(_, v, _)| v)
+        .collect();
+    assert_eq!(refused.len(), 1, "{answers:?}");
+    assert_eq!(refused[0]["code"], "singularr.busy");
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|(status, _, _)| *status == StatusCode::OK)
+            .count(),
+        6
+    );
+    t.drop_db().await;
+}
+
+/// A manager that answers in 4 s, a second over the limit, every time. Six previews at once, half
+/// of them Retries, ask it once and give up at the limit. Typing then ends with its custom formats
+/// shown: the next preview has the answer that came a second later. A Retry ends with them shown
+/// too: right after, it takes the answer that came after the failure without asking again; once
+/// `ASK_EVERY` has passed, it asks again, that ask runs late as well, and the last answer is used.
+#[tokio::test]
+async fn a_manager_a_second_over_the_limit_is_read_and_asked_once_for_a_burst() {
+    let Some(t) = TestDb::new("naming_slow_formats").await else {
+        return;
+    };
+    use std::time::Duration;
+    let late = Some(Duration::from_secs(4));
+    let (state, radarr) = with_radarr(&t.pool, late, late);
+    let app = routes::router(state);
+    seed_library(&t.pool, 3, 0, 0, 0).await;
+    let typed = json!({"kind": "movieFile", "template": "{Title} {[Custom Formats]}"});
+    let mut retry = typed.clone();
+    retry["fresh"] = json!(true);
+    let shown = |v: &Value| v["items"][0]["result"] == "Movie 1 [IMAX Enhanced]";
+
+    let burst = futures::future::join_all((0..6).map(|i| {
+        preview(
+            &app,
+            if i % 2 == 0 {
+                typed.clone()
+            } else {
+                retry.clone()
+            },
+        )
+    }))
+    .await;
+    for (v, took) in &burst {
+        assert_eq!(v["formats"]["read"], false, "nothing came yet: {v}");
+        assert!(*took < Duration::from_millis(4500), "{took:?}");
+    }
+    assert_eq!(radarr.asked("/customformat"), 1, "one ask for the burst");
+
+    // The answer comes a second after the limit; the next preview has it at once.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (v, took) = preview(&app, typed.clone()).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(v["formats"]["read"], true, "{v}");
+    assert!(shown(&v), "{v}");
+    // A Retry right after: asked a moment ago, it takes the answer that came after the failure.
+    let (v, took) = preview(&app, retry.clone()).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(shown(&v), "{v}");
+    assert_eq!(radarr.asked("/customformat"), 1, "no ask within ASK_EVERY");
+
+    // A Retry once ASK_EVERY has passed asks again; that ask runs late, and the last answer is used.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let (v, took) = preview(&app, retry).await;
+    assert!(
+        took >= Duration::from_millis(2500),
+        "it asked again: {took:?}"
+    );
+    assert_eq!(v["formats"]["read"], true, "{v}");
+    assert!(shown(&v), "{v}");
+    assert_eq!(radarr.asked("/customformat"), 2, "one ask more");
+    report(&format!(
+        "a manager a second over the limit: a burst of six asked it once; a Retry after ASK_EVERY {} ms, with its formats",
+        took.as_millis()
+    ));
+    t.drop_db().await;
+}
+
+/// A library with no file of a kind previews the product's sample titles and says so; an unknown
+/// token is named all the same.
+#[tokio::test]
+async fn an_empty_library_previews_the_sample_titles() {
+    let Some(t) = TestDb::new("naming_samples").await else {
+        return;
+    };
+    use singularr_core::convention::PRESETS;
+    use singularr_core::profile::NameKind;
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    for kind in NameKind::ALL {
+        let (v, _) = preview(
+            &app,
+            json!({"kind": kind.key(), "template": PRESETS[0].template(kind)}),
+        )
+        .await;
+        assert_eq!(v["source"], "samples", "{v}");
+        assert_eq!(v["mismatches"]["total"], 0, "{v}");
+        let items = v["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{v}");
+        for i in items {
+            assert!(i["current"].is_null() && i["matches"].is_null(), "{v}");
+            assert!(i["result"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
+        }
+    }
+    let (v, _) = preview(
+        &app,
+        json!({"kind": "movieFile", "template": "{Title} ({Year})"}),
+    )
+    .await;
+    assert_eq!(
+        v["items"][1]["result"], "The Movie Title - Part Two (2014) {edition-Director's Cut}",
+        "the edition marked as the media server reads it: {v}"
+    );
+    let (v, _) = preview(
+        &app,
+        json!({"kind": "episodeFile", "template": "{Titel} S{Season:00}E{Episode:00}"}),
+    )
+    .await;
+    assert_eq!(v["unknown"], json!(["Titel"]));
+    assert_eq!(v["source"], "samples");
     t.drop_db().await;
 }

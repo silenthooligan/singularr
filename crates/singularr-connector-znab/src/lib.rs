@@ -6,7 +6,7 @@ use singularr_sdk::{
     http::{Calls, QueryEndpoint},
     indexers::{
         Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerPreferences, IndexerQuery,
-        IndexerSource,
+        IndexerSource, ReleaseLink,
     },
     kinds::EngineError,
 };
@@ -189,7 +189,9 @@ fn capabilities(body: &[u8]) -> Result<Caps, EngineError> {
             .unwrap_or(100),
     })
 }
-fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
+/// The offers of a feed's answer. Each keeps its link for a download client beside it, never in
+/// its evidence: a torrent's magnet first (it names its hash), else its enclosure, else its link.
+fn offers(body: &[u8], limit: usize, torrent: bool) -> Result<IndexerPage, EngineError> {
     let doc = xml(body)?;
     let root = doc.root_element();
     let channel = child(root, "channel")
@@ -275,7 +277,20 @@ fn offers(body: &[u8], limit: usize) -> Result<IndexerPage, EngineError> {
             .then(|| (key.to_owned(), v.to_owned()))
         })
         .collect();
+        let magnet = attr("magneturl").filter(|u| {
+            u.trim()
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+        });
+        let enclosure = child(item, "enclosure").and_then(|n| n.attribute("url"));
+        let address = if torrent {
+            magnet.or(enclosure).or_else(|| field("link"))
+        } else {
+            enclosure.or_else(|| field("link"))
+        };
+        let link = address.and_then(|u| ReleaseLink::new(u, torrent, attr("infohash")));
         page.offers.push(IndexerOffer {
+            link,
             attributes,
             item_key: hex::encode(Sha256::digest(identity.as_bytes())),
             published: field("pubDate")
@@ -326,6 +341,9 @@ impl Feed {
     pub fn with_preferences(mut self, preferences: IndexerPreferences) -> Self {
         self.preferences = preferences;
         self
+    }
+    fn torrent(&self) -> bool {
+        self.protocol == "torrent"
     }
     fn search_params(
         &self,
@@ -390,7 +408,7 @@ impl IndexerSource for Feed {
             ("limit", limit.to_string()),
         ];
         let reply = self.endpoint.get(&params).await?;
-        offers(&reply.body, 2000)
+        offers(&reply.body, 2000, self.torrent())
     }
     async fn announcements(&self, since: i64, limit: usize) -> Result<IndexerPage, EngineError> {
         let reply = self
@@ -401,7 +419,7 @@ impl IndexerSource for Feed {
                 ("limit", limit.to_string()),
             ])
             .await?;
-        let mut page = offers(&reply.body, 200)?;
+        let mut page = offers(&reply.body, 200, self.torrent())?;
         let xml = std::str::from_utf8(&reply.body).map_err(|_| invalid("announcement response"))?;
         let doc = Document::parse(xml).map_err(|_| invalid("announcement response"))?;
         let d = doc
@@ -456,7 +474,7 @@ impl IndexerSource for Feed {
             .search_params(&caps, q, true)
             .ok_or_else(|| invalid("search parameters for this title"))?;
         let reply = self.endpoint.get(&params).await?;
-        let page = offers(&reply.body, 2000)?;
+        let page = offers(&reply.body, 2000, self.torrent())?;
         // Providers may advertise an ID selector without linking all releases to that ID.
         // A successful empty ID query gets one title lookup within the same source deadline.
         if page.offers.is_empty()
@@ -464,7 +482,7 @@ impl IndexerSource for Feed {
             && let Some(by_title) = self.search_params(&caps, q, false)
         {
             let reply = self.endpoint.get(&by_title).await?;
-            return offers(&reply.body, 2000);
+            return offers(&reply.body, 2000, self.torrent());
         }
         Ok(page)
     }

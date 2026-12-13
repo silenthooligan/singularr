@@ -367,6 +367,26 @@ async fn acts_one(
             });
         }
     }
+    // A native grab: the download its client lists under the id a read or the answer named.
+    if act.kind == crate::acquire::grabs::KIND
+        && act.action == crate::acquire::grabs::GRAB
+        && let Some(grab) = crate::acquire::grabs::store::one(&state.pool, act.id).await?
+        && let Some(hash) = grab.download_id
+    {
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT client, status FROM downloads WHERE hash = $1 AND client = $2 AND absent_since IS NULL LIMIT 2",
+        )
+        .bind(&hash)
+        .bind(&act.integration)
+        .fetch_all(&state.pool)
+        .await?;
+        if let [(client, Some(status))] = rows.as_slice() {
+            view.download = Some(GrabDownload {
+                client: client.clone(),
+                status: status.clone(),
+            });
+        }
+    }
     Ok(Json(view))
 }
 
@@ -432,11 +452,22 @@ async fn acts_done(
     }
     match state.outbox().done_by_hand(id, &caller.actor()).await? {
         Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
-        None => {
-            let now = found(&state, id).await.unwrap_or(act);
-            Ok(not_now(&now, unsettled_title(&now)))
-        }
+        None => refused_by_hand(&state, id, act).await,
     }
+}
+
+/// Why a hand on an unknown act did not settle it: a read of it is queued or running and its
+/// delivery waits for it, or it is not unknown.
+async fn refused_by_hand(state: &AppState, id: i64, act: Act) -> AppResult<Response> {
+    let now = found(state, id).await.unwrap_or(act);
+    if now.state == outbox::UNKNOWN && outbox::checking(&state.pool, id).await? {
+        let mut p = Problem::new(StatusCode::CONFLICT, "singularr.conflict", "Still checking");
+        p.detail = Some(format!(
+            "Act {id} has a read on its way. Try again once it settles."
+        ));
+        return Ok(p.with_act(id).into_response());
+    }
+    Ok(not_now(&now, unsettled_title(&now)))
 }
 
 /// Why a hand on an act is refused: it is not unknown.
@@ -467,11 +498,8 @@ async fn acts_not_sent(
     }
     match state.outbox().not_sent(id, &caller.actor()).await? {
         Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
-        None => {
-            // The act as it stands now: it may have moved since it was read.
-            let now = found(&state, id).await.unwrap_or(act);
-            Ok(not_now(&now, unsettled_title(&now)))
-        }
+        // The act as it stands now: it may have moved since it was read.
+        None => refused_by_hand(&state, id, act).await,
     }
 }
 

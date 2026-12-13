@@ -182,7 +182,7 @@ def certificates(folder, hosts=("api.themoviedb.org",)):
 
 
 def run(image, asset, folder, viewer_season=1, native_viewers=False):
-    label = "singularr-episode-" + secrets.token_hex(6)
+    label = "singularr-episode-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(6)
     pg, app, portal, services, volume = (label + s for s in ("-db", "-app", "-portal", "-services", "-data"))
     credentials = {key: secrets.token_hex(32) for key in (
         "POSTGRES_PASSWORD", "PORTAL_PASSWORD", "SESSION_SECRET", "VIEWER", "OTHER_VIEWER", "OWNER_EDGE",

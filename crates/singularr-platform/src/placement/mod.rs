@@ -62,6 +62,48 @@ impl Content {
     }
 }
 
+/// The sampled print the controller records for a file: `sha256:` and the SHA-256 of its size in
+/// decimal, then sixteen blocks of 1 MiB spread evenly over it (a file of 16 MiB or less whole).
+/// The same print as the app's `runs::fingerprint`. The file's length and inode must not change
+/// while it is read; its times may.
+pub fn sampled_print(mut file: &File) -> io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    const BLOCKS: u64 = 16;
+    const BLOCK: u64 = 1 << 20;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(io::Error::other("a regular file is required"));
+    }
+    let size = before.len();
+    let mut hash = Sha256::new();
+    hash.update(size.to_string().as_bytes());
+    let blocks: Vec<(u64, u64)> = if size <= BLOCKS * BLOCK {
+        vec![(0, size)]
+    } else {
+        (0..BLOCKS)
+            .map(|i| ((size - BLOCK) * i / (BLOCKS - 1), BLOCK))
+            .collect()
+    };
+    let mut buf = vec![0u8; BLOCK as usize];
+    for (at, len) in blocks {
+        file.seek(SeekFrom::Start(at))?;
+        let mut left = len;
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            let got = file.read(&mut buf[..want])?;
+            if got == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            hash.update(&buf[..got]);
+            left -= got as u64;
+        }
+    }
+    if file.metadata()?.len() != size {
+        return Err(io::Error::other("the file changed during its print"));
+    }
+    Ok(format!("sha256:{}", hex::encode(hash.finalize())))
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Destination {

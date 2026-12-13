@@ -7,7 +7,7 @@
   const { html, raw, icon, fmt, $, $$ } = MQ;
 
   const stageOf = q => (q.attention ? 'attention' : q.stage);
-  const TONE = { searching: 'info', downloading: 'info', importing: 'info', processing: 'proc', seeding: 'ok', completed: 'ok', attention: 'bad', failed: 'bad', unassigned: 'warn' };
+  const TONE = { searching: 'info', grabbed: 'info', downloading: 'info', importing: 'info', processing: 'proc', seeding: 'ok', completed: 'ok', attention: 'bad', failed: 'bad', unassigned: 'warn' };
   /* No longer in motion: a torrent that seeds, a usenet download its client is done with. */
   const done = q => ['seeding', 'completed', 'failed'].includes(q.stage);
   const EVENT = { grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'] };
@@ -281,7 +281,7 @@
         queue: {
           part: 'queue', rows: data.queue, dflt: 'motion', api: 'GET /api/v1/activity/queue',
           /* A chip with a fifth entry is shown only while it counts something: the done usenet downloads. */
-          chips: [['motion', 'Active', q => !done(q)], ['downloading', 'Downloading', q => !q.attention && ['downloading', 'searching'].includes(q.stage)], ['importing', 'Importing', q => !q.attention && q.stage === 'importing'],
+          chips: [['motion', 'Active', q => !done(q)], ['downloading', 'Downloading', q => !q.attention && ['grabbed', 'downloading', 'searching'].includes(q.stage)], ['importing', 'Importing', q => !q.attention && q.stage === 'importing'],
             ['processing', 'Processing', q => !q.attention && q.stage === 'processing'], ['attention', 'Needs attention', q => !!q.attention, 'bad'], ['seeding', 'Seeding', q => q.stage === 'seeding'],
             ['completed', 'Completed', q => q.stage === 'completed', '', true], ['failed', 'Failed', q => q.stage === 'failed', 'bad', true]],
           columns: queueColumns, sort: { key: 'added', dir: 'desc' }, onRow: queueDrawer, search: q => `${q.title.title} ${q.release} ${epText(q)} ${q.indexer} ${q.client} ${q.group}`,

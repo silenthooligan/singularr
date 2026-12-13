@@ -4,7 +4,10 @@
 //! hint. The exit status is 1 when a check failed. Every call it makes to an engine is a
 //! read (and a download client's sign-in), through the same outbound allowlist as the server.
 
-use singularr::core::config::{Config, Integration, redact_url};
+use singularr::core::config::{
+    Config, FACE_PROXIES_VAR, Face, Integration, ProcessEnv, RequestsFaceConfig, redact_url,
+};
+use singularr::core::identity::Edge;
 use singularr::core::outbound::Outbound;
 use singularr::core::{db, media, store, units};
 use singularr::engines::Protocol;
@@ -12,6 +15,7 @@ use singularr::engines::service::{EngineSet, allowlist};
 use singularr::metadata::service::ProviderSet;
 use singularr::plays::locations;
 use singularr::policy;
+use singularr::requests::store as requests_store;
 use singularr_sdk::manifest::Manifest;
 use std::path::Path;
 use std::process::ExitCode;
@@ -78,7 +82,173 @@ fn needs(m: &Manifest, url: &str, user: Option<&str>, secret: &str) -> String {
     }
 }
 
+/// The proxies a listener trusts, as a line: `SINGULARR_TRUSTED_PROXY_IPS` for the workspace,
+/// `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS` for the portal.
+fn proxies(
+    report: &mut Report,
+    what: &str,
+    var: &str,
+    listed: &[std::net::IpAddr],
+    unlisted: &str,
+) {
+    if listed.is_empty() {
+        report.line(
+            Level::Warn,
+            what,
+            &format!("{var} lists none: {unlisted}"),
+            Some(&format!(
+                "Set {var} to the address of the proxy in front, if there is one"
+            )),
+        );
+    } else {
+        let names: Vec<String> = listed.iter().map(|ip| ip.to_string()).collect();
+        report.line(Level::Ok, what, &names.join(", "), None);
+    }
+}
+
+/// The portal's role as the owner's login reads it: whether it exists, lacks a grant of this
+/// version or still has what every login has.
+async fn portal_role(report: &mut Report, pool: &sqlx::PgPool, config: &Config) {
+    let role = config
+        .portal_role
+        .role
+        .clone()
+        .unwrap_or_else(|| singularr::requests::role::script_role().to_string());
+    let rerun = "Run deploy/requests-role.sql as postgres after every upgrade, or set SINGULARR_REQUESTS_DB_PASSWORD so Singularr keeps the role at each start";
+    match requests_store::role_state(pool, &role).await {
+        Ok(None) => report.line(
+            Level::Ok,
+            "Portal role",
+            &format!("{role} does not exist (no portal)"),
+            None,
+        ),
+        Ok(Some(state)) => {
+            if state.missing.is_empty() && !state.inserts_end_markers {
+                report.line(
+                    Level::Ok,
+                    "Portal role",
+                    &format!("{role} has the grants of this version"),
+                    None,
+                );
+            } else {
+                let mut found = Vec::new();
+                if !state.missing.is_empty() {
+                    found.push(format!("lacks {}", state.missing.join(", ")));
+                }
+                if state.inserts_end_markers {
+                    found.push("may still insert end markers".to_string());
+                }
+                report.line(
+                    Level::Warn,
+                    "Portal role",
+                    &format!("{role} {}: the portal does not start", found.join("; ")),
+                    Some(rerun),
+                );
+            }
+            if state.public_powers {
+                report.line(
+                    Level::Warn,
+                    "Portal role",
+                    &format!(
+                        "{role} may still take advisory locks, make temporary tables, large objects or tables in this database"
+                    ),
+                    Some("Run deploy/requests-role.sql as postgres"),
+                );
+            }
+        }
+        Err(e) => report.line(
+            Level::Warn,
+            "Portal role",
+            &format!("{role} was not read: {e}"),
+            None,
+        ),
+    }
+}
+
+/// `singularrd doctor` in the portal's container (`SINGULARR_FACE=requests`): its configuration,
+/// its proxies, its database login and that login's grants, as its start and `/readyz` check them.
+async fn run_portal() -> ExitCode {
+    let mut report = Report { failed: false };
+    let config = match RequestsFaceConfig::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            report.line(
+                Level::Fail,
+                "Configuration",
+                &e.to_string(),
+                Some("Set the variable and restart"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    report.line(
+        Level::Ok,
+        "Configuration",
+        "Singularr Requests, read from the environment",
+        None,
+    );
+    for warning in &config.warnings {
+        report.line(
+            Level::Warn,
+            "Configuration",
+            warning,
+            Some("See the environment table in the README"),
+        );
+    }
+    proxies(
+        &mut report,
+        "Proxies",
+        FACE_PROXIES_VAR,
+        &config.trusted_proxies,
+        "each peer is a client of its own, and every visitor behind an unlisted proxy is one",
+    );
+    match db::connect_url(&config.database_url, 2).await {
+        Err(e) => report.line(
+            Level::Fail,
+            "Database",
+            &format!("{} unreachable: {e}", redact_url(&config.database_url)),
+            Some("Check SINGULARR_REQUESTS_DATABASE_URL"),
+        ),
+        Ok(pool) => {
+            match requests_store::face_ready(&pool).await {
+                Ok(()) => report.line(
+                    Level::Ok,
+                    "Portal role",
+                    "Reads every view and may make every insert of this version",
+                    None,
+                ),
+                Err(e) => report.line(Level::Fail, "Portal role", e.words(), None),
+            }
+            match requests_store::face_has_public_powers(&pool).await {
+                Ok(false) => {}
+                Ok(true) => report.line(
+                    Level::Warn,
+                    "Portal role",
+                    "May still take advisory locks, make temporary tables, large objects or tables in this database",
+                    Some("Run deploy/requests-role.sql as postgres"),
+                ),
+                Err(e) => report.line(Level::Warn, "Portal role", &e.to_string(), None),
+            }
+        }
+    }
+    finish(report)
+}
+
+/// The doctor's last line and its exit status.
+fn finish(report: Report) -> ExitCode {
+    if report.failed {
+        println!("doctor: a check failed");
+        ExitCode::FAILURE
+    } else {
+        println!("doctor: all checks passed");
+        ExitCode::SUCCESS
+    }
+}
+
 pub async fn run() -> ExitCode {
+    if matches!(Face::from_env(&ProcessEnv), Ok(Face::Requests)) {
+        return run_portal().await;
+    }
     let mut report = Report { failed: false };
     let config = match Config::from_env() {
         Ok(config) => config,
@@ -147,6 +317,16 @@ pub async fn run() -> ExitCode {
                     Some("Check the database server"),
                 ),
             }
+            match db::owner_may_lock(&pool).await {
+                Ok(()) => report.line(
+                    Level::Ok,
+                    "Database login",
+                    "May take the locks of the migrations and the journal",
+                    None,
+                ),
+                Err(words) => report.line(Level::Fail, "Database login", &words, None),
+            }
+            portal_role(&mut report, &pool, &config).await;
             match db::pending_migrations(&pool).await {
                 Ok(pending) if pending.is_empty() => {
                     report.line(Level::Ok, "Migrations", "All applied", None)
@@ -166,6 +346,14 @@ pub async fn run() -> ExitCode {
             }
         }
     }
+
+    proxies(
+        &mut report,
+        "Proxies",
+        singularr::core::identity::TRUSTED_PROXIES_VAR,
+        Edge::from_env(&ProcessEnv).trusted(),
+        "no identity header is trusted, so nobody signs in through a proxy",
+    );
 
     // Policy file.
     match policy::load(&config.policy_path) {
@@ -456,13 +644,7 @@ pub async fn run() -> ExitCode {
         }
     }
 
-    if report.failed {
-        println!("doctor: a check failed");
-        ExitCode::FAILURE
-    } else {
-        println!("doctor: all checks passed");
-        ExitCode::SUCCESS
-    }
+    finish(report)
 }
 
 #[cfg(test)]

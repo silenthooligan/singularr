@@ -89,6 +89,10 @@ pub const TOOLKIT_DEFAULT: &str = "/toolkit";
 /// Why a run stops at staged while Tdarr's `enqueue` is read-only (copy rule 10).
 pub const NEEDS_ENQUEUE: &str = "Needs write access to Tdarr";
 
+/// Why a retry, or a retry's record removal, waits: a Tdarr worker is on the run's file, and
+/// queueing it again would put a second worker on it.
+pub const WORKER_ON_FILE: &str = "A worker is on the file";
+
 /// The classes of a failure.
 pub const LOST: &str = "lost";
 pub const STEP: &str = "step";
@@ -666,20 +670,33 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
                     || (r.cancel_asked_at.is_some() && r.act_id.is_none()))
         })
         .collect();
+    // Tdarr's worker list unread leaves the runs in Tdarr as they are until the next pass. The
+    // hand-back pass and the sweep go on whatever Tdarr answers: an earlier import's withdrawal
+    // never waits on the worker (review r4 12).
     if !in_tdarr.is_empty() {
-        let workers = processor.workers().await.map_err(|e| e.to_string())?;
-        for run in &in_tdarr {
-            match follow(deps, processor, run, &workers).await {
-                Ok(Moved::Closed) => done.closed += 1,
-                Ok(Moved::Yes) => done.moved += 1,
-                Ok(Moved::No) => {}
-                Err(e) => tracing::warn!(run = %run.id, error = %e, "a run was not followed"),
+        match processor.workers().await {
+            Ok(workers) => {
+                for run in &in_tdarr {
+                    match follow(deps, processor, run, &workers).await {
+                        Ok(Moved::Closed) => done.closed += 1,
+                        Ok(Moved::Yes) => done.moved += 1,
+                        Ok(Moved::No) => {}
+                        Err(e) => {
+                            tracing::warn!(run = %run.id, error = %e, "a run was not followed")
+                        }
+                    }
+                }
             }
+            Err(e) => tracing::warn!(error = %e, "Tdarr's workers were not read"),
         }
     }
     // The runs Tdarr finished: their output handed back (part P5).
     done.moved += super::handback::pass(deps, processor.id()).await?;
     done.cleared = sweep(deps).await.map_err(db)?;
+    // The originals the placement worker keeps, released once the owner's retention passed.
+    if let Err(e) = super::handback::release_retained(deps).await {
+        tracing::warn!(error = %e, "retained originals were not released");
+    }
     Ok(done)
 }
 
@@ -1439,8 +1456,16 @@ fn held_by_another(e: &sqlx::Error) -> bool {
 
 /// Retry a run that failed: queued again in its class, marked so that once it is admitted Tdarr's
 /// record of its file is removed first (a no-op when Tdarr holds none) and then it is handed over;
-/// the toolkit skips the steps done.
-pub async fn retry(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryError> {
+/// the toolkit skips the steps done. Refused while a Tdarr worker is on the file: an enqueue Tdarr
+/// took after its last read (or after a person said it was not sent) may be working it, and a
+/// second queue of the file would run beside it. The record removal checks the workers again. A
+/// hand-back's retry needs no worker: it reads only the manager.
+pub async fn retry(
+    deps: &RunsDeps,
+    processor: Option<&Arc<dyn Processor>>,
+    id: &str,
+    actor: &str,
+) -> Result<Run, RetryError> {
     let run = store::one(&deps.pool, id)
         .await?
         .filter(|r| r.controller)
@@ -1458,6 +1483,18 @@ pub async fn retry(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryE
     }
     if !deps.engines.access.allows(&run.integration, RECORD_REMOVE) {
         return Err(Refused::ReadOnly(NEEDS_ENQUEUE.to_string()).into());
+    }
+    let Some(processor) = processor.filter(|p| p.id() == run.integration) else {
+        return Err(Refused::NotNow(format!("{} is not configured", run.integration)).into());
+    };
+    if let Some(path) = run.queue_path.as_deref() {
+        let footprint = match processor.file(path).await? {
+            FileAnswer::Known(f) => f.footprint,
+            _ => None,
+        };
+        if worker_on(&processor.workers().await?, path, footprint.as_deref()).is_some() {
+            return Err(Refused::NotNow(WORKER_ON_FILE.to_string()).into());
+        }
     }
     let source = run.source_path.as_deref().unwrap_or_default();
     if store::open_of_any_source(&deps.pool, source)
@@ -1711,7 +1748,7 @@ pub fn steps_now(steps: &[StepRow], evidence: &[Option<Value>], worked_on: bool)
 }
 
 /// The worker on a run: its queue path, or the footprint Tdarr's record of the file carries.
-fn worker_on<'w>(
+pub(crate) fn worker_on<'w>(
     workers: &'w [ProcessorWorker],
     path: &str,
     footprint: Option<&str>,
@@ -2097,6 +2134,24 @@ impl Handler for RunsJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The placement worker binds its receipts to the print the controller records.
+    #[test]
+    fn the_worker_and_the_controller_print_a_file_alike() {
+        let dir = std::env::temp_dir().join(format!("singularr-print-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, size) in [("small", 3u64), ("large", (17u64 << 20) + 5)] {
+            let path = dir.join(name);
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                fingerprint(&path, size).unwrap(),
+                singularr_platform::placement::sampled_print(&std::fs::File::open(&path).unwrap())
+                    .unwrap()
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn root(id: &str, path: &str) -> Root {
         Root {

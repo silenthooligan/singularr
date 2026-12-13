@@ -20,6 +20,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 /// and reads the gap from the table.
 const CHANNEL_CAPACITY: usize = 2048;
 
+/// How long a transaction waits for the journal's database lock before it gives up.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// What a journal transaction proves before it commits: the lease of the job whose run writes
 /// it (`runtime::Lease`).
 #[async_trait]
@@ -34,6 +37,8 @@ pub struct Journal {
     gate: Arc<Mutex<()>>,
     /// Checked by each transaction before its commit.
     fence: Option<Arc<dyn Fence>>,
+    /// How long a transaction waits for the journal's database lock ([`LOCK_WAIT`]).
+    lock_wait: std::time::Duration,
 }
 
 impl Default for Journal {
@@ -49,7 +54,21 @@ impl Journal {
             tx,
             gate: Arc::new(Mutex::new(())),
             fence: None,
+            lock_wait: LOCK_WAIT,
         }
+    }
+
+    /// This journal with another wait for the journal's database lock. Tests make it shorter.
+    pub fn with_lock_wait(self, wait: std::time::Duration) -> Journal {
+        Journal {
+            lock_wait: wait,
+            ..self
+        }
+    }
+
+    /// How long a transaction of this journal waits for the journal's database lock.
+    pub fn lock_wait(&self) -> std::time::Duration {
+        self.lock_wait
     }
 
     /// This journal with a fence: each of its transactions commits only once `fence` holds.
@@ -109,7 +128,8 @@ impl JournalTx {
     /// Append events in order. Returns them with their ids, so a later event can name an
     /// earlier one as its cause.
     pub async fn append(&mut self, events: Vec<NewEvent>) -> Result<Vec<Event>, sqlx::Error> {
-        let stored = super::store::append_events(&mut self.tx, &events).await?;
+        let stored =
+            super::store::append_events(&mut self.tx, &events, self.journal.lock_wait).await?;
         self.pending.extend(stored.iter().cloned());
         Ok(stored)
     }

@@ -268,7 +268,8 @@ async fn synced_viewers_survive_upgrade_and_owner_blocks_take_precedence_over_sy
     };
     db::MIGRATOR.run_to(43, &t.pool).await.unwrap();
     face_data(&t.pool).await;
-    let (role, face) = face_role(&t).await;
+    // The role as an installation of the previous release has it.
+    let (role, face) = previous_face_role(&t).await;
     let id = 1_000_007;
     let before = sign_viewer(&face, id).await.unwrap();
     let missing = sign_viewer(&face, 1_000_001).await.unwrap();
@@ -277,6 +278,22 @@ async fn synced_viewers_survive_upgrade_and_owner_blocks_take_precedence_over_sy
         .await
         .unwrap();
     db::migrate(&t.pool).await.unwrap();
+    // Its grants are behind the schema until the next start keeps the role. The sessions of
+    // the earlier version stay through both.
+    assert!(matches!(
+        rs::face_ready(&face).await,
+        Err(rs::FaceNotReady::Role(_))
+    ));
+    assert_eq!(
+        portal_role::keep(&t.pool, &portal_config(&role)).await,
+        Kept::Granted {
+            role: role.clone(),
+            password_set: false
+        }
+    );
+    rs::face_ready(&face)
+        .await
+        .expect("ready once the role is kept");
     assert_eq!(
         rs::face_session(&face, &before)
             .await

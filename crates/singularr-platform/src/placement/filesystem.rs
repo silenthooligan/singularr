@@ -481,7 +481,15 @@ fn reclaim_unpublished(
     Ok(())
 }
 
-// A private receipt binds the verified data to the exact inodes and metadata at publication.
+// A private receipt binds the verified data to the exact inodes at publication: device, inode,
+// length and the sampled print. Times and modes are left out: a manager's file date setting, a
+// permission setting or an ACL tool may change them, and the content stays what was placed.
+fn identity(file: &File) -> io::Result<(u64, u64, u64, String)> {
+    let m = file.metadata()?;
+    Ok((m.dev(), m.ino(), m.len(), super::sampled_print(file)?))
+}
+
+// The receipt of a placement published before receipts left times out: inode and times.
 fn stamp(file: &File) -> io::Result<[i128; 7]> {
     let m = file.metadata()?;
     Ok([
@@ -502,25 +510,58 @@ fn backup_dir(roots: &WriterRoots, request: &Placement, create: bool) -> io::Res
     open_dir(&journal, request.id.to_string().as_ref())
 }
 
+/// The installed file and the retained original as a receipt records them.
 fn stamps(
     roots: &WriterRoots,
     job: &File,
     dest: &Location<'_>,
     request: &Placement,
 ) -> io::Result<Vec<u8>> {
+    let (installed, retained) = receipt_files(roots, job, dest, request)?;
+    let retained = retained.as_ref().map(identity).transpose()?;
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "v": 2,
+        "installed": identity(&installed)?,
+        "retained": retained,
+    }))?)
+}
+
+fn receipt_files(
+    roots: &WriterRoots,
+    job: &File,
+    dest: &Location<'_>,
+    request: &Placement,
+) -> io::Result<(File, Option<File>)> {
     let installed = regular(&dest.parent, dest.name)?;
     if !same_file(&installed, &regular(job, "ready".as_ref())?)? {
         return Err(Error::other("the installed file changed"));
     }
     let retained = if request.expected.is_some() && request.mode != Destination::CopyToFolder {
-        Some(stamp(&regular(
+        Some(regular(
             &backup_dir(roots, request, false)?,
             "original".as_ref(),
-        )?)?)
+        )?)
     } else {
         None
     };
-    Ok(serde_json::to_vec(&(stamp(&installed)?, retained))?)
+    Ok((installed, retained))
+}
+
+/// A recorded receipt still holds: the installed file and the retained original are the ones it
+/// recorded. A receipt of an earlier worker recorded inode and times.
+fn receipt_holds(
+    roots: &WriterRoots,
+    job: &File,
+    dest: &Location<'_>,
+    request: &Placement,
+    recorded: &[u8],
+) -> io::Result<bool> {
+    if serde_json::from_slice::<serde_json::Value>(recorded).is_ok_and(|v| v.get("v").is_some()) {
+        return Ok(stamps(roots, job, dest, request)? == recorded);
+    }
+    let (installed, retained) = receipt_files(roots, job, dest, request)?;
+    let retained = retained.as_ref().map(stamp).transpose()?;
+    Ok(serde_json::to_vec(&(stamp(&installed)?, retained))? == recorded)
 }
 
 fn record_placement(
@@ -571,6 +612,12 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
     if bytes != serde_json::to_vec(request)? {
         return Err(Error::other("placement receipt belongs to another request"));
     }
+    if present(&job, RELEASED.as_ref())?.is_some() {
+        return Err(Error::new(
+            io::ErrorKind::InvalidData,
+            "The placement's retained files were released",
+        ));
+    }
     let Some(marker) = present(&job, "placed".as_ref())? else {
         // An exclusive lock identifies an active copy. The startup pass resolves an interruption.
         return match flock(&job, FlockOperation::NonBlockingLockShared) {
@@ -584,7 +631,7 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
     };
     let mut recorded = Vec::new();
     marker.take(1024).read_to_end(&mut recorded)?;
-    if recorded != stamps(roots, &job, &dest, request)? {
+    if !receipt_holds(roots, &job, &dest, request, &recorded)? {
         return Err(Error::other("installed file or recovery copy has changed"));
     }
     Ok(Some(Receipt {
@@ -592,6 +639,94 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
         path: request.destination.clone(),
         output: request.output.clone(),
     }))
+}
+
+/// The marker of a placement whose retained files were released.
+const RELEASED: &str = "released";
+
+/// Release what a finished placement retains: the verified copy of the displaced original and
+/// the private link to the installed output. Only while the installed file and the retained copy
+/// are the ones its receipt recorded: the replacement is still in the library. The intent and the
+/// receipt record stay, with a marker. A release cut short is finished by the next one. Answers
+/// the bytes of the original this call removed.
+pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u64> {
+    let dest = locate(&roots.libraries, &request.destination)?;
+    let job = match child(&dest.root, RECOVERY.as_ref())
+        .and_then(|r| child(&r, request.id.to_string().as_ref()))
+    {
+        Ok(job) => job,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::new(
+                io::ErrorKind::NotConnected,
+                "No placement journal",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    match flock(&job, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(Errno::AGAIN) => {
+            return Err(Error::new(
+                io::ErrorKind::WouldBlock,
+                "The placement is in progress",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let Some(mut saved) = present(&job, "intent.json".as_ref())? else {
+        return Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "No placement intent",
+        ));
+    };
+    let mut bytes = Vec::new();
+    (&mut saved).take(32_769).read_to_end(&mut bytes)?;
+    if bytes != serde_json::to_vec(request)? {
+        return Err(Error::other("placement release belongs to another request"));
+    }
+    if present(&job, RELEASED.as_ref())?.is_none() {
+        let Some(marker) = present(&job, "placed".as_ref())? else {
+            return Err(Error::new(
+                io::ErrorKind::InvalidData,
+                "The placement did not finish. Its retained files stay for review.",
+            ));
+        };
+        let mut recorded = Vec::new();
+        marker.take(1024).read_to_end(&mut recorded)?;
+        if !receipt_holds(roots, &job, &dest, request, &recorded).unwrap_or(false) {
+            return Err(Error::new(
+                io::ErrorKind::InvalidData,
+                "The library file changed since the placement. Its retained files stay for review.",
+            ));
+        }
+        publish_record(&job, RELEASED, b"")?;
+    }
+    let mut freed = 0;
+    if request.expected.is_some() && request.mode != Destination::CopyToFolder {
+        let backup = match backup_dir(roots, request, false) {
+            Ok(backup) => Some(backup),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(backup) = backup {
+            if let Some(original) = present(&backup, "original".as_ref())? {
+                freed = original.metadata()?.len();
+            }
+            for name in [
+                "original",
+                "original.verified",
+                "original.snapshot",
+                "original.tmp",
+            ] {
+                remove_partial(&backup, name)?;
+            }
+            backup.sync_all()?;
+        }
+    }
+    // A second name of the installed file: the library's own entry stays.
+    remove_partial(&job, "ready")?;
+    job.sync_all()?;
+    Ok(freed)
 }
 
 /// The worker is the sole owner of its journal and never unlinks an existing library entry.
@@ -636,6 +771,9 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
             return Err(Error::other(
                 "the placement ID already names another request",
             ));
+        }
+        if present(&job, RELEASED.as_ref())?.is_some() {
+            return Err(Error::other("the placement's retained files were released"));
         }
     } else {
         if present(&job, "preparing".as_ref())?.is_none()

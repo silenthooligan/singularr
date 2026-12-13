@@ -7,6 +7,43 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 /// Serializes every transaction that appends to the journal, so ids are committed in order.
 const JOURNAL_LOCK: i64 = 0x4d51_4a52_4e4c;
 
+/// What a writer is told when another session holds the journal's lock past the wait.
+pub const JOURNAL_HELD: &str =
+    "Another database session holds the journal's lock: the change was not saved. Try again.";
+
+/// Whether an error is PostgreSQL's `lock_timeout` (55P03, lock_not_available).
+pub fn lock_timed_out(e: &sqlx::Error) -> bool {
+    e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03")
+}
+
+/// Take the journal's lock for the transaction, waiting at most `wait`. The transaction's own
+/// `lock_timeout` is as it was afterwards. A wait that runs out is [`JOURNAL_HELD`], and the
+/// transaction is then aborted.
+async fn lock_journal(
+    conn: &mut PgConnection,
+    wait: std::time::Duration,
+) -> Result<(), sqlx::Error> {
+    let millis = wait.as_millis().clamp(1, i32::MAX as u128);
+    // One round trip: keep the setting, bound the wait, take the lock, put the setting back.
+    let statement = format!(
+        "SELECT set_config('singularr.lock_timeout_before', current_setting('lock_timeout'), true);
+         SET LOCAL lock_timeout = {millis};
+         SELECT pg_advisory_xact_lock({JOURNAL_LOCK});
+         SELECT set_config('lock_timeout', current_setting('singularr.lock_timeout_before'), true);"
+    );
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if lock_timed_out(&e) => {
+            tracing::warn!("{JOURNAL_HELD}");
+            Err(sqlx::Error::InvalidArgument(JOURNAL_HELD.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(|_| ())
 }
@@ -33,18 +70,17 @@ pub struct NewEvent {
 
 const EVENT_COLUMNS: &str = "id, at, kind, subject_type, subject_id, actor, cause, body";
 
-/// Append events, in order, inside the caller's transaction. Returns them with their ids.
+/// Append events, in order, inside the caller's transaction. Returns them with their ids. The
+/// journal's lock is waited for at most `wait` ([`JOURNAL_HELD`] after that).
 pub async fn append_events(
     conn: &mut PgConnection,
     events: &[NewEvent],
+    wait: std::time::Duration,
 ) -> Result<Vec<Event>, sqlx::Error> {
     if events.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(JOURNAL_LOCK)
-        .execute(&mut *conn)
-        .await?;
+    lock_journal(conn, wait).await?;
     let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
     let subject_types: Vec<&str> = events.iter().map(|e| e.subject_type.as_str()).collect();
     let subject_ids: Vec<&str> = events.iter().map(|e| e.subject_id.as_str()).collect();

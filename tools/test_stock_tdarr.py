@@ -6,6 +6,7 @@
 Requires Docker on Linux. No ports, host mounts or existing service credentials are used.
 """
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -53,7 +54,7 @@ def run_detail(owner, started, state):
 
 
 def check(image):
-    name = "singularr-stock-" + secrets.token_hex(6)
+    name = "singularr-stock-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(6)
     td, pg, app, vol = [f"{name}-{suffix}" for suffix in ("td", "pg", "app", "media")]
     edge, password = secrets.token_hex(24), secrets.token_hex(24)
 

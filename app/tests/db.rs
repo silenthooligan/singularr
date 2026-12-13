@@ -25,7 +25,7 @@ use singularr::core::error::AppError;
 use singularr::core::journal::Journal;
 use singularr::core::model::{Area, EventQuery, Grant, NewApiKey, Paging, SINGULARR};
 use singularr::core::outbound::recorded::Recorded;
-use singularr::core::outbound::{Allowlist, Body as Sent, Method, Outbound};
+use singularr::core::outbound::{Allowlist, Body as Sent, Method, Outbound, Transport};
 use singularr::core::runtime;
 use singularr::core::{db, store as core_store};
 use singularr::engines::RequestSite;
@@ -79,6 +79,12 @@ mod movie_browse_index;
 mod movie_browse_worker;
 #[path = "db_cases/native_catalog.rs"]
 mod native_catalog;
+#[path = "db_cases/native_decision.rs"]
+mod native_decision;
+#[path = "db_cases/native_grab.rs"]
+mod native_grab;
+#[path = "db_cases/portal_sign_in.rs"]
+mod portal_sign_in;
 #[path = "db_cases/release_inbox.rs"]
 mod release_inbox;
 #[path = "db_cases/requests_speed.rs"]
@@ -116,6 +122,11 @@ impl TestDb {
     /// A database with no migration applied. `None` when no test server is configured.
     async fn bare(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+            assert!(
+                std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+                "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+            );
             eprintln!(
                 "{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)"
             );
@@ -170,6 +181,16 @@ fn uuid_like() -> String {
 }
 
 fn outbound(recorded: Arc<Recorded>) -> Outbound {
+    outbound_through(recorded)
+}
+
+/// The way out of [`outbound`] through another transport.
+fn outbound_through(transport: Arc<dyn Transport>) -> Outbound {
+    Outbound::with_transport(test_allowlist(), transport)
+}
+
+/// The allowlist of [`outbound`]: the metadata providers and the engines the tests record.
+fn test_allowlist() -> Allowlist {
     let mut allow = Allowlist::with_metadata_providers();
     allow.allow_engine("radarr", RADARR, &[]).unwrap();
     allow.allow_engine("radarr-4k", RADARR4K, &[]).unwrap();
@@ -190,7 +211,7 @@ fn outbound(recorded: Arc<Recorded>) -> Outbound {
         .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
         .unwrap();
     allow.allow_service("meilisearch", MEILI).unwrap();
-    Outbound::with_transport(allow, recorded)
+    allow
 }
 
 fn arr(
@@ -5429,7 +5450,8 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(recorded.len(), 11, "{recorded:?}");
+    // Radarr's six, Sonarr's five and the grab of the qBittorrent the state lists.
+    assert_eq!(recorded.len(), 12, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -7875,6 +7897,21 @@ async fn face_role(t: &TestDb) -> (String, PgPool) {
     (role, pool)
 }
 
+/// The portal's role as the role script of the previous release (0.2.2, kept as the fixture
+/// `requests-role-0.2.2.sql`) made it, by hand as the server's superuser, under a name of this
+/// test's own, with the tests' password. The pool signs in as it over TCP.
+async fn previous_face_role(t: &TestDb) -> (String, PgPool) {
+    let role = format!("mq_face_{}", uuid_like());
+    let script = fixture("requests-role-0.2.2.sql").replace("singularr_requests", &role);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+        .execute(&t.pool)
+        .await
+        .expect("the previous release's script applies");
+    give_password(&t.pool, &role, &portal_password()).await;
+    let pool = sign_in(&t.name, &role, &portal_password()).await;
+    (role, pool)
+}
+
 /// The portal role's password in these tests. The gate sets a new one for each run. Its server
 /// logs every DDL statement. The gate checks that this log never holds the password
 /// (tools/gate.sh).
@@ -7951,6 +7988,11 @@ async fn give_password(admin: &PgPool, role: &str, password: &str) {
 /// database, for what only a superuser reads (pg_authid). `None` without a test server.
 async fn owned_db(test: &str, createrole: bool) -> Option<(TestDb, String, PgPool)> {
     let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+        // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+        assert!(
+            std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+            "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+        );
         eprintln!("{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)");
         return None;
     };
@@ -8412,9 +8454,9 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
         assert!(rs::insert_intent(&face, &token, &bad).await.is_err());
     }
 
-    // Sign-out ends the session.
-    rs::end_session(&face, &hash).await.unwrap();
-    rs::end_session(&face, &hash).await.unwrap();
+    // Sign-out ends the session, once.
+    assert!(rs::end_session(&face, &token).await.unwrap());
+    assert!(!rs::end_session(&face, &token).await.unwrap());
     assert!(rs::face_session(&face, &token).await.unwrap().is_none());
     assert!(
         rs::face_my_requests(&face, &token)
@@ -9179,6 +9221,7 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     let pin = singularr::face::session::pin_cookie_value(
         &config.session_secret,
         4243,
+        &singularr::face::session::new_client_id(),
         chrono::Utc::now().timestamp() + 600,
     );
     let other = singularr::face::routes::router(singularr::face::routes::FaceState::new(
@@ -12999,7 +13042,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     );
 
     // By default Singularr observes: every integration is read, and only the processing
-    // services and the managers have actions that could be allowed.
+    // services, the managers and the download clients that add releases have actions that could
+    // be allowed.
     let ws = get_ok(&app, "/api/v1/workspace").await;
     assert_eq!(
         (&ws["mode"], &ws["acting"]),
@@ -13064,6 +13108,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 manager.clone()
             } else if panel["id"] == "sonarr" {
                 sonarr_actions.clone()
+            } else if panel["id"] == "qbittorrent" {
+                json!([{"id": "grab", "label": "Add a release", "access": "read"}])
             } else {
                 json!([])
             },
@@ -22358,6 +22404,25 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
     .await;
     assert!(!matches!(stale, Ok(Ok(_))));
     workers.close().await;
+    // A dropped connection ends its server session a moment later, and a session's advisory lock
+    // lasts until then: until the sibling's session is gone, a replica of another configuration
+    // is refused at once. Wait for the server to release every lock of the closed sessions.
+    let mut released = false;
+    for _ in 0..200 {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        if held == 0 {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(released, "the closed sessions' advisory locks are released");
     let next = Lease::acquire(&second, 0).await.unwrap();
     assert!(next.authority.ready(&t.pool).await);
     sqlx::query("UPDATE plex_connection SET revision = revision + 1 WHERE singleton")

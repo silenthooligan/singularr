@@ -906,6 +906,14 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .by_default(Fallback::Int(604_800))
                     .saves(),
+                    Field::new(
+                        "jobs.processing.keepOriginals",
+                        "Replaced originals kept",
+                        Kind::Duration { min: 0 },
+                        "0: kept until a time is set",
+                    )
+                    .by_default(Fallback::Int(0))
+                    .saves(),
                 ],
             },
             Group {

@@ -121,6 +121,9 @@ pub struct PageCache {
     /// How each processing service answers now, and what their workers are on: filled and
     /// kept by `api::processing`.
     pub processing: Slot<crate::processing::service::Live>,
+    /// What each manager said of how it names files and of the custom formats it writes into
+    /// names, and the naming previews running: kept by `api::naming`.
+    pub(crate) naming: crate::api::naming::NamingBook,
 }
 
 impl PageCache {

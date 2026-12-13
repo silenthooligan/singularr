@@ -757,6 +757,10 @@ pub fn named_like_a_secret(name: &str) -> bool {
             .any(|end| name.ends_with(end))
 }
 
+/// The variable that lists the proxies in front of Singularr Requests whose `X-Forwarded-For`
+/// names the client its limits count.
+pub const FACE_PROXIES_VAR: &str = "SINGULARR_REQUESTS_TRUSTED_PROXY_IPS";
+
 /// The whole environment of Singularr Requests: its database login (the role of `deploy/requests-role.sql`),
 /// its session secret, the TMDB read token and its public address. Nothing else.
 #[derive(Clone)]
@@ -770,6 +774,12 @@ pub struct RequestsFaceConfig {
     pub public_url: String,
     pub db_max_connections: u32,
     pub http_timeout: Duration,
+    /// The proxies in front of the portal (`SINGULARR_REQUESTS_TRUSTED_PROXY_IPS`): from one
+    /// of them the limits count the address it put last in `X-Forwarded-For`, from any other
+    /// peer the peer. Unset, every peer counts as itself.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    /// Values that could not be used, each with what was done instead. Logged at the start.
+    pub warnings: Vec<String>,
 }
 
 fn watch_region(env: &dyn Env) -> String {
@@ -830,6 +840,16 @@ impl RequestsFaceConfig {
             ));
         }
         let mut warnings = Vec::new();
+        let listed = set(env, FACE_PROXIES_VAR).unwrap_or_default();
+        let trusted_proxies = singularr_platform::identity::parse_trusted(&listed);
+        for entry in listed.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if entry.parse::<std::net::IpAddr>().is_err() {
+                warnings.push(format!(
+                    "{FACE_PROXIES_VAR} holds `{entry}`, which is no address: it is left out"
+                ));
+            }
+        }
+        let http_timeout = seconds(env, "SINGULARR_HTTP_TIMEOUT_SECS", 15, 5, &mut warnings);
         Ok(RequestsFaceConfig {
             database_url,
             session_secret,
@@ -840,7 +860,9 @@ impl RequestsFaceConfig {
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(5)
                 .clamp(2, 10),
-            http_timeout: seconds(env, "SINGULARR_HTTP_TIMEOUT_SECS", 15, 5, &mut warnings),
+            http_timeout,
+            trusted_proxies,
+            warnings,
         })
     }
 }
@@ -868,6 +890,16 @@ impl fmt::Display for RequestsFaceConfig {
             f,
             "  SINGULARR_WATCH_REGION            {}",
             self.watch_region
+        )?;
+        let proxies: Vec<String> = self.trusted_proxies.iter().map(|p| p.to_string()).collect();
+        writeln!(
+            f,
+            "  {FACE_PROXIES_VAR} {}",
+            if proxies.is_empty() {
+                "(none: each peer is a client)".to_string()
+            } else {
+                proxies.join(", ")
+            }
         )?;
         write!(f, "  SINGULARR_REQUESTS_PUBLIC_URL     {}", self.public_url)
     }
@@ -3025,6 +3057,30 @@ mod tests {
         assert_eq!(Face::from_env(&e).unwrap(), Face::Requests);
         let e = BTreeMap::from([("SINGULARR_FACE", "public")]);
         assert!(matches!(Face::from_env(&e), Err(ConfigError::Invalid(..))));
+    }
+
+    /// The proxies in front of the portal are its own list. An entry that is no address is
+    /// left out with a warning that names it.
+    #[test]
+    fn the_portal_reads_its_own_proxy_list() {
+        let c = RequestsFaceConfig::from(&face_env()).unwrap();
+        assert!(c.trusted_proxies.is_empty() && c.warnings.is_empty());
+        let mut env = face_env();
+        env.insert(
+            "SINGULARR_REQUESTS_TRUSTED_PROXY_IPS",
+            "192.0.2.10, 2001:db8::10, 192.0.2.0/24",
+        );
+        let c = RequestsFaceConfig::from(&env).unwrap();
+        assert_eq!(
+            c.trusted_proxies,
+            vec![
+                "192.0.2.10".parse::<std::net::IpAddr>().unwrap(),
+                "2001:db8::10".parse().unwrap()
+            ]
+        );
+        assert_eq!(c.warnings.len(), 1);
+        assert!(c.warnings[0].contains("192.0.2.0/24"), "{:?}", c.warnings);
+        assert!(c.to_string().contains("192.0.2.10, 2001:db8::10"));
     }
 
     #[test]

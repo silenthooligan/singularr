@@ -53,6 +53,8 @@ Read the screen with a single item, with several similar items, and with informa
 | Not released | Not out yet |
 | Recording | Tape |
 | Retention | Cleanup rules, lifecycle |
+| Replaced original | Recovery copy, backup (the original a placement displaced, kept by the placement worker) |
+| Kept output | Leftover, orphan output (the output a failed, refused or canceled run keeps) |
 
 ## Before and after
 
