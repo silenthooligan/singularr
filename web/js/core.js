@@ -1297,8 +1297,8 @@
     const t = localStorage.getItem('mq:theme'); if (t && t !== 'horizon') doc.documentElement.dataset.theme = t;
     if (localStorage.getItem('mq:density') === 'compact') doc.documentElement.dataset.density = 'compact';
   } catch { /* private mode */ }
-  /* Static previews can declare sample mode. Older previews serve the sample workspace
-     alongside their HTML. A failed API request in a product install stays a service error. */
+  /* A page can declare the demo (data-source="sample"), and a page served with the sample
+     workspace beside it is the demo. A failed API request in a product install stays a service error. */
   let unreached = null;
   async function hasSampleWorkspace() {
     try {

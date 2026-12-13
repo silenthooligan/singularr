@@ -1,7 +1,7 @@
 /* Setup: the first run, guided steps on one centered page without the shell (body data-face="setup").
    It is Settings in another order: the same samples and routes (integrations, indexers, libraries, people,
    settings) and the same field kit. The server checkpoints active owner setup. Manual reruns and
-   static previews navigate by the step in the address.
+   the demo navigate by the step in the address.
 
    The Native path, the default, asks for what Singularr cannot do by itself: a media server, a download client and
    an indexer, then the libraries. The Connected path connects the managers an owner runs instead. */

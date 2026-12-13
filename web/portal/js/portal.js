@@ -16,7 +16,7 @@
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
   };
   /* The key request.js keeps this browser's requests under (see MQ.request.local). */
-  const LOCAL = 'mq:preview:requests';
+  const LOCAL = 'mq:demo:requests';
   const CANCELED = 'mq:portal:canceled';
 
   /* The portal has no workspace.json. MQ.page asks for it, so it is answered from me.json. */

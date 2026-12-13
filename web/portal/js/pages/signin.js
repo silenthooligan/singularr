@@ -1,5 +1,5 @@
 /* Sign in: a centered card with the one way in, Plex. No shell. In the app the button starts the
-   plex.tv PIN flow; the preview goes straight to Discover. */
+   plex.tv PIN flow; the demo goes straight to Discover. */
 (() => {
   'use strict';
   const { html, icon } = MQ;
