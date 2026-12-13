@@ -38,7 +38,7 @@ libc = "0.2"
 subtle = "2.6"
 uuid = { version = "1", features = ["serde", "v4"] }
 utoipa = { version = "6", features = ["chrono"] }
-metrics = "0.24"
+metrics = "0.25"
 # Mail (smtp): TLS over tokio with the crates sqlx and reqwest already build on. No default
 # features: each feature named here is one the lock file already resolves.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
