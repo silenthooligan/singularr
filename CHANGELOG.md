@@ -3,7 +3,9 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
-## Unreleased
+## 0.2.3 (beta)
+
+0.2.3 is cut from the development line, not from the 0.2 maintenance line. Besides its security fixes (under Security below) it carries every change made since 0.2.2, listed here, with their database migrations: back up the database before upgrading, and read the lines that begin with Upgrade.
 
 - Memory: the image limits glibc's malloc to two arenas (`MALLOC_ARENA_MAX=2`). On a library of about 5,000 titles the process held about 900 MiB after a day, growing one 64 MiB arena at a time; with the limit it holds under 400 MiB. An installation that sets `MALLOC_ARENA_MAX` itself keeps its value.
 - Upgrade, Compose: Meilisearch upgrades its data in place when its image changes (`MEILI_UPGRADE_DB` in `docker-compose.yml`). This release moves Meilisearch from 1.58 to 1.60, and 1.60 refuses 1.58's data without it: take the new `docker-compose.yml` with the new image. A compose file kept from 0.2.2 leaves search on Singularr's built-in index until the `search` volume is removed, after which the next index pass refills it.
