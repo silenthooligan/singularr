@@ -3,7 +3,7 @@
 
 use super::model::{Filter, Play, PlayRecord, SortKey};
 use chrono::{DateTime, NaiveDate, Utc};
-use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 
 const COLUMNS: &str = "p.id, p.updated_at, p.server, p.rating_key, p.show_key, p.title_id,
         p.kind, p.title, p.show_title, p.season, p.episode, p.year, p.library_key,
@@ -30,30 +30,78 @@ const WRITTEN: &str = "server, rating_key, show_key, title_id, kind, title, show
 /// How many columns [`WRITTEN`] names.
 const WRITTEN_COUNT: usize = 53;
 
-/// The stored play a source's record names by the source's own id. A session's id names an
-/// open play alone: Jellyfin and Emby name a play by the session and the item. The pair comes
-/// back when the item is played again after that play ended.
-pub async fn by_source(
-    conn: &mut PgConnection,
-    r: &PlayRecord,
-) -> Result<Option<Play>, sqlx::Error> {
+/// The stored plays a source's record names by the source's own id, oldest first: the open play
+/// of its session on its server (Jellyfin and Emby name a play by the session and the item, and
+/// the pair comes back when the item is played again after that play ended), the entry of its
+/// server's history, and Tautulli's row on any server (Tautulli's rows are Tautulli's, whichever
+/// media server was configured when they were read). A source reinstalled, restored or rebuilt
+/// numbers its rows again: the caller takes a play found only when it is the record's
+/// (`model::same_play`). Only plays of the record's item are read (a play of another item is
+/// never the record's), every one of them, however many plays share the id.
+pub async fn by_source(conn: &mut PgConnection, r: &PlayRecord) -> Result<Vec<Play>, sqlx::Error> {
     if r.session_id.is_none() && r.history_id.is_none() && r.tautulli_id.is_none() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     sqlx::query_as::<_, Play>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM plays p
-         WHERE p.server = $1
-           AND (($2::text IS NOT NULL AND p.session_id = $2 AND p.stopped_at IS NULL)
-                OR ($3::bigint IS NOT NULL AND p.history_id = $3)
-                OR ($4::bigint IS NOT NULL AND p.tautulli_id = $4))
-         ORDER BY p.id LIMIT 1"
+         WHERE (($2::text IS NOT NULL AND p.server = $1 AND p.session_id = $2
+                 AND p.stopped_at IS NULL)
+             OR ($3::bigint IS NOT NULL AND p.server = $1 AND p.history_id = $3)
+             OR ($4::bigint IS NOT NULL AND p.tautulli_id = $4))
+           AND ($5::text IS NULL OR p.rating_key IS NULL OR p.rating_key = $5)
+         ORDER BY p.id"
     )))
     .bind(&r.server)
     .bind(&r.session_id)
     .bind(r.history_id)
     .bind(r.tautulli_id)
+    .bind(&r.rating_key)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// The play under a retired name of the record's server (`retired:<id>:<...>`) that is the
+/// record's entry of the server's history: the same entry id, item, account and moment marked
+/// played. It comes back to the server, the oldest one where several are. A release before 0071
+/// retired a server's plays at each new address of it, and a database restored on another machine
+/// tells the same entries again: each such play is stored once.
+pub async fn retired_twin(
+    conn: &mut PgConnection,
+    r: &PlayRecord,
+) -> Result<Option<Play>, sqlx::Error> {
+    let (Some(entry), Some(item), Some(viewed)) = (r.history_id, &r.rating_key, r.viewed_at) else {
+        return Ok(None);
+    };
+    sqlx::query_as::<_, Play>(sqlx::AssertSqlSafe(format!(
+        "UPDATE plays p SET server = $1, updated_at = now()
+         WHERE p.id = (SELECT id FROM plays
+                       WHERE history_id = $2 AND starts_with(server, 'retired:' || $1 || ':')
+                         AND rating_key = $3 AND account_id IS NOT DISTINCT FROM $4
+                         AND viewed_at = $5
+                       ORDER BY id LIMIT 1)
+         RETURNING {COLUMNS}"
+    )))
+    .bind(&r.server)
+    .bind(entry)
+    .bind(item)
+    .bind(r.account_id)
+    .bind(viewed)
     .fetch_optional(&mut *conn)
     .await
+}
+
+/// A play's last reading by its sessions: no other writer moves it. A play's stop is its last
+/// reading.
+pub async fn seen(conn: &mut PgConnection, id: i64, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE plays SET last_seen_at = $2
+         WHERE id = $1 AND last_seen_at IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// The stored plays a record may be another reading of: the same server, person and item,
@@ -74,6 +122,38 @@ pub async fn candidates(conn: &mut PgConnection, r: &PlayRecord) -> Result<Vec<P
     .bind(r.account_id)
     .bind(r.started_at)
     .bind(end)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// The plays Tautulli alone told of (no entry of a server's history, no session names them)
+/// under the id of the Tautulli integration (`tautulli`: no Plex server was configured then) that
+/// an entry of the Plex server's history may be: the record's item, started within twelve hours
+/// of the moment the entry was marked played (as `model::same_play` reads them), not before
+/// `since` (before then the server's id stood for another server, whose keys name other items).
+/// Oldest first: the caller takes the nearest in time.
+pub async fn tautulli_alone(
+    conn: &mut PgConnection,
+    tautulli: &str,
+    r: &PlayRecord,
+    since: Option<DateTime<Utc>>,
+) -> Result<Vec<Play>, sqlx::Error> {
+    let Some(item) = &r.rating_key else {
+        return Ok(Vec::new());
+    };
+    sqlx::query_as::<_, Play>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM plays p
+         WHERE p.server = $1 AND p.rating_key = $2
+           AND p.history_id IS NULL AND p.session_id IS NULL
+           AND p.started_at >= $3 - interval '12 hours'
+           AND p.started_at <= $3 + interval '12 hours'
+           AND ($4::timestamptz IS NULL OR p.started_at >= $4)
+         ORDER BY p.id"
+    )))
+    .bind(tautulli)
+    .bind(item)
+    .bind(r.started_at)
+    .bind(since)
     .fetch_all(&mut *conn)
     .await
 }
@@ -167,19 +247,35 @@ pub async fn update(conn: &mut PgConnection, id: i64, r: &PlayRecord) -> Result<
     Ok(())
 }
 
-/// The plays of followed sessions that never ended, with when each was last written.
+/// The plays of followed sessions that never ended, each with its last reading (its start where
+/// none was kept).
 pub async fn open_sessions(
     pool: &PgPool,
     server: &str,
 ) -> Result<Vec<(PlayRecord, DateTime<Utc>)>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, Play>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM plays p
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, COALESCE(p.last_seen_at, p.started_at) AS seen FROM plays p
          WHERE p.server = $1 AND p.session_id IS NOT NULL AND p.stopped_at IS NULL"
     )))
     .bind(server)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|p| (p.record, p.updated_at)).collect())
+    rows.iter()
+        .map(|row| Ok((Play::from_row(row)?.record, row.try_get("seen")?)))
+        .collect()
+}
+
+/// End the open plays of the servers no longer read (none of `read`), each at its last reading:
+/// no reading will end them.
+pub async fn close_unread(pool: &PgPool, read: &[String]) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE plays SET stopped_at = COALESCE(last_seen_at, started_at), updated_at = now()
+         WHERE session_id IS NOT NULL AND stopped_at IS NULL AND NOT (server = ANY($1))",
+    )
+    .bind(read)
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 /// Where the reading of a source stands: the newest id read.
@@ -203,27 +299,64 @@ pub async fn set_cursor(pool: &PgPool, source: &str, cursor: i64) -> Result<(), 
     Ok(())
 }
 
-/// Keep plays and their cursor with the original endpoint when a Plex integration is
-/// repointed. Restoring that endpoint reattaches the history and its cursor.
-pub async fn rename_plex_history(
+/// Move a media server's plays and its history's cursor to another name: `retired:<id>:<...>`
+/// when another server took its place, and back. Its open plays end at their last reading, as
+/// no reading under the old name will end them. No other play changes: a play known from a
+/// history has the stop its history told, or none. A cursor kept under the new name before
+/// gives way.
+pub async fn rename_server(
     conn: &mut PgConnection,
     from: &str,
     to: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE plays SET server = $2, stopped_at = COALESCE(stopped_at, updated_at, started_at) WHERE server = $1")
-        .bind(from).bind(to).execute(&mut *conn).await?;
-    sqlx::query("UPDATE play_sources SET source = $2 WHERE source = $1")
-        .bind(format!("{from}:history"))
-        .bind(format!("{to}:history"))
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE plays SET stopped_at = COALESCE(last_seen_at, started_at)
+         WHERE server = $1 AND session_id IS NOT NULL AND stopped_at IS NULL",
+    )
+    .bind(from)
+    .execute(&mut *conn)
+    .await?;
+    let moved = sqlx::query("UPDATE plays SET server = $2 WHERE server = $1")
+        .bind(from)
+        .bind(to)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    let (old, new) = (format!("{from}:history"), format!("{to}:history"));
+    sqlx::query("DELETE FROM play_sources WHERE source = $2 AND EXISTS (SELECT 1 FROM play_sources WHERE source = $1)")
+        .bind(&old)
+        .bind(&new)
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    sqlx::query("UPDATE play_sources SET source = $2 WHERE source = $1")
+        .bind(&old)
+        .bind(&new)
+        .execute(&mut *conn)
+        .await?;
+    Ok(moved)
 }
 
-/// When the newest play Tautulli told of started.
+/// The marker of the server a media server's id stands for (scope: the id): its machine
+/// identifier (`id`), and since when it stands for it (`since`, absent for the first one seen).
+pub const MACHINE: &str = "plays.machine";
+
+/// When each media server's id began to stand for the server it stands for now, by the id: the
+/// plays Tautulli tells of from before then are another server's, whose keys name other items.
+pub async fn fences(pool: &PgPool) -> Result<Vec<(String, DateTime<Utc>)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, DateTime<Utc>)>(
+        "SELECT scope, (value ->> 'since')::timestamptz FROM markers
+         WHERE name = $1 AND value ? 'since'",
+    )
+    .bind(MACHINE)
+    .fetch_all(pool)
+    .await
+}
+
+/// When the newest play Tautulli told of that has begun started: a play dated ahead (a clock
+/// set wrong) holds back no read.
 pub async fn newest_tautulli(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT max(started_at) FROM plays WHERE tautulli_id IS NOT NULL",
+        "SELECT max(started_at) FROM plays WHERE tautulli_id IS NOT NULL AND started_at <= now()",
     )
     .fetch_one(pool)
     .await
@@ -248,23 +381,34 @@ pub async fn unlinked_items(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx
     .await
 }
 
-/// Link the plays of these items, each as (server, key, title), to their catalog titles.
-pub async fn link(pool: &PgPool, found: &[(String, String, i64)]) -> Result<u64, sqlx::Error> {
+/// An item linked to its catalog title: the plays' server, the item's key, the title, and when
+/// the server whose keys these are began to stand for that id (`None`: it always has).
+pub type Found = (String, String, i64, Option<DateTime<Utc>>);
+
+/// Link the plays of these items to their catalog titles. A play Tautulli alone told of that
+/// started before its server's id stood for the server whose keys these are stays unlinked: its
+/// key was another server's.
+pub async fn link(pool: &PgPool, found: &[Found]) -> Result<u64, sqlx::Error> {
     if found.is_empty() {
         return Ok(0);
     }
-    let servers: Vec<String> = found.iter().map(|(s, _, _)| s.clone()).collect();
-    let keys: Vec<String> = found.iter().map(|(_, k, _)| k.clone()).collect();
-    let ids: Vec<i64> = found.iter().map(|(_, _, id)| *id).collect();
+    let servers: Vec<String> = found.iter().map(|f| f.0.clone()).collect();
+    let keys: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
+    let ids: Vec<i64> = found.iter().map(|f| f.2).collect();
+    let since: Vec<Option<DateTime<Utc>>> = found.iter().map(|f| f.3).collect();
     Ok(sqlx::query(
         "UPDATE plays p SET title_id = f.id, updated_at = now()
-         FROM unnest($1::text[], $2::text[], $3::bigint[]) AS f(server, key, id)
+         FROM unnest($1::text[], $2::text[], $3::bigint[], $4::timestamptz[])
+              AS f(server, key, id, since)
          WHERE p.title_id IS NULL AND p.server = f.server
-           AND COALESCE(p.show_key, p.rating_key) = f.key",
+           AND COALESCE(p.show_key, p.rating_key) = f.key
+           AND (f.since IS NULL OR p.started_at >= f.since
+                OR p.history_id IS NOT NULL OR p.session_id IS NOT NULL)",
     )
     .bind(servers)
     .bind(keys)
     .bind(ids)
+    .bind(since)
     .execute(pool)
     .await?
     .rows_affected())
@@ -295,20 +439,39 @@ pub async fn rename(
     .rows_affected())
 }
 
-/// Forget every play that started before `cutoff`.
+/// Forget every play that started before `cutoff`, and the copies migration 0071 saved of such
+/// plays (`plays_repair_0071`). Returns how many plays went.
 pub async fn forget_before(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query("DELETE FROM plays WHERE started_at < $1")
-        .bind(cutoff)
-        .execute(pool)
-        .await?
-        .rows_affected())
+    Ok(sqlx::query(
+        "WITH copies AS (
+             DELETE FROM plays_repair_0071 WHERE (play ->> 'started_at')::timestamptz < $1
+         )
+         DELETE FROM plays WHERE started_at < $1",
+    )
+    .bind(cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 /// Forget every address kept: the plays' own, and those in the sources' records (a Plex
-/// session's player, a Jellyfin or Emby session's remote end, Tautulli's row).
+/// session's player, a Jellyfin or Emby session's remote end, Tautulli's row), in the plays and
+/// in the copies migration 0071 saved of them (`plays_repair_0071`). Returns how many plays
+/// changed.
 pub async fn forget_addresses(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE plays SET address = NULL,
+        "WITH copies AS (
+             UPDATE plays_repair_0071
+             SET play = jsonb_set(play, '{address}', 'null')
+                        #- '{raw,tautulli,ip_address}' #- '{raw,live,Player,address}'
+                        #- '{raw,live,Player,remotePublicAddress}' #- '{raw,live,RemoteEndPoint}'
+             WHERE play ->> 'address' IS NOT NULL
+                OR play #> '{raw,tautulli,ip_address}' IS NOT NULL
+                OR play #> '{raw,live,Player,address}' IS NOT NULL
+                OR play #> '{raw,live,Player,remotePublicAddress}' IS NOT NULL
+                OR play #> '{raw,live,RemoteEndPoint}' IS NOT NULL
+         )
+         UPDATE plays SET address = NULL,
                 raw = raw #- '{tautulli,ip_address}' #- '{live,Player,address}'
                           #- '{live,Player,remotePublicAddress}' #- '{live,RemoteEndPoint}'
          WHERE address IS NOT NULL
@@ -397,9 +560,10 @@ const SHARES: &str = "count(*) FILTER (WHERE p.decision = 'direct play') AS dire
 pub async fn totals(pool: &PgPool, f: &Filter) -> Result<Totals, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT count(*) AS plays, COALESCE(sum(p.watched_secs), 0)::bigint AS watched,
-                count(DISTINCT p.account_id) AS people,
+                count(DISTINCT p.server || ':' || p.account_id::text) AS people,
                 count(DISTINCT COALESCE('t' || p.title_id::text,
-                      'k' || COALESCE(p.show_key, p.rating_key), 'n' || p.title)) AS titles, ",
+                      'k' || p.server || ':' || COALESCE(p.show_key, p.rating_key),
+                      'n' || p.title)) AS titles, ",
     );
     qb.push(SHARES).push(
         ", count(*) FILTER (WHERE p.local) AS home,
@@ -486,12 +650,13 @@ pub async fn top_titles(
         "SELECT max(p.title_id) AS title_id, max(p.kind) AS kind,
                 max(COALESCE(p.show_title, p.title)) AS title, max(p.year) AS year,
                 count(*) AS plays, COALESCE(sum(p.watched_secs), 0)::bigint AS watched,
-                count(DISTINCT p.account_id) AS people, max(p.started_at) AS last
+                count(DISTINCT p.server || ':' || p.account_id::text) AS people, max(p.started_at) AS last
          FROM plays p",
     );
     filters(&mut qb, f);
     qb.push(
-        " GROUP BY COALESCE('t' || p.title_id::text, 'k' || COALESCE(p.show_key, p.rating_key),
+        " GROUP BY COALESCE('t' || p.title_id::text,
+                    'k' || p.server || ':' || COALESCE(p.show_key, p.rating_key),
                     'n' || COALESCE(p.show_title, p.title))
           ORDER BY plays DESC, watched DESC, last DESC LIMIT ",
     )
@@ -502,6 +667,8 @@ pub async fn top_titles(
 /// A person by their plays, with their newest play's address, player, app, platform and title.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct PersonCount {
+    /// The media server whose account they are.
+    pub server: String,
     pub account_id: Option<i64>,
     pub name: Option<String>,
     pub plays: i64,
@@ -529,7 +696,7 @@ pub async fn people(
         format!("(array_agg({e} ORDER BY p.started_at DESC) FILTER (WHERE {e} IS NOT NULL))[1]")
     };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "SELECT p.account_id, {} AS name,
+        "SELECT p.server, p.account_id, {} AS name,
                 count(*) AS plays, COALESCE(sum(p.watched_secs), 0)::bigint AS watched,
                 min(p.started_at) AS first, max(COALESCE(p.stopped_at, p.started_at)) AS last,
                 count(DISTINCT COALESCE(p.player, p.device, p.platform)) AS devices,
@@ -547,7 +714,7 @@ pub async fn people(
         newest("p.title_id"),
     ));
     filters(&mut qb, f);
-    qb.push(" GROUP BY p.account_id ORDER BY plays DESC, watched DESC LIMIT ")
+    qb.push(" GROUP BY p.server, p.account_id ORDER BY plays DESC, watched DESC LIMIT ")
         .push_bind(limit);
     qb.build_query_as::<PersonCount>().fetch_all(pool).await
 }
@@ -576,7 +743,7 @@ async fn counts_by(
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "SELECT {name} AS name, {} AS platform, {} AS product, count(*) AS plays,
                 COALESCE(sum(p.watched_secs), 0)::bigint AS watched,
-                count(DISTINCT p.account_id) AS people, max(p.started_at) AS last
+                count(DISTINCT p.server || ':' || p.account_id::text) AS people, max(p.started_at) AS last
          FROM plays p",
         extra.0, extra.1
     ));
@@ -659,7 +826,7 @@ pub async fn libraries(pool: &PgPool, f: &Filter) -> Result<Vec<LibraryCount>, s
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "SELECT {LIBRARY} AS library, count(*) AS plays,
                 COALESCE(sum(p.watched_secs), 0)::bigint AS watched,
-                count(DISTINCT p.account_id) AS people, max(p.started_at) AS last,
+                count(DISTINCT p.server || ':' || p.account_id::text) AS people, max(p.started_at) AS last,
                 (array_agg(COALESCE(p.show_title, p.title) ORDER BY p.started_at DESC))[1]
                     AS last_title
          FROM plays p"
@@ -885,11 +1052,11 @@ pub async fn by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Play>, sqlx::Error
     .await
 }
 
-/// The values the history's filters choose from: the people (by account, with their newest
-/// name), and the servers, players, apps and platforms plays name.
+/// The values the history's filters choose from: the people (by server and account, with their
+/// newest name), and the servers (none retired), players, apps and platforms plays name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Choices {
-    pub people: Vec<(i64, Option<String>)>,
+    pub people: Vec<(String, i64, Option<String>)>,
     pub servers: Vec<(String, Option<String>)>,
     pub players: Vec<String>,
     pub products: Vec<String>,
@@ -897,16 +1064,17 @@ pub struct Choices {
 }
 
 pub async fn choices(pool: &PgPool) -> Result<Choices, sqlx::Error> {
-    let people = sqlx::query_as::<_, (i64, Option<String>)>(
-        "SELECT account_id, (array_agg(account_name ORDER BY started_at DESC)
+    let people = sqlx::query_as::<_, (String, i64, Option<String>)>(
+        "SELECT server, account_id, (array_agg(account_name ORDER BY started_at DESC)
                     FILTER (WHERE account_name IS NOT NULL))[1]
-         FROM plays WHERE account_id IS NOT NULL GROUP BY account_id ORDER BY count(*) DESC
-         LIMIT 1000",
+         FROM plays WHERE account_id IS NOT NULL GROUP BY server, account_id
+         ORDER BY count(*) DESC LIMIT 1000",
     )
     .fetch_all(pool)
     .await?;
     let servers = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT server, max(server_kind) FROM plays GROUP BY server ORDER BY count(*) DESC",
+        "SELECT server, max(server_kind) FROM plays WHERE server NOT LIKE 'retired:%'
+         GROUP BY server ORDER BY count(*) DESC",
     )
     .fetch_all(pool)
     .await?;
@@ -985,7 +1153,7 @@ pub struct TitleTotals {
 
 pub async fn title_totals(pool: &PgPool, title_id: i64) -> Result<TitleTotals, sqlx::Error> {
     sqlx::query_as::<_, TitleTotals>(
-        "SELECT count(*) AS plays, count(DISTINCT account_id) AS people,
+        "SELECT count(*) AS plays, count(DISTINCT server || ':' || account_id::text) AS people,
                 COALESCE(sum(watched_secs), 0)::bigint AS watched, max(started_at) AS last
          FROM plays WHERE title_id = $1",
     )

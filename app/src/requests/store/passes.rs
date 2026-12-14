@@ -2,18 +2,9 @@
 //! one row each under a savepoint of the caller's transaction.
 use super::*;
 
-/// Whether the database refused a row for what it holds (its data, a check, a trigger's
-/// exception), not for the connection or the transaction. Such a row is skipped and counted,
-/// and the rest of the pass commits (the review's rule 2).
-pub fn refused(e: &sqlx::Error) -> bool {
-    e.as_database_error()
-        .and_then(|d| d.code())
-        .is_some_and(|code| {
-            ["22", "23", "P0"]
-                .iter()
-                .any(|class| code.starts_with(class))
-        })
-}
+/// Whether the database refused a row for what it holds: such a row is skipped and counted, and
+/// the rest of the pass commits (the review's rule 2). It lives in `core`, for every pass.
+pub use crate::core::db::refused;
 
 /// [`insert`] under a savepoint of the caller's transaction: `None` when the database refused
 /// the row, which is rolled back alone.

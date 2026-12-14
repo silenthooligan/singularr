@@ -673,11 +673,14 @@ pub fn server_play(v: &Value) -> Option<ServerPlay> {
     })
 }
 
-/// A page of the server's history, with the size of the whole history.
+/// A page of the server's history, with the number of entries it sent and the size of the
+/// whole history.
 pub fn history_page(v: &Value) -> ServerPlayPage {
     let c = v.get("MediaContainer").unwrap_or(&Value::Null);
+    let sent = metadata(v);
     ServerPlayPage {
-        plays: metadata(v).iter().filter_map(server_play).collect(),
+        plays: sent.iter().filter_map(server_play).collect(),
+        received: sent.len(),
         total: int(c, "totalSize").or_else(|| int(c, "size")).unwrap_or(0),
     }
 }

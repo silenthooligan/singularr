@@ -1,6 +1,7 @@
 //! Fence successive Plex runtimes on one database, including a second owner process.
 //! Each active generation holds a shared advisory lock on a dedicated session. Only after
-//! its requests and jobs drain may an endpoint change retire the old read models.
+//! its requests and jobs drain may an endpoint change retire the old read models. The plays
+//! stay with their integration: the plays passes tell a server by its machine identifier.
 
 use crate::catalog::store as catalog;
 use crate::core::config::{Config, MediaServerKind};
@@ -97,8 +98,14 @@ impl Lease {
                 let state = store::plex_runtime(&mut tx)
                     .await
                     .map_err(|e| e.to_string())?;
-                let different_server =
-                    state.integration.as_deref() != id || state.endpoint_hash != endpoint;
+                // Plays stay with their integration when its address changes or the connection
+                // is removed: which server answers is the plays passes' to say, by its machine
+                // identifier (`plays::service::confirm_server`). Another integration id keeps
+                // apart the plays of the one before.
+                let another_integration = matches!(
+                    (state.integration.as_deref(), id),
+                    (Some(old), Some(new)) if old != new
+                );
                 if state.revision < 0 {
                     // Older releases did not record an endpoint. Refresh their inventory even
                     // when the upgrade also removed a named deployment connector.
@@ -110,7 +117,7 @@ impl Lease {
                             .await
                             .map_err(|e| e.to_string())?;
                         if Some(old.as_str()) != id {
-                            crate::plays::store::rename_plex_history(
+                            crate::plays::store::rename_server(
                                 &mut tx,
                                 &old,
                                 &format!("retired:{old}:legacy"),
@@ -125,8 +132,8 @@ impl Lease {
                     clear_inventory(&mut tx, old)
                         .await
                         .map_err(|e| e.to_string())?;
-                    if different_server && let Some(hash) = &state.endpoint_hash {
-                        crate::plays::store::rename_plex_history(
+                    if another_integration && let Some(hash) = &state.endpoint_hash {
+                        crate::plays::store::rename_server(
                             &mut tx,
                             old,
                             &format!("retired:{old}:{hash}"),
@@ -136,10 +143,10 @@ impl Lease {
                     }
                 }
                 if state.revision >= 0
-                    && different_server
+                    && another_integration
                     && let (Some(id), Some(hash)) = (id, &endpoint)
                 {
-                    crate::plays::store::rename_plex_history(
+                    crate::plays::store::rename_server(
                         &mut tx,
                         &format!("retired:{id}:{hash}"),
                         id,

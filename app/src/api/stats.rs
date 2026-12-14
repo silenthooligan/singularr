@@ -8,7 +8,8 @@
 //!   on which player and how it was delivered; newest first and paged with `before`, or in the
 //!   order of any column and paged with `page`.
 //! - `GET /stats/people`, `/stats/people/{id}`: the people, each with their last address,
-//!   location and player; one person with their players, addresses and hours.
+//!   location and player; one person with their players, addresses and hours. A person is an
+//!   account of one media server: account 5 of two servers is two people.
 //! - `GET /stats/libraries`, `/stats/players`, `/stats/graphs`: the plays by library; by app,
 //!   platform and player; and the graphs (days, hours, weekdays, delivery, resolutions,
 //!   platforms, people, servers, the most streams at once each day, why the servers
@@ -256,6 +257,8 @@ pub struct PlaceView {
 pub struct StatsPerson {
     /// The media server's account id.
     pub id: Option<i64>,
+    /// The media server whose account it is: an account is a person of one server.
+    pub server: Option<PlayServer>,
     pub name: Option<String>,
     pub plays: i64,
     pub hours: f64,
@@ -797,6 +800,7 @@ fn server_of(state: &AppState, id: &str, kind: Option<&str>) -> PlayServer {
 fn person(state: &StatsAccess<'_>, p: &PersonCount) -> StatsPerson {
     StatsPerson {
         id: p.account_id,
+        server: Some(server_of(state, &p.server, None)),
         name: p.name.clone(),
         plays: p.plays,
         hours: hours(p.watched),
@@ -970,6 +974,7 @@ fn play_view(state: &StatsAccess<'_>, cards: &Cards, p: &Play) -> PlayView {
         person: PlayPerson {
             id: r.account_id,
             name: r.account_name.clone(),
+            server: None,
         },
         title: card(
             cards,
@@ -1416,21 +1421,21 @@ fn address_view(state: &StatsAccess<'_>, a: &AddressCount) -> AddressView {
 
 async fn person_of(state: &StatsAccess<'_>, id: i64, q: &StatsQuery) -> AppResult<PersonStats> {
     let pool = &state.pool;
+    // An account is a person of one server: the server asked for, else the account's busiest.
     let ever = Filter {
         account: Some(id),
+        server: word(&q.server),
         ..Filter::default()
     };
-    let Some(whole) = store::people(pool, &ever, 1)
-        .await?
-        .first()
-        .map(|p| person(state, p))
-    else {
+    let Some(found) = store::people(pool, &ever, 1).await?.into_iter().next() else {
         return Err(AppError::not_found(format!(
             "Nobody with the account {id} played anything."
         )));
     };
+    let whole = person(state, &found);
     let (mut range, mut f) = filter_of(state, q, Some(30)).await?;
     f.account = Some(id);
+    f.server = Some(found.server);
     let totals = store::totals(pool, &f).await?;
     range.first = totals.first;
     let day_rows = store::days(pool, &f, &range.time_zone).await?;
@@ -1664,7 +1669,11 @@ pub async fn options_of(state: &AppState) -> AppResult<StatsOptions> {
         people: choices
             .people
             .into_iter()
-            .map(|(id, name)| PlayPerson { id: Some(id), name })
+            .map(|(server, id, name)| PlayPerson {
+                id: Some(id),
+                name,
+                server: Some(server),
+            })
             .collect(),
         players: choices.players,
         products: choices.products,
@@ -1717,6 +1726,7 @@ pub async fn title_plays(
                     person: PlayPerson {
                         id: r.account_id,
                         name: r.account_name.clone(),
+                        server: None,
                     },
                     episode: match (r.season, r.episode) {
                         (Some(season), Some(number)) if r.kind == "episode" => {
@@ -1780,7 +1790,8 @@ async fn people(
 
 /// One person: their plays per day, hours and weekdays, what they play most, their players,
 /// platforms and apps, the addresses they played from with their locations, how their plays
-/// were delivered, and their newest plays.
+/// were delivered, and their newest plays. A person is an account of one media server:
+/// `server` names it where two servers have the account (else the account's busiest).
 #[utoipa::path(get, path = "/api/v1/stats/people/{id}", tag = "stats",
     params(("id" = i64, Path, description = "The media server's account id"), StatsQuery),
     responses((status = 200, body = PersonStats), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]

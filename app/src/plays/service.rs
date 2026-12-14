@@ -13,19 +13,28 @@
 //!   without its history or Tautulli.
 //! - **The media server's history** ([`server_history_pass`]), for a server that keeps one
 //!   ([`MediaServer::keeps_history`]): what it marked as played, with who and on which device,
-//!   newest first. The whole history at the first pass, then the entries newer than the newest
-//!   read.
+//!   newest first. The whole history at the first pass, every day and when its ids start again,
+//!   else the entries newer than the newest stored. A media server is the server its machine
+//!   identifier names: another one behind its address is another server ([`confirm_server`], at
+//!   each pass of its history and once a minute as its sessions are read).
 //! - **Tautulli** ([`tautulli_pass`]), when one is configured: years of plays with durations,
 //!   devices and delivery on the Plex server. All of it at the first pass and every day, the
-//!   newest days on every other pass.
+//!   newest days on every other pass. Its rows are its own, whichever media server is configured.
 //!
-//! [`absorb`] writes what a source says: onto the stored play the source's own id names, else
-//! onto the stored play it is another reading of (`model::closeness`), merged so that the
-//! richer record wins field by field (`model::merge`), else as a new play. One writer at a time,
-//! so two sources telling of one play at once still make one row.
+//! [`absorb`] writes what a source says: onto the stored play the source's own id names when it
+//! is the same play (`model::same_play`: a reinstalled or rebuilt source numbers its rows again),
+//! else onto the play a retired name of its server holds for the same entry of the server's
+//! history, which comes back (`store::retired_twin`), else onto the stored play it is another
+//! reading of (`model::closeness`), merged so that the richer record wins field by field
+//! (`model::merge`), else, for an entry of the Plex server's history, onto the play Tautulli alone
+//! told of while no Plex server was configured, which moves to the server
+//! (`store::tautulli_alone`), else as a new play. One writer at a time, so two sources telling of
+//! one play at once still make one row. Each record is written under a savepoint: a record the
+//! database refuses is skipped and counted by the histories' passes.
 //!
-//! [`housekeeping`] links plays to the catalog titles the catalog has learned since, forgets
-//! addresses unless the setting keeps them, and forgets plays older than the setting keeps.
+//! [`housekeeping`] links plays to the catalog titles the catalog has learned since, ends the open
+//! plays of media servers no longer read, forgets addresses unless the setting keeps them, and
+//! forgets plays older than the setting keeps.
 //!
 //! Each pass is a job of the runtime with the sync (`lifecycle::jobs`): a media server's
 //! sessions ([`SessionsJob`], `<server>:sessions`), its history ([`ServerHistoryJob`],
@@ -36,21 +45,24 @@
 use super::model::{
     DIRECT_PLAY, Follower, HISTORY_EVERY, HISTORY_EVERY_DEFAULT, KEEP_ADDRESSES, KEEP_FOR,
     PlayRecord, Reading, closeness, from_history_play, from_server_play, from_session, merge,
+    same_play, same_play_apart,
 };
 use super::store;
 use crate::catalog::store as catalog_store;
+use crate::core::db::refused;
 use crate::core::journal::Journal;
+use crate::core::markers;
 use crate::core::runtime::{Cx, Done, Failed, Handler};
 use crate::core::units;
 use crate::engines::service::{EngineSet, PassOk};
-use crate::engines::{ItemMedia, MediaServer, PlayHistory};
+use crate::engines::{ItemMedia, MediaServer, PlayHistory, ServerPlay};
 use crate::lifecycle::claims;
 use crate::lifecycle::sync::{Last, Run as PassRun, end_run};
 use crate::settings::Settings;
 use async_trait::async_trait;
-use chrono::Utc;
-use serde_json::json;
-use sqlx::{PgConnection, PgPool};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -63,13 +75,17 @@ pub const TIDY: &str = "tidy";
 /// How often the sessions are read while something plays, and while nothing does.
 pub const BUSY: Duration = Duration::from_secs(10);
 pub const IDLE: Duration = Duration::from_secs(60);
+/// How often the readings of a server's sessions confirm which server answers, for a server that
+/// keeps a history ([`confirm_server`]): at the first reading of a start, then once a minute.
+pub const CONFIRM_EVERY: Duration = Duration::from_secs(60);
 /// Entries of the media server's history asked for at once, and the most pages one pass reads.
 pub const SERVER_PAGE: u32 = 500;
 pub const SERVER_PAGES_MAX: u32 = 400;
 /// Plays asked of Tautulli at once, and the most pages one pass reads.
 pub const TAUTULLI_PAGE: u32 = 1000;
 pub const TAUTULLI_PAGES_MAX: u32 = 500;
-/// How long a read of everything Tautulli holds stands before the next one.
+/// How long a read of everything a history holds (Tautulli's, a media server's) stands before
+/// the next one.
 pub const WHOLE_READ_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Days an ordinary Tautulli pass reads again before the newest play it told of.
 const OVERLAP_DAYS: i64 = 2;
@@ -147,31 +163,67 @@ impl Written {
     }
 }
 
-/// Write one record a source told of: onto the stored play its source's id names, else onto
-/// the closest stored play it is another reading of, else as a new play.
-pub async fn absorb(conn: &mut PgConnection, record: PlayRecord) -> Result<Written, sqlx::Error> {
-    if let Some(stored) = store::by_source(conn, &record).await? {
-        let merged = merge(&stored.record, &record);
-        if merged == stored.record {
-            return Ok(Written::Same(stored.id));
-        }
-        store::update(conn, stored.id, &merged).await?;
-        return Ok(Written::Changed(stored.id));
+/// Where a record of the Plex server's history also looks for its play: among the plays Tautulli
+/// alone told of while no Plex server was configured, stored under the id of the Tautulli
+/// integration that reads the server (`tautulli`; their keys are the server's), from when the
+/// server's id began to stand for the server it stands for now (`since`) on.
+#[derive(Debug, Clone, Copy)]
+pub struct Alone<'a> {
+    pub tautulli: &'a str,
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// Write one record a source told of: onto the stored play its source's id names when that play
+/// is the record's (the same item and person at a near time), else onto the play a retired name
+/// of its server holds for the same entry of the server's history, which comes back
+/// ([`store::retired_twin`]), else onto the closest stored play it is another reading of, else,
+/// for an entry of the Plex server's history (`alone`), onto the play Tautulli alone told of
+/// that is the record's and nearest in time, which moves to the server
+/// ([`store::tautulli_alone`]), else as a new play. A source reinstalled, restored or rebuilt
+/// numbers its rows again: its id then names another play, which it never overwrites.
+pub async fn absorb(
+    conn: &mut PgConnection,
+    record: PlayRecord,
+    alone: Option<Alone<'_>>,
+) -> Result<Written, sqlx::Error> {
+    let named = store::by_source(conn, &record).await?;
+    let mut stored = named.into_iter().find(|p| same_play(&p.record, &record));
+    if stored.is_none() {
+        stored = store::retired_twin(conn, &record).await?;
     }
-    let candidates = store::candidates(conn, &record).await?;
-    let best = candidates
-        .iter()
-        .filter_map(|c| closeness(&c.record, &record).map(|d| (d, c)))
-        .min_by_key(|(d, c)| (*d, c.id));
-    if let Some((_, stored)) = best {
-        let merged = merge(&stored.record, &record);
-        if merged == stored.record {
-            return Ok(Written::Same(stored.id));
-        }
-        store::update(conn, stored.id, &merged).await?;
-        return Ok(Written::Changed(stored.id));
+    if stored.is_none() {
+        stored = store::candidates(conn, &record)
+            .await?
+            .into_iter()
+            .filter_map(|c| closeness(&c.record, &record).map(|d| (d, c)))
+            .min_by_key(|(d, c)| (*d, c.id))
+            .map(|(_, c)| c);
     }
-    Ok(Written::New(store::insert(conn, &record).await?))
+    let mut moves = false;
+    if stored.is_none()
+        && record.history_id.is_some()
+        && let Some(alone) = alone
+    {
+        stored = store::tautulli_alone(conn, alone.tautulli, &record, alone.since)
+            .await?
+            .into_iter()
+            .filter_map(|p| same_play_apart(&p.record, &record).map(|d| (d, p)))
+            .min_by_key(|(d, p)| (*d, p.id))
+            .map(|(_, p)| p);
+        moves = stored.is_some();
+    }
+    let Some(stored) = stored else {
+        return Ok(Written::New(store::insert(conn, &record).await?));
+    };
+    let mut merged = merge(&stored.record, &record);
+    if moves {
+        merged.server = record.server.clone();
+    }
+    if merged == stored.record {
+        return Ok(Written::Same(stored.id));
+    }
+    store::update(conn, stored.id, &merged).await?;
+    Ok(Written::Changed(stored.id))
 }
 
 /// What writing a batch did.
@@ -179,6 +231,20 @@ pub async fn absorb(conn: &mut PgConnection, record: PlayRecord) -> Result<Writt
 pub struct Absorbed {
     pub new: usize,
     pub changed: usize,
+    /// Records the database refused, each rolled back alone.
+    pub skipped: usize,
+    /// The newest entry of a server's history that is stored.
+    pub newest_entry: Option<i64>,
+}
+
+/// What a record the database refuses does to its batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// It is skipped and counted: a history's pass.
+    Skip,
+    /// It fails the batch: a reading of the sessions, which is read again soon and keeps its
+    /// plays followed meanwhile.
+    Fail,
 }
 
 /// The media server whose items a play's keys are: the play's own server, except for a play
@@ -191,17 +257,33 @@ fn items_server(deps: &PlaysDeps, server: &str) -> String {
     }
 }
 
-/// Records made ready to store: linked to the catalog titles of their items (each item by its
-/// server and its key: two servers can hold one key), without addresses unless the setting keeps
-/// them, and none older than plays are kept.
-async fn prepare(
-    deps: &PlaysDeps,
-    records: Vec<PlayRecord>,
-) -> Result<Vec<PlayRecord>, sqlx::Error> {
+/// A play only Tautulli told of: no entry of the server's history, no session names it.
+fn told_alone(r: &PlayRecord) -> bool {
+    r.history_id.is_none() && r.session_id.is_none()
+}
+
+/// When each media server's id began to stand for the server it stands for now, by the id.
+async fn fences(deps: &PlaysDeps) -> Result<HashMap<String, DateTime<Utc>>, sqlx::Error> {
+    Ok(store::fences(&deps.pool).await?.into_iter().collect())
+}
+
+/// A record to write, with its last reading where a reading of the sessions saw it.
+type Seen = (PlayRecord, Option<DateTime<Utc>>);
+
+/// Records made ready to store: without control characters, linked to the catalog titles of
+/// their items (each item by its server and its key: two servers can hold one key; a play
+/// Tautulli alone told of from before its server's id stood for the server it stands for now is
+/// not: its key was another server's), without addresses unless the setting keeps them, and none
+/// older than plays are kept. Each with its last reading, for a session's.
+async fn prepare(deps: &PlaysDeps, records: Vec<Seen>) -> Result<Vec<Seen>, sqlx::Error> {
+    let records: Vec<Seen> = records
+        .into_iter()
+        .map(|(r, seen)| (r.cleaned(), seen))
+        .collect();
     let items: Vec<(String, String)> = records
         .iter()
-        .filter(|r| r.title_id.is_none())
-        .filter_map(|r| Some((items_server(deps, &r.server), r.item_key()?.to_string())))
+        .filter(|(r, _)| r.title_id.is_none())
+        .filter_map(|(r, _)| Some((items_server(deps, &r.server), r.item_key()?.to_string())))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -211,41 +293,97 @@ async fn prepare(
             .into_iter()
             .map(|(server, key, title)| ((server, key), title))
             .collect();
+    let fences = fences(deps).await?;
     let keep = keep_addresses(&deps.settings);
     let cutoff = keep_days(&deps.settings).map(|d| Utc::now() - chrono::Duration::days(d));
     Ok(records
         .into_iter()
-        .filter(|r| cutoff.is_none_or(|c| r.started_at >= c))
-        .map(|mut r| {
+        .filter(|(r, _)| cutoff.is_none_or(|c| r.started_at >= c))
+        .map(|(mut r, seen)| {
             if r.title_id.is_none() {
                 let server = items_server(deps, &r.server);
-                let found = r
-                    .item_key()
-                    .and_then(|k| titles.get(&(server, k.to_string())).copied());
-                r.title_id = found;
+                let fenced = fences
+                    .get(&server)
+                    .is_some_and(|since| told_alone(&r) && r.started_at < *since);
+                if !fenced {
+                    r.title_id = r
+                        .item_key()
+                        .and_then(|k| titles.get(&(server, k.to_string())).copied());
+                }
             }
-            if keep { r } else { r.without_addresses() }
+            (if keep { r } else { r.without_addresses() }, seen)
         })
         .collect())
 }
 
-/// Write a batch of records, in one transaction, one writer at a time.
+/// Write a batch of records, in one transaction, one writer at a time. Each record is written
+/// under a savepoint: one the database refuses is skipped and counted, and the rest is written.
 pub async fn absorb_all(
     deps: &PlaysDeps,
     records: Vec<PlayRecord>,
+) -> Result<Absorbed, sqlx::Error> {
+    let records = records.into_iter().map(|r| (r, None)).collect();
+    write_all(deps, records, Refused::Skip).await
+}
+
+/// Write a batch of records, each with its last reading where a session's reading saw it, in
+/// one transaction, one writer at a time, each record under a savepoint.
+async fn write_all(
+    deps: &PlaysDeps,
+    records: Vec<Seen>,
+    refusal: Refused,
 ) -> Result<Absorbed, sqlx::Error> {
     let records = prepare(deps, records).await?;
     let mut out = Absorbed::default();
     if records.is_empty() {
         return Ok(out);
     }
+    // The Plex server's entries also look among the plays Tautulli alone told of.
+    let plex = deps.engines.plex_server().map(|s| s.id().to_string());
+    let tautulli = deps.engines.play_history.as_ref().map(|h| h.id());
+    let since = match &plex {
+        Some(id) => fences(deps).await?.remove(id),
+        None => None,
+    };
     let _one = deps.writer.lock().await;
     let mut tx = deps.pool.begin().await?;
-    for r in records {
-        match absorb(&mut tx, r).await? {
-            Written::New(_) => out.new += 1,
-            Written::Changed(_) => out.changed += 1,
-            Written::Same(_) => {}
+    for (r, seen) in records {
+        let entry = r.history_id;
+        let source = (r.history_id, r.tautulli_id);
+        let alone = match (&plex, tautulli) {
+            (Some(plex), Some(tautulli)) if *plex == r.server => Some(Alone { tautulli, since }),
+            _ => None,
+        };
+        let mut point = (*tx).begin().await?;
+        let written = async {
+            let written = absorb(&mut point, r, alone).await?;
+            if let Some(at) = seen {
+                store::seen(&mut point, written.id(), at).await?;
+            }
+            Ok::<Written, sqlx::Error>(written)
+        }
+        .await;
+        match written {
+            Ok(written) => {
+                point.commit().await?;
+                match written {
+                    Written::New(_) => out.new += 1,
+                    Written::Changed(_) => out.changed += 1,
+                    Written::Same(_) => {}
+                }
+                out.newest_entry = out.newest_entry.max(entry);
+            }
+            Err(e) if refusal == Refused::Skip && refused(&e) => {
+                tracing::warn!(
+                    history = ?source.0,
+                    tautulli = ?source.1,
+                    error = %e,
+                    "a play the database refused is skipped"
+                );
+                point.rollback().await?;
+                out.skipped += 1;
+            }
+            Err(e) => return Err(e),
         }
     }
     tx.commit().await?;
@@ -338,18 +476,137 @@ pub type Files = HashMap<(String, String), Option<ItemMedia>>;
 
 /// Write one reading of the sessions in one transaction: the plays that ended, then the plays
 /// that go on. A session gone on to another item closes its first play before it opens the next:
-/// the open-play index of 0020 holds one open play per session. Returns how many play now.
+/// the open-play index of 0020 holds one open play per session. Each play keeps its last reading:
+/// this one for a play that goes on, its stop for one that ended. A write the database refuses
+/// fails the reading: the sessions stay followed as they were. Returns how many play now.
 pub async fn write_reading(deps: &PlaysDeps, reading: Reading) -> Result<usize, String> {
     let open = reading.open.len();
-    let mut all = reading.ended;
-    all.extend(reading.open);
-    absorb_all(deps, all).await.map_err(|e| e.to_string())?;
+    let mut all: Vec<Seen> = reading
+        .ended
+        .into_iter()
+        .map(|r| {
+            let stop = r.stopped_at;
+            (r, stop)
+        })
+        .collect();
+    all.extend(reading.open.into_iter().map(|r| (r, Some(reading.at))));
+    write_all(deps, all, Refused::Fail)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(open)
 }
 
-/// The media server's history since the newest entry read, the whole of it the first time,
-/// with the names of its accounts and devices. The names the server has for its accounts now
-/// are given to every play of theirs.
+/// How far above the middle of its page's ids, or above the cursor, an entry's id may lie and
+/// still be one the server gave in order. One further off is refused: it would hold the cursor
+/// above every entry to come.
+pub const FAR: i64 = 1_000_000;
+
+/// The entries of a page whose ids lie near the others' (and the cursor's), and how many do not
+/// ([`FAR`]).
+fn near_ids(plays: Vec<ServerPlay>, cursor: Option<i64>) -> (Vec<ServerPlay>, usize) {
+    let mut ids: Vec<i64> = plays.iter().map(|p| p.id).collect();
+    ids.sort_unstable();
+    let Some(&middle) = ids.get(ids.len() / 2) else {
+        return (plays, 0);
+    };
+    let limit = cursor
+        .map_or(i64::MAX, |c| c.saturating_add(FAR))
+        .min(middle.saturating_add(FAR));
+    let before = plays.len();
+    let near: Vec<ServerPlay> = plays.into_iter().filter(|p| p.id <= limit).collect();
+    let far = before - near.len();
+    (near, far)
+}
+
+/// The server a media server's id stands for, where the server tells its machine identifier
+/// (Plex). The first one seen is kept (the marker `plays.machine` of the id). Another one is
+/// another server behind the id's address: the plays and the history's cursor of the one before
+/// are retired as `retired:<id>:<its identifier>` (its open plays end at their last reading, no
+/// other play changes), its whole read is due again, and a play Tautulli alone tells of from
+/// before then is linked to no title by key: its key was the server's before. Plays retired under
+/// the identifier now answering come back, with their cursor. An identifier out of its bounds
+/// ([`machine_id`]) is none: nothing changes. The marker is read again under the writer's lock,
+/// so two confirmations at once (a pass of the history, a reading of the sessions) rename once.
+pub async fn confirm_server(deps: &PlaysDeps, server: &Arc<dyn MediaServer>) -> Result<(), String> {
+    let identity = server
+        .identity()
+        .await
+        .map_err(|e| format!("the server's identity could not be read: {e}"))?;
+    let Some(machine) = machine_id(identity.machine_id) else {
+        return Ok(());
+    };
+    let id = server.id();
+    let db = |e: sqlx::Error| e.to_string();
+    let before = machine_of(&deps.pool, id).await.map_err(db)?;
+    if before.as_deref() == Some(machine.as_str()) {
+        return Ok(());
+    }
+    let _one = deps.writer.lock().await;
+    // Read again under the lock: another confirmation (a pass of the history, a reading of the
+    // sessions) may have renamed while this one waited.
+    let before = machine_of(&deps.pool, id).await.map_err(db)?;
+    if before.as_deref() == Some(machine.as_str()) {
+        return Ok(());
+    }
+    let mut tx = deps.pool.begin().await.map_err(db)?;
+    let value = match &before {
+        None => json!({ "id": machine }),
+        Some(old) => {
+            let retired = store::rename_server(&mut tx, id, &format!("retired:{id}:{old}"))
+                .await
+                .map_err(db)?;
+            let back = store::rename_server(&mut tx, &format!("retired:{id}:{machine}"), id)
+                .await
+                .map_err(db)?;
+            sqlx::query("DELETE FROM markers WHERE scope = $1 AND name = $2")
+                .bind(id)
+                .bind(WHOLE_AT)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            tracing::warn!(
+                server = %id,
+                retired,
+                back,
+                "another media server answers for this one: the plays of the one before are kept apart"
+            );
+            json!({ "id": machine, "since": Utc::now().to_rfc3339() })
+        }
+    };
+    markers::put(&mut tx, id, store::MACHINE, &value)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)
+}
+
+/// The machine identifier a media server's id stands for, as its marker keeps it.
+async fn machine_of(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
+    Ok(markers::get(pool, id, store::MACHINE)
+        .await?
+        .as_ref()
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
+/// A machine identifier as a server's retired name and its marker carry it: letters, digits and
+/// `-`, 64 at most. Anything else (a NUL, a whole page) is no identifier.
+fn machine_id(found: Option<String>) -> Option<String> {
+    found.filter(|m| {
+        (1..=64).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// The media server's history, with the names of its accounts and devices: the entries newer
+/// than the newest stored, else the whole of it, at the first pass, once a day
+/// ([`WHOLE_READ_EVERY`], the server's marker `history.whole_at`) and when the newest entry lies
+/// below the cursor (a rebuilt database numbers its history again). A late entry (a new id, an
+/// old time) sorts onto a page an ordinary read never reaches: the day's whole read finds it.
+/// Pages are read on while the server sends full ones, whatever number of their entries can be
+/// read. An entry that cannot (no id, time or title, an id far from the others'), and one the
+/// database refuses, is skipped and counted. The cursor is the newest entry stored, never one
+/// skipped. Another server behind the address is another server ([`confirm_server`]). The
+/// names the server has for its accounts now are given to every play of theirs.
 pub async fn server_history_pass(
     deps: &PlaysDeps,
     server: &Arc<dyn MediaServer>,
@@ -357,7 +614,12 @@ pub async fn server_history_pass(
     let id = server.id();
     let source = format!("{id}:history");
     let db = |e: sqlx::Error| e.to_string();
+    confirm_server(deps, server).await?;
     let cursor = store::cursor(&deps.pool, &source).await.map_err(db)?;
+    let whole_at = claims::marked_at(&deps.pool, id, WHOLE_AT)
+        .await
+        .map_err(db)?;
+    let mut whole = cursor.is_none() || whole_at.is_none_or(day_past);
     let accounts = server.accounts().await.map_err(|e| e.to_string())?;
     let devices = server.devices().await.map_err(|e| e.to_string())?;
     let names: HashMap<i64, String> = accounts
@@ -370,37 +632,61 @@ pub async fn server_history_pass(
         .collect();
     let named: Vec<(i64, String)> = names.iter().map(|(k, v)| (*k, v.clone())).collect();
     store::rename(&deps.pool, id, &named).await.map_err(db)?;
-    let mut newest = cursor;
-    let (mut read, mut new) = (0usize, 0usize);
+    let mut newest: Option<i64> = None;
+    let (mut read, mut new, mut skipped) = (0usize, 0usize, 0usize);
     for n in 0..SERVER_PAGES_MAX {
         let page = server
             .history(n * SERVER_PAGE, SERVER_PAGE)
             .await
             .map_err(|e| e.to_string())?;
-        let size = page.plays.len();
-        newest = page.plays.iter().map(|p| p.id).chain(newest).max();
-        let fresh: Vec<PlayRecord> = page
-            .plays
+        let received = page.received.max(page.plays.len());
+        skipped += received - page.plays.len();
+        let (plays, far) = near_ids(page.plays, cursor);
+        skipped += far;
+        // A rebuilt database numbers its history from 1 again: its newest entry lies below the
+        // cursor, and only a whole read finds what it holds.
+        if n == 0
+            && !whole
+            && let (Some(c), Some(top)) = (cursor, plays.iter().map(|p| p.id).max())
+            && top < c
+        {
+            whole = true;
+        }
+        let size = plays.len();
+        let fresh: Vec<PlayRecord> = plays
             .iter()
-            .filter(|p| cursor.is_none_or(|c| p.id > c))
+            .filter(|p| whole || cursor.is_none_or(|c| p.id > c))
             .map(|p| PlayRecord {
                 server_kind: Some(server.kind().to_string()),
                 ..from_server_play(id, p, &names, &places)
             })
             .collect();
-        let reached = fresh.len() < size;
+        let reached = !whole && fresh.len() < size;
         read += fresh.len();
-        new += absorb_all(deps, fresh).await.map_err(db)?.new;
-        if reached || size < SERVER_PAGE as usize {
+        let wrote = absorb_all(deps, fresh).await.map_err(db)?;
+        new += wrote.new;
+        skipped += wrote.skipped;
+        newest = newest.max(wrote.newest_entry);
+        if reached || received < SERVER_PAGE as usize {
             break;
         }
     }
-    if let Some(c) = newest {
+    // Never past an entry stored. A whole read sets it again: the ids may have started again.
+    let next = if whole { newest } else { cursor.max(newest) };
+    if let Some(c) = next {
         store::set_cursor(&deps.pool, &source, c)
             .await
             .map_err(db)?;
     }
-    Ok(if read == 0 {
+    // A whole read ended well: at the history's end, or after the most pages a pass reads (the
+    // next would read the same pages).
+    if whole {
+        let mut conn = deps.pool.acquire().await.map_err(db)?;
+        claims::mark(&mut conn, id, WHOLE_AT, Utc::now())
+            .await
+            .map_err(db)?;
+    }
+    let mut said = if read == 0 {
         "No new entries".to_string()
     } else {
         format!(
@@ -408,11 +694,22 @@ pub async fn server_history_pass(
             units::counted(read as i64, "entry", "entries"),
             units::counted(new as i64, "new play", "new plays")
         )
-    })
+    };
+    if skipped > 0 {
+        said.push_str(&format!(", {} skipped", units::count(skipped as i64)));
+    }
+    Ok(said)
+}
+
+/// A whole read [`WHOLE_READ_EVERY`] ago or longer: the next is due.
+fn day_past(at: DateTime<Utc>) -> bool {
+    chrono::Duration::from_std(WHOLE_READ_EVERY).is_ok_and(|every| Utc::now() - at >= every)
 }
 
 /// Tautulli's plays: all of them with `whole`, else the days since the newest one it told of
-/// (and two before). The owner as Tautulli names them is the media server's owner account.
+/// that has begun (and two before). The owner as Tautulli names them is the media server's owner
+/// account: Tautulli reads a Plex server, whether or not one is configured here. A row the
+/// database refuses is skipped and counted (`skipped`).
 pub async fn tautulli_pass(
     deps: &PlaysDeps,
     history: &Arc<dyn PlayHistory>,
@@ -424,16 +721,14 @@ pub async fn tautulli_pass(
     let took = started.elapsed();
     let users = history.users().await.map_err(|e| e.to_string())?;
     // Tautulli tells of a Plex server's plays. Without a Plex server they are Tautulli's own.
-    // They link to the catalog through the Plex server once one is configured.
+    // They link to the catalog through the Plex server once one is configured. A row stored
+    // before is found by Tautulli's own id, whichever server it was stored with.
     let server = deps
         .engines
         .plex_server()
         .map(|s| s.id().to_string())
         .unwrap_or_else(|| history.id().to_string());
-    let owner = deps
-        .engines
-        .plex_server()
-        .and_then(|_| users.iter().find(|u| u.admin).map(|u| u.id));
+    let owner = users.iter().find(|u| u.admin).map(|u| u.id);
     let after = if whole {
         None
     } else {
@@ -442,7 +737,7 @@ pub async fn tautulli_pass(
             .map_err(db)?
             .map(|t| (t - chrono::Duration::days(OVERLAP_DAYS)).date_naive())
     };
-    let (mut read, mut new) = (0usize, 0usize);
+    let (mut read, mut new, mut skipped) = (0usize, 0usize, 0usize);
     for n in 0..TAUTULLI_PAGES_MAX {
         let page = history
             .plays(n * TAUTULLI_PAGE, TAUTULLI_PAGE, after)
@@ -455,7 +750,9 @@ pub async fn tautulli_pass(
             .map(|p| from_history_play(&server, p, owner))
             .collect();
         read += size;
-        new += absorb_all(deps, records).await.map_err(db)?.new;
+        let wrote = absorb_all(deps, records).await.map_err(db)?;
+        new += wrote.new;
+        skipped += wrote.skipped;
         if page.received < TAUTULLI_PAGE as usize {
             break;
         }
@@ -468,13 +765,17 @@ pub async fn tautulli_pass(
             "plays": kept,
             "read": read,
             "new": new,
+            "skipped": skipped,
             "whole": whole,
         }),
     })
 }
 
-/// Link plays to the catalog titles the catalog has learned since they were written, forget
-/// addresses unless the setting keeps them, and forget plays older than the setting keeps.
+/// Link plays to the catalog titles the catalog has learned since they were written (a play
+/// Tautulli alone told of from before its server's id stood for the server it stands for now
+/// stays unlinked: its key was another server's), end the open plays of media servers no longer
+/// read at their last reading, forget addresses unless the setting keeps them, and forget plays
+/// older than the setting keeps.
 pub async fn housekeeping(deps: &PlaysDeps) -> Result<(), sqlx::Error> {
     let unlinked = store::unlinked_items(&deps.pool).await?;
     if !unlinked.is_empty() {
@@ -491,15 +792,24 @@ pub async fn housekeeping(deps: &PlaysDeps) -> Result<(), sqlx::Error> {
                 .into_iter()
                 .map(|(server, key, title)| ((server, key), title))
                 .collect();
-        let found: Vec<(String, String, i64)> = unlinked
+        let fences = fences(deps).await?;
+        let found: Vec<store::Found> = unlinked
             .into_iter()
             .filter_map(|(server, key)| {
-                let title = *titles.get(&(items_server(deps, &server), key.clone()))?;
-                Some((server, key, title))
+                let items = items_server(deps, &server);
+                let title = *titles.get(&(items.clone(), key.clone()))?;
+                Some((server, key, title, fences.get(&items).copied()))
             })
             .collect();
         store::link(&deps.pool, &found).await?;
     }
+    let read: Vec<String> = deps
+        .engines
+        .media_servers
+        .iter()
+        .map(|s| s.id().to_string())
+        .collect();
+    store::close_unread(&deps.pool, &read).await?;
     if !keep_addresses(&deps.settings) {
         store::forget_addresses(&deps.pool).await?;
     }
@@ -518,7 +828,8 @@ pub const TIDY_KIND: &str = "plays.tidy";
 /// The key of the housekeeping's schedule, where no history pass runs it.
 pub const TIDY_KEY: &str = "plays:tidy";
 
-/// The marker of Tautulli's last whole read: when it ended well.
+/// The marker of a history's last whole read, by its integration (Tautulli, a media server):
+/// when it ended well.
 pub const WHOLE_AT: &str = "history.whole_at";
 
 /// The key of a media server's sessions schedule: `plex:sessions`.
@@ -581,6 +892,10 @@ pub struct Following {
     files: Files,
     /// Failed readings in a row.
     failures: u32,
+    /// When a reading last confirmed which server answers ([`CONFIRM_EVERY`]).
+    confirmed: Option<Instant>,
+    /// The machine the server's id stood for at the last reading (its marker `plays.machine`).
+    machine: Option<Value>,
 }
 
 impl Default for Following {
@@ -590,6 +905,8 @@ impl Default for Following {
             follower: Follower::default(),
             files: Files::new(),
             failures: 0,
+            confirmed: None,
+            machine: None,
         }
     }
 }
@@ -608,13 +925,30 @@ impl Following {
 
     /// One reading of a server's sessions, written ([`read_sessions`], [`write_reading`]). It
     /// works on a copy of the followed sessions. A reading or a write that fails leaves them as
-    /// they were: the next reading ends a play at the last reading that saw it. Returns how many
-    /// play now.
+    /// they were: the next reading ends a play at the last reading that saw it. For a server that
+    /// keeps a history the reading first confirms which server answers, every [`CONFIRM_EVERY`]
+    /// ([`confirm_server`]), and a confirmation that fails fails the reading. Where another server
+    /// took the id since the last reading (at this reading or at a pass of its history), the plays
+    /// the table held open were the one before's, now retired: the followed sessions are in doubt,
+    /// and the sessions of the server now answering are its own. Returns how many play now.
     pub async fn read(
         &mut self,
         deps: &PlaysDeps,
         server: &Arc<dyn MediaServer>,
     ) -> Result<usize, String> {
+        if server.keeps_history() {
+            if self.confirmed.is_none_or(|t| t.elapsed() >= CONFIRM_EVERY) {
+                confirm_server(deps, server).await?;
+                self.confirmed = Some(Instant::now());
+            }
+            let machine = markers::get(&deps.pool, server.id(), store::MACHINE)
+                .await
+                .map_err(|e| format!("the server's machine could not be read: {e}"))?;
+            if self.machine.is_some() && machine != self.machine {
+                self.doubt = true;
+            }
+            self.machine = machine;
+        }
         if self.doubt {
             let open = store::open_sessions(&deps.pool, server.id())
                 .await
@@ -766,9 +1100,7 @@ impl Handler for TautulliJob {
                     "the marker of the whole read could not be read: {e}"
                 ))
             })?;
-        let whole = whole_at.is_none_or(|at| {
-            chrono::Duration::from_std(WHOLE_READ_EVERY).is_ok_and(|every| Utc::now() - at >= every)
-        });
+        let whole = whole_at.is_none_or(day_past);
         let journal = deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
         let outcome = tautulli_pass(deps, &history, whole).await;

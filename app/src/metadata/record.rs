@@ -663,6 +663,10 @@ pub struct TitlePlay {
 pub struct PlayPerson {
     pub id: Option<i64>,
     pub name: Option<String>,
+    /// The media server whose account it is, by its integration id: an account is a person of
+    /// one server. Given where a list names people of several servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// The file of an episode in the library.

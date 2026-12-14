@@ -5,6 +5,7 @@
 use crate::engines::{HistoryPlay, ServerPlay, ServerSession};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use singularr_sdk::read::plain_text;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The setting that keeps the players' addresses (off: only home network or outside is kept).
@@ -182,6 +183,85 @@ impl PlayRecord {
         }
         self
     }
+
+    /// The record fit to keep: no control character in its text, nor in the source's record it
+    /// keeps (`raw`, where line breaks and tabs stay). PostgreSQL refuses U+0000 in text and in
+    /// JSON: one such character would fail the write of its play.
+    pub fn cleaned(mut self) -> PlayRecord {
+        fn text(s: &mut String) {
+            if s.chars().any(char::is_control) || s.chars().count() > TEXT_MAX {
+                *s = plain_text(s, TEXT_MAX);
+            }
+        }
+        fn some(s: &mut Option<String>) {
+            if let Some(v) = s {
+                text(v);
+            }
+        }
+        for t in [&mut self.server, &mut self.kind, &mut self.title] {
+            text(t);
+        }
+        for t in [
+            &mut self.server_kind,
+            &mut self.rating_key,
+            &mut self.show_key,
+            &mut self.show_title,
+            &mut self.library_key,
+            &mut self.account_name,
+            &mut self.player,
+            &mut self.device,
+            &mut self.platform,
+            &mut self.product,
+            &mut self.product_version,
+            &mut self.platform_version,
+            &mut self.device_id,
+            &mut self.address,
+            &mut self.decision,
+            &mut self.video_decision,
+            &mut self.audio_decision,
+            &mut self.source_resolution,
+            &mut self.stream_resolution,
+            &mut self.source_video_codec,
+            &mut self.source_audio_codec,
+            &mut self.source_container,
+            &mut self.stream_video_codec,
+            &mut self.stream_audio_codec,
+            &mut self.stream_container,
+            &mut self.session_id,
+        ] {
+            some(t);
+        }
+        self.transcode_reasons.iter_mut().for_each(text);
+        kept(&mut self.raw);
+        self
+    }
+}
+
+/// The longest text a play keeps in one field.
+const TEXT_MAX: usize = 1000;
+
+/// A character a source's record is kept without: a control character, but a line break or a tab.
+fn unkept(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+}
+
+/// A source's record fit to keep: no [`unkept`] character in any of its texts or keys.
+fn kept(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains(unkept) => s.retain(|c| !unkept(c)),
+        Value::Array(items) => items.iter_mut().for_each(kept),
+        Value::Object(fields) => {
+            if fields.keys().any(|k| k.contains(unkept)) {
+                let old = std::mem::take(fields);
+                for (mut k, v) in old {
+                    k.retain(|c| !unkept(c));
+                    fields.insert(k, v);
+                }
+            }
+            fields.values_mut().for_each(kept);
+        }
+        _ => {}
+    }
 }
 
 /// How far a record is trusted for one group of fields: the best of its sources' ranks.
@@ -235,7 +315,9 @@ pub fn merge(old: &PlayRecord, new: &PlayRecord) -> PlayRecord {
         server_kind: old.server_kind.clone().or_else(|| new.server_kind.clone()),
         rating_key: item(&old.rating_key, &new.rating_key),
         show_key: item(&old.show_key, &new.show_key),
-        title_id: new.title_id.or(old.title_id),
+        // A link made stays: a key resolved again may name another title now (a rebuilt
+        // database gives old keys to new items).
+        title_id: old.title_id.or(new.title_id),
         kind: if wb >= wa && !new.kind.is_empty() {
             new.kind.clone()
         } else {
@@ -340,9 +422,6 @@ fn near((start, end): (i64, i64), at: Option<DateTime<Utc>>) -> Option<i64> {
 /// marked the item played inside the other's span. Two records of one source with different
 /// ids are two plays.
 pub fn closeness(a: &PlayRecord, b: &PlayRecord) -> Option<i64> {
-    fn differ<T: PartialEq>(x: &Option<T>, y: &Option<T>) -> bool {
-        x.is_some() && y.is_some() && x != y
-    }
     if differ(&a.session_id, &b.session_id)
         || differ(&a.history_id, &b.history_id)
         || differ(&a.tautulli_id, &b.tautulli_id)
@@ -580,6 +659,8 @@ struct Followed {
 pub struct Reading {
     pub open: Vec<PlayRecord>,
     pub ended: Vec<PlayRecord>,
+    /// When the sessions were read: the last reading of each play that goes on.
+    pub at: DateTime<Utc>,
 }
 
 /// The sessions followed from one reading to the next. A play is one item in one session. It
@@ -593,8 +674,8 @@ pub struct Follower {
 }
 
 impl Follower {
-    /// Take up the plays that were open when the process stopped, each as of the time it was
-    /// last written: a session that still plays stays one play, one that ended meanwhile ends.
+    /// Take up the plays that were open when the process stopped, each as of its last reading:
+    /// a session that still plays stays one play, one that ended meanwhile ends.
     pub fn resume(&mut self, plays: Vec<(PlayRecord, DateTime<Utc>)>) {
         for (record, seen) in plays {
             if let Some(id) = record.session_id.clone() {
@@ -621,7 +702,10 @@ impl Follower {
         now: DateTime<Utc>,
         sessions: Vec<(PlayRecord, Option<String>)>,
     ) -> Reading {
-        let mut out = Reading::default();
+        let mut out = Reading {
+            at: now,
+            ..Reading::default()
+        };
         let mut here: HashSet<String> = HashSet::new();
         for (mut record, state) in sessions {
             let Some(id) = record.session_id.clone() else {
@@ -724,10 +808,62 @@ impl Follower {
     }
 }
 
-/// A followed play's session shows another item. The play and the reading each name an item. The
-/// two differ.
+/// A followed play's session shows another item, or another person: a session without an id of
+/// its own is named by a counter the server gives again. The play and the reading each name an
+/// item (a person), and the two differ.
 fn moved_on(play: &PlayRecord, reading: &PlayRecord) -> bool {
-    matches!((&play.rating_key, &reading.rating_key), (Some(a), Some(b)) if a != b)
+    differ(&play.rating_key, &reading.rating_key) || differ(&play.account_id, &reading.account_id)
+}
+
+/// Both values are known, and they differ.
+fn differ<T: PartialEq>(x: &Option<T>, y: &Option<T>) -> bool {
+    x.is_some() && y.is_some() && x != y
+}
+
+/// How far apart, in seconds, a stored play and a record its source's id names may lie and still
+/// be one play.
+const SAME_PLAY: i64 = 12 * 3600;
+
+/// Tautulli's own id of the person a record Tautulli told of names. Tautulli and the media server
+/// name the owner by different ids: where two records carry Tautulli's, it is the one compared.
+fn person(r: &PlayRecord) -> Option<i64> {
+    r.raw
+        .get("tautulli")
+        .and_then(|t| t.get("user_id"))
+        .and_then(|u| {
+            u.as_i64()
+                .or_else(|| u.as_str().and_then(|s| s.parse().ok()))
+        })
+}
+
+/// Whether a stored play is the play a record tells of, where the record's source names the play
+/// by its own id (a Tautulli row, an entry of the server's history, a session): the same item,
+/// the same person, at a near time. A source reinstalled or restored numbers its rows again: the
+/// same id then names another play.
+pub fn same_play(stored: &PlayRecord, record: &PlayRecord) -> bool {
+    same_play_apart(stored, record).is_some()
+}
+
+/// How far apart, in seconds, a stored play and a record lie where the play is the one the record
+/// tells of ([`same_play`]), else none: the nearest of several such plays is the record's.
+pub fn same_play_apart(stored: &PlayRecord, record: &PlayRecord) -> Option<i64> {
+    if differ(&stored.rating_key, &record.rating_key) {
+        return None;
+    }
+    let people = match (person(stored), person(record)) {
+        (Some(a), Some(b)) => a == b,
+        _ => !differ(&stored.account_id, &record.account_id),
+    };
+    if !people {
+        return None;
+    }
+    // An entry of the server's history is a moment: the one it was marked played.
+    let (a, b) = match (stored.viewed_at, record.viewed_at) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (stored.started_at, record.started_at),
+    };
+    let apart = (a - b).num_seconds().abs();
+    (apart <= SAME_PLAY).then_some(apart)
 }
 
 /// What a page of statistics is about. Empty: every play.

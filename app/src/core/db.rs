@@ -59,6 +59,19 @@ pub async fn owner_may_lock(pool: &PgPool) -> Result<(), String> {
     })
 }
 
+/// Whether the database refused a row for what it holds (its data, a check, a trigger's
+/// exception: SQLSTATE classes 22, 23 and P0), not for the connection or the transaction. A pass
+/// skips and counts such a row, and commits the rest.
+pub fn refused(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| {
+            ["22", "23", "P0"]
+                .iter()
+                .any(|class| code.starts_with(class))
+        })
+}
+
 /// Descriptions of the embedded migrations the database has not applied.
 pub async fn pending_migrations(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     platform::pending_migrations(pool, &MIGRATOR).await

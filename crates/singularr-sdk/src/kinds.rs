@@ -1293,6 +1293,9 @@ pub struct ServerPlay {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerPlayPage {
     pub plays: Vec<ServerPlay>,
+    /// Entries the server sent, before those that could not be read were left out. Used for
+    /// paging: a page that cannot be read is no end of the history.
+    pub received: usize,
     /// Entries in the whole history.
     pub total: i64,
 }
@@ -1408,6 +1411,7 @@ pub trait MediaServer: Send + Sync {
     async fn history(&self, _start: u32, _size: u32) -> Result<ServerPlayPage, EngineError> {
         Ok(ServerPlayPage {
             plays: Vec::new(),
+            received: 0,
             total: 0,
         })
     }
