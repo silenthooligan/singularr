@@ -350,6 +350,18 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
         before.iter().any(|s| s.contains(r#"endpoint="unmatched""#)),
         "{first}"
     );
+    // The process's memory, beside the requests: resident, its anonymous part and the peak.
+    #[cfg(target_os = "linux")]
+    for series in [
+        "process_resident_memory_bytes ",
+        "process_resident_memory_anonymous_bytes ",
+        "process_resident_memory_peak_bytes ",
+    ] {
+        assert!(
+            first.lines().any(|l| l.starts_with(series)),
+            "{series}: {first}"
+        );
+    }
     unknown(&app, 5..305, from).await;
     let (_, _, second) = served(&app, "GET", "/metrics", stranger, &scrape).await;
     assert!(!second.contains("nothing-"), "an address became a label");

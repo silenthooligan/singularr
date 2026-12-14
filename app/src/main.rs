@@ -12,6 +12,13 @@ mod boot;
 #[cfg(feature = "ssr")]
 mod doctor;
 
+/// The allocator: mimalloc. It gives freed memory back to the system after a short delay, so
+/// what a full pass or a large answer took does not stay resident (#228). glibc's allocator
+/// kept up to one arena per thread, each holding what it once held.
+#[cfg(feature = "ssr")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "ssr")]
 #[tokio::main]
 async fn main() -> std::process::ExitCode {

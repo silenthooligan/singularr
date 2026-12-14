@@ -723,6 +723,8 @@ fn place_view(p: Place) -> PlaceView {
 struct StatsAccess<'a> {
     state: &'a AppState,
     addresses: bool,
+    /// The location database's lookups for this answer: none until [`StatsAccess::located`].
+    places: geoip::Places,
 }
 
 impl std::ops::Deref for StatsAccess<'_> {
@@ -748,7 +750,18 @@ impl<'a> StatsAccess<'a> {
         Ok(Self {
             state,
             addresses: owner && crate::plays::service::keep_addresses(&state.settings),
+            places: geoip::Places::default(),
         })
+    }
+
+    /// The same, with the location database read for an answer that places addresses. Its
+    /// contents are read from the file when they are not in memory, and only while addresses
+    /// are shown.
+    async fn located(mut self) -> Self {
+        if self.addresses {
+            self.places = self.state.engines.geoip.places().await;
+        }
+        self
     }
 }
 
@@ -762,7 +775,7 @@ fn shown(state: &StatsAccess<'_>, address: Option<&str>) -> Option<String> {
 fn locate(state: &StatsAccess<'_>, address: Option<&str>) -> Option<PlaceView> {
     address
         .filter(|_| state.addresses)
-        .and_then(|a| state.engines.geoip.locate(a))
+        .and_then(|a| state.places.locate(a))
         .map(place_view)
 }
 
@@ -1734,7 +1747,7 @@ async fn overview(
     State(state): State<AppState>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<Overview> {
-    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    let access = StatsAccess::for_query(&state, &caller, &q)?.located().await;
     Ok(Json(overview_of(&access, &q).await?))
 }
 
@@ -1748,7 +1761,7 @@ async fn plays(
     State(state): State<AppState>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PlaysPage> {
-    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    let access = StatsAccess::for_query(&state, &caller, &q)?.located().await;
     Ok(Json(plays_of(&access, &q).await?))
 }
 
@@ -1761,7 +1774,7 @@ async fn people(
     State(state): State<AppState>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PeoplePage> {
-    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    let access = StatsAccess::for_query(&state, &caller, &q)?.located().await;
     Ok(Json(people_of(&access, &q).await?))
 }
 
@@ -1777,7 +1790,7 @@ async fn person_detail(
     ApiPath(id): ApiPath<i64>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<PersonStats> {
-    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    let access = StatsAccess::for_query(&state, &caller, &q)?.located().await;
     Ok(Json(person_of(&access, id, &q).await?))
 }
 
@@ -1817,7 +1830,7 @@ async fn graphs(
     State(state): State<AppState>,
     ApiQuery(q): ApiQuery<StatsQuery>,
 ) -> ApiResult<Graphs> {
-    let access = StatsAccess::for_query(&state, &caller, &q)?;
+    let access = StatsAccess::for_query(&state, &caller, &q)?.located().await;
     Ok(Json(graphs_of(&access, &q).await?))
 }
 

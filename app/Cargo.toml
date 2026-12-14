@@ -59,6 +59,10 @@ axum-prometheus = { version = "0.11", optional = true }
 # its download uncompressed from gzip.
 maxminddb = { version = "0.34", optional = true }
 flate2 = { version = "1", optional = true }
+# The process's allocator (main.rs): mimalloc v3, the crate's default (without its `v2`
+# feature). It gives freed memory back to the system after its purge delay, 1 s by default in
+# v3, where glibc's thread arenas keep what they once held. MIT, C built by cc.
+mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -109,6 +113,7 @@ ssr = [
     "dep:axum-prometheus",
     "dep:maxminddb",
     "dep:flate2",
+    "dep:mimalloc",
     "singularr-sdk/openapi",
     "singularr-sdk/sqlx",
 ]

@@ -20,8 +20,8 @@ use std::fs::File;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The credit the database's license asks for, wherever a location is shown.
 pub const CREDIT: &str = "IP geolocation by DB-IP";
@@ -223,9 +223,15 @@ struct CityRecord {
     subdivisions: Vec<Names>,
 }
 
-/// A database read whole and checked, ready to be put in use.
+/// How long the reader stays in memory after its last use. The file is some 120 MB read
+/// whole; only the statistics read it, so it is not kept while nobody looks at them (#228).
+pub const IDLE: Duration = Duration::from_secs(600);
+
+/// A database file read whole once and checked, ready to be put in use. It holds the file's
+/// path and what it is, not its contents: those are read again when a lookup needs them.
 pub struct Database {
-    reader: maxminddb::Reader<Vec<u8>>,
+    /// Where the file is.
+    path: PathBuf,
     /// The file it was read from, by name.
     file: String,
     /// When the database was built.
@@ -241,19 +247,24 @@ impl std::fmt::Debug for Database {
     }
 }
 
+/// A database's contents in memory, for lookups.
+type Reader = maxminddb::Reader<Vec<u8>>;
+
 impl Database {
-    /// Read a database file whole. A file maxminddb cannot read is refused.
+    /// Read a database file whole to check it, then let the contents go. A file maxminddb
+    /// cannot read is refused.
     pub fn open(path: &Path) -> Result<Database, String> {
-        let reader = maxminddb::Reader::open_readfile(path).map_err(|e| e.to_string())?;
+        let reader = Reader::open_readfile(path).map_err(|e| e.to_string())?;
         let built = i64::try_from(reader.metadata().build_epoch)
             .ok()
             .and_then(|s| DateTime::from_timestamp(s, 0));
+        drop(reader);
         let file = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         Ok(Database {
-            reader,
+            path: path.to_path_buf(),
             file,
             built,
         })
@@ -269,9 +280,42 @@ impl Database {
 
 /// The location database in use, when there is one. A clone shares it: a new month's file
 /// replaces it for every reader at once.
-#[derive(Clone, Default)]
+///
+/// Only the file's path is kept. Its contents are read when a lookup needs them
+/// ([`GeoIp::places`]) and let go after [`IDLE`] without a lookup. Every whole read of a file
+/// goes one at a time and lets the contents held before go first, so the monthly swap never
+/// holds two copies; a lookup still running on the old one keeps it only until it ends.
+#[derive(Clone)]
 pub struct GeoIp {
-    loaded: Arc<RwLock<Option<Arc<Database>>>>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// Held through each whole read of a file.
+    reading: Mutex<()>,
+    /// How long the contents stay after their last use.
+    idle: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    /// The file in use.
+    chosen: Option<Arc<Database>>,
+    /// Its contents, while they are in memory.
+    open: Option<Arc<Reader>>,
+    /// When they were last used.
+    used: Option<Instant>,
+    /// Counts the files put in use: contents read from an earlier one are not kept.
+    generation: u64,
+    /// A task lets the contents go once they are idle.
+    watched: bool,
+}
+
+impl Default for GeoIp {
+    fn default() -> Self {
+        GeoIp::with_idle(IDLE)
+    }
 }
 
 impl std::fmt::Debug for GeoIp {
@@ -289,35 +333,14 @@ pub struct Source {
     pub built: Option<DateTime<Utc>>,
 }
 
-impl GeoIp {
-    /// Read a database file whole and put it in use.
-    pub fn load(&self, path: &Path) -> Result<Source, String> {
-        let db = Database::open(path)
-            .map_err(|e| format!("the location database could not be read: {e}"))?;
-        Ok(self.put(db))
-    }
+/// The lookups of one answer: the database's contents while they are held, none without a
+/// database. A clone shares them.
+#[derive(Clone, Default)]
+pub struct Places {
+    reader: Option<Arc<Reader>>,
+}
 
-    /// Put a database in use. The one before goes once the lookups on it end: the two are in
-    /// memory together only for that moment. A file that does not read never replaces one that
-    /// does.
-    pub fn put(&self, db: Database) -> Source {
-        let source = db.source();
-        *self.loaded.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(db));
-        source
-    }
-
-    /// The database in use, when there is one.
-    pub fn source(&self) -> Option<Source> {
-        self.current().map(|db| db.source())
-    }
-
-    fn current(&self) -> Option<Arc<Database>> {
-        self.loaded
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
+impl Places {
     /// Where an address is. `None` for text that is no address. A local address is the local
     /// network whatever the database holds. A public one the database does not know, or one
     /// looked up without a database, has an empty place.
@@ -329,11 +352,10 @@ impl GeoIp {
                 ..Place::default()
             });
         }
-        let Some(db) = self.current() else {
+        let Some(reader) = &self.reader else {
             return Some(Place::default());
         };
-        let record = db
-            .reader
+        let record = reader
             .lookup(ip)
             .ok()
             .and_then(|found| found.decode::<CityRecord>().ok().flatten())
@@ -355,6 +377,191 @@ impl GeoIp {
                 .and_then(|c| c.iso_code.clone())
                 .filter(|c| !c.trim().is_empty()),
         })
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl GeoIp {
+    /// A location database whose contents stay `idle` after their last use.
+    pub fn with_idle(idle: Duration) -> GeoIp {
+        GeoIp {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                reading: Mutex::new(()),
+                idle,
+            }),
+        }
+    }
+
+    /// Read a database file whole to check it and put it in use. Blocking.
+    pub fn load(&self, path: &Path) -> Result<Source, String> {
+        let db = self
+            .check(path)
+            .map_err(|e| format!("the location database could not be read: {e}"))?;
+        Ok(self.put(db))
+    }
+
+    /// Read a file whole to check it, as [`Database::open`] does, after the contents held now
+    /// are let go: the two are never read in memory together. Blocking.
+    pub fn check(&self, path: &Path) -> Result<Database, String> {
+        let _reading = locked(&self.shared.reading);
+        locked(&self.shared.state).open = None;
+        Database::open(path)
+    }
+
+    /// Put a database in use. The contents of the one before go at once; a lookup still
+    /// running on them keeps them until it ends.
+    pub fn put(&self, db: Database) -> Source {
+        let source = db.source();
+        let old = {
+            let mut state = locked(&self.shared.state);
+            state.chosen = Some(Arc::new(db));
+            state.generation += 1;
+            state.open.take()
+        };
+        drop(old);
+        source
+    }
+
+    /// The database in use, when there is one.
+    pub fn source(&self) -> Option<Source> {
+        locked(&self.shared.state)
+            .chosen
+            .as_ref()
+            .map(|db| db.source())
+    }
+
+    /// Whether the database's contents are in memory now.
+    pub fn resident(&self) -> bool {
+        locked(&self.shared.state).open.is_some()
+    }
+
+    /// The contents while they are held, and their use noted. When no task watches them (a
+    /// caller without a runtime read them), one is started here, so they go once idle like
+    /// any others.
+    fn held(&self) -> Option<Arc<Reader>> {
+        let (reader, watch) = {
+            let mut state = locked(&self.shared.state);
+            let reader = state.open.clone()?;
+            state.used = Some(Instant::now());
+            (reader, !std::mem::replace(&mut state.watched, true))
+        };
+        if watch {
+            self.watch();
+        }
+        Some(reader)
+    }
+
+    /// The lookups of one answer: the contents in memory, read from the file first when they
+    /// are not. In a blocking task: the file is read whole.
+    pub async fn places(&self) -> Places {
+        if let Some(reader) = self.held() {
+            return Places {
+                reader: Some(reader),
+            };
+        }
+        if self.source().is_none() {
+            return Places::default();
+        }
+        let geo = self.clone();
+        tokio::task::spawn_blocking(move || geo.places_now())
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The same, read here. Blocking.
+    pub fn places_now(&self) -> Places {
+        if let Some(reader) = self.held() {
+            return Places {
+                reader: Some(reader),
+            };
+        }
+        let _reading = locked(&self.shared.reading);
+        // Another caller may have read them while this one waited. Only a whole read sets
+        // them, under the lock this one now holds: none can come between this and the read.
+        if let Some(reader) = self.held() {
+            return Places {
+                reader: Some(reader),
+            };
+        }
+        let (path, generation) = {
+            let state = locked(&self.shared.state);
+            let Some(db) = &state.chosen else {
+                return Places::default();
+            };
+            (db.path.clone(), state.generation)
+        };
+        let reader = match Reader::open_readfile(&path) {
+            Ok(reader) => Arc::new(reader),
+            Err(e) => {
+                tracing::warn!(error = %e, "the location database could not be read");
+                return Places::default();
+            }
+        };
+        let watch = {
+            let mut state = locked(&self.shared.state);
+            if state.generation != generation {
+                // A newer file was put in use meanwhile: this answer reads the old one, which
+                // is not kept.
+                return Places {
+                    reader: Some(reader),
+                };
+            }
+            state.open = Some(reader.clone());
+            state.used = Some(Instant::now());
+            !std::mem::replace(&mut state.watched, true)
+        };
+        if watch {
+            self.watch();
+        }
+        Places {
+            reader: Some(reader),
+        }
+    }
+
+    /// Let the contents go once they have not been used for the idle time. Without a runtime
+    /// (a blocking caller of its own) no task starts: the next use from a runtime starts one
+    /// ([`GeoIp::places`]), else they stay until the next file is put in use.
+    fn watch(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            locked(&self.shared.state).watched = false;
+            return;
+        };
+        let shared = Arc::downgrade(&self.shared);
+        runtime.spawn(async move {
+            loop {
+                let wait = {
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    let mut state = locked(&shared.state);
+                    let idle = state.used.map(|u| u.elapsed()).unwrap_or(shared.idle);
+                    if state.open.is_none() || idle >= shared.idle {
+                        let old = state.open.take();
+                        state.watched = false;
+                        drop(state);
+                        drop(old);
+                        return;
+                    }
+                    shared.idle - idle
+                };
+                tokio::time::sleep(wait).await;
+            }
+        });
+    }
+
+    /// Where an address is, as [`Places::locate`] says. A public address reads the file first
+    /// when its contents are not in memory: blocking. An answer that places many addresses
+    /// takes [`GeoIp::places`] once instead.
+    pub fn locate(&self, address: &str) -> Option<Place> {
+        let ip = plain_address(address)?;
+        if is_local(ip) {
+            return Places::default().locate(address);
+        }
+        self.places_now().locate(address)
     }
 }
 
@@ -452,6 +659,7 @@ impl Write for Unpack {
 /// once maxminddb reads it whole. Returns the file and the database read from it.
 pub async fn download(
     out: &Outbound,
+    geo: &GeoIp,
     dir: &Path,
     month: &str,
 ) -> Result<(PathBuf, Database), Missed> {
@@ -482,12 +690,13 @@ pub async fn download(
     }
     let (part_path, month_file) = (part.clone(), target.clone());
     let named = month.to_string();
+    let geo = geo.clone();
     let read = tokio::task::spawn_blocking(move || -> Result<Database, String> {
         let outcome = unpack
             .finish()
             .map_err(written)
             .and_then(|_| {
-                Database::open(&part_path).map_err(|e| {
+                geo.check(&part_path).map_err(|e| {
                     format!(
                         "the file download.db-ip.com sent for {named} is not a location database: {e}"
                     )
@@ -496,6 +705,7 @@ pub async fn download(
             .and_then(|mut db| {
                 std::fs::rename(&part_path, &month_file).map_err(written)?;
                 db.file = file_name(&named);
+                db.path = month_file.clone();
                 Ok(db)
             });
         if outcome.is_err() {
@@ -616,6 +826,105 @@ mod tests {
         assert!(GeoIp::default().load(Path::new("/nowhere/x.mmdb")).is_err());
     }
 
+    /// The file's contents are read when an answer places an address, kept while lookups come,
+    /// and let go after the idle time. A new file, or a file being checked, lets the contents
+    /// held go first. The idle time is 2 s and the steps 500 ms, so a test thread stalled on a
+    /// loaded runner does not fail it (review 1, finding 4).
+    #[tokio::test]
+    async fn the_contents_are_read_on_demand_and_let_go_when_idle() {
+        let geo = GeoIp::with_idle(Duration::from_secs(2));
+        geo.load(&fixture()).unwrap();
+        assert!(!geo.resident(), "checking a file keeps none of it");
+        // A local address needs no lookup.
+        assert!(geo.locate("10.0.0.20").unwrap().local);
+        assert!(!geo.resident());
+        let places = geo.places().await;
+        assert!(geo.resident());
+        assert_eq!(
+            places
+                .locate("203.0.113.7")
+                .and_then(|p| p.label())
+                .as_deref(),
+            Some("Paris, Île-de-France, France")
+        );
+        // Used again within the idle time, they stay.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        geo.places().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(geo.resident());
+        // Idle, they go; an answer that still holds them keeps its own.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while geo.resident() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(!geo.resident(), "the contents stayed past the idle time");
+        assert!(places.locate("203.0.113.7").unwrap().city.is_some());
+        drop(places);
+        // Read again on the next answer. A file checked, or a file put in use, lets them go
+        // first.
+        geo.places().await;
+        assert!(geo.resident());
+        let checked = geo.check(&fixture()).unwrap();
+        assert!(!geo.resident());
+        geo.places().await;
+        assert!(geo.resident());
+        geo.put(checked);
+        assert!(!geo.resident());
+        assert_eq!(geo.source().unwrap().file, "test-city.mmdb");
+        // Without a database: no contents, an empty place for a public address.
+        let none = GeoIp::default();
+        assert_eq!(
+            none.places().await.locate("203.0.113.7"),
+            Some(Place::default())
+        );
+        assert!(!none.resident());
+    }
+
+    /// Contents first read by a caller without a runtime of its own get no task to let them
+    /// go; the next answer through `places()` starts one, and they go once idle (review 1,
+    /// finding 3).
+    #[tokio::test]
+    async fn contents_read_without_a_runtime_go_once_an_answer_uses_them() {
+        let geo = GeoIp::with_idle(Duration::from_millis(200));
+        geo.load(&fixture()).unwrap();
+        let blocking = geo.clone();
+        let placed = std::thread::spawn(move || blocking.locate("203.0.113.7"))
+            .join()
+            .unwrap();
+        assert!(placed.unwrap().city.is_some());
+        assert!(geo.resident());
+        assert!(!locked(&geo.shared.state).watched, "no runtime, no task");
+        drop(geo.places().await);
+        assert!(locked(&geo.shared.state).watched, "the answer started none");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while geo.resident() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!geo.resident(), "the contents stayed past the idle time");
+    }
+
+    /// A file gone after its check places nothing: the answer goes on without places, and
+    /// nothing is held (review 1, finding 5).
+    #[tokio::test]
+    async fn a_file_gone_after_its_check_places_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularr-geoip-gone-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("gone.mmdb");
+        std::fs::copy(fixture(), &copy).unwrap();
+        let geo = GeoIp::default();
+        geo.load(&copy).unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        let places = geo.places().await;
+        assert_eq!(places.locate("203.0.113.7"), Some(Place::default()));
+        assert!(places.locate("10.0.0.20").unwrap().local);
+        assert!(!geo.resident());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_download_asks_for_the_month_s_file_alone() {
         assert_eq!(
@@ -703,7 +1012,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(file_name("2026-10")), b"older").unwrap();
-        let (written, db) = download(&out, &dir, "2026-11").await.unwrap();
+        let geo = GeoIp::default();
+        let (written, db) = download(&out, &geo, &dir, "2026-11").await.unwrap();
         assert_eq!(std::fs::read(&written).unwrap(), mmdb);
         assert_eq!(db.source().file, "dbip-city-lite-2026-11.mmdb");
         assert_eq!(
@@ -715,19 +1025,18 @@ mod tests {
         );
         remove_others(&dir, "2026-11");
         assert_eq!(downloaded(&dir).len(), 1);
-        let geo = GeoIp::default();
         geo.put(db);
         assert_eq!(geo.source().unwrap().file, "dbip-city-lite-2026-11.mmdb");
         assert!(geo.locate("203.0.113.9").unwrap().city.is_some());
         // A month not out yet, a page and a file that does not read: nothing is written. No part
         // is left behind.
         assert_eq!(
-            download(&out, &dir, "2026-12").await.unwrap_err(),
+            download(&out, &geo, &dir, "2026-12").await.unwrap_err(),
             Missed::NotOut
         );
         assert!(!dir.join(file_name("2026-12")).exists());
         for month in ["2026-09", "2026-07"] {
-            let Missed::Failed(why) = download(&out, &dir, month).await.unwrap_err() else {
+            let Missed::Failed(why) = download(&out, &geo, &dir, month).await.unwrap_err() else {
                 panic!("{month} is no location database");
             };
             assert!(why.contains("not a location database"), "{why}");
@@ -735,7 +1044,7 @@ mod tests {
             assert!(!dir.join(part_name(month)).exists(), "{month}");
         }
         // The file as it is, when it comes without its compression.
-        let (plain, _) = download(&out, &dir, "2026-08").await.unwrap();
+        let (plain, _) = download(&out, &geo, &dir, "2026-08").await.unwrap();
         assert_eq!(std::fs::read(&plain).unwrap(), mmdb);
         assert_eq!(recorded.methods_seen(), [Method::Get; 5]);
         // The part an interrupted download left is swept; the months stay.

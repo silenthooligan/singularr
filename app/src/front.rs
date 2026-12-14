@@ -88,6 +88,8 @@ impl Metrics {
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             return res;
         }
+        // The process's memory, read fresh for each scrape (#228).
+        crate::core::observe::process_memory();
         self.handle.render().into_response()
     }
 }

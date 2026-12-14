@@ -172,7 +172,7 @@ async fn refresh(deps: &LocationDeps, dir: &Path) -> Option<String> {
 
 /// Download one month's file and put it in use. The older months are removed after that.
 async fn fetch(deps: &LocationDeps, dir: &Path, month: &str) -> Result<(), Missed> {
-    let (_, db) = geoip::download(&deps.out, dir, month).await?;
+    let (_, db) = geoip::download(&deps.out, &deps.geoip, dir, month).await?;
     deps.geoip.put(db);
     geoip::remove_others(dir, month);
     Ok(())
