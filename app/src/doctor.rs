@@ -4,7 +4,11 @@
 //! hint. The exit status is 1 when a check failed. Every call it makes to an engine is a
 //! read (and a download client's sign-in), through the same outbound allowlist as the server.
 
-use singularr::core::config::{Config, Integration, redact_url};
+use singularr::catalog::folders;
+use singularr::core::config::{
+    Config, FACE_PROXIES_VAR, Face, Integration, ProcessEnv, RequestsFaceConfig, redact_url,
+};
+use singularr::core::identity::Edge;
 use singularr::core::outbound::Outbound;
 use singularr::core::{db, media, store, units};
 use singularr::engines::Protocol;
@@ -12,6 +16,7 @@ use singularr::engines::service::{EngineSet, allowlist};
 use singularr::metadata::service::ProviderSet;
 use singularr::plays::locations;
 use singularr::policy;
+use singularr::requests::store as requests_store;
 use singularr_sdk::manifest::Manifest;
 use std::path::Path;
 use std::process::ExitCode;
@@ -41,6 +46,71 @@ impl Report {
         }
         self.failed |= level == Level::Fail;
     }
+}
+
+/// One line of the report: its level, what was checked, what was found, and the hint.
+type Line = (Level, String, String, Option<&'static str>);
+
+/// The mounts music, home video and other video libraries choose their folders under, then each
+/// folder of those libraries as their scans read it: under its type's mount, no link. A mount
+/// that is not mounted is a warning: the server runs without it and those libraries stay empty.
+fn media_lines(config: &Config, libraries: &[folders::FolderLibrary]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for (what, root) in [
+        ("Music mount", &config.music.root),
+        ("Home videos mount", &config.home_movies.root),
+        ("Other videos mount", &config.videos.root),
+    ] {
+        out.push(match std::fs::read_dir(root) {
+            Ok(entries) => (
+                Level::Ok,
+                what.to_string(),
+                format!(
+                    "{root}, {}",
+                    units::counted(entries.count() as i64, "entry", "entries")
+                ),
+                None,
+            ),
+            Err(e) => (
+                Level::Warn,
+                what.to_string(),
+                format!("{root} unreadable: {e}"),
+                Some("Mount it read-only, readable by uid 10001"),
+            ),
+        });
+    }
+    for library in libraries {
+        let mount = match library.kind.as_str() {
+            "music" => &config.music.root,
+            "video" => &config.videos.root,
+            _ => &config.home_movies.root,
+        };
+        for folder in &library.folders {
+            let what = format!("Library {}", library.name);
+            let read = folders::resolve(mount, folder)
+                .and_then(|path| std::fs::read_dir(path).map_err(|e| format!("{folder}: {e}")));
+            out.push(match read {
+                Ok(entries) => (
+                    Level::Ok,
+                    what,
+                    format!(
+                        "{folder}, {}",
+                        units::counted(entries.count() as i64, "entry", "entries")
+                    ),
+                    None,
+                ),
+                Err(e) => (
+                    Level::Warn,
+                    what,
+                    e,
+                    Some(
+                        "Choose the folder again under its mount, mounted read-only for uid 10001",
+                    ),
+                ),
+            });
+        }
+    }
+    out
 }
 
 /// Where an integration's address and sign-in are set, as its source names them:
@@ -78,7 +148,235 @@ fn needs(m: &Manifest, url: &str, user: Option<&str>, secret: &str) -> String {
     }
 }
 
+/// The edge token and who may read `/metrics`, as the workspace's configuration sets them.
+/// A listed proxy without the token fails: its identity headers are refused, so nobody signs in
+/// as the owner through it. Either token still the placeholder fails, as does one value for
+/// both. Pure, for its test; no token is ever printed.
+fn edge_and_metrics(config: &Config) -> Vec<Line> {
+    let b = &config.bootstrap;
+    let edge_fix = "Set SINGULARR_EDGE_TOKEN (openssl rand -hex 32) and have the proxy send it as \
+                    X-Edge-Token on every request";
+    let (level, found) = match (b.edge_token_set, b.edge_token_placeholder) {
+        (true, _) => (Level::Ok, "Set"),
+        (false, true) => (Level::Fail, "Still the placeholder"),
+        (false, false) if b.trusted_proxies.is_some() => (
+            Level::Fail,
+            "Not set: identity headers from the listed proxy are refused, so nobody signs in as \
+             the owner",
+        ),
+        (false, false) => (Level::Ok, "Not set; no trusted proxy"),
+    };
+    let metrics = if b.metrics_token_placeholder {
+        (
+            Level::Fail,
+            "Metrics".to_string(),
+            "SINGULARR_METRICS_TOKEN is still the placeholder".to_string(),
+            Some("Set it to the token the scraper sends, or leave it empty for an open /metrics"),
+        )
+    } else if b.metrics_token_is_edge_token {
+        (
+            Level::Fail,
+            "Metrics".to_string(),
+            "SINGULARR_METRICS_TOKEN is the edge token: whoever scrapes /metrics holds it"
+                .to_string(),
+            Some("Give SINGULARR_METRICS_TOKEN a value of its own (openssl rand -hex 32)"),
+        )
+    } else if b.metrics_token.is_some() {
+        (
+            Level::Ok,
+            "Metrics".to_string(),
+            "/metrics answers only to SINGULARR_METRICS_TOKEN".to_string(),
+            None,
+        )
+    } else {
+        (
+            Level::Warn,
+            "Metrics".to_string(),
+            "/metrics answers anyone who reaches the port".to_string(),
+            Some(
+                "Set SINGULARR_METRICS_TOKEN and give the scraper that bearer token, or keep the \
+                 port private",
+            ),
+        )
+    };
+    vec![
+        (
+            level,
+            "Edge token".to_string(),
+            found.to_string(),
+            Some(edge_fix),
+        ),
+        metrics,
+    ]
+}
+
+/// The proxies a listener trusts, as a line: `SINGULARR_TRUSTED_PROXY_IPS` for the workspace,
+/// `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS` for the portal.
+fn proxies(
+    report: &mut Report,
+    what: &str,
+    var: &str,
+    listed: &[std::net::IpAddr],
+    unlisted: &str,
+) {
+    if listed.is_empty() {
+        report.line(
+            Level::Warn,
+            what,
+            &format!("{var} lists none: {unlisted}"),
+            Some(&format!(
+                "Set {var} to the address of the proxy in front, if there is one"
+            )),
+        );
+    } else {
+        let names: Vec<String> = listed.iter().map(|ip| ip.to_string()).collect();
+        report.line(Level::Ok, what, &names.join(", "), None);
+    }
+}
+
+/// The portal's role as the owner's login reads it: whether it exists, lacks a grant of this
+/// version or still has what every login has.
+async fn portal_role(report: &mut Report, pool: &sqlx::PgPool, config: &Config) {
+    let role = config
+        .portal_role
+        .role
+        .clone()
+        .unwrap_or_else(|| singularr::requests::role::script_role().to_string());
+    let rerun = "Run deploy/requests-role.sql as postgres after every upgrade, or set SINGULARR_REQUESTS_DB_PASSWORD so Singularr keeps the role at each start";
+    match requests_store::role_state(pool, &role).await {
+        Ok(None) => report.line(
+            Level::Ok,
+            "Portal role",
+            &format!("{role} does not exist (no portal)"),
+            None,
+        ),
+        Ok(Some(state)) => {
+            if state.missing.is_empty() && !state.inserts_end_markers {
+                report.line(
+                    Level::Ok,
+                    "Portal role",
+                    &format!("{role} has the grants of this version"),
+                    None,
+                );
+            } else {
+                let mut found = Vec::new();
+                if !state.missing.is_empty() {
+                    found.push(format!("lacks {}", state.missing.join(", ")));
+                }
+                if state.inserts_end_markers {
+                    found.push("may still insert end markers".to_string());
+                }
+                report.line(
+                    Level::Warn,
+                    "Portal role",
+                    &format!("{role} {}: the portal does not start", found.join("; ")),
+                    Some(rerun),
+                );
+            }
+            if state.public_powers {
+                report.line(
+                    Level::Warn,
+                    "Portal role",
+                    &format!(
+                        "{role} may still take advisory locks, make temporary tables, large objects or tables in this database"
+                    ),
+                    Some("Run deploy/requests-role.sql as postgres"),
+                );
+            }
+        }
+        Err(e) => report.line(
+            Level::Warn,
+            "Portal role",
+            &format!("{role} was not read: {e}"),
+            None,
+        ),
+    }
+}
+
+/// `singularrd doctor` in the portal's container (`SINGULARR_FACE=requests`): its configuration,
+/// its proxies, its database login and that login's grants, as its start and `/readyz` check them.
+async fn run_portal() -> ExitCode {
+    let mut report = Report { failed: false };
+    let config = match RequestsFaceConfig::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            report.line(
+                Level::Fail,
+                "Configuration",
+                &e.to_string(),
+                Some("Set the variable and restart"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    report.line(
+        Level::Ok,
+        "Configuration",
+        "Singularr Requests, read from the environment",
+        None,
+    );
+    for warning in &config.warnings {
+        report.line(
+            Level::Warn,
+            "Configuration",
+            warning,
+            Some("See the environment table in the README"),
+        );
+    }
+    proxies(
+        &mut report,
+        "Proxies",
+        FACE_PROXIES_VAR,
+        &config.trusted_proxies,
+        "each peer is a client of its own, and every visitor behind an unlisted proxy is one",
+    );
+    match db::connect_url(&config.database_url, 2).await {
+        Err(e) => report.line(
+            Level::Fail,
+            "Database",
+            &format!("{} unreachable: {e}", redact_url(&config.database_url)),
+            Some("Check SINGULARR_REQUESTS_DATABASE_URL"),
+        ),
+        Ok(pool) => {
+            match requests_store::face_ready(&pool).await {
+                Ok(()) => report.line(
+                    Level::Ok,
+                    "Portal role",
+                    "Reads every view and may make every insert of this version",
+                    None,
+                ),
+                Err(e) => report.line(Level::Fail, "Portal role", e.words(), None),
+            }
+            match requests_store::face_has_public_powers(&pool).await {
+                Ok(false) => {}
+                Ok(true) => report.line(
+                    Level::Warn,
+                    "Portal role",
+                    "May still take advisory locks, make temporary tables, large objects or tables in this database",
+                    Some("Run deploy/requests-role.sql as postgres"),
+                ),
+                Err(e) => report.line(Level::Warn, "Portal role", &e.to_string(), None),
+            }
+        }
+    }
+    finish(report)
+}
+
+/// The doctor's last line and its exit status.
+fn finish(report: Report) -> ExitCode {
+    if report.failed {
+        println!("doctor: a check failed");
+        ExitCode::FAILURE
+    } else {
+        println!("doctor: all checks passed");
+        ExitCode::SUCCESS
+    }
+}
+
 pub async fn run() -> ExitCode {
+    if matches!(Face::from_env(&ProcessEnv), Ok(Face::Requests)) {
+        return run_portal().await;
+    }
     let mut report = Report { failed: false };
     let config = match Config::from_env() {
         Ok(config) => config,
@@ -111,25 +409,45 @@ pub async fn run() -> ExitCode {
             Some("See the environment table in the README"),
         );
     }
-
-    if config.bootstrap.edge_token_placeholder {
+    // A notification goes to the address it was judged at, so never through a proxy.
+    if let Some(variable) = singularr::notify::service::proxy_variable() {
+        report.line(
+            Level::Warn,
+            "Notifications",
+            &format!("{variable} is set, and notifications do not go through it"),
+            Some("Let the server reach each channel's destination directly"),
+        );
+    }
+    if let Err(e) = singularr::notify::service::home_networks(
+        &std::env::var("SINGULARR_HOME_NETWORKS").unwrap_or_default(),
+    ) {
         report.line(
             Level::Fail,
-            "Edge token",
-            "Still the placeholder",
-            Some("Set SINGULARR_EDGE_TOKEN to the token the proxy sends as X-Edge-Token"),
+            "SINGULARR_HOME_NETWORKS",
+            &e,
+            Some("List networks such as 2001:db8:5:6::/64, separated by commas"),
         );
     }
 
-    // Database and migrations.
+    for (level, what, found, hint) in edge_and_metrics(&config) {
+        report.line(level, &what, &found, hint);
+    }
+
+    // Database and migrations. The libraries whose folders Singularr reads, for the folder checks
+    // below.
+    let mut folder_libraries = Vec::new();
     match db::connect(&config).await {
         Err(e) => report.line(
             Level::Fail,
             "Database",
-            &format!(
-                "{} unreachable: {e}",
-                redact_url(&config.bootstrap.database_url)
-            ),
+            &match e {
+                // The address itself cannot be used: the words say why and show it bare.
+                sqlx::Error::Configuration(why) => why.to_string(),
+                e => format!(
+                    "{} unreachable: {e}",
+                    redact_url(&config.bootstrap.database_url)
+                ),
+            },
             Some("Check DATABASE_URL and that the database exists"),
         ),
         Ok(pool) => {
@@ -147,6 +465,16 @@ pub async fn run() -> ExitCode {
                     Some("Check the database server"),
                 ),
             }
+            match db::owner_may_lock(&pool).await {
+                Ok(()) => report.line(
+                    Level::Ok,
+                    "Database login",
+                    "May take the locks of the migrations and the journal",
+                    None,
+                ),
+                Err(words) => report.line(Level::Fail, "Database login", &words, None),
+            }
+            portal_role(&mut report, &pool, &config).await;
             match db::pending_migrations(&pool).await {
                 Ok(pending) if pending.is_empty() => {
                     report.line(Level::Ok, "Migrations", "All applied", None)
@@ -164,8 +492,20 @@ pub async fn run() -> ExitCode {
                     Some("Check the database user's rights"),
                 ),
             }
+            // Before the migrations of library types are applied there are none to read.
+            if let Ok(libraries) = folders::active(&pool, &folders::FOLDER_KINDS).await {
+                folder_libraries = libraries;
+            }
         }
     }
+
+    proxies(
+        &mut report,
+        "Proxies",
+        singularr::core::identity::TRUSTED_PROXIES_VAR,
+        Edge::from_env(&ProcessEnv).trusted(),
+        "no identity header is trusted, so nobody signs in through a proxy",
+    );
 
     // Policy file.
     match policy::load(&config.policy_path) {
@@ -369,29 +709,8 @@ pub async fn run() -> ExitCode {
         }
     }
 
-    // The two folders Singularr reads. A folder that is not mounted is a warning: the server
-    // runs without it and its section stays empty.
-    for (what, root) in [
-        ("Music folder", &config.music.root),
-        ("Home movies folder", &config.home_movies.root),
-    ] {
-        match std::fs::read_dir(root) {
-            Ok(entries) => report.line(
-                Level::Ok,
-                what,
-                &format!(
-                    "{root}, {}",
-                    units::counted(entries.count() as i64, "entry", "entries")
-                ),
-                None,
-            ),
-            Err(e) => report.line(
-                Level::Warn,
-                what,
-                &format!("{root} unreadable: {e}"),
-                Some("Mount it read-only, readable by uid 10001"),
-            ),
-        }
+    for (level, what, found, hint) in media_lines(&config, &folder_libraries) {
+        report.line(level, &what, &found, hint);
     }
 
     // The data folder: the one folder the server writes to (the location database, the media
@@ -456,13 +775,7 @@ pub async fn run() -> ExitCode {
         }
     }
 
-    if report.failed {
-        println!("doctor: a check failed");
-        ExitCode::FAILURE
-    } else {
-        println!("doctor: all checks passed");
-        ExitCode::SUCCESS
-    }
+    finish(report)
 }
 
 #[cfg(test)]
@@ -540,5 +853,125 @@ mod tests {
             needs(plex, "PLEX_URL", None, "PLEX_TOKEN"),
             "PLEX_URL and PLEX_TOKEN"
         );
+    }
+
+    /// The edge token and `/metrics` as the doctor reads them: a proxy listed without a token
+    /// fails, since its identity headers are refused and nobody signs in as the owner through
+    /// it; `/metrics` open to anyone who reaches the port is a warning, behind its token it is
+    /// fine. No line shows a token.
+    #[test]
+    fn the_doctor_reports_the_edge_token_and_who_reads_the_metrics() {
+        use std::collections::BTreeMap;
+        let line = |vars: &[(&'static str, &'static str)], what: &str| {
+            let mut env = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
+            env.extend(vars.iter().copied());
+            let config = Config::from(&env).unwrap();
+            edge_and_metrics(&config)
+                .into_iter()
+                .find(|l| l.1 == what)
+                .map(|l| (l.0, format!("{} {}", l.2, l.3.unwrap_or_default())))
+        };
+        let proxy = ("SINGULARR_TRUSTED_PROXY_IPS", "192.0.2.10");
+        let (level, text) = line(&[proxy], "Edge token").expect("an edge token line");
+        assert_eq!(level, Level::Fail, "{text}");
+        assert!(
+            text.contains("refused") && text.contains("X-Edge-Token"),
+            "{text}"
+        );
+        let token = ("SINGULARR_EDGE_TOKEN", "edge-s3cret");
+        let (level, text) = line(&[proxy, token], "Edge token").expect("an edge token line");
+        assert_eq!(level, Level::Ok, "{text}");
+        assert!(!text.contains("edge-s3cret"), "{text}");
+        let (level, _) = line(&[proxy, ("SINGULARR_EDGE_TOKEN", "CHANGEME")], "Edge token")
+            .expect("an edge token line");
+        assert_eq!(level, Level::Fail);
+
+        let (level, text) = line(&[], "Metrics").expect("a metrics line");
+        assert_eq!(level, Level::Warn, "{text}");
+        assert!(text.contains("SINGULARR_METRICS_TOKEN"), "{text}");
+        let scrape = ("SINGULARR_METRICS_TOKEN", "scrape-s3cret");
+        let (level, text) = line(&[scrape], "Metrics").expect("a metrics line");
+        assert_eq!(level, Level::Ok, "{text}");
+        assert!(!text.contains("scrape-s3cret"), "{text}");
+
+        // The placeholder, in any case, fails for either token: it is no token.
+        for placeholder in ["CHANGEME", "changeme"] {
+            let (level, text) = line(
+                &[proxy, ("SINGULARR_EDGE_TOKEN", placeholder)],
+                "Edge token",
+            )
+            .expect("an edge token line");
+            assert_eq!(level, Level::Fail, "{placeholder}: {text}");
+            let (level, text) = line(&[("SINGULARR_METRICS_TOKEN", placeholder)], "Metrics")
+                .expect("a metrics line");
+            assert_eq!(level, Level::Fail, "{placeholder}: {text}");
+        }
+        // One value for both tokens fails: whoever scrapes /metrics would hold the edge's token.
+        let same = ("SINGULARR_METRICS_TOKEN", "edge-s3cret");
+        let (level, text) = line(&[proxy, token, same], "Metrics").expect("a metrics line");
+        assert_eq!(level, Level::Fail, "{text}");
+        assert!(!text.contains("edge-s3cret"), "{text}");
+    }
+
+    /// N4. The doctor reads each media mount, then each folder of a music, home video or other
+    /// video library under its own type's mount: a mount that is not there, a folder outside its
+    /// mount and a folder that is gone are each a warning with its hint.
+    #[test]
+    fn the_doctor_reads_each_mount_and_each_library_folder_under_its_mount() {
+        let base = std::env::temp_dir().join(format!("mq-doctor-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("music/a/Artist")).unwrap();
+        std::fs::create_dir_all(base.join("videos/c")).unwrap();
+        let path = |p: &str| base.join(p).display().to_string();
+        let (music, home, videos) = (path("music"), path("home"), path("videos"));
+        let env = std::collections::BTreeMap::from([
+            ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+            ("SINGULARR_MUSIC_ROOT", music.as_str()),
+            ("SINGULARR_HOME_MOVIES_ROOT", home.as_str()),
+            ("SINGULARR_VIDEOS_ROOT", videos.as_str()),
+        ]);
+        let config = Config::from(&env).unwrap();
+        let library = |kind: &str, name: &str, folder: String| folders::FolderLibrary {
+            id: format!("lib-{name}"),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            folders: vec![folder],
+            overlap: None,
+        };
+        let lines = media_lines(
+            &config,
+            &[
+                library("music", "Records", path("music/a")),
+                library("video", "Clips", path("videos/c")),
+                library("video", "Elsewhere", path("music/a")),
+                library("music", "Gone", path("music/gone")),
+            ],
+        );
+        let seen: Vec<(Level, &str)> = lines.iter().map(|(l, w, _, _)| (*l, w.as_str())).collect();
+        assert_eq!(
+            seen,
+            [
+                (Level::Ok, "Music mount"),
+                (Level::Warn, "Home videos mount"),
+                (Level::Ok, "Other videos mount"),
+                (Level::Ok, "Library Records"),
+                (Level::Ok, "Library Clips"),
+                (Level::Warn, "Library Elsewhere"),
+                (Level::Warn, "Library Gone"),
+            ]
+        );
+        assert_eq!(lines[0].2, format!("{music}, 1 entry"));
+        assert_eq!(lines[3].2, format!("{}, 1 entry", path("music/a")));
+        assert!(lines[5].2.contains("outside the mount"), "{}", lines[5].2);
+        assert!(lines[6].2.contains("cannot be read"), "{}", lines[6].2);
+        assert_eq!(
+            lines[1].3,
+            Some("Mount it read-only, readable by uid 10001")
+        );
+        assert!(
+            lines[5]
+                .3
+                .is_some_and(|h| h.starts_with("Choose the folder again"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -2,10 +2,6 @@
 //! database, build the engines, start the sync loops, serve the API and the web client.
 
 use axum::Router;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::get;
-use singularr::api::routes;
 use singularr::api::state::{AppState, ConnectionUpdates, Inner};
 use singularr::core::config::{Config, Face, ProcessEnv, RequestsFaceConfig};
 use singularr::core::identity::{self, Edge};
@@ -13,6 +9,7 @@ use singularr::core::journal::Journal;
 use singularr::core::outbound::{Allowlist, Outbound};
 use singularr::core::{db, http, observe};
 use singularr::engines::service::{EngineSet, allowlist};
+use singularr::front;
 use singularr::homemovies::service::HomeMovies;
 use singularr::lifecycle::sync::{self, SyncDeps};
 use singularr::metadata::service::ProviderSet;
@@ -26,12 +23,36 @@ use singularr::requests::service::Requests;
 use singularr::settings::Settings;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower::ServiceExt;
+
+/// Where the server listens: `SINGULARR_LISTEN`, `0.0.0.0:3000` when it is not set. The one
+/// reader of the variable, so the server and the judgment of notification addresses agree.
+fn listen_address() -> Result<SocketAddr, String> {
+    std::env::var("SINGULARR_LISTEN")
+        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
+        .parse()
+        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))
+}
 
 pub fn init_logging() {
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+/// What a listener allows, said once at its start.
+fn log_limits(limits: &http::ServeLimits) {
+    tracing::info!(
+        first_head_secs = limits.first_head.as_secs(),
+        idle_secs = limits.idle.as_secs(),
+        body_secs = limits.body.as_secs(),
+        send_secs = limits.send.as_secs(),
+        connections = limits.connections,
+        per_peer = limits.per_peer,
+        per_site = limits.per_site,
+        proxies = limits.proxies,
+        listed = limits.listed.len(),
+        "connection limits"
+    );
 }
 
 /// Start the face `SINGULARR_FACE` names: the owner's Singularr (the default) or Singularr Requests.
@@ -48,50 +69,62 @@ async fn serve_requests() -> Result<(), String> {
     init_logging();
     let config = RequestsFaceConfig::from_env().map_err(|e| e.to_string())?;
     println!("{config}");
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     let pool = db::connect_url(&config.database_url, config.db_max_connections)
         .await
-        .map_err(|e| {
-            format!(
+        .map_err(|e| match e {
+            // The address itself cannot be used: the words say why and show it bare.
+            sqlx::Error::Configuration(why) => {
+                format!("SINGULARR_REQUESTS_DATABASE_URL cannot be used: {why}")
+            }
+            e => format!(
                 "the database is not reachable: {e}. Check SINGULARR_REQUESTS_DATABASE_URL (now {}).",
                 singularr::core::config::redact_url(&config.database_url)
-            )
+            ),
         })?;
-    singularr::requests::store::face_rules(&pool).await.map_err(|e| {
-        format!(
-            "the face's views cannot be read ({e}). Start the full Singularr once (it applies the migrations) and run deploy/requests-role.sql."
-        )
-    })?;
+    // Every view the portal reads and every insert it makes, as its role (the same check as
+    // /readyz): a role behind this version stops the start with fixed words.
+    if let Err(e) = singularr::requests::store::face_ready(&pool).await {
+        tracing::error!(error = %e, "the portal's start check failed");
+        return Err(e.words().to_string());
+    }
+    match singularr::requests::store::face_has_public_powers(&pool).await {
+        Ok(true) => tracing::warn!(
+            "The portal's database role can still take advisory locks, make temporary tables or large objects in this database. Run deploy/requests-role.sql as a superuser (postgres) to take them from every login but the owner."
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "what the portal's role may do in the database was not read")
+        }
+    }
     let allow = Allowlist::for_requests_face();
     for (origin, rule) in allow.hosts() {
         tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, "outbound allowlist");
     }
     let outbound = Outbound::new(allow, config.http_timeout).map_err(|e| e.to_string())?;
-    let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")
-        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
-        .parse()
-        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
+    let addr = listen_address()?;
     let public = config.public_url.clone();
+    let limits = singularr::face::routes::serve_limits(&config);
     let app = singularr::face::routes::router(singularr::face::routes::FaceState::new(
         config, pool, outbound,
     ));
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    log_limits(&limits);
     tracing::info!("Singularr Requests is listening on http://{addr} for {public}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(http::shutdown_signal())
-    .await
-    .map_err(|e| format!("the server stopped: {e}"))
+    http::serve(listener, app, limits, http::shutdown_signal())
+        .await
+        .map_err(|e| format!("the server stopped: {e}"))
 }
 
 async fn serve_owner() -> Result<(), String> {
     init_logging();
     // /metrics: HTTP requests by route and status from the layer, the rest from the app.
-    // The pair installs the recorder, so it comes before anything records a metric.
-    let (prometheus_layer, metric_handle) = axum_prometheus::PrometheusMetricLayer::pair();
+    // The install sets the recorder, so it comes before anything records a metric.
+    let metrics = front::Metrics::install();
     let config = Config::from_env().map_err(|e| e.to_string())?;
     // The whole configuration, with every secret replaced.
     println!("{config}");
@@ -99,16 +132,29 @@ async fn serve_owner() -> Result<(), String> {
         // The identity middleware would take the placeholder for the token, which anyone can
         // guess.
         return Err(
-            "SINGULARR_EDGE_TOKEN is still the placeholder CHANGEME. Set it to the edge's token (the value the proxy sends as X-Edge-Token), or leave it empty to trust the proxy address alone."
+            "SINGULARR_EDGE_TOKEN is still the placeholder CHANGEME. Set it to the edge's token, the value the proxy sends as X-Edge-Token."
                 .to_string(),
         );
     }
+    if config.bootstrap.metrics_token_placeholder {
+        // /metrics would answer anyone while the token reads as set.
+        return Err(
+            "SINGULARR_METRICS_TOKEN is still the placeholder CHANGEME. Set it to the token the scraper sends, or leave it empty for an open /metrics."
+                .to_string(),
+        );
+    }
+    let metrics = metrics.with_token(config.bootstrap.metrics_token.as_deref());
+    if metrics.guarded() {
+        tracing::info!("/metrics answers only to SINGULARR_METRICS_TOKEN");
+    }
 
-    let pool = db::connect(&config).await.map_err(|e| {
-        format!(
+    let pool = db::connect(&config).await.map_err(|e| match e {
+        // The address itself cannot be used: the words say why and show it bare.
+        sqlx::Error::Configuration(why) => format!("DATABASE_URL cannot be used: {why}"),
+        e => format!(
             "the database is not reachable: {e}. Check DATABASE_URL (now {}) and that the database exists.",
             singularr::core::config::redact_url(&config.bootstrap.database_url)
-        )
+        ),
     })?;
     db::migrate(&pool)
         .await
@@ -119,23 +165,25 @@ async fn serve_owner() -> Result<(), String> {
     singularr::requests::role::keep(&pool, &config.portal_role)
         .await
         .log();
-    let addr: SocketAddr = std::env::var("SINGULARR_LISTEN")
-        .unwrap_or_else(|_| "0.0.0.0:3000".to_string())
-        .parse()
-        .map_err(|e| format!("SINGULARR_LISTEN is not an address: {e}"))?;
+    let addr = listen_address()?;
     // No proxy is trusted until one is listed, and a fresh install says so here.
     let edge = Edge::from_env(&ProcessEnv);
+    // The listed proxies share the listener's places for proxies, and none counts as a peer.
+    let listed_proxies = edge.trusted().to_vec();
     if edge.trusted().is_empty() {
         tracing::warn!(
             "SINGULARR_TRUSTED_PROXY_IPS lists no proxy: no identity header is trusted, so nobody signs in through a proxy until it names the proxy's address"
         );
+    } else if edge.token_configured() {
+        tracing::info!(
+            "identity headers are trusted from {:?} with the edge token",
+            edge.trusted()
+        );
     } else {
-        tracing::info!("identity headers are trusted from {:?}", edge.trusted());
-        if !edge.token_configured() {
-            tracing::warn!(
-                "SINGULARR_EDGE_TOKEN is not set: identity headers are trusted on the peer address alone"
-            );
-        }
+        // A listed proxy without the token: its identity headers are refused (identity).
+        tracing::warn!(
+            "SINGULARR_EDGE_TOKEN is not set: identity headers are refused, so nobody signs in as the owner through the proxy; set it and have the proxy send it as X-Edge-Token"
+        );
     }
 
     let journal = Journal::new();
@@ -156,14 +204,13 @@ async fn serve_owner() -> Result<(), String> {
         true,
         journal.clone(),
         updates.clone(),
-        prometheus_layer.clone(),
+        metrics.clone(),
     )
     .await?;
     let current = Arc::new(tokio::sync::RwLock::new(initial.routes()));
     updates
         .applied
         .send_replace(if trusted { revision } else { -1 });
-    let front = current.clone();
     let live = current.clone();
     let database_ready = db::ready_check(pool.clone());
     let control = pool.clone();
@@ -187,69 +234,18 @@ async fn serve_owner() -> Result<(), String> {
             database_ready().await
         })
     });
-    let app = Router::new()
-        .merge(http::health_routes(ready))
-        .route(
-            "/metrics",
-            get(move || {
-                let handle = metric_handle.clone();
-                async move { handle.render() }
-            }),
-        )
-        // These routes live on the stable listener. Workspace routes record their own
-        // matched route pattern inside the current generation.
-        .route_layer(prometheus_layer.clone())
-        .fallback(move |req: axum::extract::Request| {
-            let front = front.clone();
-            async move {
-                // A credential mutation waits for its replacement. It only reads the bootstrap
-                // config and writes the store, so let its generation drain while it waits.
-                let path = req.uri().path();
-                let independent = !path.starts_with("/api/v1/")
-                    || matches!(
-                        path,
-                        "/api/v1/integrations/plex/connection"
-                            | "/api/v1/whoami"
-                            | "/api/v1/health"
-                    );
-                let guard = front.read().await;
-                if !independent && guard.replacing {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
-                let router = guard.router.clone();
-                let guard = if independent {
-                    drop(guard);
-                    None
-                } else {
-                    Some(guard)
-                };
-                let result = router.oneshot(req).await;
-                drop(guard);
-                match result {
-                    Ok(response) => response,
-                    Err(never) => match never {},
-                }
-            }
-        })
-        .layer(axum::middleware::from_fn_with_state(
-            edge,
-            identity::strip_untrusted_identity,
-        ))
-        .layer(axum::middleware::from_fn(http::request_id));
+    let app = front::router(current.clone(), edge, ready, &metrics);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let limits = http::ServeLimits::WORKSPACE.with_proxies(&listed_proxies);
+    log_limits(&limits);
     tracing::info!("Singularr is listening on http://{addr}");
 
     let (stopping, mut stop) = tokio::sync::watch::channel(false);
-    let serve = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let mut serving = tokio::spawn(http::serve(listener, app, limits, async move {
         let _ = stop.wait_for(|s| *s).await;
-    });
-    let mut serving = tokio::spawn(serve.into_future());
+    }));
     let mut shutdown = std::pin::pin!(http::shutdown_signal());
     let mut installed = Some(initial);
     let mut loaded = revision;
@@ -307,7 +303,7 @@ async fn serve_owner() -> Result<(), String> {
                 false,
                 journal.clone(),
                 updates.clone(),
-                prometheus_layer.clone(),
+                metrics.clone(),
             )
             .await?;
             Ok::<_, String>((next, generation))
@@ -389,15 +385,9 @@ struct Generation {
     plex_id: Option<String>,
 }
 
-struct GenerationRoutes {
-    router: Router,
-    authority: Option<singularr::lifecycle::plex_runtime::Authority>,
-    replacing: bool,
-}
-
 impl Generation {
-    fn routes(&self) -> GenerationRoutes {
-        GenerationRoutes {
+    fn routes(&self) -> front::Current {
+        front::Current {
             router: self.router.clone(),
             authority: self.lease.as_ref().map(|lease| lease.authority),
             replacing: false,
@@ -429,7 +419,7 @@ async fn owner_generation(
     starting: bool,
     journal: Journal,
     updates: Arc<ConnectionUpdates>,
-    metrics: axum_prometheus::PrometheusMetricLayer<'static>,
+    metrics: front::Metrics,
 ) -> Result<Generation, String> {
     let lease = if trusted {
         Some(singularr::lifecycle::plex_runtime::Lease::acquire(&config, revision).await?)
@@ -705,10 +695,21 @@ async fn owner_generation(
     .await
     .map_err(|e| format!("the request face's settings could not be written: {e}"))?;
     let music_library = Arc::new(MusicLibrary::new(&config.music.root));
-    let home_movies = Arc::new(HomeMovies::new(&config.home_movies.root));
+    let home_movies = Arc::new(HomeMovies::new(
+        &config.home_movies.root,
+        &config.videos.root,
+    ));
 
     // Notifications: every channel's address into the way out. The dispatcher is a job of the
-    // runtime (below). Mail leaves through core::smtp.
+    // runtime (below). Mail leaves through core::smtp. No channel sends to the address the
+    // server listens at. The home's own networks count as the installation's.
+    let home = std::env::var("SINGULARR_HOME_NETWORKS").unwrap_or_default();
+    let home = singularr::notify::service::home_networks(&home)
+        .map_err(|e| format!("SINGULARR_HOME_NETWORKS: {e}"))?;
+    let proxy = singularr::notify::service::proxy_variable();
+    if let Some(variable) = &proxy {
+        tracing::warn!(variable = %variable, "notifications do not go through the proxy: each is sent to the address it was judged at");
+    }
     let notify = singularr::notify::service::Notifier::new(
         pool.clone(),
         journal.clone(),
@@ -716,7 +717,11 @@ async fn owner_generation(
         Arc::new(singularr::core::smtp::Smtp::new(
             config.bootstrap.http_timeout,
         )),
-    );
+    )
+    .listening(listen_address()?)
+    .home_networks(home)
+    .test_limit(singularr::notify::service::TESTS_PER_MINUTE)
+    .proxy_set(proxy);
     let channels = notify
         .load()
         .await
@@ -761,6 +766,17 @@ async fn owner_generation(
                 engines: engines.clone(),
                 sync: sync.as_ref().map(|s| s.jobs()),
                 processing: processing_deps,
+                // The imports with the sync: they read the grabs' downloads and the libraries.
+                imports: config.sync.enabled.then(|| {
+                    singularr::import::ImportDeps::of(
+                        &config,
+                        pool.clone(),
+                        journal.clone(),
+                        active.clone(),
+                        Arc::new(editions.list.clone()),
+                        metadata.clone(),
+                    )
+                }),
                 plays: plays_deps,
                 locations: location_deps,
                 guides: Some(guide_deps),
@@ -789,6 +805,7 @@ async fn owner_generation(
         home_movies,
         settings,
         pages: Default::default(),
+        native_searches: Default::default(),
         search,
         guides,
     })
@@ -808,9 +825,7 @@ async fn owner_generation(
         .clone()
         .zip(lease.as_ref().map(|lease| lease.authority));
     let browse = singularr::api::pages::spawn_movie_browse(state.clone());
-    let router = routes::router_with_plex_authority(state, admission)
-        .layer(metrics)
-        .fallback_service(singularr::client::router(web_dir));
+    let router = front::workspace(state, admission, &metrics, web_dir);
     Ok(Generation {
         router,
         browse,

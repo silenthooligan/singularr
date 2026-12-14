@@ -56,6 +56,11 @@ struct TestDb {
 impl TestDb {
     async fn new(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+            assert!(
+                std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+                "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+            );
             eprintln!(
                 "{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)"
             );
@@ -123,6 +128,8 @@ struct FakeTdarr {
     /// The nodes cannot be read: the connection is refused.
     nodes_down: Mutex<bool>,
     reports: Mutex<Value>,
+    /// Tdarr answers a scan request but writes the file's record later, as the test says.
+    late: Mutex<bool>,
     arr: FakeArr,
 }
 
@@ -140,6 +147,12 @@ struct FakeArr {
     commands: Mutex<BTreeMap<i64, Value>>,
     posts: Mutex<Vec<Value>>,
     puts: Mutex<Vec<(String, Value)>>,
+    /// A name holding this text parses with the quality Unknown.
+    unknown: Mutex<Option<String>>,
+    /// A read of one season's episodes does not answer.
+    season_down: Mutex<bool>,
+    /// The statuses a command takes at its next reads, one a read.
+    scripts: Mutex<BTreeMap<i64, Vec<&'static str>>>,
 }
 
 fn query_of(url: &reqwest::Url, key: &str) -> Option<String> {
@@ -186,6 +199,37 @@ impl FakeArr {
             .unwrap()["status"] = json!("completed");
     }
 
+    /// The manager runs a manual import an earlier hand-back queued: the file at the path it
+    /// names becomes the movie's file, the old one gone; a path with no file fails the command
+    /// and changes nothing.
+    fn run_import(&self, id: i64, movie_folder: &str) {
+        let mut commands = self.commands.lock().unwrap();
+        let command = commands.get_mut(&id).unwrap();
+        let path = command["body"]["files"][0]["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if !Path::new(&path).is_file() {
+            command["status"] = json!("failed");
+            command["message"] = json!("File not found");
+            return;
+        }
+        let name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+        let target = format!("{movie_folder}/{name}");
+        let mut files = self.files.lock().unwrap();
+        for old in files.get(&MOVIE).into_iter().flatten() {
+            let _ = std::fs::remove_file(old["path"].as_str().unwrap());
+        }
+        std::fs::copy(&path, &target).unwrap();
+        let size = std::fs::metadata(&target).unwrap().len();
+        files.insert(
+            MOVIE,
+            vec![json!({"id": 777, "path": target, "relativePath": name,
+            "size": size, "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}}})],
+        );
+        command["status"] = json!("completed");
+    }
+
     fn send(&self, url: &reqwest::Url, req: &OutRequest) -> Result<OutResponse, String> {
         let path = url.path().to_string();
         let sonarr = url.port() == Some(8989);
@@ -204,6 +248,11 @@ impl FakeArr {
                     Some(files) => ok(Value::Array(files.clone()).to_string()),
                     None => Err(format!("no answer for {path}")),
                 }
+            }
+            (Method::Get, "/api/v3/episode")
+                if *self.season_down.lock().unwrap() && id_of("seasonNumber").is_some() =>
+            {
+                Err("no answer for /api/v3/episode".to_string())
             }
             (Method::Get, "/api/v3/episode") => {
                 let season = id_of("seasonNumber");
@@ -230,8 +279,18 @@ impl FakeArr {
                     .get(&Self::group_of(&title))
                     .copied()
                     .unwrap_or(0);
-                let quality = json!({"quality": {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080},
-                                     "revision": {"version": 1, "real": 0, "isRepack": false}});
+                let unknown = self
+                    .unknown
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|u| title.contains(u.as_str()));
+                let quality = if unknown {
+                    json!({"quality": {"id": 0, "name": "Unknown"}, "revision": {"version": 1}})
+                } else {
+                    json!({"quality": {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080},
+                           "revision": {"version": 1, "real": 0, "isRepack": false}})
+                };
                 let mut answer = json!({"title": title, "customFormatScore": score,
                     "customFormats": [{"id": 1, "name": format!("Group {}", Self::group_of(&title))}],
                     "languages": [{"id": 1, "name": "English"}]});
@@ -260,6 +319,17 @@ impl FakeArr {
                     .trim_start_matches("/api/v3/command/")
                     .parse()
                     .unwrap_or(0);
+                if let Some(next) = self
+                    .scripts
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.remove(0))
+                    && let Some(c) = self.commands.lock().unwrap().get_mut(&id)
+                {
+                    c["status"] = json!(next);
+                }
                 match self.commands.lock().unwrap().get(&id) {
                     Some(c) => ok(c.to_string()),
                     None => Ok(OutResponse {
@@ -419,6 +489,7 @@ impl Transport for FakeTdarr {
                     other => Err(format!("no answer for cruddb {other}")),
                 }
             }
+            "/api/v2/scan-files" if *self.late.lock().unwrap() => ok("\"OK\""),
             "/api/v2/scan-files" => {
                 let config = &data["scanConfig"];
                 let library = config["dbID"].as_str().unwrap_or_default().to_string();
@@ -616,30 +687,46 @@ fn write_flows(place: &Place) {
 }
 
 fn state(pool: &PgPool, journal: Journal, fake: &Arc<FakeTdarr>, flows: &str) -> AppState {
+    state_with(pool, journal, fake, flows, true, true)
+}
+
+/// The state, with Tdarr configured or not and the placement worker's socket set or not.
+fn state_with(
+    pool: &PgPool,
+    journal: Journal,
+    fake: &Arc<FakeTdarr>,
+    flows: &str,
+    tdarr: bool,
+    worker: bool,
+) -> AppState {
     let flows: &'static str = Box::leak(flows.to_string().into_boxed_str());
-    let env = BTreeMap::from([
+    let mut env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
         ("SINGULARR_OWNER_EMAILS", "owner@example.com"),
-        ("TDARR_URL", TDARR),
         ("RADARR_URL", RADARR),
         ("RADARR_API_KEY", "k"),
         ("SONARR_URL", SONARR),
         ("SONARR_API_KEY", "k"),
         ("SINGULARR_FLOWS", flows),
     ]);
+    if tdarr {
+        env.insert("TDARR_URL", TDARR);
+    }
     let mut config = Config::from(&env).unwrap();
-    config.placement_socket = Some(
+    config.placement_socket = worker.then(|| {
         Path::new(flows)
             .parent()
             .unwrap()
             .join("ipc/writer.sock")
             .to_string_lossy()
-            .into_owned(),
-    );
+            .into_owned()
+    });
     let mut allow = Allowlist::with_metadata_providers();
-    allow
-        .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
-        .unwrap();
+    if tdarr {
+        allow
+            .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
+            .unwrap();
+    }
     for (id, base, kind) in [
         ("radarr", RADARR, singularr::core::config::ArrKind::Radarr),
         ("sonarr", SONARR, singularr::core::config::ArrKind::Sonarr),
@@ -655,10 +742,11 @@ fn state(pool: &PgPool, journal: Journal, fake: &Arc<FakeTdarr>, flows: &str) ->
         metadata: Arc::new(ProviderSet::from_config(&config, &out).with_locale(settings.locale())),
         owners: singularr::core::identity::Allowlist::parse(&config.bootstrap.owner_emails),
         requests: Arc::new(Requests::new(&config.request_rules)),
-        music: Arc::new(MusicLibrary::new(&config.music.root)),
-        home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
+        music: Arc::new(MusicLibrary::new("/media/music")),
+        home_movies: Arc::new(HomeMovies::new("/media/homemovies", "/media/videos")),
         settings,
         pages: Default::default(),
+        native_searches: Default::default(),
         guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, &out)),
         notify: singularr::notify::service::Notifier::new(
@@ -2632,7 +2720,8 @@ async fn a_missing_file_recovers_only_after_a_matching_legacy_import() {
             if hex == "00000a03" {
                 std::fs::rename(&offline, &socket).unwrap();
             }
-            runs::retry(&deps, &id, ACTOR).await.unwrap();
+            let tdarr = st.engines.processor("tdarr").unwrap().clone();
+            runs::retry(&deps, Some(&tdarr), &id, ACTOR).await.unwrap();
             singularr::processing::handback::pass(&deps, "tdarr")
                 .await
                 .unwrap();
@@ -3621,5 +3710,1826 @@ async fn a_cancel_once_the_import_went_through_closes_the_run_imported_with_the_
             .as_deref(),
         Some(CANCEL_NOTE)
     );
+    t.drop_db().await;
+}
+
+/// A movie run handing back, as `inserted_run` makes it, with Radarr holding the source and
+/// `import-file` allowed: the state, the deps and the run's id, folder and output.
+async fn movie_hand_back(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    name: Option<&str>,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    movie_hand_back_in(t, place, hex, name, true).await
+}
+
+/// [`movie_hand_back`] with the placement worker's socket configured or not (`worker`).
+async fn movie_hand_back_in(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    name: Option<&str>,
+    worker: bool,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    write_flows(place);
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    let st = state_with(
+        &t.pool,
+        Journal::new(),
+        &fake,
+        &place.at("flows"),
+        true,
+        worker,
+    );
+    let deps = deps_of(&st, place);
+    st.engines
+        .access
+        .set_actions(
+            &st.pool,
+            &st.journal,
+            ACTOR,
+            "radarr",
+            &[("import-file".to_owned(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
+    let (id, folder, output) = inserted_run(
+        &st,
+        place,
+        hex,
+        NAMED,
+        frame,
+        name,
+        name.map(|_| "SHH"),
+        None,
+    )
+    .await;
+    (fake, st, deps, id, folder, output)
+}
+
+/// The name the earlier hand-back gave the movie's output.
+const EARLIER_NAME: &str = "Film (2001) [Bluray-1080p]-[SHH]";
+
+/// An earlier hand-back's import of the movie's output as it left it: the output named in the run
+/// folder, Radarr's manual import act in `state` (with the command Radarr answered, when it
+/// answered), the run handing back with it, and Radarr's command 90 in `command` status. Answers
+/// the act, the named output and its bytes.
+async fn earlier_import(
+    st: &AppState,
+    fake: &FakeTdarr,
+    id: &str,
+    folder: &str,
+    output: &str,
+    state_word: &str,
+    command: Option<i64>,
+) -> (i64, String, Vec<u8>) {
+    let named = format!("{folder}/work/{EARLIER_NAME}.mkv");
+    std::fs::rename(output, &named).unwrap();
+    let bytes = std::fs::read(&named).unwrap();
+    let print = runs::fingerprint(Path::new(&named), bytes.len() as u64).unwrap();
+    let request = json!({"run": id, "title": MOVIE, "kind": "movie",
+        "name": format!("{EARLIER_NAME}.mkv"), "mode": "copy", "size": bytes.len(),
+        "fingerprint": print, "manager_name": "Radarr",
+        "file": {"path": named, "movieId": MOVIE, "quality": {"quality": {"id": 7}}}});
+    fake.arr.commands.lock().unwrap().insert(
+        90,
+        json!({"id": 90, "name": "ManualImport", "status": "queued",
+               "body": {"name": "ManualImport", "importMode": "copy",
+                        "files": [{"path": named, "movieId": MOVIE}]}}),
+    );
+    let result = command.map(|c| json!({"command": c}));
+    let act: i64 = sqlx::query_scalar(
+        "INSERT INTO acts(integration, kind, action, idempotency_key, open_key, request_hash,
+          request, state, result, actor) VALUES('radarr', 'manager', 'import-file', $1, $2,
+          'fixture', $3, $4, $5, 'fixture') RETURNING id",
+    )
+    .bind(format!("handback:{id}:import"))
+    .bind(format!("import-file:radarr:{MOVIE}"))
+    .bind(&request)
+    .bind(state_word)
+    .bind(result.as_ref())
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    let mut conn = st.pool.acquire().await.unwrap();
+    store::set_run_act(&mut conn, id, Some(act)).await.unwrap();
+    store::set_handback(
+        &mut conn,
+        id,
+        &json!({"output": {"path": named, "name": format!("{EARLIER_NAME}.mkv"),
+                           "size": bytes.len(), "fingerprint": print},
+                "import": {"act": act, "mode": "copy"}}),
+    )
+    .await
+    .unwrap();
+    (act, named, bytes)
+}
+
+async fn hand_back_of(st: &AppState, id: &str) -> Value {
+    store::papers(&st.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .handback
+        .unwrap()
+}
+
+/// The run an earlier import's withdrawal refused for a new plan, and its closing event.
+async fn refused_for_a_new_plan(st: &AppState, id: &str, why: &str) {
+    let run = wait_for(&st.pool, id, "refused").await;
+    assert_eq!(
+        (run.failure.as_deref(), run.detail.as_deref()),
+        (Some("plan"), Some(why))
+    );
+    let closed: Value = sqlx::query_scalar(
+        "SELECT body FROM events WHERE kind = 'processing_run_closed' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed["state"], json!("refused"));
+}
+
+/// An import an earlier hand-back made and did not send yet is never sent: the placement worker
+/// places files now (r4 finding 1). Its run is refused for a new plan.
+#[tokio::test]
+async fn an_earlier_import_not_sent_yet_is_never_sent() {
+    use singularr::processing::handback::EARLIER_NOT_SENT;
+    let Some(t) = TestDb::new("earlier_pending").await else {
+        return;
+    };
+    let place = Place::new("earlier-pending");
+    assert!(make_movie(&place.source()));
+    let (fake, st, _deps, id, folder, output) =
+        movie_hand_back(&t, &place, "0000e101", Some(EARLIER_NAME)).await;
+    let (act, _, _) = earlier_import(&st, &fake, &id, &folder, &output, "pending", None).await;
+    st.outbox().send(act).await.unwrap();
+    let a = wait_act(&st.pool, act, "failed").await;
+    assert_eq!(a.error.as_deref(), Some(EARLIER_NOT_SENT));
+    assert!(fake.arr.posts.lock().unwrap().is_empty(), "nothing sent");
+    refused_for_a_new_plan(&st, &id, EARLIER_NOT_SENT).await;
+    t.drop_db().await;
+}
+
+/// An earlier import waiting in Radarr's queue while an upgrade of the title arrived (r4 finding
+/// 1): its output leaves the path the command names before the act fails, and the run is refused
+/// for a new plan, in the journal and on the run. Radarr runs the queued import at last: it finds
+/// nothing, and the upgrade stays.
+#[tokio::test]
+async fn an_earlier_import_waiting_behind_an_upgrade_is_withdrawn() {
+    use singularr::processing::handback::{WITHDRAWN, WITHDRAWN_NEW_PLAN};
+    let Some(t) = TestDb::new("earlier_newer").await else {
+        return;
+    };
+    let place = Place::new("earlier-newer");
+    assert!(make_movie(&place.source()));
+    let (fake, st, _deps, id, folder, output) =
+        movie_hand_back(&t, &place, "0000e102", Some(EARLIER_NAME)).await;
+    let (act, named, bytes) =
+        earlier_import(&st, &fake, &id, &folder, &output, "sent", Some(90)).await;
+    let newer = format!("{}/Film (2001) [Remux-1080p].mkv", place.movie_folder());
+    std::fs::write(&newer, b"a newer download").unwrap();
+    fake.arr.files.lock().unwrap().insert(
+        MOVIE,
+        vec![json!({"id": 900, "path": newer, "relativePath": "x", "size": 16})],
+    );
+    let attempts = outbox::act(&st.pool, act).await.unwrap().unwrap().attempts;
+    st.outbox().confirm(act, attempts, 1).await.unwrap();
+    let a = wait_act(&st.pool, act, "failed").await;
+    assert_eq!(a.error.as_deref(), Some(WITHDRAWN));
+    refused_for_a_new_plan(&st, &id, WITHDRAWN_NEW_PLAN).await;
+    let withdrawn = format!("{named}.withdrawn");
+    assert!(!Path::new(&named).exists(), "the commanded path is empty");
+    assert_eq!(std::fs::read(&withdrawn).unwrap(), bytes);
+    let hb = hand_back_of(&st, &id).await;
+    assert_eq!(hb["output"]["path"], json!(withdrawn));
+    assert_eq!(hb["output"]["withdrawn"], json!([named]));
+    assert_eq!(hb["kept"]["output"], json!(withdrawn));
+    let closed: Value = sqlx::query_scalar(
+        "SELECT body FROM events WHERE kind = 'processing_run_closed' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed["withdrawn"], json!([named]));
+    fake.arr.run_import(90, &place.movie_folder());
+    assert_eq!(fake.arr.commands.lock().unwrap()[&90]["status"], "failed");
+    assert_eq!(std::fs::read(&newer).unwrap(), b"a newer download");
+    t.drop_db().await;
+}
+
+/// An earlier import still queued while the title holds its source (r4 finding 1, the variant):
+/// every queued one is withdrawn at the first hand-back pass after the upgrade, whatever the title
+/// holds, so it cannot run after an upgrade arrives. Radarr runs it later: it finds nothing.
+#[tokio::test]
+async fn an_earlier_import_still_queued_is_withdrawn_at_the_first_pass() {
+    use singularr::processing::handback::WITHDRAWN_NEW_PLAN;
+    let Some(t) = TestDb::new("earlier_queued").await else {
+        return;
+    };
+    let place = Place::new("earlier-queued");
+    assert!(make_movie(&place.source()));
+    let source = std::fs::read(place.source()).unwrap();
+    let (fake, st, deps, id, folder, output) =
+        movie_hand_back(&t, &place, "0000e103", Some(EARLIER_NAME)).await;
+    let (_act, named, bytes) =
+        earlier_import(&st, &fake, &id, &folder, &output, "sent", Some(90)).await;
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    refused_for_a_new_plan(&st, &id, WITHDRAWN_NEW_PLAN).await;
+    assert!(!Path::new(&named).exists());
+    assert_eq!(std::fs::read(format!("{named}.withdrawn")).unwrap(), bytes);
+    fake.arr.run_import(90, &place.movie_folder());
+    assert_eq!(fake.arr.commands.lock().unwrap()[&90]["status"], "failed");
+    assert_eq!(
+        std::fs::read(place.source()).unwrap(),
+        source,
+        "the source stays"
+    );
+    t.drop_db().await;
+}
+
+/// An earlier import Radarr no longer reports, unknown since its send: the hand-back pass withdraws
+/// its output and refuses the run for a new plan.
+#[tokio::test]
+async fn an_earlier_import_the_manager_no_longer_reports_is_withdrawn() {
+    use singularr::processing::handback::WITHDRAWN_NEW_PLAN;
+    let Some(t) = TestDb::new("earlier_unreported").await else {
+        return;
+    };
+    let place = Place::new("earlier-unreported");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, folder, output) =
+        movie_hand_back(&t, &place, "0000e104", Some(EARLIER_NAME)).await;
+    let (act, named, bytes) =
+        earlier_import(&st, &fake, &id, &folder, &output, "unknown", Some(404)).await;
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    wait_act(&st.pool, act, "failed").await;
+    refused_for_a_new_plan(&st, &id, WITHDRAWN_NEW_PLAN).await;
+    assert!(!Path::new(&named).exists());
+    let withdrawn = format!("{named}.withdrawn");
+    assert_eq!(std::fs::read(&withdrawn).unwrap(), bytes);
+    assert_eq!(
+        hand_back_of(&st, &id).await["output"]["path"],
+        json!(withdrawn)
+    );
+    t.drop_db().await;
+}
+
+/// No person's word settles a hand-back's import act, whatever route or caller asks (r4 finding 7,
+/// r3 finding 8): only the read of the file's size and fingerprint does.
+#[tokio::test]
+async fn no_person_s_word_settles_a_hand_back_import() {
+    let Some(t) = TestDb::new("import_by_hand").await else {
+        return;
+    };
+    let place = Place::new("import-by-hand");
+    assert!(make_movie(&place.source()));
+    let (_fake, st, _deps, id, _, _) =
+        movie_hand_back(&t, &place, "0000e107", Some(EARLIER_NAME)).await;
+    for phase in ["place", "rescan"] {
+        let act: i64 = sqlx::query_scalar(
+            "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request,
+              state, result, actor) VALUES('radarr', 'manager', 'import-file', $1, 'fixture', $2,
+              'unknown', '{}', 'fixture') RETURNING id",
+        )
+        .bind(format!("handback:{id}:{phase}"))
+        .bind(json!({"run": id, "phase": phase, "title": MOVIE}))
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        assert!(
+            st.outbox()
+                .done_by_hand(act, ACTOR)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(st.outbox().not_sent(act, ACTOR).await.unwrap().is_none());
+        assert_eq!(
+            outbox::act(&st.pool, act).await.unwrap().unwrap().state,
+            "unknown"
+        );
+    }
+    t.drop_db().await;
+}
+
+/// A queued earlier import that Radarr starts while its output leaves the commanded path: the
+/// command is read again after the withdrawal, and a command that runs keeps the act open.
+#[tokio::test]
+async fn an_earlier_import_that_starts_meanwhile_stays_open() {
+    let Some(t) = TestDb::new("earlier_started").await else {
+        return;
+    };
+    let place = Place::new("earlier-started");
+    assert!(make_movie(&place.source()));
+    let (fake, st, _deps, id, folder, output) =
+        movie_hand_back(&t, &place, "0000e105", Some(EARLIER_NAME)).await;
+    let (act, named, _) = earlier_import(&st, &fake, &id, &folder, &output, "sent", Some(90)).await;
+    // Queued at the first read, started at the read after the withdrawal.
+    fake.arr
+        .scripts
+        .lock()
+        .unwrap()
+        .insert(90, vec!["queued", "started"]);
+    let attempts = outbox::act(&st.pool, act).await.unwrap().unwrap().attempts;
+    st.outbox().confirm(act, attempts, 1).await.unwrap();
+    assert!(!Path::new(&named).exists(), "the commanded path is empty");
+    assert_eq!(
+        outbox::act(&st.pool, act).await.unwrap().unwrap().state,
+        "sent",
+        "a command that runs is waited for"
+    );
+    assert_eq!(
+        store::one(&st.pool, &id).await.unwrap().unwrap().state,
+        "handing_back"
+    );
+    t.drop_db().await;
+}
+
+/// An earlier import the earlier hand-back failed while its command still waited in Radarr's
+/// queue (r4 finding 1 as it was): the first hand-back pass after the upgrade reads the command
+/// and takes the output off the path it names, once, with the journal saying so. Radarr runs it
+/// later: it finds nothing.
+#[tokio::test]
+async fn an_earlier_import_failed_while_queued_is_withdrawn_after_the_upgrade() {
+    let Some(t) = TestDb::new("earlier_settled").await else {
+        return;
+    };
+    let place = Place::new("earlier-settled");
+    assert!(make_movie(&place.source()));
+    let source = std::fs::read(place.source()).unwrap();
+    let (fake, st, deps, id, folder, output) =
+        movie_hand_back(&t, &place, "0000e106", Some(EARLIER_NAME)).await;
+    let (act, named, bytes) =
+        earlier_import(&st, &fake, &id, &folder, &output, "failed", Some(90)).await;
+    sqlx::query(
+        "UPDATE processing_runs SET state = 'refused', failure = 'identity', act_id = NULL,
+            finished_at = now() WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    assert!(!Path::new(&named).exists(), "the commanded path is empty");
+    assert_eq!(std::fs::read(format!("{named}.withdrawn")).unwrap(), bytes);
+    let hb = hand_back_of(&st, &id).await;
+    assert_eq!(hb["earlier"]["acts"][act.to_string()], json!("withdrawn"));
+    let changed: Value = sqlx::query_scalar(
+        "SELECT body FROM events WHERE kind = 'processing_run_changed' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(changed["withdrawn"], json!([named]));
+    // Checked once: a later pass reads nothing more of it.
+    fake.arr.scripts.lock().unwrap().insert(90, vec!["started"]);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    assert_eq!(fake.arr.scripts.lock().unwrap()[&90], vec!["started"]);
+    fake.arr.commands.lock().unwrap().get_mut(&90).unwrap()["status"] = json!("queued");
+    fake.arr.run_import(90, &place.movie_folder());
+    assert_eq!(fake.arr.commands.lock().unwrap()[&90]["status"], "failed");
+    assert_eq!(std::fs::read(place.source()).unwrap(), source);
+    t.drop_db().await;
+}
+
+/// Tdarr does not answer its worker list while a run is in it: the runs pass goes on to the
+/// hand-back pass and the sweep, so an earlier import still queued is withdrawn all the same (S1,
+/// r4 finding 12). No placement worker is configured.
+#[tokio::test]
+async fn an_earlier_import_is_withdrawn_while_tdarr_does_not_answer() {
+    use singularr::processing::handback::WITHDRAWN_NEW_PLAN;
+    let Some(t) = TestDb::new("earlier_tdarr_down").await else {
+        return;
+    };
+    let place = Place::new("earlier-tdarr-down");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, folder, output) =
+        movie_hand_back_in(&t, &place, "0000e108", Some(EARLIER_NAME), false).await;
+    let (_act, named, bytes) =
+        earlier_import(&st, &fake, &id, &folder, &output, "sent", Some(90)).await;
+    // Another movie's run is in Tdarr, and Tdarr does not answer.
+    let other = Place::new("earlier-tdarr-down-other");
+    assert!(make_movie(&other.source()));
+    let frame = json!({"integration": "radarr", "type": "radarr", "movie": 604, "file": 457});
+    let (in_tdarr, _, _) =
+        inserted_run(&st, &other, "0000e109", NAMED, frame, None, None, None).await;
+    sqlx::query("UPDATE processing_runs SET state = 'waiting' WHERE id = $1")
+        .bind(&in_tdarr)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    *fake.nodes_down.lock().unwrap() = true;
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    refused_for_a_new_plan(&st, &id, WITHDRAWN_NEW_PLAN).await;
+    assert!(!Path::new(&named).exists(), "the commanded path is empty");
+    assert_eq!(std::fs::read(format!("{named}.withdrawn")).unwrap(), bytes);
+    assert_eq!(
+        store::one(&st.pool, &in_tdarr)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "waiting",
+        "the run in Tdarr waits for the next pass"
+    );
+    t.drop_db().await;
+}
+
+/// Earlier imports their run's record no longer names: the earlier hand-back's Retry emptied its
+/// `import` before their commands ran. The check after the upgrade finds every import of the run
+/// by the run's own id and withdraws each (S1). No placement worker is configured.
+#[tokio::test]
+async fn earlier_imports_the_record_no_longer_names_are_withdrawn() {
+    let Some(t) = TestDb::new("earlier_unnamed").await else {
+        return;
+    };
+    let place = Place::new("earlier-unnamed");
+    assert!(make_movie(&place.source()));
+    let source = std::fs::read(place.source()).unwrap();
+    let (fake, st, deps, id, folder, output) =
+        movie_hand_back_in(&t, &place, "0000e10a", Some(EARLIER_NAME), false).await;
+    let (first, named, bytes) =
+        earlier_import(&st, &fake, &id, &folder, &output, "failed", Some(90)).await;
+    // A second import of the same run, with its own file and command.
+    let other = format!("{folder}/work/{EARLIER_NAME} (2).mkv");
+    std::fs::copy(&named, &other).unwrap();
+    let mut request = outbox::act(&st.pool, first).await.unwrap().unwrap().request;
+    request["file"]["path"] = json!(other);
+    fake.arr.commands.lock().unwrap().insert(
+        91,
+        json!({"id": 91, "name": "ManualImport", "status": "queued",
+               "body": {"name": "ManualImport", "importMode": "copy",
+                        "files": [{"path": other, "movieId": MOVIE}]}}),
+    );
+    let second: i64 = sqlx::query_scalar(
+        "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request,
+          state, result, actor) VALUES('radarr', 'manager', 'import-file', $1, 'fixture', $2,
+          'failed', $3, 'fixture') RETURNING id",
+    )
+    .bind(format!("handback:{id}:import:2"))
+    .bind(&request)
+    .bind(json!({"command": 91}))
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    // The earlier Retry emptied the record's reference, and the run failed again since.
+    sqlx::query(
+        "UPDATE processing_runs SET state = 'failed', failure = 'import', act_id = NULL,
+            finished_at = now(), handback = jsonb_set(handback, '{import}', 'null')
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let hb = hand_back_of(&st, &id).await;
+    for (act, path) in [(first, &named), (second, &other)] {
+        assert!(!Path::new(path).exists(), "{path} is withdrawn");
+        assert_eq!(std::fs::read(format!("{path}.withdrawn")).unwrap(), bytes);
+        assert_eq!(hb["earlier"]["acts"][act.to_string()], json!("withdrawn"));
+    }
+    for command in [90, 91] {
+        fake.arr.run_import(command, &place.movie_folder());
+        assert_eq!(
+            fake.arr.commands.lock().unwrap()[&command]["status"],
+            "failed"
+        );
+    }
+    assert_eq!(std::fs::read(place.source()).unwrap(), source);
+    t.drop_db().await;
+}
+
+/// A cut between the moment the hand-back records the output's final name and the placement's
+/// act (r4 finding 6): Sonarr does not answer the season's episodes for a run planned before the
+/// plan read its map of the file. The name, size and fingerprint are recorded first and the output
+/// stays where result.json names it, so the next pass finds it and queues its placement.
+#[tokio::test]
+async fn an_output_named_before_a_cut_is_found_by_the_next_pass() {
+    let Some(t) = TestDb::new("named_cut").await else {
+        return;
+    };
+    let place = Place::new("named-cut");
+    assert!(make_movie(&place.source()));
+    write_flows(&place);
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr.files.lock().unwrap().insert(
+        SERIES,
+        vec![json!({"id": 501, "path": place.source(), "size": size,
+                    "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}}})],
+    );
+    *fake.arr.episodes.lock().unwrap() = vec![
+        json!({"id": 1797, "seriesId": SERIES, "seasonNumber": 2, "episodeNumber": 1, "episodeFileId": 501}),
+    ];
+    let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
+    let deps = deps_of(&st, &place);
+    st.engines
+        .access
+        .set_actions(
+            &st.pool,
+            &st.journal,
+            ACTOR,
+            "sonarr",
+            &[("import-file".to_owned(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    let frame = json!({"integration": "sonarr", "type": "sonarr", "series": SERIES, "file": 501,
+                       "season": 2, "episodes": [1]});
+    let name = "Show - S02E01 [Bluray-1080p]-[SHH]";
+    let (id, _folder, output) = inserted_run(
+        &st,
+        &place,
+        "0000f006",
+        NAMED,
+        frame,
+        Some(name),
+        Some("SHH"),
+        None,
+    )
+    .await;
+    let bytes = std::fs::read(&output).unwrap();
+    let print = runs::fingerprint(Path::new(&output), bytes.len() as u64).unwrap();
+    *fake.arr.season_down.lock().unwrap() = true;
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!((run.state.as_str(), run.act_id), ("handing_back", None));
+    let hb = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .handback
+        .unwrap();
+    assert_eq!(hb["output"]["name"], json!(format!("{name}.mkv")));
+    assert_eq!(hb["output"]["fingerprint"], json!(print));
+    assert_eq!(
+        std::fs::read(&output).unwrap(),
+        bytes,
+        "the output stays where result.json names it"
+    );
+    *fake.arr.season_down.lock().unwrap() = false;
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    let act = outbox::act(&st.pool, run.act_id.expect("the placement is queued"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(act.request["name"], json!(format!("{name}.mkv")));
+    assert_eq!(act.request["size"], json!(bytes.len()));
+    assert_eq!(act.request["fingerprint"], json!(print));
+    assert_eq!(act.request["file"]["episodeIds"], json!([1797]));
+    t.drop_db().await;
+}
+
+/// The movie in the catalog with Radarr holding it, the flows written and recorded (Convert to
+/// HEVC, and `extra` beside it), Tdarr's access, and `flow` applied through the outbox: what a
+/// start needs. The acts runtime stops once the apply settled; later acts go by hand.
+async fn applied(
+    t: &TestDb,
+    place: &Place,
+    extra: Option<(&str, &str)>,
+    flow: &str,
+    worker: bool,
+) -> (Arc<FakeTdarr>, AppState, axum::Router, RunsDeps) {
+    assert!(make_movie(&place.source()));
+    write_flows(place);
+    if let Some((file, toml)) = extra {
+        std::fs::write(place.top.join("flows").join(file), toml).unwrap();
+    }
+    catalog(&t.pool, place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state_with(
+        &t.pool,
+        journal.clone(),
+        &fake,
+        &place.at("flows"),
+        true,
+        worker,
+    );
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let (status, applied) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/flows/{flow}/apply"),
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    for _ in 0..150 {
+        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM acts WHERE state <> 'confirmed'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        if open == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    acts.stop().await;
+    let deps = deps_of(&st, place);
+    (fake, st, app, deps)
+}
+
+/// A run of Convert to HEVC started and staged, its enqueue sent, Tdarr writing the file's record
+/// later than the enqueue's last read: the enqueue unknown, its key held, a read of it still
+/// queued. Answers the run, its queue path and the enqueue's act.
+async fn late_enqueue(
+    fake: &FakeTdarr,
+    st: &AppState,
+    app: &axum::Router,
+    deps: &RunsDeps,
+) -> (String, String, i64) {
+    *fake.late.lock().unwrap() = true;
+    let start =
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr"});
+    let (status, started) = call(app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap().to_string();
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(deps, &tdarr).await.unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "staged");
+    let enqueue = run.act_id.unwrap();
+    st.outbox().send(enqueue).await.unwrap();
+    let sent = wait_act(&st.pool, enqueue, "sent").await;
+    st.outbox()
+        .confirm(enqueue, sent.attempts, outbox::READS)
+        .await
+        .unwrap();
+    wait_act(&st.pool, enqueue, "unknown").await;
+    (id, run.queue_path.unwrap(), enqueue)
+}
+
+/// The enqueue's reads are over, then the owner marks it not sent: the run fails.
+async fn marked_not_sent(st: &AppState, app: &axum::Router, id: &str, enqueue: i64) {
+    sqlx::query("DELETE FROM jobs WHERE (payload->>'act')::bigint = $1")
+        .bind(enqueue)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (status, settled) = call(
+        app,
+        "POST",
+        &format!("/api/v1/acts/{enqueue}/not-sent"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    let run = wait_for(&st.pool, id, "failed").await;
+    assert_eq!(run.failure.as_deref(), Some("enqueue"));
+}
+
+/// A file Tdarr records after the enqueue's last read: the next runs pass adopts the record, and
+/// the run waits in Tdarr (r4 finding 25).
+#[tokio::test]
+async fn a_late_tdarr_record_is_adopted_by_the_next_pass() {
+    let Some(t) = TestDb::new("late_adopted").await else {
+        return;
+    };
+    let place = Place::new("late-adopted");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, queue_path, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    fake.record(&queue_path, "singularr-convert-hevc-plex", "Queued", None);
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    wait_act(&st.pool, enqueue, "confirmed").await;
+    wait_for(&st.pool, &id, "waiting").await;
+    assert_eq!(fake.paths("scan").len(), 1, "queued once");
+    t.drop_db().await;
+}
+
+/// No person's word settles an unknown enqueue while a read of it is queued or running (r3
+/// finding 8), whatever the caller; once its reads are over, Mark not sent fails the run.
+#[tokio::test]
+async fn a_hand_waits_for_the_enqueue_s_reads() {
+    let Some(t) = TestDb::new("late_hand").await else {
+        return;
+    };
+    let place = Place::new("late-hand");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, _queue_path, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    for endpoint in ["not-sent", "done"] {
+        let (status, why) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/acts/{enqueue}/{endpoint}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{why}");
+        assert_eq!(why["title"], json!("Still checking"));
+    }
+    assert!(
+        st.outbox()
+            .not_sent(enqueue, ACTOR)
+            .await
+            .unwrap()
+            .is_none(),
+        "the delivery holds it, whatever the caller"
+    );
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    t.drop_db().await;
+}
+
+/// Tdarr records a file marked not sent, and a worker takes it: Retry is refused while the worker
+/// is on it (r4 finding 25, r3 finding 3), and goes once it left.
+#[tokio::test]
+async fn a_retry_waits_while_a_tdarr_worker_is_on_the_file() {
+    let Some(t) = TestDb::new("late_retry").await else {
+        return;
+    };
+    let place = Place::new("late-retry");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, queue_path, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    fake.record(
+        &queue_path,
+        "singularr-convert-hevc-plex",
+        "Processing",
+        Some("F7"),
+    );
+    fake.worker(Some((&queue_path, "F7")));
+    let retry = format!("/api/v1/processing/runs/{id}/retry");
+    let (status, refused) = call(&app, "POST", &retry, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"], json!("A worker is on the file"));
+    assert_eq!(
+        store::one(&st.pool, &id).await.unwrap().unwrap().state,
+        "failed"
+    );
+    fake.worker(None);
+    let (status, retried) = call(&app, "POST", &retry, None).await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    t.drop_db().await;
+}
+
+/// A worker takes the file between a retry and the removal of Tdarr's record: the removal keeps
+/// the record and fails the run, and the file is queued once.
+#[tokio::test]
+async fn a_record_removal_waits_while_a_tdarr_worker_is_on_the_file() {
+    let Some(t) = TestDb::new("late_removal").await else {
+        return;
+    };
+    let place = Place::new("late-removal");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, queue_path, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    fake.record(
+        &queue_path,
+        "singularr-convert-hevc-plex",
+        "Queued",
+        Some("F7"),
+    );
+    let (status, retried) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let removal = store::one(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .act_id
+        .unwrap();
+    assert_eq!(
+        outbox::act(&st.pool, removal)
+            .await
+            .unwrap()
+            .unwrap()
+            .action,
+        "record-remove"
+    );
+    fake.worker(Some((&queue_path, "F7")));
+    st.outbox().send(removal).await.unwrap();
+    let a = wait_act(&st.pool, removal, "failed").await;
+    assert_eq!(a.error_class.as_deref(), Some("in_use"));
+    wait_for(&st.pool, &id, "failed").await;
+    assert!(fake.has_record(&queue_path), "the worker's record stays");
+    assert!(fake.paths("removeOne").is_empty());
+    assert_eq!(fake.paths("scan").len(), 1, "the file was queued once");
+    t.drop_db().await;
+}
+
+/// The stage holds a run to the source the plan read (r4 finding 3): bytes of the source changed
+/// after the start fail the stage before anything goes to Tdarr.
+#[tokio::test]
+async fn a_source_changed_after_the_start_fails_the_stage() {
+    let Some(t) = TestDb::new("stage_print").await else {
+        return;
+    };
+    let place = Place::new("stage-print");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let start =
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr"});
+    let (status, started) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap().to_string();
+    let mut bytes = std::fs::read(place.source()).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    std::fs::write(place.source(), &bytes).unwrap();
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let run = wait_for(&st.pool, &id, "failed").await;
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("Source changed. Review the file and start a new run.")
+    );
+    assert!(fake.paths("scan").is_empty(), "nothing went to Tdarr");
+    t.drop_db().await;
+}
+
+/// The stage holds a run to the manager's file the plan read (r4 finding 3): another file of the
+/// title in Radarr fails the stage, even with the same bytes at the path.
+#[tokio::test]
+async fn a_manager_file_changed_after_the_start_fails_the_stage() {
+    let Some(t) = TestDb::new("stage_identity").await else {
+        return;
+    };
+    let place = Place::new("stage-identity");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let start =
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr"});
+    let (status, started) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap().to_string();
+    fake.arr.files.lock().unwrap().get_mut(&MOVIE).unwrap()[0]["id"] = json!(999);
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let run = wait_for(&st.pool, &id, "failed").await;
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("Manager source changed or unavailable. Review a new plan.")
+    );
+    assert!(fake.paths("scan").is_empty(), "nothing went to Tdarr");
+    t.drop_db().await;
+}
+
+/// The sweep reads a failed run whose folder it may remove; the owner's Retry takes the run's row
+/// meanwhile (r4 finding 20). The close waits for the row and reads it again: the run is queued
+/// again and keeps its folder.
+#[tokio::test]
+async fn a_sweep_racing_a_retry_keeps_the_run_folder() {
+    let Some(t) = TestDb::new("sweep_race").await else {
+        return;
+    };
+    let place = Place::new("sweep-race");
+    assert!(make_movie(&place.source()));
+    let (_fake, st, deps, id, folder, _) = movie_hand_back(&t, &place, "0000f020", None).await;
+    // A run that failed in Tdarr a month ago, with no output: one the sweep removes.
+    sqlx::query(
+        "UPDATE processing_runs SET state = 'failed', failure = 'step', handback = NULL,
+            result = NULL, output_path = NULL, result_path = NULL,
+            finished_at = now() - interval '30 days', updated_at = now() - interval '30 days'
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let failed = store::one(&st.pool, &id).await.unwrap().unwrap();
+    let mut retry = st.pool.begin().await.unwrap();
+    store::requeue_run(&mut retry, &id, ACTOR)
+        .await
+        .unwrap()
+        .expect("the retry takes the run");
+    let commit = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(Path::new(&folder).is_dir());
+        retry.commit().await.unwrap();
+    };
+    let (closed, ()) = tokio::join!(runs::close(&deps, &failed), commit);
+    closed.unwrap();
+    assert!(
+        Path::new(&folder).join("work").is_dir(),
+        "the retried run keeps its folder"
+    );
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "queued");
+    assert!(run.folder_removed_at.is_none());
+    t.drop_db().await;
+}
+
+/// Main's movie edition guard holds in the hand-back: a final filename that lost the edition the
+/// plan approved is not placed.
+#[tokio::test]
+async fn a_final_filename_without_the_approved_edition_is_not_placed() {
+    let Some(t) = TestDb::new("edition_guard").await else {
+        return;
+    };
+    let place = Place::new("edition-guard");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) = movie_hand_back(
+        &t,
+        &place,
+        "0000f00e",
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(jsonb_set(plan,
+            '{output,naming,facts,editions}', '[\"Director''s Cut\"]'),
+            '{output,naming,facts,kind}', '\"movie\"') WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "failed");
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("The final filename lost the approved movie edition. Review a new plan.")
+    );
+    assert!(run.act_id.is_none());
+    assert!(Path::new(&output).is_file());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
+/// The plan refuses a name the manager reads no quality from (r4 finding 9): nothing is encoded
+/// for a name that a rescan would record as Unknown.
+#[tokio::test]
+async fn the_plan_refuses_a_name_that_gives_the_manager_no_quality() {
+    let Some(t) = TestDb::new("plan_quality").await else {
+        return;
+    };
+    let place = Place::new("plan-quality");
+    let (fake, _st, app, _deps) = applied(
+        &t,
+        &place,
+        Some(("convert-named.toml", NAMED)),
+        "convert-named",
+        true,
+    )
+    .await;
+    // Every name the flow gives holds "HUSH": Radarr reads Unknown from each.
+    *fake.arr.unknown.lock().unwrap() = Some("HUSH".to_string());
+    let ask = json!({"title": "movie-603", "file": NAME, "flow": "convert-named"});
+    let why = "Radarr reads no quality in the output name. Planned: Bluray-1080p. Add {quality} to the flow's name.";
+    let (status, plan) = call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["canRun"], json!(false), "{plan}");
+    assert_eq!(plan["why"], json!(why), "{plan}");
+    let mut start = ask;
+    start["service"] = json!("tdarr");
+    let (status, refused) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["detail"], json!(why));
+    assert!(fake.paths("scan").is_empty(), "nothing went to Tdarr");
+    t.drop_db().await;
+}
+
+/// A run planned before the plan held its name to the quality, with a name Radarr reads no quality
+/// from: its hand-back places nothing and refuses it for a new plan (its recorded name cannot
+/// change on Retry).
+#[tokio::test]
+async fn an_old_run_whose_name_gives_no_quality_needs_a_new_plan() {
+    let Some(t) = TestDb::new("old_quality").await else {
+        return;
+    };
+    let place = Place::new("old-quality");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) =
+        movie_hand_back(&t, &place, "0000f009", Some("Film (2001) [x]-[SHH]")).await;
+    *fake.arr.unknown.lock().unwrap() = Some("[x]".to_string());
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            run.state.as_str(),
+            run.failure.as_deref(),
+            run.detail.as_deref()
+        ),
+        (
+            "refused",
+            Some("plan"),
+            Some(
+                "Radarr reads no quality in the output name. Planned: Bluray-1080p. Review a new plan."
+            )
+        )
+    );
+    assert!(run.act_id.is_none());
+    t.drop_db().await;
+}
+
+/// A movie handed back and placed by the worker, its rescan sent: the placement act, the rescan.
+async fn placed(st: &AppState, deps: &RunsDeps, fake: &FakeTdarr, id: &str) -> (i64, outbox::Act) {
+    singularr::processing::handback::pass(deps, "tdarr")
+        .await
+        .unwrap();
+    let placement = store::one(&st.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .act_id
+        .expect("the placement is queued");
+    st.outbox().send(placement).await.unwrap();
+    let scan = rescan_for(st, deps, placement, true).await;
+    fake.arr.finish_scan(&scan);
+    (placement, scan)
+}
+
+/// After the rescan the run settles only once Radarr's record of the placed file holds the planned
+/// quality (r4 finding 9): another one keeps it waiting with why.
+#[tokio::test]
+async fn a_rescan_that_records_another_quality_keeps_the_run_waiting() {
+    let Some(t) = TestDb::new("rescan_quality").await else {
+        return;
+    };
+    let place = Place::new("rescan-quality");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) = movie_hand_back(
+        &t,
+        &place,
+        "0000f00a",
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+    )
+    .await;
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    fake.arr.files.lock().unwrap().get_mut(&MOVIE).unwrap()[0]["quality"] =
+        json!({"quality": {"id": 0, "name": "Unknown"}});
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    assert_eq!(
+        outbox::act(&st.pool, scan.id).await.unwrap().unwrap().state,
+        "sent"
+    );
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(
+        (run.state.as_str(), run.detail.as_deref()),
+        (
+            "handing_back",
+            Some("Radarr recorded Unknown. Planned: Bluray-1080p")
+        )
+    );
+    fake.arr.files.lock().unwrap().get_mut(&MOVIE).unwrap()[0]["quality"] =
+        json!({"quality": {"id": 7, "name": "Bluray-1080p"}});
+    st.outbox().confirm(scan.id, 1, 2).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    t.drop_db().await;
+}
+
+/// A manager's file date or permission setting changes the placed file's times and mode: the
+/// receipt binds its inode, length and print, so the rescan's confirmation still closes the run.
+#[tokio::test]
+async fn a_placed_file_whose_times_and_mode_change_still_closes() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = TestDb::new("placed_times").await else {
+        return;
+    };
+    let place = Place::new("placed-times");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) = movie_hand_back(
+        &t,
+        &place,
+        "0000f00f",
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+    )
+    .await;
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    let destination = scan.request["writer"]["destination"].as_str().unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(destination)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(old)
+                .set_modified(old),
+        )
+        .unwrap();
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600)).unwrap();
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    t.drop_db().await;
+}
+
+/// A run waiting for the placement worker (none is configured) verifies its output once: the next
+/// passes take the verification from the run's record while the output's device, inode, length
+/// and modification time stay, and verify again once one of them changed.
+#[tokio::test]
+async fn a_waiting_run_verifies_its_output_again_only_once_it_changed() {
+    use singularr::processing::handback::NEEDS_WRITER;
+    let Some(t) = TestDb::new("verified_once").await else {
+        return;
+    };
+    let place = Place::new("verified-once");
+    assert!(make_movie(&place.source()));
+    let (_fake, st, deps, id, _, output) = movie_hand_back_in(
+        &t,
+        &place,
+        "0000f00b",
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+        false,
+    )
+    .await;
+    let waiting = || async {
+        let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+        (run.state, run.detail)
+    };
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let wait = ("handing_back".to_string(), Some(NEEDS_WRITER.to_string()));
+    assert_eq!(waiting().await, wait);
+    let verified = hand_back_of(&st, &id).await["verified"].clone();
+    assert!(verified["content"]["sha256"].is_string(), "{verified}");
+    // The verify step's record taken back: a verification now fails the run.
+    sqlx::query("UPDATE processing_run_steps SET evidence = $2 WHERE run = $1 AND kind = 'verify'")
+        .bind(&id)
+        .bind(json!({"ok": false}))
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    assert_eq!(waiting().await, wait, "the output is not verified again");
+    assert_eq!(hand_back_of(&st, &id).await["verified"], verified);
+    // Its modification time changes: verified again, which now fails.
+    std::fs::File::options()
+        .write(true)
+        .open(&output)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting().await,
+        (
+            "failed".to_string(),
+            Some("Output verification did not finish".to_string())
+        )
+    );
+    t.drop_db().await;
+}
+
+/// The original the worker keeps: on the queue with its size, released once the owner's retention
+/// passed since the close and the title still has the placed file, then gone from the queue.
+#[tokio::test]
+async fn the_original_is_released_once_the_retention_passed() {
+    let Some(t) = TestDb::new("released").await else {
+        return;
+    };
+    let place = Place::new("released");
+    assert!(make_movie(&place.source()));
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    let (fake, st, deps, id, _, _) = movie_hand_back(
+        &t,
+        &place,
+        "0000f010",
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+    )
+    .await;
+    let (placement, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let app = routes::router(st.clone());
+    let (_, queue) = call(&app, "GET", "/api/v1/processing/queue", None).await;
+    assert_eq!(
+        queue["retained"],
+        json!({"files": 1, "bytes": size, "keep": 0})
+    );
+    let release = singularr::processing::handback::release_retained;
+    assert_eq!(release(&deps).await.unwrap(), 0, "no retention set");
+    st.settings.remember(
+        singularr_platform::settings::INSTANCE,
+        singularr::processing::handback::KEEP_ORIGINALS,
+        json!(86_400),
+    );
+    assert_eq!(
+        release(&deps).await.unwrap(),
+        0,
+        "the retention has not passed"
+    );
+    sqlx::query("UPDATE processing_runs SET finished_at = now() - interval '2 days' WHERE id = $1")
+        .bind(&id)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let writer = outbox::act(&st.pool, placement).await.unwrap().unwrap();
+    let journal = Path::new(&place.at("media/movies"))
+        .join(".singularr-recovery")
+        .join(writer.request["writer"]["id"].as_str().unwrap());
+    assert!(journal.join("original").is_file());
+    assert_eq!(release(&deps).await.unwrap(), 1);
+    assert!(
+        !journal.join("original").exists(),
+        "the original is released"
+    );
+    let destination = writer.request["writer"]["destination"].as_str().unwrap();
+    assert_eq!(
+        singularr_platform::placement::Content::read(&std::fs::File::open(destination).unwrap())
+            .unwrap(),
+        serde_json::from_value(writer.request["writer"]["output"].clone()).unwrap(),
+        "the library keeps the placed file"
+    );
+    assert_eq!(
+        hand_back_of(&st, &id).await["released"]["bytes"],
+        json!(size)
+    );
+    assert_eq!(release(&deps).await.unwrap(), 0, "released once");
+    let (_, queue) = call(&app, "GET", "/api/v1/processing/queue", None).await;
+    assert_eq!(queue["retained"]["files"], json!(0));
+    t.drop_db().await;
+}
+
+/// A placement whose run did not close imported or placed keeps its original whatever the time:
+/// only a confirmed replacement may release it (S5).
+#[tokio::test]
+async fn a_failed_or_refused_run_keeps_its_retained_original() {
+    let Some(t) = TestDb::new("kept_unconfirmed").await else {
+        return;
+    };
+    let place = Place::new("kept-unconfirmed");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) = movie_hand_back(
+        &t,
+        &place,
+        "0000f011",
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+    )
+    .await;
+    let (placement, _) = placed(&st, &deps, &fake, &id).await;
+    let writer = outbox::act(&st.pool, placement).await.unwrap().unwrap();
+    let original = Path::new(&place.at("media/movies"))
+        .join(".singularr-recovery")
+        .join(writer.request["writer"]["id"].as_str().unwrap())
+        .join("original");
+    st.settings.remember(
+        singularr_platform::settings::INSTANCE,
+        singularr::processing::handback::KEEP_ORIGINALS,
+        json!(3_600),
+    );
+    for state in ["failed", "refused"] {
+        sqlx::query(
+            "UPDATE processing_runs SET state = $2, act_id = NULL,
+                finished_at = now() - interval '30 days' WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(state)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            singularr::processing::handback::release_retained(&deps)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(original.is_file(), "a {state} run keeps its original");
+        assert!(hand_back_of(&st, &id).await.get("released").is_none());
+    }
+    t.drop_db().await;
+}
+
+/// Closed runs whose placement left an original, inserted as the hand-back leaves them: the
+/// placement act (a placement the worker never made unless `placement` is given), the manager's
+/// record of each placed path. Each run closed a second after the one before, a month ago.
+async fn retained_runs(
+    st: &AppState,
+    place: &Place,
+    fake: &FakeTdarr,
+    first: usize,
+    count: usize,
+    mode: &str,
+    listed: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in first..first + count {
+        let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
+        let (id, _, _) = inserted_run(
+            st,
+            place,
+            &format!("{n:08x}"),
+            NAMED,
+            frame,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let destination = format!("{}/Placed {n}.mkv", place.movie_folder());
+        let writer = json!({"mode": mode, "id": uuid::Uuid::new_v4(),
+            "original": place.source(), "destination": destination,
+            "staged": format!("{}/staged-{n}.mkv", place.queue()),
+            "expected": {"bytes": 1, "sha256": "00"}, "output": {"bytes": 1, "sha256": "00"}});
+        let act: i64 = sqlx::query_scalar(
+            "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request,
+              state, result, actor) VALUES('radarr', 'manager', 'import-file', $1, 'fixture', $2,
+              'confirmed', '{}', 'fixture') RETURNING id",
+        )
+        .bind(format!("handback:{id}:place"))
+        .bind(json!({"run": id, "phase": "place", "writer": writer}))
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE processing_runs SET state = 'imported', act_id = NULL,
+                finished_at = now() - interval '30 days' + make_interval(secs => $2),
+                handback = $3 WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(n as f64)
+        .bind(json!({"writer_act": act, "retained": {"bytes": 1},
+                     "import": {"act": act, "file": {"path": destination}}}))
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        if listed {
+            fake.arr
+                .files
+                .lock()
+                .unwrap()
+                .entry(MOVIE)
+                .or_default()
+                .push(json!({"id": 1000 + n, "path": destination, "size": 1}));
+        }
+        out.push(id);
+    }
+    out
+}
+
+/// Twenty-one releases the worker cannot answer: each pass asks the longest unasked first, so the
+/// twenty-first is asked at the second pass (S4).
+#[tokio::test]
+async fn releases_the_worker_cannot_answer_do_not_starve_the_next() {
+    let Some(t) = TestDb::new("release_order").await else {
+        return;
+    };
+    let place = Place::new("release-order");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, _, _, _) = movie_hand_back(&t, &place, "0000f100", None).await;
+    sqlx::query("UPDATE processing_runs SET state = 'failed', finished_at = now()")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let ids = retained_runs(&st, &place, &fake, 0x200, 21, "replace", true).await;
+    st.settings.remember(
+        singularr_platform::settings::INSTANCE,
+        singularr::processing::handback::KEEP_ORIGINALS,
+        json!(3_600),
+    );
+    std::fs::rename(place.at("ipc/writer.sock"), place.at("ipc/offline.sock")).unwrap();
+    let release = singularr::processing::handback::release_retained;
+    assert_eq!(release(&deps).await.unwrap(), 0);
+    let last = ids.last().unwrap();
+    assert!(hand_back_of(&st, last).await.get("release_tried").is_none());
+    assert_eq!(release(&deps).await.unwrap(), 0);
+    assert!(
+        hand_back_of(&st, last).await.get("release_tried").is_some(),
+        "the twenty-first is asked at the second pass"
+    );
+    for id in &ids {
+        assert!(hand_back_of(&st, id).await.get("released").is_none());
+    }
+    std::fs::rename(place.at("ipc/offline.sock"), place.at("ipc/writer.sock")).unwrap();
+    t.drop_db().await;
+}
+
+/// A placement the worker has no record of (its journal removed by hand) is held with why and not
+/// asked again (S4).
+#[tokio::test]
+async fn a_placement_the_worker_has_no_record_of_is_held() {
+    let Some(t) = TestDb::new("release_absent").await else {
+        return;
+    };
+    let place = Place::new("release-absent");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, _, _, _) = movie_hand_back(&t, &place, "0000f300", None).await;
+    sqlx::query("UPDATE processing_runs SET state = 'failed', finished_at = now()")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let ids = retained_runs(&st, &place, &fake, 0x300, 1, "replace", true).await;
+    st.settings.remember(
+        singularr_platform::settings::INSTANCE,
+        singularr::processing::handback::KEEP_ORIGINALS,
+        json!(3_600),
+    );
+    let release = singularr::processing::handback::release_retained;
+    assert_eq!(release(&deps).await.unwrap(), 0);
+    assert_eq!(
+        hand_back_of(&st, &ids[0]).await["released"]["held"],
+        json!("The placement worker has no record of this placement")
+    );
+    t.drop_db().await;
+}
+
+/// One closed run with a retained original, `mode` its placement's, the placed path listed by
+/// Radarr or not, the retention passed: what the release recorded on it, null when nothing. None
+/// only without a test database, where the test skips.
+async fn one_release(test: &str, hex: usize, mode: &str, listed: bool) -> Option<Value> {
+    let t = TestDb::new(test).await?;
+    let place = Place::new(&test.replace('_', "-"));
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, _, _, _) = movie_hand_back(&t, &place, "0000f400", None).await;
+    sqlx::query("UPDATE processing_runs SET state = 'failed', finished_at = now()")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let ids = retained_runs(&st, &place, &fake, hex, 1, mode, listed).await;
+    st.settings.remember(
+        singularr_platform::settings::INSTANCE,
+        singularr::processing::handback::KEEP_ORIGINALS,
+        json!(3_600),
+    );
+    assert_eq!(
+        singularr::processing::handback::release_retained(&deps)
+            .await
+            .unwrap(),
+        0
+    );
+    let released = hand_back_of(&st, &ids[0]).await["released"].clone();
+    t.drop_db().await;
+    Some(released)
+}
+
+/// A folder move's original is never released: the title's folder holds no file after the move
+/// (N1).
+#[tokio::test]
+async fn a_folder_move_keeps_its_original() {
+    let Some(released) = one_release("release_moved", 0x400, "move_to_folder", true).await else {
+        return;
+    };
+    assert_eq!(released["held"], json!("A folder move keeps its original"));
+}
+
+/// The original of a run whose title no longer has a file at the placed path is never released
+/// (N1).
+#[tokio::test]
+async fn a_title_without_the_placed_file_keeps_its_original() {
+    let Some(released) = one_release("release_unlisted", 0x410, "replace", false).await else {
+        return;
+    };
+    assert_eq!(
+        released["held"],
+        json!("Radarr has no file of the title at the placed path")
+    );
+}
+
+/// A picture of a source's minute, as ffmpeg's test source makes it.
+fn make_clip(path: &str, seconds: u32) -> bool {
+    if !Path::new(FFMPEG).is_file() {
+        return make_movie(path);
+    }
+    std::process::Command::new(FFMPEG)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc2=size=64x48:rate=5:duration={seconds}"))
+        .args(["-c:v", "ffv1", "-an", path])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The output's running time is held to the source's within 0.1% (at least 0.1 s, at most 2 s):
+/// an output a second short of a source's minute is not placed.
+#[tokio::test]
+async fn an_output_a_second_short_of_its_source_s_minute_is_not_placed() {
+    let Some(t) = TestDb::new("short_by_a_second").await else {
+        return;
+    };
+    let place = Place::new("short-by-a-second");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) = movie_hand_back(&t, &place, "0000f00b", None).await;
+    assert!(make_clip(&output, 59));
+    let size = std::fs::metadata(&output).unwrap().len() as i64;
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_video_seconds}', '60'),
+            result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)), output_size = $2
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(size)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "failed");
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("Output running time differs from the source")
+    );
+    assert!(run.act_id.is_none());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
+/// An output a second longer than its source's minute is not placed either: the bound holds both
+/// ways.
+#[tokio::test]
+async fn an_output_a_second_longer_than_its_source_s_minute_is_not_placed() {
+    let Some(t) = TestDb::new("long_by_a_second").await else {
+        return;
+    };
+    let place = Place::new("long-by-a-second");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) = movie_hand_back(&t, &place, "0000f00c", None).await;
+    assert!(make_clip(&output, 61));
+    let size = std::fs::metadata(&output).unwrap().len() as i64;
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_video_seconds}', '60'),
+            result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)), output_size = $2
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(size)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(
+        (run.state.as_str(), run.detail.as_deref()),
+        (
+            "failed",
+            Some("Output running time differs from the source")
+        )
+    );
+    assert!(run.act_id.is_none());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
+/// A missing title file is recovered only after the earlier import's command ended: one still
+/// queued at Radarr blocks the recovery (r4 findings 1 and 2), and the output stays.
+#[tokio::test]
+async fn a_queued_earlier_command_blocks_the_recovery_of_a_missing_file() {
+    let Some(t) = TestDb::new("recovery_queued").await else {
+        return;
+    };
+    let place = Place::new("recovery-queued");
+    assert!(make_movie(&place.source()));
+    write_flows(&place);
+    let fake = Arc::new(FakeTdarr::default());
+    fake.arr
+        .commands
+        .lock()
+        .unwrap()
+        .insert(87, json!({"id": 87, "status": "queued"}));
+    fake.arr.files.lock().unwrap().insert(MOVIE, Vec::new());
+    fake.arr
+        .movies
+        .lock()
+        .unwrap()
+        .insert(MOVIE, json!({"id": MOVIE, "path": place.movie_folder()}));
+    let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
+    let deps = deps_of(&st, &place);
+    st.engines
+        .access
+        .set_actions(
+            &st.pool,
+            &st.journal,
+            ACTOR,
+            "radarr",
+            &[("import-file".to_owned(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
+    let (id, _, output) =
+        inserted_run(&st, &place, "0000a006", NAMED, frame, None, None, None).await;
+    let bytes = std::fs::read(&output).unwrap();
+    let request = json!({"run": id, "title": MOVIE, "size": bytes.len(),
+        "fingerprint": runs::fingerprint(Path::new(&output), bytes.len() as u64).unwrap()});
+    let prior: i64 = sqlx::query_scalar(
+        "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request,
+          state, result, actor) VALUES('radarr','manager','import-file',$1,'fixture',$2,
+          'failed',$3,'fixture') RETURNING id",
+    )
+    .bind(&id)
+    .bind(request)
+    .bind(json!({"command": 87}))
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    store::set_handback(
+        &mut st.pool.acquire().await.unwrap(),
+        &id,
+        &json!({"previous_imports": [prior]}),
+    )
+    .await
+    .unwrap();
+    std::fs::remove_file(place.source()).unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "refused", "{:?}", run.detail);
+    assert!(run.act_id.is_none(), "nothing is placed");
+    assert_eq!(std::fs::read(&output).unwrap(), bytes, "the output stays");
+    t.drop_db().await;
+}
+
+/// A retry of a failed hand-back reads the manager alone: it goes on an installation whose Tdarr
+/// is not configured (N2).
+#[tokio::test]
+async fn a_hand_back_retry_needs_no_worker() {
+    let Some(t) = TestDb::new("retry_no_worker").await else {
+        return;
+    };
+    let place = Place::new("retry-no-worker");
+    assert!(make_movie(&place.source()));
+    write_flows(&place);
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state_with(
+        &t.pool,
+        Journal::new(),
+        &fake,
+        &place.at("flows"),
+        false,
+        true,
+    );
+    assert!(st.engines.processor("tdarr").is_none());
+    st.engines
+        .access
+        .set_actions(
+            &st.pool,
+            &st.journal,
+            ACTOR,
+            "radarr",
+            &[("import-file".to_owned(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
+    let (id, _, _) = inserted_run(&st, &place, "0000f500", NAMED, frame, None, None, None).await;
+    sqlx::query(
+        "UPDATE processing_runs SET state = 'failed', failure = 'import', finished_at = now()
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let app = routes::router(st.clone());
+    let (status, retried) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["state"], json!("handing_back"));
+    t.drop_db().await;
+}
+
+/// An installation without the library placement worker (the home compose file starts none):
+/// every flow that replaces or moves a file says it needs the worker, its plan cannot run and a
+/// start is refused; a run that reaches its hand-back waits with why, and nothing is placed or
+/// imported.
+#[tokio::test]
+async fn an_installation_without_the_placement_worker_replaces_nothing() {
+    use singularr::api::processing_runs::CONNECT_WRITER;
+    use singularr::processing::handback::NEEDS_WRITER;
+    let Some(t) = TestDb::new("no_writer").await else {
+        return;
+    };
+    let place = Place::new("no-writer");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", false).await;
+    assert!(st.engines.placement_socket.is_none());
+    let asked = format!(
+        "/api/v1/processing/options?title=movie-603&file={}&service=tdarr",
+        singularr::core::outbound::encode_component(NAME)
+    );
+    let (status, options) = call(&app, "GET", &asked, None).await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let option = options["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["flow"] == "convert-hevc")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (&option["wouldSend"], &option["reason"], &option["why"]),
+        (
+            &json!(false),
+            &json!("placement_worker"),
+            &json!(CONNECT_WRITER)
+        ),
+        "{option}"
+    );
+    let ask = json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc"});
+    let (status, plan) = call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(
+        (&plan["canRun"], &plan["why"]),
+        (&json!(false), &json!(CONNECT_WRITER))
+    );
+    let mut start = ask;
+    start["service"] = json!("tdarr");
+    let (status, refused) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"], json!(CONNECT_WRITER));
+    assert!(fake.paths("scan").is_empty(), "nothing went to Tdarr");
+    // A run started while the worker was there reaches its hand-back: it waits, and nothing goes.
+    st.engines
+        .access
+        .set_actions(
+            &st.pool,
+            &st.journal,
+            ACTOR,
+            "radarr",
+            &[("import-file".to_owned(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
+    let (id, _, output) = inserted_run(
+        &st,
+        &place,
+        "0000f600",
+        NAMED,
+        frame,
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+        Some("SHH"),
+        None,
+    )
+    .await;
+    let source = std::fs::read(place.source()).unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(
+        (run.state.as_str(), run.detail.as_deref(), run.act_id),
+        ("handing_back", Some(NEEDS_WRITER), None)
+    );
+    assert!(
+        fake.arr.posts.lock().unwrap().is_empty(),
+        "nothing imported"
+    );
+    assert_eq!(std::fs::read(place.source()).unwrap(), source);
+    assert!(Path::new(&output).is_file());
     t.drop_db().await;
 }

@@ -1,4 +1,5 @@
-/* A plain video library of a media server (one that no manager looks after, such as home video):
+/* A plain video library: a media server's (one that no manager looks after, such as home video), or a home video or
+   other video library of Singularr's, read from its folders:
    a timeline by year or decade, or a table; a recording opens a drawer with its chapters, people
    and places and an editor for its title, date, places, people and notes. The editor saves through
    the API; in the demo Save cannot act. ?id=<library id>; state in the address: tab, g, a, q, rec. */
@@ -27,8 +28,8 @@
     <span class="mq-card-title">${r.title}</span><span class="mq-card-meta"><span>${when(r)}</span>${r.places?.length ? html`<span class="faint">·</span><span class="lv-ellip">${r.places.slice(0, 2).join(', ')}</span>` : ''}</span></button>`;
 
   /* ---------------------------------------------------------------- drawer */
-  /* On a running server a recording's notes are kept with its tape: the file of the same name in the home movies
-     folder. The list does not carry them, so they are read when the recording is opened, once. */
+  /* On a running server a recording's notes are kept with the file of the same name in a home video library's folders
+     (or the library's own). The list does not carry them, so they are read when the recording is opened, once. */
   async function withNotes(r) {
     if (!MQ.live || r.tape == null || r.tapeRead) return r;
     const t = await MQ.api('/home-movies/' + encodeURIComponent(r.tape));
@@ -77,8 +78,8 @@
       const next = { title: v('#lv-title') || r.title, date: from ? { from, to: to || null } : null, places: split(v('#lv-places')), people: split(v('#lv-people')), notes: v('#lv-notes') };
       /* The notes are Singularr's own data: they save through the API. In the demo Save is a control that cannot act. */
       if (!MQ.live) return;
-      /* Notes belong to the tape. A recording the media server lists whose file is not in the home movies folder has none to write to. */
-      if (r.tape == null) { MQ.toast("Couldn't save: not in the home movies folder", 'warn'); return; }
+      /* Notes belong to the file in the library's folders. A recording the media server lists whose file is in none has no notes to write to. */
+      if (r.tape == null) { MQ.toast("Couldn't save: not in the library's folders", 'warn'); return; }
       const res = await MQ.send('PATCH', `/home-movies/${encodeURIComponent(r.tape)}`, {
         title: next.title, year_from: from ? Number(from) : null, year_to: to ? Number(to) : null, people: next.people, places: next.places, notes: next.notes || null,
       });
@@ -122,7 +123,7 @@
         title: name,
         meta: recs.length ? MQ.join([MQ.plural(recs.length, 'recording'), total ? fmt.dur(total) : '', fmt.size(size), years.length ? `${Math.min(...years)} to ${Math.max(...ends)}` : ''], ', ') : '',
         sub: lib?.locations?.length ? html`<span class="faint">${lib.locations.length === 1 ? 'Folder' : 'Folders'} <span class="mono">${lib.locations.join(', ')}</span></span>` : '',
-        actions: html`<button type="button" class="mq-btn mq-btn--ghost" data-scan="/home-movies/scan">${icon('refresh')}Scan library</button>${MQ.act('Play', { needs: 'server', icon: 'play' })}`,
+        actions: html`<button type="button" class="mq-btn mq-btn--ghost" data-scan="/home-movies/scan" data-scan-kinds="homevideo video" data-scan-library="${libId}">${icon('refresh')}Scan library</button>${MQ.act('Play', { needs: 'server', icon: 'play' })}`,
       })}
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter recordings" aria-label="Filter"></div></div>
         <div class="mq-toolbar"><span id="chips" class="mq-row" style="gap:6px"></span><div class="mq-toolbar-end"><span class="mq-toolbar-count" id="count"></span><span id="group"></span></div></div>

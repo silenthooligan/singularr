@@ -7,26 +7,46 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 /// A usenet job's name as it is stored. A name that holds an address or a magnet link (a job
-/// named after the link its NZB comes from) loses the link's query and fragment, and the user
-/// and password before its host. An indexer's link carries its key there.
+/// named after the link its NZB comes from) keeps of each address its scheme and its host alone,
+/// and of a magnet link `magnet:` alone. An indexer's link can carry its key anywhere after the
+/// host (`/getnzb/<id>.nzb&r=<key>`, `/fetch/<id>/<key>`, a query) and in a user and password
+/// before it.
 pub fn safe_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     if !(lower.contains("://") || lower.contains("magnet:")) {
         return name.to_string();
     }
-    let mut out = name
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    if let Some(at) = out.find("://") {
-        let host = at + 3;
-        let host_end = out[host..].find('/').map_or(out.len(), |i| host + i);
-        if let Some(user) = out[host..host_end].rfind('@') {
-            out.replace_range(host..=host + user, "");
+    name.split_whitespace()
+        .map(safe_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One word of a name, cut after the host of its first address (or after `magnet:`): what
+/// follows in the word is the address's own, a second address in it included.
+fn safe_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    let magnet = lower.find("magnet:");
+    match lower.find("://") {
+        Some(at) if magnet.is_none_or(|m| at < m) => {
+            let authority = word[at + 3..]
+                .split(['/', '?', '#', '\\'])
+                .next()
+                .unwrap_or_default();
+            // The host follows the last `@`; a port follows the host.
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            let host = if host.starts_with('[') {
+                host.split_inclusive(']').next().unwrap_or_default()
+            } else {
+                host.split(':').next().unwrap_or_default()
+            };
+            format!("{}{host}", &word[..at + 3])
         }
+        _ => match magnet {
+            Some(m) => word[..m + "magnet:".len()].to_string(),
+            None => word.to_string(),
+        },
     }
-    out.trim().to_string()
 }
 
 /// A Unix time as a client writes it. Zero, negative and the 32-bit "never" are no date.
@@ -64,6 +84,28 @@ pub fn number(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
+/// A name or a title a service sent, fit to keep: its control characters out (a line break or a
+/// tab becomes a space), the space around it trimmed, at most `max` characters. PostgreSQL
+/// refuses U+0000 in text, so one such name would fail every write of the row that carries it,
+/// and an escape sequence garbles each page and log line it reaches. Every pass that keeps a
+/// service's names and titles reads them through this.
+pub fn plain_text(text: &str, max: usize) -> String {
+    let kept: String = text
+        .chars()
+        .filter_map(|c| match c {
+            c if c.is_control() && c.is_whitespace() => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    kept.trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
 /// Text that is not empty, trimmed.
 pub fn text(v: Option<&serde_json::Value>) -> Option<String> {
     v?.as_str()
@@ -91,4 +133,27 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_keeps_no_control_character() {
+        assert_eq!(plain_text("maple\u{0}reed\n", 80), "maplereed");
+        assert_eq!(
+            plain_text(" Fight\u{0} Club\u{1b}[31m ", 80),
+            "Fight Club[31m"
+        );
+        assert_eq!(plain_text("a\tb\r\nc", 80), "a b  c");
+        assert_eq!(plain_text("\u{85}x\u{9f}", 80), "x");
+        assert_eq!(
+            plain_text("Am\u{e9}lie \u{6771}\u{4eac}", 80),
+            "Am\u{e9}lie \u{6771}\u{4eac}"
+        );
+        assert_eq!(plain_text("abcdef", 3), "abc");
+        assert_eq!(plain_text("ab cdef", 3), "ab");
+        assert_eq!(plain_text("\u{0}\u{7}", 80), "");
+    }
 }

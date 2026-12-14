@@ -1,4 +1,4 @@
-/* The processing controller's flows (docs/processing-controller.md, sections 5 to 7, 15 and 16): the Flows
+/* The processing controller's flows (.agent/topics/processing-controller.md, sections 5 to 7, 15 and 16): the Flows
    table and a flow's page in four tabs.
 
    Steps is the editor, drawn from the form the server describes from the model (GET

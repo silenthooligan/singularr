@@ -121,7 +121,7 @@ def exercise(api):
             code,torrent=api(tpath,"PUT",{**tconfig,"revision":torrent["revision"],"preferences":{**tprefs,"interactive":False,"minimumSeeders":4}})
             assert code==200
             replay=api(url)[1]["results"]["offers"]
-            assert any(o["source"]=="Torrents" and o["profileResult"]=="Below minimum seeders" and o["score"] is None for o in replay)
+            assert any(o["source"]=="Torrents" and not o["accepted"] and any(r["label"]=="Below minimum seeders" for r in o["reasons"]) for o in replay)
             assert any(s["name"]=="Torrents" and s["status"]=="Live search disabled" for s in api(url+"&source=direct")[1]["results"]["sources"])
             code,torrent=api(tpath,"PUT",{**tconfig,"revision":torrent["revision"],"preferences":tprefs})
             assert code==200

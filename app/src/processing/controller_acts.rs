@@ -1,4 +1,4 @@
-//! The processing controller's acts on Tdarr (`docs/processing-controller.md`, sections 7, 8 and
+//! The processing controller's acts on Tdarr (`.agent/topics/processing-controller.md`, sections 7, 8 and
 //! 13), as acts of the outbox: Singularr's flows and libraries written whole or removed, a run's
 //! file handed to a library at once, a file's record removed. Each is an action of the worker's
 //! adapter (`engines::tdarr`), goes out only while its own action's access is `act` (a new action
@@ -838,7 +838,16 @@ impl ControllerActs {
                     Some(f) if f.library.as_deref() != Some(library.as_str()) => {
                         Err(no("The file is another library's", OUTSIDE))
                     }
-                    Some(_) => Ok(Some(WorkerAct::RecordRemove { path })),
+                    Some(f) => {
+                        // A worker on the file keeps its record: a retry would queue the file
+                        // a second time beside it.
+                        let workers = processor.workers().await.map_err(|e| unread(&e))?;
+                        if super::runs::worker_on(&workers, &path, f.footprint.as_deref()).is_some()
+                        {
+                            return Err(no(super::runs::WORKER_ON_FILE, IN_USE));
+                        }
+                        Ok(Some(WorkerAct::RecordRemove { path }))
+                    }
                     None => Ok(None),
                 }
             }
@@ -858,6 +867,12 @@ impl Deliver for ControllerActs {
             return Some(Held::new("Read-only", ACCESS));
         }
         (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
+    }
+
+    /// A file handed to Tdarr may show in its records after the send's answer: while a read of the
+    /// enqueue is queued or running, a person's word does not settle it.
+    fn settles_by_hand_while_checking(&self, act: &Act) -> bool {
+        act.action != ENQUEUE
     }
 
     async fn send(&self, act: &Act) -> Delivered {

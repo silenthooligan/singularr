@@ -10,6 +10,23 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+# Only this host reaches the workspace: a sign-in proxy in front of it carries the edge token.
+WORKSPACE_PORTS = [("127.0.0.1", "7300", 3000)]
+
+
+def workspace_ports(cfg):
+    """The workspace's published ports in `docker compose config --format json` output."""
+    return [(p.get("host_ip"), str(p.get("published")), p.get("target"))
+            for p in cfg["services"]["singularr"].get("ports", [])]
+
+
+def published_only():
+    """`--published`: only the rule above, on a configuration read from stdin."""
+    ports = workspace_ports(json.load(sys.stdin))
+    if ports != WORKSPACE_PORTS:
+        sys.exit(f"the workspace is published as {ports}, not {WORKSPACE_PORTS} alone")
+    print("The workspace is published on 127.0.0.1:7300 alone")
+
 
 def smoke_vpn(source, folder, env):
     # Exercise the shipped gateway with no tunnel, no credentials and no external network.
@@ -67,6 +84,8 @@ def main():
             cfg = json.loads(output)
             assert not {"acquisition-vpn", "acquisition-feeds"}.intersection(cfg["services"])
             services = cfg["services"]
+            published = workspace_ports(cfg)
+            assert published == WORKSPACE_PORTS, published
             app = services["singularr"]["environment"]
             portal = services["requests"]["environment"]
             assert app["SINGULARR_CONNECTION_KEY"] == "a" * 64
@@ -109,4 +128,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--published"]:
+        published_only()
+    else:
+        main()

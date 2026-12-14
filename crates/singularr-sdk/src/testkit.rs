@@ -26,6 +26,10 @@ pub struct Recorded {
     pub sent: Mutex<Vec<OutRequest>>,
     /// The waits the sender took, in order. None of them is slept through.
     pub waits: Mutex<Vec<std::time::Duration>>,
+    /// What host names resolve to, as a test set them: lower case, without a trailing dot.
+    pub names: Mutex<Vec<(String, Vec<std::net::IpAddr>)>>,
+    /// Every call sent only to the addresses its host was checked at: its address and those.
+    pub pins: Mutex<Vec<(String, Vec<std::net::SocketAddr>)>>,
 }
 
 /// The body of a call as text, to find its answer by.
@@ -201,6 +205,27 @@ impl Recorded {
         self.waits.lock().unwrap().clone()
     }
 
+    /// Resolve `host` to these IP addresses; none: the name does not resolve. A name no test
+    /// set resolves to 203.0.113.1, a documentation address: public, as a service's name is.
+    /// Letter case does not count; a closing dot does (`name.` is not `name` where a search
+    /// list applies).
+    pub fn resolves(&self, host: &str, addrs: &[&str]) {
+        let host = host.to_ascii_lowercase();
+        let addrs = addrs
+            .iter()
+            .map(|a| a.parse().expect("an IP address"))
+            .collect();
+        let mut names = self.names.lock().unwrap();
+        names.retain(|(name, _)| *name != host);
+        names.push((host, addrs));
+    }
+
+    /// Every call sent only to the addresses its host was checked at, in order: the call's
+    /// address and those addresses.
+    pub fn pinned(&self) -> Vec<(String, Vec<std::net::SocketAddr>)> {
+        self.pins.lock().unwrap().clone()
+    }
+
     pub fn methods_seen(&self) -> Vec<Method> {
         self.seen.lock().unwrap().iter().map(|(m, _)| *m).collect()
     }
@@ -228,6 +253,39 @@ impl Transport for Recorded {
 
     fn waited(&self, wait: std::time::Duration) {
         self.waits.lock().unwrap().push(wait);
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        let name = host.to_ascii_lowercase();
+        let set = self
+            .names
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, ips)| ips.clone());
+        let ips = set.unwrap_or_else(|| vec![std::net::IpAddr::from([203, 0, 113, 1])]);
+        if ips.is_empty() {
+            return Err(format!("{host} has no address"));
+        }
+        Ok(ips
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, port))
+            .collect())
+    }
+
+    async fn send_pinned(
+        &self,
+        url: Url,
+        req: &OutRequest,
+        limit: usize,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<OutResponse, String> {
+        self.pins
+            .lock()
+            .unwrap()
+            .push((url.to_string(), addrs.to_vec()));
+        self.send_capped(url, req, limit).await
     }
 
     async fn send(&self, url: Url, req: &OutRequest) -> Result<OutResponse, String> {

@@ -5,11 +5,15 @@
 //!   `__Host-mq_session` (host-only: no `Domain`, `Path=/`, `Secure`, `HttpOnly`,
 //!   `SameSite=Lax`, 30 days); the database holds only its SHA-256.
 //! - The Plex PIN between the sign-in and Plex's return sits in `__Host-mq_pin`, signed with
-//!   HMAC-SHA256 under the session secret, 15 minutes.
+//!   HMAC-SHA256 under the session secret, 15 minutes, with the client identifier of that one
+//!   sign-in ([`new_client_id`]). A PIN whose token was read is spent ([`Spent`]).
 //! - Every other cookie the face receives is ignored, the Google gate's included.
+//! - The limits count a client ([`client_key`]) in a bounded map ([`Limiter`]).
 
+use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -69,25 +73,58 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
-/// The PIN cookie's value: `<pin id>.<expires, unix seconds>.<hmac>`.
-pub fn pin_cookie_value(secret: &str, pin_id: i64, expires_unix: i64) -> String {
-    let mac = hmac_sha256(
-        secret.as_bytes(),
-        format!("pin|{pin_id}|{expires_unix}").as_bytes(),
-    );
-    format!("{pin_id}.{expires_unix}.{}", hex::encode(mac))
+/// A client identifier for one Plex sign-in: 128 random bits, 32 lower-case hex characters.
+/// Made at each sign-in start, sent to plex.tv with that sign-in's calls alone and kept in its
+/// signed PIN cookie, never reused.
+pub fn new_client_id() -> String {
+    let mut bytes = [0u8; 16];
+    // The system's random source, as the session tokens' (uuid) and the role's salt use it.
+    if getrandom::fill(&mut bytes).is_err() {
+        bytes.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    hex::encode(bytes)
 }
 
-/// The PIN id of a PIN cookie whose signature holds and which has not expired.
-pub fn read_pin_cookie(secret: &str, value: &str, now_unix: i64) -> Option<i64> {
+/// A client identifier as [`new_client_id`] makes one.
+fn plausible_client_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The sign-in a PIN cookie holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinCookie {
+    pub pin_id: i64,
+    /// The client identifier of this sign-in ([`new_client_id`]).
+    pub client_id: String,
+}
+
+/// The PIN cookie's value: `<pin id>.<client identifier>.<expires, unix seconds>.<hmac>`.
+pub fn pin_cookie_value(secret: &str, pin_id: i64, client_id: &str, expires_unix: i64) -> String {
+    let mac = hmac_sha256(
+        secret.as_bytes(),
+        format!("pin|{pin_id}|{client_id}|{expires_unix}").as_bytes(),
+    );
+    format!("{pin_id}.{client_id}.{expires_unix}.{}", hex::encode(mac))
+}
+
+/// The sign-in of a PIN cookie whose signature holds and which has not expired. A cookie of an
+/// earlier version (no client identifier) holds none.
+pub fn read_pin_cookie(secret: &str, value: &str, now_unix: i64) -> Option<PinCookie> {
     let mut parts = value.split('.');
-    let (id, expires, _mac) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() {
+    let (id, client_id, expires, _mac) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !plausible_client_id(client_id) {
         return None;
     }
     let (pin_id, expires_unix): (i64, i64) = (id.parse().ok()?, expires.parse().ok()?);
-    let want = pin_cookie_value(secret, pin_id, expires_unix);
-    (same(&want, value) && expires_unix > now_unix && pin_id > 0).then_some(pin_id)
+    let want = pin_cookie_value(secret, pin_id, client_id, expires_unix);
+    (same(&want, value) && expires_unix > now_unix && pin_id > 0).then(|| PinCookie {
+        pin_id,
+        client_id: client_id.to_string(),
+    })
 }
 
 /// A `Set-Cookie` value for one of the face's cookies: host-only, the whole site, Secure,
@@ -170,37 +207,186 @@ pub fn form_pairs(body: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A sliding-window limit per key: at most `max` events in `window`.
+/// The client a limit counts. The peer, unless the peer is a listed proxy: then the address
+/// that proxy put last in `X-Forwarded-For`, and past each listed proxy before it (a tunnel in
+/// front of the proxy). A header from a peer that is not listed is not read. An IPv6 client is
+/// its /64, the block one subscriber holds. No peer (a test without a listener) is one client.
+pub fn client_key(headers: &HeaderMap, peer: Option<IpAddr>, trusted: &[IpAddr]) -> IpAddr {
+    /// Addresses read from the right of the header at most.
+    const HOPS: usize = 8;
+    let listed = |ip: IpAddr| trusted.iter().any(|t| t.to_canonical() == ip);
+    let mut client = peer
+        .map(|p| p.to_canonical())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if listed(client) {
+        let forwarded: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .collect();
+        for hop in forwarded.iter().rev().take(HOPS) {
+            let Ok(ip) = hop.parse::<IpAddr>() else {
+                break;
+            };
+            client = ip.to_canonical();
+            if !listed(client) {
+                break;
+            }
+        }
+    }
+    match client {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
+}
+
+/// The IPv6 /48 of a client ([`client_key`]): a site, the block a tunnel broker or a business
+/// holds, 65,536 /64s. An IPv4 client has none: its address is its whole share.
+pub fn client_site(client: IpAddr) -> Option<IpAddr> {
+    match client {
+        IpAddr::V6(v6) => Some(IpAddr::V6(Ipv6Addr::from(
+            u128::from(v6) & (u128::MAX << 80),
+        ))),
+        IpAddr::V4(_) => None,
+    }
+}
+
+/// The clients a limiter keeps in each of its two generations.
+pub const LIMITER_KEYS: usize = 8192;
+
+/// One client's allowance: tokens that refill over the window.
+#[derive(Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+/// The two generations of a limiter's clients.
+struct Clients {
+    current: HashMap<IpAddr, Bucket>,
+    previous: HashMap<IpAddr, Bucket>,
+    since: Instant,
+}
+
+/// A limit per client: `max` events at once, refilled over `window` (one every
+/// `window / max`). The clients live in two generations of at most `keys` each. A generation
+/// ends after one window (a client untouched that long has its whole allowance again, so
+/// forgetting it changes nothing) or when it is full; the one before it is then dropped. A call
+/// costs a lookup or two whatever the number of clients, and a flood of new clients can only
+/// make others forget their counts sooner, never refuse them.
 pub struct Limiter {
-    max: usize,
+    max: f64,
     window: Duration,
-    seen: Mutex<HashMap<String, Vec<Instant>>>,
+    keys: usize,
+    clients: Mutex<Clients>,
 }
 
 impl Limiter {
     pub fn new(max: usize, window: Duration) -> Limiter {
+        Limiter::bounded(max, window, LIMITER_KEYS)
+    }
+
+    /// A limiter that keeps at most `keys` clients in each generation.
+    pub fn bounded(max: usize, window: Duration, keys: usize) -> Limiter {
         Limiter {
-            max,
-            window,
-            seen: Mutex::new(HashMap::new()),
+            max: max.max(1) as f64,
+            window: window.max(Duration::from_millis(1)),
+            keys: keys.max(1),
+            clients: Mutex::new(Clients {
+                current: HashMap::new(),
+                previous: HashMap::new(),
+                since: Instant::now(),
+            }),
         }
+    }
+
+    /// The clients it holds now.
+    pub fn len(&self) -> usize {
+        let c = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        c.current.len() + c.previous.len()
+    }
+
+    /// Whether it holds no client.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Count one event for `key`; false when the key is over its limit (the event is not
     /// counted then).
-    pub fn allow(&self, key: &str) -> bool {
-        let now = Instant::now();
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() > 10_000 {
-            let window = self.window;
-            seen.retain(|_, times| times.iter().any(|t| now.duration_since(*t) < window));
+    pub fn allow(&self, key: IpAddr) -> bool {
+        self.allow_at(key, Instant::now())
+    }
+
+    /// [`Limiter::allow`] at `now`.
+    fn allow_at(&self, key: IpAddr, now: Instant) -> bool {
+        let mut c = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(c.since) >= self.window
+            || (c.current.len() >= self.keys && !c.current.contains_key(&key))
+        {
+            // A generation of plain values: dropping it frees its table and touches no entry.
+            c.previous = std::mem::take(&mut c.current);
+            c.since = now;
         }
-        let times = seen.entry(key.to_string()).or_default();
-        times.retain(|t| now.duration_since(*t) < self.window);
-        if times.len() >= self.max {
+        let kept = match c.current.get(&key) {
+            Some(b) => Some(*b),
+            None => c.previous.remove(&key),
+        };
+        let mut bucket = kept.unwrap_or(Bucket {
+            tokens: self.max,
+            at: now,
+        });
+        let refill = now.duration_since(bucket.at).as_secs_f64() / self.window.as_secs_f64();
+        bucket.tokens = (bucket.tokens + refill * self.max).min(self.max);
+        bucket.at = now;
+        let allowed = bucket.tokens >= 1.0;
+        if allowed {
+            bucket.tokens -= 1.0;
+        }
+        c.current.insert(key, bucket);
+        allowed
+    }
+}
+
+/// The client identifiers of sign-ins whose Plex token was read: their PIN cookies start
+/// nothing more. Kept for at least the life of a PIN cookie, in two bounded generations as the
+/// limiter keeps its clients. A session keeps its sign-in in the database too
+/// (`request_sessions.sign_in_sha256`), so a restart or another portal process starts no second
+/// session from one sign-in.
+pub struct Spent {
+    life: Duration,
+    keys: usize,
+    sets: Mutex<(HashSet<String>, HashSet<String>, Instant)>,
+}
+
+impl Spent {
+    pub fn new(life: Duration, keys: usize) -> Spent {
+        Spent {
+            life,
+            keys: keys.max(1),
+            sets: Mutex::new((HashSet::new(), HashSet::new(), Instant::now())),
+        }
+    }
+
+    /// Whether the sign-in of `client_id` is spent.
+    pub fn is_spent(&self, client_id: &str) -> bool {
+        let s = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        s.0.contains(client_id) || s.1.contains(client_id)
+    }
+
+    /// Spend the sign-in of `client_id`: true the first time, false when it was spent already.
+    pub fn spend(&self, client_id: &str) -> bool {
+        let now = Instant::now();
+        let mut s = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        if s.0.contains(client_id) || s.1.contains(client_id) {
             return false;
         }
-        times.push(now);
+        if now.duration_since(s.2) >= self.life || s.0.len() >= self.keys {
+            s.1 = std::mem::take(&mut s.0);
+            s.2 = now;
+        }
+        s.0.insert(client_id.to_string());
         true
     }
 }
@@ -243,8 +429,15 @@ mod tests {
     #[test]
     fn a_pin_cookie_holds_only_when_signed_and_fresh() {
         let secret = "0123456789abcdef0123456789abcdef";
-        let v = pin_cookie_value(secret, 42, 2_000);
-        assert_eq!(read_pin_cookie(secret, &v, 1_000), Some(42));
+        let client = new_client_id();
+        let v = pin_cookie_value(secret, 42, &client, 2_000);
+        assert_eq!(
+            read_pin_cookie(secret, &v, 1_000),
+            Some(PinCookie {
+                pin_id: 42,
+                client_id: client.clone()
+            })
+        );
         assert_eq!(read_pin_cookie(secret, &v, 2_000), None, "expired");
         assert_eq!(
             read_pin_cookie("another secret 0123456789abcdef!", &v, 1_000),
@@ -252,8 +445,54 @@ mod tests {
         );
         let forged = v.replacen("42.", "43.", 1);
         assert_eq!(read_pin_cookie(secret, &forged, 1_000), None);
+        let other = v.replacen(&client, &new_client_id(), 1);
+        assert_eq!(
+            read_pin_cookie(secret, &other, 1_000),
+            None,
+            "another sign-in's identifier"
+        );
         assert_eq!(read_pin_cookie(secret, "42.2000", 1_000), None);
         assert_eq!(read_pin_cookie(secret, &format!("{v}.x"), 1_000), None);
+        // A cookie of the earlier form, without an identifier, holds no sign-in.
+        let mac = hmac_sha256(secret.as_bytes(), b"pin|42|2000");
+        assert_eq!(
+            read_pin_cookie(secret, &format!("42.2000.{}", hex::encode(mac)), 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn each_client_identifier_is_new() {
+        let ids: HashSet<String> = (0..1_000).map(|_| new_client_id()).collect();
+        assert_eq!(ids.len(), 1_000);
+        assert!(ids.iter().all(|id| plausible_client_id(id)));
+    }
+
+    #[test]
+    fn a_sign_in_is_spent_once() {
+        let spent = Spent::new(Duration::from_secs(900), 2);
+        assert!(!spent.is_spent("a"));
+        assert!(spent.spend("a"));
+        assert!(spent.is_spent("a") && !spent.spend("a"));
+        // Two generations of two: three more keep "a" no longer, and nothing grows past four.
+        for k in ["b", "c", "d", "e"] {
+            assert!(spent.spend(k));
+        }
+        assert!(spent.is_spent("e") && spent.is_spent("d"));
+        assert!(!spent.is_spent("a"));
+    }
+
+    /// A client's allowance refills over the window: one event every window / max.
+    #[test]
+    fn the_limiter_refills_over_its_window() {
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let l = Limiter::new(2, Duration::from_secs(600));
+        let t0 = Instant::now();
+        assert!(l.allow_at(a, t0) && l.allow_at(a, t0));
+        assert!(!l.allow_at(a, t0));
+        let later = t0 + Duration::from_secs(360);
+        assert!(l.allow_at(a, later), "one event back after half the window");
+        assert!(!l.allow_at(a, later));
     }
 
     #[test]
@@ -313,10 +552,25 @@ mod tests {
 
     #[test]
     fn the_limiter_counts_per_key() {
+        let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
         let l = Limiter::new(2, Duration::from_secs(60));
-        assert!(l.allow("a"));
-        assert!(l.allow("a"));
-        assert!(!l.allow("a"));
-        assert!(l.allow("b"));
+        assert!(l.allow(a));
+        assert!(l.allow(a));
+        assert!(!l.allow(a));
+        assert!(l.allow(b));
+    }
+
+    /// However many clients come, the limiter keeps a bounded number. One that comes after a
+    /// flood of others has its whole allowance.
+    #[test]
+    fn the_limiter_keeps_a_bounded_number_of_clients() {
+        let l = Limiter::bounded(3, Duration::from_secs(600), 500);
+        for n in 0..5_000u32 {
+            l.allow(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + n)));
+        }
+        assert!(l.len() <= 1_000, "{} clients kept", l.len());
+        let late: IpAddr = "192.0.2.200".parse().unwrap();
+        assert!(l.allow(late) && l.allow(late) && l.allow(late));
+        assert!(!l.allow(late));
     }
 }

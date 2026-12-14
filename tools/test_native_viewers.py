@@ -34,6 +34,14 @@ def approval(code):
     return Path("/tmp") / ("approve-" + code)
 
 
+# One line per token the portal signed out, written by the fixture, read by the driver.
+SIGNED_OUT = Path("/tmp") / "signed-out-tokens"
+
+
+def signed_out():
+    return len(SIGNED_OUT.read_text().splitlines()) if SIGNED_OUT.is_file() else 0
+
+
 class IdentityProvider(Services):
     pins = {}
     approved_tokens = {}
@@ -46,8 +54,20 @@ class IdentityProvider(Services):
         with self.lock:
             pin = len(self.pins) + 1000
             code = secrets.token_hex(16)
-            self.pins[pin] = (code, secrets.token_urlsafe(32))
+            # As plex.tv is taken to do: a PIN answers only to the client identifier that made it.
+            self.pins[pin] = (code, secrets.token_urlsafe(32), self.headers["X-Plex-Client-Identifier"])
         self.reply(201, {"id": pin, "code": code})
+
+    def do_DELETE(self):
+        if self.headers.get("Host") != "plex.tv" or self.path != "/api/v2/users/signout":
+            return self.reply(404, {})
+        with self.lock:
+            token = self.headers.get("X-Plex-Token")
+            if self.approved_tokens.pop(token, None) is None:
+                return self.reply(401, {})
+            with SIGNED_OUT.open("a") as out:
+                print("signed out", file=out)
+        self.reply(200, {})
 
     def do_GET(self):
         if self.headers.get("Host") != "plex.tv":
@@ -61,9 +81,9 @@ class IdentityProvider(Services):
         pin = re.fullmatch(r"/api/v2/pins/([0-9]+)", self.path)
         with self.lock:
             issued = self.pins.get(int(pin[1])) if pin else None
-            if issued is None:
+            if issued is None or issued[2] != self.headers.get("X-Plex-Client-Identifier"):
                 return self.reply(404, {})
-            code, token = issued
+            code, token, _ = issued
             if not approval(code).is_file():
                 return self.reply(200, {"authToken": None})
             self.approved_tokens[token] = int(approval(code).read_text())
@@ -97,12 +117,19 @@ def cookies(headers):
     return jar
 
 
+CLIENT_IDS = set()
+
+
 def signin(viewer, allowed):
     start, _ = request("portal", "POST", "/signin", 303, {"Origin": PORTAL_ORIGIN}, "")
     destination = urlsplit(start["Location"])
     assert (destination.scheme, destination.netloc, destination.path) == ("https", "app.plex.tv", "/auth")
     fields = parse_qs(destination.fragment.lstrip("?"))
     assert fields["forwardUrl"] == [PORTAL_ORIGIN + "/signin/plex"]
+    # Each sign-in has a client identifier of its own.
+    client = fields["clientID"][0]
+    assert re.fullmatch("[a-f0-9]{32}", client) and client not in CLIENT_IDS, client
+    CLIENT_IDS.add(client)
     signed_pin = cookies(start)[PIN_COOKIE]
     assert signed_pin["httponly"] and signed_pin["secure"]
     callback_headers = {"Cookie": f"{PIN_COOKIE}={signed_pin.value}"}
@@ -111,7 +138,13 @@ def signin(viewer, allowed):
     waiting, _ = request("portal", "GET", "/signin/plex", 200, callback_headers)
     assert SESSION_COOKIE not in cookies(waiting)
     approval(fields["code"][0]).write_text(str(viewer))
+    given_back = signed_out()
     back, body = request("portal", "GET", "/signin/plex", 303 if allowed else 403, callback_headers)
+    # The token went back to plex.tv once the account was read, whatever the admission.
+    assert signed_out() == given_back + 1
+    # The PIN is spent: its cookie, sent again, starts nothing and asks plex.tv nothing.
+    again, expired = request("portal", "GET", "/signin/plex", 200, callback_headers)
+    assert SESSION_COOKIE not in cookies(again) and "Sign-in expired" in expired
     jar = cookies(back)
     if not allowed:
         assert SESSION_COOKIE not in jar

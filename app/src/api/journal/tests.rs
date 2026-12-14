@@ -395,6 +395,20 @@ fn every_kind() -> Vec<Event> {
             json!({"intent_id": 2, "site": "plex", "requested_by": "Sam", "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad", "seasons": [3], "gate": "approve", "would_send": {}}),
         ),
         ev(
+            "request_intent_failed",
+            "request_intent",
+            "3",
+            "requests:shadow",
+            json!({"intent_id": 3, "error": "The request could not be read."}),
+        ),
+        ev(
+            "request_account_removed",
+            "account",
+            "4",
+            "sync:seerr",
+            json!({"site": "plex", "seerr_user_id": 4, "display_name": "Sam", "portal_access": "ended"}),
+        ),
+        ev(
             "album_added",
             "album",
             "11",
@@ -493,6 +507,13 @@ fn every_kind() -> Vec<Event> {
             json!({"channel_id": 3, "name": "Ops", "type": "slack", "enabled": false, "events": [], "kinds": [], "changed": []}),
         ),
         ev(
+            "notification_channel_tested",
+            "notification_channel",
+            "3",
+            "key:7:notifier",
+            json!({"channel_id": 3, "name": "Ops", "type": "slack", "host": "hooks.slack.com", "outcome": "failed"}),
+        ),
+        ev(
             "search_sent",
             "title",
             "7",
@@ -511,6 +532,15 @@ fn every_kind() -> Vec<Event> {
             ),
         ),
         ev(
+            "search_decided",
+            "title",
+            "7",
+            "user:owner@example.org",
+            with(
+                json!({"kind": "show", "tmdb_id": 1396, "edition": null, "library_name": "Series", "source": "collected", "candidates": 12, "action": "take", "reason": {"code": "no_file", "label": "No file held", "detail": null}, "release": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP", "indexer": "Indexer", "act": 31, "client": "qbittorrent", "not_sent": null}),
+            ),
+        ),
+        ev(
             "download_import_forced",
             "download",
             "AB12",
@@ -524,7 +554,89 @@ fn every_kind() -> Vec<Event> {
             "user:owner@example.org",
             json!({"hash": "AB12", "name": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP", "title_id": 7, "title": "Breaking Bad", "manager": "sonarr", "manager_name": "Sonarr", "blocklist": true}),
         ),
+        ev(
+            "import_started",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"revision": 2, "edition": null})),
+        ),
+        ev(
+            "import_moved",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "found", "to": "examined", "detail": "1 video file, 2 skipped"})),
+        ),
+        ev(
+            "import_waiting",
+            "download",
+            "AB12",
+            "imports",
+            import(
+                json!({"state": "named", "class": "no_placement_worker", "reason": "Needs the library placement worker"}),
+            ),
+        ),
+        ev(
+            "import_unmatched",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "examined", "to": "unmatched", "reason": "Needs a match"})),
+        ),
+        ev(
+            "import_refused",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "found", "to": "refused", "reason": "Executable in download"})),
+        ),
+        ev(
+            "import_failed",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "named", "to": "failed", "reason": "Download removed"})),
+        ),
+        ev(
+            "import_closed",
+            "download",
+            "AB12",
+            "imports",
+            import(json!({"from": "decided", "to": "not_needed", "reason": "Not an upgrade"})),
+        ),
     ]
+}
+
+/// The body every event of an import carries, with what the event adds.
+fn import(extra: Value) -> Value {
+    let mut b = json!({"import": 5, "name": "Breaking.Bad.S01E03.1080p.WEB-DL-GRP", "client": "qbittorrent",
+                       "title": "Breaking Bad", "title_id": 7, "kind": "show", "tmdb_id": 1396, "season": 1,
+                       "episodes": [3], "library": "lib-shows"});
+    b.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    b
+}
+
+/// An import's events read as its steps, its wait and how it closed.
+#[test]
+fn an_import_reads_by_its_steps() {
+    let names = names();
+    let line = |kind: &str| {
+        every_kind()
+            .into_iter()
+            .find(|e| e.kind == kind)
+            .map(|e| journal_event(&e, &names).summary)
+            .unwrap()
+    };
+    assert_eq!(line("import_started"), "Import started for Breaking Bad");
+    assert_eq!(line("import_moved"), "Examined: 1 video file, 2 skipped");
+    assert_eq!(
+        line("import_waiting"),
+        "Import waiting: Needs the library placement worker"
+    );
+    assert_eq!(line("import_closed"), "Import closed: Not an upgrade");
 }
 
 /// A manager's act reads by its label: what it does, then why it failed.
@@ -593,6 +705,41 @@ fn what_the_owner_asked_of_a_manager_reads_in_words() {
     );
 }
 
+/// A Native automatic search reads as what it decided: the release it took and sent, why the
+/// release it took was not sent, or the decision's hold.
+#[test]
+fn an_automatic_search_reads_as_its_choice_or_its_hold() {
+    let names = names();
+    let mut e = every_kind()
+        .into_iter()
+        .find(|e| e.kind == "search_decided")
+        .unwrap();
+    let taken = journal_event(&e, &names);
+    assert_eq!(taken.kind, "release.decided");
+    assert_eq!(
+        taken.summary,
+        "Chosen from 12 releases: Breaking.Bad.S01E03.1080p.WEB-DL-GRP"
+    );
+    assert_eq!(taken.subject.label, "Breaking Bad S01E03");
+    e.body["not_sent"] = json!("Needs write access to qBittorrent");
+    e.body["act"] = Value::Null;
+    assert_eq!(
+        summary(&e, &names),
+        "Chosen from 12 releases, not sent: Needs write access to qBittorrent"
+    );
+    e.body["action"] = json!("hold");
+    e.body["not_sent"] = Value::Null;
+    e.body["release"] = Value::Null;
+    e.body["reason"] = json!({"code": "cutoff_met", "label": "Cutoff met"});
+    assert_eq!(
+        summary(&e, &names),
+        "Nothing chosen from 12 releases: Cutoff met"
+    );
+    e.body["candidates"] = json!(0);
+    e.body["reason"] = json!({"code": "no_releases", "label": "No releases"});
+    assert_eq!(summary(&e, &names), "Nothing chosen: No releases");
+}
+
 #[test]
 fn runs_and_channels_read_in_words() {
     let names = names();
@@ -639,6 +786,9 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let tested = by("notification_channel_tested");
+    assert_eq!(tested.kind, "notification.tested");
+    assert_eq!(tested.summary, "Slack test to hooks.slack.com failed");
     let guides = by("guides_updated");
     assert_eq!(guides.kind, "guide.updated");
     assert_eq!(
@@ -737,6 +887,25 @@ fn lines_name_what_happened() {
         by("request_intent_shadowed")
             .summary
             .contains("Family Requests")
+    );
+    assert_eq!(
+        by("request_intent_failed").summary,
+        "Set failed, unreadable on Family Requests"
+    );
+    let account = by("request_account_removed");
+    assert_eq!(
+        (account.kind.as_str(), account.summary.as_str()),
+        (
+            "account.removed",
+            "Removed from Seerr, no longer allowed on Family Requests"
+        )
+    );
+    assert_eq!(
+        (
+            account.subject.kind.as_str(),
+            account.subject.label.as_str()
+        ),
+        ("account", "Sam")
     );
     assert_eq!(by("policy_loaded").kind, "policy.changed");
     // What Singularr may do with an integration: the owner's change, about the integration.
@@ -939,4 +1108,87 @@ fn an_event_answers_the_page_s_shape() {
             assert!(ours[part].get(key).is_some(), "`{part}` has no `{key}`");
         }
     }
+}
+
+/// Seerr approves a request and sets its media to processing in one step: the journal files the
+/// move out of pending as the approval, whatever word it moved to.
+#[test]
+fn an_approval_reads_as_one_whatever_word_seerr_moved_to() {
+    let names = names();
+    let moved = |from: &str, to: &str| {
+        let e = ev(
+            "request_status_changed",
+            "request",
+            "9",
+            "sync:seerr",
+            json!({"from": from, "to": to, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396}),
+        );
+        let j = journal_event(&e, &names);
+        (j.kind, j.summary)
+    };
+    let pair = |kind: &str, summary: &str| (kind.to_string(), summary.to_string());
+    assert_eq!(
+        moved("pending", "processing"),
+        pair("request.approved", "Approved and downloading, was pending")
+    );
+    assert_eq!(
+        moved("pending", "available"),
+        pair("request.approved", "Approved and available, was pending")
+    );
+    assert_eq!(
+        moved("pending", "approved"),
+        pair("request.approved", "Approved, was pending")
+    );
+    assert_eq!(
+        moved("processing", "available"),
+        pair("request.available", "Available, was downloading")
+    );
+    assert_eq!(
+        moved("pending", "declined"),
+        pair("request.declined", "Declined, was pending")
+    );
+}
+
+/// Nit 3 of the re-review of #178: an account the start removed with the Seerr integration (taken
+/// out of the configuration) reads as that, not as removed from Seerr.
+#[test]
+fn an_account_removed_with_the_integration_reads_as_that() {
+    let names = names();
+    let removed = |access: &str| {
+        let e = ev(
+            "request_account_removed",
+            "account",
+            "4",
+            "config",
+            json!({"site": "plex", "seerr_user_id": 4, "display_name": "Sam", "portal_access": access, "pruned": true}),
+        );
+        journal_event(&e, &names).summary
+    };
+    assert_eq!(
+        removed("ended"),
+        "Removed with the Seerr integration, no longer allowed on Family Requests"
+    );
+    assert_eq!(
+        removed("kept"),
+        "Removed with the Seerr integration, still allowed on Family Requests"
+    );
+    assert_eq!(removed("none"), "Removed with the Seerr integration");
+}
+
+/// Nit f of the re-review of #181: the libraries the upgrade made name it in a plain word, not by
+/// its key.
+#[test]
+fn the_upgrade_reads_as_a_plain_word() {
+    let e = ev(
+        "library_created",
+        "library",
+        "lib-1",
+        "upgrade:0067",
+        json!({"kind": "music", "revision": 1}),
+    );
+    let actor = journal_event(&e, &names()).actor;
+    assert_eq!(
+        (actor.kind.as_str(), actor.id.as_str(), actor.name.as_str()),
+        ("system", "upgrade:0067", "Upgrade")
+    );
 }

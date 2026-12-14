@@ -1629,6 +1629,90 @@ pub async fn controller_leftovers(
     .await
 }
 
+/// Runs that closed imported or placed before `closed_before` whose placement left an original
+/// with the placement worker, not released yet: the run and its placement act, the longest
+/// unasked first (a release that could not be asked waits behind the others).
+pub async fn retained_originals(
+    pool: &PgPool,
+    closed_before: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, i64)>(
+        "SELECT r.id, (r.handback->>'writer_act')::bigint FROM processing_runs r
+          WHERE r.controller AND r.state IN ('imported', 'placed') AND r.finished_at < $1
+            AND jsonb_typeof(r.handback->'writer_act') = 'number'
+            AND jsonb_typeof(r.handback->'retained') = 'object'
+            AND r.handback->'released' IS NULL
+          ORDER BY COALESCE((r.handback->>'release_tried')::timestamptz, r.finished_at), r.id
+          LIMIT $2",
+    )
+    .bind(closed_before)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The originals the placement worker keeps for the controller's runs: how many and their bytes.
+/// A release the worker refused keeps its original and counts.
+pub async fn retained_space(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*), COALESCE(sum((r.handback->'retained'->>'bytes')::bigint), 0)::bigint
+           FROM processing_runs r
+          WHERE r.controller AND jsonb_typeof(r.handback->'retained') = 'object'
+            AND (r.handback->'released' IS NULL OR r.handback->'released' ? 'held')",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// Runs of the controller with an import an earlier hand-back sent (a manager import without a
+/// placement phase) not yet checked after the upgrade (`handback.earlier`), found by the acts' own
+/// run id: an earlier Retry may have emptied the record's reference. The longest unchecked first.
+pub async fn unchecked_imports(pool: &PgPool, limit: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT r.id FROM processing_runs r
+          WHERE r.controller AND r.handback->'earlier' IS NULL
+            AND r.id IN (SELECT a.request->>'run' FROM acts a
+                          WHERE a.kind = 'manager' AND a.action = 'import-file'
+                            AND NOT (a.request ? 'phase'))
+          ORDER BY COALESCE((r.handback->>'earlier_tried')::timestamptz, r.created_at), r.id
+          LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Every import an earlier hand-back sent for a run, by the run's own id, whatever its record still
+/// names: the manager imports without a placement phase, oldest first.
+pub async fn earlier_imports_of(pool: &PgPool, run: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT a.id FROM acts a
+          WHERE a.kind = 'manager' AND a.action = 'import-file' AND a.request->>'run' = $1
+            AND NOT (a.request ? 'phase')
+          ORDER BY a.id",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await
+}
+
+/// The outputs failed, refused and canceled runs of the controller keep in their run folders: how
+/// many runs and their bytes. Nothing releases them; a person does.
+pub async fn kept_outputs(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*), COALESCE(sum(COALESCE(r.output_size,
+                    (r.result #>> '{output,size}')::bigint, 0)), 0)::bigint
+           FROM processing_runs r
+          WHERE r.controller AND r.state IN ('failed', 'refused', 'cancelled')
+            AND r.folder_removed_at IS NULL
+            AND (r.output_path IS NOT NULL OR r.result #>> '{output,path}' IS NOT NULL
+                 OR r.handback #>> '{output,path}' IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// A run closed by an act's settlement: the next sweep closes it, with no wait.
 pub async fn sweep_soon(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE processing_runs SET updated_at = now() - interval '1 day' WHERE id = $1")

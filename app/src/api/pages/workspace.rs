@@ -161,16 +161,19 @@ pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
             since: r.since,
             act: None,
             page: None,
+            holds: Vec::new(),
         })
         .collect())
 }
 
 /// What else needs the owner's look: the processing runs of [`run_attention`], the acts of
-/// [`crate::api::acts::attention`] and the flows of [`crate::api::processing_flows::attention`].
+/// [`crate::api::acts::attention`], the flows of [`crate::api::processing_flows::attention`]
+/// and the request site's removals on hold ([`crate::api::portal_viewers::attention`]).
 pub async fn more_attention(state: &AppState) -> AppResult<Vec<Attention>> {
     let mut out = run_attention(state).await?;
     out.extend(crate::api::acts::attention(state).await?);
     out.extend(crate::api::processing_flows::attention(state).await?);
+    out.extend(crate::api::portal_viewers::attention(state).await?);
     Ok(out)
 }
 
@@ -184,6 +187,8 @@ pub fn attention(
 ) -> Vec<Attention> {
     let mut out: Vec<Attention> = queue
         .iter()
+        // A grab no download is listed for yet is in the bell as its act, with its controls.
+        .filter(|q| !q.row.id.starts_with("g-"))
         .filter_map(|q| {
             let a = q.row.attention.as_ref()?;
             Some(Attention {
@@ -200,6 +205,7 @@ pub fn attention(
                 since: a.since,
                 act: None,
                 page: None,
+                holds: Vec::new(),
             })
         })
         .collect();
@@ -216,6 +222,7 @@ pub fn attention(
                 .and_then(|(_, at)| *at),
             act: None,
             page: None,
+            holds: Vec::new(),
         }
     }));
     out.extend(runs);
@@ -296,13 +303,15 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
             for item in &mut items {
                 item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
             }
+            let albums = music_store::library_totals(pool).await?;
+            let recordings = crate::homemovies::store::library_totals(pool).await?;
             for record in crate::catalog::defined::active(pool).await? {
                 if let Some(source) = &record.section_library {
                     items.retain(|row| row.id != *source);
                 }
                 let d = record.definition;
                 let c = d.choices;
-                items.push(WorkspaceLibrary {
+                let mut item = WorkspaceLibrary {
                     native_search_revision: (c.mode == crate::catalog::configuration::Mode::Native)
                         .then_some(record.revision),
                     owner_defined: true,
@@ -320,8 +329,29 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                     albums: None,
                     artists: None,
                     tracks: None,
-                });
+                };
+                // What the folders of a music, home video or other video library hold.
+                match item.kind.as_str() {
+                    "music" => {
+                        let t = albums.get(&item.id).copied().unwrap_or_default();
+                        item.titles = Some(t.albums);
+                        item.albums = Some(t.albums);
+                        item.artists = Some(t.artists);
+                        item.tracks = Some(t.tracks);
+                        item.size = Some(t.size_bytes);
+                    }
+                    "homevideo" | "video" => {
+                        let (n, bytes) = recordings.get(&item.id).copied().unwrap_or((0, 0));
+                        item.titles = Some(n);
+                        item.have = Some(n);
+                        item.size = Some(bytes);
+                    }
+                    _ => {}
+                }
+                items.push(item);
             }
+            // By kind, the media server's sections of a kind first: a stable sort.
+            items.sort_by_key(|item| kind_order(&item.kind));
             items
         },
         counts: WorkspaceCounts {

@@ -6,13 +6,18 @@
 //!    URL.
 //! 3. `GET https://plex.tv/api/v2/pins/{id}` gives the PIN's auth token once approved.
 //! 4. `GET https://plex.tv/api/v2/user` with that token names the account: its id and name.
+//! 5. `DELETE https://plex.tv/api/v2/users/signout` with that token signs it out: the token
+//!    is good for nothing after the sign-in.
 //!
-//! The token is used for that one call and dropped: it is never stored or logged. The email
-//! address plex.tv sends is not read.
+//! Each sign-in has a client identifier of its own (`session::new_client_id`): every call of
+//! one sign-in carries it, and no other sign-in's call does. plex.tv answers a PIN to whoever
+//! has its number and its client identifier, so the identifier is known to the browser of that
+//! sign-in and to this server alone. The token is used for the account and the sign-out and
+//! dropped: it is never stored or logged. The email address plex.tv sends is not read.
 
 use crate::core::outbound::{
-    Body, OutRequest, Outbound, OutboundError, PLEX_PIN_PATH, PLEX_TV_HOST, encode_component,
-    expect_ok,
+    Body, OutRequest, Outbound, OutboundError, PLEX_PIN_PATH, PLEX_SIGN_OUT_PATH, PLEX_TV_HOST,
+    encode_component, expect_ok,
 };
 use serde::Deserialize;
 
@@ -58,19 +63,18 @@ struct RawUser {
 }
 
 pub struct PlexSignIn {
-    client_id: String,
     out: Outbound,
 }
 
 impl PlexSignIn {
-    /// `client_id` names this installation at Plex (a stable value, not a secret).
-    pub fn new(client_id: String, out: Outbound) -> PlexSignIn {
-        PlexSignIn { client_id, out }
+    pub fn new(out: Outbound) -> PlexSignIn {
+        PlexSignIn { out }
     }
 
-    fn headers(&self, req: OutRequest) -> OutRequest {
+    /// The headers of a call of the sign-in whose client identifier is `client`.
+    fn headers(client: &str, req: OutRequest) -> OutRequest {
         req.header("Accept", "application/json")
-            .header("X-Plex-Client-Identifier", self.client_id.clone())
+            .header("X-Plex-Client-Identifier", client)
             .header("X-Plex-Product", PRODUCT)
             .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
     }
@@ -79,12 +83,15 @@ impl PlexSignIn {
         serde_json::from_slice(body).map_err(|e| PlexError::Decode(e.to_string()))
     }
 
-    /// A new PIN.
-    pub async fn create_pin(&self) -> Result<Pin, PlexError> {
+    /// A new PIN for the sign-in whose client identifier is `client`.
+    pub async fn create_pin(&self, client: &str) -> Result<Pin, PlexError> {
         let url = format!("https://{PLEX_TV_HOST}{PLEX_PIN_PATH}?strong=true");
         let res = self
             .out
-            .send(self.headers(OutRequest::post(&url, Body::Form(Vec::new()))))
+            .send(Self::headers(
+                client,
+                OutRequest::post(&url, Body::Form(Vec::new())),
+            ))
             .await?;
         expect_ok(&url, &res)?;
         let raw: RawPin = Self::decode(&res.body)?;
@@ -96,10 +103,14 @@ impl PlexSignIn {
         }
     }
 
-    /// The auth token of a PIN once the person approved it, else `None`.
-    pub async fn pin_token(&self, pin_id: i64) -> Result<Option<String>, PlexError> {
+    /// The auth token of a PIN once the person approved it, else `None`. `client` is the
+    /// identifier of the sign-in that made the PIN.
+    pub async fn pin_token(&self, client: &str, pin_id: i64) -> Result<Option<String>, PlexError> {
         let url = format!("https://{PLEX_TV_HOST}{PLEX_PIN_PATH}/{pin_id}");
-        let res = self.out.send(self.headers(OutRequest::get(&url))).await?;
+        let res = self
+            .out
+            .send(Self::headers(client, OutRequest::get(&url)))
+            .await?;
         if res.status == 404 {
             return Ok(None);
         }
@@ -109,14 +120,11 @@ impl PlexSignIn {
     }
 
     /// The account a token belongs to. The token is not kept.
-    pub async fn account(&self, token: String) -> Result<PlexAccount, PlexError> {
+    pub async fn account(&self, client: &str, token: &str) -> Result<PlexAccount, PlexError> {
         let url = format!("https://{PLEX_TV_HOST}/api/v2/user");
         let res = self
             .out
-            .send(
-                self.headers(OutRequest::get(&url))
-                    .header("X-Plex-Token", token),
-            )
+            .send(Self::headers(client, OutRequest::get(&url)).header("X-Plex-Token", token))
             .await?;
         expect_ok(&url, &res)?;
         let raw: RawUser = Self::decode(&res.body)?;
@@ -132,11 +140,24 @@ impl PlexSignIn {
         Ok(PlexAccount { id, username })
     }
 
-    /// Where the browser approves a PIN, coming back to `forward_url`.
-    pub fn auth_url(&self, code: &str, forward_url: &str) -> String {
+    /// Sign the token out at plex.tv: it is good for nothing after this. The token is dropped
+    /// here.
+    pub async fn sign_out(&self, client: &str, token: String) -> Result<(), PlexError> {
+        let url = format!("https://{PLEX_TV_HOST}{PLEX_SIGN_OUT_PATH}");
+        let res = self
+            .out
+            .send(Self::headers(client, OutRequest::delete(&url)).header("X-Plex-Token", token))
+            .await?;
+        expect_ok(&url, &res)?;
+        Ok(())
+    }
+
+    /// Where the browser approves a PIN of the sign-in whose identifier is `client`, coming
+    /// back to `forward_url`.
+    pub fn auth_url(client: &str, code: &str, forward_url: &str) -> String {
         format!(
             "https://app.plex.tv/auth#?clientID={}&code={}&forwardUrl={}&context%5Bdevice%5D%5Bproduct%5D={}",
-            encode_component(&self.client_id),
+            encode_component(client),
             encode_component(code),
             encode_component(forward_url),
             encode_component(PRODUCT)
@@ -151,10 +172,10 @@ mod tests {
     use crate::core::outbound::{Allowlist, Method};
 
     fn plex(recorded: std::sync::Arc<Recorded>) -> PlexSignIn {
-        PlexSignIn::new(
-            "client-1".to_string(),
-            Outbound::with_transport(Allowlist::for_requests_face(), recorded),
-        )
+        PlexSignIn::new(Outbound::with_transport(
+            Allowlist::for_requests_face(),
+            recorded,
+        ))
     }
 
     #[tokio::test]
@@ -173,8 +194,14 @@ mod tests {
             r#"{"id": 4242, "code": "abcd1234", "authToken": "plex-token"}"#,
         );
         recorded.answer(Method::Get, "https://plex.tv/api/v2/user", 200, r#"{"id": 1000007, "uuid": "u", "username": "brightfriend", "email": "friend@example.org"}"#);
+        recorded.answer(
+            Method::Delete,
+            "https://plex.tv/api/v2/users/signout",
+            204,
+            "",
+        );
         let p = plex(recorded.clone());
-        let pin = p.create_pin().await.unwrap();
+        let pin = p.create_pin("client-1").await.unwrap();
         assert_eq!(
             pin,
             Pin {
@@ -182,8 +209,8 @@ mod tests {
                 code: "abcd1234".to_string()
             }
         );
-        let token = p.pin_token(pin.id).await.unwrap().unwrap();
-        let account = p.account(token).await.unwrap();
+        let token = p.pin_token("client-1", pin.id).await.unwrap().unwrap();
+        let account = p.account("client-1", &token).await.unwrap();
         assert_eq!(
             account,
             PlexAccount {
@@ -191,11 +218,21 @@ mod tests {
                 username: Some("brightfriend".to_string())
             }
         );
+        p.sign_out("client-1", token).await.unwrap();
         assert_eq!(
             recorded.methods_seen(),
-            vec![Method::Post, Method::Get, Method::Get]
+            vec![Method::Post, Method::Get, Method::Get, Method::Delete]
         );
-        let url = p.auth_url(&pin.code, "https://requests.example.org/signin/plex");
+        assert!(recorded.calls_sent().iter().all(|c| {
+            c.headers
+                .iter()
+                .any(|(n, v)| n == "X-Plex-Client-Identifier" && v == "client-1")
+        }));
+        let url = PlexSignIn::auth_url(
+            "client-1",
+            &pin.code,
+            "https://requests.example.org/signin/plex",
+        );
         assert!(url.starts_with("https://app.plex.tv/auth#?clientID=client-1&code=abcd1234&forwardUrl=https%3A%2F%2Frequests.example.org%2Fsignin%2Fplex"));
     }
 
@@ -210,7 +247,7 @@ mod tests {
         );
         recorded.answer(Method::Get, "https://plex.tv/api/v2/pins/8", 404, "{}");
         let p = plex(recorded);
-        assert_eq!(p.pin_token(7).await.unwrap(), None);
-        assert_eq!(p.pin_token(8).await.unwrap(), None);
+        assert_eq!(p.pin_token("client-1", 7).await.unwrap(), None);
+        assert_eq!(p.pin_token("client-1", 8).await.unwrap(), None);
     }
 }

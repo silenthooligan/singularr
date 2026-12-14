@@ -37,7 +37,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   CURL_IMAGE="${SMOKE_CURL_IMAGE:-curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93}"
   # The Meilisearch of the public compose file, the default search.
   MEILI_IMAGE="${SMOKE_MEILI_IMAGE:-getmeili/meilisearch:v1.58.0@sha256:cee0d2e31191594ff8e1651eb144aabd95b389a0bc3532327ecfb9ed91dffe7e}"
-  ID="singularr-smoke-$$-$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  ID="singularr-smoke-${SINGULARR_CHECK_PREFIX:-}$$-$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   PASS="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   MEILI_KEY="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   # The portal role's password: the full process creates the role with it (requests::role).
@@ -159,6 +159,8 @@ check "healthz" 200 "ok" "$BASE/healthz"
 check "readyz" 200 "ready" "$BASE/readyz"
 check "metrics, engine gauge" 200 "singularr_engine_up" "$BASE/metrics"
 check "metrics, http requests" 200 "axum_http_requests_total" "$BASE/metrics"
+check "missing API route" 404 "" "${OWNER[@]}" "$BASE/api/v1/smoke-missing-route"
+check "metrics, fallback route" 200 'endpoint="unmatched"' "$BASE/metrics"
 check "api health, no sign-in" 200 '"database":true' "$BASE/api/v1/health"
 check "api titles, no sign-in" 401 "singularr.unauthorized" "$BASE/api/v1/titles"
 check "identity header without the edge token" 401 "" -H "x-auth-request-email: owner@example.com" "$BASE/api/v1/whoami"
@@ -399,7 +401,9 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     face_check "no metrics" 404 "" "$F/metrics"
     face_check "no api reference" 404 "" "$F/api/docs"
     face_check "no server functions" 404 "" -X POST "${OWNER[@]}" "$F/sfn/shell"
-    face_check "4K is refused" 400 "HD only" -X POST -H "sec-fetch-site: same-origin" -d "is4k=true" "$F/movie/603/request"
+    # A form is read only from a signed-in viewer: without a session it goes to the sign-in,
+    # 4K or not (that 4K is refused, the database test of the portal holds).
+    face_check "a form without a session goes to the sign-in" 303 "" -X POST -H "sec-fetch-site: same-origin" -d "is4k=true" "$F/movie/603/request"
     face_state="$(wait_healthy "$FACE")"
     if [ "$face_state" = healthy ]; then
       echo "ok    face Docker reports the container healthy"

@@ -192,12 +192,24 @@
   .rl-names { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
   .rl-name-line { display: grid; grid-template-columns: minmax(120px, 0.6fr) minmax(0, 1.2fr) minmax(0, 1.2fr); gap: 10px; align-items: start; padding: 6px 8px; border-radius: var(--r); background: var(--sunk); font-size: var(--fs-sm); }
   .rl-name-line[data-match="0"] .rl-name-next { color: var(--warn); }
+  /* A sample title has no name now: its title and the template's name. */
+  .rl-name-line[data-sample] { grid-template-columns: minmax(120px, 0.6fr) minmax(0, 2.4fr); }
   .rl-name-title { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rl-name-now, .rl-name-next { overflow-wrap: anywhere; font-size: var(--fs-xs); }
-  .rl-differ > summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-sm); }
+  /* Why a preview could not answer, a line each, with its way on beside it. */
+  .rl-why { display: grid; gap: 6px; }
+  .rl-why p { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
+  .rl-why p[data-quiet] { color: var(--text-2); }
+  .rl-note { margin: 0; color: var(--text-2); font-size: var(--fs-sm); }
+  .rl-check { display: flex; align-items: flex-start; gap: 8px; }
+  .rl-check > .rl-differ { flex: 1; min-inline-size: 0; }
+  .rl-check > .mq-btn { flex: none; }
+  .rl-differ > summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-sm); line-height: 28px; }
   .rl-differ[open] > summary { margin-block-end: 8px; }
   @media (max-width: 720px) {
-    .rl-name-line { grid-template-columns: minmax(0, 1fr); }
+    .rl-name-line, .rl-name-line[data-sample] { grid-template-columns: minmax(0, 1fr); }
+    .rl-check { flex-direction: column; }
+    .rl-check > .rl-differ { align-self: stretch; }
   }
 }
 

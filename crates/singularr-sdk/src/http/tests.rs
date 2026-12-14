@@ -183,8 +183,14 @@ fn the_request_face_reaches_tmdb_and_plex_tv_only() {
             .is_ok()
     );
     assert!(a.check(Method::Get, "https://plex.tv/api/v2/user").is_ok());
+    assert!(
+        a.check(Method::Delete, "https://plex.tv/api/v2/users/signout")
+            .is_ok()
+    );
     for (method, url) in [
         (Method::Post, "https://plex.tv/api/v2/user"),
+        (Method::Post, "https://plex.tv/api/v2/users/signout"),
+        (Method::Delete, "https://plex.tv/api/v2/user"),
         (Method::Delete, "https://plex.tv/api/v2/pins/42"),
         (Method::Get, "https://app.plex.tv/auth"),
         (Method::Get, "http://192.0.2.62:5055/api/v1/request"),
@@ -1226,9 +1232,10 @@ fn an_act_s_query_values_are_held_to_their_kinds() {
     assert_eq!(class("mode=queue&output=json").unwrap(), Class::Read);
 }
 
-/// A file upload is an act of its own parts, each once and no other.
+/// A multipart body passes only as the act of its declared fields: each once and no other, none
+/// of them a file (a file name or a content type), and no query beside it.
 #[test]
-fn a_multipart_body_passes_only_as_the_act_of_its_parts() {
+fn a_multipart_body_passes_only_as_the_act_of_its_fields() {
     let mut a = Allowlist::default();
     a.allow_integration(
         "torrents",
@@ -1237,34 +1244,44 @@ fn a_multipart_body_passes_only_as_the_act_of_its_parts() {
             "add",
             Method::Post,
             "/api/v2/torrents/add",
-            &["torrents", "category"],
+            &["urls", "category"],
         ),
     )
     .unwrap();
     a.switch("torrents").unwrap().set(Access::Act);
     let part = |name: &str, bytes: &[u8]| Part {
         name: name.to_string(),
-        file_name: (name == "torrents").then(|| "a.torrent".to_string()),
+        file_name: None,
         content_type: None,
         bytes: bytes.to_vec(),
     };
     let add = "http://10.0.0.62:8080/api/v2/torrents/add";
     let body = Body::Multipart(vec![
-        part("torrents", b"d8:announce"),
+        part("urls", b"magnet:?xt=urn:btih:x"),
         part("category", b"movies"),
     ]);
     assert_eq!(
         a.classify(Method::Post, add, &body).unwrap().2,
         Class::Act("add")
     );
+    let file = Part {
+        file_name: Some("a.torrent".to_string()),
+        ..part("urls", b"d8:announce")
+    };
+    let typed = Part {
+        content_type: Some("application/x-bittorrent".to_string()),
+        ..part("urls", b"d8:announce")
+    };
     for parts in [
-        vec![part("torrents", b"x")],
+        vec![part("urls", b"x")],
         vec![
-            part("torrents", b"x"),
+            part("urls", b"x"),
             part("category", b"m"),
             part("savepath", b"/"),
         ],
-        vec![part("torrents", b"x"), part("torrents", b"y")],
+        vec![part("urls", b"x"), part("urls", b"y")],
+        vec![file, part("category", b"m")],
+        vec![typed, part("category", b"m")],
     ] {
         assert!(
             a.classify(Method::Post, add, &Body::Multipart(parts))
@@ -1275,7 +1292,21 @@ fn a_multipart_body_passes_only_as_the_act_of_its_parts() {
         a.classify(Method::Post, add, &Body::Json("{}".into()))
             .is_err()
     );
+    // The service reads a query beside the body: an act of fields takes none.
+    for query in ["?savepath=/elsewhere", "?category=other", "?x"] {
+        assert!(
+            a.classify(Method::Post, &format!("{add}{query}"), &body)
+                .is_err(),
+            "{query}"
+        );
+    }
     // On the wire: a boundary no part holds, each part with its name, then the end.
+    let part = |name: &str, bytes: &[u8]| Part {
+        name: name.to_string(),
+        file_name: (name == "torrents").then(|| "a.torrent".to_string()),
+        content_type: None,
+        bytes: bytes.to_vec(),
+    };
     let tricky = vec![part("torrents", b"--singularr-part-0 inside")];
     let (kind, bytes) = multipart(&tricky);
     assert_eq!(kind, "multipart/form-data; boundary=singularr-part-1");

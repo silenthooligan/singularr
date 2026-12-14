@@ -93,6 +93,122 @@ pub struct IndexerOffer {
     pub tvdb: Option<i64>,
     pub imdb: Option<i64>,
     pub flags: Option<Vec<String>>,
+    /// Where a download client fetches the release. Never serialized: it can carry the
+    /// indexer's key. Only the store of sealed links reads it.
+    #[serde(skip)]
+    pub link: Option<ReleaseLink>,
+}
+
+/// The longest link a download client is given.
+pub const LINK_MAX: usize = 8192;
+
+/// Where a download client fetches a release: an `http`, `https` or `magnet` address. It can
+/// carry an indexer's key, so it is never serialized, its `Debug` leaves the address out, and
+/// it reaches no log, event, error or answer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReleaseLink {
+    pub url: String,
+    /// `torrent` or `usenet`.
+    pub protocol: String,
+    /// A torrent's info hash, 40 hexadecimal digits in upper case, when the indexer or the
+    /// magnet names it.
+    pub info_hash: Option<String>,
+}
+
+impl std::fmt::Debug for ReleaseLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReleaseLink")
+            .field("protocol", &self.protocol)
+            .field("info_hash", &self.info_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReleaseLink {
+    /// A link for this protocol, when the address is one a download client may be given. The
+    /// info hash is the magnet's own, else the one the indexer names: a magnet names the torrent
+    /// the client fetches, an indexer's word for it can be wrong.
+    pub fn new(url: &str, torrent: bool, info_hash: Option<&str>) -> Option<ReleaseLink> {
+        let url = url.trim();
+        if !Self::accepted(url) || (!torrent && is_magnet(url)) {
+            return None;
+        }
+        let info_hash = magnet_hash(url)
+            .or_else(|| info_hash.and_then(normal_hash))
+            .filter(|_| torrent);
+        Some(ReleaseLink {
+            url: url.to_string(),
+            protocol: if torrent { "torrent" } else { "usenet" }.to_string(),
+            info_hash,
+        })
+    }
+
+    /// An `http`, `https` or `magnet` address of at most [`LINK_MAX`] bytes, with no space and
+    /// no control character.
+    pub fn accepted(url: &str) -> bool {
+        let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+        let scheme = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("magnet:?");
+        scheme && url.len() <= LINK_MAX && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    }
+}
+
+fn is_magnet(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+}
+
+/// An info hash as an indexer writes it: 40 hexadecimal digits, or 32 base32 characters. In
+/// hexadecimal upper case.
+pub fn normal_hash(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(text.to_ascii_uppercase());
+    }
+    if text.len() == 32 {
+        return base32_hex(text);
+    }
+    None
+}
+
+/// The info hash a magnet names (`xt=urn:btih:`), in hexadecimal upper case.
+pub fn magnet_hash(url: &str) -> Option<String> {
+    if !is_magnet(url) {
+        return None;
+    }
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if !key.eq_ignore_ascii_case("xt") {
+            return None;
+        }
+        let rest = value
+            .get(..9)
+            .filter(|p| p.eq_ignore_ascii_case("urn:btih:"))?;
+        normal_hash(&value[rest.len()..])
+    })
+}
+
+/// 32 base32 characters (RFC 4648) as 40 hexadecimal digits in upper case.
+fn base32_hex(text: &str) -> Option<String> {
+    let mut bits: u64 = 0;
+    let mut held = 0u32;
+    let mut out = String::with_capacity(40);
+    for c in text.bytes() {
+        let v = match c.to_ascii_uppercase() {
+            b @ b'A'..=b'Z' => b - b'A',
+            b @ b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        bits = (bits << 5) | u64::from(v);
+        held += 5;
+        while held >= 8 {
+            held -= 8;
+            out.push_str(&format!("{:02X}", (bits >> held) & 0xff));
+        }
+    }
+    (out.len() == 40).then_some(out)
 }
 
 #[derive(Debug, Default)]
@@ -137,4 +253,82 @@ pub trait IndexerSource: Send + Sync {
     }
     async fn inventory(&self) -> Result<IndexerInventory, EngineError>;
     async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError>;
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_http_https_or_magnet_and_names_its_hash() {
+        let hex = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
+        let magnet = format!("magnet:?xt=urn:btih:{}&dn=Some.Release", hex.to_lowercase());
+        let link = ReleaseLink::new(&magnet, true, None).unwrap();
+        assert_eq!(link.info_hash.as_deref(), Some(hex));
+        assert_eq!(link.protocol, "torrent");
+        // Base32 names the same hash.
+        let b32 = "YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK";
+        assert_eq!(normal_hash(b32).as_deref(), Some(hex));
+        assert_eq!(
+            magnet_hash(&format!("magnet:?dn=x&XT=urn:BTIH:{b32}")).as_deref(),
+            Some(hex)
+        );
+        // An address that is no magnet takes the indexer's word for its hash. A magnet's own
+        // hash wins over the indexer's: the magnet names the torrent the client fetches.
+        let named = ReleaseLink::new("https://indexer.example/dl/7?passkey=K3Y", true, Some(hex));
+        assert_eq!(named.unwrap().info_hash.as_deref(), Some(hex));
+        let misstated = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1";
+        let link = ReleaseLink::new(&magnet, true, Some(misstated)).unwrap();
+        assert_eq!(link.info_hash.as_deref(), Some(hex));
+        for refused in [
+            "ftp://indexer.example/a.torrent",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://indexer.example/a b",
+            "https://indexer.example/a\nb",
+            "",
+        ] {
+            assert!(ReleaseLink::new(refused, true, None).is_none(), "{refused}");
+        }
+        // A usenet release has no magnet and no info hash.
+        assert!(ReleaseLink::new(&magnet, false, None).is_none());
+        let nzb = ReleaseLink::new(
+            "https://indexer.example/api?t=get&id=7&apikey=K3Y",
+            false,
+            Some(hex),
+        )
+        .unwrap();
+        assert_eq!(
+            (nzb.protocol.as_str(), nzb.info_hash.as_deref()),
+            ("usenet", None)
+        );
+        // The address never shows in a debug line.
+        assert!(!format!("{nzb:?}").contains("K3Y"));
+        let long = format!("https://indexer.example/{}", "h".repeat(LINK_MAX));
+        assert!(ReleaseLink::new(&long, false, None).is_none());
+    }
+
+    /// The evidence of an offer never holds its link.
+    #[test]
+    fn an_offer_s_evidence_leaves_its_link_out() {
+        let offer = IndexerOffer {
+            item_key: "k".into(),
+            published: None,
+            attributes: Default::default(),
+            name: "Some.Release".into(),
+            size: None,
+            tmdb: None,
+            tvdb: None,
+            imdb: None,
+            flags: None,
+            link: ReleaseLink::new("https://indexer.example/get?apikey=K3Y", false, None),
+        };
+        let evidence = serde_json::to_string(&offer).unwrap();
+        assert!(
+            !evidence.contains("K3Y") && !evidence.contains("link"),
+            "{evidence}"
+        );
+        let back: IndexerOffer = serde_json::from_str(&evidence).unwrap();
+        assert!(back.link.is_none());
+    }
 }

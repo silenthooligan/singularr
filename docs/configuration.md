@@ -9,9 +9,9 @@ them unset.
 
 On the development build, sign in through your workspace proxy as the configured owner and open Home. A fresh workspace opens Setup even when Plex or other services are already configured. Return to Home from another browser or device to resume the saved step. Existing installations keep their usual start page. Viewers use the Requests portal.
 
-Work through Management, Media server, Integrations, Libraries and People, then review the result. Optional services can wait. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
+On **Singularr Native**, the default, work through Management, Media server, Download client, Indexers, Libraries and People, then review the result. A media server, a download client and at least one indexer are what Native needs from outside; Singularr keeps the catalog, searches, sends grabs, takes requests and records plays itself. On the **Connected stack**, a Managers step for Radarr, Sonarr and the services beside them takes the place of Download client and Indexers. Optional services can wait: Settings → Integrations lists each role, what fills it and what an added service changes. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
 
-The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"integrations"}`. When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"connected"}`. Omit `managementPath` to keep the active choice. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
+The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Native) or `{"from":"server","step":"integrations"}` (Connected). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"native"}`. Omit `managementPath` to keep the active choice. Without a configured Radarr or Sonarr, `"managementPath":"connected"` returns HTTP 422 and saves neither the path nor the step. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
 
 ### Connect Plex from setup
 
@@ -33,18 +33,22 @@ PostgreSQL holds the encrypted Plex credential. By default the owner service kee
 
 ## Management path
 
-Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. Choose **Connected stack** to set up existing services. The choice is stored for the workspace. Changing the setup path does not install software or grant write access.
+Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. A configured Radarr or Sonarr selects the **Connected stack** (see the table below); until one is configured, the Connected stack cannot be chosen. The choice is stored for the workspace, and only the owner can change it: an API key cannot, whatever its grants. Setup and Settings ask before a switch and say who decides what to grab and who writes the files on the new path. Changing the path does not install software or grant write access.
+
+A change of path never removes a title. Every title keeps its seasons, episodes, editions, requests, plays and processing runs. On the Connected stack, a title Plex lists and no manager tracks stays in the catalog and reads **In Plex**, without monitoring or file details; a title a manager stops tracking stays the same way while Plex lists it. Setting or clearing `SINGULARR_MANAGEMENT_PATH` and a new Plex token or address remove no title. When Radarr or Sonarr starts tracking a title Plex lists, the title keeps everything on it under the manager's ids. Removing the last Radarr or Sonarr keeps every title Plex lists; a title only that service tracked leaves with it. A title no manager tracks leaves the catalog when Plex no longer lists it.
+
+If the stored path is the Connected stack and no Radarr or Sonarr is configured, the choice stays. Home and Settings report **Needs a configured Radarr or Sonarr** with links to add one, and the configuration check warns that the Connected stack needs one.
 
 | Path | Configure |
 |---|---|
-| Singularr Native | Connect Plex. Add TMDB for discovery, or optional download clients and a Tdarr worker. Prowlarr can supply an indexer inventory. Leave Radarr, Sonarr and Seerr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
+| Singularr Native | Connect Plex, a download client and at least one indexer, direct or through Prowlarr. Add TMDB for discovery and a Tdarr worker when needed. Seerr can add the requests made there and publisher ratings. Leave the Radarr and Sonarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
 | Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
 ### Check storage before an import
 
-Open **Setup → Libraries** or **Activity** to check folder visibility. On a Native installation, set the movie and show destinations you use and the source of completed downloads in `.env`. Each value is an absolute path as seen by the Singularr workspace container.
+Open **Setup → Libraries** or **Activity** to check folder visibility. On a Native installation, set the movie and show mounts and the source of completed downloads in `.env`, then choose each library's destination folders under its mount in **Settings → Libraries**. The completed downloads folder shows on each download client. Each value is an absolute path as seen by the Singularr workspace container.
 
 ```dotenv
 SINGULARR_NATIVE_MOVIE_ROOT=/library/movies
@@ -93,7 +97,7 @@ A manager mapping row includes `mappingAssessment`. Automations can use these st
 
 On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a fresh Native installation.
 
-Connected installations continue to admit Plex accounts synced from Seerr. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
+With Seerr, Singularr admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
 
 The workspace owner can list access with `GET /api/v1/requests/viewers` and update one Plex account with `PUT /api/v1/requests/viewers/{plex_account_id}`. Send `{"allowed":true,"displayName":"Movie fan"}` to grant access or `{"allowed":false}` to revoke it. The display name is optional. These routes require the owner session.
 
@@ -103,9 +107,9 @@ A viewer can choose an individual episode from its season page and track it in *
 
 For the equivalent API flow, read `GET /api/v1/requests/intents?scope=episode`, then `GET /api/v1/requests/intents/{id}/episode`. The detail returns the current state and permitted actions. Post to its `/approve`, `/import` or `/verify` endpoint. Send the selected candidate’s `downloadId` and `selection` to import. A changed offer returns HTTP 409 and requires the owner to review the new choice.
 
-A management service with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
+A Radarr or Sonarr connection with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Seerr selects no path: it supplies requests and publisher ratings on either one. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
 
-`GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, send `{"values":{"general.managementPath":"connected"}}` to `PATCH /api/v1/settings`. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
+`GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, the owner can send `{"values":{"general.managementPath":"native"}}` to `PATCH /api/v1/settings`. An API key receives HTTP 403 for this field, on any installation. A change to `connected` without a configured Radarr or Sonarr returns HTTP 422; the active value sent again is accepted. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
 
 ## The server
 
@@ -116,6 +120,7 @@ A management service with its required address and credentials selects **Connect
 | `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
 | `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
 | `SINGULARR_LISTEN` | `0.0.0.0:3000` | the address the server listens on |
+| `SINGULARR_HOME_NETWORKS` | unset | the home's own networks beyond the private ranges, separated by commas: a global IPv6 prefix such as `2001:db8:5:6::/64`, a public IPv4 address or range of the home's own. A notification destination there counts as one on the home network (Notifications, below). A network that cannot be read stops the start; `singularrd doctor` names it |
 | `SINGULARR_FACE` | `owner` | `requests` starts Singularr Requests, the viewer portal (below) |
 | `SINGULARR_WORKSPACE_NAME`, `SINGULARR_PORTAL_NAME` | `Singularr`, `Singularr Requests` | the names shown in the workspace and the portal |
 | `SINGULARR_OWNER_URL` | unset | the workspace's public address, linked for the owner on the portal |
@@ -132,6 +137,48 @@ answers and the migrations are applied. Singularr Requests (`SINGULARR_FACE=requ
 its database role can read its views. The call goes straight to the listen address: a proxy set in
 the environment (`HTTP_PROXY`, `ALL_PROXY`) does not carry it. The image holds no curl.
 `docker exec <container> /app/singularrd health` asks the same.
+
+`/healthz`, `/readyz` and `GET /api/v1/health` need no sign-in, so they answer in fixed words and
+numbers: `/readyz` says `ready` or `not ready` (the reason goes to the log), and the health answer
+without a sign-in or a key gives each part's state and its counts, with each integration's id and
+times of its last pass. The owner or any key, one without grants too, also reads the version, the
+policy and each integration's version, library and server name. No one reads why a call failed
+there.
+
+## Notifications
+
+Before each message Singularr resolves the channel's destination, checks every address it gets, and sends to
+those addresses only. It follows no redirect, and a proxy set in the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`) does not carry notifications. Where only a proxy reaches the internet, deliveries fail and say that
+notifications do not go through the proxy; `singularrd doctor` warns when such a variable is set.
+
+- **Never, whoever sets it:** loopback (`localhost`), link-local, multicast and reserved addresses, the cloud
+  platforms' metadata addresses, Singularr's own listening address, and an integration's address and port. A
+  name that resolves to no address is refused too.
+- **The home network:** the private ranges of RFC 1918, the shared range of RFC 6598, unique local IPv6
+  addresses, every address of the server itself at any port, and the networks of `SINGULARR_HOME_NETWORKS`.
+  Only a destination the owner set may be there. A destination an API key set, and an API key's test, reach
+  public addresses only. A channel shows who set its destination: **Allow private addresses** on the channel (or,
+  for a URL kept secret, the URL typed again) saves the destination as the owner's. Enabling, disabling or renaming
+  a channel and changing its events keep who set it.
+- **Every other address:** anyone who may change notifications.
+
+A destination refused for its address fails its delivery at once, with the reason on the channel. A change is
+checked against these rules only when it moves the destination, changes who set it or turns the channel on:
+turning a channel off, renaming it or changing its events is never refused. Changing a channel's server, host,
+port, security or URL asks for its saved secrets again; for an API key, so does changing an email's user, sender
+or recipients, the topic, the chat or Pushover's user key. These are compared as written (`Media` is another topic
+than `media`), an email address's domain in any case. A test sends one message: six a minute per caller, and an
+API key's email test names at most five recipients. A delivery round starts no new delivery after 15 s; the rest
+waits for the next round, with no attempt counted.
+
+What the server cannot see for itself:
+
+- In a container on a bridge network, Singularr sees its container address only, not the host's global IPv6
+  prefix or the home's public IPv4 address. List those in `SINGULARR_HOME_NETWORKS`, and update the list when the
+  provider changes them; until then, a destination at one of them counts as public.
+- An integration at a public name is recognized by its name and port. The same service under its IP address or
+  another name counts as any public destination.
 
 ## Check file health with stock Tdarr
 
@@ -167,8 +214,10 @@ To exercise both modes against the built image, run `python3 tools/test_stock_td
 | Setting | Default | Meaning |
 |---|---|---|
 | `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner |
-| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the sign-in proxy. Identity headers from any other peer are ignored. With none set, no identity header is trusted |
-| `SINGULARR_EDGE_TOKEN` | unset | a shared secret the proxy sends as `X-Edge-Token` with every request |
+| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the sign-in proxy, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted |
+| `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner, the start logs it and `singularrd doctor` fails "Edge token". `CHANGEME`, in any case, stops the start |
+| `SINGULARR_METRICS_TOKEN` | unset | the bearer token `/metrics` answers to (`Authorization: Bearer <token>`). Unset, `/metrics` answers anyone who reaches the port and `singularrd doctor` warns. `CHANGEME`, in any case, stops the start. Give it a value of its own: the doctor fails the edge token's value here |
+| `SINGULARR_BIND` | `127.0.0.1` | read by the compose file, not by Singularr: the host address the workspace's port is published on. Set it to the address a proxy on another host reaches; an IPv6 address goes in brackets (`[::1]`) |
 
 The proxy signs the person in and passes the address in `X-Auth-Request-Email`. That is
 oauth2-proxy's header. Authelia, Authentik and Caddy's `forward_auth` can set it too. Programs use API
@@ -356,12 +405,16 @@ at `GET /api/v1/search/status`.
 | `SINGULARR_REQUEST_MAX_SEASONS` | 2 | the number of seasons of a show a viewer may have at a time |
 | `SINGULARR_REQUEST_SEASON_GATE` | on | `off` turns the season limit off |
 
-## Folders
+## Library mounts
+
+A library's folders are chosen on the library (**Settings → Libraries**), under the mount its type declares. Each mount
+shows on the library editor with where it comes from.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_MUSIC_ROOT`, `SINGULARR_MUSIC_SCAN_SECS` | `/media/music`, 21600 | the music folder in the container and its scan interval |
-| `SINGULARR_HOME_MOVIES_ROOT`, `SINGULARR_HOME_MOVIES_SCAN_SECS` | `/media/homemovies`, 21600 | the home video folder and its scan interval |
+| `SINGULARR_MUSIC_ROOT`, `SINGULARR_MUSIC_SCAN_SECS` | `/media/music`, 21600 | the mount of music libraries and their scan interval |
+| `SINGULARR_HOME_MOVIES_ROOT`, `SINGULARR_HOME_MOVIES_SCAN_SECS` | `/media/homemovies`, 21600 | the mount of home video libraries, and the scan interval of home video and other video libraries |
+| `SINGULARR_VIDEOS_ROOT` | `/media/videos` | the mount of other video libraries |
 
 ## Sync intervals
 
@@ -391,7 +444,8 @@ variable whose name ends `_API_KEY`, `_TOKEN` or `_PASS` (every integration secr
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_REQUESTS_DATABASE_URL` | required | the login of the role `singularr_requests`. Singularr creates the role when `SINGULARR_REQUESTS_DB_PASSWORD` is set (above). The compose file builds this address from that password. Without it, run `deploy/requests-role.sql` as a role that may create roles and give the role its password with psql's `\password singularr_requests` |
+| `SINGULARR_REQUESTS_DATABASE_URL` | required | the login of the role `singularr_requests`. Singularr creates the role when `SINGULARR_REQUESTS_DB_PASSWORD` is set (above). The compose file builds this address from that password. Without it, run `deploy/requests-role.sql` as a role that may create roles and give the role its password with psql's `\password singularr_requests`, and run the script again after every upgrade: the portal does not start while its role lacks a grant of the version. Run it as `postgres` to take the advisory locks, temporary tables, large objects and, on a database made before PostgreSQL 15, new tables in `public` from every login of the database but Singularr's. After that only the login that owns Singularr's tables, a login that is a member of that role, or a superuser may run Singularr: another login is told so at the start |
+| `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS` | unset | the addresses of the proxies in front of the portal, comma separated. Behind one of them the sign-in limits count the address it added last to `X-Forwarded-For`. Any other peer counts as itself and its `X-Forwarded-For` is not read. A proxy in front of the portal must be listed: behind a proxy that is not, every visitor counts as one, with one allowance of sign-ins for all (five starts every ten minutes) and 32 connections for all, so one person who starts sign-ins can keep everyone else from signing in. The portal names such a proxy in its log once. Each listed proxy must append the client's address to `X-Forwarded-For` (or set the header to it), and should keep its idle connections to the portal under 150 s, the time the portal waits for a kept-alive connection's next request. `singularrd doctor` in the portal's container shows the list |
 | `SINGULARR_REQUESTS_SESSION_SECRET` | required | at least 32 characters. Signs the Plex sign-in cookie |
 | `SINGULARR_REQUESTS_PUBLIC_URL` | required | the portal's own address. Plex returns the sign-in to it |
 | `SINGULARR_TMDB_TOKEN` | unset | for search and title pages |

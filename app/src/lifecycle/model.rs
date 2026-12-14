@@ -40,6 +40,11 @@ pub struct Download {
     pub completed_at: Option<DateTime<Utc>>,
     pub seeding_seconds: i64,
     pub save_path: Option<String>,
+    /// Where the client says its content is: a torrent's root folder or its one file, a usenet
+    /// job's folder.
+    #[serde(default)]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub content_path: Option<String>,
     /// The arr whose queue or grab history has this hash. Absent: no arr claims it.
     pub owner: Option<String>,
     /// `queue` or `history`: where the claim was found.

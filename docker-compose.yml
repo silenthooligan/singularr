@@ -5,8 +5,10 @@
 # Optional VPN for acquisition traffic: compose.acquisition-vpn.yml (docs/acquisition-vpn.md).
 # For connectors in singularr.toml, the optional compose.instance.yml mounts the file read-only.
 # See docs/configuration.md for the environment and recreate command.
-# The workspace listens on SINGULARR_PORT. Put your sign-in proxy in front of it: Singularr trusts the
-# signed-in address only from that proxy (README, "Sign-in").
+# The workspace is published on 127.0.0.1:SINGULARR_PORT, so only this host reaches it. Put your
+# sign-in proxy in front of it: Singularr takes the signed-in address only from that proxy, and only
+# with the edge token (README, "Sign-in"). For a proxy on another host, set SINGULARR_BIND to the
+# address the proxy reaches this host on.
 #
 # Singularr Requests, the viewer portal, is optional:
 #   docker compose --profile requests up -d
@@ -45,7 +47,7 @@ services:
       SINGULARR_SEARCH_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
       SINGULARR_SEARCH_PREFIX: singularr_
     ports:
-      - "${SINGULARR_PORT:-7300}:3000"
+      - "${SINGULARR_BIND:-127.0.0.1}:${SINGULARR_PORT:-7300}:3000"
     volumes:
       # Keep this volume with the database backup. The owner service stores its local
       # connection encryption key and downloaded location database here (uid 10001).
@@ -70,6 +72,7 @@ services:
       SINGULARR_REQUESTS_DATABASE_URL: postgres://${SINGULARR_REQUESTS_DB_ROLE:-singularr_requests}:${SINGULARR_REQUESTS_DB_PASSWORD:-}@db:5432/singularr
       SINGULARR_REQUESTS_SESSION_SECRET: ${SINGULARR_REQUESTS_SESSION_SECRET:-}
       SINGULARR_REQUESTS_PUBLIC_URL: ${SINGULARR_REQUESTS_PUBLIC_URL:-}
+      SINGULARR_REQUESTS_TRUSTED_PROXY_IPS: ${SINGULARR_REQUESTS_TRUSTED_PROXY_IPS:-}
       SINGULARR_TMDB_TOKEN: ${SINGULARR_TMDB_TOKEN:-}
       SINGULARR_WATCH_REGION: ${SINGULARR_WATCH_REGION:-US}
       TZ: ${TZ:-UTC}
@@ -77,14 +80,18 @@ services:
       - "${SINGULARR_REQUESTS_PORT:-7302}:3000"
 
   # The search index: built from Singularr's own tables. A lost volume is rebuilt at the next
-  # index pass. No usage data leaves it (MEILI_NO_ANALYTICS).
+  # index pass. No usage data leaves it (MEILI_NO_ANALYTICS). A newer Meilisearch refuses the data
+  # of an older one unless it upgrades it, so it upgrades the volume in place when the image
+  # changes (MEILI_UPGRADE_DB); a version it cannot upgrade leaves search on Singularr's built-in
+  # index until the volume is removed and refilled.
   meilisearch:
-    image: getmeili/meilisearch:v1.58.0@sha256:cee0d2e31191594ff8e1651eb144aabd95b389a0bc3532327ecfb9ed91dffe7e
+    image: getmeili/meilisearch:v1.60.1@sha256:886ac790377daf1aa13a837c59591bd763c3d4917c22e098fa86d684dfdba9e3
     restart: unless-stopped
     environment:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
       MEILI_ENV: production
       MEILI_NO_ANALYTICS: "true"
+      MEILI_UPGRADE_DB: "true"
     volumes:
       - search:/meili_data
     security_opt:

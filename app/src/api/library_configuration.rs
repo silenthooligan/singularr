@@ -90,6 +90,14 @@ pub(super) fn options(state: &AppState, media_kind: &str) -> LibraryManagementOp
     }
 }
 
+/// A catalog library's options: no manager and no profile apply.
+pub(super) fn catalog_options() -> LibraryManagementOptions {
+    LibraryManagementOptions {
+        managers: Vec::new(),
+        native_profiles: Vec::new(),
+    }
+}
+
 fn model(state: &AppState, s: &Section) -> Configuration {
     Configuration {
         configuration_id: s.configuration_id.clone(),

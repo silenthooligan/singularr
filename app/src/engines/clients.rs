@@ -3,14 +3,16 @@
 //!
 //! | Type | Protocol | Calls | Sign-in |
 //! |---|---|---|---|
-//! | qBittorrent | torrent | `GET /api/v2/torrents/info` | `POST /api/v2/auth/login`, a cookie |
+//! | qBittorrent | torrent | `GET /api/v2/torrents/info`, `/api/v2/torrents/categories`; the act `POST /api/v2/torrents/add`, `/api/v2/torrents/deleteTags` | `POST /api/v2/auth/login`, a cookie |
 //! | Transmission | torrent | `POST /transmission/rpc` with `torrent-get` | basic, and the `X-Transmission-Session-Id` handshake |
 //! | Deluge | torrent | `POST /json` with `web.update_ui` | `auth.login` on the same path, a cookie |
-//! | SABnzbd | usenet | `GET /api` with `mode` `queue` or `history` | the API key in the query |
+//! | SABnzbd | usenet | `GET /api` with `mode` `queue`, `history` or `get_cats`; the act `mode=addurl` | the API key in the query |
 //! | NZBGet | usenet | `POST /jsonrpc` with `listgroups`, `history`, `status` | basic |
 //!
-//! Every call reads. No adapter declares an act. Every download client is read-only whatever
-//! its access says ([`super::access`]).
+//! qBittorrent and SABnzbd declare one act, `grab`: adding a release the client fetches by its
+//! link, passed only while that action's access is `act` ([`super::access`]). Every other call
+//! reads. Transmission, Deluge and NZBGet declare no act: they are read-only whatever their
+//! access says.
 //!
 //! A usenet client's history is read over a window: the jobs that finished in the last
 //! [`HISTORY_DAYS`] days, at most a limit of them ([`history_window`]). The listing carries the
@@ -45,7 +47,8 @@ pub fn calls(kind: ClientKind) -> Calls {
     }
 }
 
-/// The actions the adapter of a type declares. None for every download client.
+/// The actions the adapter of a type declares: `grab` for qBittorrent and SABnzbd, none for the
+/// others.
 pub fn actions(kind: ClientKind) -> &'static [Action] {
     match kind {
         ClientKind::Qbittorrent => super::qbit::ACTIONS,
@@ -139,17 +142,39 @@ mod tests {
         assert_eq!(text(Some(&serde_json::json!("  "))), None);
     }
 
-    /// A name that is an address keeps no key: no query, no fragment, no user and password.
+    /// A name that is an address keeps no key: of each address its scheme and host alone, of a
+    /// magnet link `magnet:` alone. The Newznab forms that carry the key in the path keep it no
+    /// more than a query does.
     #[test]
     fn a_name_that_is_an_address_keeps_no_key() {
         for (name, kept) in [
             (
                 "Trying to fetch NZB from https://indexer.example/api?t=get&id=7&apikey=K3Y",
-                "Trying to fetch NZB from https://indexer.example/api",
+                "Trying to fetch NZB from https://indexer.example",
             ),
             (
                 "https://user:K3Y@indexer.example/getnzb/7.nzb#x",
-                "https://indexer.example/getnzb/7.nzb",
+                "https://indexer.example",
+            ),
+            (
+                "https://indexer.example/getnzb/abc123.nzb&i=42&r=K3Y",
+                "https://indexer.example",
+            ),
+            (
+                "https://indexer.example:8443/api/v1/K3Y/getnzb/7.nzb",
+                "https://indexer.example",
+            ),
+            (
+                "http://[2001:db8::7]:5076/fetch/7/K3Y",
+                "http://[2001:db8::7]",
+            ),
+            (
+                "see http://a.example/x and https://user:K3Y@b.example.com/y",
+                "see http://a.example and https://b.example.com",
+            ),
+            (
+                "(http://a.example/x,https://user:K3Y@b.example.com/y)",
+                "(http://a.example",
             ),
             (
                 "magnet:?xt=urn:btih:ABC&tr=https://t.example/announce?passkey=K3Y",
@@ -180,6 +205,7 @@ mod tests {
             added_at: None,
             completed_at: at,
             save_path: None,
+            content_path: None,
             speed: None,
             upload_speed: None,
             eta: None,
@@ -225,9 +251,11 @@ mod tests {
         assert_eq!(edge, start);
     }
 
-    /// Each type's adapter is made only once it can be asked. Every adapter is read-only.
+    /// Each type's adapter is made only once it can be asked. qBittorrent and SABnzbd add a
+    /// release, each in one declared action (qBittorrent's in two calls: the add and the
+    /// deletion of its mark). The others are read-only.
     #[test]
-    fn an_adapter_is_made_per_configured_client_and_none_can_act() {
+    fn an_adapter_is_made_per_configured_client_and_two_can_add() {
         let out = Outbound::with_transport(
             Allowlist::default(),
             crate::core::outbound::recorded::Recorded::new(),
@@ -256,8 +284,18 @@ mod tests {
                 "{}",
                 kind.as_str()
             );
-            assert!(actions(kind).is_empty(), "{}", kind.as_str());
-            assert!(calls(kind).acts.is_empty(), "{}", kind.as_str());
+            let adds = matches!(kind, ClientKind::Qbittorrent | ClientKind::Sabnzbd);
+            assert_eq!(made.adds(), adds, "{}", kind.as_str());
+            let declared: Vec<&str> = actions(kind).iter().map(|a| a.id).collect();
+            let mut acts: Vec<&str> = calls(kind).acts.iter().map(|a| a.action).collect();
+            acts.dedup();
+            let expected: &[&str] = if adds { &["grab"] } else { &[] };
+            assert_eq!(
+                (declared.as_slice(), acts.as_slice()),
+                (expected, expected),
+                "{}",
+                kind.as_str()
+            );
         }
     }
 }

@@ -57,7 +57,7 @@ pub struct AlbumSummary {
     #[serde(default)]
     pub format: Option<String>,
     pub has_cover: bool,
-    /// The cover image, relative to the music folder.
+    /// The cover image, relative to the album's library folder.
     pub cover_path: Option<String>,
     /// `/api/v1/music/albums/{id}/cover` when there is a cover.
     #[cfg_attr(feature = "ssr", sqlx(skip))]

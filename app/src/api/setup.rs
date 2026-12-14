@@ -1,4 +1,7 @@
-//! The owner's installation-wide first-run state.
+//! The owner's installation-wide first-run state. The Native path walks `path`, `server`,
+//! `downloads`, `indexers`, `libraries`, `people` and `review`; the Connected path has
+//! `integrations` (its managers) in place of `downloads` and `indexers`. The server keeps the
+//! step the client names: the order is the client's.
 use super::routes::ApiJson;
 use super::state::AppState;
 use crate::core::auth::Caller;
@@ -26,6 +29,11 @@ const MANAGEMENT_PATH: &str = "general.managementPath";
 enum SetupStep {
     Path,
     Server,
+    /// The Native path's download client.
+    Downloads,
+    /// The Native path's indexers.
+    Indexers,
+    /// The Connected path's managers and the services beside them.
     Integrations,
     Libraries,
     People,

@@ -99,6 +99,8 @@ mod tests {
                         | IntegrationType::Tdarr
                         | IntegrationType::Radarr
                         | IntegrationType::Sonarr
+                        | IntegrationType::Qbittorrent
+                        | IntegrationType::Sabnzbd
                 ),
                 "{}",
                 kind.as_str()
@@ -115,6 +117,10 @@ mod tests {
             ids(IntegrationType::Sonarr),
             ["search", "grab", "import", "remove", "import-file"]
         );
+        // The two download clients that add a release.
+        for kind in [IntegrationType::Qbittorrent, IntegrationType::Sabnzbd] {
+            assert_eq!(ids(kind), ["grab"]);
+        }
         assert_eq!(
             actions_of(IntegrationType::Hush),
             &[Action {

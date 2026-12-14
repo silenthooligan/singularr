@@ -16,7 +16,7 @@ Read the screen with a single item, with several similar items, and with informa
 4. **Buttons are verbs**: Save, Test, Retry, Add channel, Clear filters, Send. A destructive button names what it destroys: Delete file.
 5. **Errors are short and offer the way on**: Couldn't load Activity, with Retry. No route path, status code or internal name in the visible line. The technical detail may sit in a tooltip or a disclosure.
 6. **Help text only where a control needs it**: one line, twelve words at most, about the setting. Not about how the product works, what it used to do, or what it will do later.
-7. **Status is one or two words** from a fixed set: Available, Missing, Partial, Downloading, Importing, Processing, Queued, Working, Waiting, Stuck, Failed, Refused, Unconfirmed, Sent, Grabbed, Imported, Completed, Canceled, Requested, Approved, Declined, Healthy, Degraded, Offline.
+7. **Status is one or two words** from a fixed set: Available, Missing, Partial, Downloading, Importing, Processing, Queued, Working, Waiting, Stuck, Failed, Refused, Unconfirmed, Sent, Grabbed, Imported, Completed, Canceled, Requested, Approved, Declined, Healthy, Degraded, Offline; for a role of the product stack also Built in, Not configured, Read-only, Paused and Off. A count is no status: it goes in the line beside it.
 8. **Tooltips name the control** in six words or fewer: Row height, Columns, API request.
 9. **Confirmations**: the title is the action as a question (Remove this request?), one line of consequence at most, buttons Cancel and the verb.
 10. **A control that cannot act** is disabled and its tooltip says what it needs in a few words: Needs write access to Radarr. It does not open a toast that explains.
@@ -53,6 +53,15 @@ Read the screen with a single item, with several similar items, and with informa
 | Not released | Not out yet |
 | Recording | Tape |
 | Retention | Cleanup rules, lifecycle |
+| Replaced original | Recovery copy, backup (the original a placement displaced, kept by the placement worker) |
+| Kept output | Leftover, orphan output (the output a failed, refused or canceled run keeps) |
+| Built in | Native catalog, Managed by Singularr (a role Singularr fills itself) |
+| Not configured | Not connected (a role or an integration with nothing set) |
+| Optional integrations | Recommended, suggested (the integrations a role Singularr fills can take) |
+| Off | Disabled, inactive, Not connected (an optional role with nothing in it, or an integration not configured in a role that does not require it) |
+| Connected stack | Connected path (the management path where managers keep the catalog, search and import) |
+| Singularr Native | Native alone, Native path (the management path where Singularr keeps the catalog, search and grabs) |
+| In Plex | Not managed, Unmanaged (a title Plex lists and no manager links) |
 
 ## Before and after
 

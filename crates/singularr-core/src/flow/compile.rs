@@ -1,5 +1,5 @@
 //! The compiler: a flow version into one Tdarr flow and one Tdarr library per queue root it
-//! serves (`docs/processing-controller.md`, section 6). A pure function: the flow and its
+//! serves (`.agent/topics/processing-controller.md`, section 6). A pure function: the flow and its
 //! version, the toolkit's launcher, the installation's library template and its queue roots
 //! in; JSON documents out, as Tdarr's record store holds them.
 //!

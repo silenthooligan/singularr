@@ -16,25 +16,44 @@
 //!   attempts, 30 s and then 2 min apart; after the third it is failed, and the channel shows
 //!   it. An attempt a stop cut short counts, and the delivery waits again.
 //! - **Tests.** A test message goes out at once, one attempt, and the answer comes back in the
-//!   destination's own words.
+//!   destination's own words to the owner; a key reads the outcome and its time, of a test and
+//!   of any delivery. Every test that is sent leaves a journal event
+//!   (`notification_channel_tested`): the caller, the type, the destination's host, the number
+//!   of recipients and the outcome, even when its caller hung up. A caller sends
+//!   [`TESTS_PER_MINUTE`] tests a minute; a key's test names [`KEY_TEST_RECIPIENTS`] recipients
+//!   at most.
+//! - **Destinations.** A stored secret goes only to the destination it was saved for
+//!   ([`model::same_destination_as`]; for a key, who sends the message and who it is for are
+//!   part of it). Every address a message goes to is judged as it resolves ([`super::address`]),
+//!   by who set the destination, and the message goes to the addresses judged. Who set it
+//!   changes only with it: a key that moves it or gives a secret of its own, the owner who names
+//!   it. A change is judged only when it moves the destination, changes who set it or turns the
+//!   channel on. Each channel is sent under its own target and label: its waits are its own, and
+//!   the channels of a round are sent side by side. A destination that asks to wait
+//!   (`Retry-After`) has its deliveries wait until then, and the round goes on without it. A
+//!   round starts no delivery after [`ROUND_BUDGET`], counted once the integrations' names are
+//!   looked up; what is left waits for the next round.
 
+use super::address::{self, Known, Network, Refusal, Scope};
 use super::message::{self, Message};
 use super::model::{self, ChannelType, Checked, Errors, Notice};
 use super::store::{self, ChannelRow, ChannelWrite, DeliveryRow, Ended, NewDelivery};
 use crate::core::journal::{Journal, event};
 use crate::core::model::Event;
-use crate::core::outbound::{Body, OutRequest, Outbound, Target};
+use crate::core::outbound::{Body, OutRequest, Outbound, OutboundError, Target};
 use crate::core::runtime::{self, Cx, Done, Failed, Handler};
 use crate::core::smtp::{MailError, Mailer, Security, Server};
 use crate::core::store as core_store;
 use crate::core::units;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::task::JoinHandle;
@@ -47,6 +66,16 @@ pub const RETRY_AFTER: [i64; 2] = [30, 120];
 const PAGE: i64 = 200;
 /// Deliveries one round sends at most.
 const ROUND: i64 = 50;
+/// How long a round starts deliveries: a destination that answers just inside its time limit
+/// holds no other channel's next round for longer.
+pub const ROUND_BUDGET: Duration = Duration::from_secs(15);
+/// Tests one caller sends a minute.
+pub const TESTS_PER_MINUTE: usize = 6;
+/// Recipients a key's test of an email names at most.
+pub const KEY_TEST_RECIPIENTS: usize = 5;
+/// What the owner reads of a private address a key set: both ways out.
+pub const KEY_SET: &str =
+    "Private address set by an API key. Allow private addresses, or leave the channel off";
 /// The key of the dispatcher in the job runtime.
 pub const JOB: &str = "singularr:notify-dispatch";
 /// The longest the dispatcher waits without a commit.
@@ -54,9 +83,69 @@ pub const IDLE: Duration = Duration::from_secs(60);
 /// How long a burst of commits is let settle before a round.
 const SETTLE: Duration = Duration::from_secs(2);
 
+/// The proxy variable the environment sets, if any (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, in
+/// either case). Other calls may go through it; a notification does not, since a proxy resolves
+/// the name itself and the address judged would not be the one reached.
+pub fn proxy_variable() -> Option<String> {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .find(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+    .map(str::to_string)
+}
+
+/// The home's own networks as `SINGULARR_HOME_NETWORKS` lists them: networks such as
+/// `2001:db8:5:6::/64`, by commas or spaces.
+pub fn home_networks(text: &str) -> Result<Vec<Network>, String> {
+    text.split([',', ' ', '\n', '\t'])
+        .filter(|part| !part.trim().is_empty())
+        .map(Network::parse)
+        .collect()
+}
+
 /// The key a channel's address is listed under in the way out.
 fn target_key(id: i64) -> String {
     format!("channel:{id}")
+}
+
+/// The label a channel is sent under: one of its own, so a `Retry-After` of this channel
+/// defers this channel only.
+fn target_label(kind: ChannelType, id: i64) -> String {
+    format!("notify:{}:{id}", kind.as_str())
+}
+
+/// A test's address, listed for its one message under a key of its own with waits of its own
+/// (counted with its kind, `notify:<type>:test`), and taken off with its waits when it is
+/// dropped, however the test ends.
+struct Listed {
+    out: Outbound,
+    key: String,
+    waits: String,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.out.targets().remove(&self.key);
+        self.out.forget(&self.waits);
+    }
+}
+
+/// A test's end, awaited by its caller and run to its end without one: a caller who hangs up
+/// leaves the record of what was sent.
+async fn to_the_end<T: Send + 'static>(
+    task: JoinHandle<Result<T, ChangeError>>,
+) -> Result<T, ChangeError> {
+    match task.await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(ChangeError::Db(sqlx::Error::PoolClosed)),
+    }
 }
 
 fn on() -> bool {
@@ -135,6 +224,8 @@ pub enum ChangeError {
     /// What was given makes no channel: why, by key (`name`, `settings.url`).
     Invalid(Errors),
     NotFound,
+    /// The caller sent as many tests as a minute allows: the wait until the next one may go.
+    Busy(Duration),
     Db(sqlx::Error),
 }
 
@@ -160,6 +251,8 @@ struct Attempt {
     status: Option<i32>,
     detail: String,
     ms: i64,
+    /// Nothing was sent: the destination's address is refused.
+    refused: bool,
 }
 
 impl Attempt {
@@ -169,6 +262,15 @@ impl Attempt {
             status: None,
             detail: why.to_string(),
             ms: 0,
+            refused: false,
+        }
+    }
+
+    /// Refused before anything went: the owner reads a private address a key set as such.
+    fn refused(why: &Unjudged) -> Attempt {
+        Attempt {
+            refused: matches!(why, Unjudged::Refused(_)),
+            ..Attempt::failed(why.owner_words())
         }
     }
 }
@@ -189,7 +291,71 @@ fn mail_server(checked: &Checked) -> Option<Server> {
         security: Security::parse(checked.text("security").unwrap_or("starttls"))?,
         user: checked.text("user").map(str::to_string),
         password: checked.text("password").map(str::to_string),
+        addrs: Vec::new(),
     })
+}
+
+/// An IP literal's address (`[::1]` too), else `None` for a name.
+fn host_ip(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()
+}
+
+/// The host and port an address names.
+fn host_port(url: &str) -> Option<(String, u16)> {
+    let url = Url::parse(url).ok()?;
+    Some((url.host_str()?.to_string(), url.port_or_known_default()?))
+}
+
+/// The host and port a channel of `kind` sends to: its address's, or its mail server's.
+fn endpoint(kind: ChannelType, checked: &Checked) -> Option<(String, u16)> {
+    match kind {
+        ChannelType::Email => Some((
+            checked.text("host")?.to_string(),
+            u16::try_from(checked.int("port")?).ok()?,
+        )),
+        _ => host_port(&model::target(kind, checked)?),
+    }
+}
+
+/// Why a destination's addresses were not had.
+enum Unjudged {
+    /// An address it resolves to is refused.
+    Refused(Refusal),
+    /// Its name resolves to no address, in the resolver's words.
+    NotFound(String),
+}
+
+impl Unjudged {
+    fn words(&self) -> &str {
+        match self {
+            Unjudged::Refused(why) => why.words(),
+            Unjudged::NotFound(words) => words,
+        }
+    }
+
+    /// The words the owner reads: a private address is refused only where a key set it.
+    fn owner_words(&self) -> &str {
+        match self {
+            Unjudged::Refused(Refusal::Private) => KEY_SET,
+            other => other.words(),
+        }
+    }
+}
+
+/// What a caller reads of a test: the owner the destination's words, a key the outcome and its
+/// time.
+fn outcome_for(by: &str, attempt: Attempt, delivery: Option<i64>) -> TestOutcome {
+    let words = Scope::of(by) == Scope::Owner;
+    TestOutcome {
+        ok: attempt.ok,
+        status: attempt.status.filter(|_| words),
+        detail: if words { attempt.detail } else { String::new() },
+        ms: attempt.ms,
+        delivery,
+    }
 }
 
 /// The field that holds the address of an HTTP channel, for an error about it.
@@ -197,6 +363,7 @@ fn address_field(kind: ChannelType) -> &'static str {
     match kind {
         ChannelType::Ntfy | ChannelType::Gotify => "settings.server",
         ChannelType::Telegram | ChannelType::Pushover => "settings.token",
+        ChannelType::Email => "settings.host",
         _ => "settings.url",
     }
 }
@@ -252,6 +419,15 @@ fn changed_keys(
     }
 }
 
+/// Whether a change or a test that leaves the destination where it is makes it its caller's:
+/// the owner's that names it, a key's that gives a secret of its own.
+fn takes(scope: Scope, kind: ChannelType, sent: Option<&Map<String, Value>>) -> bool {
+    match scope {
+        Scope::Owner => model::names_destination(kind, sent),
+        Scope::Key => model::gives_secret(kind, sent),
+    }
+}
+
 /// The value of a check, or its error under `key`.
 fn keep<T>(errors: &mut Errors, key: &str, checked: Result<T, String>) -> Option<T> {
     match checked {
@@ -272,8 +448,9 @@ struct Valid {
     kinds: Vec<String>,
 }
 
-/// What a channel is checked with.
+/// What a channel is checked with, and who asks.
 struct Asked<'a> {
+    scope: Scope,
     kind: &'a str,
     name: &'a str,
     settings: Option<&'a Map<String, Value>>,
@@ -281,6 +458,9 @@ struct Asked<'a> {
     events: &'a [String],
     kinds: &'a [String],
 }
+
+/// Each caller's tests of the last minute, by the caller's actor. Every clone shares them.
+type TestsSent = Arc<Mutex<HashMap<String, VecDeque<Instant>>>>;
 
 /// Channels, their dispatch and their messages. Every clone shares the way out, and with it
 /// the channels' addresses.
@@ -290,6 +470,15 @@ pub struct Notifier {
     journal: Journal,
     out: Outbound,
     mail: Arc<dyn Mailer>,
+    /// Where the workspace listens: no channel sends there.
+    listen: SocketAddr,
+    /// The home's own networks beyond the private ranges (`SINGULARR_HOME_NETWORKS`).
+    home: Vec<Network>,
+    /// How many tests a minute a caller may send, and each caller's of the last minute; none: no
+    /// limit.
+    tests: Option<(usize, TestsSent)>,
+    /// The proxy variable set in the environment: notifications do not go through it.
+    proxy: Option<String>,
 }
 
 impl Notifier {
@@ -299,7 +488,192 @@ impl Notifier {
             journal,
             out,
             mail,
+            listen: SocketAddr::from(([0, 0, 0, 0], 3000)),
+            home: Vec::new(),
+            tests: None,
+            proxy: None,
         }
+    }
+
+    /// The workspace's listening address (`SINGULARR_LISTEN`); `0.0.0.0:3000` until it is set.
+    pub fn listening(mut self, addr: SocketAddr) -> Notifier {
+        self.listen = addr;
+        self
+    }
+
+    /// The tests one caller may send a minute ([`TESTS_PER_MINUTE`] in the server).
+    pub fn test_limit(mut self, per_minute: usize) -> Notifier {
+        self.tests = Some((per_minute, Arc::default()));
+        self
+    }
+
+    /// The home's own networks, counted as the installation's own (`SINGULARR_HOME_NETWORKS`).
+    pub fn home_networks(mut self, networks: Vec<Network>) -> Notifier {
+        self.home = networks;
+        self
+    }
+
+    /// The proxy variable the environment sets (`HTTP_PROXY`): a delivery that cannot connect
+    /// says that notifications do not go through it.
+    pub fn proxy_set(mut self, variable: Option<String>) -> Notifier {
+        self.proxy = variable;
+        self
+    }
+
+    /// Count a test of `by`'s, or say how long until the next may go.
+    fn admit_test(&self, by: &str) -> Result<(), ChangeError> {
+        let Some((per_minute, sent)) = &self.tests else {
+            return Ok(());
+        };
+        let minute = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.retain(|_, times| {
+            times.retain(|at| now.duration_since(*at) < minute);
+            !times.is_empty()
+        });
+        let times = sent.entry(by.to_string()).or_default();
+        if times.len() >= *per_minute {
+            let first = times.front().copied().unwrap_or(now);
+            return Err(ChangeError::Busy(
+                minute.saturating_sub(now.duration_since(first)),
+            ));
+        }
+        times.push_back(now);
+        Ok(())
+    }
+
+    /// What the judgment of an address knows: where the workspace listens, and its
+    /// integrations, each name resolved now (an address of a metadata provider or of
+    /// Singularr's own outside services is none of them).
+    async fn known(&self) -> Known {
+        let mut known = Known {
+            listen: Some(self.listen),
+            home: self.home.clone(),
+            ..Known::default()
+        };
+        let hosts: Vec<(String, u16)> = self
+            .out
+            .allowlist()
+            .hosts()
+            .filter(|(_, rule)| {
+                !rule.label.contains(':')
+                    && !matches!(rule.label.as_str(), "tmdb" | "tvdb" | "tvmaze")
+            })
+            .filter_map(|(key, _)| host_port(key))
+            .collect();
+        for (host, port) in hosts {
+            match host_ip(&host) {
+                Some(ip) => known.integrations.push(SocketAddr::new(ip, port)),
+                None => {
+                    known.integration_names.push((address::bare(&host), port));
+                    if let Ok(found) = self.out.resolve(&host, port).await {
+                        known
+                            .integrations
+                            .extend(found.into_iter().filter(|a| !address::public(a.ip())));
+                    }
+                }
+            }
+        }
+        known
+    }
+
+    /// The addresses a destination goes to: its host's, each one judged as `scope` may set it.
+    async fn addresses(
+        &self,
+        host: &str,
+        port: u16,
+        scope: Scope,
+        known: &Known,
+    ) -> Result<Vec<SocketAddr>, Unjudged> {
+        let addrs = match host_ip(host) {
+            Some(ip) => vec![SocketAddr::new(ip, port)],
+            None => self
+                .out
+                .resolve(host, port)
+                .await
+                .map_err(Unjudged::NotFound)?,
+        };
+        address::judge(host, &addrs, scope, known).map_err(Unjudged::Refused)?;
+        Ok(addrs)
+    }
+
+    /// What a send that failed says; when it could not connect and the environment sets a
+    /// proxy, that notifications do not go through it.
+    fn failure_words(&self, e: &OutboundError) -> String {
+        let words = e.to_string();
+        match &self.proxy {
+            Some(variable) if matches!(e, OutboundError::Transport { .. }) && !e.timed_out() => {
+                format!("{words}. Notifications do not go through the proxy ({variable})")
+            }
+            _ => words,
+        }
+    }
+
+    /// Judge where a channel sends as `scope` may set it: a refused address is its field's
+    /// error, in the words of `by`'s. A name that does not resolve now is judged when a message
+    /// goes.
+    async fn judge_destination(
+        &self,
+        kind: ChannelType,
+        checked: &Checked,
+        scope: Scope,
+        by: &str,
+    ) -> Result<(), Errors> {
+        let Some((host, port)) = endpoint(kind, checked) else {
+            return Ok(());
+        };
+        let known = self.known().await;
+        match self.addresses(&host, port, scope, &known).await {
+            Err(why @ Unjudged::Refused(_)) => {
+                let words = if Scope::of(by) == Scope::Owner {
+                    why.owner_words()
+                } else {
+                    why.words()
+                };
+                Err(Errors::from([(
+                    address_field(kind).to_string(),
+                    words.to_string(),
+                )]))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The journal's record of a test that was sent: who asked, the type, the destination's
+    /// host (no path, no query, no secret) and the outcome.
+    async fn record_test(
+        &self,
+        channel: Option<i64>,
+        name: &str,
+        kind: ChannelType,
+        checked: &Checked,
+        attempt: &Attempt,
+        by: &str,
+    ) -> Result<(), sqlx::Error> {
+        let host = endpoint(kind, checked)
+            .map(|(host, _)| host)
+            .unwrap_or_default();
+        // How many an email went to, never who.
+        let recipients = (kind == ChannelType::Email).then(|| checked.list("to").len());
+        let mut tx = self.journal.begin(&self.pool).await?;
+        tx.append_one(event(
+            "notification_channel_tested",
+            "notification_channel",
+            channel.map_or_else(|| model::TEST.to_string(), |id| id.to_string()),
+            by,
+            json!({
+                "channel_id": channel,
+                "name": name,
+                "type": kind.as_str(),
+                "host": host,
+                "recipients": recipients,
+                "outcome": if attempt.ok { "sent" } else { "failed" },
+            }),
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Register channel destinations on startup. The dispatcher recovers expired sends.
@@ -317,7 +691,7 @@ impl Notifier {
     fn list(&self, id: i64, kind: ChannelType, checked: &Checked) {
         let key = target_key(id);
         let target = model::target(kind, checked)
-            .and_then(|url| Target::new(&format!("notify:{}", kind.as_str()), &url).ok());
+            .and_then(|url| Target::new(&target_label(kind, id), &url).ok());
         match target {
             Some(t) => self.out.targets().put(&key, t),
             None => self.out.targets().remove(&key),
@@ -335,13 +709,14 @@ impl Notifier {
             errors.insert("type".to_string(), "Not a type of channel".to_string());
             return Err(errors);
         };
-        let checked = match model::check_settings(kind, asked.settings, asked.stored) {
-            Ok(checked) => Some(checked),
-            Err(e) => {
-                errors.extend(e);
-                None
-            }
-        };
+        let checked =
+            match model::check_settings_as(kind, asked.settings, asked.stored, asked.scope) {
+                Ok(checked) => Some(checked),
+                Err(e) => {
+                    errors.extend(e);
+                    None
+                }
+            };
         if let Some(url) = checked.as_ref().and_then(|c| model::target(kind, c))
             && self.out.listed(&url).is_some()
         {
@@ -395,6 +770,7 @@ impl Notifier {
     pub async fn create(&self, input: &ChannelInput, by: &str) -> Result<ChannelRow, ChangeError> {
         let v = self
             .check(Asked {
+                scope: Scope::of(by),
                 kind: &input.kind,
                 name: &input.name,
                 settings: Some(&input.settings),
@@ -402,6 +778,9 @@ impl Notifier {
                 events: &input.events,
                 kinds: &input.kinds,
             })
+            .map_err(ChangeError::Invalid)?;
+        self.judge_destination(v.kind, &v.checked, Scope::of(by), by)
+            .await
             .map_err(ChangeError::Invalid)?;
         let mut tx = self.journal.begin(&self.pool).await?;
         let row = store::insert_channel(
@@ -415,6 +794,7 @@ impl Notifier {
                 events: &v.events,
                 kinds: &v.kinds,
                 by,
+                destination_by: by,
             },
         )
         .await?;
@@ -437,7 +817,12 @@ impl Notifier {
     }
 
     /// Change a channel. Disabled, what waits for it is dropped; enabled again, it is told
-    /// about what happens from then on.
+    /// about what happens from then on. A destination that moves (as the changer sees it)
+    /// needs every stored secret again. Who set the destination changes with it alone: a key
+    /// that moves it or gives a secret of its own, the owner who names it. A toggle, a name,
+    /// events and kinds keep it. A change that moves the destination, changes who set it or
+    /// turns the channel on is judged as whoever then set it may set it. Any other is never
+    /// refused for its address: every send is judged anyway, and a refused one fails at once.
     pub async fn change(
         &self,
         id: i64,
@@ -448,8 +833,10 @@ impl Notifier {
             .await?
             .ok_or(ChangeError::NotFound)?;
         let stored = checked_of(&old);
+        let scope = Scope::of(by);
         let v = self
             .check(Asked {
+                scope,
                 kind: &old.kind,
                 name: patch.name.as_deref().unwrap_or(&old.name),
                 settings: patch.settings.as_ref(),
@@ -458,7 +845,21 @@ impl Notifier {
                 kinds: patch.kinds.as_deref().unwrap_or(&old.kinds),
             })
             .map_err(ChangeError::Invalid)?;
+        let moved = !model::same_destination_as(v.kind, &v.checked, &stored, scope);
+        let destination_by = if moved || takes(scope, v.kind, patch.settings.as_ref()) {
+            by
+        } else {
+            old.destination_by.as_str()
+        };
         let enabled = patch.enabled.unwrap_or(old.enabled);
+        // Judged only when the change moves the destination, changes who set it or turns the
+        // channel on: a channel whose name now resolves where its setter may not send is still
+        // turned off, renamed or subscribed, and every send is judged anyway.
+        if moved || destination_by != old.destination_by || (enabled && !old.enabled) {
+            self.judge_destination(v.kind, &v.checked, Scope::of(destination_by), by)
+                .await
+                .map_err(ChangeError::Invalid)?;
+        }
         let mut tx = self.journal.begin(&self.pool).await?;
         let row = store::update_channel(
             tx.conn(),
@@ -472,6 +873,7 @@ impl Notifier {
                 events: &v.events,
                 kinds: &v.kinds,
                 by,
+                destination_by,
             },
         )
         .await?
@@ -520,13 +922,18 @@ impl Notifier {
         Ok(row)
     }
 
-    /// Send one message to one channel now.
+    /// Send one message to one channel now, under the target listed at `target` (with its own
+    /// label), to the addresses its destination is judged at as `scope` may set it.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver(
         &self,
         kind: ChannelType,
         checked: &Checked,
         notice: &Notice,
         delivery: Option<i64>,
+        scope: Scope,
+        known: &Known,
+        target: &str,
     ) -> Attempt {
         let started = Instant::now();
         let mut redact = checked.secret_values();
@@ -536,51 +943,69 @@ impl Notifier {
                 url,
                 mut headers,
                 body,
-            }) => {
-                let body = body.to_string();
-                if kind == ChannelType::Webhook
-                    && let Some(secret) = checked.text("signingSecret")
-                {
-                    let id = match delivery {
-                        Some(id) => id.to_string(),
-                        None => {
-                            let id = format!("test-{}", uuid::Uuid::new_v4().simple());
-                            headers.push(("Singularr-Delivery".into(), id.clone()));
-                            id
+            }) => match host_port(&url) {
+                None => Attempt::failed("Not an http or https address"),
+                Some((host, port)) => match self.addresses(&host, port, scope, known).await {
+                    Err(why) => Attempt::refused(&why),
+                    Ok(addrs) => {
+                        let body = body.to_string();
+                        if kind == ChannelType::Webhook
+                            && let Some(secret) = checked.text("signingSecret")
+                        {
+                            let id = match delivery {
+                                Some(id) => id.to_string(),
+                                None => {
+                                    let id = format!("test-{}", uuid::Uuid::new_v4().simple());
+                                    headers.push(("Singularr-Delivery".into(), id.clone()));
+                                    id
+                                }
+                            };
+                            let at = Utc::now().timestamp();
+                            let signature =
+                                message::webhook_signature(secret, &id, at, body.as_bytes());
+                            // A destination may echo its received headers in an error body.
+                            redact.push(signature.trim_start_matches("v1=").to_string());
+                            headers.push(("Singularr-Timestamp".into(), at.to_string()));
+                            headers.push(("Singularr-Signature".into(), signature));
                         }
-                    };
-                    let at = Utc::now().timestamp();
-                    let signature = message::webhook_signature(secret, &id, at, body.as_bytes());
-                    // A destination may echo its received headers in an error body.
-                    redact.push(signature.trim_start_matches("v1=").to_string());
-                    headers.push(("Singularr-Timestamp".into(), at.to_string()));
-                    headers.push(("Singularr-Signature".into(), signature));
-                }
-                let mut req = OutRequest::post(url, Body::Json(body));
-                for (name, value) in headers {
-                    req = req.header(&name, value);
-                }
-                match self.out.send(req).await {
-                    Ok(res) => Attempt {
-                        ok: res.ok(),
-                        status: Some(i32::from(res.status)),
-                        detail: message::redacted_answer_words(&res.body, &redact),
-                        ms: 0,
-                    },
-                    Err(e) => Attempt::failed(&e.to_string()),
-                }
-            }
+                        let mut req = OutRequest::post(url, Body::Json(body));
+                        for (name, value) in headers {
+                            req = req.header(&name, value);
+                        }
+                        match self.out.send_pinned(req, &addrs, target).await {
+                            Ok(res) => Attempt {
+                                ok: res.ok(),
+                                status: Some(i32::from(res.status)),
+                                detail: message::redacted_answer_words(&res.body, &redact),
+                                ms: 0,
+                                refused: false,
+                            },
+                            Err(e) => Attempt::failed(&self.failure_words(&e)),
+                        }
+                    }
+                },
+            },
             Ok(Message::Mail(mail)) => match mail_server(checked) {
                 None => Attempt::failed("The channel has no mail server"),
-                Some(server) => match self.mail.send(&server, &mail).await {
-                    Ok(words) => Attempt {
-                        ok: true,
-                        status: None,
-                        detail: words,
-                        ms: 0,
-                    },
-                    Err(MailError::Refused(words)) => Attempt::failed(&words),
-                    Err(e) => Attempt::failed(&e.to_string()),
+                Some(mut server) => match self
+                    .addresses(&server.host, server.port, scope, known)
+                    .await
+                {
+                    Err(why) => Attempt::refused(&why),
+                    Ok(addrs) => {
+                        server.addrs = addrs;
+                        match self.mail.send(&server, &mail).await {
+                            Ok(words) => Attempt {
+                                ok: true,
+                                status: None,
+                                detail: words,
+                                ms: 0,
+                                refused: false,
+                            },
+                            Err(MailError::Refused(words)) => Attempt::failed(&words),
+                            Err(e) => Attempt::failed(&e.to_string()),
+                        }
+                    }
                 },
             },
         };
@@ -589,8 +1014,20 @@ impl Notifier {
         attempt
     }
 
-    /// Send a test message to a saved channel now, and record it with its deliveries.
-    pub async fn test_saved(&self, id: i64) -> Result<TestOutcome, ChangeError> {
+    /// Send a test message to a saved channel now, and record it with its deliveries and in the
+    /// journal, to the end whether its caller waits or not. The destination is judged as
+    /// whoever set it may set it; `by` reads the answer as its scope allows.
+    pub async fn test_saved(&self, id: i64, by: &str) -> Result<TestOutcome, ChangeError> {
+        self.admit_test(by)?;
+        let me = self.clone();
+        let by = by.to_string();
+        to_the_end(tokio::spawn(
+            async move { me.send_saved_test(id, &by).await },
+        ))
+        .await
+    }
+
+    async fn send_saved_test(&self, id: i64, by: &str) -> Result<TestOutcome, ChangeError> {
         let row = store::channel(&self.pool, id)
             .await?
             .ok_or(ChangeError::NotFound)?;
@@ -606,7 +1043,19 @@ impl Notifier {
         let json = serde_json::to_value(&notice).unwrap_or(Value::Null);
         let delivery = store::insert_attempt(&self.pool, id, model::TEST, &json, now).await?;
         self.list(id, kind, &checked);
-        let attempt = self.deliver(kind, &checked, &notice, Some(delivery)).await;
+        let known = self.known().await;
+        let scope = Scope::of(&row.destination_by);
+        let attempt = self
+            .deliver(
+                kind,
+                &checked,
+                &notice,
+                Some(delivery),
+                scope,
+                &known,
+                &target_key(id),
+            )
+            .await;
         let recorded = store::finish(
             &self.pool,
             delivery,
@@ -624,28 +1073,48 @@ impl Notifier {
             },
         )
         .await?;
-        if !recorded {
-            return Ok(TestOutcome {
+        self.record_test(Some(id), &row.name, kind, &checked, &attempt, by)
+            .await?;
+        let attempt = if recorded {
+            attempt
+        } else {
+            Attempt {
                 ok: false,
                 status: None,
                 detail: "This test attempt ended before the reply arrived. Check delivery history."
                     .into(),
                 ms: attempt.ms,
-                delivery: Some(delivery),
-            });
-        }
-        Ok(TestOutcome {
-            ok: attempt.ok,
-            status: attempt.status,
-            detail: attempt.detail,
-            ms: attempt.ms,
-            delivery: Some(delivery),
-        })
+                refused: false,
+            }
+        };
+        Ok(outcome_for(by, attempt, Some(delivery)))
     }
 
     /// Send a test message to a channel that is not saved: its address is listed for this
-    /// one message and taken off again.
-    pub async fn test_unsaved(&self, input: &TestInput) -> Result<TestOutcome, ChangeError> {
+    /// one message, with waits of its own, and taken off again. A saved channel named with it
+    /// fills the secrets left empty while its destination stays (as `by` sees it); its
+    /// destination is then judged as whoever set it may set it, unless `by` takes it (the owner
+    /// who names it, a key that gives a secret of its own). A new one is judged as `by` may set
+    /// it. A refused address sends nothing. The test runs to its end whether its caller waits.
+    pub async fn test_unsaved(
+        &self,
+        input: &TestInput,
+        by: &str,
+    ) -> Result<TestOutcome, ChangeError> {
+        let me = self.clone();
+        let input = input.clone();
+        let by = by.to_string();
+        to_the_end(tokio::spawn(async move {
+            me.send_unsaved_test(&input, &by).await
+        }))
+        .await
+    }
+
+    async fn send_unsaved_test(
+        &self,
+        input: &TestInput,
+        by: &str,
+    ) -> Result<TestOutcome, ChangeError> {
         let Some(kind) = ChannelType::parse(&input.kind) else {
             return Err(ChangeError::Invalid(Errors::from([(
                 "type".to_string(),
@@ -660,10 +1129,8 @@ impl Notifier {
             ),
             None => None,
         };
-        let stored = saved
-            .as_ref()
-            .filter(|row| row.kind == kind.as_str())
-            .map(checked_of);
+        let saved = saved.filter(|row| row.kind == kind.as_str());
+        let stored = saved.as_ref().map(checked_of);
         let name = input
             .name
             .as_deref()
@@ -671,9 +1138,11 @@ impl Notifier {
             .filter(|n| !n.is_empty())
             .unwrap_or(kind.label())
             .to_string();
+        let scope = Scope::of(by);
         let no_events: [String; 0] = [];
         let v = self
             .check(Asked {
+                scope,
                 kind: kind.as_str(),
                 name: &name,
                 settings: Some(&input.settings),
@@ -682,22 +1151,56 @@ impl Notifier {
                 kinds: &no_events,
             })
             .map_err(ChangeError::Invalid)?;
+        if scope == Scope::Key
+            && kind == ChannelType::Email
+            && v.checked.list("to").len() > KEY_TEST_RECIPIENTS
+        {
+            return Err(ChangeError::Invalid(Errors::from([(
+                "settings.to".to_string(),
+                format!("At most {KEY_TEST_RECIPIENTS} recipients in a key's test"),
+            )])));
+        }
+        self.admit_test(by)?;
+        let judged_as = match (&saved, &stored) {
+            (Some(row), Some(stored))
+                if model::same_destination_as(kind, &v.checked, stored, scope)
+                    && !takes(scope, kind, Some(&input.settings)) =>
+            {
+                Scope::of(&row.destination_by)
+            }
+            _ => scope,
+        };
+        self.judge_destination(kind, &v.checked, judged_as, by)
+            .await
+            .map_err(ChangeError::Invalid)?;
         let notice = model::test_notice(&v.name, kind, Utc::now());
         let key = format!("test:{}", uuid::Uuid::new_v4().simple());
-        if let Some(t) = model::target(kind, &v.checked)
-            .and_then(|url| Target::new(&format!("notify:{}", kind.as_str()), &url).ok())
-        {
-            self.out.targets().put(&key, t);
-        }
-        let attempt = self.deliver(kind, &v.checked, &notice, None).await;
-        self.out.targets().remove(&key);
-        Ok(TestOutcome {
-            ok: attempt.ok,
-            status: attempt.status,
-            detail: attempt.detail,
-            ms: attempt.ms,
-            delivery: None,
-        })
+        let waits = format!("notify:{}:{key}", kind.as_str());
+        let listed = model::target(kind, &v.checked)
+            .and_then(|url| Target::new(&format!("notify:{}:test", kind.as_str()), &url).ok())
+            .map(|target| {
+                self.out.targets().put(&key, target.waiting_as(&waits));
+                Listed {
+                    out: self.out.clone(),
+                    key: key.clone(),
+                    waits: waits.clone(),
+                }
+            });
+        let known = self.known().await;
+        let attempt = self
+            .deliver(kind, &v.checked, &notice, None, judged_as, &known, &key)
+            .await;
+        drop(listed);
+        self.record_test(
+            saved.as_ref().map(|row| row.id),
+            &v.name,
+            kind,
+            &v.checked,
+            &attempt,
+            by,
+        )
+        .await?;
+        Ok(outcome_for(by, attempt, None))
     }
 
     /// One round of the dispatcher: the journal past the channels' cursors, a page at a time,
@@ -753,8 +1256,23 @@ impl Notifier {
     }
 
     /// Send what is due at `now`, a round's worth at most. A failed attempt waits
-    /// [`RETRY_AFTER`] for the next; the third fails the delivery. Returns the attempts made.
+    /// [`RETRY_AFTER`] for the next; the third fails the delivery, and a refused address fails
+    /// it at once. Each channel's deliveries go in their order, the channels side by side: one
+    /// slow to answer holds no other. A destination that gave no answer is not asked again in
+    /// the round; one that asked to wait is asked again once its `Retry-After` ends. No
+    /// delivery starts after [`ROUND_BUDGET`]. Returns the attempts made.
     pub async fn send_due(&self, now: DateTime<Utc>) -> Result<usize, String> {
+        self.send_due_within(now, ROUND_BUDGET).await
+    }
+
+    /// [`Notifier::send_due`] with a time budget for the round, from when the queues start:
+    /// once it is spent no queue starts another delivery, and what is left waits for the next
+    /// round, with no attempt counted.
+    pub async fn send_due_within(
+        &self,
+        now: DateTime<Utc>,
+        budget: Duration,
+    ) -> Result<usize, String> {
         let due = store::due(&self.pool, now, ROUND)
             .await
             .map_err(|e| e.to_string())?;
@@ -767,8 +1285,62 @@ impl Notifier {
             .into_iter()
             .map(|c| (c.id, c))
             .collect();
+        let known = self.known().await;
+        // The budget starts after the lookups: `known` resolves the integrations' names one
+        // after another, with no limit of its own. Counted from the start, a slow name server
+        // would spend it before any queue starts, and the next round would pay for the lookups
+        // again, so nothing would go while it lasts.
+        let until = Instant::now() + budget;
+        let mut queues: Vec<Vec<DeliveryRow>> = Vec::new();
+        for d in due {
+            match queues
+                .iter_mut()
+                .find(|q| q.first().is_some_and(|f| f.channel_id == d.channel_id))
+            {
+                Some(queue) => queue.push(d),
+                None => queues.push(vec![d]),
+            }
+        }
+        futures::future::join_all(
+            queues
+                .iter()
+                .map(|queue| self.send_queue(queue, &channels, &known, now, until)),
+        )
+        .await
+        .into_iter()
+        .sum()
+    }
+
+    /// One channel's due deliveries, in order, until one gets no answer, the destination asks
+    /// to wait (`Retry-After`: what is left of the channel then waits until it ends, and the
+    /// round does not wait for it), or the round's budget is spent at `until`.
+    async fn send_queue(
+        &self,
+        due: &[DeliveryRow],
+        channels: &HashMap<i64, ChannelRow>,
+        known: &Known,
+        now: DateTime<Utc>,
+        until: Instant,
+    ) -> Result<usize, String> {
         let mut made = 0;
         for d in due {
+            if Instant::now() >= until {
+                break;
+            }
+            let asked = channels
+                .get(&d.channel_id)
+                .and_then(|c| ChannelType::parse(&c.kind))
+                .map_or(Duration::ZERO, |kind| {
+                    self.out.turn_in(&target_label(kind, d.channel_id))
+                });
+            if !asked.is_zero() {
+                let until = chrono::Duration::from_std(asked)
+                    .map_or_else(|_| Utc::now(), |wait| Utc::now() + wait);
+                store::postpone(&self.pool, d.channel_id, until)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                break;
+            }
             let Some(number) = store::claim(&self.pool, d.id, d.attempts, now)
                 .await
                 .map_err(|e| e.to_string())?
@@ -779,11 +1351,25 @@ impl Notifier {
             let channel = channels.get(&d.channel_id);
             let notice: Option<Notice> = serde_json::from_value(d.notice.clone()).ok();
             let kind = channel.and_then(|c| ChannelType::parse(&c.kind));
+            // The destination was asked and gave no answer: the rest waits for the next round.
+            let mut unanswered = false;
             let attempt = match (channel, kind, notice) {
                 (Some(c), _, _) if !c.enabled => Attempt::failed("Disabled"),
                 (Some(c), Some(kind), Some(notice)) => {
-                    self.deliver(kind, &checked_of(c), &notice, Some(d.id))
-                        .await
+                    let scope = Scope::of(&c.destination_by);
+                    let attempt = self
+                        .deliver(
+                            kind,
+                            &checked_of(c),
+                            &notice,
+                            Some(d.id),
+                            scope,
+                            known,
+                            &target_key(d.channel_id),
+                        )
+                        .await;
+                    unanswered = !attempt.ok && attempt.status.is_none() && !attempt.refused;
+                    attempt
                 }
                 (None, _, _) => Attempt::failed("The channel was removed"),
                 (_, None, _) => Attempt::failed("Not a type of channel"),
@@ -798,7 +1384,7 @@ impl Notifier {
                     status: attempt.status,
                     detail: Some(attempt.detail).filter(|d| !d.is_empty()),
                 }
-            } else if number < ATTEMPTS && channel.is_some_and(|c| c.enabled) {
+            } else if number < ATTEMPTS && channel.is_some_and(|c| c.enabled) && !attempt.refused {
                 let index = usize::try_from(number - 1)
                     .unwrap_or(0)
                     .min(RETRY_AFTER.len() - 1);
@@ -821,6 +1407,9 @@ impl Notifier {
             store::finish(&self.pool, d.id, number, &ended)
                 .await
                 .map_err(|e| e.to_string())?;
+            if unanswered {
+                break;
+            }
         }
         Ok(made)
     }

@@ -245,6 +245,28 @@ pub async fn lock_access(
     Ok(())
 }
 
+/// The lock of a change to an integration's grants, taken when no dispatch holds the access
+/// now. `false`: one does, and nothing is taken.
+pub async fn try_lock_access(
+    conn: &mut PgConnection,
+    integration: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('singularr:access:' || $1::text,0))",
+    )
+    .bind(integration)
+    .fetch_one(conn)
+    .await
+}
+
+/// Wait, in a transaction of its own, until no dispatch holds the integration's access: the
+/// dispatches on their way get their answers first.
+pub async fn wait_for_access(pool: &PgPool, integration: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_access(&mut tx, integration, true).await?;
+    tx.rollback().await
+}
+
 pub async fn integration_access(
     conn: &mut PgConnection,
     id: &str,

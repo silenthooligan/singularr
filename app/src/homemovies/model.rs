@@ -51,13 +51,16 @@ pub struct TapeAnnotation {
     pub notes: Option<String>,
 }
 
-/// One tape: one video file in the home movies folder, as the owner sees it. Every field
+/// One recording: one video file in a library's folders, as the owner sees it. Every field
 /// below `size_bytes` is the owner's annotation where there is one, else the reading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct Tape {
     pub id: i64,
-    /// Relative to the home movies folder.
+    /// The library the recording belongs to.
+    #[serde(default)]
+    pub library: String,
+    /// Relative to its library folder.
     pub path: String,
     pub file_name: String,
     pub size_bytes: i64,

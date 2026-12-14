@@ -516,6 +516,8 @@
   .mq-badge--plain { background: var(--raised-2); color: var(--text); font-weight: 600; }
   [data-tone="ok"] { --tone: var(--ok); } [data-tone="warn"] { --tone: var(--warn); } [data-tone="bad"] { --tone: var(--bad); }
   [data-tone="info"] { --tone: var(--info); } [data-tone="proc"] { --tone: var(--proc); } [data-tone="mute"] { --tone: var(--mute); }
+  /* Singularr's own: a role it fills itself (Built in). */
+  [data-tone="self"] { --tone: var(--accent); }
 
   .mq-progress { display: inline-grid; grid-template-columns: minmax(48px, 1fr) auto; gap: 8px; align-items: center; inline-size: 100%; min-inline-size: 96px; }
   .mq-progress-track { block-size: 4px; border-radius: 2px; background: var(--raised-2); overflow: hidden; }
@@ -618,6 +620,7 @@
   .mq-cell-two small { color: var(--text-2); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; }
   .mq-cell-note { color: var(--bad); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; }
   .mq-cell-note[data-tone="warn"] { color: var(--warn); }
+  .mq-cell-note[data-tone="mute"] { color: var(--text-2); }
   .mq-cell-user { display: inline-flex; align-items: center; gap: 8px; }
   .mq-qual { display: inline-flex; align-items: center; gap: 6px; }
   .mq-qual b { font-weight: 550; }
@@ -1033,6 +1036,28 @@
   .mq-native-sources { margin-block: 8px 14px; font-size: var(--fs-sm); }
   .mq-native-sources summary { cursor: pointer; }
   .mq-native-sources ul { padding-inline-start: 20px; }
+  /* The automatic choice above a Native search's releases, and each release's verdict. */
+  .mq-native-decision { margin-block: 8px 14px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); }
+  .mq-native-decision[data-action="take"] { box-shadow: inset 3px 0 var(--ok); }
+  .mq-native-decision[data-action="hold"] { box-shadow: inset 3px 0 var(--warn); }
+  .mq-native-decision[data-action="failed"] { box-shadow: inset 3px 0 var(--bad); }
+  .mq-native-decision .mq-kv { align-items: baseline; }
+  .mq-native-decision [data-retry] { margin-inline-start: 8px; vertical-align: middle; }
+  .mq-native-decision code, .mq-native-current code { white-space: normal; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+  .mq-native-download { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
+  .mq-native-current { display: block; }
+  .mq-native-current + .mq-native-current { margin-block-start: 4px; }
+  .mq-native-current small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-native-reasons { padding-inline-start: 20px; }
+  .mq-release-drawer tr[data-choice="take"] td:first-child { box-shadow: inset 3px 0 var(--ok); }
+  .mq-native-verdict { display: grid; justify-items: start; gap: 2px; }
+  .mq-native-verdict small { color: var(--text-2); font-size: var(--fs-sm); }
+  /* On a phone a row is a card with its own padding: the mark runs along the card's edge. */
+  @media (max-width: 720px) {
+    .mq-release-drawer tr[data-choice="take"] { box-shadow: inset 3px 0 var(--ok); }
+    .mq-release-drawer tr[data-choice="take"] td:first-child { box-shadow: none; }
+    .mq-native-verdict { justify-items: end; }
+  }
   .mq-copy-total, .mq-copy-context { color: var(--text-2); font-size: var(--fs-sm); }
   .mq-copy-table { container-type: inline-size; }
   .mq-copy-table .mq-table { table-layout: fixed; font-size: var(--fs-sm); line-height: 1.3; }
@@ -1290,7 +1315,7 @@
   .mq-trace { inline-size: 100%; font-size: var(--fs-md); }
   .mq-trace td { padding: 6px 0; border-block-start: 1px solid var(--line); vertical-align: top; }
   .mq-trace tr:first-child td { border-block-start: 0; }
-  .mq-trace td:first-child { inline-size: 64px; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  .mq-trace td:first-child { inline-size: 64px; padding-inline-end: 12px; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
   .mq-trace td[data-sign="+"] { color: var(--ok); } .mq-trace td[data-sign="-"] { color: var(--bad); } .mq-trace td[data-sign="0"] { color: var(--text-3); }
   .mq-trace small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
   .mq-trace tfoot td { border-block-start: 1px solid var(--line-2); font-weight: 600; padding-block-start: 8px; }
@@ -1395,6 +1420,7 @@
     .mq-release-drawer tr[data-pinned] td { position: sticky; inset-block-start: 36px; z-index: 8; background: var(--raised); }
     .mq-release-drawer [data-sortbox], .mq-release-name .mq-release-mobile { display: none; }
     .mq-release-drawer .mq-table { min-inline-size: 104rem; }
+    .mq-release-drawer [data-native-offers] .mq-table { min-inline-size: 0; }
     .mq-release-drawer td[data-k="name"] { min-inline-size: 18rem; }
     .mq-release-drawer td[data-k="rejections"] { min-inline-size: 12rem; }
     .mq-release-drawer td[data-k="grab"] { position: sticky; inset-inline-end: 0; background: var(--panel); }

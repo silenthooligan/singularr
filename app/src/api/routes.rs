@@ -315,7 +315,8 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
         .merge_from(super::acts::openapi())
-        .merge_from(super::guides::openapi());
+        .merge_from(super::guides::openapi())
+        .merge_from(super::imports::openapi());
     // Each operation says which grant it needs.
     super::gates::annotate(&mut doc);
     doc
@@ -385,6 +386,7 @@ pub fn router_with_plex_authority(
         .merge(super::acquire::router())
         .merge(super::acts::router())
         .merge(super::guides::router())
+        .merge(super::imports::router())
         .fallback(|| async { AppError::not_found("Unknown route.") });
     let protected = match plex {
         Some((id, authority)) => protected.layer(axum::middleware::from_fn_with_state(
@@ -396,6 +398,11 @@ pub fn router_with_plex_authority(
     let protected = protected
         // What a key needs beyond reading, after the read check identified the caller.
         .layer(axum::middleware::from_fn(super::gates::gate))
+        // A session's writes come from the workspace itself, never from another site's page.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::origin::same_origin_writes,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             auth,
             singularr_platform::api::require_read,

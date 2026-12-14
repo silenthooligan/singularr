@@ -8,13 +8,13 @@ from datetime import datetime, timedelta, timezone
 
 GROUPS = [
     ("server", "Media server", "Libraries, sessions and music"),
-    ("playback", "Playback history", "Import earlier plays, devices and delivery details into Statistics."),
-    ("managers", "Managers", "Manage your movie and show libraries through their existing services."),
-    ("downloads", "Download clients", "Follow transfers in your torrent or Usenet client."),
-    ("indexers", "Indexers", "Keep track of the services that supply your release searches."),
-    ("processing", "Processing", "Track workers and processing flows for imported files."),
-    ("requests", "Request sources", "Bring requests from another service into the workspace."),
-    ("metadata", "Metadata providers", "Look up titles, artwork, ratings and episode order."),
+    ("playback", "Playback history", "Earlier plays, devices and delivery details"),
+    ("managers", "Managers", "Managers that search, grab and import for their own libraries"),
+    ("downloads", "Download clients", "Torrent and Usenet clients"),
+    ("indexers", "Indexers", "Indexer managers and the indexers they keep"),
+    ("processing", "Processing", "Workers that process files after import"),
+    ("requests", "Request sources", "Requests made in another request service"),
+    ("metadata", "Metadata providers", "Titles, artwork, ratings and episode order"),
 ]
 
 MANAGER_ACTIONS = [
@@ -22,6 +22,8 @@ MANAGER_ACTIONS = [
     ("remove", "Remove a download"), ("import-file", "Import a processed file"),
 ]
 MOVIE_ACTIONS = MANAGER_ACTIONS + [("edit", "Change a movie's profile and folder")]
+# The download clients that take a grab: the one write they have.
+GRAB = [("grab", "Add a release")]
 WORKER_ACTIONS = [
     ("limits", "Change worker limits"), ("pause", "Pause and resume nodes"), ("cancel", "Cancel a worker's file"),
     ("requeue", "Requeue a file"), ("scan", "Scan a library"), ("watch", "Switch folder watching"),
@@ -34,10 +36,10 @@ TYPES = [
     ("tautulli", "Tautulli", "playback", "Play history with durations, devices and delivery", 1, True, "http://tautulli:8181", "apiKey", "API key", []),
     ("radarr", "Radarr", "managers", "Movies, files, editions, queue and history", None, True, "http://radarr:7878", "apiKey", "API key", MOVIE_ACTIONS),
     ("sonarr", "Sonarr", "managers", "Shows, episodes, files, queue and history", None, True, "http://sonarr:8989", "apiKey", "API key", MANAGER_ACTIONS),
-    ("qbittorrent", "qBittorrent", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://qbittorrent:8080", "password", "Password", []),
+    ("qbittorrent", "qBittorrent", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://qbittorrent:8080", "password", "Password", GRAB),
     ("transmission", "Transmission", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://transmission:9091", "password", "Password", []),
     ("deluge", "Deluge", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://deluge:8112", "password", "Password", []),
-    ("sabnzbd", "SABnzbd", "downloads", "Usenet downloads, progress and unassigned downloads", None, True, "http://sabnzbd:8080", "apiKey", "API key", []),
+    ("sabnzbd", "SABnzbd", "downloads", "Usenet downloads, progress and unassigned downloads", None, True, "http://sabnzbd:8080", "apiKey", "API key", GRAB),
     ("prowlarr", "Prowlarr", "indexers", "Indexers", None, True, "http://prowlarr:9696", "apiKey", "API key", []),
     ("tdarr", "Tdarr", "processing", "Worker nodes, queues, active workers, libraries and flows", None, True, "http://tdarr:8265", "apiKey", "API key", WORKER_ACTIONS),
     ("seerr", "Seerr", "requests", "Requests made in Seerr", 1, True, "http://seerr:5055", "apiKey", "API key", []),
@@ -91,7 +93,9 @@ def types():
             fields.append({"key": "address", "label": "Address", "type": "url", "placeholder": address, "help": "As reached from the server", "part": "connection"})
         fields.append({"key": secret, "label": secret_label, "type": "secret", "placeholder": None, "help": "Read from an environment variable", "part": "connection"})
         out.append({"type": kind, "label": label, "group": group, "description": text, "max": most, "available": read,
-                    "reads": READS.get(kind, [text]), "writes": [label for _, label in actions], "fields": fields})
+                    "reads": READS.get(kind, [text]), "writes": [label for _, label in actions], "fields": fields,
+                    # As the server says it: a configured manager selects the Connected stack, and nothing else does.
+                    "selectsConnected": group == "managers"})
     return out
 
 
@@ -160,12 +164,12 @@ def settings(native=False):
     field = lambda key, label, kind, **more: {"key": key, "label": label, "type": kind, "value": None, "default": None, "source": "default",
                                               "editable": True, "restart": False, "scope": "instance", "help": "", **more}
     path = field("general.managementPath", "Management path", "select", value="native" if native else "connected", default="native",
-                 source="default" if native else "integration", editable=native, help="Configured managers select the connected path",
-                 options=[{"value": "native", "label": "Native"}, {"value": "connected", "label": "Connected stack"}])
+                 source="default" if native else "integration", editable=native, help="A configured Radarr or Sonarr selects the Connected stack",
+                 options=[{"value": "native", "label": "Singularr Native"}, {"value": "connected", "label": "Connected stack"}])
     return {"sections": [
         {"id": "general", "label": "General", "summary": "", "panels": [], "groups": [
             {"id": "names", "label": "Names", "help": "", "fields": [field("general.name", "Workspace name", "text", value="Workspace")]},
-            {"id": "management", "label": "Library management", "help": "Choose the setup guide for the services you run", "fields": [path]}]},
+            {"id": "management", "label": "Library management", "help": "Who decides what to grab and who writes the files", "fields": [path]}]},
         {"id": "integrations", "label": "Integrations", "summary": "Services and metadata providers", "panels": ["integrations"], "groups": [
             {"id": "metadata", "label": "Metadata providers", "help": "", "fields": [
                 field("integrations.tmdbToken", "TMDB read access token", "secret", set=True, source="environment", env="SINGULARR_TMDB_TOKEN", editable=False, restart=True),
@@ -181,6 +185,20 @@ def settings(native=False):
     ]}
 
 
+def workspace_rows(rows):
+    """The integrations of `GET /workspace` as the server lists them (`engines::model::IntegrationView`): every
+    integration of the configuration, no metadata provider, and no group."""
+    return [{**{k: row[k] for k in ("id", "type", "name", "role", "state", "detail", "version", "access", "actions")},
+             "accessSource": row.get("accessSource", "default")} for row in rows if row["group"] != "metadata"]
+
+
+def home_answer(attention=()):
+    """`GET /home` as the server answers it (`api::pages::model::Home`), with these items needing attention."""
+    return {"stats": [{"id": "movies", "label": "Movies", "value": 12, "detail": "In the library"}], "attention": list(attention),
+            "added": {"movies": [], "episodes": []}, "upcoming": [], "queue": {"movies": 0, "shows": 0}, "requests": [],
+            "nowPlaying": []}
+
+
 def replies(now=None, native=False):
     """Every answer a Settings page asks for, by the route's path after `/api/v1/`."""
     now = now or datetime.now(timezone.utc)
@@ -188,9 +206,10 @@ def replies(now=None, native=False):
     out = {
         "whoami": {"kind": "owner", "name": "Workspace owner", "grants": []},
         "workspace": {"name": "Workspace", "mode": "observe", "user": {"name": "Workspace owner", "role": "owner"}, "libraries": [], "counts": {},
-                      "integrations": [{k: row[k] for k in ("id", "type", "group", "name", "role", "state", "detail", "version", "access", "actions")} for row in rows]},
+                      "integrations": workspace_rows(rows)},
         "settings": settings(native),
-        "integrations": {"editable": False, "file": None, "groups": groups(native), "types": types(), "integrations": rows},
+        "integrations": {"editable": False, "file": None, "groups": groups(native), "types": types(), "integrations": rows,
+                         "placementWorker": False, "nativeImport": False},
         "jobs": jobs(rows, now),
         "libraries": {"libraries": [], "total": 0}, "people": {"people": [], "roles": [], "permissions": []}, "rules": {"profiles": []},
     }

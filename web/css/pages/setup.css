@@ -35,15 +35,20 @@
   .su-path-card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
   .su-path-card input { margin: 4px 0 0; }
   .su-path-card span { display: grid; gap: 6px; }
-  .su-path-card small, .su-capabilities dd { color: var(--text-2); font-size: var(--fs-md); }
-  .su-path-details > p { color: var(--text); max-inline-size: 68ch; }
-  .su-path-details summary { width: fit-content; padding-block: 10px; cursor: pointer; color: var(--accent); }
-  .su-capabilities { margin-block: 6px 0; }
-  .su-capabilities div { padding: 9px 0; border-block-end: 1px solid var(--line); display: grid; grid-template-columns: minmax(110px, 1fr) 3fr; gap: 4px 12px; }
-  .su-capabilities dt { font-weight: 600; }
-  .su-capabilities dd { margin: 0; }
+  .su-path-card small { color: var(--text-2); font-size: var(--fs-md); }
+  /* the stack of the path picked: each role and what it needs */
+  .su-stack { column-count: 2; column-gap: 28px; margin: 0; }
+  .su-stack div { break-inside: avoid; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 0; border-block-end: 1px solid var(--line); font-size: var(--fs-md); }
+  .su-stack dt { font-weight: 550; }
+  .su-stack dd { margin: 0; color: var(--text-2); white-space: nowrap; }
+  .su-stack [data-need="Built in"] dd { color: var(--text); font-weight: 600; }
+  .su-stack [data-need="Optional"] dd, .su-stack [data-need="Off"] dd { color: var(--text-3); }
   .su-path-details + .su-note { display: grid; gap: 4px; }
   [data-path-error]:empty { display: none; }
+  /* what a Native step requires */
+  .su-need { display: grid; gap: 8px; color: var(--text-2); font-size: var(--fs-md); }
+  .su-need-links { display: flex; flex-wrap: wrap; gap: 8px; }
+  .su-int { display: inline-flex; align-items: center; min-block-size: 32px; padding-inline-end: 4px; }
 
   /* the media server */
   .su-status { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--sunk); }
@@ -98,11 +103,13 @@
     .su { padding-block-start: var(--s3); gap: var(--s4); }
     .su-steps { padding: 10px 12px; }
     .su-steps .mq-step:not([data-now]) { font-size: 0; gap: 0; }
+    /* Seven steps on a phone: the lines between them give way before the page scrolls. */
+    .su-steps .mq-step + .mq-step::after { min-inline-size: 4px; margin-inline: 4px; }
     .su-head { padding: 18px 16px 0; }
     .su-head h1 { font-size: var(--fs-xl); }
     .su-body { padding: 16px; }
     .su-foot { padding: 12px 16px; }
-    .su-capabilities div { grid-template-columns: minmax(0, 1fr); }
+    .su-stack { column-count: 1; }
     .su-options .mq-chip, .su-helpers summary { min-block-size: 42px; align-content: center; }
     .su-summary > div { grid-template-columns: minmax(0, 1fr) auto; }
     .su-summary dd { grid-column: 1 / -1; grid-row: 2; }

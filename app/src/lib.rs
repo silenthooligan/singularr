@@ -2,7 +2,7 @@
 //! modular monolith.
 //!
 //! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,
-//! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `music`,
+//! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `import`, `music`,
 //! `homemovies`, `search`, `notify`, `face`, `api`, `client`. A module imports only the modules before it in that
 //! list, `singularr-core`, `singularr-sdk` and `singularr-platform`. SQL lives only in a module's own `store.rs`. Every outbound HTTP
 //! call goes through `core::outbound`. See DESIGN.md.
@@ -51,6 +51,11 @@ pub mod plays;
 
 pub mod requests;
 
+/// Native import: a finished download a grab names, examined, matched, decided and named for its
+/// Native library.
+#[cfg(feature = "ssr")]
+pub mod import;
+
 pub mod music;
 
 pub mod homemovies;
@@ -71,3 +76,9 @@ pub mod api;
 /// The web client's files (`web/` in the repository), handed out at clean addresses.
 #[cfg(feature = "ssr")]
 pub mod client;
+
+/// The router the owner's process serves: the routes that outlast a connection change, the
+/// request metrics, and the hand-off to the workspace in force. Above `api` and `client`, which
+/// it assembles.
+#[cfg(feature = "ssr")]
+pub mod front;

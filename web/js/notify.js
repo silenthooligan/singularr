@@ -2,8 +2,9 @@
    The server describes each type of channel with its fields and each event with its group
    (GET /api/v1/notifications), so every form is drawn from that answer and a new type needs no
    change here. Secrets are write-only: a form shows whether one is set and sends it only when a new
-   one is typed. The demo draws an empty list with the types and events of data/notify.json and
-   sends nothing.
+   one is typed. A saved secret goes only to the destination it was saved for: once a destination
+   setting of a saved channel changes, each saved secret is asked for again. The demo draws an empty
+   list with the types and events of data/notify.json and sends nothing.
 
    MQ.notify = { panel(slot) -> open(id), add() } */
 (() => {
@@ -105,10 +106,57 @@
     const name = { key: 'name', label: 'Name', type: 'text', required: true, editable: true, source: 'default', value: channel ? channel.name : type.label };
     return [name, ...(type.fields || []).map(f => ({
       key: f.key, label: f.label, type: f.type, required: f.required, help: f.help || '', placeholder: f.placeholder || '', options: f.options,
-      editable: true, source: 'default',
+      editable: true, source: 'default', destination: !!f.destination,
       value: f.secret ? '' : channel ? channel.settings?.[f.key] ?? empty(f) : f.default ?? empty(f),
       set: f.secret ? !!channel?.secrets?.[f.key] : undefined,
     }))];
+  }
+
+  /* A destination setting as the server compares it: an address by its scheme, host, port, path and query; a host
+     or a choice in lower case. A closing dot stays: `name.` is another host than `name`. */
+  function where(v) {
+    const text = String(v ?? '').trim();
+    try {
+      const u = new URL(text);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        return `${u.protocol}//${u.hostname}:${u.port || (u.protocol === 'https:' ? 443 : 80)}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+      }
+    } catch { /* not an address */ }
+    return text.toLowerCase();
+  }
+
+  /* The key that set a channel's destination (`key:<id>:<name>`), or null when the owner did. Singularr sends to a
+     key's destination only at a public address until the owner saves it. */
+  function setByKey(channel) {
+    const by = String(channel?.destinationBy || 'user:');
+    if (by.startsWith('user:')) return null;
+    const rest = by.replace(/^key:/, '');
+    const name = /^\d+:/.test(rest) ? rest.slice(rest.indexOf(':') + 1) : rest;
+    return name.trim();
+  }
+
+  const AGAIN = 'Required for a new destination';
+
+  /* A saved channel whose destination moves needs its saved secrets again: each one left empty says so, and says
+     nothing once the destination is back or the secret is typed. An untouched form says nothing. */
+  function askAgain(el, channel) {
+    if (!channel) return;
+    const rows = $$('.st-row', el).filter(r => r._f);
+    const reads = r => MQ.cfg.TYPES[r._f.type]?.read(r) ?? '';
+    const typed = r => String(reads(r)).trim() !== '';
+    const moved = rows.some(r => r._f.destination && (r._f.type === 'secret' ? typed(r) : where(reads(r)) !== where(r._first)));
+    for (const r of rows) {
+      const ask = moved && r._f.type === 'secret' && r._f.set && !r._f.destination && !typed(r) && !$('input', r)?.disabled;
+      if (ask) {
+        $('.st-err', r).textContent = AGAIN;
+        r.dataset.invalid = '1';
+        r.dataset.ntAgain = '1';
+      } else if (r.dataset.ntAgain) {
+        $('.st-err', r).textContent = '';
+        r.removeAttribute('data-invalid');
+        delete r.dataset.ntAgain;
+      }
+    }
   }
 
   function eventsBox(chosen) {
@@ -137,14 +185,25 @@
     let kind = channel?.kinds?.length === 1 ? channel.kinds[0] : KIND_ALL;
     const kinds = [{ id: KIND_ALL, label: 'Movies and shows' }, ...(data.kinds || []).map(k => ({ id: k.id, label: k.label }))];
     const hasSigningKey = type.type === 'webhook' && channel?.secrets?.signingSecret === true;
+    /* Saving makes a destination the owner's only when it names it: a box for one that shows, the URL typed again
+       for one that is a secret. A type with a fixed service has no destination to set. */
+    const dest = (type.fields || []).filter(f => f.destination);
+    const shown = dest.some(f => !f.secret);
+    const key = dest.length ? setByKey(channel) : null;
+    const by = key ? html`API key <b>${key}</b>` : 'an API key';
+    const keySet = key === null ? '' : shown
+      ? html`<p class="muted nt-by-key" data-nt-by-key>Destination set by ${by}: public addresses only</p>
+        <label class="st-checkrow"><input type="checkbox" class="mq-check" data-nt-take><span>Allow private addresses</span></label>`
+      : html`<p class="muted nt-by-key" data-nt-by-key>URL set by ${by}: public addresses only until typed again</p>`;
     const markup = html`${MQ.cfg.group(g, { flush: true, bar: false })}
+      ${keySet}
       ${hasSigningKey ? html`<label class="st-checkrow"><input type="checkbox" class="mq-check" data-nt-remove-signing><span>Remove signing secret</span></label>` : ''}
       <section class="nt-section"><h4>Events</h4><div data-nt-kinds></div>${eventsBox(channel ? channel.events || [] : [])}<p class="st-err" data-nt-err="events"></p></section>
       <div data-nt-result></div>`;
     return {
       markup,
       wire(el) {
-        const ctl = MQ.cfg.wire(el, [g], { flush: true, bar: false });
+        const ctl = MQ.cfg.wire(el, [g], { flush: true, bar: false, onChange: () => askAgain(el, channel) });
         $('[data-nt-kinds]', el).replaceChildren(MQ.seg(kinds, kind, v => { kind = v; }, 'Kind'));
         syncGroups(el);
         el.addEventListener('change', e => {
@@ -152,6 +211,7 @@
           if (e.target.matches('[data-nt-remove-signing]')) {
             const row = $('[data-key="signingSecret"]', el);
             for (const control of row.querySelectorAll('input, button')) control.disabled = e.target.checked;
+            askAgain(el, channel);
           }
         });
         el.addEventListener('click', e => {
@@ -163,7 +223,9 @@
         });
         return ctl;
       },
-      /* What the form says now. A secret left empty is left out: the saved one stays. */
+      /* What the form says now. A secret left empty is left out: the saved one stays. A saved channel's destination
+         setting goes only when it changed, or when the owner makes a key's destination theirs: saving a name, events
+         or kinds leaves who set the destination as it was. */
       read(el) {
         const values = {};
         for (const r of $$('.st-row', el)) {
@@ -171,6 +233,7 @@
           r._f = f;
           values[f.key] = MQ.cfg.TYPES[f.type]?.read(r) ?? '';
         }
+        const take = !!$('[data-nt-take]', el)?.checked;
         const settings = {};
         for (const f of type.fields || []) {
           const v = values[f.key];
@@ -179,6 +242,7 @@
             continue;
           }
           if (f.secret && !v) continue;
+          if (channel && f.destination && !f.secret && !take && where(v) === where(channel.settings?.[f.key] ?? f.default ?? '')) continue;
           settings[f.key] = v;
         }
         return { name: values.name, settings, events: $$('.nt-events input:checked', el).map(x => x.value), kinds: kind === KIND_ALL ? [] : [kind] };
@@ -186,7 +250,7 @@
       /* The server's reasons, under the fields they are about. */
       errors(el, errors) {
         $$('.st-err', el).forEach(x => { x.textContent = ''; });
-        $$('.st-row', el).forEach(r => r.removeAttribute('data-invalid'));
+        $$('.st-row', el).forEach(r => { r.removeAttribute('data-invalid'); delete r.dataset.ntAgain; });
         for (const [key, why] of Object.entries(errors || {})) {
           const field = key.startsWith('settings.') ? key.slice(9) : key;
           const row = $$('.st-row', el).find(r => r.dataset.key === field);
@@ -242,7 +306,7 @@
     el.addEventListener('click', e => {
       const t = e.target.closest('[data-nt-test], [data-nt-save], [data-nt-toggle], [data-nt-delete]');
       if (!t || t.disabled || t.getAttribute('aria-disabled') === 'true') return;
-      if (t.matches('[data-nt-test]')) test(el, f, type, channel, t, !!ctl.dirty() || $('[data-nt-remove-signing]', el)?.checked || chosenChanged(el, channel));
+      if (t.matches('[data-nt-test]')) test(el, f, type, channel, t, !!ctl.dirty() || $('[data-nt-remove-signing]', el)?.checked || $('[data-nt-take]', el)?.checked || chosenChanged(el, channel));
       else if (t.matches('[data-nt-save]')) save(el, f, type, channel, t, close);
       else if (t.matches('[data-nt-toggle]')) toggle(channel, close);
       else if (t.matches('[data-nt-delete]')) remove(channel, close);

@@ -23,13 +23,14 @@ mod requests;
 mod workspace;
 pub use projection::spawn_movie_browse;
 
-pub use cache::PageCache;
+pub use cache::{PARTIAL_KEEP, PageCache};
 
 use super::routes::ApiQuery;
 use super::state::AppState;
 use crate::catalog::model::TitleKind;
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
+use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -288,11 +289,19 @@ async fn calendar_route(
 
 /// The state of the server on one page: the counts, what needs attention, what was added
 /// (movies and episodes apart), the next seven days, the queue by kind, the requests waiting
-/// and what plays now.
+/// and what plays now. Who watches and on which player is the `stats` grant's: a key without
+/// it reads what plays without them.
 #[utoipa::path(get, path = "/api/v1/home", tag = "pages",
     responses((status = 200, body = Home), (status = 401, body = ProblemDoc)))]
-async fn home_route(State(state): State<AppState>) -> ApiResult<Home> {
-    Ok(Json(home::home(&state).await?))
+async fn home_route(State(state): State<AppState>, caller: Caller) -> ApiResult<Home> {
+    let mut home = home::home(&state).await?;
+    if !caller.allows(Need::read(Area::Stats)) {
+        for playing in &mut home.now_playing {
+            playing.user = None;
+            playing.player = None;
+        }
+    }
+    Ok(Json(home))
 }
 
 /// The page routes, relative to `/api/v1`.

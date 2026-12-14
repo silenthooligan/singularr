@@ -1,22 +1,42 @@
 name: release
 
-# A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI, both native images verified, pushed, signed and
-# attested, then the GitHub release with the changelog's section for that version. Until 1.0 every
-# release is a beta. It is published as the repository's latest release: the Releases box on the front
-# page shows it. A version with a suffix (0.2.0-rc.1, 0.2.0-beta.2) is published as a pre-release and
-# never as the latest, whatever its major version.
+# A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI and the dependency audit, both native images
+# verified, pushed, signed and attested, then the GitHub release with the changelog's section for that
+# version. Until 1.0 every release is a beta. The highest stable version becomes the latest release. A
+# version with a suffix (0.2.0-rc.1, 0.2.0-beta.2) is published as a pre-release and never as the
+# latest, whatever its major version.
 #
 # A release candidate runs every step a release runs. Its tag and the crates' version agree
 # (0.2.0-rc.1); its notes are its own section of the changelog, else the section of the release it
 # is a candidate for (## 0.2.0).
+#
+# A version is published once, from a commit of main or of maintenance/X.Y (docs/releases.md,
+# .github/scripts/release_gate.py). The first job decides with read access only: a run whose tagged
+# commit is on neither line, or whose version the registry or GitHub already holds, stops there and
+# pushes nothing. Started by hand on the version's tag, with replace set to the word replace and a
+# reason, a run publishes a published version again from the same commit, and the release notes keep
+# the reason. A partial re-run keeps the first attempt's plan, so every job that pushes or publishes
+# works only with the plan of its own attempt and stops otherwise: Re-run all jobs plans again.
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      replace:
+        description: The word replace publishes this version again over its published images. Empty publishes a version once.
+        type: string
+        default: ''
+      reason:
+        description: Why the version is published again. The release notes keep it.
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
+# One release at a time. GitHub keeps one run waiting behind the running one: a third run cancels the
+# waiting run, which is then started again with Re-run all jobs.
 concurrency:
   group: release-publish
   cancel-in-progress: false
@@ -25,11 +45,25 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read   # asks the registry whether the version is published; writes nothing
     outputs:
       version: ${{ steps.version.outputs.version }}
       notes: ${{ steps.version.outputs.notes }}
+      line: ${{ steps.plan.outputs.line }}
+      channel: ${{ steps.plan.outputs.channel }}
+      latest: ${{ steps.plan.outputs.latest }}
+      replace: ${{ steps.plan.outputs.replace }}
+      note: ${{ steps.plan.outputs.note }}
+      earlier: ${{ steps.plan.outputs.earlier }}
+      attempt: ${{ steps.plan.outputs.attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and tag: the line the tagged commit is on, and the tags of the channels.
+          fetch-depth: 0
+          persist-credentials: false
       - name: The tag, the crate version and the changelog agree
         id: version
         run: |
@@ -54,12 +88,28 @@ jobs:
           echo "version=$tag" >> "$GITHUB_OUTPUT"
           echo "notes=$notes" >> "$GITHUB_OUTPUT"
 
+      - name: The release scripts' tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: From main or its maintenance line, and published once
+        id: plan
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPLACE: ${{ inputs.replace }}
+          RELEASE_REASON: ${{ inputs.reason }}
+        run: python3 .github/scripts/release_gate.py plan "$VERSION"
+
   checks:
     needs: validate
     uses: ./.github/workflows/ci.yml
 
+  audit:
+    needs: validate
+    uses: ./.github/workflows/audit.yml
+
   images:
-    needs: [validate, checks]
+    needs: [validate, checks, audit]
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
@@ -69,29 +119,38 @@ jobs:
     with:
       publish: true
       version: ${{ needs.validate.outputs.version }}
+      promote_line: ${{ needs.validate.outputs.line == 'true' }}
+      channel: ${{ needs.validate.outputs.channel }}
+      replace: ${{ needs.validate.outputs.replace == 'true' }}
+      earlier: ${{ needs.validate.outputs.earlier }}
+      attempt: ${{ needs.validate.outputs.attempt }}
 
   publish:
-    needs: [validate, checks, images]
+    needs: [validate, checks, audit, images]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The release from the changelog's section, or a replacement's note added to the notes as
+      # published (once). With the plan of this attempt only; any answer of GitHub's but the release
+      # or its absence fails the job.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.validate.outputs.version }}
           NOTES: ${{ needs.validate.outputs.notes }}
+          MAKE_LATEST: ${{ needs.validate.outputs.latest }}
+          REPLACE: ${{ needs.validate.outputs.replace }}
+          NOTE: ${{ needs.validate.outputs.note }}
+          PLAN_ATTEMPT: ${{ needs.validate.outputs.attempt }}
         run: |
           set -eu
           awk -v v="## $NOTES" '$0 == v || index($0, v " ") == 1 { on = 1; next } /^## / && on { exit } on' CHANGELOG.md > notes.md
           printf '\nImage: `ghcr.io/%s:%s`, signed, with a record of its build ([how to check it](https://github.com/%s#verify-an-image)).\n' \
             "$GITHUB_REPOSITORY" "$VERSION" "$GITHUB_REPOSITORY" >> notes.md
-          flags="--latest"
-          case "$VERSION" in *-*) flags="--prerelease --latest=false" ;; esac
-          if gh release view "v$VERSION" >/dev/null 2>&1; then
-            echo "v$VERSION is already published"
-          else
-            gh release create "v$VERSION" --title "Singularr $VERSION" --notes-file notes.md $flags --verify-tag
-          fi
+          python3 .github/scripts/release_gate.py publish "$VERSION" --attempt "$PLAN_ATTEMPT" \
+            --notes-file notes.md --latest "$MAKE_LATEST" --replace "$REPLACE" --note="$NOTE"

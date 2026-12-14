@@ -121,6 +121,24 @@ pub const GATES: &[Gate] = &[
     gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
     gate_of(
         "post",
+        "/titles/{id}/native-grab",
+        ACQUIRE,
+        Does::Act(&["grab"]),
+    ),
+    gate_of(
+        "post",
+        "/titles/{id}/native-search",
+        ACQUIRE,
+        Does::Act(&["grab"]),
+    ),
+    gate_of(
+        "get",
+        "/titles/{id}/native-search/{run}",
+        ACQUIRE,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
         "/titles/{id}/search",
         ACQUIRE,
         Does::Act(&["search"]),
@@ -143,6 +161,25 @@ pub const GATES: &[Gate] = &[
         "/activity/queue/{id}",
         ACQUIRE,
         Does::Act(&["remove"]),
+    ),
+    // Native import: Singularr's own changes of an import; none writes a file.
+    gate_of(
+        "post",
+        "/imports/{id}/retry",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
+    gate_of(
+        "post",
+        "/imports/{id}/cancel",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
+    gate_of(
+        "post",
+        "/imports/{id}/use-current",
+        ACQUIRE,
+        Does::Change("imports"),
     ),
     // The acts of the outbox: of the act's own area, integration and action.
     gate_of("get", "/acts/{id}", ACTS, Does::Read),
@@ -321,6 +358,12 @@ pub const GATES: &[Gate] = &[
     ),
     gate_of("get", "/libraries/{id}/configuration", LIBRARY, Does::Read),
     gate_of(
+        "post",
+        "/libraries/{id}/apply-scan",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of(
         "patch",
         "/libraries/{id}/configuration",
         LIBRARY,
@@ -422,6 +465,8 @@ pub const GATES: &[Gate] = &[
     gate_of("get", "/stats/players", STATS, Does::Read),
     gate_of("get", "/stats/graphs", STATS, Does::Read),
     gate_of("get", "/stats/options", STATS, Does::Read),
+    // Who watches what now: a person, a player, a title, live.
+    gate_of("get", "/server/sessions", STATS, Does::Read),
 ];
 
 /// The routes that read with a POST: every key may call them.
@@ -442,6 +487,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
+    ("post", "/requests/removals"),
     ("get", "/requests/intents/{id}/episode"),
     ("post", "/requests/intents/{id}/episode/approve"),
     ("post", "/requests/intents/{id}/episode/import"),
@@ -459,6 +505,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
 
 /// Singularr's own changes, area by area, that a grant can be narrowed to (`singularr: [...]`).
 pub const CHANGES: &[(Area, &str, &str)] = &[
+    (Area::Acquire, "imports", "Retry, cancel and update imports"),
     (Area::Processing, "flows", "Change processing flows"),
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),
@@ -498,9 +545,14 @@ const AREAS: &[(Area, &str, &str)] = &[
 
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
-/// The area of an integration's action: a manager's search, grab, import or removal is acquire's.
+/// The area of an integration's action: a manager's search, grab, import or removal is
+/// acquire's, and so is a download client's grab.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
-    if state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action) {
+    let client_grab = action == crate::acquire::grabs::GRAB
+        && state.config.downloads.iter().any(|c| c.id == integration);
+    if (state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action))
+        || client_grab
+    {
         Area::Acquire
     } else {
         Area::Processing
@@ -598,6 +650,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Episode request fulfillment"
         } else if path.starts_with("/requests/viewers") {
             "Viewer portal access"
+        } else if path == "/requests/removals" {
+            "Request and account removals"
         } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
         } else if path == "/setup" {
@@ -647,6 +701,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
+    }
+    if path == "/requests/removals" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. A removed account's portal sessions end with it."
+            .to_owned();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
@@ -844,6 +902,19 @@ mod tests {
         }
         assert!(decide(&reader, "get", Some("/titles")).is_ok());
         assert!(decide(&reader, "head", Some("/titles")).is_ok());
+        // Who watches what now is the `stats` grant's, as the play statistics are.
+        assert!(matches!(
+            decide(&reader, "get", Some("/server/sessions")),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(
+            decide(
+                &key(vec![Grant::whole(Area::Stats)]),
+                "get",
+                Some("/server/sessions")
+            )
+            .is_ok()
+        );
         assert!(decide(&reader, "post", Some("/no-such-route")).is_err());
         assert!(decide(&everything, "post", Some("/no-such-route")).is_err());
         // No route named: the fallback answers a read; a key's change is refused, the owner's not.
@@ -859,6 +930,7 @@ mod tests {
         assert!(grant_line("get", "/api/v1/health").contains("no sign-in"));
         assert!(grant_line("post", "/api/v1/keys").contains("owner's alone"));
         assert!(grant_line("get", "/api/v1/stats/plays").contains("`stats`"));
+        assert!(grant_line("get", "/api/v1/server/sessions").contains("`stats`"));
         assert!(
             grant_line("patch", "/api/v1/settings").contains("`singularr: settings`"),
             "{}",

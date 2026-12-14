@@ -169,6 +169,17 @@ fn the_management_path_follows_configured_services_and_explicit_choices() {
     assert_eq!(field.value, Some(json!("connected")));
     assert!(!field.editable);
     assert_eq!(field.source, "integration");
+    // A configured Seerr is a request source and a ratings source: the path stays the owner's.
+    let requests = settings(&[
+        ("SEERR_URL", "http://requests:5055"),
+        ("SEERR_API_KEY", "test-requests"),
+    ]);
+    let view = requests.view(&owner());
+    let field = find(&view, "general.managementPath");
+    assert_eq!(
+        (field.value.clone(), field.source.as_str(), field.editable),
+        (Some(json!("native")), "default", true)
+    );
 }
 
 #[test]
@@ -283,10 +294,7 @@ fn read_only_views_show_what_the_environment_fixes() {
     );
     assert_eq!(find(&v, "people.requestOwners").value, Some(json!(["1"])));
     let db = find(&v, "system.database");
-    assert_eq!(
-        db.value,
-        Some(json!("postgres://singularr:***@10.0.0.83:5432/singularr"))
-    );
+    assert_eq!(db.value, Some(json!("postgres://10.0.0.83:5432/singularr")));
 }
 
 #[test]
@@ -294,6 +302,7 @@ fn secrets_are_never_sent() {
     let s = settings(&[
         ("SINGULARR_TMDB_TOKEN", "tmdb-secret-value"),
         ("SINGULARR_EDGE_TOKEN", "edge-secret-value"),
+        ("SINGULARR_METRICS_TOKEN", "metrics-secret-value"),
         ("SINGULARR_CONNECTION_KEY", "deployment-key-value"),
         ("SINGULARR_TVDB_KEY", "CHANGEME"),
     ]);
@@ -303,6 +312,7 @@ fn secrets_are_never_sent() {
         for secret in [
             "tmdb-secret-value",
             "edge-secret-value",
+            "metrics-secret-value",
             "deployment-key-value",
             "db-password-here",
         ] {
@@ -320,31 +330,39 @@ fn secrets_are_never_sent() {
         );
         // The placeholder is no value.
         assert_eq!(find(&v, "integrations.tvdbKey").set, Some(false));
-        let json = serde_json::to_value(find(&v, "people.edgeToken")).unwrap();
-        assert!(json.get("value").is_none() && json["set"] == json!(true));
+        for key in ["people.edgeToken", "people.metricsToken"] {
+            let json = serde_json::to_value(find(&v, key)).unwrap();
+            assert!(
+                json.get("value").is_none() && json["set"] == json!(true),
+                "{key}"
+            );
+        }
     }
     assert_eq!(s.value("integrations.tmdbToken"), Value::Null);
 }
 
+/// The folders of libraries are set on the libraries, not as settings: no field of the registry
+/// names a library mount or the completed downloads folder, and the Libraries section has no
+/// group of folders. Their variables are shown where they are used (`SHOWN_WHERE_USED`).
 #[test]
-fn native_folder_settings_show_the_mounted_paths_to_an_administrator() {
-    let s = settings(&[
-        ("SINGULARR_NATIVE_MOVIE_ROOT", "/library/movies"),
-        ("SINGULARR_NATIVE_SHOW_ROOT", "/library/shows"),
-        ("SINGULARR_NATIVE_DOWNLOAD_ROOT", "/downloads/complete"),
-    ]);
-    let admin = s.view(&owner());
-    let restricted = s.view(&reader());
-    for (key, path) in [
-        ("libraries.nativeMovieRoot", "/library/movies"),
-        ("libraries.nativeShowRoot", "/library/shows"),
-        ("libraries.nativeDownloadRoot", "/downloads/complete"),
+fn library_folders_are_no_settings() {
+    for key in [
+        "libraries.nativeMovieRoot",
+        "libraries.nativeShowRoot",
+        "libraries.nativeDownloadRoot",
+        "libraries.musicRoot",
+        "libraries.homeMoviesRoot",
+        "libraries.movieRoots",
     ] {
-        let field = find(&admin, key);
-        assert_eq!(field.value, Some(json!(path)));
-        assert!(!field.editable);
-        let hidden = find(&restricted, key);
-        assert!(hidden.withheld && hidden.value == Some(Value::Null));
+        assert!(registry::field(key).is_none(), "{key} is a setting");
+    }
+    let libraries = SECTIONS.iter().find(|s| s.id == "libraries").unwrap();
+    assert!(libraries.groups.iter().all(|g| g.id != "folders"));
+    for var in crate::core::config::SHOWN_WHERE_USED {
+        assert!(
+            registry::fields().all(|f| !f.env.contains(&var)),
+            "{var} is shown as a setting"
+        );
     }
 }
 
@@ -503,8 +521,11 @@ fn everything_the_configuration_reads_is_visible() {
         include_str!("../core/config.rs"),
         include_str!("../../../crates/singularr-platform/src/config.rs"),
     ];
+    // The libraries' mounts are shown on the libraries, the completed downloads folder on each
+    // download client.
     let listed: BTreeSet<&str> = registry::fields()
         .flat_map(|f| f.env.iter().copied())
+        .chain(crate::core::config::SHOWN_WHERE_USED)
         .collect();
     let mut names = BTreeSet::new();
     for source in sources {
@@ -582,7 +603,8 @@ fn the_registry_names_no_installation() {
 }
 
 /// The words follow `docs/copy.md`: no label, summary or help ends with a period, a help is
-/// one line of twelve words at most, and none speaks of the product or its version.
+/// one line of twelve words at most, and none speaks of the product or its version. The
+/// glossary's "Singularr Native" names a management path, not the product.
 #[test]
 fn the_registry_s_words_follow_the_copy_rules() {
     for s in SECTIONS {
@@ -608,6 +630,7 @@ fn the_registry_s_words_follow_the_copy_rules() {
         for t in texts.into_iter().chain(helps) {
             assert!(!t.ends_with('.'), "`{t}` ends with a period");
             let words: Vec<String> = t
+                .replace("Singularr Native", "Native")
                 .split(|c: char| !c.is_alphanumeric())
                 .map(str::to_lowercase)
                 .collect();
@@ -654,6 +677,8 @@ fn a_settings_editor_requires_separate_grants_for_privileged_fields() {
         crate::processing::flows::SOURCE,
         "general.url",
         "general.signOutUrl",
+        "portal.url",
+        "general.managementPath",
     ] {
         assert!(!Config::need_of(field).allows(&editor), "{field}");
         assert!(Config::need_of(field).allows(&owner()));

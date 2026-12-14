@@ -6,9 +6,11 @@ This document describes how a person states what they want from a file in Singul
 
 Open **Rules → Guides** and choose **Movies** or **Shows**. Under **Custom formats**, check one or more rows, choose a score set, then select **Add selected**. The **Add to** menu lets you create reusable rules or attach the selection to an existing profile. Review the points and confirm. The selection can span table pages. Repeating the same import leaves matching rules and scores in place.
 
-For an owner-defined Native movie or show library, open a title and choose **Native interactive search**. Select the library and, for a show, one episode. An optional movie edition restricts which cuts receive a score. The results show each source’s response, the evidence for the title match and how the offer scores in the selected profile. Open the source summary to see empty responses, unavailable sources and result limits. A profile score alone does not compare an offer with a held file.
+For an owner-defined Native movie or show library, open a title and choose **Native interactive search**. Select the library and, for a show, one episode. An optional movie edition restricts which cuts are taken; without one, a release must be the cut of the current file. Each release shows its match (by provider ID or by name), the episode and cut its name gives with the words that name them, its score in the selected profile with every part named, and every reason it is refused. The release the automatic search would take is marked; when it would take none, the reason stands above the list. Open a release for its details. Open the source summary to see empty responses, unavailable sources and result limits.
 
 Scripts can make the same read with `GET /api/v1/titles/{id}/native-releases`. Supply `library` and its `nativeSearchRevision` from `GET /api/v1/workspace` as `revision`. Include `season` and `episode` for a show, or optionally `edition` for a movie. A changed library requires a new revision. Direct download submission is still in development.
+
+The answer carries each offer's `accepted`, `reasons`, `parts` and `outcome`, the library's `current` file, and the automatic `decision`: `take` with the offer's place in `results.offers`, or `hold` with its reason. Among the accepted releases the automatic search takes the one the profile ranks first: its quality step, then its score with the penalties its name leaves open counted against it, then the source's priority and the seeders. It takes none while the quality profile is unavailable or was edited since the search, the library or its current file changed, the current file was not read, a protection keeps the current file (the title's tags in its managers apply, as for a Connected library), or the first release's episode, cut or title is not confirmed. A release matched by name needs its year, a show's too; a provider ID from another source that offers the same release confirms it. A fact a release name does not state, such as its codec or size, earns no points, and a rule that refuses a codec, a source or a size refuses such a release; small penalties a name leaves open count together, against the minimum and against the margin over the current file. A name that states no language is read as no dub, and one with no HDR word as SDR.
 
 **FreeLeech** and **P2P Internal** use the flags reported by the indexer. The movie format **126811** also checks the group and release name. In **Interactive search**, open a release to see its flags or filter the list by a flag name. A missing report earns no flag points. Existing library copies use the flags supplied during manager sync.
 
@@ -52,6 +54,10 @@ A profile has a one-line summary made from these answers. Its card shows the sum
 A **naming convention** has a template for each named thing: movie folder, movie file, series folder, season folder and episode file. A template is built from tokens picked from a list (title, year, edition, quality, dynamic range, audio, codec, release group, the ids), with literal text between them.
 
 - The preview is live and uses real files from the library. It shows the current name beside the template's name for a handful of titles. The titles can be changed.
+- A preview reads at most 2,000 of the library's names. A larger library is checked on a sample spread over it; **Check all** checks the whole library a part at a time, each part after the last file read. One preview per template is asked at a time, and at most six run at once on the server; a template is at most 1,024 characters.
+- A library with no file of a kind previews sample titles that ship with the product, and says so.
+- A preview that cannot answer says why under its field: a token that does not exist, a library that could not be read, a manager whose custom formats could not be read, a server busy with other previews, no answer in time, or a session that expired. A manager's naming and its custom formats are asked apart, each with a 3 second limit, and at most once every 10 seconds whoever asks; an answer that comes later is kept for the next preview. An answer serves a minute without asking again; after that, while the manager does not answer, its last answer is used however old, and the page says when it was read.
+- A save asks the managers afresh: the kinds not saved yet are saved as the manager names them, so a save waits for that manager. One that does not answer now is taken at its last answer; a save that needs one that has never answered is refused.
 - Presets cover the common conventions: the connected managers, Plex, and a detailed convention for movies and episodes.
 - "Does not match" lists the files whose names differ from the convention.
 
@@ -87,7 +93,7 @@ The authoring model compiles to the engine's policy. Scoring, verdict traces and
 
 - `GET /api/v1/profiles`, `POST`, `GET /{id}`, `PUT /{id}`, `DELETE /{id}`, `POST /{id}/duplicate`. A profile's body is the five answers plus More and advanced rules.
 - `GET /api/v1/lists`, `POST`, `PUT /{id}`, `DELETE /{id}`; `GET /api/v1/lists/unlisted` (groups and services seen and in no list, with counts).
-- `GET /api/v1/naming`, `PUT /api/v1/naming/{kind}`; `POST /api/v1/naming/preview` (a template and titles; returns the current and resulting names); `GET /api/v1/naming/presets`.
+- `GET /api/v1/naming`, `PUT /api/v1/naming/{kind}`; `POST /api/v1/naming/preview` (a template, titles, `after` to check the whole library a part at a time, and `fresh` to ask the managers again; returns the current and resulting names, the count of names that differ among those checked, and whether the managers' custom formats were read); `GET /api/v1/naming/presets`.
 - `POST /api/v1/profiles/preview`: a draft profile and a title (or a set of release names). Returns the ranking with reasons without saving.
 - `GET /api/v1/policy` returns the compiled policy and its source (file, or saved with its version).
 - `POST /api/v1/policy/import` (the pinned file into the model) and `GET /api/v1/policy/export`.
@@ -95,7 +101,7 @@ The authoring model compiles to the engine's policy. Scoring, verdict traces and
 
 ## Pages
 
-Rules has five tabs in place of the long tables: **Quality profiles** (cards; a profile opens as the five-question editor with the live ranking beside it), **Lists** (cards of chips; Unlisted), **Naming** (templates with the token picker and the live preview), **Guides** (the TRaSH Guides catalog for Radarr and Sonarr, read: custom formats, quality profiles, size tables and naming templates; `docs/guides-import.md`) and **More** (editions, protections, request rules, the compiled policy). Retention, processing rules and download cleanup get their own tabs when they are built.
+Rules has five tabs in place of the long tables: **Quality profiles** (cards; a profile opens as the five-question editor with the live ranking beside it), **Lists** (cards of chips; Unlisted), **Naming** (templates with the token picker and the live preview), **Guides** (the TRaSH Guides catalog for Radarr and Sonarr, read: custom formats, quality profiles, size tables and naming templates; `.agent/topics/guides-import.md`) and **More** (editions, protections, request rules, the compiled policy). Retention, processing rules and download cleanup get their own tabs when they are built.
 
 ## Native interactive search
 

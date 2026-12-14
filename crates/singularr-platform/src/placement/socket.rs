@@ -24,6 +24,9 @@ enum Request {
     Status {
         placement: Placement,
     },
+    Release {
+        placement: Placement,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -34,6 +37,7 @@ enum Reply {
     Pending,
     Absent,
     Review { message: String },
+    Released { bytes: u64 },
 }
 
 fn read<T: DeserializeOwned>(socket: &UnixStream) -> io::Result<T> {
@@ -128,6 +132,30 @@ pub fn receipt(socket: &Path, placement: &Placement) -> io::Result<Option<Receip
     }
 }
 
+/// Release what a finished placement retains, once its installed file is still the one its
+/// receipt recorded. Answers the bytes of the original removed by this call (0 when an earlier
+/// call removed it).
+pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
+    match request(
+        socket,
+        Request::Release {
+            placement: placement.clone(),
+        },
+    )? {
+        Reply::Released { bytes } => Ok(bytes),
+        Reply::Pending => Err(Error::new(
+            io::ErrorKind::WouldBlock,
+            "The placement is in progress",
+        )),
+        Reply::Absent => Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "The worker has no placement intent",
+        )),
+        Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidData, message)),
+        _ => Err(Error::other("unexpected placement release")),
+    }
+}
+
 fn handle(mut socket: UnixStream, roots: &WriterRoots) -> io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -154,6 +182,14 @@ fn handle(mut socket: UnixStream, roots: &WriterRoots) -> io::Result<()> {
         Request::Status { placement } => match super::filesystem::receipt(roots, &placement) {
             Ok(Some(receipt)) => Reply::Placed { receipt },
             Ok(None) => Reply::Pending,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
+            Err(e) => Reply::Review {
+                message: e.to_string(),
+            },
+        },
+        Request::Release { placement } => match super::filesystem::release(roots, &placement) {
+            Ok(bytes) => Reply::Released { bytes },
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
             Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
             Err(e) => Reply::Review {
                 message: e.to_string(),

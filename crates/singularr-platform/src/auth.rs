@@ -234,9 +234,19 @@ pub enum Presented<'a> {
     Nothing,
 }
 
-/// A bearer token wins over a session: a caller that sends a key is judged by the key.
+/// A key wins over a session: a caller that sends a key is judged by the key. Only a bearer
+/// token that starts with the key's mark (`mq_`) is a key; any other bearer (a token a proxy
+/// adds on its way, for one) is not judged at all, and a session beside it stays in force.
+/// `Authorization` or an identity header sent twice presents nothing: a proxy may have judged
+/// the one value and this would read the other.
 pub fn presented<'a>(headers: &'a HeaderMap, owners: &Allowlist) -> Presented<'a> {
-    if let Some(token) = bearer(headers) {
+    let twice = std::iter::once("authorization")
+        .chain(IDENTITY_HEADERS)
+        .any(|name| headers.get_all(name).iter().nth(1).is_some());
+    if twice {
+        return Presented::Nothing;
+    }
+    if let Some(token) = bearer(headers).filter(|t| t.starts_with(KEY_MARK)) {
         return Presented::Key(token);
     }
     let email = headers
@@ -464,6 +474,31 @@ mod tests {
             ),
             Presented::Key("mq_whatever")
         );
+        // A bearer that is not a key (a token some proxy adds, for one) is not judged as a key:
+        // the session stays in force, and alone it presents nothing.
+        assert_eq!(
+            presented(
+                &headers(&[
+                    ("x-auth-request-email", "owner@example.com"),
+                    (
+                        "authorization",
+                        "Bearer eyJhbGciOiJSUzI1NiJ9.edge.signature"
+                    )
+                ]),
+                &owners
+            ),
+            Presented::Owner("owner@example.com".to_string())
+        );
+        assert_eq!(
+            presented(
+                &headers(&[(
+                    "authorization",
+                    "Bearer eyJhbGciOiJSUzI1NiJ9.edge.signature"
+                )]),
+                &owners
+            ),
+            Presented::Nothing
+        );
         // An empty owner list admits no session.
         assert_eq!(
             presented(
@@ -472,6 +507,42 @@ mod tests {
             ),
             Presented::Stranger("owner@example.com".to_string())
         );
+    }
+
+    /// A credential's header sent twice presents nothing: a proxy may have judged the one value
+    /// and Singularr would read the other. Two `Authorization` values whose second is a key's (a
+    /// proxy that lets keys past its sign-in by their mark), two keys, two signed-in addresses,
+    /// two user names: each is refused like no credential at all (401).
+    #[test]
+    fn a_credential_sent_twice_presents_nothing() {
+        let owners = Allowlist::parse("owner@example.com");
+        let cases: [&[(&'static str, &'static str)]; 4] = [
+            &[
+                ("authorization", "Bearer x"),
+                ("authorization", "Bearer mq_x"),
+                ("x-auth-request-email", "owner@example.com"),
+            ],
+            &[
+                ("authorization", "Bearer mq_first"),
+                ("authorization", "Bearer mq_second"),
+            ],
+            &[
+                ("x-auth-request-email", "owner@example.com"),
+                ("x-auth-request-email", "guest@example.com"),
+            ],
+            &[
+                ("x-auth-request-email", "owner@example.com"),
+                ("x-auth-request-user", "owner"),
+                ("x-auth-request-user", "guest"),
+            ],
+        ];
+        for pairs in cases {
+            let mut sent = HeaderMap::new();
+            for (name, value) in pairs {
+                sent.append(*name, value.parse().unwrap());
+            }
+            assert_eq!(presented(&sent, &owners), Presented::Nothing, "{pairs:?}");
+        }
     }
 
     #[test]

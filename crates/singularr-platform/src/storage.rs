@@ -5,6 +5,7 @@ use std::path::Path;
 use utoipa::ToSchema;
 pub mod folders;
 mod mappings;
+pub mod tree;
 pub use mappings::download_host;
 
 /// Unknown fields remain unknown when the operating system cannot supply an observation.

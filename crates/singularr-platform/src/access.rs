@@ -445,9 +445,24 @@ impl AccessBook {
             };
             asked.push((declared, *access));
         }
-        // One writer at a time holds the journal. `from` is the value each change replaces.
-        let mut tx = journal.begin(pool).await?;
-        store::lock_access(tx.conn(), id, true).await?;
+        // One writer at a time holds the journal. An act on its way to the integration holds its
+        // access until its answer is in: the change waits for it with the journal let go, so the
+        // other writers go on meanwhile. The third time it waits with the journal held, so that
+        // a stream of acts cannot hold a change off. `from` is the value each change replaces.
+        let mut waits = 0;
+        let mut tx = loop {
+            let mut tx = journal.begin(pool).await?;
+            if waits == 2 {
+                store::lock_access(tx.conn(), id, true).await?;
+                break tx;
+            }
+            if store::try_lock_access(tx.conn(), id).await? {
+                break tx;
+            }
+            drop(tx);
+            store::wait_for_access(pool, id).await?;
+            waits += 1;
+        };
         let declared: Vec<_> = entry.actions.iter().map(|a| a.id).collect();
         store::expand_saved(tx.conn(), id, &declared).await?;
         let mut mine: BTreeMap<String, Access> = store::integration_access(tx.conn(), id)

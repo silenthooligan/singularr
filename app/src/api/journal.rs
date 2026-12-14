@@ -60,8 +60,8 @@ pub struct JournalActor {
 /// What an event is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JournalSubject {
-    /// `title`, `download`, `integration`, `policy`, `key`, `request`, `album`, `tape`,
-    /// `setting`.
+    /// `title`, `download`, `integration`, `policy`, `key`, `request`, `account` (a Seerr
+    /// account, by its id at the site), `album`, `tape`, `setting`.
     #[serde(rename = "type")]
     pub kind: String,
     /// A title's id is the pages' own: `movie-603`, `show-1396`.
@@ -264,8 +264,16 @@ pub const KINDS: &[(&str, &str)] = &[
     ("download_removed", "download.removed"),
     ("download_import_forced", "download.forced"),
     ("download_queue_removed", "download.dropped"),
+    ("import_started", "import.started"),
+    ("import_moved", "import.moved"),
+    ("import_waiting", "import.waiting"),
+    ("import_unmatched", "import.unmatched"),
+    ("import_refused", "import.refused"),
+    ("import_failed", "import.failed"),
+    ("import_closed", "import.closed"),
     ("search_sent", "release.searched"),
     ("release_grabbed", "release.grabbed"),
+    ("search_decided", "release.decided"),
     ("engine_down", "integration.down"),
     ("engine_up", "integration.up"),
     ("integration_access_changed", "integration.access"),
@@ -287,6 +295,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("notification_channel_added", "notification.added"),
     ("notification_channel_changed", "notification.changed"),
     ("notification_channel_removed", "notification.removed"),
+    ("notification_channel_tested", "notification.tested"),
     ("processing_worker_changed", "processing.worker"),
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
@@ -311,6 +320,8 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_status_changed", "request.updated"),
     ("request_removed", "request.withdrawn"),
     ("request_intent_shadowed", "request.asked"),
+    ("request_intent_failed", "request.unreadable"),
+    ("request_account_removed", "account.removed"),
     ("album_added", "album.added"),
     ("album_removed", "album.removed"),
     ("tape_added", "tape.added"),
@@ -328,7 +339,11 @@ fn page_kind(e: &Event) -> String {
         }
         "request_status_changed" => {
             let to = text(&e.body, "to").unwrap_or("");
+            let from = text(&e.body, "from").unwrap_or("");
             match to {
+                _ if crate::requests::rules::is_approval(from, to) => {
+                    "request.approved".to_string()
+                }
                 "approved" | "processing" | "available" | "declined" | "failed" | "removed"
                 | "pending" => format!("request.{to}"),
                 _ => "request.updated".to_string(),
@@ -388,14 +403,17 @@ fn actor(e: &Event, names: &Names) -> JournalActor {
             id: id.to_string(),
             name: names.integration(id),
         },
-        Some(("scan", "music")) => system("scan:music", "Music folder scan"),
-        Some(("scan", "home_movies")) => system("scan:home_movies", "Home movies folder scan"),
-        Some(("scan", "movies")) => system("scan:movies", "Movie root folder scan"),
+        Some(("scan", "music")) => system("scan:music", "Music library scan"),
+        Some(("scan", "home_movies")) => system("scan:home_movies", "Video library scan"),
+        Some(("scan", "movies")) => system("scan:movies", "Movie folder scan"),
         Some(("requests", _)) => system("portal", &names.portal),
+        // What a migration made (`upgrade:0067`): its key stays the id, for the filter.
+        Some(("upgrade", _)) => system(stored, "Upgrade"),
         _ => match stored {
             "policy" => system("policy", "Policy"),
             "config" => system("config", "Configuration"),
             "guides" => system("guides", "Guide catalog"),
+            "imports" => system("imports", "Native import"),
             other => system(other, &humanize(other)),
         },
     }
@@ -496,6 +514,12 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             "request",
             format!("intent-{}", e.subject_id),
             text(b, "title").unwrap_or("A request").to_string(),
+        ),
+        // A Seerr account, by its id at the site and the name Seerr gives it.
+        "account" => make(
+            "account",
+            e.subject_id.clone(),
+            text(b, "display_name").unwrap_or("An account").to_string(),
         ),
         "album" => make(
             "album",
@@ -710,6 +734,28 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "download_stuck" => labeled("Stuck", text(b, "reason").map(str::to_string)),
         "download_orphaned" => labeled("Unassigned", text(b, "reason").map(str::to_string)),
         "download_removed" => "Removed from download client".to_string(),
+        // A Native import of the download: its steps, its waits and how it closed.
+        "import_started" => format!(
+            "Import started for {}",
+            text(b, "title").unwrap_or("a title")
+        ),
+        "import_moved" => {
+            let step = match text(b, "to") {
+                Some("found") => "Examined again",
+                Some("examined") => "Examined",
+                Some("matched") => "Matched",
+                Some("decided") => "Decided",
+                Some("named") => "Named",
+                _ => "Import moved",
+            };
+            labeled(step, text(b, "detail").map(str::to_string))
+        }
+        "import_waiting" => labeled("Import waiting", text(b, "reason").map(str::to_string)),
+        "import_unmatched" => labeled("Import unmatched", text(b, "reason").map(str::to_string)),
+        "import_refused" => labeled("Import refused", text(b, "reason").map(str::to_string)),
+        "import_failed" => labeled("Import failed", text(b, "reason").map(str::to_string)),
+        "import_closed" if text(b, "to") == Some("cancelled") => "Import canceled".to_string(),
+        "import_closed" => labeled("Import closed", text(b, "reason").map(str::to_string)),
         // What the owner asked of a manager.
         "search_sent" => {
             let who = integration("manager");
@@ -721,12 +767,33 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 None => format!("Search accepted by {who}"),
             }
         }
+        // A native grab names its download client, a manager's grab its manager.
+        "release_grabbed" if text(b, "client").is_some() => labeled(
+            &format!("Sent to {}", integration("client")),
+            text(b, "release").map(str::to_string),
+        ),
         "release_grabbed" => {
             let who = integration("manager");
             labeled(
                 &format!("Grabbed by {who}"),
                 text(b, "release").map(str::to_string),
             )
+        }
+        // A Native automatic search: the release it took and sent, the reason it was not sent,
+        // or why the decision took nothing.
+        "search_decided" => {
+            let n = int(b, "candidates").unwrap_or(0);
+            let judged = units::counted(n, "release", "releases");
+            let reason = b
+                .get("reason")
+                .and_then(|r| text(r, "label"))
+                .map(str::to_string);
+            match (text(b, "action"), text(b, "release"), text(b, "not_sent")) {
+                (Some("take"), _, Some(why)) => format!("Chosen from {judged}, not sent: {why}"),
+                (Some("take"), Some(release), None) => format!("Chosen from {judged}: {release}"),
+                _ if n == 0 => labeled("Nothing chosen", reason),
+                _ => labeled(&format!("Nothing chosen from {judged}"), reason),
+            }
         }
         "download_import_forced" => format!("Import requested from {}", integration("manager")),
         "download_queue_removed" => {
@@ -1017,6 +1084,22 @@ pub fn summary(e: &Event, names: &Names) -> String {
             }
         }
         "notification_channel_removed" => "Deleted".to_string(),
+        "notification_channel_tested" => {
+            let kind = text(b, "type")
+                .and_then(crate::notify::model::ChannelType::parse)
+                .map_or("Channel", |kind| kind.label());
+            let host = text(b, "host").unwrap_or_default();
+            let outcome = if text(b, "outcome") == Some("sent") {
+                "sent"
+            } else {
+                "failed"
+            };
+            if host.is_empty() {
+                format!("{kind} test {outcome}")
+            } else {
+                format!("{kind} test to {host} {outcome}")
+            }
+        }
         "integrations_pruned" => {
             let gone = list(&b["catalog"], "engines");
             let copies = int(&b["catalog"], "copies").unwrap_or(0);
@@ -1115,13 +1198,37 @@ pub fn summary(e: &Event, names: &Names) -> String {
         ),
         "request_status_changed" => {
             let to = text(b, "to").unwrap_or("");
-            let mut line = capital(status_words(to));
-            if let Some(from) = text(b, "from").filter(|f| *f != to) {
+            let from = text(b, "from");
+            // An approval reads as one, whatever word Seerr moved the request to.
+            let mut line = match from {
+                Some(from) if crate::requests::rules::is_approval(from, to) && to != "approved" => {
+                    format!("Approved and {}", status_words(to))
+                }
+                Some(from) if crate::requests::rules::is_approval(from, to) => {
+                    "Approved".to_string()
+                }
+                _ => capital(status_words(to)),
+            };
+            if let Some(from) = from.filter(|f| *f != to) {
                 line.push_str(&format!(", was {}", status_words(from)));
             }
             line
         }
         "request_removed" => "Removed from Seerr".to_string(),
+        "request_account_removed" => {
+            // Taken out with the Seerr integration at the start, or no longer listed by Seerr.
+            let gone = if b.get("pruned").and_then(Value::as_bool) == Some(true) {
+                "Removed with the Seerr integration"
+            } else {
+                "Removed from Seerr"
+            };
+            match text(b, "portal_access") {
+                Some("ended") => format!("{gone}, no longer allowed on {}", names.portal),
+                Some("kept") => format!("{gone}, still allowed on {}", names.portal),
+                _ => gone.to_string(),
+            }
+        }
+        "request_intent_failed" => format!("Set failed, unreadable on {}", names.portal),
         "request_intent_shadowed" => {
             let gate = match b.get("gate").and_then(Value::as_str) {
                 Some("approve") => ", within the season limit",

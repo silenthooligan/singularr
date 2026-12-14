@@ -21,7 +21,7 @@ pub const IMPORTED: &str = "imported";
 /// A staged run a worker is on is shown as this. A service's run never stores it; a run of the
 /// processing controller does, while a worker in Tdarr is on it.
 pub const WORKING: &str = "working";
-/// The processing controller's own states (`docs/processing-controller.md`, section 8): a run
+/// The processing controller's own states (`.agent/topics/processing-controller.md`, section 8): a run
 /// waits in Singularr's queue, is handed to Tdarr and waits there, a worker is on it, its output
 /// is handed back. It closes imported, placed, not needed, refused, failed or cancelled.
 pub const QUEUED: &str = "queued";

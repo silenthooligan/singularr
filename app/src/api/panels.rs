@@ -112,6 +112,7 @@ pub struct TypeField {
 
 /// A type of integration this version knows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct IntegrationKind {
     #[serde(rename = "type")]
     pub kind: String,
@@ -127,9 +128,18 @@ pub struct IntegrationKind {
     /// words.
     pub writes: Vec<String>,
     pub fields: Vec<TypeField>,
+    /// A configured integration of this type selects the Connected management path: a
+    /// manager (`IntegrationType::external_manager`).
+    pub selects_connected: bool,
 }
 
+/// Whether this version imports a completed download into a Native library itself. False
+/// until Native import lands: on the Native path a completed download stays in the download
+/// client.
+pub const NATIVE_IMPORT: bool = false;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct IntegrationPanels {
     /// Always false in this version: integrations are added in the environment or the instance
     /// file.
@@ -139,6 +149,14 @@ pub struct IntegrationPanels {
     pub groups: Vec<IntegrationGroup>,
     pub types: Vec<IntegrationKind>,
     pub integrations: Vec<IntegrationPanel>,
+    /// The library placement worker is configured (`SINGULARR_PLACEMENT_SOCKET`): the one
+    /// writer of library files, which the import of a Native library needs. Configured, not
+    /// asked: the doctor checks that it answers.
+    pub placement_worker: bool,
+    /// Singularr imports completed downloads into Native libraries itself: false in this
+    /// version, where a completed download stays in the download client. The pages say what
+    /// fills Import from it.
+    pub native_import: bool,
 }
 
 /// One check of an integration: a pass of one of its jobs, a test, or a change between up and
@@ -312,6 +330,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             available: true,
             reads: reads.iter().map(|r| r.to_string()).collect(),
             writes: Vec::new(),
+            selects_connected: false,
             fields: vec![type_field(
                 field,
                 secret,
@@ -373,28 +392,18 @@ fn kind_of(m: &Manifest) -> IntegrationKind {
         reads: m.reads.iter().map(|r| r.to_string()).collect(),
         writes: m.actions.iter().map(|a| a.label.to_string()).collect(),
         fields,
+        selects_connected: IntegrationType::parse(m.type_id)
+            .is_some_and(IntegrationType::external_manager),
     }
 }
 
-/// An address without a user name or password in it.
-pub fn without_credentials(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let host_end = rest.find('/').unwrap_or(rest.len());
-            match rest[..host_end].rsplit_once('@') {
-                Some((_, host)) => format!("{scheme}://{host}{}", &rest[host_end..]),
-                None => url.to_string(),
-            }
-        }
-        None => url.to_string(),
-    }
-}
-
+/// An integration's address as shown: without a user, a password or a query
+/// (`core::config::redact_url`), and Plex's without its token.
 pub(super) fn integration_address(i: &Integration) -> Option<String> {
     if i.kind == IntegrationType::Plex {
         crate::core::config::visible_plex_url(i.url.as_deref(), i.secret.as_deref())
     } else {
-        i.url.as_deref().map(without_credentials)
+        i.url.as_deref().map(crate::core::config::redact_url)
     }
 }
 
@@ -537,7 +546,7 @@ pub struct LibraryPanel {
     pub management: Option<crate::catalog::configuration::Mode>,
     pub id: String,
     pub name: String,
-    /// `movie`, `show`, `music`, `homevideo` or `photo`.
+    /// `movie`, `show`, `music`, `homevideo`, `photo`, or `video` (a library of other videos).
     pub kind: String,
     /// The media server's section key; absent for a manager's own library.
     pub plex_key: Option<String>,
@@ -561,8 +570,20 @@ pub struct LibraryPanel {
     pub profile: Option<String>,
     /// Every profile the policy gives its manager.
     pub profiles: Vec<String>,
-    /// When what it holds was last read: the server's or the manager's last pass.
+    /// When what it holds was last read: the server's or the manager's last pass, or the last
+    /// scan of its folders.
     pub scanned: Option<DateTime<Utc>>,
+    /// Why the last scan of its folders failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+    /// The folder whose short listing its last scan refused, with the counts: the scan was not
+    /// applied, and the owner may apply it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_refused: Option<crate::catalog::folders::ScanRefusal>,
+    /// The folders of the movie scan for files no manager tracks that lie in or over its
+    /// folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -576,6 +597,10 @@ pub struct LibraryPanels {
     pub libraries: Vec<LibraryPanel>,
     /// The number of libraries.
     pub total: i64,
+    /// The mount each kind of library takes its folders from, with where it comes from, and the
+    /// movie scan's folders; for the owner and keys with the settings grant.
+    #[serde(default)]
+    pub mounts: Vec<crate::catalog::folders::LibraryMount>,
 }
 
 /// The profiles (lanes) the policy gives a manager, by id.
@@ -653,6 +678,9 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
             profile: profiles.first().cloned(),
             profiles,
             scanned: last(Some(manager.as_str())),
+            scan_error: None,
+            scan_refused: None,
+            scan_folders: Vec::new(),
             manager: Some(manager),
         }
     };
@@ -694,6 +722,9 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                     profile: None,
                     profiles: Vec::new(),
                     scanned: last(s.integration.as_deref()),
+                    scan_error: None,
+                    scan_refused: None,
+                    scan_folders: Vec::new(),
                     kind,
                 });
             }
@@ -951,14 +982,14 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
         ),
         "plays" => (format!("{of} play history"), "Plays, people and devices"),
         "music" => (
-            "Music folder scan".to_string(),
+            "Music library scan".to_string(),
             "Artists, albums, covers and formats",
         ),
-        "home-movies" => ("Home movies folder scan".to_string(), "Video files"),
-        "movie-folders" => (
-            "Movie root folder scan".to_string(),
-            "Files no manager tracks",
+        "home-movies" => (
+            "Video library scan".to_string(),
+            "Home videos and other videos",
         ),
+        "movie-folders" => ("Movie folder scan".to_string(), "Files no manager tracks"),
         "locations" => (
             "Location database".to_string(),
             "DB-IP City Lite, monthly while the download is on",
@@ -1111,14 +1142,21 @@ pub fn worst<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
 
 /// The checks a configuration gives on its own: its warnings and the edge token.
 pub fn config_checks(config: &Config) -> Vec<CheckView> {
-    let mut out = vec![if config.warnings.is_empty() {
+    config_checks_with(config, None)
+}
+
+/// [`config_checks`] with a warning the configuration alone cannot give
+/// ([`crate::settings::path_warning`]).
+pub fn config_checks_with(config: &Config, more: Option<String>) -> Vec<CheckView> {
+    let warnings: Vec<String> = config.warnings.iter().cloned().chain(more).collect();
+    let mut out = vec![if warnings.is_empty() {
         check("configuration", "Configuration", "ok", "No warnings")
     } else {
         check(
             "configuration",
             "Configuration",
             "warn",
-            config.warnings.join("; "),
+            warnings.join("; "),
         )
     }];
     out.push(
@@ -1135,11 +1173,12 @@ pub fn config_checks(config: &Config) -> Vec<CheckView> {
                 "ok",
                 "Not set; no trusted proxy",
             ),
+            // A listed proxy without a token: its identity headers are refused (r9-2).
             (false, false) => check(
                 "edge-token",
                 "Edge token",
-                "warn",
-                "Not set; identity headers trusted by proxy address",
+                "down",
+                "Not set; identity headers from the trusted proxy are refused",
             ),
         },
     );

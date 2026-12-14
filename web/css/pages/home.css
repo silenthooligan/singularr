@@ -42,6 +42,7 @@
   .home-why { white-space: normal; }
   .home-why .mq-state { white-space: normal; align-items: flex-start; }
   .home-why .mq-state .mq-dot { margin-block-start: 5px; }
+  .home-need-links { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 6px; }
   .home-why small { white-space: nowrap; }
   .home-ask small { max-inline-size: 300px; }
   .home-int { color: var(--text-2); }
@@ -80,7 +81,9 @@
 
   .home-storage { gap: var(--s4); }
   .home-path { font-size: var(--fs-xs); margin-inline-start: 4px; }
-  .home-int-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; gap: 10px; align-items: center; min-block-size: 38px; padding: 4px 14px; border-block-start: 1px solid var(--line); font-size: var(--fs-md); }
+  /* One set of columns for every row: the names take the room the longest needs, up to half the panel. */
+  .home-int-list { display: grid; grid-template-columns: fit-content(50%) minmax(0, 1fr) auto; column-gap: 10px; }
+  .home-int-row { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; min-block-size: 38px; padding: 4px 14px; border-block-start: 1px solid var(--line); font-size: var(--fs-md); }
   .home-int-row:first-child { border-block-start: 0; }
   .home-int-row:hover { background: var(--head); color: inherit; }
   .home-int-row b { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

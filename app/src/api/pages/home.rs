@@ -231,6 +231,7 @@ pub async fn home(state: &AppState) -> AppResult<Home> {
             tone: None,
             act: None,
             page: None,
+            holds: Vec::new(),
         })
         .chain(bell.into_iter().map(|a| HomeAttention {
             id: a.id,
@@ -241,6 +242,7 @@ pub async fn home(state: &AppState) -> AppResult<Home> {
             tone: Some(a.tone),
             act: a.act,
             page: a.page,
+            holds: a.holds,
         }))
         .collect();
     attention.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.id.cmp(&b.id)));

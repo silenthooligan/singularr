@@ -1,4 +1,5 @@
-//! Read the home movies folder: one tape per video file, its size, and what its name says.
+//! Read a folder of a home video or other video library: one recording per video file, its
+//! size, and what its name says.
 //! Plain parsing and a walk with `std::fs`, so it is tested on any machine.
 //!
 //! A name reads as `Years - Event - Event`:

@@ -2,3 +2,21 @@
 .mq-import-choices legend { margin-block-end: .5rem; }
 .mq-import-choices label { display: flex; align-items: baseline; gap: .6rem; padding: .5rem 0; }
 .mq-import-choices small { display: block; overflow-wrap: anywhere; color: var(--muted); }
+
+/* A download's Native import in its drawer: each file to import as a file card, with its target name and why it
+   waits; the files set aside as a list under them. */
+.ac-import-files { margin-block-start: var(--s3); }
+.ac-import-file { cursor: default; }
+.ac-import-file:hover { border-color: var(--line); }
+.ac-import-target { border-block-start: 1px solid var(--line); }
+.ac-import-target > span { flex: none; color: var(--text-2); font-weight: 600; }
+.ac-import-why { margin: 0; padding: 9px 16px 11px; border-block-start: 1px solid var(--line); background: var(--head); color: var(--text-2); font-size: var(--fs-sm); }
+.ac-import-why[data-tone="bad"] { color: var(--bad); }
+.ac-import-why[data-tone="warn"] { color: var(--warn); }
+.ac-import-reason { display: block; margin-block-start: 2px; color: var(--text-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.ac-import-note { margin-block-start: var(--s3); }
+.ac-import-aside { margin-block-start: var(--s3); }
+.ac-import-aside ul { display: grid; gap: var(--s2); margin: var(--s2) 0 0; padding: 0; list-style: none; }
+.ac-import-aside li { display: grid; gap: 2px; min-inline-size: 0; }
+.ac-import-aside code { color: var(--text); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.ac-import-aside small { color: var(--text-2); font-size: var(--fs-sm); }

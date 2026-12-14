@@ -5,12 +5,15 @@ use super::state::AppState;
 use crate::catalog::{
     configuration::Mode,
     defined::{self, DefinedLibrary, LibraryDefinition, LibraryDestination},
+    folders::{self as library_folders, LibraryMount, ScanRefusal},
 };
 use crate::core::{
     auth::Caller,
     error::{AppError, AppResult},
     journal::event,
+    model::ScanReport,
     schema::ProblemDoc,
+    units,
 };
 use axum::{
     Extension, Json,
@@ -30,7 +33,52 @@ pub(super) struct LibraryCreationOptions {
     show: LibraryManagementOptions,
     #[serde(rename = "plexSources")]
     plex_sources: Vec<defined::PlexSourceOption>,
+    /// The download clients a grab goes to, each with the categories it lists.
+    #[serde(rename = "downloadClients")]
+    download_clients: Vec<ClientCategories>,
+    /// The mount each kind of library chooses its folders under, with where it comes from, and
+    /// the movie scan's folders.
+    mounts: Vec<LibraryMount>,
 }
+
+/// A download client that adds releases, and the categories it files them under.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClientCategories {
+    id: String,
+    name: String,
+    /// `torrent` or `usenet`.
+    protocol: String,
+    /// Null when the client did not answer in time or lists none.
+    categories: Option<Vec<String>>,
+}
+
+/// Each download client that adds releases, with the categories it lists now.
+async fn client_categories(s: &AppState) -> Vec<ClientCategories> {
+    let reads = s
+        .engines
+        .download_clients
+        .iter()
+        .filter(|c| c.adds())
+        .map(|c| async move {
+            let listed = tokio::time::timeout(Duration::from_secs(3), c.categories()).await;
+            ClientCategories {
+                id: c.id().to_string(),
+                name: s
+                    .config
+                    .integration(c.id())
+                    .map_or(c.id(), |i| i.name.as_str())
+                    .to_string(),
+                protocol: c.protocol().as_str().to_string(),
+                categories: match listed {
+                    Ok(Ok(categories)) => categories,
+                    _ => None,
+                },
+            }
+        });
+    futures::future::join_all(reads).await
+}
+
 #[utoipa::path(get,path="/api/v1/libraries/options",tag="catalog",responses((status=200,body=LibraryCreationOptions)))]
 pub(super) async fn library_editor_options(
     State(s): State<AppState>,
@@ -39,6 +87,8 @@ pub(super) async fn library_editor_options(
         movie: library_configuration::options(&s, "movie"),
         show: library_configuration::options(&s, "show"),
         plex_sources: defined::source_options(&s.pool).await?,
+        download_clients: client_categories(&s).await,
+        mounts: library_folders::mounts(&s.config),
     }))
 }
 
@@ -57,6 +107,10 @@ pub(super) struct FolderQuery {
 #[serde(rename_all = "camelCase")]
 pub(super) struct LibraryFolderPage {
     root: Option<String>,
+    /// Where the mount comes from: `environment` or `default`; `unset` when nothing names one.
+    source: String,
+    /// The variable that names the mount.
+    variable: String,
     relative: String,
     visible: bool,
     workspace_writable: Option<bool>,
@@ -65,12 +119,12 @@ pub(super) struct LibraryFolderPage {
     more: bool,
 }
 
-fn mount<'a>(s: &'a AppState, kind: &str) -> AppResult<Option<&'a str>> {
-    match kind {
-        "movie" => Ok(s.config.native_storage.movies.as_deref()),
-        "show" => Ok(s.config.native_storage.shows.as_deref()),
-        _ => Err(AppError::bad_request("Choose Movies or Shows.")),
-    }
+/// The mount a library of this kind chooses its folders under, with where it comes from.
+fn mount(s: &AppState, kind: &str) -> AppResult<LibraryMount> {
+    library_folders::mounts(&s.config)
+        .into_iter()
+        .find(|m| m.kind == kind && m.purpose == "library")
+        .ok_or_else(|| AppError::bad_request("Choose a library type."))
 }
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 async fn probe(
@@ -107,13 +161,16 @@ pub(super) async fn library_folders(
             "Choose a directory within the library mount.",
         ));
     }
-    let root = mount(&s, &q.kind)?;
+    let mount = mount(&s, &q.kind)?;
+    let root = mount.paths.first();
     let page = match root {
         Some(root) => probe(root, &q.relative, &q.prefix, true).await?,
         None => None,
     };
     let mut answer = LibraryFolderPage {
-        root: root.map(str::to_owned),
+        root: root.cloned(),
+        source: mount.source.clone(),
+        variable: mount.variable.clone(),
         relative: q.relative,
         visible: false,
         workspace_writable: None,
@@ -131,6 +188,50 @@ pub(super) async fn library_folders(
     Ok(Json(answer))
 }
 
+/// A download category as the owner typed it: trimmed, empty for none. 64 characters at most,
+/// printable, no comma, no backslash, no slash at either end.
+fn category_of(text: Option<String>) -> AppResult<Option<String>> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let c = text.trim();
+    if c.is_empty() {
+        return Ok(None);
+    }
+    if c.chars().count() > 64
+        || c.chars()
+            .any(|ch| ch.is_control() || ch == ',' || ch == '\\')
+        || c.starts_with('/')
+        || c.ends_with('/')
+    {
+        return Err(AppError::bad_request(
+            "Use a download category of up to 64 characters without commas or backslashes.",
+        ));
+    }
+    Ok(Some(c.to_owned()))
+}
+
+/// A new download category, checked against the categories each download client that adds
+/// releases lists. A client that does not answer in time, or lists none, is not asked to agree.
+async fn check_category(s: &AppState, category: &str) -> AppResult<()> {
+    for client in s.engines.download_clients.iter().filter(|c| c.adds()) {
+        let listed = tokio::time::timeout(Duration::from_secs(4), client.categories()).await;
+        if let Ok(Ok(Some(categories))) = listed
+            && !categories.iter().any(|c| c == category)
+        {
+            let name = s
+                .config
+                .integration(client.id())
+                .map_or(client.id(), |i| i.name.as_str())
+                .to_string();
+            return Err(AppError::bad_request(format!(
+                "{name} has no category {category}."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
     let name = d.choices.display_name.as_deref().unwrap_or_default().trim();
     if name.is_empty() || name.chars().count() > 160 || name.chars().any(char::is_control) {
@@ -139,12 +240,25 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
         ));
     }
     d.choices.display_name = Some(name.to_owned());
-    if !matches!(d.kind.as_str(), "movie" | "show") || d.choices.mode == Mode::Discovery {
+    d.download_category = category_of(d.download_category.take())?;
+    if !defined::KINDS.contains(&d.kind.as_str()) || d.choices.mode == Mode::Discovery {
         return Err(AppError::bad_request(
-            "Choose a movie or show library and its management mode.",
+            "Choose a library type and its management mode.",
         ));
     }
-    if d.plex_source.as_ref().is_some_and(|b| b.kind != d.kind) {
+    // Music, home videos and other videos have no acquisition: they are catalogs of their folders.
+    if library_folders::reads_folders(&d.kind) {
+        if d.choices.mode != Mode::Catalog {
+            return Err(AppError::bad_request(
+                "Music, home video and other video libraries are catalog only.",
+            ));
+        }
+        d.download_category = None;
+    }
+    if d.plex_source
+        .as_ref()
+        .is_some_and(|b| b.kind != defined::section_kind(&d.kind))
+    {
         return Err(AppError::bad_request(
             "Choose a Plex section with the same media type as this library.",
         ));
@@ -154,12 +268,68 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
             "Choose up to 16 destination folders.",
         ));
     }
+    // A root is kept as its mount is named: without a last slash.
+    for x in &mut d.destinations {
+        x.root = library_folders::trimmed(&x.root).to_owned();
+    }
     for (i, x) in d.destinations.iter().enumerate() {
         if !folders::valid_relative(&x.relative) || d.destinations[..i].contains(x) {
             return Err(AppError::bad_request(
                 "Choose distinct destination folders within the library mount.",
             ));
         }
+    }
+    // A folder Singularr reads is read once: no folder of the library is, holds or lies in
+    // another.
+    if library_folders::reads_folders(&d.kind) {
+        let paths = folder_paths(d);
+        for (i, a) in paths.iter().enumerate() {
+            if paths[..i].iter().any(|b| library_folders::overlaps(a, b)) {
+                return Err(AppError::bad_request(
+                    "Choose folders that do not overlap each other.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn folder_paths(d: &LibraryDefinition) -> Vec<String> {
+    d.destinations
+        .iter()
+        .map(|x| library_folders::folder_path(&x.root, &x.relative))
+        .collect()
+}
+
+/// A library whose folders Singularr reads shares none with another active one: no folder is,
+/// holds or lies in one of another library. One music library at most.
+async fn check_folders(
+    conn: &mut sqlx::PgConnection,
+    d: &LibraryDefinition,
+    except: Option<&str>,
+) -> AppResult<()> {
+    if !library_folders::reads_folders(&d.kind) {
+        return Ok(());
+    }
+    if d.kind == "music" {
+        let other: Option<String> = sqlx::query_scalar(
+            "SELECT definition->'choices'->>'displayName' FROM defined_libraries
+             WHERE NOT archived AND definition->>'kind' = 'music' AND id IS DISTINCT FROM $1
+             ORDER BY id LIMIT 1",
+        )
+        .bind(except)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(name) = other {
+            return Err(AppError::bad_request(format!(
+                "One music library at most. Add the folders to {name}."
+            )));
+        }
+    }
+    if let Some(name) = library_folders::overlapping(conn, except, &folder_paths(d)).await? {
+        return Err(AppError::bad_request(format!(
+            "Choose a folder that does not overlap {name}."
+        )));
     }
     Ok(())
 }
@@ -169,10 +339,16 @@ async fn validate(
     d: &mut LibraryDefinition,
     previous: &[LibraryDestination],
 ) -> AppResult<()> {
-    library_configuration::validate(&mut d.choices, &library_configuration::options(s, &d.kind))?;
-    let root = mount(s, &d.kind)?;
+    let options = if library_folders::reads_folders(&d.kind) {
+        library_configuration::catalog_options()
+    } else {
+        library_configuration::options(s, &d.kind)
+    };
+    library_configuration::validate(&mut d.choices, &options)?;
+    let mount = mount(s, &d.kind)?;
+    let root = mount.paths.first().map(String::as_str);
     let checks=d.destinations.iter().filter(|x| !previous.contains(x)).map(|x|async move {
-        if root != Some(x.root.as_str()) || !probe(&x.root,&x.relative,"",false).await?.is_some_and(|p|p.facts.visible==Some(true)) {
+        if root != Some(library_folders::trimmed(&x.root)) || !probe(&x.root,&x.relative,"",false).await?.is_some_and(|p|p.facts.visible==Some(true)) {
             return Err(AppError::bad_request("This destination is unavailable or its mount changed. Choose the folder again."));
         }
         Ok(())
@@ -206,9 +382,16 @@ pub(super) async fn create_library(
     let actor = caller.actor();
     let key = super::acts::key_of(&headers, &actor, "")?;
     normalize(&mut d)?;
+    // Read before the journal is held: a client may take seconds to list its categories.
+    if let Some(category) = &d.download_category {
+        check_category(&s, category).await?;
+    }
     let mut tx = s.journal.begin(&s.pool).await?;
     if d.plex_source.is_some() {
         crate::catalog::store::lock_inventory(tx.conn()).await?;
+    }
+    if defined::replay(tx.conn(), &key, &d).await?.is_none() {
+        check_folders(tx.conn(), &d, None).await?;
     }
     let inserted = match defined::insert(tx.conn(), &key, &d).await {
         Err(e) if link_collision(&e) => {
@@ -280,7 +463,23 @@ pub(super) async fn update_defined_library(
     ApiPath(id): ApiPath<String>,
     ApiJson(mut u): ApiJson<UpdateLibraryDefinition>,
 ) -> AppResult<Response> {
+    // Omitted, the download category is kept for older clients. Empty, it is cleared.
+    let keep_category = u.definition.download_category.is_none();
     normalize(&mut u.definition)?;
+    // A new category is checked before the journal is held.
+    if let Some(category) = u.definition.download_category.clone() {
+        let before = {
+            let mut conn = s.pool.acquire().await?;
+            defined::read(&mut conn, &id).await?
+        };
+        if before
+            .as_ref()
+            .and_then(|b| b.definition.download_category.as_deref())
+            != Some(category.as_str())
+        {
+            check_category(&s, &category).await?;
+        }
+    }
     let mut tx = s.journal.begin(&s.pool).await?;
     let current = defined::read(tx.conn(), &id)
         .await?
@@ -305,6 +504,11 @@ pub(super) async fn update_defined_library(
             .plex_source
             .clone_from(&current.definition.plex_source);
     }
+    if keep_category {
+        u.definition
+            .download_category
+            .clone_from(&current.definition.download_category);
+    }
     if current.definition.plex_source != u.definition.plex_source {
         crate::catalog::store::lock_inventory(tx.conn()).await?;
         if let Some(binding) = &u.definition.plex_source
@@ -318,6 +522,7 @@ pub(super) async fn update_defined_library(
     if current.definition == u.definition {
         return Ok(Json(current).into_response());
     }
+    check_folders(tx.conn(), &u.definition, Some(&id)).await?;
     validate(&s, &mut u.definition, &current.definition.destinations).await?;
     let changed = match defined::change(tx.conn(), &id, u.revision, &u.definition).await {
         Err(e) if link_collision(&e) => {
@@ -330,6 +535,20 @@ pub(super) async fn update_defined_library(
             "This library changed. Reopen its configuration before saving.",
         ));
     };
+    // One folder out and one in, music: the artists of the old folder move to the new one,
+    // keeping their ids; the next scan keeps those at the same place there. Recordings never
+    // move by name: the scan relinks a recording whose file it finds by size, with its notes.
+    if u.definition.kind == "music" {
+        let (before, after) = (
+            folder_paths(&current.definition),
+            folder_paths(&u.definition),
+        );
+        let gone: Vec<&String> = before.iter().filter(|f| !after.contains(f)).collect();
+        let added: Vec<&String> = after.iter().filter(|f| !before.contains(f)).collect();
+        if let ([from], [to]) = (gone.as_slice(), added.as_slice()) {
+            library_folders::move_rows(tx.conn(), &id, from, to).await?;
+        }
+    }
     tx.append_one(event(
         "library_updated",
         "library",
@@ -340,6 +559,106 @@ pub(super) async fn update_defined_library(
     .await?;
     tx.commit().await?;
     Ok(Json(saved).into_response())
+}
+
+/// What the owner confirmed in Apply scan: the rows the refused folder loses, as the dialog
+/// stated them.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ApplyScan {
+    /// The albums removed or recordings marked missing that the owner confirmed. A folder that
+    /// would lose more is refused again.
+    gone: u64,
+}
+
+/// Apply the short listing a library's last scan refused: its scan runs once with that folder's
+/// albums removed or recordings marked missing (their notes kept), as far as the count the owner
+/// confirmed. A folder that would lose more is refused again (409, `Scan changed`). Nothing of
+/// it is kept for later scans.
+#[utoipa::path(post,path="/api/v1/libraries/{id}/apply-scan",tag="catalog",params(("id"=String,Path)),request_body=ApplyScan,responses((status=200,body=ScanReport),(status=404,body=ProblemDoc),(status=409,description="No refused scan to apply, or the folder would lose more than confirmed")))]
+pub(super) async fn apply_scan(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<ApplyScan>,
+) -> AppResult<Response> {
+    let library = library_folders::active(&s.pool, &library_folders::FOLDER_KINDS)
+        .await?
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or_else(|| AppError::not_found("Library not found."))?;
+    let music = library.kind == "music";
+    let Some(refused) = refusal_of(&s.pool, &id).await? else {
+        return Ok(super::config::conflict_of(
+            "Nothing to apply",
+            "The last scan of this library was applied.",
+        ));
+    };
+    if more_than(&refused, body.gone) {
+        return Ok(scan_changed(music, &refused));
+    }
+    let applied = library_folders::Applied {
+        library: &id,
+        folder: &refused.folder,
+        gone: usize::try_from(body.gone).unwrap_or(usize::MAX),
+    };
+    let actor = caller.actor();
+    let ran = if music {
+        crate::music::service::apply_now(&s.pool, &actor, applied).await
+    } else {
+        crate::homemovies::service::scan_with(
+            &s.pool,
+            &s.journal,
+            &s.home_movies,
+            &actor,
+            Some(applied),
+        )
+        .await
+    };
+    match ran {
+        Ok(report) => Ok(Json(report).into_response()),
+        Err(e) => {
+            // Refused again: the folder would lose more than the owner confirmed, or another
+            // folder of the library is short now.
+            if let Some(now) = refusal_of(&s.pool, &id).await?
+                && (now.folder != refused.folder || more_than(&now, body.gone))
+            {
+                return Ok(scan_changed(music, &now));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The short listing a library's last scan refused, if it did.
+async fn refusal_of(pool: &sqlx::PgPool, id: &str) -> AppResult<Option<ScanRefusal>> {
+    Ok(library_folders::scans(pool)
+        .await?
+        .into_iter()
+        .find(|r| r.library_id == id)
+        .and_then(|r| r.refusal()))
+}
+
+/// Whether a refused folder loses more rows than the owner confirmed.
+fn more_than(refused: &ScanRefusal, confirmed: u64) -> bool {
+    u64::try_from(refused.gone).unwrap_or(0) > confirmed
+}
+
+/// The answer to an Apply scan that no longer matches the refusal: what the folder would lose
+/// now. The owner reviews it again.
+fn scan_changed(music: bool, refused: &ScanRefusal) -> Response {
+    let what = if music {
+        format!(
+            "{} would be removed.",
+            units::counted(refused.gone, "album", "albums")
+        )
+    } else {
+        format!(
+            "{} would be marked missing.",
+            units::counted(refused.gone, "recording", "recordings")
+        )
+    };
+    super::config::conflict_of("Scan changed", &what)
 }
 
 #[derive(Deserialize, IntoParams)]

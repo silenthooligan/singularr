@@ -130,6 +130,11 @@ pub struct Workflow<'a> {
 }
 
 type Result<T> = std::result::Result<T, AcquireError>;
+
+/// The approval's answer while a portal transaction holds the viewer past intake's wait (409).
+const VIEWER_BUSY: &str =
+    "A portal sign-in or request of this viewer is in progress. Try again in a moment.";
+
 fn conflict(message: &str) -> AcquireError {
     AcquireError::NotOffered(message.into())
 }
@@ -286,7 +291,17 @@ impl Workflow<'_> {
         if first.intent_state == "new"
             && let Some(intent) = super::store::intent(self.pool, id).await?
         {
-            super::intents::process_one(self.pool, self.journal, self.rules, &intent).await?;
+            // Intake waits a bounded time for the viewer: a portal sign-in or request of that
+            // viewer in progress, or a stalled one, is a busy answer, not a database failure.
+            super::intents::process_one(self.pool, self.journal, self.rules, &intent)
+                .await
+                .map_err(|e| {
+                    if crate::core::store::lock_timed_out(&e) {
+                        AcquireError::Busy(VIEWER_BUSY.into())
+                    } else {
+                        AcquireError::Db(e)
+                    }
+                })?;
         }
         let (mut tx, f) = self.locked(id).await?;
         if f.version > 0 {

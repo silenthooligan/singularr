@@ -1,5 +1,6 @@
 //! Activity: the queue from the downloads the server tracks (joined with what the managers'
-//! queues say, stored by the sync), the managers' history and their wanted lists.
+//! queues say, stored by the sync, and with the native grabs that name them), the grabs no
+//! download is listed for yet, the managers' history and their wanted lists.
 
 use super::cards::Cards;
 use super::labels::{self, HeldFacts};
@@ -8,6 +9,7 @@ use super::model::{
     Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRow, TimelineStep, TitleCard,
     TraceStep, WantedRow,
 };
+use crate::acquire::grabs::store::{self as grabs, GrabRow};
 use crate::acquire::refusal;
 use crate::api::state::AppState;
 use crate::catalog::model::TitleKind;
@@ -16,6 +18,8 @@ use crate::core::config::ArrKind;
 use crate::core::error::AppResult;
 use crate::core::model::Event;
 use crate::core::store as core_store;
+use crate::import::model::ImportRow;
+use crate::import::store as import_store;
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
 use crate::requests::store as requests_store;
@@ -103,6 +107,30 @@ fn timeline(events: &[&Event], client: &str, owned: bool, usenet: bool) -> Vec<T
                 "download_orphaned" => ("unassigned", reason.unwrap_or_default()),
                 // The owner had the manager import it as it is.
                 "download_import_forced" => ("importing", "Import anyway".to_string()),
+                // Its Native import: each step with its words, its waits, how it closed.
+                "import_moved" => {
+                    let detail = text(e, "detail");
+                    match text(e, "to").as_str() {
+                        "examined" => ("examined", detail),
+                        "decided" => ("decided", detail),
+                        "named" => ("named", detail),
+                        "found" => ("importing", detail),
+                        _ => return None,
+                    }
+                }
+                // A wait that needs nothing of the owner reads as Waiting; any other needs
+                // attention.
+                "import_waiting" if crate::import::expected(&text(e, "class")) => {
+                    ("waiting", text(e, "reason"))
+                }
+                "import_waiting" | "import_unmatched" => ("attention", text(e, "reason")),
+                "import_refused" => ("refused", text(e, "reason")),
+                "import_failed" => ("failed", text(e, "reason")),
+                "import_closed" if text(e, "to") == "cancelled" => {
+                    ("canceled", "Import canceled".to_string())
+                }
+                "import_closed" if text(e, "to") == "not_needed" => ("declined", text(e, "reason")),
+                "import_closed" => ("completed", text(e, "reason")),
                 _ => return None,
             };
             Some(TimelineStep {
@@ -114,17 +142,227 @@ fn timeline(events: &[&Event], client: &str, owned: bool, usenet: bool) -> Vec<T
         .collect()
 }
 
+/// A text field of an event's body, empty when it has none.
+fn text(e: &Event, key: &str) -> String {
+    e.body
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The stage of a download whose Native import stands so: importing while it is open, refused
+/// or failed as it closed; else the download's own.
+fn import_stage(import: &ImportRow) -> Option<&'static str> {
+    match import.state.as_str() {
+        _ if import.open() => Some("importing"),
+        "refused" => Some("refused"),
+        "failed" => Some("failed"),
+        _ => None,
+    }
+}
+
+/// What needs the owner of a download's Native import: what it waits for when the owner can act
+/// on it, or why it was refused or failed. The stop of this part and the waits that clear on
+/// their own or wait for a later part need nothing.
+fn import_attention(import: &ImportRow) -> Option<QueueAttention> {
+    let (reason, since) = if import.open() {
+        if import
+            .wait_class
+            .as_deref()
+            .is_some_and(crate::import::expected)
+        {
+            return None;
+        }
+        (import.wait_reason.clone()?, import.waiting_since)
+    } else if matches!(import.state.as_str(), "refused" | "failed") {
+        (import.closed_why.clone()?, import.closed_at)
+    } else {
+        return None;
+    };
+    Some(QueueAttention {
+        reason,
+        since,
+        message: None,
+    })
+}
+
 /// The last time one of these events happened.
 fn last_of(events: &[&Event], kind: &str) -> Option<DateTime<Utc>> {
     events.iter().rev().find(|e| e.kind == kind).map(|e| e.at)
 }
 
-/// Every download the server tracks, newest first. With `full`, each row also carries its
-/// score and trace, its timeline and the request for its title; without, only what the
-/// counts and the attention list need.
+/// Every download the server tracks, newest first, then the grabs no download is listed for
+/// yet. With `full`, each row also carries its score and trace, its timeline and the request for
+/// its title; without, only what the counts and the attention list need.
 pub async fn queue(state: &AppState, full: bool) -> AppResult<Vec<Queued>> {
     let downloads = downloads_store::all(&state.pool).await?;
-    queue_rows(state, full, downloads).await
+    let listed: std::collections::HashSet<(String, String)> = downloads
+        .iter()
+        .map(|d| (d.client.clone(), d.hash.clone()))
+        .collect();
+    let mut rows = queue_rows(state, full, downloads).await?;
+    rows.extend(grab_rows(state, full, &listed).await?);
+    Ok(rows)
+}
+
+/// The card of a grab's title: the catalog's when it holds the title, else the grab's own words.
+fn grab_card(cards: &Cards, g: &GrabRow) -> TitleCard {
+    g.title_id
+        .and_then(|id| cards.card(id))
+        .unwrap_or_else(|| TitleCard {
+            id: Some(format!("{}-{}", g.kind, g.tmdb_id)),
+            kind: g.kind.clone(),
+            title: g.title.clone(),
+            year: g.year,
+            poster: None,
+            rating: None,
+            rating_sources: Vec::new(),
+            state: None,
+        })
+}
+
+/// The step a grab puts first in its download's timeline.
+fn grabbed_step(g: &GrabRow) -> TimelineStep {
+    TimelineStep {
+        at: g.created_at,
+        stage: "grabbed".to_string(),
+        detail: format!("From {}", g.indexer),
+    }
+}
+
+/// The grabs no download is listed for yet, as queue rows: Grabbed while the client has not
+/// listed the download, Needs attention while no read could tell whether the client took it,
+/// Failed for a day once it failed.
+async fn grab_rows(
+    state: &AppState,
+    full: bool,
+    listed: &std::collections::HashSet<(String, String)>,
+) -> AppResult<Vec<Queued>> {
+    let shown: Vec<GrabRow> = grabs::unlisted(&state.pool)
+        .await?
+        .into_iter()
+        .filter(|g| {
+            g.download_id
+                .as_ref()
+                .is_none_or(|id| !listed.contains(&(g.client.clone(), id.clone())))
+        })
+        .collect();
+    if shown.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = shown.iter().filter_map(|g| g.title_id).collect();
+    let cards = Cards::of_titles(&state.pool, &ids).await?;
+    let active = state.policy.current();
+    let policy = &active.policy;
+    let mut out = Vec::with_capacity(shown.len());
+    for g in &shown {
+        let p = release::parse(&g.release);
+        let facts = HeldFacts::from_release(&p);
+        let (stage, attention) = match g.state.as_str() {
+            crate::core::outbox::FAILED | crate::core::outbox::CANCELLED => (
+                "failed",
+                Some(QueueAttention {
+                    reason: crate::core::outbox::reason(
+                        g.error_class.as_deref(),
+                        g.error.as_deref(),
+                    ),
+                    since: g.settled_at,
+                    message: None,
+                }),
+            ),
+            // A release the client held before the send: nothing was sent, and it says so.
+            crate::core::outbox::UNKNOWN => (
+                "grabbed",
+                Some(QueueAttention {
+                    reason: "Unconfirmed".to_string(),
+                    since: Some(g.created_at),
+                    message: g
+                        .error
+                        .as_deref()
+                        .filter(|e| *e == crate::acquire::grabs::ALREADY)
+                        .map(str::to_string),
+                }),
+            ),
+            _ => ("grabbed", None),
+        };
+        let lane = policy.lane(&g.profile);
+        let (score, trace) = match lane.filter(|_| full) {
+            Some(lane) => {
+                let ctx = EvalContext {
+                    size_bytes: g.size_bytes.and_then(|n| u64::try_from(n).ok()),
+                    ..EvalContext::default()
+                };
+                let v = evaluate(policy, lane, &p, &ctx);
+                (
+                    Some(v.score),
+                    v.trace
+                        .into_iter()
+                        .map(|t| TraceStep {
+                            label: t.label,
+                            points: t.points,
+                            why: t.why,
+                        })
+                        .collect(),
+                )
+            }
+            None => (None, Vec::new()),
+        };
+        let (episode, pack) = match (g.season, g.episodes.as_slice()) {
+            (Some(season), [number]) => (
+                Some(EpisodeLine {
+                    season,
+                    number: *number,
+                    title: None,
+                }),
+                None,
+            ),
+            (Some(season), []) if g.kind == "show" => (None, Some(Pack { season })),
+            _ => (None, None),
+        };
+        out.push(Queued {
+            row: QueueRow {
+                id: format!("g-{}", g.act_id),
+                kind: g.kind.clone(),
+                title: grab_card(&cards, g),
+                episode,
+                pack,
+                edition: g.edition.clone(),
+                release: g.release.clone(),
+                quality: labels::quality_text(facts.resolution, facts.source),
+                resolution: facts.resolution.map(labels::lines),
+                source: facts.source.map(|s| labels::source(s).to_string()),
+                codec: facts.video_codec.map(|c| labels::codec(c).to_string()),
+                hdr: labels::hdr(&facts.hdr),
+                group: facts.group.clone(),
+                indexer: Some(g.indexer.clone()),
+                client: integration_name(state, Some(&g.client)),
+                manager: None,
+                stage: stage.to_string(),
+                attention,
+                refusal: None,
+                progress: 0.0,
+                size: g.size_bytes.unwrap_or(0),
+                done: 0,
+                speed: None,
+                eta: None,
+                seeds: None,
+                peers: None,
+                added: Some(g.created_at),
+                profile: lane.map(|l| l.label.clone()),
+                score,
+                trace,
+                timeline: if full {
+                    vec![grabbed_step(g)]
+                } else {
+                    Vec::new()
+                },
+                request: g.request_id.map(|id| format!("r-{id}")),
+                import: None,
+            },
+        });
+    }
+    Ok(out)
 }
 
 pub async fn selected_queue(state: &AppState, hashes: &[String]) -> AppResult<Activity> {
@@ -167,7 +405,33 @@ async fn queue_rows(
             .cmp(&a.added_at)
             .then_with(|| a.hash.cmp(&b.hash))
     });
-    let title_ids: Vec<i64> = downloads.iter().filter_map(|d| d.title_id).collect();
+    // The native grabs that name these downloads: the newest of each.
+    let pairs: Vec<(String, String)> = downloads
+        .iter()
+        .map(|d| (d.client.clone(), d.hash.clone()))
+        .collect();
+    let mut grabbed: HashMap<(String, String), GrabRow> = HashMap::new();
+    for g in grabs::of_downloads(pool, &pairs).await? {
+        let key = (g.client.clone(), g.download_id.clone().unwrap_or_default());
+        grabbed.entry(key).or_insert(g);
+    }
+    let grab_of = |d: &Download| grabbed.get(&(d.client.clone(), d.hash.clone()));
+    // The Native import of each, and with `full` what it holds: its files and what it waits for.
+    let import_rows = import_store::of_downloads(pool, &pairs).await?;
+    let import_views = if full {
+        crate::import::views(pool, &import_rows).await?
+    } else {
+        Vec::new()
+    };
+    let imports: HashMap<(String, String), &ImportRow> = import_rows
+        .iter()
+        .map(|i| ((i.client.clone(), i.download_id.clone()), i))
+        .collect();
+    let import_of = |d: &Download| imports.get(&(d.client.clone(), d.hash.clone())).copied();
+    let title_ids: Vec<i64> = downloads
+        .iter()
+        .filter_map(|d| d.title_id.or_else(|| grab_of(d).and_then(|g| g.title_id)))
+        .collect();
     let cards = Cards::of_titles(pool, &title_ids).await?;
     let hashes: Vec<String> = downloads
         .iter()
@@ -189,7 +453,14 @@ async fn queue_rows(
     } else {
         Vec::new()
     };
-    let parsed: Vec<ParsedRelease> = downloads.iter().map(|d| release::parse(&d.name)).collect();
+    // A download a native grab names goes by the grab's release name: its client may name it
+    // after the link its file came from.
+    let release_of =
+        |d: &Download| grab_of(d).map_or_else(|| d.name.clone(), |g| g.release.clone());
+    let parsed: Vec<ParsedRelease> = downloads
+        .iter()
+        .map(|d| release::parse(&release_of(d)))
+        .collect();
     // Episode names the catalog knows, for single episodes of known shows.
     let episode_keys: Vec<(i64, i32, i32)> = downloads
         .iter()
@@ -218,7 +489,11 @@ async fn queue_rows(
         // The download client that lists it, by its name.
         let client = integration_name(state, Some(&d.client))
             .unwrap_or_else(|| "the download client".to_string());
-        let card = d.title_id.and_then(|id| cards.card(id));
+        let grab = grab_of(d);
+        let card = d
+            .title_id
+            .and_then(|id| cards.card(id))
+            .or_else(|| grab.map(|g| grab_card(&cards, g)));
         let kind = kind_of(state, card.as_ref(), d.owner.as_deref(), p);
         let title = card.unwrap_or_else(|| TitleCard {
             id: None,
@@ -269,7 +544,7 @@ async fn queue_rows(
                 message: None,
             })
         } else {
-            None
+            import_of(d).and_then(import_attention)
         };
         let facts = HeldFacts::from_release(p);
         let season = p.season.map(i32::from);
@@ -287,12 +562,12 @@ async fn queue_rows(
             (Some(s), None) if kind == "show" => (None, Some(Pack { season: s })),
             _ => (None, None),
         };
-        let (score, trace) = match d
+        let lane = d
             .title_id
             .and_then(|t| cards.lane(t, d.owner.as_deref()))
             .and_then(|l| policy.lane(&l))
-            .filter(|_| full)
-        {
+            .or_else(|| grab.and_then(|g| policy.lane(&g.profile)));
+        let (score, trace) = match lane.filter(|_| full) {
             Some(lane) => {
                 let ctx = EvalContext {
                     size_bytes: u64::try_from(d.size_bytes).ok(),
@@ -320,7 +595,16 @@ async fn queue_rows(
                 let tmdb = r.tmdb_id?;
                 open.iter().find(|(k, n, _)| *k == r.kind && *n == tmdb)
             })
-            .map(|(_, _, id)| format!("r-{id}"));
+            .map(|(_, _, id)| format!("r-{id}"))
+            .or_else(|| grab.and_then(|g| g.request_id).map(|id| format!("r-{id}")));
+        let mut steps = if full {
+            timeline(evs, &client, d.owner.is_some(), d.usenet())
+        } else {
+            Vec::new()
+        };
+        if let Some(g) = grab.filter(|_| full) {
+            steps.insert(0, grabbed_step(g));
+        }
         let progress = (d.progress * 1000.0).round() / 10.0;
         out.push(Queued {
             row: QueueRow {
@@ -330,24 +614,31 @@ async fn queue_rows(
                 episode,
                 pack,
                 edition: p.editions.first().cloned(),
-                release: d.name.clone(),
+                release: release_of(d),
                 quality: labels::quality_text(facts.resolution, facts.source),
                 resolution: facts.resolution.map(labels::lines),
                 source: facts.source.map(|s| labels::source(s).to_string()),
                 codec: facts.video_codec.map(|c| labels::codec(c).to_string()),
                 hdr: labels::hdr(&facts.hdr),
                 group: facts.group.clone(),
-                indexer: d.indexer.clone(),
+                indexer: d
+                    .indexer
+                    .clone()
+                    .or_else(|| grab.map(|g| g.indexer.clone())),
                 client: Some(client.clone()),
                 manager: integration_name(state, d.owner.as_deref()),
-                stage: labels::queue_stage(
-                    d.orphan,
-                    d.progress,
-                    d.queue_state.is_some(),
-                    d.usenet(),
-                    d.status.as_deref(),
-                )
-                .to_string(),
+                stage: import_of(d)
+                    .and_then(import_stage)
+                    .unwrap_or_else(|| {
+                        labels::queue_stage(
+                            d.orphan,
+                            d.progress,
+                            d.queue_state.is_some(),
+                            d.usenet(),
+                            d.status.as_deref(),
+                        )
+                    })
+                    .to_string(),
                 attention,
                 refusal,
                 progress,
@@ -360,15 +651,15 @@ async fn queue_rows(
                 added: d.added_at,
                 profile: d
                     .title_id
-                    .and_then(|t| cards.profile(t, d.owner.as_deref())),
+                    .and_then(|t| cards.profile(t, d.owner.as_deref()))
+                    .or_else(|| grab.and_then(|_| lane.map(|l| l.label.clone()))),
                 score,
                 trace,
-                timeline: if full {
-                    timeline(evs, &client, d.owner.is_some(), d.usenet())
-                } else {
-                    Vec::new()
-                },
+                timeline: steps,
                 request,
+                import: import_of(d)
+                    .and_then(|i| import_views.iter().find(|v| v.id == i.id))
+                    .cloned(),
             },
         });
     }

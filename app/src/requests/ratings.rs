@@ -1,21 +1,63 @@
 //! On-demand and scheduled reads share the last good publisher scores and per-title claim.
+//!
+//! A read the site answered with an error for one title (a 5xx, an error envelope, an answer
+//! that cannot be read) is that title's: its short reason is kept on the title, and the title
+//! waits longer each time it fails in a row (`store::record_rating_failure`: 5 minutes, an hour,
+//! a day). A read the site did not answer (no connection, none in time, a gateway's 502 to 504:
+//! a proxy in front of a site that is down) keeps its reason too, but is no fault of the title: it
+//! waits 5 minutes, however long the site is down. A scheduled batch reads on past failures; it
+//! stops when the site asks for a pause, when its calls are paused, and after three reads in a row
+//! the site did not answer. The batch fails its job only when no read of it was answered at all,
+//! with the cause. Its line counts every title that waits for its next read after a failed one,
+//! with each reason kept on them.
 use super::store;
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
-use crate::core::outbound::OutboundError;
+use crate::core::outbound::{OutboundError, short_reason};
 use crate::engines::{EngineError, RequestSite};
 use sqlx::PgPool;
 use std::time::Duration;
 
 pub const BATCH_INTERVAL: Duration = Duration::from_secs(120);
 const BATCH_SIZE: i64 = 12;
+/// Reads in a row the site did not answer before a batch stops: the site is down, and the rest
+/// waits for the next batch.
+const UNANSWERED_IN_A_ROW: usize = 3;
 
 enum Outcome {
     Skipped,
     Scored,
     NoScores,
-    Failed,
+    /// The read failed: its short reason, and whether the site answered it at all.
+    Failed {
+        reason: &'static str,
+        answered: bool,
+    },
     Paused,
+}
+
+/// A failed read in short (`docs/copy.md`, rule 5), and whether the site answered it. No answer:
+/// no connection, none in time, a gateway's 502 to 504 (the way out counts them the same), or a
+/// call the way out refused before it went.
+fn failure(error: &EngineError) -> (&'static str, bool) {
+    let answered = match error {
+        EngineError::Outbound(OutboundError::Status { status, .. }) => {
+            !matches!(*status, 502..=504)
+        }
+        EngineError::Outbound(e) => {
+            matches!(e, OutboundError::Decode(_) | OutboundError::TooLarge { .. })
+        }
+        EngineError::Decode { .. } => true,
+        EngineError::RateLimited { .. }
+        | EngineError::Login { .. }
+        | EngineError::NotSent { .. } => false,
+    };
+    let reason = match error {
+        // An answer the site sent with an error in it, or one that is no rating.
+        EngineError::Decode { .. } => "Provider error",
+        e => short_reason(&e.to_string()).unwrap_or("Not read"),
+    };
+    (reason, answered)
 }
 
 async fn fetch(
@@ -30,22 +72,41 @@ async fn fetch(
     let Some(fence) = store::claim_rating(pool, site.id(), kind.as_str(), tmdb).await? else {
         return Ok(Outcome::Skipped);
     };
-    match tokio::time::timeout(Duration::from_secs(4), site.ratings(kind, tmdb)).await {
+    let read = tokio::time::timeout(Duration::from_secs(4), site.ratings(kind, tmdb)).await;
+    let (reason, answered) = match read {
         Ok(Ok(readings)) => {
             store::record_ratings(pool, site.id(), kind.as_str(), tmdb, fence, &readings).await?;
-            Ok(if readings.is_empty() {
+            return Ok(if readings.is_empty() {
                 Outcome::NoScores
             } else {
                 Outcome::Scored
-            })
+            });
         }
         Ok(Err(EngineError::RateLimited { seconds })) => {
             store::block_rating_site(pool, site.id(), i64::from(seconds)).await?;
-            Ok(Outcome::Paused)
+            return Ok(Outcome::Paused);
         }
-        Ok(Err(EngineError::Outbound(OutboundError::CircuitOpen { .. }))) => Ok(Outcome::Paused),
-        _ => Ok(Outcome::Failed),
-    }
+        Ok(Err(EngineError::Outbound(OutboundError::CircuitOpen { .. }))) => {
+            return Ok(Outcome::Paused);
+        }
+        Ok(Err(e)) => {
+            let (reason, answered) = failure(&e);
+            tracing::info!(site = site.id(), kind = kind.as_str(), tmdb, error = %e, "a title's publisher ratings were not read");
+            (reason, answered)
+        }
+        Err(_) => ("No answer in time", false),
+    };
+    store::record_rating_failure(
+        pool,
+        site.id(),
+        kind.as_str(),
+        tmdb,
+        fence,
+        reason,
+        answered,
+    )
+    .await?;
+    Ok(Outcome::Failed { reason, answered })
 }
 
 pub async fn refresh(
@@ -58,8 +119,35 @@ pub async fn refresh(
     Ok(())
 }
 
+/// The reasons of a batch's failed reads, each once, in the order they came.
+fn reasons(all: &[&'static str]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for reason in all {
+        if !seen.contains(reason) {
+            seen.push(reason);
+        }
+    }
+    seen.join(", ")
+}
+
+/// The titles that wait for their next read after a failed one, whichever batch failed them, and
+/// the words for them: `4 waiting for the next read (Service error, No connection)`, each reason
+/// kept on them once, the most common first.
+async fn waiting(pool: &PgPool, site: &dyn RequestSite) -> Result<(i64, String), sqlx::Error> {
+    let by_reason = store::waiting_ratings(pool, site.id()).await?;
+    let total: i64 = by_reason.iter().map(|(_, n)| n).sum();
+    let mut words = format!("{total} waiting for the next read");
+    if total > 0 {
+        let reasons: Vec<&str> = by_reason.iter().map(|(r, _)| r.as_str()).collect();
+        words.push_str(&format!(" ({})", reasons.join(", ")));
+    }
+    Ok((total, words))
+}
+
 /// A scheduled batch uses one request at a time and caps the attempted titles even if a job
 /// is manually retriggered. A provider pause ends the batch without claiming later titles.
+/// Its line says how many titles of the batch have scores and have none, and how many titles
+/// wait for their next read after a failed one, and why.
 pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
     if !site.supports_ratings() {
         return Ok("Publisher ratings unavailable".into());
@@ -69,9 +157,15 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
     }
     let due = store::due_ratings(pool, site.id(), BATCH_SIZE).await?;
     if due.is_empty() {
-        return Ok("Publisher ratings up to date".into());
+        let (total, words) = waiting(pool, site).await?;
+        return Ok(if total > 0 {
+            words
+        } else {
+            "Publisher ratings up to date".into()
+        });
     }
-    let (mut scored, mut empty, mut failed) = (0, 0, 0);
+    let (mut scored, mut empty, mut answered) = (0, 0, false);
+    let (mut failed, mut unanswered_in_a_row) = (Vec::new(), 0);
     let mut paused = false;
     for (i, (kind, tmdb)) in due.iter().enumerate() {
         let Some(kind) = TitleKind::parse(kind) else {
@@ -81,11 +175,23 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         match fetch(pool, site, kind, *tmdb).await? {
-            Outcome::Scored => scored += 1,
-            Outcome::NoScores => empty += 1,
-            Outcome::Failed => {
-                failed += 1;
-                if failed >= 3 && scored + empty == 0 {
+            Outcome::Scored => {
+                (scored, answered, unanswered_in_a_row) = (scored + 1, true, 0);
+            }
+            Outcome::NoScores => {
+                (empty, answered, unanswered_in_a_row) = (empty + 1, true, 0);
+            }
+            Outcome::Failed {
+                reason,
+                answered: true,
+            } => {
+                failed.push(reason);
+                (answered, unanswered_in_a_row) = (true, 0);
+            }
+            Outcome::Failed { reason, .. } => {
+                failed.push(reason);
+                unanswered_in_a_row += 1;
+                if unanswered_in_a_row >= UNANSWERED_IN_A_ROW {
                     break;
                 }
             }
@@ -96,13 +202,61 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
             }
         }
     }
-    if failed > 0 && scored + empty == 0 {
+    if !answered && !paused && !failed.is_empty() {
         return Err(AppError::Upstream(format!(
-            "Publisher ratings unavailable. {failed} awaiting retry."
+            "Publisher ratings not read: {}",
+            reasons(&failed)
         )));
     }
-    let suffix = if paused { " · Provider paused" } else { "" };
-    Ok(format!(
-        "{scored} with scores · {empty} without scores · {failed} awaiting retry{suffix}"
-    ))
+    let (_, waits) = waiting(pool, site).await?;
+    let mut line = format!("{scored} with scores · {empty} without scores · {waits}");
+    if paused {
+        line.push_str(" · Provider paused");
+    }
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_says_why_and_whether_the_site_answered() {
+        let status = EngineError::Outbound(OutboundError::Status {
+            host: "seerr".into(),
+            path: "/api/v1/movie/7/ratingscombined".into(),
+            status: 500,
+        });
+        assert_eq!(failure(&status), ("Service error", true));
+        // N3 of the re-review of #178: a gateway's 502 to 504 is a proxy's answer for a site it
+        // could not reach, as the way out counts it.
+        for status in [502, 503, 504] {
+            let gateway = EngineError::Outbound(OutboundError::Status {
+                host: "seerr".into(),
+                path: "/api/v1/movie/7/ratingscombined".into(),
+                status,
+            });
+            assert_eq!(failure(&gateway), ("Service error", false), "{status}");
+        }
+        let envelope = EngineError::Decode {
+            engine: "seerr".into(),
+            what: "ratings",
+            message: "the provider reported an error".into(),
+        };
+        assert_eq!(failure(&envelope), ("Provider error", true));
+        let down = EngineError::Outbound(OutboundError::Transport {
+            host: "seerr".into(),
+            message: singularr_sdk::error::UNREACHABLE.into(),
+        });
+        assert_eq!(failure(&down), ("No connection", false));
+        let slow = EngineError::Outbound(OutboundError::Transport {
+            host: "seerr".into(),
+            message: singularr_sdk::error::TIMED_OUT.into(),
+        });
+        assert_eq!(failure(&slow), ("No answer in time", false));
+        assert_eq!(
+            reasons(&["Service error", "No answer in time", "Service error"]),
+            "Service error, No answer in time"
+        );
+    }
 }

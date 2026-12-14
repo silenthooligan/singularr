@@ -11,7 +11,12 @@
 //! address, so none can be kept by accident.
 //!
 //! Answers are read leniently: a field of an unexpected shape is no value. A request without
-//! an id, a kind or a date is counted as unreadable instead of failing the page.
+//! an id, a kind or a date is counted as unreadable instead of failing the page; its id, when it
+//! has one, is kept, so the request is known to be there still. A page without its total says
+//! so: the passes never take such a listing as complete.
+//!
+//! Names and titles are read through `singularr_sdk::read::plain_text`: no control character
+//! reaches a row, a page or a log.
 
 use super::arr::{lenient, null_as_default};
 use super::model::DiscoverList;
@@ -27,6 +32,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use singularr_sdk::model::RatingSource;
+use singularr_sdk::read::plain_text;
 
 pub const API: &str = "/api/v1";
 /// The kind of engine a Seerr site is, in the engine list.
@@ -36,6 +42,15 @@ pub use super::model::SITE;
 pub const TMDB_IMAGES: &str = "https://image.tmdb.org/t/p/";
 pub const POSTER_SIZE: &str = "w342";
 pub const BACKDROP_SIZE: &str = "w1280";
+/// The longest name kept for a requester or an account.
+const NAME_MAX: usize = 80;
+/// The longest title kept from a lookup or a discover list.
+const TITLE_MAX: usize = 300;
+/// The longest overview kept from a discover list.
+const OVERVIEW_MAX: usize = 2_000;
+/// The longest wait a site may ask for before its next ratings read: a day. A longer
+/// `Retry-After`, or a date further out, is held to it.
+pub const RATINGS_WAIT_MAX: u32 = 86_400;
 
 pub struct Seerr {
     id: String,
@@ -218,19 +233,20 @@ where
 /// One account as Singularr keeps it, or `None` without an id.
 fn site_user(raw: RawUser) -> Option<SiteUser> {
     let seerr_user_id = raw.id.filter(|n| *n > 0)?;
-    let clean = |v: &Option<String>| {
-        v.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('@'))
-            .map(|s| s.chars().take(80).collect::<String>())
-    };
     Some(SiteUser {
         seerr_user_id,
         display_name: display_name(&raw),
         plex_id: raw.plex_id.filter(|n| *n > 0),
-        plex_username: clean(&raw.plex_username),
+        plex_username: raw.plex_username.as_deref().and_then(clean_name),
         user_type: raw.user_type,
     })
+}
+
+/// A name as Seerr sends it, fit to keep: no control character, at most 80 characters, not
+/// empty. A value with an `@` anywhere is an address and is never taken.
+fn clean_name(value: &str) -> Option<String> {
+    let name = plain_text(value, usize::MAX);
+    (!name.is_empty() && !name.contains('@')).then(|| plain_text(&name, NAME_MAX))
 }
 
 #[derive(Deserialize)]
@@ -298,9 +314,8 @@ impl RawTitle {
         self.title
             .as_deref()
             .or(self.name.as_deref())
-            .map(str::trim)
+            .map(|t| plain_text(t, TITLE_MAX))
             .filter(|t| !t.is_empty())
-            .map(str::to_string)
     }
 
     fn year(&self) -> Option<i32> {
@@ -332,9 +347,7 @@ fn display_name(user: &RawUser) -> String {
     let name = [&user.display_name, &user.username, &user.plex_username]
         .into_iter()
         .flatten()
-        .map(|n| n.trim())
-        .find(|n| !n.is_empty() && !n.contains('@'))
-        .map(|n| n.chars().take(80).collect::<String>());
+        .find_map(|n| clean_name(n));
     match (name, user.id) {
         (Some(name), _) => name,
         (None, Some(id)) => format!("user {id}"),
@@ -414,9 +427,8 @@ fn discover_entry(list: DiscoverList, raw: RawTitle) -> Option<DiscoverEntry> {
         overview: raw
             .overview
             .as_deref()
-            .map(str::trim)
-            .filter(|o| !o.is_empty())
-            .map(str::to_string),
+            .map(|o| plain_text(o, OVERVIEW_MAX))
+            .filter(|o| !o.is_empty()),
         rating_votes: raw.vote_count,
         rating: raw
             .vote_average
@@ -467,6 +479,20 @@ fn rating_error(value: &serde_json::Value) -> bool {
             value.get("status").and_then(Value::as_str),
             Some("error" | "failed")
         )
+}
+
+/// The seconds a `Retry-After` asks for: a number of seconds, or an HTTP date. A wait past
+/// [`RATINGS_WAIT_MAX`] is held to it; a value that is neither is none.
+fn retry_after(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let seconds = match value.parse::<u64>() {
+        Ok(seconds) => seconds,
+        Err(_) => {
+            let date = DateTime::parse_from_rfc2822(value).ok()?;
+            u64::try_from((date.to_utc() - Utc::now()).num_seconds().max(1)).ok()?
+        }
+    };
+    Some(u32::try_from(seconds.min(u64::from(RATINGS_WAIT_MAX))).unwrap_or(RATINGS_WAIT_MAX))
 }
 
 fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSource> {
@@ -542,14 +568,12 @@ impl RequestSite for Seerr {
             .timeout(std::time::Duration::from_secs(3));
         let res = self.out.send(req).await?;
         if res.status == 429 {
-            let wait = res.header("retry-after").and_then(|v| {
-                v.trim().parse::<u32>().ok().or_else(|| {
-                    let date = DateTime::parse_from_rfc2822(v).ok()?;
-                    u32::try_from((date.to_utc() - Utc::now()).num_seconds().max(1)).ok()
-                })
-            });
             return Err(EngineError::RateLimited {
-                seconds: wait.unwrap_or(300).max(1),
+                seconds: res
+                    .header("retry-after")
+                    .and_then(retry_after)
+                    .unwrap_or(300)
+                    .clamp(1, RATINGS_WAIT_MAX),
             });
         }
         if res.status == 404 {
@@ -611,19 +635,23 @@ impl RequestSite for Seerr {
                 &format!("/request?take={take}&skip={skip}&sort=added&filter=all"),
             )
             .await?;
+        let total = raw.page_info.and_then(|p| p.results);
         let listed = raw.results.len();
-        let requests: Vec<SiteRequest> = raw
-            .results
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<RawRequest>(v).ok())
-            .filter_map(site_request)
-            .collect();
+        let (mut requests, mut unreadable_ids) = (Vec::new(), Vec::new());
+        for value in raw.results {
+            let Ok(raw) = serde_json::from_value::<RawRequest>(value) else {
+                continue;
+            };
+            let id = raw.id.filter(|n| *n > 0);
+            match site_request(raw) {
+                Some(request) => requests.push(request),
+                None => unreadable_ids.extend(id),
+            }
+        }
         Ok(SiteRequestPage {
             unreadable: listed - requests.len(),
-            total: raw
-                .page_info
-                .and_then(|p| p.results)
-                .unwrap_or(requests.len() as i64),
+            unreadable_ids,
+            total,
             requests,
         })
     }
@@ -635,6 +663,7 @@ impl RequestSite for Seerr {
                 &format!("/user?take={take}&skip={skip}&sort=created"),
             )
             .await?;
+        let total = raw.page_info.and_then(|p| p.results);
         let listed = raw.results.len();
         let users: Vec<SiteUser> = raw
             .results
@@ -644,10 +673,7 @@ impl RequestSite for Seerr {
             .collect();
         Ok(SiteUserPage {
             unreadable: listed - users.len(),
-            total: raw
-                .page_info
-                .and_then(|p| p.results)
-                .unwrap_or(users.len() as i64),
+            total,
             users,
         })
     }
@@ -736,7 +762,7 @@ mod tests {
             &fixture("seerr_users.json"),
         );
         let page = seerr(recorded.clone()).users(50, 0).await.unwrap();
-        assert_eq!((page.total, page.unreadable), (4, 1));
+        assert_eq!((page.total, page.unreadable), (Some(4), 1));
         assert_eq!(page.users.len(), 3);
         let owner = &page.users[0];
         assert_eq!(
@@ -809,7 +835,7 @@ mod tests {
         );
         let s = seerr(recorded.clone());
         let page = s.requests(100, 0).await.unwrap();
-        assert_eq!(page.total, 8);
+        assert_eq!(page.total, Some(8));
         assert_eq!(page.requests.len(), 8);
         assert_eq!(page.unreadable, 0);
         let first = &page.requests[0];
@@ -851,9 +877,70 @@ mod tests {
         let page = seerr(recorded).requests(100, 0).await.unwrap();
         assert_eq!(
             (page.requests.len(), page.unreadable, page.total),
-            (1, 2, 3)
+            (1, 2, Some(3))
         );
+        assert_eq!(page.unreadable_ids, vec![3], "the one with an id is known");
         assert_eq!(page.requests[0].requested_by, "unknown");
+    }
+
+    /// A page without `pageInfo.results` has no total: it is not taken for the whole listing.
+    #[tokio::test]
+    async fn a_page_without_its_total_says_so() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Get,
+            "/api/v1/request?",
+            200,
+            r#"{"results":[{"id":1,"type":"movie","status":2,"createdAt":"2026-11-01T10:00:00.000Z"}]}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            "/api/v1/user?",
+            200,
+            r#"{"pageInfo":{"pages":1},"results":[{"id":1,"displayName":"Owner"}]}"#,
+        );
+        let site = seerr(recorded);
+        let requests = site.requests(100, 0).await.unwrap();
+        assert_eq!((requests.requests.len(), requests.total), (1, None));
+        let users = site.users(100, 0).await.unwrap();
+        assert_eq!((users.users.len(), users.total), (1, None));
+    }
+
+    /// Control characters never reach a name or a title, and an address is refused wherever it
+    /// stands in a name.
+    #[test]
+    fn names_and_titles_are_kept_without_control_characters() {
+        let user = RawUser {
+            id: Some(4),
+            display_name: Some("maple\u{0}reed\n".into()),
+            plex_username: Some("x\u{7}y".into()),
+            ..RawUser::default()
+        };
+        assert_eq!(display_name(&user), "maplereed");
+        assert_eq!(
+            site_user(user).unwrap().plex_username.as_deref(),
+            Some("xy")
+        );
+        let long = format!("{}@example.org", "a".repeat(90));
+        assert_eq!(clean_name(&long), None, "an address past 80 characters");
+        assert_eq!(clean_name(&"b".repeat(90)).unwrap().len(), 80);
+        let title: RawTitle =
+            serde_json::from_str(r#"{"title":"Fight\u0000 Club\u001b[31m","overview":"One\ntwo"}"#)
+                .unwrap();
+        assert_eq!(title.name().as_deref(), Some("Fight Club[31m"));
+    }
+
+    /// A `Retry-After` is held to a day, whether seconds or a date; one that is neither is none.
+    #[test]
+    fn a_retry_after_is_held_to_a_day() {
+        assert_eq!(retry_after(" 90 "), Some(90));
+        assert_eq!(retry_after("4000000000"), Some(RATINGS_WAIT_MAX));
+        assert_eq!(
+            retry_after("Wed, 31 Dec 2160 23:59:59 GMT"),
+            Some(RATINGS_WAIT_MAX)
+        );
+        assert_eq!(retry_after("Thu, 01 Jan 1970 00:00:00 GMT"), Some(1));
+        assert_eq!(retry_after("soon"), None);
     }
 
     #[tokio::test]

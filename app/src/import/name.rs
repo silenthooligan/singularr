@@ -1,0 +1,348 @@
+//! The name: where each file to place would go and the name it would have, under the naming
+//! convention in force, checked before anything is recorded. The title's folder when the library
+//! has one, else the first destination with room and the folders the convention names; a file
+//! name that reads back as the same title, episodes, quality and cut; nothing over a file the
+//! decision did not choose to replace.
+
+use super::decide::{self, Found};
+use super::matching::Title;
+use super::model::{FileRow, ImportRow, Named};
+use crate::catalog::defined::LibraryDestination;
+use singularr_core::convention::{self, Facts, ManagerFile};
+use singularr_core::decision::title_words;
+use singularr_core::edition::EditionList;
+use singularr_core::naming::parse_library_name;
+use singularr_core::profile::{Convention, NameKind};
+use singularr_platform::storage::{folders, tree};
+use std::io;
+use std::path::Path;
+
+pub const OCCUPIED: &str = "Name in use";
+pub const UNAVAILABLE: &str = "Library folder unavailable";
+pub const NO_ROOM: &str = "Not enough space";
+pub const TOO_LONG: &str = "Name too long";
+
+/// The room a destination keeps beyond the file.
+const SPARE: u64 = 1 << 30;
+
+/// The title as its record names it, for names.
+#[derive(Debug, Clone, Default)]
+pub struct Record {
+    pub title: String,
+    pub year: Option<i32>,
+    /// `tt0133093`.
+    pub imdb: Option<String>,
+    pub tvdb: Option<i64>,
+    /// The season's episode titles by number.
+    pub episode_titles: Vec<(i32, Option<String>)>,
+}
+
+/// What the name step reads.
+pub struct Context<'a> {
+    pub row: &'a ImportRow,
+    pub title: &'a Title,
+    pub record: &'a Record,
+    pub conventions: &'a [Convention],
+    pub editions: &'a EditionList,
+    pub destinations: &'a [LibraryDestination],
+    pub found: &'a Found,
+}
+
+/// What the name step made of one file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Naming {
+    Named {
+        destination: String,
+        named: Named,
+    },
+    /// The file waits: why, as a class and words.
+    Wait(&'static str, String),
+    /// The file is refused: why.
+    Refused(String),
+}
+
+fn template(conventions: &[Convention], kind: NameKind) -> (String, u32) {
+    conventions
+        .iter()
+        .find(|c| c.kind == kind)
+        .map(|c| (c.template.clone(), c.rev))
+        .unwrap_or_else(|| {
+            let p = convention::PRESETS[0];
+            (p.template(kind).to_string(), 0)
+        })
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(io::Error::other)
+}
+
+/// A folder or file name the library can hold: not empty, `.` or `..`, no `/`, no control
+/// character, at most 255 bytes, and no space or dot at its end nor space at its start, which
+/// SMB and Windows clients cannot keep.
+fn usable(name: &str) -> Result<(), String> {
+    if name.len() > 255 {
+        return Err(TOO_LONG.to_string());
+    }
+    if name.trim().is_empty()
+        || !folders::valid_relative(name)
+        || name.contains('/')
+        || name.ends_with(['.', ' '])
+        || name.starts_with(' ')
+    {
+        return Err("Name not usable".to_string());
+    }
+    Ok(())
+}
+
+/// The facts a name is written from: the title's, the file's own (its name, else the release's
+/// where it names no quality) and its probe's where the name says nothing.
+fn facts_of(file: &FileRow, ctx: &Context<'_>) -> Facts {
+    let (parsed, _) = decide::read_name(file, ctx.row);
+    let mut facts = Facts::of_release(&parsed);
+    if let Some(p) = file.probed() {
+        let info = p.manager_info();
+        let probed = Facts::default().with_manager(&ManagerFile {
+            media_info: Some(&info),
+            ..ManagerFile::default()
+        });
+        if facts.codec.is_none() {
+            facts.codec = probed.codec;
+        }
+        if facts.hdr.is_none() {
+            facts.hdr = probed.hdr.filter(|h| !h.trim().is_empty());
+        }
+        if facts.audio.is_none() {
+            facts.audio = probed.audio;
+            facts.audio_codec = facts.audio_codec.or(probed.audio_codec);
+            facts.audio_channels = facts.audio_channels.or(probed.audio_channels);
+        }
+    }
+    facts.title = Some(ctx.record.title.clone());
+    facts.year = ctx.record.year.map(i64::from);
+    facts.tmdb_id = Some(ctx.row.tmdb_id);
+    facts.imdb_id = ctx.record.imdb.clone();
+    facts.tvdb_id = ctx.record.tvdb;
+    if ctx.row.show() {
+        let first = file.episodes.first().copied();
+        facts.season = file.season.map(i64::from);
+        facts.episode = first.map(i64::from);
+        facts.episode_title = ctx
+            .record
+            .episode_titles
+            .iter()
+            .find(|(n, _)| Some(*n) == first)
+            .and_then(|(_, t)| t.clone());
+        facts.edition = None;
+    } else {
+        let default = ctx.editions.default_edition().key.clone();
+        facts.edition = file
+            .cut
+            .as_deref()
+            .filter(|k| *k != default)
+            .and_then(|_| file.cut_label.clone());
+    }
+    facts
+}
+
+/// Whether a file name reads back as the same title, year, episodes, quality and cut: else what
+/// the convention lacks.
+fn reads_back(name: &str, file: &FileRow, facts: &Facts, ctx: &Context<'_>) -> Result<(), String> {
+    let add = |token: &str| format!("Naming convention needs {token}");
+    let back = parse_library_name(name).to_release();
+    let title = title_words(back.title.as_deref().unwrap_or(""));
+    let wanted = &ctx.record.title;
+    if title != title_words(wanted) && title != title_words(&convention::clean_title(wanted)) {
+        return Err(add("{Title}"));
+    }
+    let row = ctx.row;
+    if !row.show() && ctx.record.year.is_some() && back.year.map(i32::from) != ctx.record.year {
+        return Err(add("{Year}"));
+    }
+    if row.show() {
+        let mut episodes: Vec<i32> = back.episodes.iter().map(|e| i32::from(*e)).collect();
+        episodes.sort_unstable();
+        if back.season.map(i32::from) != file.season || episodes != file.episodes {
+            return Err(add("{Season} and {Episode}"));
+        }
+    }
+    let (parsed, _) = decide::read_name(file, row);
+    if back.quality() != parsed.quality() || facts.quality_title.is_none() {
+        return Err(add("{Quality}"));
+    }
+    if !row.show() {
+        let cut = file
+            .cut
+            .clone()
+            .unwrap_or_else(|| ctx.editions.default_edition().key.clone());
+        if ctx.editions.read_file(name).key != cut {
+            return Err(add("{Edition}"));
+        }
+    }
+    Ok(())
+}
+
+/// The destination of one file: its folders below a destination's root and its name, checked.
+pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
+    let show = ctx.row.show();
+    let facts = facts_of(file, ctx);
+    let (folder_kind, file_kind) = if show {
+        (NameKind::SeriesFolder, NameKind::EpisodeFile)
+    } else {
+        (NameKind::MovieFolder, NameKind::MovieFile)
+    };
+    let title_facts = Facts {
+        title: facts.title.clone(),
+        year: facts.year,
+        tmdb_id: facts.tmdb_id,
+        imdb_id: facts.imdb_id.clone(),
+        tvdb_id: facts.tvdb_id,
+        season: facts.season,
+        ..Facts::default()
+    };
+    // The folder: the title's when the library has one, else the first destination with room.
+    let size = file
+        .size_bytes
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(0);
+    let (root, mut path, held_folder) = match ctx.found {
+        Found::One(f) => (f.root.clone(), vec![f.below.clone()], true),
+        Found::Several => {
+            return Naming::Wait("several_folders", decide::SEVERAL.to_string());
+        }
+        Found::Unread => return Naming::Wait("current_unknown", decide::UNKNOWN.to_string()),
+        Found::None => {
+            let mut visible = false;
+            let mut chosen = None;
+            for d in ctx.destinations {
+                let (root, relative) = (d.root.clone(), d.relative.trim_matches('/').to_string());
+                let page =
+                    blocking(move || folders::folder(Path::new(&root), &relative, "", false))
+                        .await
+                        .ok()
+                        .flatten();
+                let Some(page) = page.filter(|p| p.facts.visible == Some(true)) else {
+                    continue;
+                };
+                visible = true;
+                if page
+                    .facts
+                    .available_bytes
+                    .is_some_and(|n| n >= size.saturating_add(SPARE))
+                {
+                    chosen = Some(d);
+                    break;
+                }
+            }
+            let Some(d) = chosen else {
+                return if visible {
+                    let need = i64::try_from(size.saturating_add(SPARE)).unwrap_or(i64::MAX);
+                    Naming::Wait(
+                        "no_room",
+                        format!("{NO_ROOM}, {} needed", crate::core::units::size(need)),
+                    )
+                } else {
+                    Naming::Wait("folder_unavailable", UNAVAILABLE.to_string())
+                };
+            };
+            let (folder_template, _) = template(ctx.conventions, folder_kind);
+            let name = convention::render(&folder_template, &title_facts);
+            if let Err(why) = usable(&name) {
+                return Naming::Refused(why);
+            }
+            let below = d.relative.trim_matches('/');
+            let mut parts = Vec::new();
+            if !below.is_empty() {
+                parts.push(below.to_string());
+            }
+            parts.push(name);
+            (d.root.clone(), vec![parts.join("/")], false)
+        }
+    };
+    if show {
+        // The season's folder: the one the show's folder has, else the convention's.
+        let season = file.season.unwrap_or(0);
+        let mut existing = None;
+        if held_folder {
+            let (r, below) = (root.clone(), path[0].clone());
+            match blocking(move || tree::list(Path::new(&r), &below, super::examine::ENTRIES)).await
+            {
+                Ok(Ok(Some(entries))) => {
+                    existing = entries
+                        .into_iter()
+                        .filter(|e| e.kind == tree::EntryKind::Folder)
+                        .find(|e| decide::season_of_folder(&e.relative) == Some(season))
+                        .map(|e| e.relative);
+                }
+                Ok(Ok(None)) => {}
+                _ => return Naming::Wait("current_unknown", decide::UNKNOWN.to_string()),
+            }
+        }
+        let name = match existing {
+            Some(name) => name,
+            None => {
+                let (season_template, _) = template(ctx.conventions, NameKind::SeasonFolder);
+                let name = convention::render(&season_template, &title_facts);
+                if let Err(why) = usable(&name) {
+                    return Naming::Refused(why);
+                }
+                name
+            }
+        };
+        path.push(name);
+    }
+    let (file_template, rev) = template(ctx.conventions, file_kind);
+    let stem = convention::render(&file_template, &facts);
+    let ext = file
+        .name()
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_string())
+        .unwrap_or_default();
+    let name = if ext.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{ext}")
+    };
+    if let Err(why) = usable(&name) {
+        return Naming::Refused(why);
+    }
+    if let Err(why) = reads_back(&name, file, &facts, ctx) {
+        return Naming::Refused(why);
+    }
+    let below = format!("{}/{name}", path.join("/"));
+    // An occupied name: nothing is written over a file the decision did not choose to replace.
+    let (r, b) = (root.clone(), below.clone());
+    match blocking(move || tree::stat(Path::new(&r), &b)).await {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(_))) => return Naming::Wait("occupied", OCCUPIED.to_string()),
+        _ => return Naming::Wait("folder_unavailable", UNAVAILABLE.to_string()),
+    }
+    Naming::Named {
+        destination: format!("{root}/{below}"),
+        named: Named {
+            root,
+            folders: path,
+            file: name,
+            held_folder,
+            kind: file_kind.key().to_string(),
+            template: file_template,
+            rev,
+            facts: serde_json::to_value(&facts).unwrap_or_default(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_smb_cannot_keep_is_not_usable() {
+        assert!(usable("Fixture Film (1999)").is_ok());
+        for name in ["Film...", "Film ", " Film", ".", "..", "", "a/b", "a\u{7}b"] {
+            assert!(usable(name).is_err(), "{name:?}");
+        }
+        assert_eq!(usable(&"x".repeat(256)), Err(TOO_LONG.to_string()));
+    }
+}

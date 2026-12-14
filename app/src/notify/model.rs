@@ -9,6 +9,7 @@
 //! - A channel may narrow by **kind**: movies, shows, or both (no kind named). An event about
 //!   neither (an integration, the access) reaches every channel that subscribes to it.
 
+use super::address::Scope;
 use crate::core::outbound::short_reason;
 use crate::core::smtp::Mailbox;
 use crate::core::units;
@@ -96,6 +97,12 @@ pub struct Field {
     /// For a select: each value with its label.
     pub options: &'static [(&'static str, &'static str)],
     pub default: Option<Fallback>,
+    /// Part of where the channel sends: a stored secret goes there only while it stays.
+    pub destination: bool,
+    /// Who sends the message or who it is for (an email's user, sender and recipients, ntfy's
+    /// topic, Telegram's chat, Pushover's user key): for a key's change or test, part of the
+    /// destination as well.
+    pub recipient: bool,
 }
 
 impl Field {
@@ -110,6 +117,8 @@ impl Field {
             help: None,
             options: &[],
             default: None,
+            destination: false,
+            recipient: false,
         }
     }
 
@@ -138,6 +147,16 @@ impl Field {
         self
     }
 
+    const fn destination(mut self) -> Field {
+        self.destination = true;
+        self
+    }
+
+    const fn recipient(mut self) -> Field {
+        self.recipient = true;
+        self
+    }
+
     /// Write-only: never in an answer, a journal event or a log line.
     pub fn is_secret(&self) -> bool {
         self.input == Input::Secret
@@ -148,36 +167,44 @@ const SECURITY: &[(&str, &str)] = &[("none", "None"), ("starttls", "STARTTLS"), 
 
 const SLACK: &[Field] = &[Field::new("url", "Webhook URL", Input::Secret, Shape::Url)
     .required()
+    .destination()
     .placeholder("https://hooks.slack.com/services/...")];
 
 const DISCORD: &[Field] = &[Field::new("url", "Webhook URL", Input::Secret, Shape::Url)
     .required()
+    .destination()
     .placeholder("https://discord.com/api/webhooks/...")];
 
 const EMAIL: &[Field] = &[
     Field::new("host", "SMTP host", Input::Text, Shape::Host)
         .required()
+        .destination()
         .placeholder("smtp.example.com"),
     Field::new("port", "Port", Input::Number, Shape::Port)
         .required()
+        .destination()
         .default(Fallback::Int(587)),
     Field::new("security", "Security", Input::Select, Shape::Choice)
         .required()
+        .destination()
         .options(SECURITY)
         .default(Fallback::Text("starttls")),
-    Field::new("user", "User", Input::Text, Shape::Word),
+    Field::new("user", "User", Input::Text, Shape::Word).recipient(),
     Field::new("password", "Password", Input::Secret, Shape::Word),
     Field::new("from", "From", Input::Text, Shape::Mailbox)
         .required()
+        .recipient()
         .placeholder("Singularr <singularr@example.com>"),
     Field::new("to", "Recipients", Input::List, Shape::Mailboxes)
         .required()
+        .recipient()
         .placeholder("name@example.com"),
 ];
 
 const WEBHOOK: &[Field] = &[
     Field::new("url", "URL", Input::Secret, Shape::Url)
         .required()
+        .destination()
         .placeholder("https://example.com/hooks/singularr"),
     Field::new("secret", "Bearer token", Input::Secret, Shape::Word)
         .help("Sent as a bearer token in the Authorization header"),
@@ -193,8 +220,11 @@ const WEBHOOK: &[Field] = &[
 const NTFY: &[Field] = &[
     Field::new("server", "Server", Input::Url, Shape::Url)
         .required()
+        .destination()
         .default(Fallback::Text("https://ntfy.sh")),
-    Field::new("topic", "Topic", Input::Text, Shape::Topic).required(),
+    Field::new("topic", "Topic", Input::Text, Shape::Topic)
+        .required()
+        .recipient(),
     Field::new("token", "Access token", Input::Secret, Shape::Word),
 ];
 
@@ -202,20 +232,37 @@ const TELEGRAM: &[Field] = &[
     Field::new("token", "Bot token", Input::Secret, Shape::Word).required(),
     Field::new("chat", "Chat ID", Input::Text, Shape::Word)
         .required()
+        .recipient()
         .placeholder("-1001234567890"),
 ];
 
 const PUSHOVER: &[Field] = &[
     Field::new("token", "Application token", Input::Secret, Shape::Word).required(),
-    Field::new("user", "User key", Input::Secret, Shape::Word).required(),
+    Field::new("user", "User key", Input::Secret, Shape::Word)
+        .required()
+        .recipient(),
 ];
 
 const GOTIFY: &[Field] = &[
     Field::new("server", "Server", Input::Url, Shape::Url)
         .required()
+        .destination()
         .placeholder("https://gotify.example.com"),
     Field::new("token", "Application token", Input::Secret, Shape::Word).required(),
 ];
+
+/// The hosts the page's content policy allows artwork from (`img-src` in `client.rs`). An image
+/// a message shows is kept only from these.
+pub const ARTWORK_HOSTS: [&str; 2] = ["image.tmdb.org", "artworks.thetvdb.com"];
+
+/// Whether a message may show an image from this address: `https` on an artwork host.
+pub fn artwork(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.port().is_none()
+            && u.host_str().is_some_and(|h| ARTWORK_HOSTS.contains(&h))
+    })
+}
 
 /// Where Telegram's bots post.
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
@@ -462,12 +509,14 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
     let text = |key: &str| body.get(key).and_then(Value::as_str);
     let flag = |key: &str| body.get(key).and_then(Value::as_bool);
     Some(match kind {
-        "request_added" => "request.created",
-        "request_status_changed" => match text("to")? {
-            "approved" => "request.approved",
-            "declined" => "request.declined",
-            "available" => "request.available",
-            "failed" => "request.failed",
+        // What the first read of a site found was there before: it is no new request.
+        "request_added" if flag("first_read") != Some(true) => "request.created",
+        // A request that leaves pending is approved once, whatever word it moves to.
+        "request_status_changed" => match (text("from"), text("to")?) {
+            (Some(from), to) if crate::requests::rules::is_approval(from, to) => "request.approved",
+            (_, "declined") => "request.declined",
+            (_, "available") => "request.available",
+            (_, "failed") => "request.failed",
             _ => return None,
         },
         "download_added" => "download.added",
@@ -836,8 +885,9 @@ fn plain(text: &str) -> bool {
     !text.chars().any(char::is_control)
 }
 
-/// One value, read by its field's shape. The error is a short phrase for the field.
-fn read(field: &Field, value: &Value) -> Result<Value, String> {
+/// One value, read by its field's shape. The error is a short phrase for the field. `given`: the
+/// value comes with the change, not from what is stored.
+fn read(field: &Field, value: &Value, given: bool) -> Result<Value, String> {
     let as_text = || match value {
         Value::String(s) => Some(s.trim().to_string()),
         Value::Number(n) => Some(n.to_string()),
@@ -849,6 +899,15 @@ fn read(field: &Field, value: &Value) -> Result<Value, String> {
             let url = Url::parse(&text).map_err(|_| "Not an http or https address")?;
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                 return Err("Not an http or https address".to_string());
+            }
+            // A plain setting is shown in every answer: a password in it would be too. Only a
+            // value given is held to it, so one an older version stored holds up no toggle, name
+            // or events change of its channel.
+            if given
+                && !field.is_secret()
+                && (!url.username().is_empty() || url.password().is_some())
+            {
+                return Err("No user or password in the address".to_string());
             }
             Ok(json!(text))
         }
@@ -944,14 +1003,25 @@ fn read(field: &Field, value: &Value) -> Result<Value, String> {
     }
 }
 
-/// The settings of a channel of `kind`, checked. `sent` is what was given: a field it leaves
-/// out keeps what is `stored` (or its default), a secret given as empty text keeps the stored
-/// secret (a form never shows one), and `null` empties a field. Errors are by key
-/// (`settings.<field>`).
+/// The settings of a channel of `kind`, checked as the owner changes them. `sent` is what was
+/// given: a field it leaves out keeps what is `stored` (or its default), a secret given as empty
+/// text keeps the stored secret (a form never shows one), and `null` empties a field. Errors
+/// are by key (`settings.<field>`).
 pub fn check_settings(
     kind: ChannelType,
     sent: Option<&Map<String, Value>>,
     stored: Option<&Checked>,
+) -> Result<Checked, Errors> {
+    check_settings_as(kind, sent, stored, Scope::Owner)
+}
+
+/// [`check_settings`] as `scope` changes them: a stored secret is kept only while the
+/// destination stays as `scope` sees it ([`same_destination_as`]).
+pub fn check_settings_as(
+    kind: ChannelType,
+    sent: Option<&Map<String, Value>>,
+    stored: Option<&Checked>,
+    scope: Scope,
 ) -> Result<Checked, Errors> {
     let fields = kind.fields();
     let mut errors = Errors::new();
@@ -966,6 +1036,8 @@ pub fn check_settings(
         }
     }
     let mut out = Checked::default();
+    // The stored secrets this check keeps because none was given.
+    let mut carried: Vec<&str> = Vec::new();
     for field in fields {
         let key = field.key;
         let kept = stored.and_then(|s| {
@@ -975,7 +1047,16 @@ pub fn check_settings(
                 s.settings.get(key)
             }
         });
-        let value = match sent.and_then(|s| s.get(key)) {
+        let given = sent.and_then(|s| s.get(key));
+        let keeps = match given {
+            None => true,
+            Some(Value::String(t)) => t.trim().is_empty() && field.is_secret(),
+            _ => false,
+        };
+        if keeps && field.is_secret() && kept.is_some() {
+            carried.push(key);
+        }
+        let value = match given {
             None => kept.cloned().or_else(|| field.default.map(Fallback::json)),
             Some(Value::Null) => None,
             Some(Value::String(t)) if t.trim().is_empty() && field.is_secret() => kept.cloned(),
@@ -989,7 +1070,7 @@ pub fn check_settings(
             }
             continue;
         };
-        match read(field, &value) {
+        match read(field, &value, !keeps) {
             Ok(clean) if field.is_secret() => {
                 out.secrets.insert(key.to_string(), clean);
             }
@@ -999,6 +1080,23 @@ pub fn check_settings(
             Err(why) => {
                 errors.insert(format!("settings.{key}"), why);
             }
+        }
+    }
+    // A stored secret goes only to the destination it was saved for: once the destination
+    // moves, each secret is given again, or taken away.
+    let destination_read = fields
+        .iter()
+        .filter(|f| f.destination || f.recipient)
+        .all(|f| !errors.contains_key(&format!("settings.{}", f.key)));
+    if let Some(stored) = stored
+        && destination_read
+        && !same_destination_as(kind, &out, stored, scope)
+    {
+        for key in carried {
+            errors.insert(
+                format!("settings.{key}"),
+                "Required for a new destination".to_string(),
+            );
         }
     }
     if kind == ChannelType::Webhook
@@ -1015,6 +1113,121 @@ pub fn check_settings(
     } else {
         Err(errors)
     }
+}
+
+/// A destination value as it is compared: an address by its scheme, host (as the URL parser
+/// writes it: lower case, a name in its ASCII form), port, path (no trailing `/`) and query; a
+/// host by its name in lower case or by its IP; a choice in lower case. A closing dot stays: where
+/// a search list applies, `name` and `name.` are two hosts. Who sends or is sent to is compared
+/// as written (a service may tell `Media` from `media`), an email address with its domain in
+/// lower case.
+fn destination_value(field: &Field, value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    let text = match value {
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string(),
+    };
+    Some(match field.shape {
+        Shape::Url => match Url::parse(&text) {
+            Ok(url) => format!(
+                "{}://{}:{}{}?{}",
+                url.scheme(),
+                url.host_str().unwrap_or_default(),
+                url.port_or_known_default().unwrap_or_default(),
+                url.path().trim_end_matches('/'),
+                url.query().unwrap_or_default()
+            ),
+            Err(_) => text,
+        },
+        Shape::Host => {
+            let host = text.to_ascii_lowercase();
+            match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => ip.to_string(),
+                Err(_) => host,
+            }
+        }
+        Shape::Choice => text.to_ascii_lowercase(),
+        Shape::Mailbox => mailbox_value(&text),
+        Shape::Mailboxes => match value {
+            Value::Array(items) => items
+                .iter()
+                .map(|item| mailbox_value(item.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => mailbox_value(&text),
+        },
+        _ => text,
+    })
+}
+
+/// A mailbox as it is compared: its name and the part of its address before `@` as written,
+/// the domain in lower case.
+fn mailbox_value(text: &str) -> String {
+    match Mailbox::parse(text) {
+        Ok(mailbox) => {
+            let (local, domain) = mailbox
+                .address
+                .rsplit_once('@')
+                .unwrap_or((mailbox.address.as_str(), ""));
+            format!(
+                "{} <{local}@{}>",
+                mailbox.name.as_deref().unwrap_or_default(),
+                domain.to_ascii_lowercase()
+            )
+        }
+        Err(_) => text.trim().to_string(),
+    }
+}
+
+/// Whether two checks of a channel of `kind` send to the same place: every setting that is
+/// part of its destination alike, compared normalized, a setting not stored as its default.
+pub fn same_destination(kind: ChannelType, a: &Checked, b: &Checked) -> bool {
+    same_destination_as(kind, a, b, Scope::Owner)
+}
+
+/// [`same_destination`] as `scope` sees it: for a key, who sends the message and who it is for
+/// (an email's user, sender and recipients, ntfy's topic, Telegram's chat, Pushover's user key)
+/// are part of the destination too.
+pub fn same_destination_as(kind: ChannelType, a: &Checked, b: &Checked, scope: Scope) -> bool {
+    let value = |checked: &Checked, field: &Field| {
+        checked
+            .settings
+            .get(field.key)
+            .or_else(|| checked.secrets.get(field.key))
+            .cloned()
+            .or_else(|| field.default.map(Fallback::json))
+    };
+    kind.fields()
+        .iter()
+        .filter(|f| f.destination || (f.recipient && scope == Scope::Key))
+        .all(|f| {
+            destination_value(f, value(a, f).as_ref()) == destination_value(f, value(b, f).as_ref())
+        })
+}
+
+/// Whether what was sent gives a value: not left out, not `null`, not empty text.
+fn given(sent: Option<&Map<String, Value>>, key: &str) -> bool {
+    match sent.and_then(|s| s.get(key)) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(t)) => !t.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Whether a change or a test names a destination setting of `kind`: an owner who names it
+/// makes the destination the owner's.
+pub fn names_destination(kind: ChannelType, sent: Option<&Map<String, Value>>) -> bool {
+    kind.fields()
+        .iter()
+        .any(|f| f.destination && given(sent, f.key))
+}
+
+/// Whether a change or a test gives a secret of its own: a key that does is held to a key's
+/// scope, whoever set the destination.
+pub fn gives_secret(kind: ChannelType, sent: Option<&Map<String, Value>>) -> bool {
+    kind.fields()
+        .iter()
+        .any(|f| f.is_secret() && given(sent, f.key))
 }
 
 /// A channel's name: one line, 1 to 80 characters.

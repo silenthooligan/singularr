@@ -2,16 +2,13 @@
 with python tools/test_key_dialog.py after installing Playwright and its Chromium.
 """
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
-
-class QuietFiles(SimpleHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+# The checks' file server, whose backlog takes every script and stylesheet a page asks for at once.
+from test_management_paths import QuietFiles, QuietServer
 
 
 def check(browser):
@@ -58,7 +55,7 @@ def check(browser):
             route.fulfill(json=replies.get(path, {}))
 
     page.route("**/api/v1/**", api)
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(Path("web")))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(Path("web")))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             page.goto(f"http://127.0.0.1:{server.server_port}/settings.html#tab=api")

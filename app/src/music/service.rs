@@ -1,4 +1,4 @@
-//! What the API asks about the music library, the scan that keeps it, and the cover files.
+//! What the API asks about the music libraries, the scan that keeps them, and the cover files.
 
 use super::model::{
     AlbumDetail, AlbumPage, AlbumProblem, AlbumQuery, AlbumSummary, ArtistDetail, ArtistQuery,
@@ -6,9 +6,10 @@ use super::model::{
 };
 use super::scan::{self, AUDIO, CoverError, MusicTree, ScannedAlbum};
 use super::store::{self, AlbumFilter, ArtistFilter};
+use crate::catalog::folders::{self, FolderLibrary, ScanRefusal};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::{Journal, event};
-use crate::core::model::{FolderScan, Page, Paging, ScanReport};
+use crate::core::model::{Page, Paging, ScanReport};
 use crate::core::observe;
 use crate::core::runtime::{self, Cx, Done, Failed, Handler};
 use crate::core::units;
@@ -17,28 +18,27 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 pub const FOLDER: &str = "music";
 
-/// The music folder and the lock that keeps two scans from running at once.
+/// The mount music libraries take their folders from, and the lock that keeps two scans of the
+/// music libraries from running at once.
+#[derive(Debug, Default)]
 pub struct MusicLibrary {
-    pub root: PathBuf,
     lock: tokio::sync::Mutex<()>,
+    mount: String,
 }
 
 impl MusicLibrary {
-    pub fn new(root: &str) -> Self {
-        MusicLibrary {
-            root: PathBuf::from(root),
-            lock: tokio::sync::Mutex::new(()),
+    /// `mount`: the folder music libraries choose their folders under (`SINGULARR_MUSIC_ROOT`).
+    /// Each scan and each cover read checks a library's folder against it.
+    pub fn new(mount: &str) -> Self {
+        Self {
+            lock: tokio::sync::Mutex::default(),
+            mount: mount.to_string(),
         }
-    }
-
-    pub fn root_text(&self) -> String {
-        self.root.display().to_string()
     }
 }
 
@@ -201,20 +201,25 @@ pub async fn album(pool: &PgPool, id: i64) -> AppResult<AlbumDetail> {
         .ok_or_else(|| AppError::Internal("the album view was not built".to_string()))
 }
 
-/// An album's cover from disk: its bytes and content type.
+/// An album's cover from disk, under the library folder the album was found in, while that folder
+/// lies under the music mount and is no link: its bytes and content type.
 pub async fn cover(
     pool: &PgPool,
     lib: &MusicLibrary,
     id: i64,
 ) -> AppResult<(Vec<u8>, &'static str)> {
-    let rel = store::cover_path(pool, id)
+    let (root, rel) = store::cover_path(pool, id)
         .await?
-        .ok_or_else(|| AppError::not_found(format!("There is no album {id}.")))?
-        .ok_or_else(|| AppError::not_found(format!("Album {id} has no cover in its folder.")))?;
-    let root = lib.root.clone();
-    let read = tokio::task::spawn_blocking(move || scan::read_cover(&root, &rel))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .ok_or_else(|| AppError::not_found(format!("There is no album {id}.")))?;
+    let rel =
+        rel.ok_or_else(|| AppError::not_found(format!("Album {id} has no cover in its folder.")))?;
+    let mount = lib.mount.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let folder = folders::resolve(&mount, &root).map_err(CoverError::NotFound)?;
+        scan::read_cover(&folder, &rel)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
     match read {
         Ok(found) => Ok(found),
         Err(CoverError::TooLarge(bytes)) => Err(AppError::NotFound(format!(
@@ -227,35 +232,9 @@ pub async fn cover(
     }
 }
 
-/// The state of the last scan.
-pub async fn state(pool: &PgPool, lib: &MusicLibrary) -> AppResult<FolderScan> {
-    let row = store::scan_state(pool).await?;
-    Ok(match row {
-        Some(r) => FolderScan {
-            folder: FOLDER.to_string(),
-            root: r.root,
-            ok: r.ok,
-            last_scan_at: Some(r.last_scan_at),
-            last_ok_at: r.last_ok_at,
-            took_ms: r.took_ms,
-            error: r.error,
-            counts: r.counts,
-        },
-        None => FolderScan {
-            folder: FOLDER.to_string(),
-            root: lib.root_text(),
-            ok: false,
-            last_scan_at: None,
-            last_ok_at: None,
-            took_ms: None,
-            error: None,
-            counts: json!({}),
-        },
-    })
-}
-
 /// A scan that finds nothing where albums are known, or far fewer than are known, is refused:
-/// a folder that is not mounted must not read as every album removed.
+/// a folder that is not mounted must not read as every album removed. It counts per folder of
+/// the library: a folder the owner took out of the library is no short listing.
 fn implausible(known: usize, found: usize) -> bool {
     (found == 0 && known > 0) || (known >= 20 && found * 2 < known)
 }
@@ -269,80 +248,155 @@ fn facts_hash(album: &ScannedAlbum) -> String {
 pub enum ApplyError {
     #[error(transparent)]
     Db(#[from] sqlx::Error),
-    #[error(
-        "the folder lists {found} albums where {known} are known; the scan was not applied (is the folder mounted?)"
-    )]
-    Implausible { known: usize, found: usize },
+    #[error("{root} lists {found} albums where {known} are known. The scan was not applied.")]
+    Implausible {
+        root: String,
+        known: usize,
+        found: usize,
+        /// The albums known there that the scan did not find.
+        gone: usize,
+    },
 }
 
-/// Write what a scan found: new albums, albums whose files changed, and albums that are gone,
-/// with an `album_added` or `album_removed` event for each new or gone one.
+impl ApplyError {
+    /// The short listing refused, for the library's scan state.
+    pub fn refusal(&self) -> Option<ScanRefusal> {
+        match self {
+            ApplyError::Implausible {
+                root,
+                known,
+                found,
+                gone,
+            } => Some(ScanRefusal {
+                folder: root.clone(),
+                known: i64::try_from(*known).unwrap_or(i64::MAX),
+                found: i64::try_from(*found).unwrap_or(i64::MAX),
+                gone: i64::try_from(*gone).unwrap_or(i64::MAX),
+            }),
+            ApplyError::Db(_) => None,
+        }
+    }
+}
+
+/// Write what a scan of one library found in its folders (each folder with its tree): new
+/// albums, albums whose files changed, and albums that are gone, with an `album_added` or
+/// `album_removed` event for each new or gone one. The albums of a folder the library no longer
+/// has are gone. `apply`: the folder whose short listing the owner applies in this run, and the
+/// albums the owner confirmed gone there; a folder that would lose more is refused again.
 pub async fn apply(
     pool: &PgPool,
     journal: &Journal,
-    tree: &MusicTree,
+    library_id: &str,
+    trees: &[(String, MusicTree)],
     actor: &str,
+    apply: Option<(&str, usize)>,
 ) -> Result<ScanReport, ApplyError> {
     let mut tx = journal.begin(pool).await?;
-    let stored = store::stored_albums(tx.conn()).await?;
-    let (known, found) = (stored.len(), tree.albums.len());
-    if implausible(known, found) {
-        return Err(ApplyError::Implausible { known, found });
+    let stored = store::stored_albums(tx.conn(), library_id).await?;
+    for (root, tree) in trees {
+        let known = stored.iter().filter(|s| s.root == *root).count();
+        let found = tree.albums.len();
+        if implausible(known, found) {
+            let here: HashSet<(&str, &str)> = tree
+                .albums
+                .iter()
+                .map(|a| (a.artist_folder.as_str(), a.folder.as_str()))
+                .collect();
+            let gone = stored
+                .iter()
+                .filter(|s| {
+                    s.root == *root
+                        && !here.contains(&(s.artist_folder.as_str(), s.folder.as_str()))
+                })
+                .count();
+            if apply.is_some_and(|(folder, confirmed)| folder == root.as_str() && gone <= confirmed)
+            {
+                continue;
+            }
+            return Err(ApplyError::Implausible {
+                root: root.clone(),
+                known,
+                found,
+                gone,
+            });
+        }
     }
-    let mut artist_ids: HashMap<&str, i64> = HashMap::new();
-    for folder in &tree.artists {
-        let id = store::upsert_artist(tx.conn(), folder, &scan::sort_name(folder)).await?;
-        artist_ids.insert(folder.as_str(), id);
+    let mut artist_ids: HashMap<(&str, &str), i64> = HashMap::new();
+    for (root, tree) in trees {
+        for folder in &tree.artists {
+            let id = store::upsert_artist(
+                tx.conn(),
+                library_id,
+                root,
+                folder,
+                &scan::sort_name(folder),
+            )
+            .await?;
+            artist_ids.insert((root.as_str(), folder.as_str()), id);
+        }
     }
-    let by_key: HashMap<(&str, &str), &store::StoredAlbum> = stored
+    let by_key: HashMap<(&str, &str, &str), &store::StoredAlbum> = stored
         .iter()
-        .map(|s| ((s.artist_folder.as_str(), s.folder.as_str()), s))
+        .map(|s| {
+            (
+                (s.root.as_str(), s.artist_folder.as_str(), s.folder.as_str()),
+                s,
+            )
+        })
         .collect();
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
     let mut report = ScanReport {
         folder: FOLDER.to_string(),
-        found: found as i64,
+        found: trees.iter().map(|(_, t)| t.albums.len() as i64).sum(),
         ..ScanReport::default()
     };
     let mut events = Vec::new();
-    for album in &tree.albums {
-        let key = (album.artist_folder.as_str(), album.folder.as_str());
-        seen.insert(key);
-        let Some(&artist_id) = artist_ids.get(album.artist_folder.as_str()) else {
-            continue;
-        };
-        let hash = facts_hash(album);
-        match by_key.get(&key) {
-            None => {
-                let id = store::insert_album(tx.conn(), artist_id, album, &hash).await?;
-                store::replace_tracks(tx.conn(), id, &album.tracks).await?;
-                report.added += 1;
-                events.push(event(
-                    "album_added",
-                    "album",
-                    id,
-                    actor,
-                    json!({
-                        "artist": album.artist_folder,
-                        "album": album.name,
-                        "folder": album.folder,
-                        "year": album.year,
-                        "tracks": album.tracks.len(),
-                        "formats": album.formats(),
-                        "cover": album.cover_path.is_some(),
-                    }),
-                ));
+    for (root, tree) in trees {
+        for album in &tree.albums {
+            let key = (
+                root.as_str(),
+                album.artist_folder.as_str(),
+                album.folder.as_str(),
+            );
+            seen.insert(key);
+            let Some(&artist_id) = artist_ids.get(&(root.as_str(), album.artist_folder.as_str()))
+            else {
+                continue;
+            };
+            let hash = facts_hash(album);
+            match by_key.get(&key) {
+                None => {
+                    let id = store::insert_album(tx.conn(), artist_id, album, &hash).await?;
+                    store::replace_tracks(tx.conn(), id, &album.tracks).await?;
+                    report.added += 1;
+                    events.push(event(
+                        "album_added",
+                        "album",
+                        id,
+                        actor,
+                        json!({
+                            "artist": album.artist_folder,
+                            "album": album.name,
+                            "folder": album.folder,
+                            "year": album.year,
+                            "tracks": album.tracks.len(),
+                            "formats": album.formats(),
+                            "cover": album.cover_path.is_some(),
+                            "library": library_id,
+                        }),
+                    ));
+                }
+                Some(s) if s.facts_hash != hash => {
+                    store::update_album(tx.conn(), s.id, album, &hash).await?;
+                    store::replace_tracks(tx.conn(), s.id, &album.tracks).await?;
+                    report.changed += 1;
+                }
+                Some(_) => {}
             }
-            Some(s) if s.facts_hash != hash => {
-                store::update_album(tx.conn(), s.id, album, &hash).await?;
-                store::replace_tracks(tx.conn(), s.id, &album.tracks).await?;
-                report.changed += 1;
-            }
-            Some(_) => {}
         }
     }
     for s in &stored {
-        if seen.contains(&(s.artist_folder.as_str(), s.folder.as_str())) {
+        if seen.contains(&(s.root.as_str(), s.artist_folder.as_str(), s.folder.as_str())) {
             continue;
         }
         store::delete_album(tx.conn(), s.id).await?;
@@ -352,7 +406,7 @@ pub async fn apply(
             "album",
             s.id,
             actor,
-            json!({ "artist": s.artist_folder, "album": s.name, "folder": s.folder }),
+            json!({ "artist": s.artist_folder, "album": s.name, "folder": s.folder, "library": library_id }),
         ));
     }
     store::delete_empty_artists(tx.conn()).await?;
@@ -362,56 +416,78 @@ pub async fn apply(
     Ok(report)
 }
 
-/// Scan the folder now and apply what it holds. One scan at a time; a second caller waits for
-/// the first and then scans again.
-pub async fn scan(
+/// Read every folder of a library, each as it stands under the mount (outside it, or a link,
+/// it cannot be read). Fails when one of them cannot be read: the library's scan then changes
+/// nothing. Each tree is kept under the folder as the library holds it.
+fn walk(mount: &str, list: &[String]) -> Result<Vec<(String, MusicTree)>, String> {
+    list.iter()
+        .map(|f| {
+            let path = folders::resolve(mount, f)?;
+            scan::scan(&path).map(|tree| (f.clone(), tree))
+        })
+        .collect()
+}
+
+/// Scan one music library's folders under `mount` now and apply what they hold; its scan is
+/// recorded, with the short listing it refused. A library whose folders overlap another folder
+/// the scan reads fails and changes nothing. `apply_folder`: the folder whose short listing the
+/// owner applies in this run, with the albums confirmed gone.
+pub async fn scan_library(
     pool: &PgPool,
     journal: &Journal,
-    lib: &MusicLibrary,
+    library: &FolderLibrary,
+    mount: &str,
     actor: &str,
+    apply_folder: Option<(&str, usize)>,
 ) -> AppResult<ScanReport> {
-    let _one_at_a_time = lib.lock.lock().await;
     let started = Instant::now();
-    let root = lib.root.clone();
-    let walked = tokio::task::spawn_blocking(move || scan::scan(&root))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let outcome = match walked {
-        Ok(tree) => apply(pool, journal, &tree, actor)
+    let list = library.folders.clone();
+    let mount = mount.to_string();
+    let walked = match &library.overlap {
+        Some(why) => Err(why.clone()),
+        None => tokio::task::spawn_blocking(move || walk(&mount, &list))
             .await
-            .map(|r| (r, tree))
-            .map_err(|e| match e {
-                ApplyError::Db(e) => AppError::Db(e),
-                other => AppError::Upstream(other.to_string()),
-            }),
+            .map_err(|e| AppError::Internal(e.to_string()))?,
+    };
+    let mut refused = None;
+    let outcome = match walked {
+        Ok(trees) => match apply(pool, journal, &library.id, &trees, actor, apply_folder).await {
+            Ok(r) => Ok((r, trees)),
+            Err(ApplyError::Db(e)) => Err(AppError::Db(e)),
+            Err(other) => {
+                refused = other.refusal();
+                Err(AppError::Upstream(other.to_string()))
+            }
+        },
         Err(e) => Err(AppError::Upstream(e)),
     };
     let took = started.elapsed();
     let took_ms = i64::try_from(took.as_millis()).unwrap_or(i64::MAX);
     observe::sync_pass(FOLDER, "scan", took, outcome.is_ok());
     match outcome {
-        Ok((mut report, tree)) => {
+        Ok((mut report, trees)) => {
             report.took_ms = took_ms;
             let counts = json!({
-                "artists": tree.artists.len(),
-                "albums": tree.albums.len(),
-                "tracks": tree.albums.iter().map(|a| a.tracks.len()).sum::<usize>(),
-                "skipped": tree.skipped,
+                "artists": trees.iter().map(|(_, t)| t.artists.len()).sum::<usize>(),
+                "albums": trees.iter().map(|(_, t)| t.albums.len()).sum::<usize>(),
+                "tracks": trees.iter().flat_map(|(_, t)| t.albums.iter()).map(|a| a.tracks.len()).sum::<usize>(),
+                "skipped": trees.iter().map(|(_, t)| t.skipped).sum::<usize>(),
             });
-            store::record_scan(pool, &lib.root_text(), true, took_ms, None, &counts).await?;
+            folders::record_scan(pool, library, true, took_ms, None, &counts, None).await?;
             Ok(report)
         }
         // A scan whose lease was lost commits nothing: its scan state stays the last run's.
         Err(AppError::Db(e)) if crate::core::runtime::lost(&e) => Err(AppError::Db(e)),
         Err(e) => {
             let message = e.to_string();
-            if let Err(db) = store::record_scan(
+            if let Err(db) = folders::record_scan(
                 pool,
-                &lib.root_text(),
+                library,
                 false,
                 took_ms,
                 Some(&message),
                 &json!({}),
+                refused.as_ref(),
             )
             .await
             {
@@ -422,10 +498,81 @@ pub async fn scan(
     }
 }
 
-/// The key of the music folder's scan in the job runtime.
+/// Scan every music library now. One scan at a time; a second caller waits for the first and
+/// then scans again. A library whose folders cannot be read keeps its rows and its failure; the
+/// others are scanned, and the first failure is the answer.
+pub async fn scan(
+    pool: &PgPool,
+    journal: &Journal,
+    lib: &MusicLibrary,
+    actor: &str,
+) -> AppResult<ScanReport> {
+    scan_with(pool, journal, lib, actor, None).await
+}
+
+/// [`scan`], with one library's refused short listing applied in this run, as far as the albums
+/// the owner confirmed gone. The albums of archived libraries go first, each journaled.
+pub async fn scan_with(
+    pool: &PgPool,
+    journal: &Journal,
+    lib: &MusicLibrary,
+    actor: &str,
+    apply: Option<folders::Applied<'_>>,
+) -> AppResult<ScanReport> {
+    let _one_at_a_time = lib.lock.lock().await;
+    {
+        let mut tx = journal.begin(pool).await?;
+        let gone = store::forget_archived(tx.conn()).await?;
+        let events = gone
+            .into_iter()
+            .map(|g| {
+                event(
+                    "album_removed",
+                    "album",
+                    g.id,
+                    actor,
+                    json!({ "artist": g.artist_folder, "album": g.name, "folder": g.folder, "library": g.library }),
+                )
+            })
+            .collect();
+        tx.append(events).await?;
+        tx.commit().await?;
+    }
+    let mut total = ScanReport {
+        folder: FOLDER.to_string(),
+        ..ScanReport::default()
+    };
+    let mut failed = None;
+    for library in folders::active(pool, &["music"]).await? {
+        let applied = apply
+            .filter(|a| a.library == library.id)
+            .map(|a| (a.folder, a.gone));
+        match scan_library(pool, journal, &library, &lib.mount, actor, applied).await {
+            Ok(r) => {
+                total.found += r.found;
+                total.added += r.added;
+                total.removed += r.removed;
+                total.changed += r.changed;
+                total.events += r.events;
+                total.took_ms += r.took_ms;
+            }
+            Err(AppError::Db(e)) if crate::core::runtime::lost(&e) => return Err(AppError::Db(e)),
+            Err(e) => {
+                tracing::warn!(library = %library.id, error = %e, "a music library could not be scanned");
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(total),
+    }
+}
+
+/// The key of the music libraries' scan in the job runtime.
 pub const JOB: &str = "folder:music";
 
-/// The music folder's job: the scan, its writes through a journal fenced by the run's lease. The
+/// The music libraries' job: the scan, its writes through a journal fenced by the run's lease. The
 /// events name the payload's actor when a person asked for the run (`{"actor": ...}`). They name
 /// `scan:music` otherwise. The run's value is the scan's report.
 pub struct ScanJob {
@@ -444,8 +591,23 @@ impl Handler for ScanJob {
             .and_then(Value::as_str)
             .unwrap_or("scan:music")
             .to_string();
+        // A short listing the owner applies, as far as the albums confirmed gone: this run only.
+        let applied = cx.job.payload.get("apply").and_then(|a| {
+            Some((
+                a.get("library")?.as_str()?.to_string(),
+                a.get("folder")?.as_str()?.to_string(),
+                usize::try_from(a.get("gone")?.as_u64()?).ok()?,
+            ))
+        });
         let journal = self.journal.fenced(Arc::new(cx.lease));
-        match scan(&self.pool, &journal, &self.lib, &actor).await {
+        let apply = applied
+            .as_ref()
+            .map(|(library, folder, gone)| folders::Applied {
+                library,
+                folder,
+                gone: *gone,
+            });
+        match scan_with(&self.pool, &journal, &self.lib, &actor, apply).await {
             Ok(r) => {
                 if r.added + r.removed + r.changed > 0 {
                     tracing::info!(
@@ -469,7 +631,7 @@ impl Handler for ScanJob {
                 })
             }
             Err(e) => {
-                tracing::warn!(root = %self.lib.root_text(), error = %e, "music scan failed");
+                tracing::warn!(error = %e, "music scan failed");
                 Err(Failed {
                     error: e.to_string(),
                     class: Some(e.code().to_string()),
@@ -485,7 +647,27 @@ impl Handler for ScanJob {
 pub async fn scan_now(pool: &PgPool, actor: &str) -> AppResult<ScanReport> {
     let ended = runtime::run_and_wait(pool, JOB, json!({ "actor": actor }))
         .await?
-        .ok_or_else(|| AppError::Internal("the music folder has no scan job".to_string()))?;
+        .ok_or_else(|| AppError::Internal("the music libraries have no scan job".to_string()))?;
+    report_of(ended)
+}
+
+/// Scan the music libraries once through their job with one library's refused short listing
+/// applied, as far as the albums confirmed gone: a run of its own, the flag in its payload only.
+/// The events name `actor`.
+pub async fn apply_now(
+    pool: &PgPool,
+    actor: &str,
+    applied: folders::Applied<'_>,
+) -> AppResult<ScanReport> {
+    let payload = json!({ "actor": actor, "apply": {
+        "library": applied.library, "folder": applied.folder, "gone": applied.gone } });
+    let ended = folders::run_own(pool, JOB, payload)
+        .await?
+        .ok_or_else(|| AppError::Internal("the music libraries have no scan job".to_string()))?;
+    report_of(ended)
+}
+
+fn report_of(ended: runtime::Ended) -> AppResult<ScanReport> {
     if ended.ok() {
         return serde_json::from_value(ended.value.unwrap_or_default())
             .map_err(|e| AppError::Internal(format!("the music scan's report: {e}")));

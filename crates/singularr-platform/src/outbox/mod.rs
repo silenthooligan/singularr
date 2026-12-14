@@ -402,6 +402,18 @@ pub trait Deliver: Send + Sync + 'static {
         true
     }
 
+    /// Whether a person may settle the act as not sent. A domain whose act can still take place
+    /// after a person's word (a queued manager command) refuses.
+    fn accepts_manual_failure(&self, _act: &Act) -> bool {
+        true
+    }
+
+    /// Whether a person may settle the act by hand while a send or a read of it is queued or
+    /// running. A domain whose read decides what follows waits for it.
+    fn settles_by_hand_while_checking(&self, _act: &Act) -> bool {
+        true
+    }
+
     /// Send it once. The sender never retries an act.
     async fn send(&self, act: &Act) -> Delivered;
 
@@ -499,6 +511,7 @@ pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
         UNSEEN => "Not seen",
         "sync_off" => "Sync off",
         "not_offered" => "Not supported",
+        "link_gone" => "Link expired",
         "unreachable" => "No connection",
         "moved_on" => "Worker moved on",
         "gone" => "Node gone",
@@ -628,6 +641,22 @@ impl Outbox {
         self.by_kind
             .get(&(act.kind.clone(), act.action.clone()))
             .cloned()
+    }
+
+    /// A hand on the act waits: its delivery settles it by its own read, and a send or a read of
+    /// it is queued or running.
+    async fn waits_for_reads(
+        &self,
+        conn: &mut PgConnection,
+        act: &Act,
+    ) -> Result<bool, sqlx::Error> {
+        if self
+            .of(act)
+            .is_none_or(|delivery| delivery.settles_by_hand_while_checking(act))
+        {
+            return Ok(false);
+        }
+        store::worked_on(conn, act.id).await
     }
 
     /// The area of a key's grants an act falls in: its delivery's word, processing for an action
@@ -1193,6 +1222,7 @@ impl Outbox {
         if self
             .of(&act)
             .is_some_and(|delivery| !delivery.accepts_manual_confirmation(&act))
+            || self.waits_for_reads(tx.conn(), &act).await?
         {
             return Ok(None);
         }
@@ -1231,6 +1261,16 @@ impl Outbox {
     /// unknown.
     pub async fn not_sent(&self, id: i64, actor: &str) -> Result<Option<Act>, sqlx::Error> {
         let mut tx = self.journal.begin(&self.pool).await?;
+        let Some(act) = store::get(tx.conn(), id).await? else {
+            return Ok(None);
+        };
+        if self
+            .of(&act)
+            .is_some_and(|delivery| !delivery.accepts_manual_failure(&act))
+            || self.waits_for_reads(tx.conn(), &act).await?
+        {
+            return Ok(None);
+        }
         let moved = store::moved(
             tx.conn(),
             id,

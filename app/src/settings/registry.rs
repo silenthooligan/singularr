@@ -64,7 +64,7 @@ fn region(text: &str) -> Result<String, String> {
 }
 
 const MANAGEMENT_PATHS: &[Choice] = &[
-    choice("native", "Native"),
+    choice("native", "Singularr Native"),
     choice("connected", "Connected stack"),
 ];
 
@@ -233,12 +233,12 @@ pub static SECTIONS: &[Section] = &[
             Group {
                 id: "management",
                 label: "Library management",
-                help: "Choose the setup guide for the services you run",
+                help: "Who decides what to grab and who writes the files",
                 fields: &[Field::new(
                     "general.managementPath",
                     "Management path",
                     Kind::Select(MANAGEMENT_PATHS),
-                    "Configured managers select the connected path",
+                    "A configured Radarr or Sonarr selects the Connected stack",
                 )
                 .by_default(Fallback::Text("native"))
                 .env(&["SINGULARR_MANAGEMENT_PATH"])
@@ -324,92 +324,23 @@ pub static SECTIONS: &[Section] = &[
     Section {
         id: "libraries",
         label: "Libraries",
-        summary: "Media server libraries and folders",
+        summary: "Libraries and their folders",
         panels: &["libraries"],
-        groups: &[
-            Group {
-                id: "folders",
-                label: "Folders",
-                help: "",
-                fields: &[
-                    Field::new(
-                        "libraries.nativeMovieRoot",
-                        "Movie import folder",
-                        Kind::Path,
-                        "Mounted destination for native movie imports",
-                    )
-                    .env(&["SINGULARR_NATIVE_MOVIE_ROOT"])
-                    .read(|c| opt(&c.native_storage.movies))
-                    .private()
-                    .restart(),
-                    Field::new(
-                        "libraries.nativeShowRoot",
-                        "Show import folder",
-                        Kind::Path,
-                        "Mounted destination for native episode imports",
-                    )
-                    .env(&["SINGULARR_NATIVE_SHOW_ROOT"])
-                    .read(|c| opt(&c.native_storage.shows))
-                    .private()
-                    .restart(),
-                    Field::new(
-                        "libraries.nativeDownloadRoot",
-                        "Completed downloads folder",
-                        Kind::Path,
-                        "Mounted source of completed downloads for native imports",
-                    )
-                    .env(&["SINGULARR_NATIVE_DOWNLOAD_ROOT"])
-                    .read(|c| opt(&c.native_storage.downloads))
-                    .private()
-                    .restart(),
-                    Field::new(
-                        "libraries.musicRoot",
-                        "Music folder",
-                        Kind::Path,
-                        "Artist and album folders",
-                    )
-                    .by_default(Fallback::Text("/media/music"))
-                    .env(&["SINGULARR_MUSIC_ROOT"])
-                    .read(|c| json!(c.music.root))
-                    .restart(),
-                    Field::new(
-                        "libraries.homeMoviesRoot",
-                        "Home movies folder",
-                        Kind::Path,
-                        "One video file per recording",
-                    )
-                    .by_default(Fallback::Text("/media/homemovies"))
-                    .env(&["SINGULARR_HOME_MOVIES_ROOT"])
-                    .read(|c| json!(c.home_movies.root))
-                    .restart(),
-                    Field::new(
-                        "libraries.movieRoots",
-                        "Movie root folders",
-                        Kind::List,
-                        "Scanned for untracked files; empty turns the scan off",
-                    )
-                    .by_default(Fallback::List(&[]))
-                    .env(&["SINGULARR_MOVIE_ROOTS"])
-                    .read(|c| json!(c.movie_folders.roots))
-                    .restart(),
-                ],
-            },
-            Group {
-                id: "editions",
-                label: "Editions",
-                help: "",
-                fields: &[Field::new(
-                    "libraries.editionsFile",
-                    "Edition list",
-                    Kind::Path,
-                    "Falls back to the built-in list when missing",
-                )
-                .by_default(Fallback::Text("/app/rules/editions.toml"))
-                .env(&["SINGULARR_EDITIONS"])
-                .read(|c| json!(c.editions_path))
-                .restart()],
-            },
-        ],
+        groups: &[Group {
+            id: "editions",
+            label: "Editions",
+            help: "",
+            fields: &[Field::new(
+                "libraries.editionsFile",
+                "Edition list",
+                Kind::Path,
+                "Falls back to the built-in list when missing",
+            )
+            .by_default(Fallback::Text("/app/rules/editions.toml"))
+            .env(&["SINGULARR_EDITIONS"])
+            .read(|c| json!(c.editions_path))
+            .restart()],
+        }],
     },
     Section {
         id: "people",
@@ -467,9 +398,17 @@ pub static SECTIONS: &[Section] = &[
                         "people.edgeToken",
                         "Edge token",
                         Kind::Secret,
-                        "Sent by the proxy as X-Edge-Token",
+                        "Sent by the proxy as X-Edge-Token; without it identity headers are refused",
                     )
                     .env(&["SINGULARR_EDGE_TOKEN"])
+                    .restart(),
+                    Field::new(
+                        "people.metricsToken",
+                        "Metrics token",
+                        Kind::Secret,
+                        "The bearer token /metrics answers to; unset, it answers anyone",
+                    )
+                    .env(&["SINGULARR_METRICS_TOKEN"])
                     .restart(),
                 ],
             },
@@ -778,7 +717,7 @@ pub static SECTIONS: &[Section] = &[
                 fields: &[
                     Field::new(
                         "jobs.musicScan",
-                        "Music folder",
+                        "Music libraries",
                         Kind::Duration { min: 600 },
                         "",
                     )
@@ -788,9 +727,9 @@ pub static SECTIONS: &[Section] = &[
                     .restart(),
                     Field::new(
                         "jobs.homeMoviesScan",
-                        "Home movies folder",
+                        "Video libraries",
                         Kind::Duration { min: 600 },
-                        "",
+                        "Home videos and other videos",
                     )
                     .by_default(Fallback::Int(21_600))
                     .env(&["SINGULARR_HOME_MOVIES_SCAN_SECS"])
@@ -798,7 +737,7 @@ pub static SECTIONS: &[Section] = &[
                     .restart(),
                     Field::new(
                         "jobs.movieScan",
-                        "Movie root folders",
+                        "Movie scan folders",
                         Kind::Duration { min: 600 },
                         "Files no manager tracks",
                     )
@@ -821,7 +760,7 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .by_default(Fallback::Int(21_600))
                     .saves(),
-                    // The processing controller's queue (docs/processing-controller.md,
+                    // The processing controller's queue (.agent/topics/processing-controller.md,
                     // section 8): runs in Tdarr per class and in all, and its pauses.
                     Field::new(
                         "jobs.processing.limitHand",
@@ -905,6 +844,14 @@ pub static SECTIONS: &[Section] = &[
                         "For Retry",
                     )
                     .by_default(Fallback::Int(604_800))
+                    .saves(),
+                    Field::new(
+                        "jobs.processing.keepOriginals",
+                        "Replaced originals kept",
+                        Kind::Duration { min: 0 },
+                        "0: kept until a time is set",
+                    )
+                    .by_default(Fallback::Int(0))
                     .saves(),
                 ],
             },
@@ -1043,7 +990,7 @@ pub static SECTIONS: &[Section] = &[
                         "system.database",
                         "Database address",
                         Kind::Text,
-                        "Shown without the password",
+                        "Shown without the user, password or query",
                     )
                     .env(&["DATABASE_URL"])
                     .read(|c| json!(redact_url(&c.bootstrap.database_url)))
@@ -1095,7 +1042,7 @@ pub static SECTIONS: &[Section] = &[
                         "Needs the API key; empty uses built-in search",
                     )
                     .env(&["SINGULARR_SEARCH_URL"])
-                    .read(|c| opt(&c.search.url))
+                    .read(|c| json!(c.search.url.as_deref().map(redact_url)))
                     .restart(),
                     Field::new(
                         "system.searchKey",

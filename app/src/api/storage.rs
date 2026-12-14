@@ -43,8 +43,14 @@ async fn preflight(
         .settings
         .text("general.managementPath")
         .unwrap_or_else(|| state.config.management_path.to_owned());
+    let folders: Vec<(String, Vec<String>)> =
+        crate::catalog::folders::active(&state.pool, &crate::catalog::folders::FOLDER_KINDS)
+            .await?
+            .into_iter()
+            .map(|l| (l.name, l.folders))
+            .collect();
     let (workspace, connected) = tokio::join!(
-        storage::local_observations(&state.config, path == "native"),
+        storage::local_observations(&state.config, path == "native", &folders),
         crate::engines::storage::observations(&state.engines, &state.config.downloads, || async {
             matches!(
                 tokio::time::timeout(std::time::Duration::from_secs(2), state.plex_is_current())

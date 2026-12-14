@@ -50,6 +50,13 @@ pub trait Described: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Why the installed services refuse a value a caller may otherwise save, in a few words:
+    /// a value they cannot serve. `None` lets it be saved. The value in force is never refused:
+    /// sending it again changes nothing.
+    fn refuse(&self, _key: &str, _value: &Value) -> Option<String> {
+        None
+    }
+
     /// What saving a field's installation value needs: Singularr's `settings`, unless the
     /// configuration names another change for the field (the queue's, a source's) or keeps it
     /// for the owner alone.
@@ -669,6 +676,11 @@ impl<C: Described> Settings<C> {
                 continue;
             }
             let own = f.user && who.is_some() && asked != Some(false);
+            // Who may change a field comes first: a caller without the need is told so, whether
+            // the field is fixed or not.
+            if !own && let Err(why) = C::need_of(f.key).check(caller, f.label) {
+                return Err(PatchError::Forbidden(why));
+            }
             if !f.saves || (!own && self.instance(f).fixed) {
                 errors.insert(key.clone(), self.not_saved(f));
                 continue;
@@ -689,10 +701,23 @@ impl<C: Described> Settings<C> {
         if !errors.is_empty() {
             return Err(PatchError::Refused(errors));
         }
-        for (f, own, _) in &planned {
-            if !own && let Err(why) = C::need_of(f.key).check(caller, f.label) {
-                return Err(PatchError::Forbidden(why));
-            }
+        // An installation value the installed services cannot serve, a value taken away by
+        // its default. The value in force again is no change.
+        let refused: BTreeMap<String, String> = planned
+            .iter()
+            .filter(|(_, own, _)| !own)
+            .filter_map(|(f, _, new)| {
+                let value = new.clone().unwrap_or_else(|| self.fallback(f.default));
+                if value == self.instance(f).value {
+                    return None;
+                }
+                self.config
+                    .refuse(f.key, &value)
+                    .map(|why| (f.key.to_string(), why))
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(PatchError::Refused(refused));
         }
 
         let own_scope = who.as_deref().map(user_scope);

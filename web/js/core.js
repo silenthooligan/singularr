@@ -39,6 +39,7 @@
     show: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>',
     music: '<path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
     homevideo: '<rect x="3" y="7" width="12" height="10" rx="2"/><path d="m15 10.5 6-3v9l-6-3z"/>',
+    video: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
     requests: '<path d="M4 13h4l1.5 3h5l1.5-3h4"/><path d="M6.5 5h11L20 13v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5z"/>',
     activity: '<path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>',
     calendar: '<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
@@ -357,7 +358,7 @@
     }).sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || a.name.localeCompare(b.name));
     return {
       name: 'Singularr', mode: 'observe', user: { name: who.name, role: who.kind }, libraries, integrations: ints?.integrations || [],
-      counts: { requestsPending: sum?.requests_pending || 0, attention: (sum?.downloads_stuck || 0) + (sum?.downloads_orphans || 0), queue: sum?.downloads_active || 0 },
+      counts: { requestsPending: sum?.requests_pending || 0, attention: (sum?.downloads_stuck || 0) + (sum?.downloads_orphans || 0) + (sum?.imports_attention || 0), queue: sum?.downloads_active || 0 },
     };
   }
   const bucket = (id, n) => [...id].reduce((s, c) => s + c.charCodeAt(0), 0) % n;
@@ -445,8 +446,10 @@
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
     attention: ['Needs attention', 'bad'], stuck: ['Stuck', 'bad'], failed: ['Failed', 'bad'], declined: ['Declined', 'mute'],
-    unassigned: ['Unassigned', 'warn'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
+    unassigned: ['Unassigned', 'warn'], grabbed: ['Grabbed', 'info'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
     ok: ['Healthy', 'ok'], warn: ['Degraded', 'warn'], down: ['Offline', 'bad'], continuing: ['Continuing', 'ok'], ended: ['Ended', 'mute'], upcoming: ['Upcoming', 'info'],
+    /* A role Singularr fills itself: a dot of its own, never the dot of something switched off. */
+    builtin: ['Built in', 'self'],
   };
   STATES.unreleased = ['Not released', 'mute'];
   if (MQ.face === 'portal') STATES.processing = ['In progress', 'info'];
@@ -709,7 +712,7 @@
   MQ.empty = (title, text, iconName = 'info', action) => html`<div class="mq-empty">${icon(iconName)}<b>${title}</b>${text ? html`<p>${text}</p>` : ''}${action ? html`<div class="mq-empty-action">${action}</div>` : ''}</div>`;
   MQ.callout = (title, text, tone = 'info', action) => html`<div class="mq-callout" data-tone="${tone}">${icon(tone === 'bad' || tone === 'warn' ? 'alert' : 'info')}<div><b>${title}</b>${text ? html`<p>${text}</p>` : ''}</div>${action || ''}</div>`;
   /** A score trace: [{label, points, why}] as the "why" table. */
-  MQ.trace = (trace, total) => !trace?.length ? '' : html`<table class="mq-trace"><tbody>${trace.map(t => html`<tr><td data-sign="${t.points > 0 ? '+' : t.points < 0 ? '-' : '0'}">${t.points > 0 ? '+' : ''}${fmtNum(t.points ?? 0)}</td><td>${t.label}<small>${t.why || ''}</small></td></tr>`)}</tbody>${total != null ? html`<tfoot><tr><td>${fmtNum(total)}</td><td>Score</td></tr></tfoot>` : ''}</table>`;
+  MQ.trace = (trace, total) => !trace?.length ? '' : html`<table class="mq-trace"><tbody>${trace.map(t => html`<tr><td data-sign="${t.muted ? '0' : t.points > 0 ? '+' : t.points < 0 ? '-' : '0'}">${t.points > 0 ? '+' : ''}${fmtNum(t.points ?? 0)}</td><td>${t.label}<small>${t.why || ''}</small></td></tr>`)}</tbody>${total != null ? html`<tfoot><tr><td>${fmtNum(total)}</td><td>Score</td></tr></tfoot>` : ''}</table>`;
 
   /* -------------------------------------------------------------------- overlays */
   const closers = [];
@@ -921,6 +924,20 @@
       if (r.ok) { MQ.toast('Marked not sent', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't mark not sent", 'bad');
     });
   };
+  /** The owner's word that what the request site no longer lists is gone: the requests and accounts its passes
+      hold back go now, the accounts with their portal sessions. `item` is the bell's item: its `holds` go back as
+      they came, and only a hold that is still the same is applied (else 409, with the reason). `done` runs once they
+      are gone. */
+  MQ.applyRemovals = (item, done) => {
+    const what = item?.detail || item?.reason || 'what is no longer listed';
+    const ask = MQ.dialog({ title: `Remove ${what}?`, body: html`<p>Removed accounts lose portal access.</p>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Remove</button>` });
+    $('[data-yes]', ask.el).addEventListener('click', async () => {
+      const r = await MQ.send('POST', '/requests/removals', { holds: item?.holds || [] });
+      ask.close();
+      if (r.ok) { MQ.toast('Removed', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't remove", 'bad');
+    });
+  };
   /* Tooltips: any element with data-tip. A control that cannot act carries aria-disabled, never the disabled
      attribute (a disabled button gets no pointer events in some browsers), so its tooltip shows under the pointer
      and on keyboard focus like any other. */
@@ -963,12 +980,25 @@
     if (copy && copy.dataset.copy) { e.preventDefault(); e.stopPropagation(); MQ.copy(copy.dataset.copy, copy.dataset.copied); return; }
   });
   /** Asks the server to read a folder of its own again (the button names the route) and says what it found. Singularr's own
-      catalog changes; no service does. In the demo, where no server can scan, the button becomes a control that cannot act. */
+      catalog changes; no service does. In the demo, where no server can scan, the button becomes a control that cannot act.
+      A button that scans libraries names their kinds (data-scan-kinds="homevideo video") and its page's library
+      (data-scan-library): a scan one of them refused or failed says so in a few words with a link to that library's
+      drawer in Settings, the page's own first, where the folder and the counts are. */
   MQ.scan = async btn => {
     if (!MQ.live) { btn.setAttribute('aria-disabled', 'true'); btn.dataset.tip = 'Not available'; showTip(btn); return; }
     btn.disabled = true;
     const r = await MQ.send('POST', btn.dataset.scan);
     btn.disabled = false;
+    const kinds = (btn.dataset.scanKinds || '').split(' ').filter(Boolean);
+    if (r.status === 502 && kinds.length) {
+      const libs = ((await api('/libraries'))?.libraries || []).filter(l => kinds.includes(l.kind) && (l.scanRefused || l.scanError));
+      const l = libs.find(x => x.id === btn.dataset.scanLibrary) || libs.find(x => x.scanRefused) || libs[0];
+      if (l) {
+        const to = MQ.to('settings', null, { tab: 'libraries', open: l.id });
+        MQ.toast(html`${l.scanRefused ? 'Scan not applied' : 'Scan failed'} <a class="mq-link" href="${to}">Library settings</a>`, 'bad');
+      } else MQ.toast("Couldn't scan", 'bad');
+      return;
+    }
     if (!r.ok) { MQ.toast(r.status === 403 ? 'Scan needs the library scope' : r.data?.detail || r.data?.title || "Couldn't scan", 'bad'); return; }
     const d = r.data || {};
     const parts = [d.added ? `${fmtNum(d.added)} added` : '', d.changed ? `${fmtNum(d.changed)} changed` : '', d.removed ? `${fmtNum(d.removed)} removed` : ''].filter(Boolean);
@@ -1098,6 +1128,19 @@
   const herePage = () => (location.pathname.split('/').pop() || 'index').replace(/\.html$/, '') || 'index';
   const stored = k => { try { return localStorage.getItem(k); } catch { return null; } };
   const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+  /* The sidebar's Services line: the workspace's integrations that fail. No healthy dot where none is healthy, nor
+     where the page drawing the stack counts required roles needing attention (roles: MQ.stack.lacking, as Home
+     lists them). A stopgap until the workspace says it itself. */
+  function servicesLine(ws, roles = 0) {
+    const list = ws.integrations || [];
+    const bad = list.filter(i => i.state !== 'ok').length;
+    const words = bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
+      : roles ? `${MQ.plural(roles, 'role')} ${roles === 1 ? 'needs' : 'need'} attention`
+        : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
+    return html`<span class="mq-dot" data-tone="${bad || roles || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
+  }
+  /** Draws the Services line again once a page knows how many required roles need attention. */
+  MQ.servicesLine = (ws, roles) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, roles)); };
   function sidebar(ws, current) {
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
@@ -1109,13 +1152,12 @@
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${it.id}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
         ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${MQ.to(k.page || it.page, it.query, k.hash)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
     };
-    const bad = (ws.integrations || []).filter(i => i.state !== 'ok').length;
     const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
     return html`<aside class="mq-side" aria-label="Sections">
       <a class="mq-brand" href="${MQ.to('index')}">${MQ.mark('horizon')}<span>${ws.name || 'Singularr'}</span></a>
       <nav class="mq-nav">${navTree(ws).map(row)}</nav>
       <div class="mq-side-foot">
-        <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}"><span class="mq-dot" data-tone="${bad ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention` : `${MQ.plural((ws.integrations || []).length, 'integration')} healthy`}</span></a>
+        <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}">${servicesLine(ws)}</a>
         <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Requests'} portal</a>` : html`<span></span>`}
         <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-rail-toggle aria-label="Collapse sidebar" data-tip="Collapse sidebar">${icon('panel')}</button></div>
       </div></aside>`;
@@ -1178,12 +1220,15 @@
     $('#mq-bell')?.addEventListener('click', async e => {
       const a = e.currentTarget; const list = ws.attention || (MQ.live ? [] : (await MQ.maybe('home.json'))?.attention || []);
       const all = MQ.to('activity', null, { state: 'attention' });
-      /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. */
+      /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. Removals the
+         request site's passes hold lead to Requests and carry the control that applies them. */
       const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`;
-      const row = x => (x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
+      const row = x => (x.kind === 'removals' ? html`<div style="display:flex;align-items:flex-start">${item({ ...x, href: MQ.to('requests') })}<button type="button" class="mq-btn mq-btn--sm" data-removals style="margin:6px 8px 0 0">Remove</button></div>`
+        : x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
       const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
         : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in Activity</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
       m?.el.addEventListener('click', ev => {
+        if (ev.target.closest('[data-removals]')) { m.close(); MQ.applyRemovals(list.find(x => x.kind === 'removals'), () => location.reload()); return; }
         const d = ev.target.closest('[data-done]'); if (d) { m.close(); MQ.markDone(d.dataset.done, () => location.reload()); return; }
         const b = ev.target.closest('[data-notsent]'); if (!b) return;
         m.close(); MQ.notSent(b.dataset.notsent, () => location.reload());
@@ -1252,8 +1297,8 @@
     const t = localStorage.getItem('mq:theme'); if (t && t !== 'horizon') doc.documentElement.dataset.theme = t;
     if (localStorage.getItem('mq:density') === 'compact') doc.documentElement.dataset.density = 'compact';
   } catch { /* private mode */ }
-  /* Static previews can declare sample mode. Older previews serve the sample workspace
-     alongside their HTML. A failed API request in a product install stays a service error. */
+  /* A page can declare the demo (data-source="sample"), and a page served with the sample
+     workspace beside it is the demo. A failed API request in a product install stays a service error. */
   let unreached = null;
   async function hasSampleWorkspace() {
     try {
@@ -1288,7 +1333,8 @@
     }
     return 'down';
   }
-  MQ.setupSteps = ['path', 'server', 'integrations', 'libraries', 'people', 'review'];
+  /* Every step the server keeps: Native walks downloads and indexers, Connected walks integrations. */
+  MQ.setupSteps = ['path', 'server', 'downloads', 'indexers', 'integrations', 'libraries', 'people', 'review'];
   MQ.setupProgress = async () => {
     if (!MQ.live || MQ.caller?.kind !== 'owner') return null;
     try {

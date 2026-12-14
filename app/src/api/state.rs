@@ -31,14 +31,17 @@ pub struct Inner {
     pub owners: Allowlist,
     /// The request rules and the discover cache.
     pub requests: Arc<crate::requests::service::Requests>,
-    /// The music folder.
+    /// The lock of the music libraries' scan.
     pub music: Arc<crate::music::service::MusicLibrary>,
-    /// The home movies folder.
+    /// The lock of the scan of the home video and other video libraries.
     pub home_movies: Arc<crate::homemovies::service::HomeMovies>,
     /// Every setting with its source, and the values saved here.
     pub settings: Arc<crate::settings::Settings>,
     /// What the page routes keep a short time (`api::pages`).
     pub pages: super::pages::PageCache,
+    /// The Native searches' slots, and the runs of the automatic search: going on (the same
+    /// caller's second press joins the first), and ended within minutes, read by their caller.
+    pub native_searches: super::native_auto::Running,
     /// Search: built in, or Meilisearch when configured.
     pub search: Arc<crate::search::Search>,
     /// The notification channels: their changes, their tests and their deliveries.
@@ -151,7 +154,8 @@ impl AppState {
         }
     }
 
-    /// Liveness and engine reachability. Public, so the reasons for a failure are left out.
+    /// Liveness and engine reachability, whole but for the reasons of a failure. The public
+    /// route answers a caller that is not signed in with its states and numbers alone.
     pub async fn health(&self) -> Health {
         let database = core_store::ping(&self.pool).await.is_ok();
         let mut engines = if database {
@@ -165,13 +169,14 @@ impl AppState {
             e.last_error = None;
         }
         let all_up = engines.iter().filter(|e| e.configured).all(|e| e.ok);
+        let policy = self.policy.current();
         Health {
             status: if database && all_up { "ok" } else { "degraded" }.to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             database,
             sync_enabled: self.config.sync.enabled,
-            policy_hash: self.policy.current().hash.clone(),
-            policy_source: self.policy.current().source.label(),
+            policy_hash: Some(policy.hash.clone()),
+            policy_source: Some(policy.source.label()),
             engines,
         }
     }
@@ -300,19 +305,25 @@ pub async fn prune_unconfigured(
         .iter()
         .any(|i| i.kind == IntegrationType::Seerr)
         .then_some(crate::engines::seerr::SITE);
-    (report.requests, report.accounts) =
-        crate::requests::store::prune_sites(tx.conn(), site).await?;
+    let (requests, accounts) = crate::requests::store::prune_sites(tx.conn(), site).await?;
+    (report.requests, report.accounts) = (requests, accounts.len() as u64);
     report.engine_state = crate::engines::store::prune(tx.conn(), &keep).await?;
     report.access = crate::engines::store::prune_access(tx.conn(), &keep).await?;
     if !report.is_empty() {
-        tx.append_one(event(
+        let mut events = vec![event(
             "integrations_pruned",
             "config",
             "integrations",
             "config",
             serde_json::to_value(&report).unwrap_or_default(),
-        ))
-        .await?;
+        )];
+        // Each account that went names who lost access to the portal, as a pass's removal does.
+        events.extend(
+            accounts
+                .iter()
+                .map(|(site, a)| crate::requests::sync::account_pruned(site, a)),
+        );
+        tx.append(events).await?;
     }
     tx.commit().await?;
     Ok(report)

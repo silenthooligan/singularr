@@ -22,6 +22,9 @@ pub mod ratings;
 pub mod role;
 #[cfg(feature = "ssr")]
 pub mod service;
+/// The portal's sessions, pruned by a job of the full process.
+#[cfg(feature = "ssr")]
+pub mod sessions;
 #[cfg(feature = "ssr")]
 pub mod store;
 #[cfg(feature = "ssr")]

@@ -1,4 +1,4 @@
-//! Flows: what processing does to a file, as a person edits it (`docs/processing-controller.md`,
+//! Flows: what processing does to a file, as a person edits it (`.agent/topics/processing-controller.md`,
 //! sections 4 to 6).
 //!
 //! A [`Flow`] has a key, a name, what it applies to (a [`Condition`]), ordered [`Step`]s with
@@ -166,7 +166,7 @@ impl Spot {
     }
 }
 
-/// The refusals at save (`docs/processing-controller.md`, section 5).
+/// The refusals at save (`.agent/topics/processing-controller.md`, section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// A smart step on an installation where no node runs the toolkit. `step` counts from 1.

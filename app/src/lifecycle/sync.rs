@@ -238,9 +238,24 @@ pub async fn titles_pass_with(
     let (titles, formats) = engine.titles_with(book).await.map_err(|e| e.to_string())?;
     let listed = titles.len();
     let shows = titles.iter().any(|t| t.files.is_none());
-    let mut total = apply_titles(&deps.pool, &deps.journal, &me, titles, deps.assess.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+    // The configured Plex servers: a title one of them lists stays when the manager drops it.
+    let servers: Vec<String> = deps
+        .engines
+        .media_servers
+        .iter()
+        .filter(|s| s.kind() == "plex")
+        .map(|s| s.id().to_string())
+        .collect();
+    let mut total = apply_titles(
+        &deps.pool,
+        &deps.journal,
+        &me,
+        titles,
+        deps.assess.clone(),
+        &servers,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let mut files_read = 0usize;
     let mut files_failed = 0usize;
@@ -428,14 +443,16 @@ pub fn downloads_counts(protocol: Protocol, listed: usize, settled: bool) -> ser
     }
 }
 
-/// Judge one client's listing by what the arrs claim of the ids it holds, then store it
-/// ([`reconcile`]).
+/// Judge one client's listing by what the arrs and the native grabs claim of the ids it holds,
+/// then store it ([`reconcile`]). `unnamed`: a grab of the client is not named yet. The grabs
+/// whose downloads it lists are listed from now on.
 async fn store_listing(
     deps: &SyncDeps,
     journal: &Journal,
     client: &str,
     listing: ClientListing,
     settled: bool,
+    unnamed: bool,
 ) -> Result<DownloadsReport, sqlx::Error> {
     let managers: Vec<String> = deps
         .engines
@@ -450,7 +467,15 @@ async fn store_listing(
         .collect();
     let mut claims = claims::of_ids(&deps.pool, &managers, &ids).await?;
     claims.complete = settled;
-    reconcile(&deps.pool, journal, client, listing, &claims).await
+    claims.grabbed = super::downloads::GrabClaim::of(
+        crate::acquire::grabs::store::claimed(&deps.pool, client, &ids).await?,
+    );
+    claims.unnamed_grab = unnamed;
+    let report = reconcile(&deps.pool, journal, client, listing, &claims).await?;
+    let grabbed: Vec<String> = claims.grabbed.keys().cloned().collect();
+    let mut conn = deps.pool.acquire().await?;
+    crate::acquire::grabs::store::listed(&mut conn, client, &grabbed).await?;
+    Ok(report)
 }
 
 /// What a pass writes in the transaction that ends its job, once it succeeded.
@@ -812,7 +837,31 @@ impl Handler for DownloadsJob {
             Ok(listing) => {
                 let latency = started.elapsed();
                 let settled = sync.heard.settled(&sync.deps.engines);
-                match store_listing(&sync.deps, &journal, &id, listing, settled).await {
+                // The grabs not settled yet are read again, the listing first: a download found
+                // settles its grab before the listing is judged.
+                let outbox =
+                    super::jobs::outbox(&sync.deps.pool, &journal, &sync.deps.engines, true);
+                let listed: Vec<String> = listing
+                    .downloads
+                    .iter()
+                    .map(|d| d.download_id.clone())
+                    .collect();
+                let unnamed = match crate::acquire::grabs::settle_unnamed(
+                    &sync.deps.pool,
+                    &outbox,
+                    &sync.deps.engines,
+                    &client,
+                    &listed,
+                )
+                .await
+                {
+                    Ok(left) => left,
+                    Err(e) => {
+                        tracing::warn!(client = %id, error = %e, "the grabs of a client could not be read again");
+                        true
+                    }
+                };
+                match store_listing(&sync.deps, &journal, &id, listing, settled, unnamed).await {
                     Ok(r) => Ok(PassOk::new(
                         latency,
                         downloads_counts(client.protocol(), r.listed, settled),
@@ -856,7 +905,8 @@ impl Handler for ServerJob {
 }
 
 /// `requests.pass`: one read of a Seerr site's requests ([`requests_pass`]). Its writes go
-/// through a journal fenced by the run's lease.
+/// through a journal fenced by the run's lease. Its line names what it could not read and the
+/// removals it holds.
 pub struct RequestsJob(pub Arc<SyncJobs>);
 
 #[async_trait]
@@ -867,22 +917,33 @@ impl Handler for RequestsJob {
         let id = site.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
-        let outcome = requests_pass(&sync.deps.pool, &journal, &site, PassConfig::default())
-            .await
-            .map(|(ok, _)| ok);
+        let outcome = requests_pass(&sync.deps.pool, &journal, &site, PassConfig::default()).await;
+        let line = outcome.as_ref().ok().map(|(ok, report)| report.line(ok));
         let run = Run {
             cx: &cx,
             journal: &journal,
             engine: &id,
             pass: "requests",
         };
-        sync.end(&run, started, outcome, Last::Nothing).await.1
+        end_run(
+            &sync.deps.pool,
+            &sync.deps.engines,
+            &run,
+            started,
+            outcome.map(|(ok, _)| ok),
+            line,
+            Last::Nothing,
+        )
+        .await
+        .1
     }
 }
 
 /// `requests.accounts`: one read of a Seerr site's accounts ([`users_pass`]): who may sign in
 /// to Singularr Requests. It writes no pass row, as the loop wrote none. Its rows replace what the
-/// site no longer lists. A run that lost its lease writes the same rows the next run writes.
+/// site no longer lists, by the passes' rules (`requests::sync`): its line names the removals it
+/// holds. Its writes go through a journal fenced by the run's lease: a run that lost it writes
+/// nothing, and the next run reads the site again.
 pub struct AccountsJob(pub Arc<SyncJobs>);
 
 #[async_trait]
@@ -890,12 +951,9 @@ impl Handler for AccountsJob {
     async fn run(&self, cx: Cx) -> Result<Done, Failed> {
         let sync = &self.0;
         let site = sync.site(&cx)?;
-        match users_pass(&sync.deps.pool, &site, &sync.rules).await {
-            Ok(r) => Ok(Done::from(format!(
-                "{}, {} removed",
-                units::counted(r.read as i64, "account", "accounts"),
-                units::count(r.removed as i64)
-            ))),
+        let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
+        match users_pass(&sync.deps.pool, &journal, &site, &sync.rules).await {
+            Ok(r) => Ok(Done::from(r.line())),
             Err(e) => {
                 tracing::warn!(site = %site.id(), error = %e, "the accounts were not read");
                 Err(Failed::from(e.to_string()))

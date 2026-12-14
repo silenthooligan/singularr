@@ -3,6 +3,7 @@
 //! and a processing service. Every call an adapter makes goes through the way out (`crate::http`).
 
 use crate::error::OutboundError;
+use crate::http::SendCheck;
 use crate::model::{ArrParse, DiscoverList, EngineRef, FileFacts, TitleFacts, TitleKind};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -192,8 +193,8 @@ pub struct WantedPage {
     pub total: i64,
 }
 
-/// How a manager names files: its naming settings (`/config/naming`), and the custom
-/// formats it writes into names (`/customformat`, those included when renaming).
+/// How a manager names files: its naming settings (`/config/naming`). The custom formats it
+/// writes into names are asked apart ([`LibraryEngine::named_formats`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArrNaming {
     /// Whether it renames files at all.
@@ -205,7 +206,6 @@ pub struct ArrNaming {
     pub episode_file: Option<String>,
     /// Its colon replacement as it says it: `smart` (Radarr), `4` (Sonarr).
     pub colon: Option<String>,
-    pub named_formats: Vec<String>,
 }
 
 /// What an interactive search is for: a movie, one episode, or one season of a series.
@@ -576,6 +576,12 @@ pub trait LibraryEngine: Send + Sync {
     async fn naming(&self) -> Result<Option<ArrNaming>, EngineError> {
         Ok(None)
     }
+    /// The custom formats the manager writes into file names (`/customformat`, those included
+    /// when renaming). Asked apart from [`LibraryEngine::naming`]: a long list of formats does
+    /// not hold the naming back. None from an engine that names no custom formats.
+    async fn named_formats(&self) -> Result<Option<Vec<String>>, EngineError> {
+        Ok(None)
+    }
     /// An interactive search: every release the manager's indexers offer for the scope,
     /// with the manager's word on each. It asks every indexer and can take a minute, so it
     /// is asked on a person's click alone, never by a job. `None`: not offered.
@@ -775,6 +781,10 @@ pub struct ClientDownload {
     pub added_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub save_path: Option<String>,
+    /// Where its content is: a torrent's root folder, or the file of a torrent of one file
+    /// (qBittorrent's `content_path`); a usenet job's folder (SABnzbd's `storage`). Absent where
+    /// the client does not say.
+    pub content_path: Option<String>,
     /// Bytes per second down and up, and seconds left; absent when the client cannot tell.
     pub speed: Option<i32>,
     pub upload_speed: Option<i32>,
@@ -808,11 +818,114 @@ impl From<Vec<ClientDownload>> for ClientListing {
     }
 }
 
+/// A release given to a download client. The client fetches the link itself. The link can carry
+/// an indexer's key: `Debug` leaves it out, and no adapter puts it in an error.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AddRelease {
+    /// An `http`, `https` or `magnet` address.
+    pub url: String,
+    /// The release's name. A usenet job is named by it.
+    pub name: String,
+    /// The category the client files it under. `None`: the client's default.
+    pub category: Option<String>,
+    /// The tags a torrent carries: `singularr`, and the mark of its grab, which alone names it.
+    pub tags: Vec<String>,
+    /// A torrent's info hash, upper case, when its magnet or its indexer names it: a torrent of
+    /// that hash the client holds already is not added again.
+    pub info_hash: Option<String>,
+}
+
+impl std::fmt::Debug for AddRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddRelease")
+            .field("name", &self.name)
+            .field("category", &self.category)
+            .field("tags", &self.tags)
+            .field("info_hash", &self.info_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a download client answered when it was given a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Added {
+    /// It took it. `id`: the id it gave the download (SABnzbd's `nzo_id`), when it gave one.
+    Taken { id: Option<String> },
+    /// It holds the release already: nothing was sent.
+    Already,
+    /// It said no, in its own words: one line, no address.
+    Refused(String),
+    /// An answer that cannot tell whether it took it.
+    Unclear,
+}
+
+/// What names a download a client was given, to find it again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddedLookup {
+    /// The id the client returned for it.
+    pub id: Option<String>,
+    /// The tag every torrent of a grab carries: it alone names the torrent.
+    pub mark: Option<String>,
+    /// The exact name and category a usenet job was given, when the client returned no id.
+    pub name: Option<String>,
+    pub category: Option<String>,
+    /// A job looked for by its name was added at or after this, by the client's clock: the
+    /// send's start. An older job of that name is another's.
+    pub after: Option<DateTime<Utc>>,
+    /// The downloads other grabs name: a job looked for by its name is never one of these.
+    pub taken: Vec<String>,
+}
+
+/// A download found again by what names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedDownload {
+    /// The id the downloads list names it by, upper case ([`ClientDownload::download_id`]).
+    pub download_id: String,
+    /// The client's own word for where it stands.
+    pub state: String,
+}
+
 /// A download client: torrents (qBittorrent, Transmission, Deluge) or usenet downloads
-/// (SABnzbd, NZBGet). Read-only: it lists its downloads. Each adapter declares the calls it
-/// sends ([`crate::http::Calls`]), every one a read, and no action.
+/// (SABnzbd, NZBGet). It lists its downloads. Each adapter declares the calls it sends
+/// ([`crate::http::Calls`]). qBittorrent and SABnzbd declare one action, `grab`: adding a
+/// release the client fetches itself, passed only while that action's access is `act`. The
+/// others declare none.
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
+    /// Whether the adapter adds releases ([`DownloadClient::add`]): it declares `grab`.
+    fn adds(&self) -> bool {
+        false
+    }
+    /// The client's own categories, by name. `None`: it does not list them.
+    async fn categories(&self) -> Result<Option<Vec<String>>, EngineError> {
+        Ok(None)
+    }
+    /// Give the client a release to fetch: the `grab` act, sent once. `check` is asked once more
+    /// right before the add goes out, after every wait: when it refuses, nothing is sent. An
+    /// error is a no only for [`EngineError::act_settled_no`].
+    async fn add(
+        &self,
+        _release: &AddRelease,
+        _check: &dyn SendCheck,
+    ) -> Result<Added, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "adding a release is not supported".to_string(),
+        })
+    }
+    /// The downloads these releases became, each found by what names it, in the order asked:
+    /// one read of the client for them all. `None` for one not seen now, which proves nothing.
+    async fn added(
+        &self,
+        lookups: &[AddedLookup],
+    ) -> Result<Vec<Option<AddedDownload>>, EngineError> {
+        Ok(vec![None; lookups.len()])
+    }
+    /// Take a grab's mark off the client once a read named its download, sent once while
+    /// `check` allows it. Nothing for a client without marks.
+    async fn unmark(&self, _mark: &str, _check: &dyn SendCheck) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Default completed-download folder and space, where the service exposes them.
     async fn download_folder(&self) -> Result<ReportedFolder, EngineError> {
         Ok(ReportedFolder::default())
@@ -861,10 +974,13 @@ pub struct SiteRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteRequestPage {
     pub requests: Vec<SiteRequest>,
-    /// Results on the page that could not be read (no id).
+    /// Results on the page that could not be read: no id, kind or date.
     pub unreadable: usize,
-    /// Requests on the site, over all pages.
-    pub total: i64,
+    /// The ids of the unreadable results that carry one: requests the site still holds.
+    pub unreadable_ids: Vec<i64>,
+    /// Requests on the site, over all pages. `None` when the page does not say: a listing
+    /// without its total is never taken as complete.
+    pub total: Option<i64>,
 }
 
 /// One account on a Seerr site, read only to know who may sign in to Singularr Requests and
@@ -887,8 +1003,8 @@ pub struct SiteUserPage {
     pub users: Vec<SiteUser>,
     /// Results on the page that could not be read (no id).
     pub unreadable: usize,
-    /// Accounts on the site, over all pages.
-    pub total: i64,
+    /// Accounts on the site, over all pages. `None` when the page does not say.
+    pub total: Option<i64>,
 }
 
 /// What a site's title lookup says a title is.
@@ -965,6 +1081,24 @@ pub struct ServerSection {
     pub locations: Vec<String>,
 }
 
+/// The ids of each provider a media server lists with two or more different values for one
+/// item: Plex can merge two TMDB entries into one of its own. Such a provider has no single id
+/// on the item; the catalog links the item only to a title whose id for that provider, if it has
+/// one, is one of these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListedIds {
+    pub imdb: Vec<String>,
+    pub tmdb: Vec<i64>,
+    pub tvdb: Vec<i64>,
+}
+
+impl ListedIds {
+    /// No provider was listed with two different ids.
+    pub fn is_empty(&self) -> bool {
+        self.imdb.is_empty() && self.tmdb.is_empty() && self.tvdb.is_empty()
+    }
+}
+
 /// One movie or show of a section, with its provider ids and what the server knows of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerItem {
@@ -976,6 +1110,8 @@ pub struct ServerItem {
     pub imdb: Option<String>,
     pub tmdb: Option<i64>,
     pub tvdb: Option<i64>,
+    /// A provider listed with two or more different ids: its ids, and `None` above.
+    pub listed: ListedIds,
     /// The critic rating, 0 to 10, and its source's image key
     /// (`rottentomatoes://image.rating.ripe`).
     pub critic_rating: Option<f64>,

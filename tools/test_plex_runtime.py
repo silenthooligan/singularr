@@ -170,7 +170,7 @@ def exercise(phase):
 
 
 def run(image, catalog=False, ratings=False):
-    label = "singularr-plex-" + secrets.token_hex(6)
+    label = "singularr-plex-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(6)
     pg, app, fixture, volume = (label + suffix for suffix in ("-db", "-app", "-fixture", "-data"))
     password, token, limited, edge = (secrets.token_hex(24) for _ in range(4))
 
@@ -235,7 +235,7 @@ def run(image, catalog=False, ratings=False):
             docker("exec", fixture, "python", "/plex_catalog_fixture.py", "install")
             docker("restart", "--time", "20", app)
             docker("exec", fixture, "python", "/plex_catalog_fixture.py", "restart")
-            print("Packaged Native catalog passed fresh setup, typed identity, library and detail views, restart, incomplete sync and withdrawal.")
+            print("Packaged Native catalog passed fresh setup, typed identity, library and detail views, restart, incomplete sync and a new credential that keeps every title.")
             return
 
         docker("exec",fixture,"python","-c","from fixture import api; from prowlarr_inventory_fixture import exercise_search; exercise_search(api)")

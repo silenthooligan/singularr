@@ -3,7 +3,8 @@ name: FFmpeg corresponding source
 # The corresponding source of the ffmpeg and ffprobe in the images: FFmpeg n9.0.2-39-g7adfbe40dc in
 # FFmpeg-Builds' LGPL static build, for linux64 (linux/amd64) and linuxarm64 (linux/arm64). Run by
 # hand, once per build. It makes one release, ffmpeg-source-n9.0.2-39-g7adfbe40dc. A second run adds
-# to that release. No other release is touched.
+# to that release while its assets may change; release immutability locks them on a release made
+# while it is on (docs/releases.md). No other release is touched.
 #
 # The release holds every stage FFmpeg-Builds' lgpl variant enables on either target, each fetched
 # by its own download step at its pin. FFmpeg at its commit and FFmpeg-Builds itself (its scripts

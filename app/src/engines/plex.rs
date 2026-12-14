@@ -159,42 +159,45 @@ fn unix(v: &Value, key: &str) -> Option<DateTime<Utc>> {
         .and_then(|s| DateTime::from_timestamp(s, 0))
 }
 
-/// The ids in a `Guid` list: `imdb://tt0133093`, `tmdb://603`, `tvdb://81189`.
-fn guids(v: &Value) -> (Option<String>, Option<i64>, Option<i64>) {
-    let mut imdb = None;
-    let mut tmdb = None;
-    let mut tvdb = None;
-    fn record<T: PartialEq>(slot: &mut Option<T>, value: T) -> bool {
-        if let Some(previous) = slot {
-            return *previous == value;
+/// The ids in a `Guid` list: `imdb://tt0133093`, `tmdb://603`, `tvdb://81189`. A provider
+/// listed with two different ids (Plex can merge two TMDB entries into one of its own) has no
+/// single id; its ids come back as listed ids, and the other providers still identify the item.
+fn guids(v: &Value) -> (Option<String>, Option<i64>, Option<i64>, super::ListedIds) {
+    fn add<T: PartialEq>(seen: &mut Vec<T>, value: T) {
+        if !seen.contains(&value) {
+            seen.push(value);
         }
-        *slot = Some(value);
-        true
     }
+    fn positive(value: &str) -> Option<i64> {
+        value.parse::<i64>().ok().filter(|n| *n > 0)
+    }
+    fn single<T: Ord>(mut seen: Vec<T>) -> (Option<T>, Vec<T>) {
+        if seen.len() == 1 {
+            return (seen.pop(), Vec::new());
+        }
+        seen.sort();
+        (None, seen)
+    }
+    let (mut imdb, mut tmdb, mut tvdb) = (Vec::new(), Vec::new(), Vec::new());
     for g in list(v, "Guid") {
         let Some(id) = text(g, "id") else { continue };
-        let valid = if let Some(value) = id.strip_prefix("imdb://") {
-            record(&mut imdb, value.to_owned())
-        } else if let Some(value) = id.strip_prefix("tmdb://") {
-            value
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .is_none_or(|n| record(&mut tmdb, n))
-        } else if let Some(value) = id.strip_prefix("tvdb://") {
-            value
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .is_none_or(|n| record(&mut tvdb, n))
-        } else {
-            true
-        };
-        if !valid {
-            return (None, None, None);
+        if let Some(value) = id.strip_prefix("imdb://") {
+            add(&mut imdb, value.to_owned());
+        } else if let Some(n) = id.strip_prefix("tmdb://").and_then(positive) {
+            add(&mut tmdb, n);
+        } else if let Some(n) = id.strip_prefix("tvdb://").and_then(positive) {
+            add(&mut tvdb, n);
         }
     }
-    (imdb, tmdb, tvdb)
+    let (imdb, listed_imdb) = single(imdb);
+    let (tmdb, listed_tmdb) = single(tmdb);
+    let (tvdb, listed_tvdb) = single(tvdb);
+    let listed = super::ListedIds {
+        imdb: listed_imdb,
+        tmdb: listed_tmdb,
+        tvdb: listed_tvdb,
+    };
+    (imdb, tmdb, tvdb, listed)
 }
 
 /// The items of a `MediaContainer` answer.
@@ -315,7 +318,7 @@ fn ratings(
 }
 
 pub fn item(v: &Value) -> Option<ServerItem> {
-    let (imdb, tmdb, tvdb) = guids(v);
+    let (imdb, tmdb, tvdb, listed) = guids(v);
     Some(ServerItem {
         rating_sources: ratings(v, imdb.as_deref(), tmdb),
         rating_key: text(v, "ratingKey")?,
@@ -325,6 +328,7 @@ pub fn item(v: &Value) -> Option<ServerItem> {
         imdb,
         tmdb,
         tvdb,
+        listed,
         critic_rating: float(v, "rating"),
         critic_image: text(v, "ratingImage"),
         audience_rating: float(v, "audienceRating"),
@@ -1068,6 +1072,34 @@ mod tests {
         assert_eq!(readings[0].classification, None);
         assert_eq!(readings[2].classification, Some(Fresh));
         assert_eq!(readings[3].classification, Some(Upright));
+    }
+
+    #[test]
+    fn a_provider_listed_twice_leaves_the_other_ids_to_match() {
+        // Plex can merge two TMDB entries into one of its own, or list two TVDB ids on a movie.
+        // That provider has no single id; the other providers still identify the item.
+        let merged = serde_json::json!({"ratingKey":"7","type":"movie","title":"Merged entry","year":2026,"Guid":[
+            {"id":"imdb://tt1001"},{"id":"tmdb://1002"},{"id":"tmdb://1003"},{"id":"tvdb://1004"}]});
+        let merged = item(&merged).unwrap();
+        assert_eq!(
+            (merged.imdb.as_deref(), merged.tmdb, merged.tvdb),
+            (Some("tt1001"), None, Some(1004))
+        );
+        assert_eq!(merged.listed.tmdb, vec![1002, 1003]);
+        assert!(merged.listed.imdb.is_empty() && merged.listed.tvdb.is_empty());
+        let two_tvdb = serde_json::json!({"ratingKey":"8","type":"movie","title":"Two TVDB ids","Guid":[
+            {"id":"imdb://tt2001"},{"id":"tmdb://2002"},{"id":"tvdb://2003"},{"id":"tvdb://2004"}]});
+        let two_tvdb = item(&two_tvdb).unwrap();
+        assert_eq!(
+            (two_tvdb.imdb.as_deref(), two_tvdb.tmdb, two_tvdb.tvdb),
+            (Some("tt2001"), Some(2002), None)
+        );
+        assert_eq!(two_tvdb.listed.tvdb, vec![2003, 2004]);
+        // The same id twice is one id; an unreadable or zero id is no id.
+        let repeated = serde_json::json!({"ratingKey":"9","type":"movie","title":"Repeated","Guid":[
+            {"id":"tmdb://5"},{"id":"tmdb://5"},{"id":"tmdb://0"},{"id":"tmdb://x"}]});
+        let repeated = item(&repeated).unwrap();
+        assert_eq!((repeated.tmdb, repeated.listed.is_empty()), (Some(5), true));
     }
     use crate::core::outbound::recorded::Recorded;
     use crate::core::outbound::{Allowlist, Method};

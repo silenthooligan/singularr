@@ -1,4 +1,4 @@
-//! One file through one flow (`docs/processing-controller.md`, section 8): the run's plan and its
+//! One file through one flow (`.agent/topics/processing-controller.md`, section 8): the run's plan and its
 //! `run.json`, schema 2, as the toolkit reads it (contract 2, part T1). No IO here: the caller
 //! hands in what it read of the file (its name, its size, its probe) and of its title.
 //!

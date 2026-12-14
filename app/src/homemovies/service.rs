@@ -1,5 +1,5 @@
-//! What the API asks about the home movies, the owner's annotations, and the scan that keeps
-//! the tapes in step with the folder.
+//! What the API asks about the recordings of home video and other video libraries, the owner's
+//! annotations, and the scan that keeps the recordings in step with each library's folders.
 
 use super::model::{
     Chapter, InboxQuery, TagCount, Tape, TapeAnnotation, TapePage, TapePatch, TapeQuery,
@@ -7,9 +7,10 @@ use super::model::{
 };
 use super::scan::{self, Reading, ScannedTape};
 use super::store::{self, TapeRow};
+use crate::catalog::folders::{self, FolderLibrary, ScanRefusal};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::{Journal, event};
-use crate::core::model::{FolderScan, Page, Paging, ScanReport};
+use crate::core::model::{Page, Paging, ScanReport};
 use crate::core::observe;
 use crate::core::runtime::{Cx, Done, Failed, Handler};
 use crate::core::units;
@@ -17,11 +18,13 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 pub const FOLDER: &str = "home_movies";
+
+/// The kinds of library whose recordings this module reads: home videos and other videos.
+pub const KINDS: [&str; 2] = ["homevideo", "video"];
 
 const MAX_TITLE: usize = 200;
 const MAX_TAGS: usize = 100;
@@ -29,22 +32,33 @@ const MAX_TAG: usize = 100;
 const MAX_CHAPTERS: usize = 200;
 const MAX_NOTES: usize = 10_000;
 
-/// The home movies folder and the lock that keeps two scans from running at once.
+/// The mounts home video and other video libraries take their folders from, and the lock that
+/// keeps two scans of those libraries from running at once.
+#[derive(Debug, Default)]
 pub struct HomeMovies {
-    pub root: PathBuf,
     lock: tokio::sync::Mutex<()>,
+    home: String,
+    videos: String,
 }
 
 impl HomeMovies {
-    pub fn new(root: &str) -> Self {
-        HomeMovies {
-            root: PathBuf::from(root),
-            lock: tokio::sync::Mutex::new(()),
+    /// `home`: the mount of home video libraries (`SINGULARR_HOME_MOVIES_ROOT`); `videos`: that of
+    /// other video libraries (`SINGULARR_VIDEOS_ROOT`). Each scan checks a library's folders
+    /// against the mount of its type.
+    pub fn new(home: &str, videos: &str) -> Self {
+        Self {
+            lock: tokio::sync::Mutex::default(),
+            home: home.to_string(),
+            videos: videos.to_string(),
         }
     }
 
-    pub fn root_text(&self) -> String {
-        self.root.display().to_string()
+    fn mount(&self, kind: &str) -> &str {
+        if kind == "video" {
+            &self.videos
+        } else {
+            &self.home
+        }
     }
 }
 
@@ -84,6 +98,7 @@ pub fn tape(row: TapeRow) -> Tape {
     let file_name = row.path.rsplit('/').next().unwrap_or(&row.path).to_string();
     Tape {
         id: row.id,
+        library: row.library_id,
         file_name,
         path: row.path,
         size_bytes: row.size_bytes,
@@ -186,10 +201,14 @@ fn order(tapes: &mut [Tape]) {
     tapes.sort_by_key(|t| (t.year_from.is_none(), t.year_from, t.path.clone()));
 }
 
-/// Tapes, filtered and paged, with the years, people and places of all tapes for the filter
-/// lists, and the totals.
+/// The recordings of the home video libraries, filtered and paged, with the years, people and
+/// places of all of them for the filter lists, and the totals.
 pub async fn list(pool: &PgPool, q: &TapeQuery) -> AppResult<TapePage> {
-    let mut tapes: Vec<Tape> = store::all(pool).await?.into_iter().map(tape).collect();
+    let mut tapes: Vec<Tape> = store::all(pool, &["homevideo"])
+        .await?
+        .into_iter()
+        .map(tape)
+        .collect();
     order(&mut tapes);
     let present: Vec<&Tape> = tapes.iter().filter(|t| !t.missing).collect();
     let mut years: BTreeMap<i32, i64> = BTreeMap::new();
@@ -242,9 +261,10 @@ pub async fn list(pool: &PgPool, q: &TapeQuery) -> AppResult<TapePage> {
     })
 }
 
-/// Tapes that are there and were never annotated, newest first.
+/// Recordings of the home video libraries that are there and were never annotated, newest
+/// first.
 pub async fn inbox(pool: &PgPool, q: &InboxQuery) -> AppResult<Page<Tape>> {
-    let mut tapes: Vec<Tape> = store::all(pool)
+    let mut tapes: Vec<Tape> = store::all(pool, &["homevideo"])
         .await?
         .into_iter()
         .map(tape)
@@ -263,6 +283,24 @@ pub async fn inbox(pool: &PgPool, q: &InboxQuery) -> AppResult<Page<Tape>> {
         .take(paging.limit() as usize)
         .collect();
     Ok(Page::new(items, paging, total))
+}
+
+/// Every recording of the active libraries of these kinds, there or missing.
+pub async fn of_kinds(pool: &PgPool, kinds: &[&str]) -> AppResult<Vec<Tape>> {
+    Ok(store::all(pool, kinds)
+        .await?
+        .into_iter()
+        .map(tape)
+        .collect())
+}
+
+/// Every recording of one library, there or missing.
+pub async fn of_library(pool: &PgPool, library_id: &str) -> AppResult<Vec<Tape>> {
+    Ok(store::of_library(pool, library_id)
+        .await?
+        .into_iter()
+        .map(tape)
+        .collect())
 }
 
 pub async fn get(pool: &PgPool, id: i64) -> AppResult<Tape> {
@@ -441,41 +479,99 @@ fn implausible(known: usize, found: usize) -> bool {
 pub enum ApplyError {
     #[error(transparent)]
     Db(#[from] sqlx::Error),
-    #[error(
-        "the folder holds {found} tapes where {known} are known; the scan was not applied (is the folder mounted?)"
-    )]
-    Implausible { known: usize, found: usize },
+    #[error("{root} holds {found} recordings where {known} are known. The scan was not applied.")]
+    Implausible {
+        root: String,
+        known: usize,
+        found: usize,
+        /// The recordings there that the scan would mark missing.
+        gone: usize,
+    },
 }
 
-/// Write what a scan found. A new file is a new tape (`tape_added`), unless exactly one tape
-/// that is gone has the same size and no other new file does: then the tape was moved or
-/// renamed (`tape_moved`) and keeps its annotation. A file that is gone marks its tape missing
-/// (`tape_missing`); a missing tape whose file is back is there again (`tape_added`).
+impl ApplyError {
+    /// The short listing refused, for the library's scan state.
+    pub fn refusal(&self) -> Option<ScanRefusal> {
+        match self {
+            ApplyError::Implausible {
+                root,
+                known,
+                found,
+                gone,
+            } => Some(ScanRefusal {
+                folder: root.clone(),
+                known: i64::try_from(*known).unwrap_or(i64::MAX),
+                found: i64::try_from(*found).unwrap_or(i64::MAX),
+                gone: i64::try_from(*gone).unwrap_or(i64::MAX),
+            }),
+            ApplyError::Db(_) => None,
+        }
+    }
+}
+
+/// Write what a scan of one library found in its folders (each file with the folder it is in).
+/// A new file is a new tape (`tape_added`), unless exactly one tape of the library that is gone
+/// has the same size and no other new file does: then the tape was moved or renamed
+/// (`tape_moved`) and keeps its annotation, across the library's folders too. A file that is
+/// gone marks its tape missing (`tape_missing`); a missing tape whose file is back is there
+/// again (`tape_added`). The tapes of a folder the library no longer has are missing, with their
+/// notes. A library whose folder holds the file of a recording of an archived home video or
+/// other video library takes that recording with its notes. `apply`: the folder whose short
+/// listing the owner applies in this run, and the recordings the owner confirmed missing there; a
+/// folder that would lose more is refused again.
 pub async fn apply(
     pool: &PgPool,
     journal: &Journal,
-    found: &[ScannedTape],
+    library: &FolderLibrary,
+    walked: &[(String, Vec<ScannedTape>)],
     actor: &str,
+    apply: Option<(&str, usize)>,
 ) -> Result<ScanReport, ApplyError> {
     let mut tx = journal.begin(pool).await?;
-    let stored = store::all_in(tx.conn()).await?;
-    let present = stored.iter().filter(|t| t.missing_since.is_none()).count();
-    if implausible(present, found.len()) {
-        return Err(ApplyError::Implausible {
-            known: present,
-            found: found.len(),
-        });
+    let stored = store::of_library_in(tx.conn(), &library.id, &library.folders).await?;
+    for (root, found) in walked {
+        let present = stored
+            .iter()
+            .filter(|t| t.root == *root && t.missing_since.is_none())
+            .count();
+        if implausible(present, found.len()) {
+            let here: HashSet<&str> = found.iter().map(|t| t.path.as_str()).collect();
+            let gone = stored
+                .iter()
+                .filter(|t| {
+                    t.root == *root && t.missing_since.is_none() && !here.contains(t.path.as_str())
+                })
+                .count();
+            if apply.is_some_and(|(folder, confirmed)| folder == root.as_str() && gone <= confirmed)
+            {
+                continue;
+            }
+            return Err(ApplyError::Implausible {
+                root: root.clone(),
+                known: present,
+                found: found.len(),
+                gone,
+            });
+        }
     }
-    let by_path: HashMap<&str, &TapeRow> = stored.iter().map(|t| (t.path.as_str(), t)).collect();
-    let found_paths: HashSet<&str> = found.iter().map(|t| t.path.as_str()).collect();
+    let found: Vec<(&str, &ScannedTape)> = walked
+        .iter()
+        .flat_map(|(root, tapes)| tapes.iter().map(move |t| (root.as_str(), t)))
+        .collect();
+    let by_key: HashMap<(&str, &str), &TapeRow> = stored
+        .iter()
+        .map(|t| ((t.root.as_str(), t.path.as_str()), t))
+        .collect();
+    let found_keys: HashSet<(&str, &str)> =
+        found.iter().map(|(r, t)| (*r, t.path.as_str())).collect();
     let mut gone: Vec<&TapeRow> = stored
         .iter()
-        .filter(|t| !found_paths.contains(t.path.as_str()))
+        .filter(|t| !found_keys.contains(&(t.root.as_str(), t.path.as_str())))
         .collect();
     let new_sizes: Vec<i64> = found
         .iter()
-        .filter(|t| !by_path.contains_key(t.path.as_str()))
-        .map(|t| t.size_bytes)
+        .filter(|(r, t)| !by_key.contains_key(&(*r, t.path.as_str())))
+        .map(|(_, t)| t.size_bytes)
         .collect();
     let mut report = ScanReport {
         folder: FOLDER.to_string(),
@@ -483,11 +579,11 @@ pub async fn apply(
         ..ScanReport::default()
     };
     let mut events = Vec::new();
-    for t in found {
+    for (root, t) in &found {
         let reading: Reading = scan::read_name(&t.path);
-        match by_path.get(t.path.as_str()) {
+        match by_key.get(&(*root, t.path.as_str())) {
             Some(row) if row.missing_since.is_some() => {
-                store::refresh(tx.conn(), row.id, t, &reading).await?;
+                store::refresh(tx.conn(), row.id, root, t, &reading).await?;
                 report.added += 1;
                 events.push(event(
                     "tape_added",
@@ -502,7 +598,7 @@ pub async fn apply(
                     || row.modified_at != t.modified_at
                     || row.reading() != reading
                 {
-                    store::refresh(tx.conn(), row.id, t, &reading).await?;
+                    store::refresh(tx.conn(), row.id, root, t, &reading).await?;
                     report.changed += 1;
                 }
             }
@@ -516,7 +612,7 @@ pub async fn apply(
                     .collect();
                 if t.size_bytes > 0 && same_size_new == 1 && candidates.len() == 1 {
                     let old = gone.remove(candidates[0]);
-                    store::refresh(tx.conn(), old.id, t, &reading).await?;
+                    store::refresh(tx.conn(), old.id, root, t, &reading).await?;
                     report.changed += 1;
                     events.push(event(
                         "tape_moved",
@@ -526,7 +622,7 @@ pub async fn apply(
                         json!({ "from": old.path, "to": t.path, "size_bytes": t.size_bytes }),
                     ));
                 } else {
-                    let id = store::insert(tx.conn(), t, &reading).await?;
+                    let id = store::insert(tx.conn(), &library.id, root, t, &reading).await?;
                     report.added += 1;
                     events.push(event(
                         "tape_added",
@@ -556,27 +652,62 @@ pub async fn apply(
     Ok(report)
 }
 
-/// Scan the folder now and apply what it holds. One scan at a time.
-pub async fn scan(
+/// What a walk of a library's folders found: each folder with its video files, and how many
+/// entries below them could not be read.
+type Walked = (Vec<(String, Vec<ScannedTape>)>, usize);
+
+/// Read every folder of a library, each as it stands under the mount (outside it, or a link,
+/// it cannot be read). Fails when one of them cannot be read: the library's scan then changes
+/// nothing. Each folder's files are kept under the folder as the library holds it.
+fn walk(mount: &str, list: &[String]) -> Result<Walked, String> {
+    let mut out = Vec::with_capacity(list.len());
+    let mut skipped = 0;
+    for f in list {
+        let path = folders::resolve(mount, f)?;
+        let (tapes, s) = scan::scan(&path)?;
+        skipped += s;
+        out.push((f.clone(), tapes));
+    }
+    Ok((out, skipped))
+}
+
+/// Scan one library's folders under `mount` now and apply what they hold; its scan is recorded,
+/// with the short listing it refused. A library whose folders overlap another folder the scan
+/// reads fails and changes nothing. `apply_folder`: the folder whose short listing the owner
+/// applies in this run, with the recordings confirmed missing.
+pub async fn scan_library(
     pool: &PgPool,
     journal: &Journal,
-    lib: &HomeMovies,
+    library: &FolderLibrary,
+    mount: &str,
     actor: &str,
+    apply_folder: Option<(&str, usize)>,
 ) -> AppResult<ScanReport> {
-    let _one_at_a_time = lib.lock.lock().await;
     let started = Instant::now();
-    let root = lib.root.clone();
-    let walked = tokio::task::spawn_blocking(move || scan::scan(&root))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let outcome = match walked {
-        Ok((tapes, skipped)) => apply(pool, journal, &tapes, actor)
+    let list = library.folders.clone();
+    let mount = mount.to_string();
+    let walked = match &library.overlap {
+        Some(why) => Err(why.clone()),
+        None => tokio::task::spawn_blocking(move || walk(&mount, &list))
             .await
-            .map(|r| (r, tapes.len(), skipped))
-            .map_err(|e| match e {
-                ApplyError::Db(e) => AppError::Db(e),
-                other => AppError::Upstream(other.to_string()),
-            }),
+            .map_err(|e| AppError::Internal(e.to_string()))?,
+    };
+    let mut refused = None;
+    let outcome = match walked {
+        Ok((walked, skipped)) => {
+            match apply(pool, journal, library, &walked, actor, apply_folder).await {
+                Ok(r) => Ok((
+                    r,
+                    walked.iter().map(|(_, t)| t.len()).sum::<usize>(),
+                    skipped,
+                )),
+                Err(ApplyError::Db(e)) => Err(AppError::Db(e)),
+                Err(other) => {
+                    refused = other.refusal();
+                    Err(AppError::Upstream(other.to_string()))
+                }
+            }
+        }
         Err(e) => Err(AppError::Upstream(e)),
     };
     let took = started.elapsed();
@@ -586,59 +717,89 @@ pub async fn scan(
         Ok((mut report, tapes, skipped)) => {
             report.took_ms = took_ms;
             let counts = json!({ "tapes": tapes, "skipped": skipped });
-            store::record_scan(pool, &lib.root_text(), true, took_ms, None, &counts).await?;
+            folders::record_scan(pool, library, true, took_ms, None, &counts, None).await?;
             Ok(report)
         }
         // A scan whose lease was lost commits nothing: its scan state stays the last run's.
         Err(AppError::Db(e)) if crate::core::runtime::lost(&e) => Err(AppError::Db(e)),
         Err(e) => {
             let message = e.to_string();
-            if let Err(db) = store::record_scan(
+            if let Err(db) = folders::record_scan(
                 pool,
-                &lib.root_text(),
+                library,
                 false,
                 took_ms,
                 Some(&message),
                 &json!({}),
+                refused.as_ref(),
             )
             .await
             {
-                tracing::warn!(error = %db, "the home movies scan state could not be recorded");
+                tracing::warn!(error = %db, "the recordings scan state could not be recorded");
             }
             Err(e)
         }
     }
 }
 
-pub async fn state(pool: &PgPool, lib: &HomeMovies) -> AppResult<FolderScan> {
-    Ok(match store::scan_state(pool).await? {
-        Some(r) => FolderScan {
-            folder: FOLDER.to_string(),
-            root: r.root,
-            ok: r.ok,
-            last_scan_at: Some(r.last_scan_at),
-            last_ok_at: r.last_ok_at,
-            took_ms: r.took_ms,
-            error: r.error,
-            counts: r.counts,
-        },
-        None => FolderScan {
-            folder: FOLDER.to_string(),
-            root: lib.root_text(),
-            ok: false,
-            last_scan_at: None,
-            last_ok_at: None,
-            took_ms: None,
-            error: None,
-            counts: json!({}),
-        },
-    })
+/// Scan every home video and other video library now. One scan at a time. A library whose
+/// folders cannot be read keeps its recordings and its failure; the others are scanned, and the
+/// first failure is the answer.
+pub async fn scan(
+    pool: &PgPool,
+    journal: &Journal,
+    lib: &HomeMovies,
+    actor: &str,
+) -> AppResult<ScanReport> {
+    scan_with(pool, journal, lib, actor, None).await
 }
 
-/// The key of the home movies folder's scan in the job runtime.
+/// [`scan`], with one library's refused short listing applied in this run, as far as the
+/// recordings the owner confirmed missing. Nothing of it is kept after the run.
+pub async fn scan_with(
+    pool: &PgPool,
+    journal: &Journal,
+    lib: &HomeMovies,
+    actor: &str,
+    apply: Option<folders::Applied<'_>>,
+) -> AppResult<ScanReport> {
+    let _one_at_a_time = lib.lock.lock().await;
+    let mut total = ScanReport {
+        folder: FOLDER.to_string(),
+        ..ScanReport::default()
+    };
+    let mut failed = None;
+    for library in folders::active(pool, &KINDS).await? {
+        let applied = apply
+            .filter(|a| a.library == library.id)
+            .map(|a| (a.folder, a.gone));
+        let mount = lib.mount(&library.kind).to_string();
+        match scan_library(pool, journal, &library, &mount, actor, applied).await {
+            Ok(r) => {
+                total.found += r.found;
+                total.added += r.added;
+                total.removed += r.removed;
+                total.changed += r.changed;
+                total.events += r.events;
+                total.took_ms += r.took_ms;
+            }
+            Err(AppError::Db(e)) if crate::core::runtime::lost(&e) => return Err(AppError::Db(e)),
+            Err(e) => {
+                tracing::warn!(library = %library.id, error = %e, "a recordings library could not be scanned");
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(total),
+    }
+}
+
+/// The key of the scan of the home video and other video libraries in the job runtime.
 pub const JOB: &str = "folder:home-movies";
 
-/// The home movies folder's job: the scan, its writes through a journal fenced by the run's
+/// The recordings' job: the scan of every home video and other video library, its writes through a journal fenced by the run's
 /// lease. The events name the payload's actor when a person asked for the run. They name
 /// `scan:home_movies` otherwise. The run's value is the scan's report.
 pub struct ScanJob {
@@ -682,7 +843,7 @@ impl Handler for ScanJob {
                 })
             }
             Err(e) => {
-                tracing::warn!(root = %self.lib.root_text(), error = %e, "home movies scan failed");
+                tracing::warn!(error = %e, "home movies scan failed");
                 Err(Failed {
                     error: e.to_string(),
                     class: Some(e.code().to_string()),

@@ -4,23 +4,23 @@
    "type": "slack",
    "label": "Slack",
    "fields": [
-    {"key": "url", "label": "Webhook URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://hooks.slack.com/services/..."}
+    {"key": "url", "label": "Webhook URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://hooks.slack.com/services/...", "destination": true}
    ]
   },
   {
    "type": "discord",
    "label": "Discord",
    "fields": [
-    {"key": "url", "label": "Webhook URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://discord.com/api/webhooks/..."}
+    {"key": "url", "label": "Webhook URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://discord.com/api/webhooks/...", "destination": true}
    ]
   },
   {
    "type": "email",
    "label": "Email",
    "fields": [
-    {"key": "host", "label": "SMTP host", "type": "text", "required": true, "secret": false, "placeholder": "smtp.example.com"},
-    {"key": "port", "label": "Port", "type": "number", "required": true, "secret": false, "default": 587},
-    {"key": "security", "label": "Security", "type": "select", "required": true, "secret": false, "options": [{"value": "none", "label": "None"}, {"value": "starttls", "label": "STARTTLS"}, {"value": "tls", "label": "TLS"}], "default": "starttls"},
+    {"key": "host", "label": "SMTP host", "type": "text", "required": true, "secret": false, "placeholder": "smtp.example.com", "destination": true},
+    {"key": "port", "label": "Port", "type": "number", "required": true, "secret": false, "default": 587, "destination": true},
+    {"key": "security", "label": "Security", "type": "select", "required": true, "secret": false, "options": [{"value": "none", "label": "None"}, {"value": "starttls", "label": "STARTTLS"}, {"value": "tls", "label": "TLS"}], "default": "starttls", "destination": true},
     {"key": "user", "label": "User", "type": "text", "required": false, "secret": false},
     {"key": "password", "label": "Password", "type": "secret", "required": false, "secret": true},
     {"key": "from", "label": "From", "type": "text", "required": true, "secret": false, "placeholder": "Singularr <singularr@example.com>"},
@@ -31,7 +31,7 @@
    "type": "webhook",
    "label": "Webhook",
    "fields": [
-    {"key": "url", "label": "URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://example.com/hooks/singularr"},
+    {"key": "url", "label": "URL", "type": "secret", "required": true, "secret": true, "placeholder": "https://example.com/hooks/singularr", "destination": true},
     {"key": "secret", "label": "Bearer token", "type": "secret", "required": false, "secret": true, "help": "Sent as a bearer token in the Authorization header"},
     {"key": "signingSecret", "label": "Signing secret", "type": "secret", "required": false, "secret": true, "help": "Use a separate random key of at least 32 bytes to sign each delivery with HMAC-SHA256"}
    ]
@@ -40,7 +40,7 @@
    "type": "ntfy",
    "label": "ntfy",
    "fields": [
-    {"key": "server", "label": "Server", "type": "url", "required": true, "secret": false, "default": "https://ntfy.sh"},
+    {"key": "server", "label": "Server", "type": "url", "required": true, "secret": false, "default": "https://ntfy.sh", "destination": true},
     {"key": "topic", "label": "Topic", "type": "text", "required": true, "secret": false},
     {"key": "token", "label": "Access token", "type": "secret", "required": false, "secret": true}
    ]
@@ -65,7 +65,7 @@
    "type": "gotify",
    "label": "Gotify",
    "fields": [
-    {"key": "server", "label": "Server", "type": "url", "required": true, "secret": false, "placeholder": "https://gotify.example.com"},
+    {"key": "server", "label": "Server", "type": "url", "required": true, "secret": false, "placeholder": "https://gotify.example.com", "destination": true},
     {"key": "token", "label": "Application token", "type": "secret", "required": true, "secret": true}
    ]
   }

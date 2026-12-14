@@ -101,7 +101,8 @@ def exercise_search(api):
                 assert any(s["indexer"]==2 and s["status"]=="Unsupported" for s in sources)
             else:
                 assert len(offers)==4
-                assert [o["identity"] for o in offers]==["Matched by release name","Includes other episodes","Other episode","Conflicting title ID"]
+                # Matched by name without the show's year: a person may choose it, the automatic search holds on it.
+                assert [o["identity"] for o in offers]==["Release year unconfirmed","Includes other episodes","Other episode","Conflicting title ID"]
                 assert offers[0]["score"] is not None and all(o["score"] is None for o in offers[1:])
                 assert api(path+urlencode({**params,"episode":33}))[0]==400
             assert api(path+urlencode({**params,"revision":0}))[0]==409

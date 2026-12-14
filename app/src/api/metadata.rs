@@ -1519,6 +1519,7 @@ mod tests {
             completed_at: None,
             seeding_seconds: 0,
             save_path: None,
+            content_path: None,
             owner: Some("radarr".to_string()),
             owner_source: Some("queue".to_string()),
             title_id: Some(1),

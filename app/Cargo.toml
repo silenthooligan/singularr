@@ -54,10 +54,10 @@ stringprep = { version = "0.1", optional = true }
 getrandom = { version = "0.4", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 utoipa = { version = "6", features = ["axum_extras", "chrono"], optional = true }
-axum-prometheus = { version = "0.10", optional = true }
+axum-prometheus = { version = "0.11", optional = true }
 # Locations (core::geoip): the DB-IP City Lite database, a MaxMind DB file read in memory, and
 # its download uncompressed from gzip.
-maxminddb = { version = "0.33", optional = true }
+maxminddb = { version = "0.34", optional = true }
 flate2 = { version = "1", optional = true }
 
 [dev-dependencies]

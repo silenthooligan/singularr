@@ -14,7 +14,7 @@
     indexers: 'indexers', failing: 'failing', flows: 'flows', running: 'running', requests: 'requests', pending: 'pending', cached: 'cached',
     libraries: 'libraries', playing: 'playing', people: 'people',
   };
-  const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home video' };
+  const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home videos', video: 'Other videos' };
   const SIGNIN = { plex: 'Plex account', proxy: 'Proxy header', key: 'API key', email: 'Email link' };
   /* The areas a key may be granted, as the API names them. */
   const AREAS = { all: 'All', acquire: 'Acquire', processing: 'Processing', library: 'Library', settings: 'Settings', stats: 'Statistics' };
@@ -91,7 +91,11 @@
             <div>${Object.entries(MQ.ratingDisplay.sources).map(([id, source]) => html`<label><input type="checkbox" data-card-source="${id}" ${MQ.ratingDisplay.selected().includes(id) ? 'checked' : ''}>${source.label}</label>`)}</div></fieldset>` : ''}
           <div data-panels="bottom"></div>`);
         $('#st-section', root).replaceChildren(host);
-        ctl = wire(host, groups, { locked, widgets: WIDGETS, userSection: s.id === 'appearance', onChange: preview, onDiscard: undoPreview, onSaved: applySaved });
+        ctl = wire(host, groups, { locked, widgets: WIDGETS, userSection: s.id === 'appearance', confirm: confirmSave,
+          onChange: (f, v) => { preview(f, v); if (f.key === PATH) pathNeed(v); },
+          onDiscard: g => { undoPreview(g); pathNeed(); },
+          onSaved: (...saved) => { applySaved(...saved); pathNeed(); } });
+        pathNeed();
         host.querySelector('.mq-rating-prefs')?.addEventListener('change', () => {
           MQ.ratingDisplay.save($$('[data-card-source]:checked', host).map(input => input.dataset.cardSource));
         });
@@ -160,6 +164,37 @@
       });
       function preview(f, v) { if (f.widget === 'theme' || f.key === 'appearance.theme') setTheme(v); }
       function undoPreview() { setTheme(storedTheme()); }
+      /* The management path. The integrations answer it is judged by: live, a fresh read (null when it fails, never the
+         sample); in the demo, the sample. */
+      const PATH = 'general.managementPath';
+      const pathFacts = () => (MQ.live ? MQ.fetchJson('/integrations').catch(() => null) : MQ.maybe('integrations.json'));
+      /* A change of path before it is saved: refused for the Connected stack without a configured manager, as the server
+         refuses it, and asked about first. */
+      async function confirmSave(values) {
+        const to = values[PATH];
+        if (to === undefined) return true;
+        const d = await pathFacts();
+        if (!d) return { message: "Couldn't load Integrations" };
+        if (to === 'connected' && !MQ.stack.managersOf(d).length) return { errors: { [PATH]: MQ.stack.NEEDS_MANAGER }, message: "Couldn't save" };
+        return MQ.stack.confirmPath(to, !!d.nativeImport);
+      }
+      /* The Connected stack, saved or picked, with no manager configured: the need line under the path, with the managers
+         to add. Drawn again after a save or a discard draws the group again. value: the value picked. */
+      let pathRead = null;
+      async function pathNeed(value) {
+        const row = () => $(`.st-row[data-key="${PATH}"]`, root);
+        if (!row()) return;
+        pathRead ??= pathFacts();
+        const d = await pathRead;
+        const r = row();
+        if (!r || !d || MQ.stack.managersOf(d).length) return;
+        let need = $('[data-path-need]', r);
+        if (!need) {
+          $('.st-row-foot', r).insertAdjacentHTML('afterend', String(html`<p class="st-need" data-path-need><span class="st-need-text">${MQ.stack.NEEDS_MANAGER}</span><span class="st-need-links">${MQ.stack.managerLinks(d.types)}</span></p>`));
+          need = $('[data-path-need]', r);
+        }
+        need.hidden = (value ?? $('select', r)?.value ?? allFields().find(f => f.key === PATH)?.value) !== 'connected';
+      }
       /* What the browser applies at once after a save of an appearance value. */
       function applySaved(g, keys, res, values) {
         const put = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
@@ -199,7 +234,7 @@
           return;
         }
         const plex = MQ.mediaServer(d.integrations);
-        if (!plex) { slot.innerHTML = String(MQ.callout('No media server', '', 'warn', html`<a class="mq-btn mq-btn--sm" href="#tab=integrations">Integrations</a>`)); return; }
+        if (!plex) { slot.innerHTML = String(MQ.callout('No media server', '', 'warn', html`<a class="mq-btn mq-btn--sm" href="#tab=integrations&role=server">Integrations</a>`)); return; }
         const libs = (await get('libraries.json'))?.libraries || ws.libraries || [];
         slot.innerHTML = String(html`<section class="mq-panel st-group"><header class="st-ghead"><div><h3>Media server</h3></div><a class="mq-btn mq-btn--sm" href="#tab=integrations&open=${encodeURIComponent(plex.id)}">${icon('plug', 'mq-icon--sm')}Connection</a></header>
           ${MQ.facts([
@@ -258,95 +293,171 @@
         const acting = all.filter(x => x.access === 'act').length;
         return !acting ? 'read' : acting === all.length ? 'act' : 'partial';
       };
-      const attention = i => i.state === 'warn' || i.state === 'down';
       const roleHref = id => '#tab=integrations' + (id ? '&role=' + encodeURIComponent(id) : '');
+      /* Access of a role or an integration in the glossary's words: Write access while every action acts, Partial
+         write access while some do, Read-only while none does. How many act is the tooltip's (accessCell). */
+      const actionsOf = list => list.flatMap(i => i.actions || []);
       function accessSummary(list) {
-        const actions = list.flatMap(i => i.actions || []);
+        const actions = actionsOf(list);
         const on = actions.filter(a => a.access === 'act').length;
-        return on ? `${on} of ${actions.length} actions on` : list.some(i => accessWord(i) === 'act') ? 'Write access' : 'Read only';
+        if (!actions.length) return list.some(i => accessWord(i) === 'act') ? 'Write access' : 'Read-only';
+        return !on ? 'Read-only' : on === actions.length ? 'Write access' : 'Partial write access';
       }
-      function latest(values) { return values.filter(Boolean).sort().at(-1); }
+      const accessCell = list => {
+        const actions = actionsOf(list);
+        if (!actions.length) return accessSummary(list);
+        return html`<span data-tip="${actions.filter(a => a.access === 'act').length} of ${MQ.plural(actions.length, 'action')} on">${accessSummary(list)}</span>`;
+      };
       function addressHost(i) {
         if (!i.address) return '';
         try { return new URL(i.address).host; } catch { return ''; }
       }
+      /* An integration type to add: its monogram, name, what it reads, and how many are added. */
+      function typeButton(d, t) {
+        const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
+        const full = t.max && count >= t.max;
+        const off = t.available === false || full;
+        return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
+      }
+      /* The types of integration a role takes, in the server's order. */
+      const typesOf = (d, r) => (d.types || []).filter(t => r.groups.includes(t.group) && (!r.types || r.types.includes(t.type)));
       PANELS.integrations = async slot => {
-        const [d, sources] = await Promise.all([integrationsData(), MQ.live ? MQ.send('GET','/indexers') : null]);
-        const feeds = Array.isArray(sources?.data) && sources.ok ? sources.data : [];
+        /* Live, the libraries are the server's or unknown: a sample's count is never shown as this installation's. */
+        const [d, sources, inventory] = await Promise.all([integrationsData(), MQ.live ? MQ.send('GET', '/indexers') : null, MQ.live ? MQ.api('/libraries') : MQ.maybe('libraries.json')]);
         if (!slot.isConnected) return;
-        const groups = d.groups.map(g => {
-          const services = d.integrations.filter(i => i.group === g.id || (g.id === 'other' && !d.groups.some(k => k.id === i.group)));
-          const worst = ['down', 'warn', 'ok'].find(s => services.some(i => i.state === s)) || (g.native ? 'native' : 'off');
-          return { ...g, services, feeds: g.id === 'indexers' ? feeds : [], worst, access: services.length ? accessSummary(services) : '', checked: latest(services.map(i => i.lastCheck)) };
-        });
-        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles">${[{ id: '', label: 'Overview' }, ...groups].map(g => html`<a href="${roleHref(g.id)}" data-role-nav="${g.id}"><span>${g.label}</span>${g.services ? html`<small>${g.services.length + g.feeds.length + Number(!!g.native)}</small>` : ''}${g.services?.some(attention) ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`)}</nav><section class="st-role-main" data-role-main></section></div>`);
+        /* The direct indexers; unknown (null) when the server does not list them. The demo has none. */
+        let feeds = !MQ.live ? [] : sources?.ok && Array.isArray(sources.data) ? sources.data : null;
+        const path = MQ.stack.pathOf(d);
+        const nativeLibraries = Array.isArray(inventory?.libraries) ? inventory.libraries.filter(l => l.management === 'native').length : null;
+        let roles = [];
+        /* The sidebar's Services line counts the required roles that need attention, as Home does. */
+        const build = () => {
+          roles = MQ.stack.build({ path, integrations: d.integrations, types: d.types, feeds, placementWorker: d.placementWorker, nativeImport: d.nativeImport, portal: ws.portal });
+          MQ.servicesLine?.(ws, MQ.stack.lacking(roles).length);
+        };
+        build();
+        /* A role's count; none where what fills it could not be read. */
+        const navItem = r => html`<a href="${roleHref(r.id)}" data-role-nav="${r.id}"><span>${r.label}</span><small>${r.state === 'unknown' ? '' : r.count}</small>${r.attention ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`;
+        slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles"><a href="${roleHref('')}" data-role-nav=""><span>Overview</span></a>${roles.map(navItem)}</nav><section class="st-role-main" data-role-main></section></div>`);
         let shown = null;
         const section = $('[data-role-main]', slot);
-        const syncJobs = async g => {
+        const syncJobs = async id => {
           const jobs = (await get('jobs.json'))?.jobs || [];
-          if (!slot.isConnected || shown !== g.id) return;
+          if (!slot.isConnected || shown !== id) return;
           $$('[data-next-sync]', section).forEach(cell => {
             const next = jobs.filter(j => j.integration === cell.dataset.nextSync && j.nextRun).map(j => j.nextRun).sort()[0];
             cell.textContent = next ? `Next ${fmt.time(next)}` : '';
             if (next) cell.title = fmt.datetime(next);
           });
         };
+        /* Who fills a role: Singularr where it is built in, each service with its state (MQ.stack.stateOf, as Home
+           shows it), the direct indexers; under them the line of what the role does here. None only where the role is
+           known to be empty. */
+        const fillCell = r => html`<div class="mq-cell-two st-fill"><span class="st-role-services">${r.builtIn ? MQ.stateDot('builtin', 'Singularr') : ''}${r.feeds.length ? html`<span>${MQ.plural(r.feeds.length, 'direct indexer')}</span>` : ''}${r.services.map(i => MQ.stateDot(MQ.stack.stateOf(r, i), i.name))}${!r.builtIn && !r.services.length && !r.feeds.length && r.state !== 'unknown' ? html`<span class="faint">${r.state === 'managed' ? 'Managers' : 'None'}</span>` : ''}</span>${r.line ? html`<small>${r.line}</small>` : ''}</div>`;
+        const fillWords = r => [r.builtIn ? 'Singularr' : '', r.feeds.length ? MQ.plural(r.feeds.length, 'direct indexer') : '', ...r.services.map(i => i.name)].filter(Boolean).join(', ');
+        /* What Singularr does in a built-in role, with the facts behind it. */
+        const selfFacts = r => {
+          const server = MQ.mediaServer(d.integrations.filter(i => i.configured !== false));
+          const enabled = (feeds || []).filter(f => f.enabled !== false).length;
+          const pairs = {
+            catalog: [['Native libraries', nativeLibraries == null ? '' : html`<a class="mq-link" href="#tab=libraries">${MQ.plural(nativeLibraries, 'library', 'libraries')}</a>`]],
+            search: [['Direct indexers', feeds ? html`<a class="mq-link" href="${roleHref('indexers')}">${fmt.num(enabled)} enabled</a>` : ''], ['Indexer managers', r.services.length ? '' : MQ.stack.listWords(d.integrations.filter(i => i.group === 'indexers' && i.configured !== false).map(i => i.name))]],
+            import: [['Placement worker', d.placementWorker ? 'Configured' : 'Not configured'], ['Native libraries', nativeLibraries == null ? '' : fmt.num(nativeLibraries)]],
+            requests: [['Portal', ws.portal?.url ? html`<a class="mq-link" href="${ws.portal.url}">${addressHost({ address: ws.portal.url }) || ws.portal.url}</a>` : html`<a class="mq-link" href="#tab=portal">Not set</a>`]],
+            playback: [['Media server', server ? server.name : 'Not configured'], ['Plays', html`<a class="mq-link" href="${MQ.to('stats')}">Statistics</a>`]],
+          }[r.id] || [];
+          return pairs.length ? MQ.facts(pairs, 'mq-facts--wide') : '';
+        };
+        const selfBlock = r => html`<section class="mq-panel st-group st-self" aria-label="Singularr"><header class="st-ghead"><div><h3>Singularr</h3>${r.line ? html`<p>${r.line}</p>` : ''}</div><span class="st-ghead-lock">Built in</span></header>${selfFacts(r)}</section>`;
+        /* The integrations a role takes, with what adding one changes: optional where Singularr fills the role or
+           where it is not required. */
+        const addBlock = r => {
+          const kinds = typesOf(d, r);
+          if (!r.adds || !kinds.length) return '';
+          const optional = r.builtIn || !r.required || r.id === 'indexers';
+          /* The server says per type whether configuring one selects the Connected stack. */
+          const switches = path === 'native' && kinds.some(t => t.selectsConnected);
+          return html`<section class="st-addable" aria-labelledby="st-addable-h"><h3 id="st-addable-h">${optional ? 'Optional integrations' : 'Available integrations'}</h3><p class="mq-section-note">${r.adds}${switches ? html`<br>Selects the Connected stack` : ''}</p><div class="st-catalog">${kinds.map(t => typeButton(d, t))}</div></section>`;
+        };
+        const repaintNav = () => {
+          const nav = $('.st-role-nav', slot);
+          for (const r of roles) {
+            const a = $(`[data-role-nav="${r.id}"]`, nav);
+            if (a) a.outerHTML = String(navItem(r));
+          }
+          $$('[data-role-nav]', slot).forEach(a => { if (a.dataset.roleNav === shown) a.setAttribute('aria-current', 'page'); });
+        };
         renderRole = (refresh = false) => {
-          const g = groups.find(g => g.id === MQ.hash.get('role'));
-          const id = g?.id || '';
+          const r = roles.find(x => x.id === MQ.stack.role(MQ.hash.get('role'))?.id);
+          const id = r?.id || '';
           if (id === shown && !refresh) return;
           shown = id;
           const body = slot.closest('.st-body');
           if (body) $$(':scope > [data-group]', body).forEach(el => {
-            el.hidden = !!g && !dirty() && !(g.id === 'metadata' && el.dataset.group === 'metadata');
+            el.hidden = !!r && !dirty() && !(r.id === 'metadata' && el.dataset.group === 'metadata');
           });
-          const add = slot.closest('.st-body')?.querySelector('[data-add-integration]');
-          if (add) add.dataset.addIntegration = id;
+          /* Adding is the page's one primary action, but not where Singularr fills the role, nor where every type
+             that would fill it selects the Connected stack (Import on Native). */
+          const add = body?.querySelector('[data-add-integration]');
+          if (add) { add.dataset.addIntegration = id; add.classList.toggle('mq-btn--primary', !r?.builtIn && !r?.leavesNative); }
           $$('[data-role-nav]', slot).forEach(a => {
             if (a.dataset.roleNav === id) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
           });
-          section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${g?.label || 'Overview'}</h2></div>${g?.description ? html`<p class="mq-section-note">${g.description}</p>` : ''}<div data-result aria-live="polite"></div><div data-role-table></div>`);
+          /* A role Singularr does not fill says here what happens in it (its status and line), as its row does. */
+          const lineOf = x => (!x.builtIn && x.line ? html`<p class="st-role-line">${MQ.stack.status(x)}<span>${x.line}</span></p>` : '');
+          section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${r?.label || 'Overview'}</h2>${r?.required ? html`<span class="mq-badge mq-badge--line">Required</span>` : ''}</div>
+            <p class="mq-section-note">${r ? r.note : `Management path: ${path === 'native' ? 'Singularr Native' : 'Connected stack'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
+            ${r?.builtIn ? selfBlock(r) : ''}<div data-role-table></div>${r ? addBlock(r) : ''}`);
           const host = $('[data-role-table]', section);
-          if (!g) {
-            MQ.table(host, { id: 'integration-roles', rows: groups, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
-              searchPlaceholder: 'Filter roles or services', search: r => [r.label, ...r.services.map(i => i.name), ...r.feeds.map(i => i.name), r.native ? 'Singularr' : ''].join(' '),
-              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: r => r.services.some(attention) }, { id: 'read', label: 'Read only', filter: r => r.access === 'Read only' }, { id: 'off', label: 'Off', filter: r => r.worst === 'off' && !r.feeds.some(i => i.enabled) }],
+          if (!r) {
+            MQ.table(host, { id: 'integration-roles', rows: roles, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
+              searchPlaceholder: 'Filter roles or services', search: x => [x.label, x.line, fillWords(x)].join(' '),
+              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: x => x.attention }, { id: 'builtin', label: 'Built in', filter: x => x.builtIn },
+                { id: 'read', label: 'Read-only', filter: x => x.working.length && accessSummary(x.working) === 'Read-only' }, { id: 'off', label: 'Off', filter: x => x.state === 'off' }],
               columns: [
-                { key: 'label', label: 'Role', always: true, render: r => html`<a class="mq-link" href="${roleHref(r.id)}">${r.label}</a>` },
-                { key: 'services', label: 'Services', m: 'sub', value: r => [...r.services,...r.feeds].map(i => i.name).join(', '), render: r => html`<div class="st-role-services">${r.feeds.length ? html`<span>${MQ.plural(r.feeds.length,'direct indexer')}</span>` : ''}${r.native ? MQ.stateDot('native', 'Singularr') : ''}${r.services.map(i => MQ.stateDot(i.state, i.name))}${!r.native && !r.services.length && !r.feeds.length ? html`<span class="faint">Not connected</span>` : ''}</div>` },
-                { key: 'worst', label: 'Status', m: 'side', render: r => r.worst === 'native' ? html`<span class="muted">Native catalog</span>` : r.worst === 'off' && r.feeds.length ? html`<span>${r.feeds.filter(i => i.enabled).length} enabled</span>` : MQ.stateDot(r.worst) },
-                { key: 'access', label: 'Access', m: 'sub' }, { key: 'checked', label: 'Last checked', type: 'rel' },
-              ], onRow: r => { location.hash = roleHref(r.id); } });
+                { key: 'label', label: 'Role', always: true, m: 'main', render: x => html`<div class="mq-cell-two"><a class="mq-link" href="${roleHref(x.id)}">${x.label}</a>${x.required ? html`<small>Required</small>` : ''}</div>` },
+                { key: 'fill', label: 'Filled by', m: 'sub', value: fillWords, render: fillCell },
+                { key: 'state', label: 'Status', m: 'side', value: x => x.word, render: x => MQ.stack.status(x) },
+                { key: 'access', label: 'Access', m: 'sub', value: x => (x.working.length ? accessSummary(x.working) : ''), render: x => (x.working.length ? accessCell(x.working) : '') },
+                { key: 'checked', label: 'Last checked', type: 'rel', m: 'hide' },
+              ], onRow: x => { location.hash = roleHref(x.id); } });
             return;
           }
           if (id === 'indexers' && MQ.live) {
             const direct = document.createElement('section');
             host.before(direct);
             MQ.nativeIndexers.mount(direct, rows => {
-              g.feeds = rows;
-              const count = $('[data-role-nav=indexers] small',slot);
-              if (count) count.textContent = String(g.services.length + rows.length + Number(!!g.native));
+              feeds = rows;
+              build();
+              repaintNav();
             });
-            if (!g.services.some(i => i.configured !== false)) return;
-            const heading = document.createElement('h3'); heading.textContent='Connected indexer managers'; host.before(heading);
+            if (!r.services.some(i => i.configured !== false)) return;
+            const heading = document.createElement('h3'); heading.textContent = 'Indexer managers'; host.before(heading);
           }
-          if (!g.services.length) { host.innerHTML = String(MQ.empty(g.native ? 'Managed by Singularr' : 'No connected services', '', 'plug')); return; }
-          MQ.table(host, { id: 'int-' + id, rows: g.services, pageSize: 0, noun: 'integration', api: 'GET /api/v1/integrations', searchPlaceholder: 'Filter services',
+          if (!r.services.length) {
+            if (r.required && !r.builtIn) host.innerHTML = String(MQ.empty({ server: 'No media server', downloads: 'No download client', catalog: 'No manager', search: 'No manager', import: 'No manager' }[id] || 'Not configured', '', 'plug'));
+            return;
+          }
+          if (r.builtIn) { const heading = document.createElement('h3'); heading.textContent = 'Integrations'; host.before(heading); }
+          MQ.table(host, { id: 'int-' + id, rows: r.services, pageSize: 0, noun: 'integration', api: 'GET /api/v1/integrations', searchPlaceholder: 'Filter services',
             columns: [
               { key: 'name', label: 'Integration', always: true, render: i => html`<span class="st-int">${mono(i.typeLabel || i.type, i.group)}<span class="mq-cell-two"><a href="${roleHref(id)}&open=${encodeURIComponent(i.id)}">${i.name}</a><small>${MQ.join([i.typeLabel, i.version], ' · ')}</small></span></span>` },
-              { key: 'state', label: 'Status', m: 'side', render: i => html`<div class="mq-cell-two"><span data-state-of="${i.id}">${MQ.stateDot(i.state)}</span><small>${attention(i) ? i.detail : i.lastCheck ? ago(i.lastCheck) : ''}</small></div>` },
-              { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]) },
-              { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${i.lastSync ? ago(i.lastSync) : '—'}</span><small data-next-sync="${i.id}"></small></div>` },
+              { key: 'state', label: 'Status', m: 'side', value: i => MQ.state(MQ.stack.stateOf(r, i)).label, render: i => { const s = MQ.stack.stateOf(r, i); return html`<div class="mq-cell-two"><span data-state-of="${i.id}">${MQ.stateDot(s)}</span><small>${s === 'ok' ? (i.lastCheck ? ago(i.lastCheck) : '') : i.detail}</small></div>`; } },
+              { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]), render: i => accessCell([i]) },
+              { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${ago(i.lastSync)}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
               { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(i.type === 'prowlarr' ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
-            ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(g); } });
+            ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(id); } });
         };
         section.addEventListener('click', e => {
           const button = e.target.closest('[data-run-check]');
           if (button) {
             const i = d.integrations.find(i => i.id === button.dataset.service);
             if (i) runCheck(button, i, button.dataset.runCheck, section);
+            return;
           }
+          const kind = e.target.closest('.st-addable [data-type]');
+          if (kind && !kind.disabled) integrationForm(d, d.typeMap.get(kind.dataset.type));
         });
         openers.integration = openIntegration;
         renderRole();
@@ -528,20 +639,27 @@
           out.innerHTML = String(MQ.callout(r.ok ? `Sync started at ${at}` : "Couldn't start sync", r.ok ? '' : r.data?.detail || r.data?.title || '', r.ok ? 'ok' : 'bad'));
         }
       }
-      /* Add an integration: the types come from the server, each with its own fields. */
-      async function addIntegration(groupId) {
+      /* Add an integration: the types come from the server, each with its own fields, in the order of the stack. A
+         group says whether its role is required, or that it is optional and what adding one changes. */
+      async function addIntegration(roleId) {
         const d = await integrationsData();
-        const types = (d.types || []).filter(t => !groupId || t.group === groupId);
+        const role = roleId ? MQ.stack.role(roleId) : null;
+        const types = role ? typesOf(d, role) : d.types || [];
+        const path = MQ.stack.pathOf(d);
+        const roles = MQ.stack.build({ path, integrations: d.integrations, types: d.types, feeds: [], placementWorker: d.placementWorker, nativeImport: d.nativeImport });
+        const order = Object.keys(MQ.stack.PRIMARY);
+        const groups = [...d.groups].sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99)).filter(g => types.some(t => t.group === g.id));
+        const need = g => {
+          const r = roles.find(x => x.id === MQ.stack.PRIMARY[g.id]);
+          if (r?.required) return html`<p class="st-cat-note">Required</p>`;
+          const switches = path === 'native' && types.some(t => t.group === g.id && t.selectsConnected);
+          return r?.adds ? html`<p class="st-cat-note">Optional · ${r.adds}${switches ? html`<br>Selects the Connected stack` : ''}</p>` : '';
+        };
         const pinnedNote = d.editable === false
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
-          body: html`${pinnedNote}<div class="st-catalog">${MQ.live && (!groupId || groupId === 'indexers') ? html`<button type="button" class="st-cat" data-direct-indexer><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${d.groups.filter(g => types.some(t => t.group === g.id)).map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${types.filter(t => t.group === g.id).map(t => {
-            const count = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
-            const full = t.max && count >= t.max;
-            const off = t.available === false || full;
-            return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
-          })}</div>`)}</div>`,
+          body: html`${pinnedNote}<div class="st-catalog">${groups.map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${need(g)}${MQ.live && g.id === 'indexers' ? html`<button type="button" class="st-cat" data-direct-indexer><span class="st-mono">${icon('search', 'mq-icon--sm')}</span><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${types.filter(t => t.group === g.id).map(t => typeButton(d, t))}</div>`)}</div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
         dlg.el.querySelector('[data-direct-indexer]')?.addEventListener('click', () => {
@@ -628,18 +746,33 @@
         const libs = inventory?.libraries || [];
         const intName = id => (ws.integrations || []).find(i => i.id === id)?.name || id;
         const profName = id => (ws.profiles || []).find(p => p.id === id)?.label || id;
+        /* Music, home videos and other videos are catalogs of their own folders; what each type does today, in one line. */
+        const FOLDER_KINDS = ['music', 'homevideo', 'video'];
+        const TYPE_NOTE = {
+          movie: 'Movies from the media server, with search and grabs by quality profile',
+          show: 'Series and episodes, with search and grabs by quality profile',
+          music: 'Artists, albums and tracks read from its folders; catalog only',
+          homevideo: 'Personal recordings read from its folders, with notes on each',
+          video: 'Video files read from its folders; no metadata source',
+        };
+        const HELD = { show: 'episodes', music: 'tracks', homevideo: 'recordings', video: 'videos' };
+        /* Home videos and other videos both stand for a media server section of personal media. */
+        const sectionKind = k => (k === 'video' ? 'homevideo' : k);
+        const mounts = inventory?.mounts || [];
+        const mountOf = (kind, purpose = 'library') => mounts.find(m => m.kind === kind && m.purpose === purpose);
+        const sourceOf = m => (!m ? '' : m.source === 'environment' ? html`<span class="st-src" data-src="environment">${icon('code', 'mq-icon--sm')}<span>Environment: </span><code>${m.variable}</code></span>` : m.source === 'default' ? html`<span class="st-src" data-src="default"><span>Default</span></span>` : '');
         slot.innerHTML = String(html`${MQ.live && inventory?.canCreate ? html`<div class="st-folder-actions"><button class="mq-btn mq-btn--primary" type="button" data-add-library>Add library</button></div>` : ''}<div data-libs></div>`);
         $('[data-add-library]',slot)?.addEventListener('click',()=>configure(null));
         MQ.table($('[data-libs]', slot), {
           id: 'libs', rows: libs, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
-            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : ' · Singularr library') : l.plexKey ? ` · Section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
+            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : ' · Singularr library') : l.plexKey ? ` · Section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
             { key: 'manager', label: 'Management', m: 'sub', value: l => l.manager ? intName(l.manager) : l.management || '', render: l => l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : l.management === 'native' ? 'Singularr Native' : l.management === 'catalog' ? 'Catalog only' : html`<span class="muted">Unassigned</span>` },
-            { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-lg', value: l => (l.profile ? profName(l.profile) : ''), render: l => (l.profile ? profName(l.profile) : html`<span class="faint">None</span>`) },
+            { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-lg', value: l => (l.profile ? profName(l.profile) : ''), render: l => (l.profile ? profName(l.profile) : l.management === 'catalog' ? '' : html`<span class="faint">None</span>`) },
             { key: 'locations', label: 'Folders', m: 'hide', sort: false, td: 'c-wrap', cls: 'hide-md', render: l => html`<span class="st-paths">${((l.ownerDefined ? l.roots : l.locations) || []).map(p => html`<code>${p}</code>`)}</span>` },
             { key: 'titles', label: 'Titles', type: 'num', m: 'hide', render: l => fmt.num(l.titles) },
-            { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => l.have == null && l.tracks == null ? html`<span class="faint">—</span>` : html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${l.kind === 'show' ? 'episodes' : l.kind === 'music' ? 'tracks' : 'files'}</small></span>` },
+            { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => l.have == null && l.tracks == null ? html`<span class="faint">—</span>` : html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${HELD[l.kind] || 'files'}</small></span>` },
             { key: 'size', label: 'Size', type: 'size', m: 'hide' },
             { key: 'configure', label: '', sort: false, render: l => MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--sm" data-configure-library="${l.id}" aria-label="${l.configured ? 'Edit' : 'Configure'} ${l.name}">${l.configured ? 'Edit' : 'Configure'}</button>` : '' },
           ],
@@ -659,23 +792,29 @@
           const current = result?.data || {};
           if (current.archived) { MQ.toast('This library was archived.', 'bad'); return; }
           let kind = l?.kind || 'movie';
-          let available = owned ? options.data[kind] : current;
+          const NONE = {managers: [], nativeProfiles: []};
+          let available = owned ? options.data[kind] || NONE : current;
           const defaultMode = allFields().find(f => f.key === 'general.managementPath')?.value;
           const initialMode = defaultMode === 'native' && available.nativeProfiles.length ? 'native'
             : defaultMode === 'connected' && available.managers.some(m => m.profiles.length) ? 'connected' : 'catalog';
           const c = current.definition?.choices || current.choices || {mode: initialMode, visible: true};
           const requestKey = creating ? MQ.newRequestKey() : null;
+          /* One music library at most: Add library names the one there is. */
+          const musicLibrary = creating ? libs.find(x => x.ownerDefined && x.kind === 'music') : null;
+          /* A folder that is read is read once: the folders of the other libraries of a read kind. */
+          const others = libs.filter(x => x.ownerDefined && FOLDER_KINDS.includes(x.kind) && x.id !== l?.id).map(x => ({name: x.name, folders: x.roots || []}));
           const dlg = MQ.dialog({
             title: creating ? 'Add library' : 'Configure ' + l.name, sub: owned ? (creating ? '' : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · Plex section ' + l.plexKey,
             body: html`<form class="mq-stack" id="library-configuration">
-              ${creating ? html`<label class="mq-field"><span id="lc-kind-label">Media type</span><select name="kind" class="mq-input" aria-labelledby="lc-kind-label"><option value="movie">Movies</option><option value="show">Shows</option></select></label>` : ''}
+              ${creating ? html`<label class="mq-field"><span id="lc-kind-label">Media type</span><select name="kind" class="mq-input" aria-labelledby="lc-kind-label" aria-describedby="lc-kind-note">${Object.entries(TYPE_NOTE).map(([k]) => html`<option value="${k}">${KIND[k]}</option>`)}</select><small id="lc-kind-note" data-kind-note>${TYPE_NOTE[kind]}</small></label>` : ''}
               <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName || ''}">${owned ? '' : html`<small>Leave empty to use the Plex section name.</small>`}</label>
               ${owned ? html`<label class="mq-field"><span id="lc-source-label">Plex source</span><select class="mq-input" name="plexSource" aria-labelledby="lc-source-label" aria-describedby="lc-source-help"></select>
-                <small id="lc-source-help">Choose the Plex section whose titles appear in this library.</small></label>` : ''}
+                <small id="lc-source-help">The Plex section this library stands for</small></label>` : ''}
               <label class="mq-field"><span id="lc-mode-label">Management</span><select class="mq-input" aria-labelledby="lc-mode-label" name="mode">${owned ? '' : html`<option value="discovery">Follow discovery</option>`}<option value="native">Singularr Native</option><option value="connected">Connected manager</option><option value="catalog">Catalog only</option></select></label>
               <p class="st-fine" data-management-note></p>
               <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
               <label class="mq-field" data-profile-field><span id="lc-profile-label">Default quality profile</span><select class="mq-input" aria-labelledby="lc-profile-label" name="profile"></select></label>
+              ${owned ? html`<label class="mq-field" data-category-field>Download category<input class="mq-input" name="downloadCategory" maxlength="64" list="lc-categories" autocomplete="off" value="${current.definition?.downloadCategory || ''}" aria-describedby="lc-category-note"><datalist id="lc-categories"></datalist><small id="lc-category-note" data-category-note></small></label>` : ''}
               ${owned ? html`<div data-library-folders></div>` : ''}
               <label><input type="checkbox" class="mq-check" name="visible"> Show in the workspace sidebar</label>
               ${!owned && current.revision ? html`<button type="button" class="mq-btn mq-btn--ghost" data-library-defaults>Use discovery defaults</button>` : ''}
@@ -685,7 +824,13 @@
           const form = $('#library-configuration', dlg.el);
           const {mode, manager, profile, visible, displayName} = form.elements;
           displayName.required = owned;
-          const folderPicker = owned ? MQ.libraryFolders($('[data-library-folders]', form), kind, current.definition?.destinations || []) : null;
+          const folderPicker = owned ? MQ.libraryFolders($('[data-library-folders]', form), kind, current.definition?.destinations || [], others) : null;
+          const kindNote = () => {
+            const refused = kind === 'music' && musicLibrary;
+            const line = $('[data-kind-note]', form);
+            if (line) { line.textContent = refused ? `One music library at most. Add the folders to ${musicLibrary.name}.` : TYPE_NOTE[kind]; line.classList.toggle('tone-warn', !!refused); }
+            $('[data-save-library]', dlg.el).disabled = !!refused;
+          };
           mode.value = c.mode;
           visible.checked = c.visible;
           const populate = (select, items, chosen, placeholder) => {
@@ -699,7 +844,7 @@
           const populateSources = saved => {
             if (!sourceSelect) return;
             sourceSelect.replaceChildren(new Option('No linked section', ''));
-            for (const {name, binding, linkedLibrary} of sources.filter(o => o.binding.kind === kind)) {
+            for (const {name, binding, linkedLibrary} of sources.filter(o => o.binding.kind === sectionKind(kind))) {
               const claimed = linkedLibrary && linkedLibrary !== l?.id;
               const option = new Option(`${name} · ${intName(binding.source)} · Section ${binding.section}${claimed ? ' (already linked)' : ''}`, sourceKey(binding));
               option.disabled = !!claimed;
@@ -716,6 +861,14 @@
           const managers = chosen => populate(manager, available.managers.map(m => ({id:m.id,label:m.name})), chosen, 'Choose a manager');
           managers(c.manager || current.discoveredManager || (creating && available.managers.length === 1 ? available.managers[0].id : null));
           const note = $('[data-management-note]', form);
+          /* A folder type is a catalog: the only management it offers is Catalog only. */
+          const modes = () => {
+            const catalogOnly = FOLDER_KINDS.includes(kind);
+            for (const o of mode.options) o.hidden = o.disabled = catalogOnly && o.value !== 'catalog';
+            if (catalogOnly) mode.value = 'catalog';
+            mode.disabled = catalogOnly;
+          };
+          modes();
           const fields = preferred => {
             const connected = mode.value === 'connected';
             const usesProfile = connected || mode.value === 'native';
@@ -727,18 +880,37 @@
             populate(profile, profiles.map(id => ({id, label: profName(id)})), preferred, 'Choose a profile');
             const description = {
               discovery: current.discoveredManager ? 'Discovery currently matches ' + intName(current.discoveredManager) + '.' : 'Discovery has no matching manager for this section.',
-              catalog: 'Organize this library without assigning a manager.',
-              native: 'Use this profile to compare Native interactive search results. Download submission is still in development.',
+              catalog: FOLDER_KINDS.includes(kind) ? '' : 'Organize this library without assigning a manager.',
+              native: 'Native search scores releases with this profile.',
               connected: available.managers.length ? 'Choose which integration and profile this library uses in Singularr.' : 'Configure a compatible manager in Settings → Integrations first.',
             };
             note.textContent = usesProfile && !profiles.length && (!connected || manager.value) ? 'No compatible quality profiles are available. Configure a quality profile or choose another management mode.' : description[mode.value];
           };
+          /* The download category: the categories the clients list are offered, and a name a client that lists its
+             categories does not hold is named under the field. */
+          const category = form.elements.downloadCategory;
+          const clients = options?.data?.downloadClients || [];
+          if (category) {
+            const listed = [...new Set(clients.flatMap(cl => cl.categories || []))].sort();
+            $('#lc-categories', form).replaceChildren(...listed.map(name => new Option(name)));
+            const check = () => {
+              const typed = category.value.trim();
+              const missing = typed ? clients.filter(cl => Array.isArray(cl.categories) && !cl.categories.includes(typed)).map(cl => cl.name) : [];
+              $('[data-category-note]', form).textContent = missing.length ? `Not a category of ${missing.join(' or ')}` : '';
+            };
+            category.addEventListener('input', check);
+            check();
+          }
+          const nativeFields = () => { const f = $('[data-category-field]', form); if (f) f.hidden = mode.value !== 'native'; };
           fields(c.profile || l?.profile);
+          nativeFields();
           form.elements.kind?.addEventListener('change', e => {
             kind = e.target.value;
-            available = options.data[kind];
+            available = options.data[kind] || NONE;
+            kindNote();
             populateSources(null);
-            managers(available.managers.length === 1 ? available.managers[0].id : null); fields(null); folderPicker.setKind(kind);
+            modes();
+            managers(available.managers.length === 1 ? available.managers[0].id : null); fields(null); nativeFields(); folderPicker.setKind(kind);
           });
           $('[data-library-defaults]', form)?.addEventListener('click', () => {
             displayName.value = '';
@@ -747,7 +919,7 @@
             visible.checked = true;
             fields(null);
           });
-          mode.addEventListener('change', () => fields(null));
+          mode.addEventListener('change', () => { fields(null); nativeFields(); });
           manager.addEventListener('change', () => fields(null));
           form.addEventListener('submit', async e => {
             e.preventDefault();
@@ -755,7 +927,7 @@
             if (save.disabled || !form.reportValidity()) return;
             save.disabled = true;
             const choices = {displayName: displayName.value.trim() || null, mode: mode.value, manager: mode.value === 'connected' ? manager.value : null, profile: profile.disabled ? null : profile.value, visible: visible.checked};
-            const definition = owned ? {kind, choices, destinations: folderPicker.value()} : null;
+            const definition = owned ? {kind, choices, destinations: folderPicker.value(), downloadCategory: category && !FOLDER_KINDS.includes(kind) ? category.value.trim() : ''} : null;
             if (sourceSelect?.value) {
               definition.plexSource = sources.find(o => sourceKey(o.binding) === sourceSelect.value)?.binding || savedSource;
             }
@@ -778,8 +950,9 @@
           const route = '/libraries/' + encodeURIComponent(l.id);
           const response = await MQ.send('GET', route);
           if (!response.ok || response.data.archived) { MQ.toast('This library is unavailable. Reload Settings.', 'bad'); return; }
+          const kept = ['homevideo', 'video'].includes(response.data.definition.kind) ? 'Its files, folders and notes stay in place.' : 'Its media files and Plex sections stay in place.';
           const dialog = MQ.dialog({title: 'Archive ' + response.data.definition.choices.displayName + '?',
-            body: html`<p>Remove this library from Settings and the sidebar. Its media files and Plex sections stay in place.</p><div role="alert"></div>`,
+            body: html`<p>Remove this library from Settings and the sidebar. ${kept}</p><div role="alert"></div>`,
             foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-confirm-archive>Archive library</button>`});
           const confirm = $('[data-confirm-archive]', dialog.el);
           confirm.addEventListener('click', async () => {
@@ -791,23 +964,65 @@
           });
         }
 
+        /* Apply the short listing a scan refused: that library's scan runs once without the guard for that folder, as
+           far as the count the dialog states. A folder that would lose more is refused again (409), and so is a
+           refusal that is gone: the button then reloads, to show the scan as it stands. */
+        function applyScan(l) {
+          const n = l.scanRefused.gone;
+          const line = l.kind === 'music'
+            ? (n === 1 ? '1 album is removed.' : `${fmt.num(n)} albums are removed.`)
+            : (n === 1 ? '1 recording is marked missing; its notes are kept.' : `${fmt.num(n)} recordings are marked missing; their notes are kept.`);
+          const dialog = MQ.dialog({title: 'Apply scan?', body: html`<p>${line}</p><div role="alert"></div>`,
+            foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-confirm-apply>Apply scan</button>`});
+          const confirm = $('[data-confirm-apply]', dialog.el);
+          let stale = false;
+          confirm.addEventListener('click', async () => {
+            if (stale) { location.reload(); return; }
+            confirm.disabled = true;
+            const result = await MQ.send('POST', '/libraries/' + encodeURIComponent(l.id) + '/apply-scan', { gone: n });
+            if (!dialog.el.isConnected) return;
+            if (result.ok) { location.reload(); return; }
+            stale = result.status === 409;
+            $('[role="alert"]', dialog.el).innerHTML = String(html`<p>${stale ? result.data?.title || 'Nothing to apply' : "Couldn't apply the scan"}</p>${result.data?.detail ? html`<details class="mq-why"><summary>Details</summary><code>${result.data.detail}</code></details>` : ''}`);
+            if (stale) confirm.textContent = 'Reload';
+            confirm.disabled = false;
+          });
+        }
+
         async function openLibrary(id) {
           const l = libs.find(x => x.id === id); if (!l) return;
           const roots = l.roots || [];
+          const reads = l.ownerDefined && FOLDER_KINDS.includes(l.kind);
+          const mount = l.ownerDefined ? mountOf(l.kind) : null;
+          const scanMount = mountOf('movie', 'scan');
           const page = { movie: ['movies', { library: l.id }], show: ['shows', { library: l.id }], music: ['music'] }[l.kind] || ['library', { id: l.id }];
+          const paths = list => html`<div class="st-paths">${list.map(p => html`<code>${p}</code>`)}</div>`;
+          const held = n => fmt.num(n) + ' ' + (l.kind === 'music' ? (n === 1 ? 'album' : 'albums') : (n === 1 ? 'recording' : 'recordings'));
+          const refusedScan = () => {
+            const r = l.scanRefused;
+            const action = MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--sm" data-apply-scan>Apply scan</button>` : '';
+            return html`<div class="st-scan">${MQ.callout('Scan not applied', '', 'warn', action)}<details class="mq-why"><summary>Details</summary>${MQ.facts([['Folder', html`<code>${r.folder}</code>`], ['Known', held(r.known)], ['Found', held(r.found)], ['Not found', held(r.gone)]])}</details></div>`;
+          };
+          const facts = reads
+            ? [['Type', KIND[l.kind] || l.kind], ['Management', 'Catalog only'], ...(l.kind === 'music' ? [['Albums', fmt.num(l.albums)], ['Tracks', fmt.num(l.tracks)]] : [[fmt.cap(HELD[l.kind]), fmt.num(l.have)]]), ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']]
+            : [['Type', KIND[l.kind] || l.kind], ['Manager', l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : 'None'], ['Quality profile', l.profile ? profName(l.profile) : ''], ['Allowed profiles', (l.profiles || []).map(profName).join(', ')], ['Titles', fmt.num(l.titles)], [fmt.cap(HELD[l.kind] || 'files'), fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)], ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']];
           const drawer = MQ.drawer({
             title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
-            body: html`<h4>${l.ownerDefined ? 'Destination folders' : 'Plex folders'}</h4>
-              ${l.ownerDefined ? html`<p class="st-fine">This library has no linked catalog source. For titles already in Plex, open the discovered Plex section.</p>` : ''}
-              <div class="st-paths">${l.ownerDefined ? (roots.length ? roots.map(p => html`<code>${p}</code>`) : 'No destination assigned') : (l.locations || []).length ? l.locations.map(p => html`<code>${p}</code>`) : 'No folders reported'}</div>
-              ${l.manager && !l.ownerDefined ? html`<h4>${intName(l.manager)} root folders</h4><div class="st-paths">${roots.length ? roots.map(p => html`<code>${p}</code>`) : 'No folders reported'}</div>
+            body: html`<h4>${!l.ownerDefined ? 'Plex folders' : reads ? 'Folders' : 'Destination folders'}</h4>
+              ${l.ownerDefined && !reads && !l.plexKey ? html`<p class="st-fine">This library has no linked catalog source. For titles already in Plex, open the discovered Plex section.</p>` : ''}
+              ${l.ownerDefined ? (roots.length ? paths(roots) : html`<div class="st-paths">${reads ? 'No folder' : 'No destination assigned'}</div>`) : (l.locations || []).length ? paths(l.locations) : html`<div class="st-paths">No folders reported</div>`}
+              ${mount?.paths?.length ? html`<p class="st-fine">Mount <code>${mount.paths[0]}</code> ${sourceOf(mount)}</p>` : ''}
+              ${reads && l.scanRefused ? refusedScan() : reads && l.scanError ? html`<div class="st-scan">${MQ.callout('Scan failed', '', 'warn')}<details class="mq-why"><summary>Details</summary><code>${l.scanError}</code></details></div>` : ''}
+              ${l.manager && !l.ownerDefined ? html`<h4>${intName(l.manager)} root folders</h4>${roots.length ? paths(roots) : html`<div class="st-paths">No folders reported</div>`}
               <p class="st-fine">${l.management === 'connected' ? 'Manager selected in Singularr' : 'Manager matched by discovery'}</p>` : ''}
-              <h4>Details</h4>${MQ.facts([['Type', KIND[l.kind] || l.kind], ['Manager', l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : 'None'], ['Quality profile', l.profile ? profName(l.profile) : ''], ['Allowed profiles', (l.profiles || []).map(profName).join(', ')], ['Titles', fmt.num(l.titles)], [l.kind === 'show' ? 'Episodes' : l.kind === 'music' ? 'Tracks' : 'Files', fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)], ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']], 'mq-facts--wide')}`,
+              ${(l.scanFolders || []).length ? html`<h4>Folders scanned for untracked files</h4>${paths(l.scanFolders)}<p class="st-fine">${sourceOf(scanMount)}</p>` : ''}
+              <h4>Details</h4>${MQ.facts(facts, 'mq-facts--wide')}`,
             foot: html`${MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--primary" data-edit-library>${l.configured ? 'Edit configuration' : 'Configure library'}</button>` : ''}<a class="mq-btn" href="${MQ.to(page[0], page[1])}">${icon(l.kind, 'mq-icon--sm')}Open ${l.name}</a>${l.ownerDefined && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--ghost" data-archive-library>Archive library</button>` : ''}${l.profile ? html`<a class="mq-btn" href="${MQ.to('rules', null, { tab: 'profiles', profile: l.profile })}">${icon('rules', 'mq-icon--sm')}Quality profile</a>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
             onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
           });
           $('[data-archive-library]', drawer.el)?.addEventListener('click', () => archiveLibrary(l));
+          $('[data-apply-scan]', drawer.el)?.addEventListener('click', () => applyScan(l));
           $('[data-edit-library]', drawer.el)?.addEventListener('click', () => configure(l));
           if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
         }

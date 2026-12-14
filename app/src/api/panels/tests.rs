@@ -34,17 +34,21 @@ fn row(ok: bool) -> EngineStateRow {
     }
 }
 
+/// The integrations answer shows an address as the start's printout does: without its user,
+/// its password or its query.
 #[test]
 fn an_address_loses_its_credentials() {
+    use crate::core::config::redact_url;
     assert_eq!(
-        without_credentials("http://admin:pw@10.0.0.61:7878/api"),
+        redact_url("http://admin:pw@10.0.0.61:7878/api"),
         "http://10.0.0.61:7878/api"
     );
+    assert_eq!(redact_url("http://10.0.0.61:7878"), "http://10.0.0.61:7878");
     assert_eq!(
-        without_credentials("http://10.0.0.61:7878"),
-        "http://10.0.0.61:7878"
+        redact_url("http://10.0.0.61:7878/api?apikey=0123456789abcdef#part"),
+        "http://10.0.0.61:7878/api"
     );
-    assert_eq!(without_credentials("not an address"), "not an address");
+    assert_eq!(redact_url("not an address"), "not an address");
 }
 
 #[test]
@@ -182,11 +186,14 @@ fn the_types_and_groups_are_data() {
         assert!(groups.contains(&k.group), "{}", k.kind);
         // Every type has a secret.
         assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
-        // Only the processing services and the managers have something Singularr can change
-        // in them.
+        // Only the processing services, the managers and the download clients that add a
+        // release have something Singularr can change in them.
         assert_eq!(
             !k.writes.is_empty(),
-            matches!(k.kind.as_str(), "hush" | "tdarr" | "radarr" | "sonarr"),
+            matches!(
+                k.kind.as_str(),
+                "hush" | "tdarr" | "radarr" | "sonarr" | "qbittorrent" | "sabnzbd"
+            ),
             "{}",
             k.kind
         );
@@ -242,7 +249,8 @@ fn the_types_and_groups_are_data() {
 }
 
 /// The five download clients are types of one group, each read, any number of each, each with
-/// the sign-in its program takes and nothing to change in it.
+/// the sign-in its program takes. qBittorrent and SABnzbd add a release; the others change
+/// nothing.
 #[test]
 fn the_download_clients_are_types_of_one_group() {
     let kinds = kinds();
@@ -278,10 +286,13 @@ fn the_download_clients_are_types_of_one_group() {
             (k.label.as_str(), k.group.as_str(), k.max),
             (label, "downloads", None)
         );
-        assert!(
-            k.available && !k.reads.is_empty() && k.writes.is_empty(),
-            "{id}"
-        );
+        assert!(k.available && !k.reads.is_empty(), "{id}");
+        let writes: &[&str] = if matches!(id, "qbittorrent" | "sabnzbd") {
+            &["Add a release"]
+        } else {
+            &[]
+        };
+        assert_eq!(k.writes, writes, "{id}");
         assert_eq!(
             k.fields.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
             fields,
@@ -466,7 +477,7 @@ fn a_job_is_named_for_what_it_reads() {
     let v = schedule_view(&state("folder:music", None, 21_600), "music", "");
     assert_eq!(
         (v.label.as_str(), v.integration),
-        ("Music folder scan", None)
+        ("Music library scan", None)
     );
     // The plays jobs: a media server's sessions and the histories by the name of what they read.
     let v = schedule_view(&state("plex:sessions", None, 60), "sessions", "Plex");
@@ -507,19 +518,21 @@ fn the_configuration_s_own_checks() {
         checks.iter().any(|c| c.state == "warn"),
         "the owner list is empty"
     );
-    // No token: a warning only when a proxy is trusted, since only then is a header honored.
+    // No token: down when a proxy is listed, since its identity headers are then refused and
+    // nobody signs in as the owner through it; with no proxy listed no header is honored anyway.
     let edge_state = |e: &BTreeMap<&str, &str>| {
         let checks = config_checks(&Config::from(e).unwrap());
-        checks
-            .into_iter()
-            .find(|c| c.id == "edge-token")
-            .unwrap()
-            .state
+        let edge = checks.into_iter().find(|c| c.id == "edge-token").unwrap();
+        (edge.state, edge.detail)
     };
     let mut e = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
-    assert_eq!(edge_state(&e), "ok");
+    assert_eq!(edge_state(&e).0, "ok");
     e.insert("SINGULARR_TRUSTED_PROXY_IPS", "192.0.2.10");
-    assert_eq!(edge_state(&e), "warn");
+    let (state, detail) = edge_state(&e);
+    assert_eq!(state, "down");
+    assert!(detail.contains("refused"), "{detail}");
+    e.insert("SINGULARR_EDGE_TOKEN", "s3cret");
+    assert_eq!(edge_state(&e).0, "ok");
     assert_eq!(worst(["ok", "warn", "ok"]), "warn");
     assert_eq!(worst(["warn", "down"]), "down");
     assert_eq!(worst([]), "ok");
@@ -638,7 +651,7 @@ fn a_schedule_reads_as_its_loop_did() {
         ),
         (
             "folder:music",
-            "Music folder scan",
+            "Music library scan",
             21_600,
             None,
             Some(now),

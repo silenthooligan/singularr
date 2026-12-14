@@ -227,17 +227,35 @@ def exercise(phase):
     assert {(row["id"], row["state"]) for row in hits} == {
         (f"movie-{TMDB}", "inPlex"), (f"show-{TMDB}", "inPlex")
     }
-    connection = read(CONNECTION)
-    status, _ = api(CONNECTION, "PUT", {"revision": connection["revision"], "url": connection["url"],
-                                       "token": os.environ["FIXTURE_LIMITED"]})
-    assert status == 200
-    eventually("holdings from the previous token to be withdrawn", lambda: catalog() == [])
-    assert read("/library/movies")["rows"] == [] and read("/library/shows")["rows"] == []
-    assert read(search)["library"] == [], "The old Plex credential's search hits survived rotation"
+    def rotate(token):
+        connection = read(CONNECTION)
+        status, _ = api(CONNECTION, "PUT", {"revision": connection["revision"], "url": connection["url"],
+                                           "token": os.environ[token]})
+        assert status == 200
+
+    def held():
+        return {(r["id"], r["native_holding"], tuple(r["libraries"])) for r in catalog()}
+
+    # A new credential removes no title: each title the previous one listed stays, without its
+    # section, and a listing with nothing in it is refused while they do.
+    rotate("FIXTURE_LIMITED")
+    refused = refresh("removed")
+    assert refused["lastResult"] == "failed" and "listed no section" in refused["lastDetail"], refused
+    assert held() == {(by_kind["movie"]["id"], True, ()), (by_kind["show"]["id"], True, ())}, held()
+    eventually("both kept titles in search", lambda: {(row["id"], row["state"]) for row in read(search)["library"]} == {
+        (f"movie-{TMDB}", "inPlex"), (f"show-{TMDB}", "inPlex")
+    })
     cover(movie_art, error=404)
     cover(show_art, error=404)
     assert movies_for(linked["movie"])["total"] == 0
     assert read("/library/shows?library=" + linked["show"])["rows"] == []
+    # The first listing with titles in it reads the kept rows again: each title keeps its id.
+    rotate("FIXTURE_TOKEN")
+    completed = refresh("removed")
+    assert completed["lastResult"] == "ok", completed["lastDetail"]
+    assert held() == {(by_kind["movie"]["id"], True, ("plex-1",)), (by_kind["show"]["id"], True, ("plex-2",))}, held()
+    cover(movie_art, ("101",))
+    cover(show_art, ("202",))
 
 
 if __name__ == "__main__":

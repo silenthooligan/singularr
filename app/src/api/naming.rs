@@ -2,35 +2,53 @@
 //! saved model with its versions. `GET /api/v1/naming` answers the conventions in force with the
 //! tokens and the presets; `PUT /api/v1/naming/{kind}` saves one (`settings`); `POST
 //! /api/v1/naming/preview` writes a template's names for files of the library beside their
-//! names now, and counts the files whose name differs.
+//! names now, and counts the names that differ among at most `PASS` of the library's, spread over
+//! a larger library (`after` walks the whole library a part at a time, by file id). A library with
+//! no name of a kind gets the product's sample titles. At most `PREVIEWS` run at once; one more
+//! waits `PREVIEW_TURN` for its turn and is refused with 429.
 //!
 //! Naming is Singularr's own: it is saved whether or not a policy file pins the profiles, and a
 //! save does not change the policy in force.
 //!
-//! Each manager is asked how it names files (`/config/naming` and `/customformat`, plain GETs);
-//! its formats, in Singularr's tokens, are the presets "From Radarr" and "From Sonarr", and the
-//! conventions of every kind a model names not. Names are written from what the file's manager
-//! reports (its quality with Proper or Repack, media info, group, edition, custom formats), so a
-//! file the manager named matches its own format.
+//! Each manager is asked two questions apart, plain GETs: how it names files (`/config/naming`)
+//! and the custom formats it writes into names (`/customformat`). A caller waits `MANAGER_WAIT` for
+//! each; an answer that comes later is kept all the same (`NamingBook`, in `PageCache::naming`).
+//! An answer serves a minute without asking again; after that the manager is asked, at most once
+//! in `ASK_EVERY` whoever asks, and while it does not answer its last answer is used however old,
+//! with when it was read (`readAt`). A manager that has never answered is named in a preview that
+//! needs its custom formats; a save that needs one is refused (503). Each manager's formats, in Singularr's tokens, are the presets "From Radarr" and "From
+//! Sonarr", and the conventions of every kind a model names not. Names are written from what the
+//! file's manager reports (its quality with Proper or Repack, media info, group, edition, custom
+//! formats), so a file the manager named matches its own format.
 
+use super::pages::PARTIAL_KEEP;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::catalog::model::TitleKind;
-use crate::catalog::store::{self as catalog_store, HeldFile};
+use crate::catalog::store::{self as catalog_store, HeldFile, NamePick, NameScope};
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
+use crate::core::http::Problem;
 use crate::core::schema::ProblemDoc;
+use crate::engines::{ArrNaming, EngineError, LibraryEngine};
 use crate::policy::saved::{self, Change, SaveError};
 use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
+use chrono::{DateTime, SecondsFormat, Utc};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use singularr_core::convention::{self, Facts, ManagerFile, PRESETS, TOKENS};
 use singularr_core::profile::{Convention, NameKind};
 use singularr_core::release::ParsedRelease;
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use utoipa::OpenApi;
 
 fn save_failed(e: SaveError) -> AppError {
@@ -68,8 +86,9 @@ struct FromManager {
     templates: Vec<(NameKind, String)>,
     /// The manager's tokens Singularr has none for, left out.
     dropped: Vec<String>,
-    /// The custom formats it writes into file names.
-    named: BTreeSet<String>,
+    /// When its naming was read, when that is longer ago than `MANAGER_KEEP`: it did not answer
+    /// now, and its last answer is used.
+    read_at: Option<DateTime<Utc>>,
 }
 
 impl FromManager {
@@ -78,22 +97,297 @@ impl FromManager {
     }
 }
 
-/// How long a manager may take to say how it names files.
-const MANAGER_WAIT: Duration = Duration::from_secs(5);
+/// How long a caller waits for a manager's answer. Its naming and its custom formats are two
+/// asks, made at once, each held to this limit; an answer that comes later is kept for the next
+/// caller.
+const MANAGER_WAIT: Duration = Duration::from_secs(3);
+/// How long a manager's answer serves without asking it again. Older, it is asked again; while it
+/// does not answer, its last answer is used however old, and its age is said.
+const MANAGER_KEEP: Duration = Duration::from_secs(60);
+/// At most one ask of a question per manager in this time, whoever asks: a burst of previews, a
+/// Retry or a key calling with `fresh` makes one.
+const ASK_EVERY: Duration = Duration::from_secs(10);
+/// How many previews may run at once, and how long one waits for its turn before it is refused.
+const PREVIEWS: usize = 6;
+const PREVIEW_TURN: Duration = Duration::from_secs(2);
 
-/// How each configured manager names files, asked now and translated into Singularr's tokens. A
-/// manager that does not answer offers nothing.
-async fn from_managers(state: &AppState) -> Vec<FromManager> {
-    let asks = state.engines.arrs.iter().map(|arr| async move {
+/// An ask of a manager in flight, shared by the callers that wait for it.
+type Asking = Shared<BoxFuture<'static, ()>>;
+
+/// A manager's answer to one question, kept: when it came, on this process's clock and on the
+/// wall's (to say its age).
+struct Answer<T> {
+    value: T,
+    at: Instant,
+    read_at: DateTime<Utc>,
+}
+
+/// One question asked of one manager, kept: the last answer, when the manager last failed to
+/// answer (in time or at all), the ask in flight, and when the last ask started.
+struct Fact<T> {
+    answer: Option<Answer<T>>,
+    failed: Option<Instant>,
+    asking: Option<Asking>,
+    asked: Option<Instant>,
+}
+
+impl<T> Default for Fact<T> {
+    fn default() -> Self {
+        Fact {
+            answer: None,
+            failed: None,
+            asking: None,
+            asked: None,
+        }
+    }
+}
+
+impl<T: Clone> Fact<T> {
+    /// Whether the answer is recent enough to serve without asking (`MANAGER_KEEP`).
+    fn fresh(&self) -> bool {
+        self.answer
+            .as_ref()
+            .is_some_and(|a| a.at.elapsed() < MANAGER_KEEP)
+    }
+
+    /// Whether a caller is answered without asking: the answer is fresh, or the manager failed a
+    /// short time ago (`PARTIAL_KEEP`) and has not answered since, so that typing does not wait
+    /// on it at every pause.
+    fn serves(&self) -> bool {
+        let resting = self.failed.is_some_and(|f| {
+            f.elapsed() < PARTIAL_KEEP && self.answer.as_ref().is_none_or(|a| a.at < f)
+        });
+        self.fresh() || resting
+    }
+
+    /// The last answer however old, with when it was read when it is not fresh.
+    fn latest(&self) -> Option<(T, Option<DateTime<Utc>>)> {
+        self.answer.as_ref().map(|a| {
+            let old = a.at.elapsed() >= MANAGER_KEEP;
+            (a.value.clone(), old.then_some(a.read_at))
+        })
+    }
+}
+
+/// What each manager said, by integration id.
+type Ledger<T> = Mutex<HashMap<String, Fact<T>>>;
+
+/// What the managers said of how they name files and of the custom formats they write into
+/// names, kept for the naming routes, and the turns of the previews.
+pub(crate) struct NamingBook {
+    namings: Ledger<Option<ArrNaming>>,
+    formats: Ledger<Option<Vec<String>>>,
+    previews: tokio::sync::Semaphore,
+}
+
+impl Default for NamingBook {
+    fn default() -> Self {
+        NamingBook {
+            namings: Ledger::default(),
+            formats: Ledger::default(),
+            previews: tokio::sync::Semaphore::new(PREVIEWS),
+        }
+    }
+}
+
+fn namings_of(book: &NamingBook) -> &Ledger<Option<ArrNaming>> {
+    &book.namings
+}
+
+fn formats_of(book: &NamingBook) -> &Ledger<Option<Vec<String>>> {
+    &book.formats
+}
+
+fn lock<T>(ledger: &Ledger<T>) -> MutexGuard<'_, HashMap<String, Fact<T>>> {
+    ledger.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One manager's answer to one question, as a caller gets it: None when it never answered;
+/// `read_at` when the answer is not fresh.
+struct Said<T> {
+    id: String,
+    movie: bool,
+    answer: Option<T>,
+    read_at: Option<DateTime<Utc>>,
+}
+
+/// One question put to some managers: the asks to wait for, until `deadline`.
+struct Asked<T> {
+    ledger: fn(&NamingBook) -> &Ledger<T>,
+    deadline: tokio::time::Instant,
+    managers: Vec<(String, bool)>,
+    waits: Vec<(String, Asking)>,
+}
+
+/// Put one question to each manager of `arrs`, or join the ask in flight, unless what is kept
+/// serves; `fresh` (Retry, a save) wants a newer answer all the same. A new ask starts at most once
+/// in `ASK_EVERY` per manager. Returns at once, the asks running on their own: [`Asked::answers`]
+/// waits for them.
+fn ask<'a, T, F, Fut>(
+    state: &AppState,
+    arrs: impl IntoIterator<Item = &'a Arc<dyn LibraryEngine>>,
+    ledger: fn(&NamingBook) -> &Ledger<T>,
+    fresh: bool,
+    call: F,
+) -> Asked<T>
+where
+    T: Clone + Send + 'static,
+    F: Fn(Arc<dyn LibraryEngine>) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>> + Send + 'static,
+{
+    let mut managers = Vec::new();
+    let mut waits = Vec::new();
+    let mut kept = lock(ledger(&state.pages.naming));
+    for arr in arrs {
         let engine = arr.engine();
-        let movie = matches!(engine.kind, TitleKind::Movie);
-        let naming = tokio::time::timeout(MANAGER_WAIT, arr.naming()).await;
-        (engine.id.clone(), movie, naming)
-    });
+        let id = engine.id.clone();
+        let fact = kept.entry(id.clone()).or_default();
+        if fresh || !fact.serves() {
+            let asking = match fact.asking.clone() {
+                Some(asking) => Some(asking),
+                // Asked a moment ago: its answer, or its failure, is what there is.
+                None if fact.asked.is_some_and(|at| at.elapsed() < ASK_EVERY) => None,
+                None => {
+                    let asking = keep_answer(state.clone(), ledger, id.clone(), call(arr.clone()))
+                        .boxed()
+                        .shared();
+                    tokio::spawn(asking.clone());
+                    fact.asking = Some(asking.clone());
+                    fact.asked = Some(Instant::now());
+                    Some(asking)
+                }
+            };
+            if let Some(asking) = asking {
+                waits.push((id.clone(), asking));
+            }
+        }
+        managers.push((id, matches!(engine.kind, TitleKind::Movie)));
+    }
+    Asked {
+        ledger,
+        deadline: tokio::time::Instant::now() + MANAGER_WAIT,
+        managers,
+        waits,
+    }
+}
+
+/// One ask, to its end: its answer or its failure is kept, however late it comes.
+async fn keep_answer<T: Send + 'static>(
+    state: AppState,
+    ledger: fn(&NamingBook) -> &Ledger<T>,
+    id: String,
+    call: impl Future<Output = Result<T, EngineError>>,
+) {
+    let answer = call.await;
+    let mut kept = lock(ledger(&state.pages.naming));
+    let fact = kept.entry(id).or_default();
+    match answer {
+        Ok(value) => {
+            fact.answer = Some(Answer {
+                value,
+                at: Instant::now(),
+                read_at: Utc::now(),
+            });
+        }
+        Err(_) => fact.failed = Some(Instant::now()),
+    }
+    fact.asking = None;
+}
+
+impl<T: Clone> Asked<T> {
+    /// Each manager's answer once its ask is done or the deadline passed: the last answer
+    /// however old, with when it was read when it is not fresh. A manager that did not answer in
+    /// time is marked as failed; its ask runs on and its answer is kept when it comes.
+    async fn answers(self, state: &AppState) -> Vec<Said<T>> {
+        let Asked {
+            ledger,
+            deadline,
+            managers,
+            waits,
+        } = self;
+        let late: Vec<String> =
+            futures::future::join_all(waits.into_iter().map(|(id, asking)| async move {
+                tokio::time::timeout_at(deadline, asking)
+                    .await
+                    .is_err()
+                    .then_some(id)
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut kept = lock(ledger(&state.pages.naming));
+        let now = Instant::now();
+        for id in late {
+            kept.entry(id).or_default().failed = Some(now);
+        }
+        managers
+            .into_iter()
+            .map(|(id, movie)| {
+                let (answer, read_at) = kept
+                    .get(&id)
+                    .and_then(Fact::latest)
+                    .map_or((None, None), |(v, read_at)| (Some(v), read_at));
+                Said {
+                    id,
+                    movie,
+                    answer,
+                    read_at,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A manager that never said what a caller needs.
+#[derive(Debug, Clone)]
+struct Unread {
+    id: String,
+    movie: bool,
+}
+
+impl Unread {
+    fn json(&self, state: &AppState) -> Value {
+        json!({"id": self.id, "name": super::panels::integration_name(&state.config, &self.id)})
+    }
+}
+
+/// How the configured managers name files, as they said it, and those that never said.
+struct Managers {
+    answered: Vec<FromManager>,
+    unread: Vec<Unread>,
+}
+
+/// How each configured manager names files, translated into Singularr's tokens: kept a minute,
+/// asked again when older (`fresh`: asked now, at most once in `ASK_EVERY`). A manager that does
+/// not answer in time is named by its last answer, however old, with when it was read.
+async fn namings(state: &AppState, fresh: bool) -> Managers {
+    let said = ask(
+        state,
+        &state.engines.arrs,
+        namings_of,
+        fresh,
+        |arr| async move { arr.naming().await },
+    )
+    .answers(state)
+    .await;
     let mut out: Vec<FromManager> = Vec::new();
-    for (id, movie, naming) in futures::future::join_all(asks).await {
-        let Ok(Ok(Some(n))) = naming else {
-            continue;
+    let mut unread: Vec<Unread> = Vec::new();
+    for Said {
+        id,
+        movie,
+        answer,
+        read_at,
+    } in said
+    {
+        let n = match answer {
+            Some(Some(n)) => n,
+            // An engine that has nothing to say about names.
+            Some(None) => continue,
+            None => {
+                unread.push(Unread { id, movie });
+                continue;
+            }
         };
         let formats = if movie {
             vec![
@@ -134,10 +428,64 @@ async fn from_managers(state: &AppState) -> Vec<FromManager> {
             },
             templates,
             dropped,
-            named: n.named_formats.into_iter().collect(),
+            read_at,
         });
     }
-    out
+    Managers {
+        answered: out,
+        unread,
+    }
+}
+
+/// Ask the managers of movies (or of shows) for the custom formats they write into names.
+fn ask_formats(state: &AppState, movie: bool, fresh: bool) -> Asked<Option<Vec<String>>> {
+    let arrs = state
+        .engines
+        .arrs
+        .iter()
+        .filter(|arr| matches!(arr.engine().kind, TitleKind::Movie) == movie);
+    ask(state, arrs, formats_of, fresh, |arr| async move {
+        arr.named_formats().await
+    })
+}
+
+/// A wall-clock time as the API writes it.
+fn rfc3339(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The custom formats the managers asked write into names, and `{read, unread: [{id, name}], old:
+/// [{id, name, readAt}]}`: those that never said, and those whose formats are an older answer.
+fn formats_said(
+    state: &AppState,
+    said: Vec<Said<Option<Vec<String>>>>,
+) -> (BTreeSet<String>, Value) {
+    let mut named = BTreeSet::new();
+    let mut unread: Vec<Value> = Vec::new();
+    let mut old: Vec<Value> = Vec::new();
+    for Said {
+        id,
+        movie,
+        answer,
+        read_at,
+    } in said
+    {
+        let mut manager = Unread { id, movie }.json(state);
+        match answer {
+            Some(list) => {
+                named.extend(list.unwrap_or_default());
+                if let Some(at) = read_at {
+                    manager["readAt"] = json!(rfc3339(at));
+                    old.push(manager);
+                }
+            }
+            None => unread.push(manager),
+        }
+    }
+    (
+        named,
+        json!({"read": unread.is_empty(), "unread": unread, "old": old}),
+    )
 }
 
 /// The conventions the managers name files by: for each kind, the first manager's.
@@ -165,7 +513,12 @@ fn presets_json(managers: &[FromManager]) -> Vec<Value> {
                 .iter()
                 .map(|(k, t)| (k.key().to_string(), json!(t)))
                 .collect();
-            json!({"id": m.id, "label": m.label, "templates": templates, "dropped": m.dropped})
+            let mut preset =
+                json!({"id": m.id, "label": m.label, "templates": templates, "dropped": m.dropped});
+            if let Some(at) = m.read_at {
+                preset["readAt"] = json!(rfc3339(at));
+            }
+            preset
         })
         .collect();
     out.extend(
@@ -188,14 +541,14 @@ fn presets_json(managers: &[FromManager]) -> Vec<Value> {
 /// The naming conventions in force, the tokens a template can hold and the presets. A kind the
 /// saved model names not is named as its manager names it, else by the detailed preset.
 #[utoipa::path(get, path = "/api/v1/naming", tag = "policy",
-    responses((status = 200, description = "`{editable, version, conventions: [{kind, label, template, preset, rev}], tokens: [{token, label, kinds}], presets: [{id, label, templates, dropped}]}`", body = Object),
+    responses((status = 200, description = "`{editable, version, conventions: [{kind, label, template, preset, rev}], tokens: [{token, label, kinds}], presets: [{id, label, templates, dropped, readAt}]}`. A manager's preset has `readAt` when its naming is an answer older than a minute: the manager did not answer now", body = Object),
         (status = 401, body = ProblemDoc)))]
 async fn naming_get(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
     let latest = saved::latest(&state.pool).await.map_err(save_failed)?;
-    let managers = from_managers(&state).await;
+    let managers = namings(&state, false).await;
     let conventions = convention::in_force_with(
         latest.as_ref().map_or(&[][..], |s| &s.model.naming[..]),
-        &managers_first(&managers),
+        &managers_first(&managers.answered),
     );
     let tokens: Vec<Value> = TOKENS
         .iter()
@@ -212,17 +565,17 @@ async fn naming_get(State(state): State<AppState>) -> Result<Json<Value>, AppErr
         "version": latest.as_ref().map(|s| s.version),
         "conventions": conventions.iter().map(convention_json).collect::<Vec<_>>(),
         "tokens": tokens,
-        "presets": presets_json(&managers),
+        "presets": presets_json(&managers.answered),
     })))
 }
 
 /// The presets: the managers' own ("From Radarr", "From Sonarr", for their kinds of name, with
 /// the tokens left out), then Singularr's, each a template for every kind of name.
 #[utoipa::path(get, path = "/api/v1/naming/presets", tag = "policy",
-    responses((status = 200, description = "`{presets: [{id, label, templates: {movieFolder, movieFile, seriesFolder, seasonFolder, episodeFile}, dropped}]}`", body = Object),
+    responses((status = 200, description = "`{presets: [{id, label, templates: {movieFolder, movieFile, seriesFolder, seasonFolder, episodeFile}, dropped, readAt}]}`; `readAt` as in `GET /api/v1/naming`", body = Object),
         (status = 401, body = ProblemDoc)))]
 async fn naming_presets(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "presets": presets_json(&from_managers(&state).await) }))
+    Json(json!({ "presets": presets_json(&namings(&state, false).await.answered) }))
 }
 
 /// `PUT /api/v1/naming/{kind}`.
@@ -234,23 +587,78 @@ pub struct NamingPut {
     pub preset: Option<String>,
 }
 
+/// A save that needs what a manager did not say: 503, naming the managers.
+fn unanswered(state: &AppState, managers: &[&Unread]) -> Response {
+    let names: Vec<String> = managers
+        .iter()
+        .map(|u| super::panels::integration_name(&state.config, &u.id))
+        .collect();
+    let body = json!({
+        "type": "about:blank",
+        "title": "Manager unavailable",
+        "status": 503,
+        "detail": format!(
+            "No answer from {} on how it names files; the kinds not saved yet are named from it. Try again.",
+            names.join(", ")
+        ),
+        "code": "singularr.manager_unanswered",
+        "managers": managers.iter().map(|u| u.json(state)).collect::<Vec<_>>(),
+    });
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        Json(body),
+    )
+        .into_response()
+}
+
 /// Save the template of one kind of name. A new version of the saved model; the policy in force
-/// does not change.
+/// does not change. The managers are asked afresh (at most once in `ASK_EVERY`): the kinds the
+/// saved model names not yet are saved as they name them. A manager that does not answer in time
+/// is taken at its last answer, however old (the page says its age); a save that needs one that
+/// has never answered is refused (503).
 #[utoipa::path(put, path = "/api/v1/naming/{kind}", tag = "policy", request_body = NamingPut,
     params(("kind" = String, Path, description = "movieFolder, movieFile, seriesFolder, seasonFolder or episodeFile")),
     responses((status = 200, description = "The convention as saved, with `version`", body = Object), (status = 400, body = ProblemDoc),
-        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 503, description = "`singularr.manager_unanswered`: a manager whose naming the save needs has never answered; `managers: [{id, name}]`", body = ProblemDoc)))]
 async fn naming_put(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(kind): ApiPath<String>,
     ApiJson(body): ApiJson<NamingPut>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Response, AppError> {
     let kind = kind_of(&kind)?;
     let template = body.template.trim().to_string();
     convention::check(&template).map_err(AppError::BadRequest)?;
-    let managers = from_managers(&state).await;
-    let first = managers_first(&managers);
+    let managers = namings(&state, true).await;
+    if !managers.unread.is_empty() {
+        // A manager is needed for the kinds of its side the saved model names not (they are
+        // saved as it names them), and for a preset of its own on its side.
+        let latest = saved::latest(&state.pool).await.map_err(save_failed)?;
+        let held: Vec<NameKind> = latest
+            .as_ref()
+            .map(|s| s.model.naming.iter().map(|c| c.kind).collect())
+            .unwrap_or_default();
+        let own_preset = body
+            .preset
+            .as_deref()
+            .is_some_and(|p| convention::preset(p).is_none());
+        let needed: Vec<&Unread> = managers
+            .unread
+            .iter()
+            .filter(|u| {
+                NameKind::ALL
+                    .iter()
+                    .any(|k| k.is_movie() == u.movie && !held.contains(k))
+                    || (own_preset && kind.is_movie() == u.movie)
+            })
+            .collect();
+        if !needed.is_empty() {
+            return Ok(unanswered(&state, &needed));
+        }
+    }
+    let first = managers_first(&managers.answered);
     let preset = body.preset.filter(|p| {
         convention::preset(p).is_some_and(|x| x.template(kind) == template)
             || first
@@ -292,7 +700,7 @@ async fn naming_put(
         .ok_or_else(|| AppError::Internal("the convention was not saved".to_string()))?;
     let mut v = convention_json(&c);
     v["version"] = json!(saved.version);
-    Ok(Json(v))
+    Ok(Json(v).into_response())
 }
 
 /// `POST /api/v1/naming/preview`.
@@ -302,13 +710,26 @@ pub struct NamingPreview {
     /// movieFolder, movieFile, seriesFolder, seasonFolder or episodeFile.
     pub kind: String,
     pub template: String,
-    /// Titles to show: `movie-603`, `show-1396`. Left out: the first ones of the library.
+    /// Titles to show: `movie-603`, `show-1396`, `title-7`. Left out: the first ones of the
+    /// library.
     #[serde(default)]
     pub titles: Vec<String>,
     /// How many names to show (default 8, at most 50).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Check the whole library a part at a time: the names after this cursor, in their order (0
+    /// for the first part, then the last part's `mismatches.next`). Left out: a sample.
+    #[serde(default)]
+    pub after: Option<i64>,
+    /// Ask the managers for their custom formats now, not from what is kept (Retry).
+    #[serde(default)]
+    pub fresh: bool,
 }
+
+/// How many of the library's names one preview checks against the template. A library with more
+/// is checked on a sample spread over it, or a part at a time with `after`.
+pub const PASS: i64 = 2_000;
+const PART: usize = PASS as usize;
 
 /// One name the template writes for the library: what it is now and what it would be.
 struct Named {
@@ -330,6 +751,36 @@ fn title_id(f: &HeldFile) -> String {
         Some(tmdb) => format!("{}-{tmdb}", f.kind),
         None => format!("title-{}", f.title_id),
     }
+}
+
+/// What one name of a kind stands for in the library.
+fn scope_of(kind: NameKind) -> NameScope {
+    match kind {
+        NameKind::MovieFile | NameKind::EpisodeFile => NameScope::File,
+        NameKind::MovieFolder | NameKind::SeriesFolder => NameScope::Title,
+        NameKind::SeasonFolder => NameScope::Season,
+    }
+}
+
+/// The titles a preview names, as `{kind}-{tmdb}` and `title-{id}` say them: TMDB ids of titles
+/// of `kind` (`movie` or `show`), and ids.
+fn titles_named(titles: &[String], kind: &str) -> (Vec<i64>, Vec<i64>) {
+    let mut tmdb = Vec::new();
+    let mut ids = Vec::new();
+    for t in titles {
+        let Some((of, n)) = t.trim().rsplit_once('-') else {
+            continue;
+        };
+        let Ok(n) = n.parse::<i64>() else {
+            continue;
+        };
+        if of == kind {
+            tmdb.push(n);
+        } else if of == "title" {
+            ids.push(n);
+        }
+    }
+    (tmdb, ids)
 }
 
 /// What is known of a file, as its manager names it: the title's facts, the release's, and
@@ -369,6 +820,23 @@ fn facts_of(f: &HeldFile, named: &BTreeSet<String>) -> Facts {
     })
 }
 
+/// The name a template gives what is known of one file. A movie file's edition is written the
+/// way the media server reads it when the template leaves it out.
+fn render_name(kind: NameKind, template: &str, facts: &Facts) -> String {
+    let mut result = convention::render(template, facts);
+    if kind == NameKind::MovieFile
+        && let Some(label) = facts.edition.as_deref()
+    {
+        let naming = singularr_core::naming::LibraryNaming::Plex;
+        if !naming.file_has_edition(&result, label) {
+            let mut plain = facts.clone();
+            plain.edition = None;
+            result = naming.mark_movie_stem(&convention::render(template, &plain), label);
+        }
+    }
+    result
+}
+
 /// The names of one kind the library has, each with the name the template gives it. A folder
 /// is named once for its title (a season folder once for its season).
 fn names(
@@ -399,18 +867,7 @@ fn names(
                 segments[segments.len() - 2].to_string()
             }
         };
-        let facts = facts_of(f, named);
-        let mut result = convention::render(template, &facts);
-        if kind == NameKind::MovieFile
-            && let Some(label) = facts.edition.as_deref()
-        {
-            let naming = singularr_core::naming::LibraryNaming::Plex;
-            if !naming.file_has_edition(&result, label) {
-                let mut plain = facts.clone();
-                plain.edition = None;
-                result = naming.mark_movie_stem(&convention::render(template, &plain), label);
-            }
-        }
+        let result = render_name(kind, template, &facts_of(f, named));
         out.push(Named {
             title: f.title.clone(),
             title_id: title_id(f),
@@ -431,56 +888,143 @@ fn named_json(n: &Named) -> Value {
     })
 }
 
+/// A preview refused because as many previews as may run at once are running: 429.
+fn busy() -> Response {
+    let mut p = Problem::new(StatusCode::TOO_MANY_REQUESTS, "singularr.busy", "Busy");
+    p.detail = Some("Other naming previews are running. Try again shortly.".to_string());
+    let mut res = p.into_response();
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    res
+}
+
 /// A template's names for files of the library beside their names now, and how many of the
-/// library's names differ from it.
+/// library's names differ from it. Reads at most `PASS` of the library's names: a sample spread
+/// over a larger library, or with `after` the next part of the whole library in order. With no
+/// name of the kind, names the product's sample titles. At most `PREVIEWS` run at once.
 #[utoipa::path(post, path = "/api/v1/naming/preview", tag = "policy", request_body = NamingPreview,
-    responses((status = 200, description = "`{kind, unknown, items: [{title, titleId, current, result, matches}], mismatches: {count, total, items}}`", body = Object),
-        (status = 400, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, description = "`{kind, template, unknown, source, items: [{title, titleId, current, result, matches}], mismatches: {count, checked, total, next, items}, formats}`. `source` is `library`, or `samples` when the library holds no name of the kind: the items are then the product's sample titles, with `current`, `titleId` and `matches` null. `count` of the `checked` names differ; `total` is the library's names of the kind (null for a part, with `after`); `next` is the `after` of the next part (null at the end, and for the sample). `formats`, when the template names custom formats: `{read, unread: [{id, name}], old: [{id, name, readAt}]}`: the managers that never said which formats they name, and those whose formats are an answer older than a minute (they did not answer now)", body = Object),
+        (status = 400, description = "a template over `TEMPLATE_MAX` characters", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 429, description = "`singularr.busy`: as many previews as may run at once are running", body = ProblemDoc),
+        (status = 503, description = "`singularr.database`: the library could not be read", body = ProblemDoc)))]
 async fn naming_preview(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<NamingPreview>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Response, AppError> {
     let kind = kind_of(&req.kind)?;
     let template = req.template.trim().to_string();
-    let files = catalog_store::held_files_of_kind(
-        &state.pool,
-        if kind.is_movie() { "movie" } else { "show" },
-        50_000,
-    )
-    .await?;
-    // The custom formats a manager writes into names, asked of it only when the template
-    // names custom formats.
-    let named: BTreeSet<String> = if template.contains("Custom Formats") {
-        from_managers(&state)
-            .await
-            .into_iter()
-            .filter(|m| m.movies() == kind.is_movie())
-            .flat_map(|m| m.named)
-            .collect()
-    } else {
-        BTreeSet::new()
+    if template.chars().count() > convention::TEMPLATE_MAX {
+        return Err(AppError::bad_request(format!(
+            "A template is at most {} characters.",
+            convention::TEMPLATE_MAX
+        )));
+    }
+    let Ok(Ok(_turn)) =
+        tokio::time::timeout(PREVIEW_TURN, state.pages.naming.previews.acquire()).await
+    else {
+        return Ok(busy());
     };
-    let all = names(kind, &template, &files, &named);
     let limit = req.limit.unwrap_or(8).clamp(1, 50);
-    let wanted: Vec<&str> = req.titles.iter().map(|t| t.trim()).collect();
-    let items: Vec<Value> = all
-        .iter()
-        .filter(|n| wanted.is_empty() || wanted.contains(&n.title_id.as_str()))
-        .take(limit)
-        .map(named_json)
-        .collect();
+    let movie = kind.is_movie();
+    let of = if movie { "movie" } else { "show" };
+    let scope = scope_of(kind);
+    let unknown = convention::unknown_tokens(&template);
+    // The managers are asked for the custom formats they write into names (when the template
+    // names them) while the library is read; a library with nothing to name does not wait.
+    let asked = template
+        .contains("Custom Formats")
+        .then(|| ask_formats(&state, movie, req.fresh));
+    let after = req.after.map(|a| a.max(0));
+    let total = match after {
+        Some(_) => None,
+        None => Some(catalog_store::names_of_kind(&state.pool, of, scope).await?),
+    };
+
+    if total == Some(0) && req.titles.is_empty() {
+        let items: Vec<Value> = convention::samples(kind)
+            .iter()
+            .take(limit)
+            .map(|s| {
+                json!({
+                    "title": s.title,
+                    "titleId": null,
+                    "current": null,
+                    "result": render_name(kind, &template, &s.facts),
+                    "matches": null,
+                })
+            })
+            .collect();
+        return Ok(Json(json!({
+            "kind": kind.key(),
+            "template": template,
+            "unknown": unknown,
+            "source": "samples",
+            "items": items,
+            "mismatches": {"count": 0, "checked": 0, "total": 0, "next": null, "items": []},
+            "formats": null,
+        }))
+        .into_response());
+    }
+
+    // A part of the walk reads one name more than it checks: whether another part follows.
+    let pick = NamePick {
+        spread: total.is_some_and(|t| t > PASS),
+        after,
+        limit: if after.is_some() { PASS + 1 } else { PASS },
+        ..NamePick::default()
+    };
+    let mut pass = catalog_store::named_files(&state.pool, of, scope, &pick).await?;
+    let next = match after {
+        Some(_) => {
+            pass.sort_by_key(|f| f.copy_id);
+            let more = pass.len() > PART;
+            pass.truncate(PART);
+            more.then(|| pass.last().map(|f| f.copy_id)).flatten()
+        }
+        None => None,
+    };
+    let (named, formats) = match asked {
+        Some(asked) => formats_said(&state, asked.answers(&state).await),
+        None => (BTreeSet::new(), Value::Null),
+    };
+    let all = names(kind, &template, &pass, &named);
+    let items: Vec<Value> = if req.titles.is_empty() {
+        all.iter().take(limit).map(named_json).collect()
+    } else {
+        let (tmdb_ids, title_ids) = titles_named(&req.titles, of);
+        if tmdb_ids.is_empty() && title_ids.is_empty() {
+            Vec::new()
+        } else {
+            let pick = NamePick {
+                tmdb_ids,
+                title_ids,
+                limit: i64::try_from(limit).unwrap_or(50),
+                ..NamePick::default()
+            };
+            let files = catalog_store::named_files(&state.pool, of, scope, &pick).await?;
+            names(kind, &template, &files, &named)
+                .iter()
+                .map(named_json)
+                .collect()
+        }
+    };
     let differ: Vec<&Named> = all.iter().filter(|n| n.current != n.result).collect();
     Ok(Json(json!({
         "kind": kind.key(),
         "template": template,
-        "unknown": convention::unknown_tokens(&template),
+        "unknown": unknown,
+        "source": "library",
         "items": items,
         "mismatches": {
             "count": differ.len(),
-            "total": all.len(),
+            "checked": all.len(),
+            "total": total,
+            "next": next,
             "items": differ.iter().take(50).map(|n| named_json(n)).collect::<Vec<_>>(),
         },
-    })))
+        "formats": formats,
+    }))
+    .into_response())
 }
 
 /// The routes, relative to `/api/v1`.
@@ -784,6 +1328,53 @@ mod tests {
             let wrong = differences(kind, naming[key].as_str().unwrap(), &files, &named);
             assert!(wrong.is_empty(), "{kind:?}: {wrong:#?}");
         }
+    }
+
+    #[test]
+    fn a_manager_s_last_answer_is_used_however_old_with_when_it_was_read() {
+        let Some(old) = Instant::now().checked_sub(MANAGER_KEEP * 10) else {
+            return;
+        };
+        let read_at = Utc::now() - chrono::Duration::minutes(10);
+        let mut fact: Fact<u32> = Fact::default();
+        assert_eq!(fact.latest(), None, "never answered");
+        fact.answer = Some(Answer {
+            value: 7,
+            at: old,
+            read_at,
+        });
+        assert!(!fact.serves(), "older than the keep: it is asked again");
+        assert_eq!(fact.latest(), Some((7, Some(read_at))));
+        // It did not answer again: the last answer is still the one used, with its age.
+        fact.failed = Some(Instant::now());
+        assert!(fact.serves(), "resting after a failure");
+        assert_eq!(fact.latest(), Some((7, Some(read_at))));
+        fact.answer = Some(Answer {
+            value: 8,
+            at: Instant::now(),
+            read_at: Utc::now(),
+        });
+        assert!(fact.serves());
+        assert_eq!(fact.latest(), Some((8, None)), "a fresh answer says no age");
+    }
+
+    #[test]
+    fn a_manager_s_preset_says_when_an_old_naming_was_read() {
+        let read_at = DateTime::parse_from_rfc3339("2026-12-07T09:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let manager = |read_at| FromManager {
+            id: "from-radarr".to_string(),
+            label: "From Radarr".to_string(),
+            templates: vec![(NameKind::MovieFolder, "{Title} ({Year})".to_string())],
+            dropped: Vec::new(),
+            read_at,
+        };
+        let presets = presets_json(&[manager(Some(read_at))]);
+        assert_eq!(presets[0]["id"], "from-radarr");
+        assert_eq!(presets[0]["readAt"], "2026-12-07T09:30:00Z");
+        let presets = presets_json(&[manager(None)]);
+        assert!(presets[0].get("readAt").is_none(), "{}", presets[0]);
     }
 
     #[test]

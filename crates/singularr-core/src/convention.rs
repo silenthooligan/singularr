@@ -811,10 +811,16 @@ pub fn stem(name: &str) -> &str {
     }
 }
 
+/// The longest template, in characters: a file or folder name, with room for every token.
+pub const TEMPLATE_MAX: usize = 1024;
+
 /// Why a template cannot be saved.
 pub fn check(template: &str) -> Result<(), String> {
     if template.trim().is_empty() {
         return Err("A template cannot be empty.".to_string());
+    }
+    if template.chars().count() > TEMPLATE_MAX {
+        return Err(format!("A template is at most {TEMPLATE_MAX} characters."));
     }
     if template.contains(['/', '\\']) {
         return Err("A template names one folder or file: no `/` or `\\`.".to_string());
@@ -831,6 +837,147 @@ pub fn check(template: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A title the product ships, to show what a template writes while the library holds no name of
+/// a kind: its title and what a manager would report of its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sample {
+    pub title: String,
+    pub facts: Facts,
+}
+
+/// One sample file: its title's facts and the release it came from.
+struct SampleFile {
+    title: &'static str,
+    year: i64,
+    tmdb: i64,
+    imdb: &'static str,
+    tvdb: Option<i64>,
+    edition: Option<&'static str>,
+    /// Season and episode, with the episode's title.
+    episode: Option<(i64, i64, &'static str)>,
+    release: &'static str,
+    /// The custom formats a manager would write into its name.
+    formats: &'static [&'static str],
+}
+
+impl SampleFile {
+    fn facts(&self) -> Facts {
+        Facts {
+            title: Some(self.title.to_string()),
+            year: Some(self.year),
+            tmdb_id: Some(self.tmdb),
+            imdb_id: Some(self.imdb.to_string()),
+            tvdb_id: self.tvdb,
+            edition: self.edition.map(str::to_string),
+            season: self.episode.map(|(s, _, _)| s),
+            episode: self.episode.map(|(_, e, _)| e),
+            episode_title: self.episode.map(|(_, _, t)| t.to_string()),
+            custom_formats: (!self.formats.is_empty()).then(|| self.formats.join(" ")),
+            ..Facts::of_release(&crate::release::parse(self.release))
+        }
+    }
+}
+
+const SAMPLE_MOVIES: &[SampleFile] = &[
+    SampleFile {
+        title: "The Movie Title",
+        year: 2010,
+        tmdb: 100001,
+        imdb: "tt1000001",
+        tvdb: None,
+        edition: None,
+        episode: None,
+        release: "The.Movie.Title.2010.1080p.BluRay.DTS-HD.MA.5.1.x264-GROUP",
+        formats: &[],
+    },
+    SampleFile {
+        title: "The Movie Title: Part Two",
+        year: 2014,
+        tmdb: 100002,
+        imdb: "tt1000002",
+        tvdb: None,
+        edition: Some("Director's Cut"),
+        episode: None,
+        release: "The.Movie.Title.Part.Two.2014.Directors.Cut.2160p.UHD.BluRay.TrueHD.Atmos.7.1.DV.HDR10.x265-GROUP",
+        formats: &["IMAX"],
+    },
+    SampleFile {
+        title: "Another Movie",
+        year: 1999,
+        tmdb: 100003,
+        imdb: "tt1000003",
+        tvdb: None,
+        edition: None,
+        episode: None,
+        release: "Another.Movie.1999.720p.WEB-DL.DDP5.1.H.264-GROUP",
+        formats: &[],
+    },
+];
+
+const SAMPLE_EPISODES: &[SampleFile] = &[
+    SampleFile {
+        title: "The Series Title",
+        year: 2010,
+        tmdb: 200001,
+        imdb: "tt2000001",
+        tvdb: Some(300001),
+        edition: None,
+        episode: Some((1, 1, "Episode Title")),
+        release: "The.Series.Title.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP",
+        formats: &[],
+    },
+    SampleFile {
+        title: "The Series Title",
+        year: 2010,
+        tmdb: 200001,
+        imdb: "tt2000001",
+        tvdb: Some(300001),
+        edition: None,
+        episode: Some((1, 2, "Another Episode")),
+        release: "The.Series.Title.S01E02.1080p.WEB-DL.DDP5.1.H.264-GROUP",
+        formats: &[],
+    },
+    SampleFile {
+        title: "Another Series",
+        year: 2021,
+        tmdb: 200002,
+        imdb: "tt2000002",
+        tvdb: Some(300002),
+        edition: None,
+        episode: Some((2, 5, "A Long Night")),
+        release: "Another.Series.S02E05.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-GROUP",
+        formats: &[],
+    },
+];
+
+/// The sample titles for one kind of name: a file each for file names, a title each for its
+/// folder, a season each for a season folder.
+pub fn samples(kind: NameKind) -> Vec<Sample> {
+    let files = if kind.is_movie() {
+        SAMPLE_MOVIES
+    } else {
+        SAMPLE_EPISODES
+    };
+    let mut seen: Vec<(&str, Option<i64>)> = Vec::new();
+    files
+        .iter()
+        .filter(|f| {
+            let key = match kind {
+                NameKind::MovieFolder | NameKind::SeriesFolder => (f.title, None),
+                NameKind::SeasonFolder => (f.title, f.episode.map(|(s, _, _)| s)),
+                NameKind::MovieFile | NameKind::EpisodeFile => return true,
+            };
+            let new = !seen.contains(&key);
+            seen.push(key);
+            new
+        })
+        .map(|f| Sample {
+            title: f.title.to_string(),
+            facts: f.facts(),
+        })
+        .collect()
 }
 
 /// A manager's naming format in Singularr's tokens, and the manager's tokens that have none here
@@ -998,6 +1145,8 @@ mod tests {
         assert!(check("{Titel}").unwrap_err().contains("{Titel}"));
         assert!(check("{Title}/{Year}").is_err());
         assert!(check("  ").is_err());
+        assert!(check(&"{Title}".repeat(146)).is_ok(), "1,022 characters");
+        assert!(check(&"x".repeat(TEMPLATE_MAX + 1)).is_err());
         for p in PRESETS {
             for kind in NameKind::ALL {
                 check(p.template(kind)).unwrap_or_else(|e| panic!("{} {kind:?}: {e}", p.id));
@@ -1111,6 +1260,42 @@ mod tests {
         );
         check(&radarr.template).unwrap();
         check(&sonarr.template).unwrap();
+    }
+
+    #[test]
+    fn every_kind_of_name_has_sample_titles_that_every_preset_names() {
+        for kind in NameKind::ALL {
+            let all = samples(kind);
+            assert!(!all.is_empty(), "{kind:?}");
+            for sample in &all {
+                for p in PRESETS {
+                    let name = render(p.template(kind), &sample.facts);
+                    assert!(!name.is_empty(), "{} {kind:?} {}", p.id, sample.title);
+                }
+            }
+        }
+        // A folder is named once for its title, a season folder once for its season.
+        assert_eq!(samples(NameKind::MovieFile).len(), 3);
+        assert_eq!(samples(NameKind::MovieFolder).len(), 3);
+        assert_eq!(samples(NameKind::EpisodeFile).len(), 3);
+        assert_eq!(samples(NameKind::SeriesFolder).len(), 2);
+        assert_eq!(samples(NameKind::SeasonFolder).len(), 2);
+        let episode = &samples(NameKind::EpisodeFile)[0];
+        assert!(
+            render(PRESETS[0].template(NameKind::EpisodeFile), &episode.facts)
+                .starts_with("The Series Title (2010) - S01E01 - Episode Title ["),
+            "{episode:?}"
+        );
+        let cut = &samples(NameKind::MovieFile)[1];
+        assert_eq!(
+            render("{Title} ({Year}) {edition-{Edition}}", &cut.facts),
+            "The Movie Title - Part Two (2014) {edition-Director's Cut}"
+        );
+        assert_eq!(
+            render("{[Custom Formats]}", &cut.facts),
+            "[IMAX]",
+            "a sample names its formats itself"
+        );
     }
 
     #[test]

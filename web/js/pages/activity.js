@@ -6,10 +6,14 @@
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
 
-  const stageOf = q => (q.attention ? 'attention' : q.stage);
-  const TONE = { searching: 'info', downloading: 'info', importing: 'info', processing: 'proc', seeding: 'ok', completed: 'ok', attention: 'bad', failed: 'bad', unassigned: 'warn' };
-  /* No longer in motion: a torrent that seeds, a usenet download its client is done with. */
-  const done = q => ['seeding', 'completed', 'failed'].includes(q.stage);
+  /* A row's status: Needs attention, Waiting while its import stops where nothing is the owner's to do (it still counts
+     under Importing), else its stage. */
+  const stageOf = q => (q.attention ? 'attention' : q.import?.expected ? 'waiting' : q.stage);
+  const TONE = { searching: 'info', grabbed: 'info', downloading: 'info', importing: 'info', processing: 'proc', seeding: 'ok', completed: 'ok', attention: 'bad', failed: 'bad', unassigned: 'warn',
+    examined: 'info', decided: 'info', named: 'info', waiting: 'mute', refused: 'bad', canceled: 'mute', declined: 'mute' };
+  /* No longer in motion: a torrent that seeds, a usenet download its client is done with, a download whose import
+     was refused. */
+  const done = q => ['seeding', 'completed', 'failed', 'refused'].includes(q.stage);
   const EVENT = { grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'] };
   const epLine = x => (x.episode ? html`<span class="mq-cell-two"><b class="mq-coord">${fmt.ep(x.episode.season, x.episode.number)}</b><small>${x.episode.title || ''}</small></span>` : x.pack ? html`<span class="mq-cell-two"><b style="font-weight:550">Season ${x.pack.season}</b><small>Full season</small></span>` : '');
   const epText = x => (x.episode ? `${fmt.ep(x.episode.season, x.episode.number)} ${x.episode.title || ''}` : x.pack ? `Season ${x.pack.season}` : '');
@@ -101,11 +105,67 @@
     return r.new || r.held ? html`<h4>Custom formats</h4>${MQ.kv([['Release', side(r.new)], ['File in the library', side(r.held)]])}` : '';
   };
 
+  /* ------------------------------------------------------------------ import */
+  /* The Native import of a download: where it stands, each file to import with its match, its decision and its target
+     name, the files set aside, and the owner's Retry, Cancel import and Use current settings. */
+  const KIND = { video: 'Video', sample: 'Sample', extra: 'Extra', subtitle: 'Subtitle', archive: 'Archive', disc: 'Disc image', executable: 'Executable',
+    incomplete: 'Incomplete', other: 'Other', link: 'Link', special: 'Special file' };
+  const IMPORT_TONE = { Importing: 'info', Waiting: 'warn', Refused: 'bad', Failed: 'bad', Imported: 'ok', Declined: 'mute', Canceled: 'mute' };
+  /* An import's tone: neutral where it waits for nothing the owner can do. */
+  const importTone = imp => (imp.expected ? 'mute' : IMPORT_TONE[imp.status] || 'mute');
+  const dot = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
+  const setAside = f => ['skipped', 'not_needed'].includes(f.state);
+  /* A file's state and its own reason: refused, waiting, else as its import stands. The import's own wait is said once,
+     at the top of the drawer. */
+  const fileState = (f, imp) => {
+    if (f.state === 'refused') return ['Refused', 'bad', f.reason];
+    if (f.state === 'unmatched') return ['Waiting', 'warn', f.reason || 'Needs a match'];
+    if (f.reason) return ['Waiting', f.expected ? 'mute' : 'warn', f.reason];
+    if (imp.status === 'Waiting') return ['Waiting', importTone(imp), ''];
+    return ['Refused', 'Failed', 'Canceled', 'Declined'].includes(imp.status) ? [imp.status, IMPORT_TONE[imp.status], ''] : ['Importing', 'info', ''];
+  };
+  const episodes = f => (f.episodes?.length ? f.episodes.map(n => fmt.ep(f.season, n)).join(', ') : '');
+  const importFile = (f, imp) => {
+    const [word, tone, why] = fileState(f, imp);
+    const d = f.decision;
+    const facts = [['Size', f.size != null ? fmt.size(f.size) : '', ''], [imp.kind === 'show' ? 'Episode' : 'Edition', imp.kind === 'show' ? episodes(f) : f.edition || '', ''],
+      ['Decision', d ? d.label : '', d && d.score != null ? `Score ${fmt.num(d.score)}` : '']].filter(x => x[1]);
+    return html`<article class="mq-file ac-import-file" data-import-file="${f.ordinal}">
+      <div class="mq-file-head"><div class="mq-file-id"><b>${KIND[f.kind] || f.kind}</b>${dot(word, tone)}</div></div>
+      <div class="mq-file-name">${icon('file', 'mq-icon--sm')}<code>${f.name}</code></div>
+      ${facts.length ? html`<dl class="mq-facts-row">${facts.map(x => html`<div class="mq-fact"><dt>${x[0]}</dt><dd><b>${x[1]}</b><small>${x[2]}</small></dd></div>`)}</dl>` : ''}
+      ${f.target ? html`<div class="mq-file-name ac-import-target"><span>Target name</span><code>${f.target}</code></div>` : ''}
+      ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
+    </article>`;
+  };
+  const importSection = (q, imp) => {
+    const placed = imp.files.filter(f => !setAside(f));
+    const aside = imp.files.filter(setAside);
+    const changed = imp.actions.includes('use-current');
+    return html`<h4>Import</h4>
+      ${MQ.kv([['Status', html`${dot(imp.status, importTone(imp))}${imp.expected && imp.reason ? html`<small class="ac-import-reason">${imp.reason}</small>` : ''}`], ['Library', imp.library.name], ['Quality profile', q.profile]])}
+      ${changed ? html`<div class="ac-import-note">${MQ.callout('Library changed', '', 'info', html`<button type="button" class="mq-btn mq-btn--sm" data-import-act="use-current">Use current settings</button>`)}</div>` : ''}
+      ${placed.length ? html`<div class="mq-files ac-import-files">${placed.map(f => importFile(f, imp))}</div>` : ''}
+      ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
+        <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;
+  };
+  const IMPORT_ACT = { retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'] };
+  /* Retry leads where it can change something; at a stop that needs nothing of the owner it only asks for a look. */
+  const importButtons = imp => MQ.join(['retry', 'cancel'].filter(a => imp.actions.includes(a))
+    .map(a => html`<button type="button" class="mq-btn${a === 'retry' && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`));
+  async function importAct(q, act, d) {
+    const r = await MQ.send('POST', `/imports/${encodeURIComponent(q.import.id)}/${act}`);
+    if (!r.ok) { MQ.toast(r.data?.title || r.data?.detail || "Couldn't change the import", 'bad'); return; }
+    MQ.toast(act === 'use-current' ? 'Current settings in use' : IMPORT_ACT[act][2], 'ok');
+    d?.close(); reread();
+  }
+
   /* ------------------------------------------------------------------- queue */
   function queueColumns(kind) {
     return [
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: kind === 'show' ? '26%' : '34%',
-        render: r => MQ.titleCell(r.title, r.release, r.attention ? { note: r.attention.reason, noteTone: r.stage === 'unassigned' ? 'warn' : '' } : { mono: true }) },
+        render: r => MQ.titleCell(r.title, r.release, r.attention ? { note: r.attention.reason, noteTone: r.stage === 'unassigned' ? 'warn' : '' }
+          : r.import?.expected && r.import.reason ? { note: r.import.reason, noteTone: 'mute' } : { mono: true }) },
       kind === 'show' && { key: 'episode', label: 'Episode', width: '17%', m: 'sub', value: r => epText(r), sortValue: r => (r.episode ? r.episode.season * 1000 + r.episode.number : r.pack ? r.pack.season * 1000 : 0), render: epLine },
       kind === 'movie' && { key: 'edition', label: 'Edition', cls: 'hide-lg', value: r => r.edition || 'Theatrical', render: r => (r.edition && r.edition !== 'Theatrical' ? r.edition : html`<span class="faint">Theatrical</span>`) },
       { key: 'quality', label: 'Quality', value: r => `${r.resolution || ''} ${r.source || ''}`, sortValue: r => r.resolution || 0, render: r => MQ.quality(r) },
@@ -127,7 +187,9 @@
     const st = stageOf(q);
     const kind = q.kind === 'show' ? 'show' : 'movie';
     const t = q.title;
+    const imp = q.import;
     const d = MQ.drawer({
+      wide: !!imp,
       title: html`${t.title}${t.year ? html` <span class="muted" style="font-weight:400">${t.year}</span>` : ''}`,
       label: t.title,
       sub: MQ.join([q.kind === 'show' ? epText(q) : q.edition && q.edition !== 'Theatrical' ? q.edition : 'Movie', MQ.quality(q)], raw(' · ')),
@@ -136,6 +198,7 @@
       body: html`
         ${q.attention ? html`<div style="margin-top:14px">${MQ.callout(q.attention.reason, html`${q.attention.fix || ''} ${q.attention.since ? html`<span class="nowrap">Since ${fmt.rel(q.attention.since)}</span>` : ''}`, q.stage === 'unassigned' ? 'warn' : 'bad')}${q.attention.message ? html`<details class="mq-why"><summary>Details</summary><code>${q.attention.message}</code></details>` : ''}</div>` : ''}
         ${q.refusal ? refusalFacts(q.refusal) : ''}
+        ${imp ? importSection(q, imp) : ''}
         <h4>Progress</h4>
         <div class="mq-stack">${raw(String(MQ.progress(q.progress, TONE[st])).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}
         ${MQ.kv([['Downloaded', `${fmt.size(q.done ?? (q.size * q.progress) / 100)} of ${fmt.size(q.size)}`], ['Speed', q.speed ? fmt.speed(q.speed) : ''], ['Time left', fmt.eta(q.eta)], ['Peers', q.seeds != null ? `${q.seeds} seeds, ${q.peers ?? 0} peers` : ''], ['Added', fmt.datetime(q.added)]])}</div>
@@ -145,10 +208,12 @@
         <div style="margin-top:12px">${MQ.kv([['Quality', MQ.quality(q)], ['Video', [q.codec, q.hdr].filter(Boolean).join(', ')], ['Release group', q.group], ['Indexer', q.indexer], ['Download client', q.client], ['Manager', q.manager], ['Quality profile', q.profile]])}</div>
         ${q.trace?.length ? html`<h4>Score</h4>${MQ.trace(q.trace, q.score)}` : ''}
         ${q.timeline?.length ? html`<h4>Timeline</h4><ol class="mq-timeline">${q.timeline.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${TONE[e.stage] || (e.stage === 'requested' ? 'warn' : 'mute')}"><b>${MQ.state(e.stage).label}</b><p>${e.detail || ''}</p></div></li>`)}</ol>` : ''}`,
-      foot: html`${q.refusal ? '' : MQ.act(st === 'attention' ? 'Search again' : 'Pause', { icon: st === 'attention' ? 'refresh' : 'pause', primary: st === 'attention', needs: st === 'attention' ? 'manager' : 'downloads', kind })}${queueActs(q)}`,
+      foot: imp ? html`${importButtons(imp)}${queueActs(q)}`
+        : html`${q.refusal ? '' : MQ.act(st === 'attention' ? 'Search again' : 'Pause', { icon: st === 'attention' ? 'refresh' : 'pause', primary: st === 'attention', needs: st === 'attention' ? 'manager' : 'downloads', kind })}${queueActs(q)}`,
       onClose: MQ.table.unmark,
     });
     d.el.addEventListener('click', e => {
+      const ia = e.target.closest('[data-import-act]'); if (ia) { importAct(q, ia.dataset.importAct, d); return; }
       if (e.target.closest('[data-storage-size]')) { d.close(); return; }
       if (e.target.closest('[data-qimport]')) { importAnyway(q, d); return; }
       const rm = e.target.closest('[data-qremove]'); if (rm) removeDownload(q, rm.dataset.qremove === '1', d);
@@ -281,7 +346,7 @@
         queue: {
           part: 'queue', rows: data.queue, dflt: 'motion', api: 'GET /api/v1/activity/queue',
           /* A chip with a fifth entry is shown only while it counts something: the done usenet downloads. */
-          chips: [['motion', 'Active', q => !done(q)], ['downloading', 'Downloading', q => !q.attention && ['downloading', 'searching'].includes(q.stage)], ['importing', 'Importing', q => !q.attention && q.stage === 'importing'],
+          chips: [['motion', 'Active', q => !done(q)], ['downloading', 'Downloading', q => !q.attention && ['grabbed', 'downloading', 'searching'].includes(q.stage)], ['importing', 'Importing', q => !q.attention && q.stage === 'importing'],
             ['processing', 'Processing', q => !q.attention && q.stage === 'processing'], ['attention', 'Needs attention', q => !!q.attention, 'bad'], ['seeding', 'Seeding', q => q.stage === 'seeding'],
             ['completed', 'Completed', q => q.stage === 'completed', '', true], ['failed', 'Failed', q => q.stage === 'failed', 'bad', true]],
           columns: queueColumns, sort: { key: 'added', dir: 'desc' }, onRow: queueDrawer, search: q => `${q.title.title} ${q.release} ${epText(q)} ${q.indexer} ${q.client} ${q.group}`,

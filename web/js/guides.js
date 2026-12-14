@@ -1,4 +1,4 @@
-/* Guides (docs/guides-import.md): the guide catalog, read. Movies hold Radarr's items, shows Sonarr's. One
+/* Guides (.agent/topics/guides-import.md): the guide catalog, read. Movies hold Radarr's items, shows Sonarr's. One
    table per kind of item: custom formats, quality profiles, sizes, naming. A row opens the item. Reads
    GET /api/v1/guides, /guides/items and /guides/items/<app>/<kind>/<key>. POST /api/v1/guides/check asks for a
    check: its run is read at /guides/check/<run> until it ends. The demo reads data/guides.json: each route's

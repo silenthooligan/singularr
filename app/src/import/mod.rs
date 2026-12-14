@@ -1,0 +1,1261 @@
+//! Native import (GitHub #13, `.agent/topics/import-design.md`): a finished download a confirmed grab
+//! names, taken into the Native library the grab was for. This part reads: it records the import,
+//! examines the download, matches its files to the title, its exact episodes and its cut, decides
+//! each against what the library holds and names where each would go. It writes nothing outside
+//! the database and asks no service to change anything: every file to place waits at `named` for
+//! the placement worker and its write access (part 2).
+//!
+//! - **The record.** One import per grab act (`native_imports.grab_act_id`), written with the
+//!   grab's facts in one transaction: a second pass, a restart or a second process finds the row
+//!   and writes nothing ([`store::start`]).
+//! - **The pass.** `singularr:imports` (kind `import.pass`) every 15 s while the sync runs, and at
+//!   once after a `download_completed`. It moves each open import one step. A step reads what it
+//!   needs, then writes its result by compare and set on the import's revision, its row locked
+//!   with `FOR UPDATE SKIP LOCKED`, with its events: a step another writer passed writes nothing.
+//! - **Holds.** An archived library, one no longer Native, one without a Plex section; a
+//!   download a manager claims or moved to another category; a download outside
+//!   `SINGULARR_NATIVE_DOWNLOAD_ROOT`, or whose folder is not its own (a torrent's save folder, a
+//!   folder another download shares, one that overlaps the library): the import waits with the
+//!   reason, read again each pass. A newer revision of the library changes nothing until the
+//!   owner uses it. A download removed and added again under the grab's hash (its added time
+//!   another, or none where the grab holds one) is not the grab's: its import holds, before
+//!   anything of it is read, until the grab's instance is listed again. A torrent's folder that
+//!   holds more than its client lists holds too.
+//! - **Next look.** A wait that seldom changes (an upgrade held, a current file unknown, a title
+//!   record TMDB did not give) is read again later, not at every pass; a change of the library,
+//!   Retry and Use current settings bring the look forward. A pass lists each destination once
+//!   and stops starting steps past its time budget.
+//! - **Read only.** Downloads and libraries are opened read-only, folder by folder, following no
+//!   link (`singularr_platform::storage::tree`). The files read once are read again by their
+//!   version at each pass: a download that changed is examined again.
+
+pub mod decide;
+pub mod examine;
+pub mod matching;
+pub mod model;
+pub mod name;
+pub mod store;
+
+use self::decide::{Found, Verdict};
+use self::examine::Exam;
+use self::matching::{Matched, Title};
+use self::model::{FileRow, ImportLibrary, ImportRow, ImportView};
+use self::name::Naming;
+use crate::catalog::configuration::Mode;
+use crate::catalog::defined::{self, LibraryDefinition};
+use crate::catalog::model::TitleKind;
+use crate::core::config::Config;
+use crate::core::error::AppError;
+use crate::core::journal::{Journal, NewEvent, event};
+use crate::core::runtime::{self, Cx, Done, Failed, Handler};
+use crate::core::units;
+use crate::metadata::MetadataProvider;
+use crate::metadata::service::ProviderSet;
+use crate::policy::PolicyHandle;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use singularr_core::convention;
+use singularr_core::decision::Wanted;
+use singularr_core::edition::EditionList;
+use singularr_core::profile::Convention;
+use singularr_platform::storage::{folders, tree};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+
+/// The key of the imports' schedule in the job runtime.
+pub const JOB: &str = "singularr:imports";
+/// The kind of its job: its handler.
+pub const KIND: &str = "import.pass";
+/// How often a pass runs.
+pub const EVERY: Duration = Duration::from_secs(15);
+/// Open imports one pass moves at most: the ones looked at longest ago.
+const BATCH: i64 = 50;
+/// Who a pass's changes are by.
+pub const ACTOR: &str = "imports";
+
+pub const NO_WORKER: &str = "Needs the library placement worker";
+pub const READ_ONLY: &str = "Read-only";
+pub const ARCHIVED: &str = "Library archived";
+pub const NO_SECTION: &str = "Needs a Plex section";
+pub const NOT_MAPPED: &str = "Download folder not mapped";
+pub const INCOMPLETE: &str = "Download incomplete";
+pub const CHANGED: &str = "Download changed";
+pub const UNREADABLE: &str = "Download not readable";
+pub const REMOVED: &str = "Download removed";
+pub const NO_EPISODES: &str = "Episode list unavailable";
+pub const NO_RUNTIME: &str = "Running time unavailable";
+pub const NO_PROFILE: &str = "Quality profile unavailable";
+pub const CANCELED: &str = "Canceled";
+pub const NOT_NATIVE: &str = "Library not Native";
+pub const NO_OWN_FOLDER: &str = "Download has no folder of its own";
+pub const SHARED: &str = "Download folder shared";
+pub const OVERLAP: &str = "Download folder overlaps the library";
+pub const CATEGORY: &str = "Download category changed";
+pub const RETRIED: &str = "Retry already requested";
+pub const ADDED_AGAIN: &str = "Download added again";
+
+/// How long after a Retry another is refused.
+const RETRY_COOLDOWN: i64 = 30;
+/// How long a pass starts steps: past it, the imports left wait for the next pass.
+const BUDGET: Duration = Duration::from_secs(60);
+
+/// The wait classes that need nothing of the owner: the stop of this part, and what clears on its
+/// own or waits for a later part. Activity shows them as Waiting, not as needing attention.
+pub const EXPECTED: [&str; 6] = [
+    "no_placement_worker",
+    "read_only",
+    "incomplete",
+    "download_changed",
+    "upgrade_held",
+    "protected",
+];
+
+/// Whether a wait of this class needs nothing of the owner.
+pub fn expected(class: &str) -> bool {
+    EXPECTED.contains(&class)
+}
+
+/// When a pass looks again at an import that waits so, in seconds: later for a wait that seldom
+/// changes, with a growing pause for a title record TMDB did not give; `None`: the next pass.
+fn next_look(class: &str, waited: i64) -> Option<i64> {
+    match class {
+        "upgrade_held" | "protected" | "current_unknown" | "several_folders" => Some(15 * 60),
+        "no_running_time" | "no_episode_list" => Some(waited.clamp(60, 60 * 60)),
+        _ => None,
+    }
+}
+
+/// What an open import waits for: a stable class and the reason in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub class: &'static str,
+    pub reason: String,
+}
+
+impl Wait {
+    pub fn of(class: &'static str, reason: &str) -> Wait {
+        Wait {
+            class,
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// The class of a file's reason to wait.
+pub fn class_of(reason: &str) -> &'static str {
+    match reason {
+        decide::UPGRADE_HELD => "upgrade_held",
+        decide::PROTECTED => "protected",
+        decide::SEVERAL => "several_folders",
+        decide::UNKNOWN => "current_unknown",
+        name::OCCUPIED => "occupied",
+        name::UNAVAILABLE => "folder_unavailable",
+        r if r.starts_with(name::NO_ROOM) => "no_room",
+        _ => "waiting",
+    }
+}
+
+/// What the import pass runs with.
+#[derive(Clone)]
+pub struct ImportDeps {
+    pub pool: PgPool,
+    pub journal: Journal,
+    /// `SINGULARR_NATIVE_DOWNLOAD_ROOT`: the folder of completed downloads as the workspace sees
+    /// it.
+    pub downloads: Option<String>,
+    /// `SINGULARR_PLACEMENT_SOCKET` is set.
+    pub placement: bool,
+    pub policy: PolicyHandle,
+    pub editions: Arc<EditionList>,
+    pub metadata: Arc<ProviderSet>,
+    /// The integrations' names by id: who claims a download.
+    pub names: Arc<HashMap<String, String>>,
+    /// The held videos' probes, kept from pass to pass while each video's version stands.
+    pub probes: decide::Probes,
+}
+
+impl ImportDeps {
+    pub fn of(
+        config: &Config,
+        pool: PgPool,
+        journal: Journal,
+        policy: PolicyHandle,
+        editions: Arc<EditionList>,
+        metadata: Arc<ProviderSet>,
+    ) -> ImportDeps {
+        ImportDeps {
+            pool,
+            journal,
+            downloads: config.native_storage.downloads.clone(),
+            placement: config.placement_socket.is_some(),
+            policy,
+            editions,
+            metadata,
+            names: Arc::new(
+                config
+                    .integrations
+                    .iter()
+                    .map(|i| (i.id.clone(), i.name.clone()))
+                    .collect(),
+            ),
+            probes: decide::Probes::default(),
+        }
+    }
+}
+
+/// An event of an import, on its download: the Activity timeline reads it as the download's own.
+fn ev(kind: &str, row: &ImportRow, actor: &str, extra: Value) -> NewEvent {
+    let mut body = json!({
+        "import": row.id,
+        "name": row.release,
+        "client": row.client,
+        "title": row.title,
+        "title_id": row.title_id,
+        "kind": row.kind,
+        "tmdb_id": row.tmdb_id,
+        "season": row.season,
+        "episodes": row.episodes,
+        "library": row.library_id,
+    });
+    if let (Some(b), Value::Object(more)) = (body.as_object_mut(), extra) {
+        b.extend(more);
+    }
+    event(kind, "download", &row.download_id, actor, body)
+}
+
+/// What one pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Report {
+    pub started: usize,
+    pub moved: usize,
+}
+
+impl Report {
+    /// Its line on the Jobs page.
+    pub fn line(&self) -> String {
+        format!(
+            "{} started, {} moved",
+            units::counted(self.started as i64, "import", "imports"),
+            self.moved
+        )
+    }
+}
+
+/// One pass: an import for each completed download a confirmed grab names, then one step for each
+/// open import due a look, those looked at longest ago first, until the pass's time budget.
+pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
+    let mut tx = deps.journal.begin(&deps.pool).await?;
+    let started = store::start(tx.conn()).await?;
+    let events: Vec<NewEvent> = started
+        .iter()
+        .map(|r| {
+            ev(
+                "import_started",
+                r,
+                ACTOR,
+                json!({"revision": r.library_revision, "edition": r.edition}),
+            )
+        })
+        .collect();
+    if !events.is_empty() {
+        tx.append(events).await?;
+    }
+    tx.commit().await?;
+    let mut report = Report {
+        started: started.len(),
+        ..Report::default()
+    };
+    let begun = std::time::Instant::now();
+    let listings = decide::Listings::default();
+    for row in store::take_open(&deps.pool, BATCH).await? {
+        if begun.elapsed() > BUDGET {
+            break;
+        }
+        store::looked(&deps.pool, row.id).await?;
+        if step(deps, &row, &listings).await? {
+            report.moved += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// What one step makes of an import.
+#[derive(Debug, Clone)]
+struct Next {
+    state: String,
+    wait: Option<Wait>,
+    closed_why: Option<String>,
+    files: Vec<FileRow>,
+    content_path: Option<String>,
+    size_bytes: Option<i64>,
+    library_revision: i64,
+    /// The step in words, for the timeline: `1 video file, 2 skipped`.
+    detail: Option<String>,
+}
+
+impl Next {
+    /// The import as it is, without a wait: each step says its own.
+    fn of(row: &ImportRow, files: &[FileRow]) -> Next {
+        Next {
+            state: row.state.clone(),
+            wait: None,
+            closed_why: None,
+            files: files.to_vec(),
+            content_path: row.content_path.clone(),
+            size_bytes: row.size_bytes,
+            library_revision: row.library_revision,
+            detail: None,
+        }
+    }
+
+    fn to(mut self, state: &str) -> Next {
+        self.state = state.to_string();
+        self
+    }
+
+    fn waiting(mut self, wait: Wait) -> Next {
+        self.wait = Some(wait);
+        self
+    }
+
+    fn closed(mut self, state: &str, why: &str) -> Next {
+        self.state = state.to_string();
+        self.wait = None;
+        self.closed_why = Some(why.to_string());
+        self
+    }
+
+    fn detail(mut self, detail: String) -> Next {
+        self.detail = Some(detail);
+        self
+    }
+}
+
+/// One step of one import, written when it changed something.
+async fn step(
+    deps: &ImportDeps,
+    row: &ImportRow,
+    listings: &decide::Listings,
+) -> Result<bool, sqlx::Error> {
+    let files = store::files(&deps.pool, row.id).await?;
+    let next = plan(deps, row, &files, listings).await?;
+    commit(deps, row, &files, next, ACTOR).await
+}
+
+/// Write a step's result by compare and set on the import's revision, with its events. Nothing
+/// changed, or another writer moved the import since it was read: nothing is written, but a wait
+/// that seldom changes is looked at again later.
+async fn commit(
+    deps: &ImportDeps,
+    row: &ImportRow,
+    files: &[FileRow],
+    next: Next,
+    actor: &str,
+) -> Result<bool, sqlx::Error> {
+    let wait = next.wait.as_ref().map(|w| (w.class, w.reason.as_str()));
+    let had = row.wait_class.as_deref().zip(row.wait_reason.as_deref());
+    let files_changed = next.files != files;
+    let same_class = row.wait_class.as_deref() == wait.map(|(class, _)| class);
+    let waited = row
+        .waiting_since
+        .filter(|_| same_class)
+        .map_or(0, |since| (chrono::Utc::now() - since).num_seconds());
+    let look = wait.and_then(|(class, _)| next_look(class, waited));
+    if next.state == row.state
+        && wait == had
+        && !files_changed
+        && next.content_path == row.content_path
+        && next.size_bytes == row.size_bytes
+        && next.library_revision == row.library_revision
+        && next.closed_why == row.closed_why
+    {
+        if let Some(seconds) = look {
+            store::look_later(&deps.pool, row.id, seconds).await?;
+        }
+        return Ok(false);
+    }
+    let mut tx = deps.journal.begin(&deps.pool).await?;
+    if !store::hold(tx.conn(), row.id, row.revision).await? {
+        return Ok(false);
+    }
+    store::write(
+        tx.conn(),
+        row.id,
+        &store::Write {
+            state: &next.state,
+            wait,
+            closed_why: next.closed_why.as_deref(),
+            content_path: next.content_path.as_deref(),
+            size_bytes: next.size_bytes,
+            library_revision: next.library_revision,
+            next_look: look,
+        },
+    )
+    .await?;
+    if files_changed {
+        store::put_files(tx.conn(), row.id, &next.files).await?;
+    }
+    let mut events = Vec::new();
+    let unmatched = next.state == "unmatched" && row.state != "unmatched";
+    if next.state != row.state {
+        let kind = match next.state.as_str() {
+            "unmatched" => "import_unmatched",
+            "refused" => "import_refused",
+            "failed" => "import_failed",
+            "not_needed" | "cancelled" | "imported" => "import_closed",
+            _ => "import_moved",
+        };
+        let reason = next.closed_why.clone().or_else(|| {
+            next.wait
+                .as_ref()
+                .map(|w| w.reason.clone())
+                .filter(|_| unmatched)
+        });
+        events.push(ev(
+            kind,
+            row,
+            actor,
+            json!({"from": row.state, "to": next.state, "detail": next.detail, "reason": reason}),
+        ));
+    }
+    if let Some((class, reason)) = wait
+        && wait != had
+        && !unmatched
+    {
+        events.push(ev(
+            "import_waiting",
+            row,
+            actor,
+            json!({"state": next.state, "class": class, "reason": reason}),
+        ));
+    }
+    if !events.is_empty() {
+        tx.append(events).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Where a download's content lies below the download root: the root, and the path below it.
+fn mapped(deps: &ImportDeps, content: Option<&str>) -> Option<(String, String)> {
+    let root = deps.downloads.as_deref()?;
+    let content = content?.trim_end_matches('/');
+    let below = content.strip_prefix(root)?.strip_prefix('/')?;
+    (!below.is_empty() && folders::valid_relative(below))
+        .then(|| (root.to_string(), below.to_string()))
+}
+
+/// A library destination's folder as the workspace sees it.
+fn destination_path(d: &defined::LibraryDestination) -> String {
+    let root = d.root.trim_end_matches('/');
+    match d.relative.trim_matches('/') {
+        "" => root.to_string(),
+        below => format!("{root}/{below}"),
+    }
+}
+
+/// Whether `path` is `folder` or lies inside it.
+fn within(path: &str, folder: &str) -> bool {
+    path == folder
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// What holds an import whatever its step: its library archived, no longer Native or without a
+/// Plex section; its download claimed by a manager or moved to another category; its download
+/// outside the download root, or in a folder that is not its own: a torrent's save folder, a
+/// folder another listed download's content shares, a folder that holds or lies in one of the
+/// library's destinations. Else the library's definition at the import's revision.
+async fn hold(
+    deps: &ImportDeps,
+    row: &ImportRow,
+    listed: Option<&store::Listed>,
+    content: Option<&str>,
+) -> Result<Result<LibraryDefinition, Wait>, sqlx::Error> {
+    let mut conn = deps.pool.acquire().await?;
+    let Some(now) = defined::read(&mut conn, &row.library_id)
+        .await?
+        .filter(|l| !l.archived)
+    else {
+        return Ok(Err(Wait::of("library_archived", ARCHIVED)));
+    };
+    if now.definition.choices.mode != Mode::Native {
+        return Ok(Err(Wait::of("not_native", NOT_NATIVE)));
+    }
+    let Some(at) = defined::at(&mut conn, &row.library_id, row.library_revision).await? else {
+        return Ok(Err(Wait::of("library_archived", ARCHIVED)));
+    };
+    drop(conn);
+    if at.definition.plex_source.is_none() {
+        return Ok(Err(Wait::of("no_plex_section", NO_SECTION)));
+    }
+    if let Some(l) = listed {
+        if let Some(owner) = &l.owner {
+            let name = deps.names.get(owner).unwrap_or(owner);
+            return Ok(Err(Wait {
+                class: "claimed",
+                reason: format!("Claimed by {name}"),
+            }));
+        }
+        if !l.category_kept {
+            return Ok(Err(Wait::of("category_changed", CATEGORY)));
+        }
+        // Removed and added again under its hash, or listed with no added time where the grab
+        // holds one: not the download the grab named, as far as can be told.
+        if !l.same {
+            return Ok(Err(Wait::of("added_again", ADDED_AGAIN)));
+        }
+    }
+    let Some(content) = content
+        .filter(|_| mapped(deps, content).is_some())
+        .map(|c| c.trim_end_matches('/'))
+    else {
+        return Ok(Err(Wait::of("not_mapped", NOT_MAPPED)));
+    };
+    // The save folder the client lists, else the one it listed when the import was made.
+    let saved = listed
+        .and_then(|l| l.save_path.as_deref())
+        .or(row.save_path.as_deref())
+        .map(|p| p.trim_end_matches('/'));
+    if row.protocol == "torrent" && saved == Some(content) {
+        return Ok(Err(Wait::of("no_own_folder", NO_OWN_FOLDER)));
+    }
+    if store::shared(&deps.pool, row, content).await? {
+        return Ok(Err(Wait::of("shared_folder", SHARED)));
+    }
+    if at
+        .definition
+        .destinations
+        .iter()
+        .map(destination_path)
+        .any(|d| within(content, &d) || within(&d, content))
+    {
+        return Ok(Err(Wait::of("library_overlap", OVERLAP)));
+    }
+    Ok(Ok(at.definition))
+}
+
+/// The step an import stands at.
+async fn plan(
+    deps: &ImportDeps,
+    row: &ImportRow,
+    files: &[FileRow],
+    listings: &decide::Listings,
+) -> Result<Next, sqlx::Error> {
+    let mut next = Next::of(row, files);
+    let listed = store::listed(&deps.pool, row).await?;
+    // Until it is examined, the grab's download is read where its client lists it now.
+    if row.state == "found"
+        && let Some(l) = listed.as_ref().filter(|l| l.same)
+    {
+        next.content_path = l.content_path.clone().or(next.content_path);
+        next.size_bytes = Some(l.size_bytes);
+    }
+    let library = match hold(deps, row, listed.as_ref(), next.content_path.as_deref()).await? {
+        Ok(library) => library,
+        Err(wait) => return Ok(next.waiting(wait)),
+    };
+    let Some((root, below)) = mapped(deps, next.content_path.as_deref()) else {
+        return Ok(next.waiting(Wait::of("not_mapped", NOT_MAPPED)));
+    };
+    match row.state.as_str() {
+        "found" => Ok(examine_step(row, next, listed.as_ref(), &root, &below).await),
+        "examined" | "unmatched" | "matched" | "decided" | "named" => {
+            match verify(&root, &below, files, listed.is_some()).await {
+                Verified::Same => {}
+                Verified::Changed => {
+                    let mut next = next
+                        .to("found")
+                        .waiting(Wait::of("download_changed", CHANGED));
+                    next.files = Vec::new();
+                    return Ok(next.detail(CHANGED.to_string()));
+                }
+                Verified::Removed => return Ok(next.closed("failed", REMOVED)),
+                Verified::Unreadable => {
+                    return Ok(next.waiting(Wait::of("download_unreadable", UNREADABLE)));
+                }
+            }
+            match row.state.as_str() {
+                "examined" => match_step(deps, row, next).await,
+                "unmatched" => {
+                    let why = if files
+                        .iter()
+                        .any(|f| f.reason.as_deref() == Some(matching::TOO_SHORT))
+                    {
+                        matching::TOO_SHORT
+                    } else {
+                        matching::NEEDS_MATCH
+                    };
+                    Ok(next.waiting(Wait::of("unmatched", why)))
+                }
+                "matched" => decide_step(deps, row, next, &library, listings).await,
+                "decided" => name_step(deps, row, next, &library, listings).await,
+                _ => Ok(stop(deps, next)),
+            }
+        }
+        // Placement and the media server are later parts: nothing moves past `named` here.
+        _ => Ok(next),
+    }
+}
+
+/// The stop of this part: every file to place waits at `named`.
+fn stop(deps: &ImportDeps, next: Next) -> Next {
+    if deps.placement {
+        next.waiting(Wait::of("read_only", READ_ONLY))
+    } else {
+        next.waiting(Wait::of("no_placement_worker", NO_WORKER))
+    }
+}
+
+async fn examine_step(
+    row: &ImportRow,
+    next: Next,
+    listed: Option<&store::Listed>,
+    root: &str,
+    below: &str,
+) -> Next {
+    // A torrent its client moves or checks again is not done.
+    if listed.is_some_and(|l| l.state == "moving" || l.status.as_deref() == Some("checking")) {
+        return next.waiting(Wait::of("incomplete", INCOMPLETE));
+    }
+    match examine::examine(root, below, next.size_bytes, row.protocol == "torrent").await {
+        Ok(Exam::Files(files)) => {
+            let videos = files.iter().filter(|f| f.state == "examined").count();
+            let skipped = files.iter().filter(|f| f.state == "skipped").count();
+            let mut words = units::counted(videos as i64, "video file", "video files");
+            if skipped > 0 {
+                words.push_str(&format!(", {skipped} skipped"));
+            }
+            Next { files, ..next }.to("examined").detail(words)
+        }
+        Ok(Exam::Refused(why, files)) => Next { files, ..next }.closed("refused", &why),
+        Ok(Exam::Incomplete) => next.waiting(Wait::of("incomplete", INCOMPLETE)),
+        Ok(Exam::Shared) => next.waiting(Wait::of("shared_folder", SHARED)),
+        // Nothing where the client lists it: its path is not this one. Nothing where it was
+        // listed, by a client that lists it no more: removed.
+        Ok(Exam::Missing) if listed.is_some() => next.waiting(Wait::of("not_mapped", NOT_MAPPED)),
+        Ok(Exam::Missing) => next.closed("failed", REMOVED),
+        Err(e) => {
+            tracing::warn!(import = row.id, error = %e, "a download could not be read");
+            next.waiting(Wait::of("download_unreadable", UNREADABLE))
+        }
+    }
+}
+
+/// What a read of the files examined before found.
+enum Verified {
+    Same,
+    Changed,
+    Removed,
+    Unreadable,
+}
+
+/// Read each file to import again by its version: one that changed or is gone sends the import
+/// back to its examination; a download whose content is gone, and that its client no longer
+/// lists, was removed.
+async fn verify(root: &str, below: &str, files: &[FileRow], listed: bool) -> Verified {
+    let prefix = format!("{root}/");
+    for f in files.iter().filter(|f| f.to_import()) {
+        let Some(relative) = f.source.strip_prefix(&prefix).map(str::to_string) else {
+            return Verified::Changed;
+        };
+        let r = root.to_string();
+        let read = tokio::task::spawn_blocking(move || {
+            tree::open(Path::new(&r), &relative).and_then(|file| file.metadata())
+        })
+        .await;
+        match read {
+            Ok(Ok(meta)) if Some(examine::version(&meta)) == f.version => {}
+            Ok(Ok(_)) => return Verified::Changed,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (r, b) = (root.to_string(), below.to_string());
+                let there =
+                    tokio::task::spawn_blocking(move || tree::stat(Path::new(&r), &b)).await;
+                return match there {
+                    Ok(Ok(None)) if !listed => Verified::Removed,
+                    Ok(Ok(_)) => Verified::Changed,
+                    _ => Verified::Unreadable,
+                };
+            }
+            _ => return Verified::Unreadable,
+        }
+    }
+    Verified::Same
+}
+
+/// What the import is for, as its record and the catalog give it: the title to match and the
+/// names' facts. A record that cannot be read holds the step.
+async fn title_of(
+    deps: &ImportDeps,
+    row: &ImportRow,
+) -> Result<Result<(Title, name::Record), Wait>, sqlx::Error> {
+    let kind = if row.show() {
+        TitleKind::Show
+    } else {
+        TitleKind::Movie
+    };
+    let unread = || {
+        if row.show() {
+            Wait::of("no_episode_list", NO_EPISODES)
+        } else {
+            Wait::of("no_running_time", NO_RUNTIME)
+        }
+    };
+    let records = deps.metadata.records(&deps.pool);
+    let record = if deps.metadata.tmdb.info().configured {
+        match records.title(kind, row.tmdb_id).await {
+            Ok(r) => Some(r),
+            Err(AppError::Db(e)) => return Err(e),
+            Err(_) => return Ok(Err(unread())),
+        }
+    } else if row.show() {
+        None
+    } else {
+        // Without TMDB a movie's running time is not known: the match waits.
+        return Ok(Err(unread()));
+    };
+    let mut listed = Vec::new();
+    let mut episode_titles = Vec::new();
+    if row.show() {
+        let Some(season) = row.season else {
+            return Ok(Err(unread()));
+        };
+        match records.season(row.tmdb_id, season).await {
+            Ok(s) => {
+                for e in s.episodes {
+                    listed.push(e.number);
+                    episode_titles.push((e.number, e.title));
+                }
+            }
+            Err(AppError::Db(e)) => return Err(e),
+            Err(_) => return Ok(Err(unread())),
+        }
+    }
+    let namesake_years =
+        crate::catalog::store::namesake_years(&deps.pool, kind.as_str(), row.tmdb_id, &row.title)
+            .await?;
+    let tags = match row.title_id {
+        Some(id) => store::title_tags(&deps.pool, id).await?,
+        None => Vec::new(),
+    };
+    let imdb = record.as_ref().and_then(|r| r.imdb.clone());
+    let tvdb = record.as_ref().and_then(|r| r.tvdb);
+    Ok(Ok((
+        Title {
+            wanted: Wanted {
+                title: row.title.clone(),
+                year: row.year,
+                tmdb: Some(row.tmdb_id),
+                imdb: imdb
+                    .as_deref()
+                    .and_then(|i| i.trim_start_matches("tt").parse().ok()),
+                tvdb,
+                namesake_years,
+                episode: None,
+                edition: row.edition.clone(),
+                language: record.as_ref().and_then(|r| r.language.clone()),
+                tags,
+            },
+            runtime: record.as_ref().and_then(|r| r.runtime),
+            listed,
+        },
+        name::Record {
+            title: row.title.clone(),
+            year: row.year,
+            imdb,
+            tvdb,
+            episode_titles,
+        },
+    )))
+}
+
+async fn match_step(deps: &ImportDeps, row: &ImportRow, next: Next) -> Result<Next, sqlx::Error> {
+    let (title, _) = match title_of(deps, row).await? {
+        Ok(t) => t,
+        Err(wait) => return Ok(next.waiting(wait)),
+    };
+    Ok(
+        match matching::match_files(row, next.files.clone(), &title, &deps.editions) {
+            Matched::Files(files) => {
+                let n = files.iter().filter(|f| f.state == "matched").count();
+                Next { files, ..next }.to("matched").detail(units::counted(
+                    n as i64,
+                    "file matched",
+                    "files matched",
+                ))
+            }
+            Matched::Unmatched(why, files) => Next { files, ..next }
+                .to("unmatched")
+                .waiting(Wait::of("unmatched", why)),
+        },
+    )
+}
+
+async fn decide_step(
+    deps: &ImportDeps,
+    row: &ImportRow,
+    next: Next,
+    library: &LibraryDefinition,
+    listings: &decide::Listings,
+) -> Result<Next, sqlx::Error> {
+    let policy = deps.policy.current();
+    let Some(lane) = policy.policy.lane(&row.profile) else {
+        return Ok(next.waiting(Wait::of("no_profile", NO_PROFILE)));
+    };
+    let (title, _) = match title_of(deps, row).await? {
+        Ok(t) => t,
+        Err(wait) => return Ok(next.waiting(wait)),
+    };
+    let unknown = |next: Next| next.waiting(Wait::of("current_unknown", decide::UNKNOWN));
+    let held = match decide::find_folder(&library.destinations, &title, listings).await {
+        Found::Unread => return Ok(unknown(next)),
+        Found::Several => {
+            return Ok(next.waiting(Wait::of("several_folders", decide::SEVERAL)));
+        }
+        Found::None => Vec::new(),
+        Found::One(folder) => match decide::held_files(&folder, row.show(), &deps.probes).await {
+            Some(held) => held,
+            None => return Ok(unknown(next)),
+        },
+    };
+    let mut files = next.files.clone();
+    let mut words: Vec<String> = Vec::new();
+    for f in files.iter_mut().filter(|f| f.state == "matched") {
+        let decided = decide::decide_file(
+            f,
+            row,
+            &title,
+            &held,
+            (&policy.policy, &policy.hash),
+            lane,
+            &deps.editions,
+        )
+        .await;
+        let Ok((verdict, decided)) = decided else {
+            return Ok(unknown(next));
+        };
+        if !words.contains(&decided.label) {
+            words.push(decided.label.clone());
+        }
+        f.decision = serde_json::to_value(&decided).ok();
+        match verdict {
+            Verdict::Place => {
+                f.state = "decided".to_string();
+                f.reason = None;
+            }
+            Verdict::Wait(why) => {
+                f.state = "decided".to_string();
+                f.reason = Some(why.to_string());
+            }
+            Verdict::NotNeeded => {
+                f.state = "not_needed".to_string();
+                f.reason = Some(decided.label.clone());
+            }
+            Verdict::Refused => f.refuse(&decided.label),
+            Verdict::Unmatched => {
+                f.state = "unmatched".to_string();
+                f.reason = Some(decided.label.clone());
+            }
+        }
+    }
+    let next = Next { files, ..next }.detail(words.join(", "));
+    Ok(settle_decided(next))
+}
+
+/// Where an import stands once its files are decided: unmatched, closed when no file is to place,
+/// else decided, waiting while no file can be named.
+fn settle_decided(next: Next) -> Next {
+    let files = next.files.clone();
+    if files.iter().any(|f| f.state == "unmatched") {
+        return next
+            .to("unmatched")
+            .waiting(Wait::of("unmatched", matching::NEEDS_MATCH));
+    }
+    let to_place: Vec<&FileRow> = files.iter().filter(|f| f.state == "decided").collect();
+    if to_place.is_empty() {
+        return close_unplaced(next, &files);
+    }
+    match to_place.iter().find(|f| f.reason.is_none()) {
+        Some(_) => next.to("decided"),
+        None => {
+            let why = to_place[0].reason.clone().unwrap_or_default();
+            next.to("decided").waiting(Wait::of(class_of(&why), &why))
+        }
+    }
+}
+
+/// An import with no file left to place: refused when the decision or the name refused a file,
+/// else not needed when the library holds as good, else refused as examined.
+fn close_unplaced(next: Next, files: &[FileRow]) -> Next {
+    let reason = |f: &FileRow| f.reason.clone();
+    let decided = files
+        .iter()
+        .find(|f| f.state == "refused" && f.decision.is_some())
+        .and_then(reason);
+    let not_needed = files
+        .iter()
+        .find(|f| f.state == "not_needed")
+        .and_then(reason);
+    let examined = files
+        .iter()
+        .find(|f| f.kind == "video" && f.state == "refused")
+        .and_then(reason);
+    if let Some(why) = decided {
+        next.closed("refused", &why)
+    } else if let Some(why) = not_needed {
+        next.closed("not_needed", &why)
+    } else {
+        let why = examined.unwrap_or_else(|| examine::NO_VIDEO.to_string());
+        next.closed("refused", &why)
+    }
+}
+
+/// The naming conventions in force: the saved model's, the detailed preset for a kind it names
+/// not.
+async fn conventions(pool: &PgPool) -> Result<Vec<Convention>, sqlx::Error> {
+    let saved = crate::policy::saved::latest(pool)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    Ok(convention::in_force(
+        saved.as_ref().map_or(&[][..], |s| &s.model.naming[..]),
+    ))
+}
+
+/// A decided file this part can name: one not held for a later part.
+fn nameable(f: &FileRow) -> bool {
+    f.state == "decided"
+        && !matches!(
+            f.reason.as_deref(),
+            Some(decide::UPGRADE_HELD | decide::PROTECTED)
+        )
+}
+
+async fn name_step(
+    deps: &ImportDeps,
+    row: &ImportRow,
+    mut next: Next,
+    library: &LibraryDefinition,
+    listings: &decide::Listings,
+) -> Result<Next, sqlx::Error> {
+    // No file to name: the library and the conventions are not read.
+    if next.files.iter().any(nameable) {
+        let (title, record) = match title_of(deps, row).await? {
+            Ok(t) => t,
+            Err(wait) => return Ok(next.waiting(wait)),
+        };
+        let found = decide::find_folder(&library.destinations, &title, listings).await;
+        let conventions = conventions(&deps.pool).await?;
+        let ctx = name::Context {
+            row,
+            title: &title,
+            record: &record,
+            conventions: &conventions,
+            editions: &deps.editions,
+            destinations: &library.destinations,
+            found: &found,
+        };
+        let mut files = next.files.clone();
+        let mut targets: Vec<String> = Vec::new();
+        for f in files.iter_mut().filter(|f| nameable(f)) {
+            match name::name_file(f, &ctx).await {
+                Naming::Named { destination, named } => {
+                    targets.push(named.file.clone());
+                    f.state = "named".to_string();
+                    f.reason = None;
+                    f.destination = Some(destination);
+                    f.convention = serde_json::to_value(&named).ok();
+                }
+                Naming::Wait(_, why) => f.reason = Some(why),
+                Naming::Refused(why) => f.refuse(&why),
+            }
+        }
+        next = Next { files, ..next };
+        if !targets.is_empty() {
+            next = next.detail(targets.join(", "));
+        }
+    }
+    let files = next.files.clone();
+    if let Some(f) = files.iter().find(|f| f.state == "decided") {
+        let why = f.reason.clone().unwrap_or_default();
+        return Ok(next.to("decided").waiting(Wait::of(class_of(&why), &why)));
+    }
+    if !files.iter().any(|f| f.state == "named") {
+        return Ok(close_unplaced(next, &files));
+    }
+    Ok(stop(deps, next.to("named")))
+}
+
+/// What an owner's change of an import did.
+#[derive(Debug)]
+pub enum Asked {
+    Done(Box<ImportRow>),
+    Missing,
+    /// It cannot be done now: why.
+    Refused(&'static str),
+    /// This caller may not do it: why.
+    Forbidden(&'static str),
+}
+
+/// The owner's Cancel import: an open import closes `cancelled`. Nothing was placed.
+pub async fn cancel(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    actor: &str,
+) -> Result<Asked, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let Some(row) = store::lock(tx.conn(), id).await? else {
+        return Ok(Asked::Missing);
+    };
+    if !row.open() {
+        return Ok(Asked::Refused("Import closed"));
+    }
+    store::write(
+        tx.conn(),
+        id,
+        &store::Write {
+            state: "cancelled",
+            wait: None,
+            closed_why: Some(CANCELED),
+            content_path: row.content_path.as_deref(),
+            size_bytes: row.size_bytes,
+            library_revision: row.library_revision,
+            next_look: None,
+        },
+    )
+    .await?;
+    tx.append_one(ev(
+        "import_closed",
+        &row,
+        actor,
+        json!({"from": row.state, "to": "cancelled", "reason": CANCELED}),
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(store::one(pool, id)
+        .await?
+        .map_or(Asked::Missing, |r| Asked::Done(Box::new(r))))
+}
+
+/// The owner's Retry: an import that closed refused, failed, not needed or canceled, or that
+/// waits for a match, is examined again from the start; any other open one is looked at by a
+/// pass now. A canceled import is opened again by the owner alone (`owner`), and a Retry asked
+/// again within moments is refused.
+pub async fn retry(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    actor: &str,
+    owner: bool,
+) -> Result<Asked, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let Some(row) = store::lock(tx.conn(), id).await? else {
+        return Ok(Asked::Missing);
+    };
+    if row.state == "imported" {
+        return Ok(Asked::Refused("Import closed"));
+    }
+    if row.state == "cancelled" && !owner {
+        return Ok(Asked::Forbidden(
+            "This key cannot reopen a canceled import.",
+        ));
+    }
+    if !store::retried(tx.conn(), id, RETRY_COOLDOWN).await? {
+        return Ok(Asked::Refused(RETRIED));
+    }
+    match row.state.as_str() {
+        "refused" | "failed" | "not_needed" | "cancelled" | "unmatched" => {
+            store::write(
+                tx.conn(),
+                id,
+                &store::Write {
+                    state: "found",
+                    wait: None,
+                    closed_why: None,
+                    content_path: row.content_path.as_deref(),
+                    size_bytes: row.size_bytes,
+                    library_revision: row.library_revision,
+                    next_look: None,
+                },
+            )
+            .await?;
+            store::put_files(tx.conn(), id, &[]).await?;
+            tx.append_one(ev(
+                "import_moved",
+                &row,
+                actor,
+                json!({"from": row.state, "to": "found", "detail": "Retry"}),
+            ))
+            .await?;
+        }
+        _ => {}
+    }
+    tx.commit().await?;
+    if let Err(e) = runtime::run_now(pool, JOB).await {
+        tracing::warn!(error = %e, "the import pass could not be asked for a run");
+    }
+    Ok(store::one(pool, id)
+        .await?
+        .map_or(Asked::Missing, |r| Asked::Done(Box::new(r))))
+}
+
+/// The owner's Use current settings: an open import goes by the library's revision now, and its
+/// files are decided again under it.
+pub async fn use_current(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    actor: &str,
+) -> Result<Asked, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let Some(row) = store::lock(tx.conn(), id).await? else {
+        return Ok(Asked::Missing);
+    };
+    if !row.open() {
+        return Ok(Asked::Refused("Import closed"));
+    }
+    let Some(library) = defined::read(tx.conn(), &row.library_id).await? else {
+        return Ok(Asked::Refused(ARCHIVED));
+    };
+    if library.archived {
+        return Ok(Asked::Refused(ARCHIVED));
+    }
+    if library.definition.choices.mode != Mode::Native {
+        return Ok(Asked::Refused(NOT_NATIVE));
+    }
+    if library.revision == row.library_revision {
+        return Ok(Asked::Refused("Library unchanged"));
+    }
+    let files = store::files(pool, id).await?;
+    let again = matches!(row.state.as_str(), "decided" | "named");
+    let state = if again { "matched" } else { row.state.as_str() };
+    if again {
+        let files: Vec<FileRow> = files
+            .into_iter()
+            .map(|mut f| {
+                if f.decision.is_some() {
+                    f.state = "matched".to_string();
+                    f.reason = None;
+                    f.decision = None;
+                    f.destination = None;
+                    f.convention = None;
+                }
+                f
+            })
+            .collect();
+        store::put_files(tx.conn(), id, &files).await?;
+    }
+    store::write(
+        tx.conn(),
+        id,
+        &store::Write {
+            state,
+            wait: None,
+            closed_why: None,
+            content_path: row.content_path.as_deref(),
+            size_bytes: row.size_bytes,
+            library_revision: library.revision,
+            next_look: None,
+        },
+    )
+    .await?;
+    tx.append_one(ev(
+        "import_moved",
+        &row,
+        actor,
+        json!({"from": row.state, "to": state, "detail": "Current settings",
+               "revision": row.library_revision, "current": library.revision}),
+    ))
+    .await?;
+    tx.commit().await?;
+    if let Err(e) = runtime::run_now(pool, JOB).await {
+        tracing::warn!(error = %e, "the import pass could not be asked for a run");
+    }
+    Ok(store::one(pool, id)
+        .await?
+        .map_or(Asked::Missing, |r| Asked::Done(Box::new(r))))
+}
+
+/// These imports as the API shows them: each with its files and its library as it stands.
+pub async fn views(pool: &PgPool, rows: &[ImportRow]) -> Result<Vec<ImportView>, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut files: HashMap<i64, Vec<FileRow>> = HashMap::new();
+    for (id, f) in store::files_of(pool, &ids).await? {
+        files.entry(id).or_default().push(f);
+    }
+    let at: Vec<(String, i64)> = rows
+        .iter()
+        .map(|r| (r.library_id.clone(), r.library_revision))
+        .collect();
+    let libraries = store::libraries(pool, &at).await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let l = libraries
+                .iter()
+                .find(|l| l.id == r.library_id && l.revision == r.library_revision);
+            let library = ImportLibrary {
+                id: r.library_id.clone(),
+                name: l
+                    .and_then(|l| l.name.clone())
+                    .unwrap_or_else(|| r.library_id.clone()),
+                revision: r.library_revision,
+                current: l.and_then(|l| l.current),
+                archived: l.and_then(|l| l.archived).unwrap_or(false),
+                native: l.and_then(|l| l.native).unwrap_or(false),
+            };
+            ImportView::of(
+                r,
+                files.get(&r.id).map(Vec::as_slice).unwrap_or(&[]),
+                library,
+            )
+        })
+        .collect())
+}
+
+/// `import.pass`: one pass of the imports ([`pass`]), its writes fenced by the run's lease.
+pub struct ImportJob(pub ImportDeps);
+
+#[async_trait]
+impl Handler for ImportJob {
+    async fn run(&self, cx: Cx) -> Result<Done, Failed> {
+        let deps = ImportDeps {
+            journal: self.0.journal.fenced(Arc::new(cx.lease)),
+            ..self.0.clone()
+        };
+        match pass(&deps).await {
+            Ok(report) => Ok(Done::from(report.line())),
+            Err(e) => {
+                tracing::warn!(error = %e, "the import pass did not finish");
+                Err(Failed::from(e.to_string()))
+            }
+        }
+    }
+}
+
+/// Ask for a pass at once after each `download_completed`.
+pub fn spawn_trigger(pool: PgPool, journal: &Journal) -> JoinHandle<()> {
+    let mut events = journal.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(e) if e.kind == "download_completed" => {}
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            }
+            if let Err(e) = runtime::run_now(&pool, JOB).await {
+                tracing::warn!(error = %e, "the import pass could not be asked for a run");
+            }
+        }
+    })
+}

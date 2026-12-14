@@ -15,6 +15,25 @@ pub use singularr_platform::settings::{
 /// The settings of this process over the app's configuration and its fields.
 pub type Settings = singularr_platform::settings::Settings<Config>;
 
+/// The configuration check's warning for a management path saved, or set in the instance file,
+/// as the Connected stack while no Radarr or Sonarr is configured. The value stays; the pin in the
+/// environment has the configuration's own warning.
+pub fn path_warning(settings: &Settings) -> Option<String> {
+    const KEY: &str = "general.managementPath";
+    (settings.text(KEY).as_deref() == Some("connected")
+        && settings.source_of(KEY) != Some("environment")
+        && !settings
+            .config()
+            .integrations
+            .iter()
+            .any(|i| i.configured_manager()))
+    .then(|| {
+        "The management path is connected, but neither Radarr nor Sonarr is configured: the \
+         Connected stack needs one for the catalog, search and import"
+            .to_string()
+    })
+}
+
 impl Described for Config {
     fn sections() -> &'static [registry::Section] {
         registry::SECTIONS
@@ -26,6 +45,14 @@ impl Described for Config {
         .then(|| serde_json::json!("connected"))
     }
 
+    /// The Connected stack needs a configured Radarr or Sonarr to keep the catalog.
+    fn refuse(&self, key: &str, value: &serde_json::Value) -> Option<String> {
+        (key == "general.managementPath"
+            && value.as_str() == Some("connected")
+            && !self.integrations.iter().any(|i| i.configured_manager()))
+        .then(|| "Needs a configured Radarr or Sonarr".to_string())
+    }
+
     fn instance_path(&self) -> Option<&str> {
         self.bootstrap.instance_path.as_deref()
     }
@@ -33,8 +60,9 @@ impl Described for Config {
     /// The fields another change than Singularr's `settings` decides: the processing queue's
     /// limits and pauses (`processing: queue`, as `PATCH /api/v1/processing/queue`), the policy's
     /// source (`settings: profiles`, as its import), the flows' source (`processing: flows`, as
-    /// theirs); the workspace's address the portal links to and the sign-out link stay the
-    /// owner's alone.
+    /// theirs); the workspace's address the portal links to, the portal's address the workspace
+    /// links to, the sign-out link and the management path (who decides what to grab and who
+    /// writes the files) stay the owner's alone.
     fn need_of(key: &str) -> FieldNeed {
         use crate::processing::runs;
         const QUEUE: [&str; 8] = [
@@ -55,7 +83,12 @@ impl Described for Config {
             crate::processing::flows::SOURCE => {
                 FieldNeed::Grant(Need::change(Area::Processing, "flows"))
             }
-            "general.url" | "general.signOutUrl" => FieldNeed::Owner,
+            // Where the owner's sign-out and the links between the workspace and the portal
+            // lead: a key that saves settings must not point them at another site. The
+            // management path decides who grabs and who writes the files.
+            "general.url" | "general.signOutUrl" | "portal.url" | "general.managementPath" => {
+                FieldNeed::Owner
+            }
             _ => FieldNeed::Grant(crate::core::model::SAVE_SETTINGS),
         }
     }

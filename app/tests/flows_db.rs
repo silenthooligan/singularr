@@ -46,6 +46,11 @@ impl TestDb {
     /// `None` when no test server is configured.
     async fn new(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
+            assert!(
+                std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"),
+                "{test}: no SINGULARR_TEST_DATABASE_URL (SINGULARR_TEST_DATABASE=required)"
+            );
             eprintln!(
                 "{test}: skipped, SINGULARR_TEST_DATABASE_URL is not set (see tools/gate.sh)"
             );
@@ -106,10 +111,11 @@ fn state(pool: &PgPool, journal: Journal, extra: &[(&'static str, &'static str)]
         metadata: Arc::new(ProviderSet::from_config(&config, &out).with_locale(settings.locale())),
         owners: singularr::core::identity::Allowlist::parse(&config.bootstrap.owner_emails),
         requests: Arc::new(Requests::new(&config.request_rules)),
-        music: Arc::new(MusicLibrary::new(&config.music.root)),
-        home_movies: Arc::new(HomeMovies::new(&config.home_movies.root)),
+        music: Arc::new(MusicLibrary::new("/media/music")),
+        home_movies: Arc::new(HomeMovies::new("/media/homemovies", "/media/videos")),
         settings,
         pages: Default::default(),
+        native_searches: Default::default(),
         guides: Default::default(),
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, &out)),
         notify: singularr::notify::service::Notifier::new(

@@ -1,9 +1,9 @@
 //! SQL over the tables `requests` owns: `requests`, `request_media`, `seerr_users`,
-//! `discover_items`, `face_settings`, `request_intents`, `request_sessions` and
-//! `request_session_ends`, and the `face_*` views Singularr Requests reads. The statements that
-//! keep the portal's role (`requests::role`) are here too.
+//! `discover_items`, `face_settings`, `request_intents`, `request_sessions`,
+//! `request_session_ends` and `request_site_reads`, and the `face_*` views Singularr Requests
+//! reads. The statements that keep the portal's role (`requests::role`) are here too.
 
-use super::diff::{RequestFacts, StoredRequest};
+use super::diff::{Held, RequestFacts, StoredRequest};
 use super::model::{
     FaceAccount, FaceDiscoverItem, FaceMyRequest, FaceRules, FaceSession, PortalViewer,
     RequestCounts, RequestIntent,
@@ -12,6 +12,10 @@ use crate::core::model::Paging;
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
+
+mod passes;
+
+pub use passes::*;
 
 /// A stored request with the title Seerr gave for it.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -495,8 +499,8 @@ pub async fn upsert_media(
 }
 
 /// The looked-up titles for these TMDB ids: kind, TMDB id, title.
-pub async fn media_titles(
-    pool: &PgPool,
+pub async fn media_titles<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     tmdb_ids: &[i64],
 ) -> Result<Vec<(String, i64, Option<String>)>, sqlx::Error> {
     if tmdb_ids.is_empty() {
@@ -506,7 +510,7 @@ pub async fn media_titles(
         "SELECT kind, tmdb_id, title FROM request_media WHERE tmdb_id = ANY($1)",
     )
     .bind(tmdb_ids.to_vec())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
 }
 
@@ -534,16 +538,17 @@ pub struct SeerrUserWrite {
     pub is_owner: bool,
 }
 
-/// Write a site's accounts. With `complete` (every page was read), accounts the site no longer
-/// lists are removed. Returns (written, removed).
+/// Write a site's accounts, each under a savepoint: an account the database refuses is skipped
+/// and the others are written. Returns (written, refused).
 pub async fn write_seerr_users(
     conn: &mut PgConnection,
     site: &str,
     users: &[SeerrUserWrite],
-    complete: bool,
 ) -> Result<(usize, usize), sqlx::Error> {
+    let (mut written, mut skipped) = (0, 0);
     for u in users {
-        sqlx::query(
+        let mut point = conn.begin().await?;
+        let upsert = sqlx::query(
             "INSERT INTO seerr_users (site, seerr_user_id, display_name, plex_id, plex_username,
                                       user_type, is_owner, synced_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, now())
@@ -560,39 +565,100 @@ pub async fn write_seerr_users(
         .bind(&u.plex_username)
         .bind(u.user_type)
         .bind(u.is_owner)
-        .execute(&mut *conn)
-        .await?;
+        .execute(&mut *point)
+        .await;
+        match upsert {
+            Ok(_) => {
+                point.commit().await?;
+                written += 1;
+            }
+            Err(e) if refused(&e) => {
+                tracing::warn!(account = u.seerr_user_id, error = %e, "an account the database refused is skipped");
+                point.rollback().await?;
+                skipped += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let removed = if complete {
-        let ids: Vec<i64> = users.iter().map(|u| u.seerr_user_id).collect();
-        sqlx::query("DELETE FROM seerr_users WHERE site = $1 AND NOT (seerr_user_id = ANY($2))")
-            .bind(site)
-            .bind(&ids)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected() as usize
-    } else {
-        0
-    };
-    Ok((users.len(), removed))
+    Ok((written, skipped))
+}
+
+/// The Seerr ids of a site's stored accounts.
+pub async fn seerr_user_ids(conn: &mut PgConnection, site: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT seerr_user_id FROM seerr_users WHERE site = $1")
+        .bind(site)
+        .fetch_all(conn)
+        .await
+}
+
+/// An account removed from a site's accounts: who it was, and what became of its portal access
+/// (`portal_access`): `ended` with it, `kept` by the owner's grant of its Plex account, or `none`
+/// when it had none (no Plex account).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RemovedAccount {
+    pub seerr_user_id: i64,
+    pub display_name: String,
+    pub portal_access: String,
+}
+
+/// Remove these accounts of a site; returns them by id. Their portal sessions end with them
+/// (the trigger `end_removed_viewer_sessions`), unless the owner admitted the Plex account on its
+/// own.
+pub async fn remove_seerr_users(
+    conn: &mut PgConnection,
+    site: &str,
+    seerr_user_ids: &[i64],
+) -> Result<Vec<RemovedAccount>, sqlx::Error> {
+    if seerr_user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // As the trigger decides: a Plex account of the request site keeps its sessions only by
+    // the owner's grant.
+    let mut removed: Vec<RemovedAccount> = sqlx::query_as(
+        "DELETE FROM seerr_users u WHERE u.site = $1 AND u.seerr_user_id = ANY($2)
+         RETURNING u.seerr_user_id, u.display_name,
+             CASE WHEN u.site <> 'plex' OR u.plex_id IS NULL THEN 'none'
+                  WHEN EXISTS (SELECT FROM request_viewer_grants g
+                               WHERE g.plex_account_id = u.plex_id AND g.allowed) THEN 'kept'
+                  ELSE 'ended' END AS portal_access",
+    )
+    .bind(site)
+    .bind(seerr_user_ids)
+    .fetch_all(conn)
+    .await?;
+    removed.sort_by_key(|a| a.seerr_user_id);
+    Ok(removed)
 }
 
 /// Remove the requests and accounts of request sites other than `keep` (all of them when no
-/// Seerr integration is configured). Returns (requests, accounts) removed.
+/// Seerr integration is configured). Returns how many requests went, and each account that went
+/// with its site, as [`remove_seerr_users`] removes it.
 pub async fn prune_sites(
     conn: &mut PgConnection,
     keep: Option<&str>,
-) -> Result<(u64, u64), sqlx::Error> {
+) -> Result<(u64, Vec<(String, RemovedAccount)>), sqlx::Error> {
     let requests = sqlx::query("DELETE FROM requests WHERE $1::text IS NULL OR site <> $1")
         .bind(keep)
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    let accounts = sqlx::query("DELETE FROM seerr_users WHERE $1::text IS NULL OR site <> $1")
+    let sites: Vec<(String, Vec<i64>)> = sqlx::query_as(
+        "SELECT site, array_agg(seerr_user_id ORDER BY seerr_user_id) FROM seerr_users
+         WHERE $1::text IS NULL OR site <> $1 GROUP BY site ORDER BY site",
+    )
+    .bind(keep)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut accounts = Vec::new();
+    for (site, ids) in sites {
+        let removed = remove_seerr_users(&mut *conn, &site, &ids).await?;
+        accounts.extend(removed.into_iter().map(|a| (site.clone(), a)));
+    }
+    // A site whose rows went is read again from nothing: that read is a first read.
+    sqlx::query("DELETE FROM request_site_reads WHERE $1::text IS NULL OR site <> $1")
         .bind(keep)
         .execute(&mut *conn)
-        .await?
-        .rows_affected();
+        .await?;
     Ok((requests, accounts))
 }
 
@@ -627,14 +693,6 @@ pub async fn accounts(pool: &PgPool, site: &str) -> Result<Vec<AccountRow>, sqlx
     .bind(site)
     .fetch_all(pool)
     .await
-}
-
-/// How many accounts of a site are stored.
-pub async fn seerr_user_count(pool: &PgPool, site: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM seerr_users WHERE site = $1")
-        .bind(site)
-        .fetch_one(pool)
-        .await
 }
 
 /// One title of a discover list, to store.
@@ -721,6 +779,57 @@ pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>
     qb.push(" WHERE state = 'new' ORDER BY id LIMIT ")
         .push_bind(limit);
     qb.build_query_as::<RequestIntent>().fetch_all(pool).await
+}
+
+/// The intents not picked up yet after `after`, oldest first: each id with its viewer's Plex
+/// account. Each is read on its own ([`intent`]), so one that cannot be read stops no other.
+pub async fn new_intent_ids(
+    pool: &PgPool,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, plex_account_id FROM request_intents WHERE state = 'new' AND id > $1
+         ORDER BY id LIMIT $2",
+    )
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Bound every lock wait of the transaction to `wait`: a portal transaction that holds a
+/// viewer's lock, or a row of that viewer's intents, holds the worker that long at most (the
+/// statement then fails with 55P03). The journal's own lock keeps its wait.
+pub async fn bound_lock_waits(
+    conn: &mut PgConnection,
+    wait: std::time::Duration,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", wait.as_millis().max(1)))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Set an intent that cannot be read failed, with its outcome; its seasons keep what is a
+/// season, so it reads again. Only an intent still `new` changes; returns whether it did.
+pub async fn fail_intent(
+    conn: &mut PgConnection,
+    id: i64,
+    outcome: &serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE request_intents SET state = 'failed', outcome = $2, processed_at = now(),
+                seasons = ARRAY(SELECT s FROM unnest(seasons) s WHERE s >= 0)
+         WHERE id = $1 AND state = 'new'",
+    )
+    .bind(id)
+    .bind(Json(outcome))
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Settle a viewer's outstanding receipts for this show through the selected one. Both
@@ -821,6 +930,100 @@ pub async fn list_intents(
 
 // The face's side: the `face_*` views and three inserts, as the portal's role ----------------------
 
+/// A view the portal reads and the columns it reads there (in its statements' select lists,
+/// filters and orders), or a table it inserts into and the columns it fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceGrant {
+    pub relation: &'static str,
+    pub columns: &'static str,
+}
+
+impl FaceGrant {
+    /// `SELECT <columns> FROM <relation> <rest>`.
+    fn select(&self, rest: &str) -> String {
+        format!("SELECT {} FROM {} {rest}", self.columns, self.relation)
+    }
+
+    /// `INSERT INTO <relation> (<columns>) <rest>`.
+    fn insert(&self, rest: &str) -> String {
+        format!("INSERT INTO {} ({}) {rest}", self.relation, self.columns)
+    }
+
+    /// Each column, alone.
+    pub fn each_column(&self) -> impl Iterator<Item = &'static str> {
+        self.columns.split(',').map(str::trim)
+    }
+}
+
+pub const FACE_SESSION: FaceGrant = FaceGrant {
+    relation: "face_session",
+    columns: "plex_account_id, display_name, site, seerr_user_id, expires_at, is_owner",
+};
+pub const FACE_ACCOUNT: FaceGrant = FaceGrant {
+    relation: "face_account",
+    columns: "plex_account_id, display_name, seerr_user_id, is_owner",
+};
+pub const FACE_AVAILABILITY: FaceGrant = FaceGrant {
+    relation: "face_availability",
+    columns: "kind, tmdb_id, state",
+};
+pub const FACE_SEASONS: FaceGrant = FaceGrant {
+    relation: "face_seasons",
+    columns: "season_number, state, tmdb_id",
+};
+pub const FACE_EPISODES: FaceGrant = FaceGrant {
+    relation: "face_episodes",
+    columns: "episode_number, tmdb_id, season_number",
+};
+pub const FACE_DISCOVER: FaceGrant = FaceGrant {
+    relation: "face_discover",
+    columns: "list, position, kind, tmdb_id, title, year, overview, rating, poster_path, backdrop_path, fetched_at",
+};
+pub const FACE_RATING_SOURCES: FaceGrant = FaceGrant {
+    relation: "face_rating_sources",
+    columns: "kind, tmdb_id, reading",
+};
+pub const FACE_RULES: FaceGrant = FaceGrant {
+    relation: "face_rules",
+    columns: "max_seasons, gated_sites, owner_url",
+};
+pub const FACE_MY_REQUESTS: FaceGrant = FaceGrant {
+    relation: "face_my_requests",
+    columns: "source, id, kind, tmdb_id, seasons, episode_number, title, year, asked_at, status, gate, gate_reason, poster_path, is_4k, needs_identity",
+};
+pub const REQUEST_INTENTS: FaceGrant = FaceGrant {
+    relation: "request_intents",
+    columns: "kind, tmdb_id, seasons, title, year, episode_number, episode_tmdb_id, episode_tvdb_id",
+};
+pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
+    relation: "request_sessions",
+    columns: "token_sha256, plex_account_id, expires_at, sign_in_sha256",
+};
+
+/// Every view the portal reads: the one list its statements below, its readiness
+/// ([`face_ready`]), the role script's grants and the doctor's reading of the role
+/// ([`role_state`]) are made from or checked against.
+pub const FACE_READS: [FaceGrant; 9] = [
+    FACE_SESSION,
+    FACE_ACCOUNT,
+    FACE_AVAILABILITY,
+    FACE_SEASONS,
+    FACE_EPISODES,
+    FACE_DISCOVER,
+    FACE_RATING_SOURCES,
+    FACE_RULES,
+    FACE_MY_REQUESTS,
+];
+
+/// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
+pub const FACE_INSERTS: [FaceGrant; 2] = [REQUEST_INTENTS, REQUEST_SESSIONS];
+
+/// The sign-out's function (migration 0062), the one function the portal calls.
+pub const END_FACE_SESSION: &str = "public.end_face_session()";
+
+/// The table of end markers, which the portal's role no longer inserts into.
+const SESSION_ENDS: &str = "public.request_session_ends";
+
 /// Begin a transaction that names the session: the views and the intent trigger read the
 /// token from `marquee.session_token` and hash it themselves.
 async fn as_session(
@@ -839,12 +1042,9 @@ async fn as_session(
 /// The live session of a token.
 pub async fn face_session(pool: &PgPool, token: &str) -> Result<Option<FaceSession>, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
-    let row = sqlx::query_as::<_, FaceSession>(
-        "SELECT plex_account_id, display_name, site, seerr_user_id, expires_at, is_owner
-         FROM face_session",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row = sqlx::query_as::<_, FaceSession>(sqlx::AssertSqlSafe(FACE_SESSION.select("")))
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -904,16 +1104,17 @@ pub async fn face_account(
         .bind(plex_account_id.to_string())
         .execute(&mut *tx)
         .await?;
-    let row = sqlx::query_as::<_, FaceAccount>(
-        "SELECT plex_account_id, display_name, seerr_user_id, is_owner FROM face_account",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row = sqlx::query_as::<_, FaceAccount>(sqlx::AssertSqlSafe(FACE_ACCOUNT.select("")))
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(row)
 }
 
-/// Start a viewer session. The database rechecks admission and supplies the name and mapping.
+/// Start a viewer session without a sign-in: the insert of the previous release's portal. The
+/// database rechecks admission and supplies the name and mapping. The tests make sessions with
+/// it, also on that release's schema and role; the portal itself inserts through
+/// [`start_session`], one of the statements of the one list.
 pub async fn insert_session(
     pool: &PgPool,
     token_sha256: &str,
@@ -932,15 +1133,36 @@ pub async fn insert_session(
     .map(|_| ())
 }
 
-/// End a session (sign-out).
-pub async fn end_session(pool: &PgPool, token_sha256: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO request_session_ends (token_sha256) VALUES ($1) ON CONFLICT DO NOTHING",
-    )
+/// Start the session of a Plex sign-in. `sign_in_sha256` is the SHA-256 of that sign-in's client
+/// identifier: a second session from the same sign-in is refused (23505, unique violation).
+pub async fn start_session(
+    pool: &PgPool,
+    token_sha256: &str,
+    plex_account_id: i64,
+    expires_at: DateTime<Utc>,
+    sign_in_sha256: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(sqlx::AssertSqlSafe(
+        REQUEST_SESSIONS.insert("VALUES ($1, $2, $3, $4)"),
+    ))
     .bind(token_sha256)
+    .bind(plex_account_id)
+    .bind(expires_at)
+    .bind(sign_in_sha256)
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+/// End the session of `token` (sign-out): true when one was ended now. A token of no session,
+/// or of one that ended or expired, writes nothing (`end_face_session`, migration 0062).
+pub async fn end_session(pool: &PgPool, token: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = as_session(pool, token).await?;
+    let ended: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {END_FACE_SESSION}")))
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ended)
 }
 
 /// The state of each title, by kind and TMDB id: `available`, `processing` or `requested`.
@@ -952,9 +1174,9 @@ pub async fn face_availability(
     if tmdb_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as::<_, (String, i64, String)>(
-        "SELECT kind, tmdb_id, state FROM face_availability WHERE tmdb_id = ANY($1)",
-    )
+    sqlx::query_as::<_, (String, i64, String)>(sqlx::AssertSqlSafe(
+        FACE_AVAILABILITY.select("WHERE tmdb_id = ANY($1)"),
+    ))
     .bind(tmdb_ids.to_vec())
     .fetch_all(pool)
     .await
@@ -962,9 +1184,10 @@ pub async fn face_availability(
 
 /// The state of each season of a show that has one.
 pub async fn face_seasons(pool: &PgPool, tmdb_id: i64) -> Result<Vec<(i32, String)>, sqlx::Error> {
-    sqlx::query_as::<_, (i32, String)>(
-        "SELECT season_number, state FROM face_seasons WHERE tmdb_id = $1 ORDER BY season_number",
-    )
+    // The list's columns lead with the two read here; the tuple takes those.
+    sqlx::query_as::<_, (i32, String)>(sqlx::AssertSqlSafe(
+        FACE_SEASONS.select("WHERE tmdb_id = $1 ORDER BY season_number"),
+    ))
     .bind(tmdb_id)
     .fetch_all(pool)
     .await
@@ -978,22 +1201,25 @@ pub async fn face_episode_states(
     season: i32,
 ) -> Result<Vec<(i32, String)>, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
-    let rows = sqlx::query_as(
+    // Columns of the two views as their entries in the one list name them.
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH mine AS (
              SELECT DISTINCT ON (episode_number) episode_number,
                     CASE WHEN needs_identity THEN 'needsIdentity'
                          WHEN status IN ('new','shadow') THEN 'recorded' ELSE status END AS state
-             FROM face_my_requests
+             FROM {mine}
              WHERE tmdb_id=$1 AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
                AND status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
                AND gate IS DISTINCT FROM 'decline'
              ORDER BY episode_number,id DESC
          ), held AS (
-             SELECT DISTINCT episode_number FROM face_episodes WHERE tmdb_id=$1 AND season_number=$2
+             SELECT DISTINCT episode_number FROM {held} WHERE tmdb_id=$1 AND season_number=$2
          )
          SELECT episode_number,coalesce(mine.state,'catalogOnly') FROM mine FULL JOIN held USING(episode_number)
          ORDER BY episode_number",
-    ).bind(tmdb_id).bind(season).fetch_all(&mut *tx).await?;
+        mine = FACE_MY_REQUESTS.relation,
+        held = FACE_EPISODES.relation,
+    ))).bind(tmdb_id).bind(season).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(rows)
 }
@@ -1011,12 +1237,19 @@ pub async fn claim_rating_batch(
         .bind(site).bind(interval).execute(pool).await?.rows_affected() == 1)
 }
 
-/// Respect a ratings provider's deadline across scheduled work and title detail requests.
+/// Respect a ratings provider's deadline across scheduled work and title detail requests. The
+/// wait is held to a day, and replaces the stored one: a later answer says when the site takes
+/// reads again, sooner or later than the last.
 pub async fn block_rating_site(pool: &PgPool, site: &str, seconds: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO request_rating_windows (connector,blocked_until)
-                 VALUES ($1,now()+($2::bigint * interval '1 second'))
-                 ON CONFLICT (connector) DO UPDATE SET blocked_until=greatest(request_rating_windows.blocked_until, EXCLUDED.blocked_until)")
-        .bind(site).bind(seconds).execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO request_rating_windows (connector,blocked_until)
+                 VALUES ($1,now()+(least(greatest($2::bigint,1),86400) * interval '1 second'))
+                 ON CONFLICT (connector) DO UPDATE SET blocked_until=EXCLUDED.blocked_until",
+    )
+    .bind(site)
+    .bind(seconds)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1048,11 +1281,59 @@ pub async fn record_ratings(
     fence: DateTime<Utc>,
     readings: &[singularr_sdk::model::RatingSource],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE request_rating_sets SET readings=$5, observed_at=now(),
+    sqlx::query("UPDATE request_rating_sets SET readings=$5, observed_at=now(), failures=0, error=NULL,
                  retry_at=now()+CASE WHEN $5='[]'::jsonb THEN interval '7 days' ELSE interval '1 day' END
                  WHERE connector=$1 AND kind=$2 AND tmdb_id=$3 AND retry_at=$4")
         .bind(site).bind(kind).bind(tmdb).bind(fence).bind(Json(readings)).execute(pool).await?;
     Ok(())
+}
+
+/// A failed read of a title's ratings: its short reason is kept. A read the site answered with
+/// an error is the title's: it waits longer each time it fails in a row, 5 minutes, then an hour,
+/// then a day. A read the site did not answer (`answered` false: no connection, none in time) is
+/// no fault of the title: it counts no failure and the title waits 5 minutes. Returns the
+/// failures in a row, `None` when another read claimed the title since.
+pub async fn record_rating_failure(
+    pool: &PgPool,
+    site: &str,
+    kind: &str,
+    tmdb: i64,
+    fence: DateTime<Utc>,
+    reason: &str,
+    answered: bool,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE request_rating_sets SET failures=failures+$6::int, error=left($5,200),
+             retry_at=now()+CASE WHEN $6::int=0 THEN interval '5 minutes'
+                                 WHEN failures>=2 THEN interval '1 day'
+                                 WHEN failures=1 THEN interval '1 hour'
+                                 ELSE interval '5 minutes' END
+         WHERE connector=$1 AND kind=$2 AND tmdb_id=$3 AND retry_at=$4 RETURNING failures",
+    )
+    .bind(site)
+    .bind(kind)
+    .bind(tmdb)
+    .bind(fence)
+    .bind(reason)
+    .bind(i32::from(answered))
+    .fetch_optional(pool)
+    .await
+}
+
+/// The titles whose ratings wait for their next read after a failed one, by the reason kept on
+/// them, the most first: a connector's, among the titles its batches read (the catalog's and the
+/// discover lists').
+pub async fn waiting_ratings(pool: &PgPool, site: &str) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.error, count(*) FROM request_rating_sets r
+         WHERE r.connector=$1 AND r.error IS NOT NULL AND r.tmdb_id>0
+           AND (EXISTS (SELECT FROM titles t WHERE t.kind=r.kind AND t.tmdb_id=r.tmdb_id)
+                OR EXISTS (SELECT FROM discover_items d WHERE d.kind=r.kind AND d.tmdb_id=r.tmdb_id))
+         GROUP BY r.error ORDER BY count(*) DESC, r.error",
+    )
+    .bind(site)
+    .fetch_all(pool)
+    .await
 }
 
 /// Each lane advances unseen gaps, due revisits, and unseen titles that already have an RT
@@ -1083,9 +1364,12 @@ pub async fn face_ratings(
     }
     let (kinds, ids): (Vec<_>, Vec<_>) = keys.iter().cloned().unzip();
     let rows: Vec<(String, i64, Json<crate::metadata::record::RatingSource>)> = sqlx::query_as(
-        "SELECT r.kind, r.tmdb_id, r.reading FROM face_rating_sources r JOIN
-         (SELECT DISTINCT * FROM unnest($1::text[], $2::bigint[]) AS k(kind,tmdb_id)) k
-         USING (kind,tmdb_id) WHERE r.tmdb_id=ANY($2) ORDER BY r.kind,r.tmdb_id,r.reading->>'source'",
+        sqlx::AssertSqlSafe(format!(
+            "SELECT r.kind, r.tmdb_id, r.reading FROM {} r JOIN
+             (SELECT DISTINCT * FROM unnest($1::text[], $2::bigint[]) AS k(kind,tmdb_id)) k
+             USING (kind,tmdb_id) WHERE r.tmdb_id=ANY($2) ORDER BY r.kind,r.tmdb_id,r.reading->>'source'",
+            FACE_RATING_SOURCES.relation
+        )),
     )
     .bind(kinds)
     .bind(ids)
@@ -1103,11 +1387,9 @@ pub async fn face_ratings(
 
 /// Every stored discover list, in order.
 pub async fn face_discover(pool: &PgPool) -> Result<Vec<FaceDiscoverItem>, sqlx::Error> {
-    let mut items = sqlx::query_as::<_, FaceDiscoverItem>(
-        "SELECT list, position, kind, tmdb_id, title, year, overview, rating, poster_path,
-                backdrop_path, fetched_at
-         FROM face_discover ORDER BY list, position",
-    )
+    let mut items = sqlx::query_as::<_, FaceDiscoverItem>(sqlx::AssertSqlSafe(
+        FACE_DISCOVER.select("ORDER BY list, position"),
+    ))
     .fetch_all(pool)
     .await?;
     let keys: Vec<_> = items.iter().map(|i| (i.kind.clone(), i.tmdb_id)).collect();
@@ -1121,8 +1403,277 @@ pub async fn face_discover(pool: &PgPool) -> Result<Vec<FaceDiscoverItem>, sqlx:
     Ok(items)
 }
 
+/// Why the portal is not ready.
+#[derive(Debug)]
+pub enum FaceNotReady {
+    /// The database did not answer.
+    Database(sqlx::Error),
+    /// The portal's role does not match this version: a grant is missing, or one the script no
+    /// longer gives is still held.
+    Role(sqlx::Error),
+}
+
+/// What the start and the log say when the portal's role does not match this version.
+pub const ROLE_BEHIND: &str = "The portal's database role does not match this version. Run deploy/requests-role.sql after every upgrade, or give the full Singularr the portal's password (SINGULARR_REQUESTS_DB_PASSWORD) so it keeps the role at each start.";
+
+/// What the start and the log say when the database does not answer the portal.
+pub const DATABASE_SILENT: &str =
+    "The database does not answer the portal's login (SINGULARR_REQUESTS_DATABASE_URL).";
+
+impl FaceNotReady {
+    /// The fixed words for the start and the log.
+    pub fn words(&self) -> &'static str {
+        match self {
+            FaceNotReady::Database(_) => DATABASE_SILENT,
+            FaceNotReady::Role(_) => ROLE_BEHIND,
+        }
+    }
+}
+
+impl std::fmt::Display for FaceNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FaceNotReady::Database(e) => write!(f, "the database did not answer: {e}"),
+            FaceNotReady::Role(e) => {
+                write!(f, "the portal's role does not match this version: {e}")
+            }
+        }
+    }
+}
+
+/// Every read and insert of the portal, with no row read or written, made from the one list
+/// ([`FACE_READS`], [`FACE_INSERTS`]): the columns of each view, the inserts with their column
+/// lists, the sequences of those inserts and the sign-out's function. And the end markers'
+/// table, which the role no longer inserts into. A statement here that fails names a grant the
+/// role lacks or holds.
+fn face_statements() -> String {
+    let mut sql = String::from("DO $$\nBEGIN\n");
+    for read in FACE_READS {
+        sql += &format!(
+            "    PERFORM {} FROM {} LIMIT 0;\n",
+            read.columns, read.relation
+        );
+    }
+    for insert in FACE_INSERTS {
+        let nulls = vec!["NULL"; insert.each_column().count()].join(", ");
+        sql += &format!(
+            "    INSERT INTO {} ({}) SELECT {nulls} WHERE false;\n",
+            insert.relation, insert.columns
+        );
+    }
+    let mut granted: Vec<String> = FACE_INSERTS
+        .iter()
+        .map(|i| {
+            format!(
+                "has_sequence_privilege('public.{}_id_seq', 'USAGE')",
+                i.relation
+            )
+        })
+        .collect();
+    granted.push(format!(
+        "has_function_privilege('{END_FACE_SESSION}', 'EXECUTE')"
+    ));
+    sql += &format!(
+        "    IF NOT ({}) THEN\n        RAISE EXCEPTION 'a grant of the portal is missing' USING ERRCODE = '42501';\n    END IF;\n",
+        granted.join(" AND ")
+    );
+    sql += &format!(
+        "    IF has_any_column_privilege('{SESSION_ENDS}', 'INSERT') THEN\n        RAISE EXCEPTION 'the portal may still insert end markers itself' USING ERRCODE = '42501';\n    END IF;\nEND $$"
+    );
+    sql
+}
+
+/// The portal's readiness, as its role: the start check and `/readyz`. Every view the portal
+/// reads is read and every insert it makes is tried, in one transaction that is rolled back
+/// ([`face_statements`]). A role whose grants are behind the schema is [`FaceNotReady::Role`].
+pub async fn face_ready(pool: &PgPool) -> Result<(), FaceNotReady> {
+    let mut tx = pool.begin().await.map_err(FaceNotReady::Database)?;
+    let checked = sqlx::raw_sql(sqlx::AssertSqlSafe(face_statements()))
+        .execute(&mut *tx)
+        .await;
+    let _ = tx.rollback().await;
+    match checked {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // Insufficient privilege, and a view, column or function this version names that
+            // the database does not have.
+            let behind = matches!(
+                e.as_database_error().and_then(|d| d.code()).as_deref(),
+                Some("42501" | "42P01" | "42703" | "42883")
+            );
+            if behind {
+                Err(FaceNotReady::Role(e))
+            } else {
+                Err(FaceNotReady::Database(e))
+            }
+        }
+    }
+}
+
+/// What PostgreSQL gives every login of a database and the role script takes from the portal's
+/// role, as one condition on the role `role` (an SQL expression of type name): the advisory
+/// locks, temporary tables, new large objects, and new tables in `public` (on a database made
+/// before PostgreSQL 15).
+fn public_powers(role: &str) -> String {
+    format!(
+        "(has_function_privilege({role}, 'pg_catalog.pg_advisory_lock(bigint)', 'EXECUTE')
+          OR has_database_privilege({role}, current_database(), 'TEMPORARY')
+          OR has_function_privilege({role}, 'pg_catalog.lo_create(oid)', 'EXECUTE')
+          OR has_schema_privilege({role}, 'public', 'CREATE'))"
+    )
+}
+
+/// Whether the portal's login still has, in this database, what PostgreSQL gives every login
+/// and the role script takes away ([`public_powers`]).
+pub async fn face_has_public_powers(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {}",
+        public_powers("current_user")
+    )))
+    .fetch_one(pool)
+    .await
+}
+
+/// The portal's role as the owner sees it (`singularrd doctor`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleState {
+    /// The grants of this version the role lacks: `view.column` (SELECT), `table.column`
+    /// (INSERT), a sequence, the sign-out's function.
+    pub missing: Vec<String>,
+    /// The role may still insert end markers itself (a grant of an earlier version).
+    pub inserts_end_markers: bool,
+    /// The role still has what PostgreSQL gives every login and the role script takes away:
+    /// the advisory locks, temporary tables, new large objects, tables in `public`.
+    pub public_powers: bool,
+}
+
+/// The state of the portal's role `role`, read as this login: `None` when no such role exists.
+/// What it lacks comes from the one list ([`FACE_READS`], [`FACE_INSERTS`]), as the portal's
+/// readiness does.
+pub async fn role_state(pool: &PgPool, role: &str) -> Result<Option<RoleState>, sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1::name)")
+            .bind(role)
+            .fetch_one(pool)
+            .await?;
+    if !exists {
+        return Ok(None);
+    }
+    // Each grant of this version, with the word the doctor says when the role lacks it. The
+    // names are the list's own, never the caller's: the role is bound.
+    let mut checks: Vec<(String, String)> = Vec::new();
+    for read in FACE_READS {
+        for column in read.each_column() {
+            checks.push((
+                format!(
+                    "has_column_privilege($1::name, 'public.{}', '{column}', 'SELECT')",
+                    read.relation
+                ),
+                format!("{}.{column}", read.relation),
+            ));
+        }
+    }
+    for insert in FACE_INSERTS {
+        for column in insert.each_column() {
+            checks.push((
+                format!(
+                    "has_column_privilege($1::name, 'public.{}', '{column}', 'INSERT')",
+                    insert.relation
+                ),
+                format!("{}.{column}", insert.relation),
+            ));
+        }
+        checks.push((
+            format!(
+                "has_sequence_privilege($1::name, 'public.{}_id_seq', 'USAGE')",
+                insert.relation
+            ),
+            format!("{}_id_seq", insert.relation),
+        ));
+    }
+    checks.push((
+        format!("has_function_privilege($1::name, '{END_FACE_SESSION}', 'EXECUTE')"),
+        END_FACE_SESSION.trim_start_matches("public.").to_string(),
+    ));
+    let lacking: Vec<String> = checks
+        .iter()
+        .map(|(granted, word)| format!("CASE WHEN {granted} THEN NULL ELSE '{word}' END"))
+        .collect();
+    let (missing, inserts_end_markers, public_powers): (Vec<String>, bool, bool) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT array_remove(ARRAY[{}]::text[], NULL),
+                    has_any_column_privilege($1::name, '{SESSION_ENDS}', 'INSERT'),
+                    {}",
+            lacking.join(", "),
+            public_powers("$1::name")
+        )))
+        .bind(role)
+        .fetch_one(pool)
+        .await?;
+    Ok(Some(RoleState {
+        missing,
+        inserts_end_markers,
+        public_powers,
+    }))
+}
+
+/// The sessions deleted in one statement at most.
+const PRUNE_BATCH: i64 = 5000;
+
+/// Delete the portal's sessions that ended or expired longer than `kept` ago, except the newest
+/// session of each Plex account (its last sign-in, on the owner's Viewer access), and then
+/// every end marker no session holds. A session that is kept keeps its marker: it stays ended.
+/// The deleted sessions and markers, in that order.
+pub async fn prune_sessions(
+    pool: &PgPool,
+    kept: chrono::Duration,
+) -> Result<(u64, u64), sqlx::Error> {
+    let seconds = kept.num_seconds().max(0);
+    let mut sessions = 0;
+    loop {
+        let n = sqlx::query(
+            "DELETE FROM request_sessions WHERE id IN (
+                 SELECT s.id FROM request_sessions s
+                 LEFT JOIN request_session_ends e ON e.token_sha256 = s.token_sha256
+                 WHERE least(s.expires_at, e.at) < now() - make_interval(secs => $1)
+                   AND s.id <> (SELECT n.id FROM request_sessions n
+                                WHERE n.plex_account_id = s.plex_account_id
+                                ORDER BY n.created_at DESC, n.id DESC LIMIT 1)
+                 LIMIT $2)",
+        )
+        .bind(seconds as f64)
+        .bind(PRUNE_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        sessions += n;
+        if n < PRUNE_BATCH as u64 {
+            break;
+        }
+    }
+    let mut markers = 0;
+    loop {
+        let n = sqlx::query(
+            "DELETE FROM request_session_ends WHERE token_sha256 IN (
+                 SELECT e.token_sha256 FROM request_session_ends e
+                 WHERE NOT EXISTS (SELECT FROM request_sessions s
+                                   WHERE s.token_sha256 = e.token_sha256)
+                 LIMIT $1)",
+        )
+        .bind(PRUNE_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        markers += n;
+        if n < PRUNE_BATCH as u64 {
+            break;
+        }
+    }
+    Ok((sessions, markers))
+}
+
 pub async fn face_rules(pool: &PgPool) -> Result<Option<FaceRules>, sqlx::Error> {
-    sqlx::query_as::<_, FaceRules>("SELECT max_seasons, gated_sites, owner_url FROM face_rules")
+    sqlx::query_as::<_, FaceRules>(sqlx::AssertSqlSafe(FACE_RULES.select("")))
         .fetch_optional(pool)
         .await
 }
@@ -1133,11 +1684,9 @@ pub async fn face_my_requests(
     token: &str,
 ) -> Result<Vec<FaceMyRequest>, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
-    let rows = sqlx::query_as::<_, FaceMyRequest>(
-        "SELECT source, id, kind, tmdb_id, seasons, episode_number, title, year, asked_at, status, gate,
-                gate_reason, poster_path, is_4k, needs_identity
-         FROM face_my_requests ORDER BY asked_at DESC, id DESC LIMIT 200",
-    )
+    let rows = sqlx::query_as::<_, FaceMyRequest>(sqlx::AssertSqlSafe(
+        FACE_MY_REQUESTS.select("ORDER BY asked_at DESC, id DESC LIMIT 200"),
+    ))
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1163,10 +1712,9 @@ pub async fn insert_intent(
     w: &IntentWrite<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
-    sqlx::query(
-        "INSERT INTO request_intents (kind, tmdb_id, seasons, title, year, episode_number, episode_tmdb_id, episode_tvdb_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-    )
+    sqlx::query(sqlx::AssertSqlSafe(REQUEST_INTENTS.insert(
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+    )))
     .bind(w.kind)
     .bind(w.tmdb_id)
     .bind(w.seasons)
@@ -1292,4 +1840,80 @@ async fn alter_role_password(
     .execute(connection)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The words between `start` and the next `end` in `text`, with lines joined.
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+        let from = text.find(start).map(|i| i + start.len()).unwrap_or(0);
+        let to = text[from..]
+            .find(end)
+            .map(|i| from + i)
+            .unwrap_or(text.len());
+        &text[from..to]
+    }
+
+    /// The role script grants SELECT on exactly the views of the one list, and INSERT on exactly
+    /// the columns of each table of it: the portal's statements, its readiness and the doctor's
+    /// reading of the role, all made from the list, check what the script gives.
+    #[test]
+    fn the_role_script_grants_the_one_list() {
+        let script = crate::requests::role::SCRIPT;
+        let mut granted: Vec<&str> = between(script, "\nGRANT SELECT ON ", " TO ")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        granted.sort_unstable();
+        let mut listed: Vec<&str> = FACE_READS.iter().map(|r| r.relation).collect();
+        listed.sort_unstable();
+        assert_eq!(granted, listed);
+        for insert in FACE_INSERTS {
+            let line = format!(") ON {} TO", insert.relation);
+            let at = script
+                .find(&line)
+                .unwrap_or_else(|| panic!("the script grants INSERT on {}", insert.relation));
+            let open = script[..at].rfind("GRANT INSERT (").expect("a column list") + 14;
+            assert_eq!(&script[open..at], insert.columns, "{}", insert.relation);
+        }
+        assert!(
+            script.contains(&format!(
+                "GRANT EXECUTE ON FUNCTION {} TO",
+                END_FACE_SESSION.trim_start_matches("public.")
+            )),
+            "the sign-out's function"
+        );
+    }
+
+    /// The readiness check names every view and column of the one list, every insert's columns,
+    /// sequences and the sign-out's function.
+    #[test]
+    fn readiness_is_made_from_the_one_list() {
+        let sql = face_statements();
+        for read in FACE_READS {
+            assert!(
+                sql.contains(&format!(
+                    "PERFORM {} FROM {} LIMIT 0;",
+                    read.columns, read.relation
+                )),
+                "{}",
+                read.relation
+            );
+        }
+        for insert in FACE_INSERTS {
+            assert!(
+                sql.contains(&format!(
+                    "INSERT INTO {} ({})",
+                    insert.relation, insert.columns
+                )),
+                "{}",
+                insert.relation
+            );
+            assert!(sql.contains(&format!("public.{}_id_seq", insert.relation)));
+        }
+        assert!(sql.contains(END_FACE_SESSION) && sql.contains(SESSION_ENDS));
+        assert!(sql.starts_with("DO $$") && sql.ends_with("END $$"));
+    }
 }

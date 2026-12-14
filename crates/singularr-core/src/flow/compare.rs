@@ -1,4 +1,4 @@
-//! What Tdarr holds against what the controller wrote (`docs/processing-controller.md`,
+//! What Tdarr holds against what the controller wrote (`.agent/topics/processing-controller.md`,
 //! section 7): the places a document differs, for Show difference, for Apply's read back and for
 //! the setup pass that finds a flow changed in Tdarr.
 //!

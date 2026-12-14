@@ -419,13 +419,16 @@ struct TitlePlan {
 
 /// Apply an engine's full list of titles. Titles that are new or changed are written, titles
 /// the engine no longer lists are removed with their copies. When the titles carry their
-/// files (movies), the files are applied too.
+/// files (movies), the files are applied too. A title the engine no longer lists stays while one
+/// of `servers` (the configured media servers) lists it and no other manager links it, held by
+/// its Plex rows.
 pub async fn apply_titles(
     pool: &PgPool,
     journal: &Journal,
     engine: &EngineRef,
     titles: Vec<TitleFacts>,
     assess: Arc<dyn Assess>,
+    servers: &[String],
 ) -> Result<ApplyReport, SyncError> {
     let links = store::engine_links(pool, &engine.id).await?;
     if implausible(links.len(), titles.len()) {
@@ -604,11 +607,16 @@ pub async fn apply_titles(
         )
         .await?;
         store::delete_link(tx.conn(), &engine.id, link.engine_title_id).await?;
+        // A title Plex lists and no manager links stays, as when the whole manager goes.
+        store::hold_through_plex(tx.conn(), servers, &[link.title_id]).await?;
         let last = store::links_left(tx.conn(), link.title_id).await? == 0;
         if last {
             store::delete_title(tx.conn(), link.title_id).await?;
-        } else if engine.kind == super::model::TitleKind::Show {
-            // Another engine still holds the show: its seasons are now that engine's alone.
+        } else if engine.kind == super::model::TitleKind::Show
+            && store::linked(tx.conn(), link.title_id).await?
+        {
+            // Another engine still holds the show: its seasons are now that engine's alone. A
+            // show only Plex holds keeps them.
             store::refresh_seasons(tx.conn(), link.title_id).await?;
         }
         roots_changed = true;

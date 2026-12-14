@@ -447,3 +447,116 @@ fn processing_input_keeps_the_approved_bytes_independently_of_later_library_writ
     assert!(stage_input(&roots.staging[0], &other, &job.original, &expected).is_err());
     assert!(!other.exists());
 }
+
+#[test]
+fn a_release_removes_the_retained_copies_only_while_the_receipt_holds() {
+    for mode in [Destination::Replace, Destination::MoveToFolder] {
+        let (area, mut roots, mut job) = fixture();
+        if mode == Destination::MoveToFolder {
+            let exports = area.0.join("exports");
+            fs::create_dir(&exports).unwrap();
+            roots.libraries.push(exports.clone());
+            job.destination = exports.join(job.original.file_name().unwrap());
+            job.mode = mode;
+        }
+        // Nothing to release before a placement finished.
+        assert!(super::filesystem::release(&roots, &job).is_err());
+        place(&roots, &job).unwrap();
+        let journal = roots.libraries[0]
+            .join(".singularr-recovery")
+            .join(job.id.to_string());
+        let backup = journal.join("original");
+        assert_eq!(digest(&backup), *job.expected.as_ref().unwrap());
+        let freed = super::filesystem::release(&roots, &job).unwrap();
+        assert_eq!(freed, job.expected.as_ref().unwrap().bytes);
+        assert!(!backup.exists() && !journal.join("original.verified").exists());
+        // The library's entry stays; the worker's second name of it goes.
+        assert_eq!(digest(&job.destination), job.output);
+        let dest_journal = job
+            .destination
+            .parent()
+            .unwrap()
+            .join(".singularr-recovery");
+        assert!(!dest_journal.join(job.id.to_string()).join("ready").exists());
+        assert!(super::filesystem::receipt(&roots, &job).is_err());
+        assert!(place(&roots, &job).is_err());
+        assert_eq!(super::filesystem::release(&roots, &job).unwrap(), 0);
+        assert_eq!(digest(&job.destination), job.output);
+    }
+    // A library file changed since the placement keeps everything for review.
+    let (_area, roots, job) = fixture();
+    place(&roots, &job).unwrap();
+    fs::rename(&job.destination, job.destination.with_extension("moved")).unwrap();
+    fs::write(&job.destination, b"a later download").unwrap();
+    let error = super::filesystem::release(&roots, &job).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let kept = roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string())
+        .join("original");
+    assert_eq!(digest(&kept), *job.expected.as_ref().unwrap());
+    assert_eq!(fs::read(&job.destination).unwrap(), b"a later download");
+}
+
+#[test]
+fn a_receipt_holds_when_the_placed_file_s_times_and_mode_change() {
+    let (_area, roots, job) = fixture();
+    let placed = place(&roots, &job).unwrap();
+    // A manager's file date setting, a permission setting or an ACL tool touches the files.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let times = fs::FileTimes::new().set_accessed(old).set_modified(old);
+    let retained = roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string())
+        .join("original");
+    for path in [&job.destination, &retained] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(placed)
+    );
+    assert_eq!(
+        super::filesystem::release(&roots, &job).unwrap(),
+        job.expected.as_ref().unwrap().bytes
+    );
+    // The same bytes under another inode are not the placed file.
+    let (_area, roots, job) = fixture();
+    place(&roots, &job).unwrap();
+    let copy = job.destination.with_extension("copy");
+    fs::copy(&job.destination, &copy).unwrap();
+    fs::rename(&copy, &job.destination).unwrap();
+    assert!(super::filesystem::receipt(&roots, &job).is_err());
+}
+
+#[test]
+fn the_sampled_print_reads_sixteen_blocks_of_a_large_file() {
+    let (area, _roots, _job) = fixture();
+    let small = area.0.join("small.bin");
+    fs::write(&small, b"abc").unwrap();
+    let print = sampled_print(&File::open(&small).unwrap()).unwrap();
+    let mut whole = Sha256::new();
+    whole.update(b"3");
+    whole.update(b"abc");
+    assert_eq!(print, format!("sha256:{}", hex::encode(whole.finalize())));
+    let large = area.0.join("large.bin");
+    let size = 17u64 << 20;
+    let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    fs::write(&large, &bytes).unwrap();
+    let mut sampled = Sha256::new();
+    sampled.update(size.to_string().as_bytes());
+    for i in 0..16u64 {
+        let at = ((size - (1 << 20)) * i / 15) as usize;
+        sampled.update(&bytes[at..at + (1 << 20)]);
+    }
+    assert_eq!(
+        sampled_print(&File::open(&large).unwrap()).unwrap(),
+        format!("sha256:{}", hex::encode(sampled.finalize()))
+    );
+}

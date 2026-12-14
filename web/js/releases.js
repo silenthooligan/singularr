@@ -190,6 +190,122 @@
     return true;
   }
 
+  /* A Native grab: a release sent to the download client of its protocol. Where each protocol goes and why it
+     cannot, and the grab of the title open now, come with the search's answer (`grab`). */
+  const sameOffer = (open, r) => !!open && open.connector === r.connector && open.indexer === r.indexer && open.key === r.release;
+  const grabWhy = (grab, r) => {
+    if (!r.protocol) return 'Needs a new search';
+    const route = grab?.[r.protocol];
+    if (!route) return 'Not available';
+    if (route.unavailable) return route.unavailable;
+    if (grab.open && !sameOffer(grab.open, r)) return 'Needs the open grab to settle';
+    return '';
+  };
+  const openLabel = state => (state === 'unknown' ? ['Unconfirmed', 'warn'] : ['Grabbed', 'ok']);
+  const grabAnswer = act => {
+    if (act.state === 'sent' || act.state === 'confirmed') return { ok: true, status: 200, data: { act: act.id, state: act.state, client: act.integration, clientName: nameOf(act.integration) } };
+    if (act.errorClass === 'link_gone') return { ok: false, status: 409, data: { act: act.id, detail: 'Link expired. Search again.' } };
+    if (act.state === 'unknown' && act.result?.already) return { ok: false, status: 409, data: { act: act.id, code: 'singularr.unconfirmed', detail: `Already in ${nameOf(act.integration)}.` } };
+    return MQ.actAnswer(act);
+  };
+  /* A grab followed after its answer: the client's own state once it lists the download. */
+  async function followNative(id, alive, show) {
+    if (!id) return;
+    const until = Date.now() + 15 * 60000;
+    while (alive() && Date.now() < until) {
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      if (!alive()) return;
+      let act;
+      try { act = await MQ.fetchJson(`/acts/${encodeURIComponent(id)}`, { tries: 1 }); } catch { /* A later read can recover. */ }
+      if (!act) continue;
+      const d = act.download;
+      if (d?.client && clientStates[d.status]) {
+        show(`${clientStates[d.status]} in ${nameOf(d.client)}`, d.status === 'failed' ? 'bad' : 'ok');
+        if (['completed', 'failed', 'seeding'].includes(d.status)) return;
+      } else if (act.state === 'unknown') show('Unconfirmed', 'warn');
+      else if (['failed', 'cancelled'].includes(act.state)) {
+        show('Failed', 'bad');
+        MQ.toast(grabAnswer(act).data.detail, 'bad'); return;
+      } else if (['pending', 'sending'].includes(act.state)) show('Waiting', 'info');
+      else show('Grabbed', 'ok');
+    }
+  }
+  async function nativeGrab(t, ask, row, ctl, alive, again = false) {
+    const show = (label, tone) => { row.grabState = { label, tone }; ctl.patch(row); };
+    if (row.grabState && !again) return;
+    /* A release its search did not accept is grabbed only on purpose: a refused one by the owner alone. */
+    if (!again && !row.accepted) {
+      const refused = verdictWord(row) === 'Refused';
+      if (!(await MQ.ask(refused ? 'Grab a refused release?' : 'Grab this release?', verdictNote(row) || row.identity, 'Grab release')) || !alive()) return;
+    }
+    show('Waiting', 'info');
+    /* A release not accepted goes only with the owner's word, given in the dialog above. */
+    let r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/native-grab`, { ...ask, source: row.connector, indexer: row.indexer, release: row.release, again, ...(row.accepted ? {} : { confirmed: true }) });
+    if (!alive()) return;
+    if (r.status === 202) {
+      const act = Number.isSafeInteger(r.data?.id) && r.data.id > 0 && await MQ.follow(r.data.id, () => alive());
+      if (!alive()) return;
+      r = act ? grabAnswer(act) : { ok: false, status: 504, data: { act: r.data?.id, detail: "Couldn't confirm the grab. Check Activity." } };
+    }
+    if (!r.ok) {
+      /* No clear answer, or a release the client holds already: the grab waits for the owner. */
+      const unconfirmed = r.status === 504 || r.data?.code === 'singularr.unconfirmed';
+      if (unconfirmed) { show('Unconfirmed', 'warn'); followNative(r.data?.act, alive, show); }
+      else { row.grabState = null; ctl.patch(row); }
+      MQ.toast(r.data?.detail || r.data?.title || "Couldn't grab", unconfirmed ? 'warn' : 'bad'); return;
+    }
+    show('Grabbed', 'ok');
+    if (r.data?.earlier) {
+      if (await MQ.ask('Grab this release again?', `Sent to ${r.data.clientName} within the last day`, 'Grab again') && alive()) return nativeGrab(t, ask, row, ctl, alive, true);
+      return;
+    }
+    MQ.toast(`Grabbed ${row.name}`, 'ok');
+    followNative(r.data?.act, alive, show);
+  }
+
+  /* Native search: each offer's verdict, the score's parts, and the automatic choice. */
+  const lower = s => s ? s[0].toLowerCase() + s.slice(1) : '';
+  const episodeWords = r => episodes(r);
+  const reasonText = x => x.detail ? `${x.label} · ${x.detail}` : x.label;
+  // Only an ambiguous identity stops it: it is scored and every reason is about the identity.
+  const unconfirmed = r => !r.accepted && r.score != null && r.reasons?.length > 0 && r.reasons.every(x => x.kind === 'identity');
+  const verdictWord = r => r.accepted ? 'Accepted' : unconfirmed(r) ? 'Unconfirmed' : 'Refused';
+  const verdictMark = r => html`<span class="mq-badge" data-tone="${r.accepted ? 'ok' : unconfirmed(r) ? 'warn' : 'mute'}">${verdictWord(r)}</span>`;
+  const verdictNote = r => r.accepted ? r.outcome?.label : r.reasons?.[0] && `${r.reasons[0].label}${r.reasons.length > 1 ? ` +${r.reasons.length - 1}` : ''}`;
+  const verdictCell = r => html`<div class="mq-native-verdict">${verdictMark(r)}${verdictNote(r) ? html`<small>${verdictNote(r)}</small>` : ''}</div>`;
+  const parts = r => (r.parts || []).map(p => ({ label: p.label, points: p.points, muted: !p.counted,
+    why: p.counted ? (p.unknown?.length ? `${p.evidence || p.why} · ${p.unknown.map(lower).join(', ')} unknown` : p.evidence || p.why)
+      : `${p.points < 0 ? 'Not passed' : 'Not counted'} · ${(p.unknown || []).map(lower).join(', ')} unknown` }));
+  const currentText = c => !c || c.state === 'none' ? 'None' : c.state === 'unread' ? 'Not read'
+    : html`${c.files.map(f => html`<span class="mq-native-current"><code>${f.name}</code><small>${[fmt.quality(f.quality), f.edition, `Score ${fmt.num(f.score)}`].filter(Boolean).join(' · ')}</small></span>`)}`;
+
+  function nativeDetails(r, data) {
+    const d = MQ.dialog({
+      title: 'Release details', wide: true,
+      body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
+        ${MQ.kv([['Source', r.source], ['Size', r.size == null ? 'Unknown' : fmt.size(r.size)], ['Seeders', r.seeders == null ? '' : fmt.num(r.seeders)],
+          ['Quality', r.quality ? fmt.quality(r.quality) : 'Unknown'], ['Match', r.identity], ['Episodes', episodes(r)],
+          ['Edition', data.episode == null ? (r.edition || 'None named') : ''], ['Edition evidence', r.editionEvidence], ['Current file', currentText(data.current)]])}
+        <h4>Verdict</h4><div class="mq-release-chips">${verdictMark(r)}</div>
+        ${r.reasons?.length ? html`<ul class="mq-native-reasons">${r.reasons.map(x => html`<li>${reasonText(x)}</li>`)}</ul>` : r.outcome ? html`<p>${reasonText(r.outcome)}</p>` : ''}
+        <h4>Score</h4>${r.score == null ? html`<p class="muted">Not scored</p>` : MQ.trace(parts(r), r.score) || html`<p class="muted">No rule matched</p>`}`,
+      foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
+    });
+    $('[data-copy-name]', d.el)?.addEventListener('click', () => MQ.copy(r.name, 'Release name'));
+  }
+
+  function nativeDecision(data, offers) {
+    const choice = data.decision;
+    if (!choice) return '';
+    const named = choice.offer != null ? offers[choice.offer] : null;
+    const take = choice.action === 'take' && named;
+    return html`<div class="mq-native-decision" data-action="${choice.action}">${MQ.kv([
+      ['Automatic choice', take ? html`<code>${named.name}</code>` : 'None'],
+      ['Reason', choice.reason.detail && !take ? reasonText(choice.reason) : choice.reason.label],
+      ['Release', !take && named ? html`<code>${named.name}</code>` : ''],
+      ['Current file', currentText(data.current)]])}</div>`;
+  }
+
   function nativeLibraries(t) {
     return MQ.live ? (MQ.workspace?.libraries || []).filter(l => l.kind === t.kind && Number.isSafeInteger(l.nativeSearchRevision)) : [];
   }
@@ -214,7 +330,7 @@
     const ready = () => !!form.elements.library.value && (!show || !!form.elements.episode.value);
     submit.disabled = !ready();
     let version = 0, seasonVersion = 0;
-    let timer;
+    let timer, shown = null;
     function readCollected() {
       clearTimeout(timer);
       if (form.elements.source.value==='collected' && ready()) timer=setTimeout(()=>{
@@ -269,24 +385,53 @@
       try {
         const data = await MQ.fetchJson(`/titles/${encodeURIComponent(t.id)}/native-releases?${params}`, { timeout: 90000, tries: 1 });
         if (!drawer.el.isConnected || token !== version) return;
-        const { sources, offers } = data.results;
+        const { sources } = data.results;
+        const offers = data.results.offers.map((o, id) => ({ ...o, id }));
+        const grab = data.grab || null;
+        const ask = { library: lib.id, revision: lib.nativeSearchRevision, season: show ? Number(form.elements.season.value) : null, episode: show ? Number(form.elements.episode.value) : null, edition: show ? null : form.elements.edition.value.trim() || null };
+        const openElsewhere = grab?.open && !offers.some(o => sameOffer(grab.open, o)) ? grab.open : null;
+        const chosen = data.decision?.action === 'take' ? data.decision.offer : null;
+        shown = { data, offers };
         const answered = sources.filter(s => s.status === 'Answered');
         const omitted = sources.reduce((n, s) => n + s.omitted, 0);
         out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}</span></div>
           ${local ? html`<p>Stored releases scored with this library’s current profile. ${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
           <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
           : html`<p>No enabled indexers answered for this source. <a class="mq-link" href="${MQ.to('settings')}#tab=indexers">Manage indexers</a></p>`}
+          ${sources.length || offers.length ? nativeDecision(data, offers) : ''}
+          ${openElsewhere ? html`<p class="mq-native-open"><span class="mq-badge" data-tone="${openLabel(openElsewhere.state)[1]}">${openLabel(openElsewhere.state)[0]}</span> <code>${openElsewhere.release}</code></p>` : ''}
           <div data-native-offers></div>`);
-        if (sources.length) MQ.table($('[data-native-offers]', out), {
+        const alive = () => drawer.el.isConnected && token === version;
+        let ctl = null;
+        if (sources.length) ctl = MQ.table($('[data-native-offers]', out), {
           id:'native-releases',rows:offers,pageSize:25,mobileSort:true,
-          searchPlaceholder:'Filter releases or sources',search:r=>[r.name,r.source,r.quality,r.identity,r.edition].filter(Boolean).join(' '),
-          sort:{key:'score',dir:'desc'},columns:[
-            {key:'name',label:'Release',always:true,td:'c-wrap',m:'main',render:r=>html`<div class="mq-release-name"><code>${r.name}</code><small>${[r.quality,r.edition,r.size && fmt.size(r.size)].filter(Boolean).join(' · ')}</small></div>`},
+          searchPlaceholder:'Filter releases or sources',search:r=>[r.name,r.source,r.quality,r.identity,r.edition,...(r.reasons||[]).map(x=>x.label)].filter(Boolean).join(' '),
+          views:[{ id:'all', label:'All' }, { id:'accepted', label:'Accepted', filter:r => r.accepted }],
+          facets:[{ key:'source', label:'Source', value:r => r.source }],
+          rowAttrs:r => r.id === chosen ? ' data-choice="take"' : '',
+          onRow:r => nativeDetails(r, data),
+          columns:[
+            {key:'name',label:'Release',always:true,td:'c-wrap',m:'main',render:r=>html`<div class="mq-release-name"><span>${r.id === chosen ? html`<strong class="mq-release-current">Automatic choice</strong>` : ''}<button type="button" class="mq-release-detail" data-native-detail="${r.id}"><code>${r.name}</code></button><small>${[fmt.quality(r.quality),r.edition,episodeWords(r),r.size && fmt.size(r.size)].filter(Boolean).join(' · ')}</small></span></div>`},
             {key:'source',label:'Source',m:'sub'},
             {key:'identity',label:'Match',m:'sub'},
-            {key:'score',label:'Profile score',m:'sub',value:r=>r.score,render:r=>html`<span>${r.score ?? '—'}</span><small class="mq-copy-context">${r.profileResult || ''}</small>`},
+            {key:'score',label:'Score',type:'num',m:'sub',value:r=>r.score,render:r=>r.score == null ? html`<span class="muted">Not scored</span>` : fmt.num(r.score)},
+            {key:'verdict',label:'Verdict',m:'side',value:r=>verdictWord(r),render:r=>verdictCell(r)},
+            {key:'grab',label:'',sort:false,always:true,td:'c-actions',m:'sub',live:true,render:r=>{
+              if (r.grabState) return stateMark(r.grabState.label, r.grabState.tone);
+              if (sameOffer(grab?.open, r)) return stateMark(...openLabel(grab.open.state));
+              const why = grabWhy(grab, r);
+              return why ? html`<button type="button" class="mq-btn mq-btn--sm" aria-disabled="true" data-tip="${why}" aria-label="Grab ${r.name}">${icon('download','mq-icon--sm')}Grab</button>`
+                : html`<button type="button" class="mq-btn mq-btn--sm" data-native-grab="${r.id}" aria-label="Grab ${r.name}">${icon('download','mq-icon--sm')}Grab</button>`;
+            }},
           ],empty:{title:answered.length ? 'The responding indexers returned no releases' : 'No indexer could complete this search'},
         });
+        out.onclick = e => {
+          const b = e.target.closest('button[data-native-grab]');
+          if (!b || !ctl) return;
+          e.stopPropagation();
+          const row = offers[Number(b.dataset.nativeGrab)];
+          if (row) nativeGrab(t, ask, row, ctl, alive);
+        };
       } catch (error) {
         if (drawer.el.isConnected && token === version) out.innerHTML = String(MQ.failed(error, 'indexer results'));
       } finally {
@@ -294,8 +439,146 @@
       }
     });
     out.addEventListener('click', e => { if (e.target.closest('[data-retry]:not([data-signin])')) form.requestSubmit(); });
+    out.addEventListener('click', e => {
+      const detail = e.target.closest('[data-native-detail]');
+      const row = detail && shown?.offers[Number(detail.dataset.nativeDetail)];
+      if (row) nativeDetails(row, shown.data);
+    });
     readCollected();
   }
 
-  MQ.releases = { open, button, search, nativeLibraries, openNative };
+  /* Native automatic search: the same search as the list above, the decision's choice sent through the grab. */
+  const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
+  /** Where a Native search can read its offers: the drawer's own choices. */
+  function nativeSources() {
+    const prowlarr = (MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false);
+    return [{ id: 'collected', name: SOURCES.collected, detail: 'Releases already collected' },
+      { id: 'direct', name: SOURCES.direct, detail: 'Live search of each direct indexer' },
+      ...(prowlarr ? [{ id: 'prowlarr', name: SOURCES.prowlarr, detail: 'Live search through Prowlarr' }] : [])];
+  }
+  /** Why no automatic search can send anything, in a control's words; empty when one can. */
+  function autoUnavailable() {
+    const clients = (MQ.workspace?.integrations || []).filter(i => i.role === 'downloads' && (i.actions || []).some(a => a.id === 'grab'));
+    if (!clients.length) return 'Needs a download client';
+    if (clients.some(c => c.actions.some(a => a.id === 'grab' && a.access === 'act'))) return '';
+    return clients.length === 1 ? `Needs write access to ${clients[0].name}` : 'Needs write access to a download client';
+  }
+  const GRAB_STATES = { pending: ['Waiting', 'info'], sending: ['Waiting', 'info'], sent: ['Grabbed', 'ok'], confirmed: ['Grabbed', 'ok'],
+    unknown: ['Unconfirmed', 'warn'], failed: ['Failed', 'bad'], cancelled: ['Canceled', 'bad'] };
+  /* What a run of each source does while it runs. */
+  const SEARCHING = { collected: 'Searching collected releases', direct: 'Searching indexers', prowlarr: 'Searching Prowlarr' };
+  /* The download a hold names, by its release, and its row in Activity: the queue narrowed to that release, on the
+     chip that lists it (a done download is not among the active ones). */
+  const DONE_STAGES = ['seeding', 'completed', 'failed'];
+  function heldDownload(why) {
+    const state = DONE_STAGES.includes(why.stage) ? why.stage : null;
+    return html`<span class="mq-native-download"><code>${why.release}</code><a class="mq-link" href="${MQ.to('activity', null, { q: why.release, state })}">Open in Activity</a></span>`;
+  }
+  /* One result: the choice and its reason, then the grab or why nothing was sent; or why it was not searched, with the
+     download that holds it. A failed one, and one held by a client that couldn't be read, offers Retry once its run
+     ended: a new press, in which what the run sent is held. */
+  function autoResult(one, episode) {
+    const again = html` <button type="button" class="mq-btn mq-btn--sm" data-retry hidden>${icon('refresh', 'mq-icon--sm')}Retry</button>`;
+    if (!one.decision) {
+      const held = one.held;
+      const failed = !held || held.reason.startsWith("Couldn't");
+      const why = held ? held.reason : "Couldn't search";
+      return html`<div class="mq-native-decision" data-action="${failed ? 'failed' : 'hold'}">${MQ.kv([
+        episode ? ['Episode', episode] : null,
+        ['Automatic choice', 'None'],
+        ['Reason', html`${!held && one.error ? html`<span data-tip="${one.error}" aria-description="${one.error}">${why}</span>` : why}${failed ? again : ''}`],
+        held?.release ? ['Download', heldDownload(held)] : null])}</div>`;
+    }
+    const take = one.decision.action === 'take';
+    const reason = one.decision.reason;
+    const grab = one.grab;
+    return html`<div class="mq-native-decision" data-action="${take && grab ? 'take' : 'hold'}">${MQ.kv([
+      episode ? ['Episode', episode] : null,
+      ['Automatic choice', take && one.release ? html`<code>${one.release.name}</code>` : 'None'],
+      ['Reason', !take && reason.detail ? reasonText(reason) : reason.label],
+      ['Release', !take && one.release ? html`<code>${one.release.name}</code>` : ''],
+      ['Grab', grab ? html`<span data-auto-act="${grab.act}">${stateMark(...(GRAB_STATES[grab.state] || GRAB_STATES.pending))}</span>${grab.detail ? html` <small>${grab.detail}</small>` : ''}`
+        : one.notSent ? html`<span class="muted">${one.notSent.reason}</span>` : ''],
+      one.notSent?.release ? ['Download', heldDownload(one.notSent)] : null,
+      ['Releases', fmt.num(one.candidates)]])}</div>`;
+  }
+  /** Search a Native movie, episode or season's wanted episodes and send what the decision takes. The press answers at
+      once with its run; the drawer follows it, each result as soon as it is decided, and a grab to the client's state.
+      A run the server no longer holds (a restart, or long ended) cannot be followed: the journal has every decision. */
+  function autoNative(t, scope, library, source) {
+    const season = scope.season != null && scope.episode == null;
+    const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : season ? scope.label : t.year;
+    const d = MQ.drawer({ title: 'Native automatic search', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-release-drawer' });
+    const body = $('.mq-drawer-body', d.el);
+    const alive = () => d.el.isConnected;
+    const searching = SEARCHING[source] || SEARCHING.collected;
+    const ask = { library: library.id, revision: library.nativeSearchRevision, source };
+    if (scope.season != null) ask.season = scope.season;
+    if (scope.episode != null) ask.episode = scope.episode;
+    const retry = (title, detail) => html`<div class="mq-failed">${MQ.empty(title, '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-retry>${icon('refresh', 'mq-icon--sm')}Retry</button>`)}${detail ? html`<details class="mq-failed-why"><summary>Details</summary><code>${detail}</code></details>` : ''}</div>`;
+    /* A run that cannot be read: forgotten by the server (its decisions are in the journal), or out of reach for now. */
+    const lost = gone => html`<div class="mq-failed">${MQ.empty("Couldn't follow search", '', 'alert', gone
+      ? html`<a class="mq-btn" href="${MQ.to('journal', null, { q: t.title })}">${icon('journal', 'mq-icon--sm')}Open in Journal</a>`
+      : html`<button type="button" class="mq-btn mq-btn--primary" data-follow>${icon('refresh', 'mq-icon--sm')}Retry</button>`)}</div>`;
+    let run = null;
+    let shown = 0;
+    const status = content => { const at = $('[data-auto-status]', body); if (at) at.innerHTML = String(content); };
+    /* The results decided since the last read, added below the others: a grab already followed keeps its state. */
+    function paint() {
+      const searches = run.searches || [];
+      $('[data-auto-count]', body).textContent = season ? (run.episodes?.length ? MQ.plural(run.episodes.length, 'wanted episode') : 'Wanted episodes') : 'Result';
+      const list = $('[data-auto-results]', body);
+      for (const x of searches.slice(shown)) {
+        list.insertAdjacentHTML('beforeend', String(autoResult(x, season ? fmt.ep(x.season, x.episode) : '')));
+        if (x.grab && !['failed', 'cancelled'].includes(x.grab.state)) {
+          const show = (label, tone) => { const at = body.querySelector(`[data-auto-act="${x.grab.act}"]`); if (at) at.innerHTML = String(stateMark(label, tone)); };
+          followNative(x.grab.act, alive, show);
+        }
+      }
+      shown = searches.length;
+      for (const again of list.querySelectorAll('[data-retry]')) again.hidden = run.state === 'running';
+      const next = season && run.episodes ? run.episodes[searches.length] : null;
+      if (run.state === 'running') status(html`<div class="mq-loading" role="status">${next != null ? `Searching ${fmt.ep(scope.season, next)}` : searching}</div>`);
+      else if (run.state === 'failed') status(retry("Couldn't search", run.error));
+      else status(html`${season && run.episodes && !run.episodes.length ? MQ.empty('No wanted episodes', '', 'search') : ''}${searches.some(x => x.grab) ? html`<p><a class="mq-link" href="${MQ.to('activity')}">Open Activity</a></p>` : ''}`);
+    }
+    async function follow() {
+      let misses = 0;
+      while (alive() && run.state === 'running') {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (!alive()) return;
+        try {
+          run = await MQ.fetchJson(`/titles/${encodeURIComponent(t.id)}/native-search/${encodeURIComponent(run.run)}`, { tries: 1, cache: 'no-store' });
+          misses = 0;
+        } catch (e) {
+          if (!alive()) return;
+          if (e?.kind === 'auth') { status(MQ.failed(e, 'search')); return; }
+          if (e?.status === 404 || ++misses >= 20) { status(lost(e?.status === 404)); return; }
+          continue;
+        }
+        if (alive()) paint();
+      }
+    }
+    async function start() {
+      body.innerHTML = String(html`<div class="mq-loading" role="status">${searching}</div>`);
+      const r = await MQ.send('POST', `/titles/${encodeURIComponent(t.id)}/native-search`, ask);
+      if (!alive()) return;
+      /* A refusal says what it needs; a failure on the way offers Retry. */
+      if (!r.ok) { body.innerHTML = String(r.status >= 400 && r.status < 500 && r.data?.title ? MQ.callout(r.data.title, r.data.detail || '', 'bad') : retry("Couldn't search", r.data?.detail || r.data?.title || '')); return; }
+      run = r.data;
+      shown = 0;
+      body.innerHTML = String(html`<div class="mq-release-head"><h3 data-auto-count></h3><span>${[library.name, run.profile, SOURCES[run.source]].filter(Boolean).join(' · ')}</span></div>
+        <div data-auto-results></div><div data-auto-status></div>`);
+      paint();
+      follow();
+    }
+    body.addEventListener('click', e => {
+      if (e.target.closest('[data-retry]:not([data-signin])')) { e.stopPropagation(); start(); }
+      else if (e.target.closest('[data-follow]')) { e.stopPropagation(); status(html`<div class="mq-loading" role="status">${searching}</div>`); follow(); }
+    });
+    start();
+    return d;
+  }
+
+  MQ.releases = { open, button, search, nativeLibraries, openNative, nativeSources, autoUnavailable, autoNative };
 })();

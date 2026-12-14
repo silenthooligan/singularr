@@ -18,7 +18,7 @@
 #
 # The toolchain is the nightly that rust-toolchain.toml asks for, pinned to one date here so a build
 # does not change with the day it runs (RUSTUP_TOOLCHAIN wins over the file).
-ARG RUST_IMAGE=rust:1-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+ARG RUST_IMAGE=rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
 ARG RUNTIME_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG RUST_NIGHTLY=nightly-2026-11-21
 ARG FFMPEG=static
@@ -165,10 +165,13 @@ COPY --from=builder --chown=10001:10001 /build/rules /app/rules
 # The web client: static files that read /api/v1.
 COPY --from=builder --chown=10001:10001 /build/web /app/web
 
+# glibc gives each busy thread a malloc arena of up to 64 MiB and keeps what an arena once held;
+# two arenas keep a long-running process from growing one arena at a time.
 ENV SINGULARR_LISTEN="0.0.0.0:3000" \
     SINGULARR_POLICY="/app/rules/policy.toml" \
     SINGULARR_WEB_DIR="/app/web" \
-    RUST_LOG="info"
+    RUST_LOG="info" \
+    MALLOC_ARENA_MAX="2"
 EXPOSE 3000
 RUN mkdir -p /run/singularr-placement && chown 10001:10001 /run/singularr-placement && chmod 2770 /run/singularr-placement
 USER 10001:10001
