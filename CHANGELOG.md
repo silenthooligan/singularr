@@ -3,6 +3,8 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## Unreleased
+
 ## 0.2.3 (beta)
 
 0.2.3 is cut from the development line, not from the 0.2 maintenance line. Besides its security fixes (under Security below) it carries every change made since 0.2.2, listed here, with their database migrations: back up the database before upgrading, and read the lines that begin with Upgrade.
