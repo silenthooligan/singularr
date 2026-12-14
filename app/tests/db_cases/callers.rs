@@ -343,8 +343,19 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
     }
     let from = [(stranger, &[][..]), (proxy, &owner[..])];
     unknown(&app, 0..5, from).await;
+    // What the platform records reaches the same scrape: the app and the platform share one
+    // `metrics` facade, so one recorder (#213: with two versions of it in the lock file, each had
+    // its own, and the platform's gauges never reached `/metrics`).
+    singularr_platform::observe::engine_up("scrape-check", true);
     let (status, _, first) = served(&app, "GET", "/metrics", stranger, &scrape).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(
+        first
+            .lines()
+            .any(|l| l.starts_with(r#"singularr_engine_up{engine="scrape-check"} 1"#)),
+        "the platform's gauge is not in the scrape:
+{first}"
+    );
     let before = request_series(&first);
     assert!(
         before.iter().any(|s| s.contains(r#"endpoint="unmatched""#)),
