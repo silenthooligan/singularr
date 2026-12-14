@@ -181,6 +181,21 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Change("imports"),
     ),
+    // Native monitoring: a title's choices and states are acquire's reads; a change and Remove
+    // from library are Singularr's own and send nothing.
+    gate_of("get", "/titles/{id}/monitoring", ACQUIRE, Does::Read),
+    gate_of(
+        "put",
+        "/titles/{id}/monitoring",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
+    gate_of(
+        "delete",
+        "/titles/{id}/monitoring",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
     // The acts of the outbox: of the act's own area, integration and action.
     gate_of("get", "/acts/{id}", ACTS, Does::Read),
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
@@ -506,11 +521,20 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
 /// Singularr's own changes, area by area, that a grant can be narrowed to (`singularr: [...]`).
 pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Acquire, "imports", "Retry, cancel and update imports"),
+    (
+        Area::Acquire,
+        "monitoring",
+        "Choose what Native libraries want, which adds titles to the catalog; removing a library's choices removes the titles only they held",
+    ),
     (Area::Processing, "flows", "Change processing flows"),
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),
     (Area::Processing, "queue", "Change the queue"),
-    (Area::Library, "configuration", "Configure libraries"),
+    (
+        Area::Library,
+        "configuration",
+        "Configure libraries; archiving one removes the titles only its choices held",
+    ),
     (Area::Library, "scans", "Scan folders"),
     (Area::Library, "home-movies", "Annotate home movies"),
     (Area::Library, "jobs", "Run jobs"),

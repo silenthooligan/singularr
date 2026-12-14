@@ -523,8 +523,16 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         "download_completed" => "download.completed",
         "download_stuck" => "download.attention",
         "download_orphaned" => "download.orphaned",
-        // A title one more integration lists is no new title.
-        "title_added" if flag("new_to_catalog") != Some(false) => "title.added",
+        // A title one more integration lists is no new title, and one a monitoring choice
+        // brought into the catalog is wanted, not in a library; once the media server lists
+        // that wanted title for the first time (`arrived`), it is a new title.
+        "title_added"
+            if flag("arrived") == Some(true)
+                || (flag("new_to_catalog") != Some(false)
+                    && text("source") != Some("monitoring")) =>
+        {
+            "title.added"
+        }
         "copy_added" => "file.added",
         "copy_replaced"
             if body

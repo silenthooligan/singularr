@@ -469,7 +469,8 @@ pub struct LibraryFacts {
     pub manager: Option<String>,
     /// A native Plex observation without tracked file details is `inPlex`.
     pub state: String,
-    /// Null when no manager supplies monitoring.
+    /// The managers' monitoring; for a title no manager holds, the Native libraries' choice
+    /// (monitored in any active Native library of its kind). Null without either.
     pub monitored: Option<bool>,
     /// The name of the library the title is in: the media server's section, else the
     /// manager's.

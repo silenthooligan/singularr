@@ -209,30 +209,31 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)
             .await?;
         let actor = format!("sync:{}", server.id());
-        for (kind, changes) in [
-            ("title_added", &inventory.added),
-            ("title_updated", &inventory.updated),
-            ("title_removed", &inventory.removed),
+        // A wanted title the server lists for the first time (`arrived`, Native monitoring) is a
+        // title added that is not new to the catalog: the notifier sends it as a new title.
+        for (kind, arrived, changes) in [
+            ("title_added", false, &inventory.added),
+            ("title_added", true, &inventory.arrived),
+            ("title_updated", false, &inventory.updated),
+            ("title_removed", false, &inventory.removed),
         ] {
             for chunk in changes.chunks(300) {
                 let events = chunk
                     .iter()
                     .map(|change| {
-                        crate::core::journal::event(
-                            kind,
-                            "title",
-                            change.id,
-                            &actor,
-                            json!({
-                                "title_id": change.id,
-                                "kind": change.kind,
-                                "title": change.title,
-                                "tmdb_id": change.tmdb_id,
-                                "engine": server.id(),
-                                "new_to_catalog": kind == "title_added",
-                                "gone_from_catalog": kind == "title_removed",
-                            }),
-                        )
+                        let mut body = json!({
+                            "title_id": change.id,
+                            "kind": change.kind,
+                            "title": change.title,
+                            "tmdb_id": change.tmdb_id,
+                            "engine": server.id(),
+                            "new_to_catalog": kind == "title_added" && !arrived,
+                            "gone_from_catalog": kind == "title_removed",
+                        });
+                        if arrived {
+                            body["arrived"] = json!(true);
+                        }
+                        crate::core::journal::event(kind, "title", change.id, &actor, body)
                     })
                     .collect();
                 tx.append(events).await?;

@@ -34,6 +34,7 @@ A page asks for a record by name, `MQ.data('activity.json')`, and never knows wh
 | search | `GET /api/v1/search?q=` (the demo searches `data/search.json`) |
 | the processing page | `GET /api/v1/processing` (`processing.json`), `/processing/flows` (`processing-flows.json`), the form of every flow `/processing/flows/schema` (`processing-flow-schema.json`), a flow's runs `/processing/runs?flow=<workerFlow>` (the demo filters `processing.json`), a flow's own `/processing/flows/{key}` (`processing-flow.json`), its `/tdarr` (`processing-flow-tdarr.json`), `/parity` (`processing-flow-parity.json`), `/versions` (`processing-flow-versions.json`) and `/export` (`processing-flow-export.toml`), and live only: `PUT /processing/flows/{key}`, `DELETE /processing/flows/{key}`, `POST /processing/flows/import`, `POST /processing/flows/{key}/apply` and `/restore`, `/processing/workers/{id}` (the worker: nodes, queue, libraries, flows, resources, history; its changes are POSTs below it), `/processing/rules` (rules, `preview`, `{id}/log`, `{id}/run`); the Send to processing dialog: `/processing/options?title=&file=` (the bridge) and `&service=<worker>` (the processing controller's flows), `POST /processing/plans` (`processing-options.json`), and live only `POST /processing/runs` |
 | a title's releases (live only) | `GET /api/v1/titles/{id}/releases?season=&episode=`: a manager's interactive search with Singularr's verdict beside the manager's (`js/releases.js`); the acts `POST /api/v1/titles/{id}/grab`, `/titles/{id}/search`, `/activity/queue/{id}/import`, `DELETE /activity/queue/{id}?blocklist=`, `POST /api/v1/search` (the wanted list) |
+| a title's monitoring, `monitoring/<id>.json` | `GET /api/v1/titles/{id}/monitoring?library=&season=`: each Native library's choice for the movie or the show and its seasons, with `season` that season's episodes, and the state each reads; the title page reads it for a title no manager holds. `PUT /api/v1/titles/{id}/monitoring` (live only, the owner) changes the choices in one library and answers that library's view; `DELETE /api/v1/titles/{id}/monitoring?library=` (live only, the owner, asked first) is Remove from library: that library's choices go, and the title leaves the catalog when nothing else holds it |
 
 Writes go through `MQ.send(method, path, body)`. A control that cannot act (its service is read-only, absent, or there is no service behind it) is drawn with `MQ.act(label, { needs, kind })`: a disabled button (`aria-disabled="true"`, never the `disabled` attribute, so its tooltip still shows) whose tooltip says what it needs, "Needs write access to Radarr" or "Not available" (`MQ.needTip(needs, kind)`, the name taken from the workspace's integrations). `needs` is `'manager'` (with `kind` `'movie'` or `'show'` where the page knows it), `'requests'`, `'downloads'`, `'server'` or `'processing'`. A menu entry takes `disabled: true, tip: MQ.needTip(...)`; a button a page writes itself takes `MQ.off(needs, kind)`; a table's bulk item without `onClick` takes `needs` and `kind`. Pressing such a control does nothing, and no toast explains it. Only what Singularr owns is saved for real.
 
@@ -126,6 +127,10 @@ One list, one tone each, through `MQ.state(key)`:
 | `missing` | Missing | mute, outlined |
 | `unaired` | Not aired (episodes) | mute |
 | `unreleased` | Not released (movies) | mute |
+| `inPlex` | In Plex (a movie Plex holds, its file not read) | ok |
+| `unverified` | Unverified (an episode Plex holds, its file not read) | mute, outlined |
+| `upgrade` | Can be upgraded (below the quality profile's cutoff) | warn |
+| `unmonitored` | Unmonitored | mute, outlined |
 | `attention` | Needs attention | bad (red) |
 | `failed` | Failed | bad |
 | `declined` | Declined | mute |

@@ -107,6 +107,12 @@ mod native_decision;
 mod native_grab;
 #[path = "db_cases/native_import.rs"]
 mod native_import;
+#[path = "db_cases/native_monitoring.rs"]
+mod native_monitoring;
+#[path = "db_cases/native_monitoring_down.rs"]
+mod native_monitoring_down;
+#[path = "db_cases/native_monitoring_holds.rs"]
+mod native_monitoring_holds;
 #[path = "db_cases/outbound_calls.rs"]
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]

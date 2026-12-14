@@ -243,12 +243,15 @@ fn humanize(kind: &str) -> String {
 
 // Kinds --------------------------------------------------------------------------------------------
 
-/// Every stored kind and the page's word for it. Two stored kinds have more than one: a
+/// Every stored kind and the page's word for it. Three stored kinds have more than one: a title
+/// added is `title.arrived` when the media server lists a wanted title for the first time, a
 /// replaced file is `file.upgraded` when its score rose, and a request's change of status is
 /// `request.<its new status>`.
 pub const KINDS: &[(&str, &str)] = &[
     ("title_added", "title.added"),
+    ("title_added", "title.arrived"),
     ("title_removed", "title.removed"),
+    ("monitoring_changed", "monitoring.changed"),
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
@@ -334,6 +337,7 @@ pub const KINDS: &[(&str, &str)] = &[
 /// The page's word for an event.
 fn page_kind(e: &Event) -> String {
     match e.kind.as_str() {
+        "title_added" if flag(&e.body, "arrived") => "title.arrived".to_string(),
         "copy_replaced" if int(&e.body, "score_delta").is_some_and(|d| d > 0) => {
             "file.upgraded".to_string()
         }
@@ -654,12 +658,45 @@ pub fn summary(e: &Event, names: &Names) -> String {
             .map(|id| names.integration(id))
             .unwrap_or_else(|| "an integration".to_string())
     };
+    // A Native library by the name it had when the event was written.
+    let library = || {
+        text(b, "library_name")
+            .or_else(|| text(b, "library"))
+            .unwrap_or("a library")
+            .to_string()
+    };
     match e.kind.as_str() {
+        "title_added" if flag(b, "arrived") => format!("Listed by {}", integration("engine")),
+        "title_added" if text(b, "source") == Some("monitoring") => {
+            format!("Added when monitored in {}", library())
+        }
         "title_added" => {
             if flag(b, "new_to_catalog") {
                 format!("Added by {}", integration("engine"))
             } else {
                 format!("Also added by {}", integration("engine"))
+            }
+        }
+        "monitoring_changed" if flag(b, "removed") => format!("Removed from {}", library()),
+        "monitoring_changed" => {
+            let verb = if flag(b, "after") {
+                "Monitored"
+            } else {
+                "Unmonitored"
+            };
+            let mut line = format!("{verb} in {}", library());
+            match b.get("replaced").and_then(Value::as_array).map(Vec::len) {
+                Some(1) => line.push_str(", 1 choice replaced"),
+                Some(n) if n > 1 => line.push_str(&format!(", {n} choices replaced")),
+                _ => {}
+            }
+            line
+        }
+        "title_removed" if text(b, "source") == Some("monitoring") => {
+            if flag(b, "archived") {
+                format!("Removed when {} was archived", library())
+            } else {
+                format!("Removed from {}", library())
             }
         }
         "title_removed" => {

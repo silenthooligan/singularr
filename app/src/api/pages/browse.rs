@@ -390,7 +390,17 @@ impl Search {
     fn scope(&self, b: &mut Builder) {
         if let Some(id) = &self.library {
             if self.owner_defined {
+                // What the library's section holds, and what an active Native library has a
+                // choice for (`native_monitoring`), held or not.
                 b.push(" AND b.title_id IN (SELECT title_id FROM defined_plex_titles WHERE id=")
+                    .push_bind(id.clone())
+                    .push(
+                        " UNION SELECT t.id FROM native_monitoring m
+                          JOIN titles t ON t.kind = m.kind AND t.tmdb_id = m.tmdb_id
+                          JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                           AND d.definition->'choices'->>'mode' = 'native'
+                          WHERE m.library_id=",
+                    )
                     .push_bind(id.clone())
                     .push(")");
                 return;

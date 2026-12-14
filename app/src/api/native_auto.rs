@@ -41,12 +41,13 @@
 use super::acquire::not_asked;
 use super::config::conflict_of;
 use super::native_grab::{self, GrabOptions, Offered, Taken, client_name, not_taken};
-use super::native_search::{Found, discover, holding, target};
+use super::native_search::{Found, discover, target};
 use super::processing::{SEND_WAIT, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
+use crate::acquire::wanted::{aired, holding};
 use crate::catalog::{
     configuration::Mode,
     defined::{self, DefinedLibrary},
@@ -67,7 +68,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::Utc;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use serde::{Deserialize, Serialize};
@@ -739,17 +740,6 @@ async fn season_run(s: &AppState, caller: &Caller, ask: &Ask, season: i32, run: 
     }
 }
 
-/// Whether an episode has aired by `now`, from its air date: the date counts as passed once it
-/// has ended everywhere, at 12:00 UTC the day after (UTC-12, the last time zone). The season's
-/// record gives the date alone (TMDB's); an evening episode in the Americas is not searched
-/// before it airs, when only fakes carry its name. No date, not aired.
-fn aired(date: Option<&str>, now: DateTime<Utc>) -> bool {
-    date.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .and_then(|day| day.succ_opt())
-        .and_then(|next| next.and_hms_opt(12, 0, 0))
-        .is_some_and(|ended| now.naive_utc() >= ended)
-}
-
 /// Whether one episode has aired ([`aired`]), by its season's record: one the record does not
 /// list has no date, so it has not.
 async fn has_aired(s: &AppState, ask: &Ask, (season, number): (i32, i32)) -> AppResult<bool> {
@@ -778,7 +768,7 @@ async fn wanted(s: &AppState, ask: &Ask, season: i32) -> AppResult<Vec<i32>> {
         .filter(|e| e.number > 0 && aired(e.air_date.as_deref(), now))
     {
         let holds = holding(
-            s,
+            &s.pool,
             &ask.library,
             title_id,
             Some((season, e.number)),
@@ -950,7 +940,7 @@ async fn one(
         .and_then(|id| policy_now.policy.lane(id));
     // A library that is gone has no revision: -1, never one a search was made under.
     let revision_now = now.as_ref().map_or(-1, |l| l.revision);
-    let held_now = holding(s, library, title_id, episode, &editions, &wanted.tags).await?;
+    let held_now = holding(&s.pool, library, title_id, episode, &editions, &wanted.tags).await?;
     let decision = native::decide(
         &results,
         lane_now.map(|lane| Profile {
@@ -1362,22 +1352,6 @@ pub(super) async fn native_search_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().to_utc()
-    }
-
-    /// A date has aired once it has ended everywhere: at 12:00 UTC the next day.
-    #[test]
-    fn an_episode_airs_once_its_date_has_ended_everywhere() {
-        let date = Some("2026-12-07");
-        assert!(!aired(date, at("2026-12-07T23:59:00Z")));
-        assert!(!aired(date, at("2026-12-08T11:59:59Z")));
-        assert!(aired(date, at("2026-12-08T12:00:00Z")));
-        assert!(aired(date, at("2027-01-01T00:00:00Z")));
-        assert!(!aired(None, at("2027-01-01T00:00:00Z")));
-        assert!(!aired(Some("2026-13-40"), at("2027-01-01T00:00:00Z")));
-    }
 
     fn view(title: &str) -> NativeAutoRun {
         NativeAutoRun {

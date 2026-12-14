@@ -667,6 +667,9 @@ fn scan_changed(music: bool, refused: &ScanRefusal) -> Response {
 pub(super) struct Revision {
     revision: i64,
 }
+/// Archive a library. Its Native monitoring choices hold nothing from then on: the titles only
+/// they held leave the catalog in the same transaction (`title_removed` with `source:
+/// "monitoring"` and `archived`), and the choices stay with the archived library.
 #[utoipa::path(delete,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),Revision),responses((status=204,description="Archived"),(status=409,description="Library changed")))]
 pub(super) async fn archive_library(
     State(s): State<AppState>,
@@ -675,6 +678,8 @@ pub(super) async fn archive_library(
     ApiQuery(q): ApiQuery<Revision>,
 ) -> AppResult<Response> {
     let mut tx = s.journal.begin(&s.pool).await?;
+    // A media server's pass and a change of monitoring wait: what holds a title changes here.
+    crate::catalog::store::lock_inventory(tx.conn()).await?;
     let Some(rec) = defined::archive(tx.conn(), &id, q.revision).await? else {
         let current = defined::read(tx.conn(), &id)
             .await?
@@ -688,14 +693,24 @@ pub(super) async fn archive_library(
             "This library changed. Review it again before archiving.",
         ));
     };
+    let actor = caller.actor();
     tx.append_one(event(
         "library_archived",
         "library",
         &id,
-        &caller.actor(),
+        &actor,
         json!({"revision":rec.revision}),
     ))
     .await?;
+    let chosen = crate::catalog::store::titles_chosen_in(tx.conn(), &id).await?;
+    let gone = crate::catalog::store::remove_unheld_titles(tx.conn(), &chosen).await?;
+    for chunk in gone.chunks(300) {
+        let events = chunk
+            .iter()
+            .map(|t| super::monitoring::title_left(t, &rec, &actor, true))
+            .collect();
+        tx.append(events).await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

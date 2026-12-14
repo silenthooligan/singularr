@@ -22,7 +22,7 @@
 use super::acquire::not_asked;
 use super::acts::{ActView, key_of, mismatch_problem};
 use super::config::conflict_of;
-use super::native_search::{holding, target};
+use super::native_search::target;
 use super::processing::{SEND_WAIT, SYNC_OFF, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
@@ -328,7 +328,15 @@ pub(super) async fn take(
     // The search's verdict holds while the search does: within its minutes, judged by the
     // policy in force now, against the files the library holds now.
     let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
-    let held = holding(s, library, title_id, episode, &editions.list, &wanted.tags).await?;
+    let held = crate::acquire::wanted::holding(
+        &s.pool,
+        library,
+        title_id,
+        episode,
+        &editions.list,
+        &wanted.tags,
+    )
+    .await?;
     let since = chrono::Utc::now() - chrono::Duration::minutes(VERDICT_MINUTES);
     if tie.searched_at < since || tie.policy_hash != policy || tie.held != held.fingerprint() {
         return Ok(Taken::Refused(conflict(

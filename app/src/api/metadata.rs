@@ -575,7 +575,8 @@ fn held_state(detail: &TitleDetail, card_state: Option<&str>) -> String {
 }
 
 /// What the library has of a title, from its catalog detail and what the media servers say
-/// about it (`server`, the most played item first); `servers` make the item's link.
+/// about it (`server`, the most played item first); `servers` make the item's link. `native`:
+/// the Native libraries' choice for a title no manager holds (`store::native_choice`).
 fn library_facts(
     detail: &TitleDetail,
     state: &str,
@@ -583,6 +584,7 @@ fn library_facts(
     libs: &Libraries,
     server: &[TitleServerRow],
     engines: &crate::engines::service::EngineSet,
+    native: Option<bool>,
 ) -> LibraryFacts {
     let engine = detail.engines.first();
     let is_movie = detail.kind == TitleKind::Movie.as_str();
@@ -675,7 +677,10 @@ fn library_facts(
             .find(|e| engines.arr(&e.engine).is_some())
             .map(|e| e.engine.clone()),
         state: state.to_string(),
-        monitored: engine.map(|_| detail.engines.iter().any(|e| e.monitored)),
+        monitored: match engine {
+            Some(_) => Some(detail.engines.iter().any(|e| e.monitored)),
+            None => native,
+        },
         library,
         library_id,
         profile: engine.and_then(|e| e.profile.clone()),
@@ -776,7 +781,10 @@ fn history_item(e: &Event) -> Option<HistoryItem> {
     let detail = match copy {
         Some(c) => body_text(c, "release_name").or_else(|| body_text(c, "relative_path")),
         None if e.subject_type == "download" => body_text(b, "name"),
-        None => body_text(b, "library").map(|l| format!("Added to {l}")),
+        // A title a monitoring choice brought in names its library by its display name.
+        None => body_text(b, "library_name")
+            .or_else(|| body_text(b, "library"))
+            .map(|l| format!("Added to {l}")),
     };
     Some(HistoryItem {
         at: e.at,
@@ -1030,6 +1038,12 @@ async fn title_record(
         let libs = Libraries::load(pool).await?;
         let server = catalog_store::title_server(pool, id).await?;
         let word = held_state(&detail, card_state);
+        // A title no manager holds is monitored as its Native libraries choose.
+        let native = if detail.engines.is_empty() {
+            catalog_store::native_choice(pool, kind.as_str(), tmdb).await?
+        } else {
+            None
+        };
         let mut library = library_facts(
             &detail,
             &word,
@@ -1037,6 +1051,7 @@ async fn title_record(
             &libs,
             &server,
             &state.engines,
+            native,
         );
         // Each file with what processing did or does to it.
         if let Some(editions) = library.editions.as_mut() {

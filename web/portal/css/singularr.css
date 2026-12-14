@@ -1117,6 +1117,18 @@
   .mq-episode-inventory summary span { color: var(--text-2); margin-inline-start: 9px; font-variant-numeric: tabular-nums; }
   .mq-episode-inventory[open] > summary { margin-block-end: 8px; }
   .mq-files-empty .mq-ask { padding: 8px 12px; }
+  /* Native monitoring: each library's Monitored switch with the state it reads; a season's and an episode's beside their state. */
+  .mq-monitoring { display: grid; gap: 2px; margin-block-end: 10px; }
+  .mq-monitor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-block-size: 34px; font-size: var(--fs-md); }
+  .mq-monitor-switch { display: inline-flex; align-items: center; gap: 8px; font-weight: 550; cursor: pointer; }
+  .mq-monitor-library { color: var(--text-2); }
+  .mq-monitor-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+  .mq-monitor-why { color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-mon-cell { display: inline-flex; align-items: center; gap: 8px; }
+  .mq-mon-held { display: inline-flex; }
+  .mq-monitor-slot { display: contents; }
+  .mq-monitor-failed { margin: 5px 0 10px; color: var(--text-2); font-size: var(--fs-sm); }
+  [data-mon-retry] { padding: 4px; color: var(--accent-2); text-decoration: underline; }
   .mq-asset-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(330px, 420px); gap: clamp(20px, 3vw, 44px); align-items: start; }
   .mq-asset-layout > aside { grid-column: 2; grid-row: 1; min-inline-size: 0; }
   .mq-asset-layout > div { grid-column: 1; grid-row: 1; min-inline-size: 0; }

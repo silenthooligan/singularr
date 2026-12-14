@@ -1,0 +1,494 @@
+//! The wanted state of a title in a Native library (GitHub #20): what each monitoring choice
+//! covers, and the one state each scope reads, in the words the product uses: Unmonitored; Not
+//! released (a movie) or Not aired (an episode); Missing; In Plex (a movie) or Unverified (an
+//! episode), its current file unknown; Can be upgraded; Available.
+//!
+//! What a Native library holds ([`holding`]) and whether an episode has aired ([`aired`]) are
+//! read here, for native search and automatic search as for the wanted state.
+
+use crate::catalog::{defined::DefinedLibrary, model::CopyQuery, store};
+use crate::core::error::AppResult;
+use crate::core::model::Paging;
+use crate::metadata::record::Dates;
+use crate::policy::held_context;
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use serde::Serialize;
+use singularr_core::decision::{HeldFile, Holding};
+use singularr_core::edition::EditionList;
+use singularr_core::policy::{Lane, Policy, evaluate};
+use sqlx::PgPool;
+use std::collections::BTreeMap;
+use utoipa::ToSchema;
+
+/// Why a title the media server holds reads In Plex or Unverified: no file of it was read.
+pub const UNKNOWN: &str = "Current file unknown";
+/// Why a held file reads Available whatever its score: the library's quality profile is not in
+/// the policy in force.
+pub const NO_PROFILE: &str = "Quality profile unavailable";
+/// Why a library holds nothing and takes no change.
+pub const ARCHIVED: &str = "Library archived";
+
+/// The state of a movie, a show, a season or an episode in a library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Wanted {
+    /// No choice covers it.
+    Unmonitored,
+    /// A movie that is not out yet ([`released`]).
+    Unreleased,
+    /// An episode that has not aired ([`aired`]).
+    Unaired,
+    /// Nothing of it is held.
+    Missing,
+    /// A movie the media server holds whose file was not read.
+    InPlex,
+    /// An episode of a show the media server holds, its file not read.
+    Unverified,
+    /// A held file scores below the cutoff of the library's quality profile.
+    Upgrade,
+    /// A held file meets the cutoff.
+    Available,
+}
+
+/// A scope's state and the reason beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    pub state: Wanted,
+    pub reason: Option<&'static str>,
+}
+
+impl Reading {
+    pub fn of(state: Wanted) -> Self {
+        Reading {
+            state,
+            reason: None,
+        }
+    }
+}
+
+/// A day as TMDB writes it (`2026-12-07`).
+fn day(text: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+}
+
+/// Whether a day has ended everywhere by `now`: at 12:00 UTC the day after (UTC-12, the last
+/// time zone).
+fn ended(day: NaiveDate, now: DateTime<Utc>) -> bool {
+    day.succ_opt()
+        .and_then(|next| next.and_hms_opt(12, 0, 0))
+        .is_some_and(|end| now.naive_utc() >= end)
+}
+
+/// Whether an episode has aired by `now`, from its air date: the date counts as passed once it
+/// has ended everywhere, at 12:00 UTC the day after (UTC-12, the last time zone). The season's
+/// record gives the date alone (TMDB's); an evening episode in the Americas is not searched
+/// before it airs, when only fakes carry its name. No date, not aired.
+pub fn aired(date: Option<&str>, now: DateTime<Utc>) -> bool {
+    date.and_then(day).is_some_and(|d| ended(d, now))
+}
+
+/// Whether a movie is out by `now`: once the earlier of its digital and physical dates has
+/// passed; without either, 90 days after its theatrical date, else its general release date.
+/// A date passes as an air date does ([`aired`]). No date, not out.
+pub fn released(dates: &Dates, now: DateTime<Utc>) -> bool {
+    let read = |d: &Option<String>| d.as_deref().and_then(day);
+    let home = [read(&dates.digital), read(&dates.physical)]
+        .into_iter()
+        .flatten()
+        .min();
+    let out = match home {
+        Some(d) => Some(d),
+        None => read(&dates.theatrical)
+            .or_else(|| read(&dates.release))
+            .and_then(|d| d.checked_add_signed(TimeDelta::days(90))),
+    };
+    out.is_some_and(|d| ended(d, now))
+}
+
+/// A held file as a decision reads it: its name, its edition, the release as held, and what is
+/// known of it beyond its name, read with the title's tags.
+fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> HeldFile {
+    let parsed = row.held();
+    HeldFile {
+        name: row
+            .relative_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+        edition: editions
+            .read_text(&row.edition_label)
+            .unwrap_or_else(|| editions.unmarked()),
+        ctx: held_context(
+            row.size_bytes,
+            tags,
+            row.original_language.as_deref(),
+            &row.languages,
+            row.media_info.as_ref(),
+            row.indexer_flags.as_deref(),
+        ),
+        parsed,
+    }
+}
+
+/// What a Native library holds for what is searched: the files of its media server section for
+/// the movie or the one episode, read with the title's tags; else, when the section holds the
+/// title, a current file that was not read; else nothing.
+pub async fn holding(
+    pool: &PgPool,
+    library: &DefinedLibrary,
+    title_id: Option<i64>,
+    episode: Option<(i32, i32)>,
+    editions: &EditionList,
+    tags: &[String],
+) -> AppResult<Holding> {
+    let Some(title_id) = title_id else {
+        return Ok(Holding::Nothing);
+    };
+    let section = store::native_section(pool, &library.id).await?;
+    let mut files = Vec::new();
+    if let Some(section) = section {
+        let q = CopyQuery {
+            library: Some(section),
+            season: episode.map(|(season, _)| season),
+            page: None,
+            per_page: None,
+        };
+        let (rows, _) =
+            store::title_copies(pool, title_id, &q, Paging::new(Some(1), Some(200))).await?;
+        for row in rows {
+            if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
+                continue;
+            }
+            files.push(held_file(row, editions, tags));
+        }
+    }
+    if !files.is_empty() {
+        return Ok(Holding::Files(files));
+    }
+    Ok(if store::native_holds(pool, &library.id, title_id).await? {
+        Holding::Unread
+    } else {
+        Holding::Nothing
+    })
+}
+
+/// What a Native library holds of a whole show, read once: each episode's files in its media
+/// server section, and whether the section holds the show.
+pub struct ShowHolding {
+    files: BTreeMap<(i32, i32), Vec<HeldFile>>,
+    held: bool,
+}
+
+impl ShowHolding {
+    /// What the library holds of one episode, as [`holding`] reads it.
+    pub fn episode(&self, season: i32, episode: i32) -> Holding {
+        match self.files.get(&(season, episode)) {
+            Some(files) if !files.is_empty() => Holding::Files(files.clone()),
+            _ if self.held => Holding::Unread,
+            _ => Holding::Nothing,
+        }
+    }
+}
+
+/// What a Native library holds of a show: every file of it in the library's section, page by
+/// page, each under the episodes it holds, read with the title's tags.
+pub async fn show_holding(
+    pool: &PgPool,
+    library: &DefinedLibrary,
+    title_id: Option<i64>,
+    editions: &EditionList,
+    tags: &[String],
+) -> AppResult<ShowHolding> {
+    let mut out = ShowHolding {
+        files: BTreeMap::new(),
+        held: false,
+    };
+    let Some(title_id) = title_id else {
+        return Ok(out);
+    };
+    if let Some(section) = store::native_section(pool, &library.id).await? {
+        let q = CopyQuery {
+            library: Some(section),
+            season: None,
+            page: None,
+            per_page: None,
+        };
+        for page in 1.. {
+            let paging = Paging::new(Some(page), Some(200));
+            let (rows, total) = store::title_copies(pool, title_id, &q, paging).await?;
+            let read = i64::from(paging.page) * i64::from(paging.per_page);
+            let last = rows.len() < paging.per_page as usize || read >= total;
+            for row in rows {
+                let Some(season) = row.season_number else {
+                    continue;
+                };
+                let episodes = row.episode_numbers.clone();
+                let file = held_file(row, editions, tags);
+                for e in episodes {
+                    out.files.entry((season, e)).or_default().push(file.clone());
+                }
+            }
+            if last {
+                break;
+            }
+        }
+    }
+    out.held = store::native_holds(pool, &library.id, title_id).await?;
+    Ok(out)
+}
+
+/// What a library chose for a title, by scope: the movie's or the whole show's own choice, each
+/// season's and each episode's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub title: Option<bool>,
+    pub seasons: BTreeMap<i32, bool>,
+    pub episodes: BTreeMap<(i32, i32), bool>,
+}
+
+impl Chosen {
+    /// The choices of one library, from its rows.
+    pub fn of<'r>(rows: impl IntoIterator<Item = &'r store::MonitoringRow>) -> Self {
+        let mut c = Chosen::default();
+        for r in rows {
+            match (r.season, r.episode) {
+                (None, _) => c.title = Some(r.monitored),
+                (Some(s), None) => {
+                    c.seasons.insert(s, r.monitored);
+                }
+                (Some(s), Some(e)) => {
+                    c.episodes.insert((s, e), r.monitored);
+                }
+            }
+        }
+        c
+    }
+
+    /// A season's choice: its own, else the show's for a regular season; specials (season 0) are
+    /// monitored one by one or as a season.
+    pub fn season(&self, season: i32) -> bool {
+        self.seasons
+            .get(&season)
+            .copied()
+            .or(if season > 0 { self.title } else { None })
+            .unwrap_or(false)
+    }
+
+    /// An episode's choice: its own, else its season's ([`Chosen::season`]).
+    pub fn episode(&self, season: i32, episode: i32) -> bool {
+        self.episodes
+            .get(&(season, episode))
+            .copied()
+            .unwrap_or_else(|| self.season(season))
+    }
+
+    /// Whether any episode of a season can be monitored: its season's choice, or an episode's.
+    pub fn touches(&self, season: i32) -> bool {
+        self.season(season)
+            || self
+                .episodes
+                .iter()
+                .any(|((s, _), monitored)| *s == season && *monitored)
+    }
+
+    /// Whether any choice monitors anything of the title.
+    pub fn any(&self) -> bool {
+        self.title == Some(true)
+            || self.seasons.values().any(|m| *m)
+            || self.episodes.values().any(|m| *m)
+    }
+}
+
+/// A held file's state in the library's quality profile: Available at or above its cutoff, Can
+/// be upgraded below it; Available with its reason when the profile cannot be read.
+fn files_state(files: &[HeldFile], policy: &Policy, lane: Option<&Lane>) -> Reading {
+    let Some(lane) = lane else {
+        return Reading {
+            state: Wanted::Available,
+            reason: Some(NO_PROFILE),
+        };
+    };
+    let best = files
+        .iter()
+        .map(|f| evaluate(policy, lane, &f.parsed, &f.ctx).score)
+        .max();
+    Reading::of(if best.is_some_and(|score| score >= lane.cutoff_score) {
+        Wanted::Available
+    } else {
+        Wanted::Upgrade
+    })
+}
+
+/// A movie's state in a library: its choice, whether it is out ([`released`]), what the library
+/// holds ([`holding`]) and the library's quality profile (`None`: not in the policy in force).
+pub fn movie_state(
+    monitored: bool,
+    out: bool,
+    held: &Holding,
+    policy: &Policy,
+    lane: Option<&Lane>,
+) -> Reading {
+    if !monitored {
+        return Reading::of(Wanted::Unmonitored);
+    }
+    match held {
+        Holding::Files(files) => files_state(files, policy, lane),
+        Holding::Unread => Reading {
+            state: Wanted::InPlex,
+            reason: Some(UNKNOWN),
+        },
+        Holding::Nothing if out => Reading::of(Wanted::Missing),
+        Holding::Nothing => Reading::of(Wanted::Unreleased),
+    }
+}
+
+/// An episode's state in a library, as a movie's ([`movie_state`]) with its own words: Not aired
+/// ([`aired`]) without a file, whatever the media server holds of the show; Unverified for an
+/// aired episode of a show the media server holds.
+pub fn episode_state(
+    monitored: bool,
+    has_aired: bool,
+    held: &Holding,
+    policy: &Policy,
+    lane: Option<&Lane>,
+) -> Reading {
+    if !monitored {
+        return Reading::of(Wanted::Unmonitored);
+    }
+    match held {
+        Holding::Files(files) => files_state(files, policy, lane),
+        _ if !has_aired => Reading::of(Wanted::Unaired),
+        Holding::Unread => Reading {
+            state: Wanted::Unverified,
+            reason: Some(UNKNOWN),
+        },
+        Holding::Nothing => Reading::of(Wanted::Missing),
+    }
+}
+
+/// How much a state asks for: what a season or a show reads first.
+fn urgency(state: Wanted) -> u8 {
+    match state {
+        Wanted::Missing => 0,
+        Wanted::Upgrade => 1,
+        Wanted::Unverified | Wanted::InPlex => 2,
+        Wanted::Available => 3,
+        Wanted::Unaired | Wanted::Unreleased => 4,
+        Wanted::Unmonitored => 5,
+    }
+}
+
+/// The state of a season from its episodes', or of a show from its seasons': the first of
+/// Missing, Can be upgraded, Unverified, Available and Not aired that a monitored part reads,
+/// with that part's reason; `None` when no part is monitored.
+pub fn overall(parts: impl IntoIterator<Item = Reading>) -> Option<Reading> {
+    parts
+        .into_iter()
+        .filter(|r| r.state != Wanted::Unmonitored)
+        .min_by_key(|r| urgency(r.state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    }
+
+    /// A date has aired once it has ended everywhere: at 12:00 UTC the next day.
+    #[test]
+    fn an_episode_airs_once_its_date_has_ended_everywhere() {
+        let date = Some("2026-12-07");
+        assert!(!aired(date, at("2026-12-07T23:59:00Z")));
+        assert!(!aired(date, at("2026-12-08T11:59:59Z")));
+        assert!(aired(date, at("2026-12-08T12:00:00Z")));
+        assert!(aired(date, at("2027-01-01T00:00:00Z")));
+        assert!(!aired(None, at("2027-01-01T00:00:00Z")));
+        assert!(!aired(Some("2026-13-40"), at("2027-01-01T00:00:00Z")));
+    }
+
+    fn dates(theatrical: Option<&str>, digital: Option<&str>, physical: Option<&str>) -> Dates {
+        Dates {
+            theatrical: theatrical.map(str::to_string),
+            digital: digital.map(str::to_string),
+            physical: physical.map(str::to_string),
+            ..Dates::default()
+        }
+    }
+
+    /// A movie is out once its digital or physical date has passed, the earlier one; without
+    /// either, 90 days after it came to theaters, else after its general release date.
+    #[test]
+    fn a_movie_is_out_at_home_or_ninety_days_after_theaters() {
+        let now = at("2026-12-08T12:00:00Z");
+        // At home yesterday, wherever the theaters were.
+        assert!(released(&dates(None, Some("2026-12-07"), None), now));
+        assert!(released(
+            &dates(Some("2026-12-01"), Some("2027-02-01"), Some("2026-12-07")),
+            now
+        ));
+        // At home later: not out, though the theaters were long ago.
+        assert!(!released(
+            &dates(Some("2026-01-01"), Some("2027-01-01"), None),
+            now
+        ));
+        // Theaters only: 90 days on.
+        assert!(released(&dates(Some("2026-09-08"), None, None), now));
+        assert!(!released(&dates(Some("2026-09-09"), None, None), now));
+        let general = Dates {
+            release: Some("2026-09-01".into()),
+            ..Dates::default()
+        };
+        assert!(released(&general, now));
+        assert!(!released(&Dates::default(), now));
+    }
+
+    /// An episode follows its own choice, else its season's, else the show's; specials never
+    /// follow the show.
+    #[test]
+    fn a_choice_covers_what_is_below_it() {
+        let rows = [
+            (None, None, true),
+            (Some(2), None, false),
+            (Some(1), Some(2), false),
+            (Some(2), Some(1), true),
+        ]
+        .map(|(season, episode, monitored)| store::MonitoringRow {
+            library_id: "series".into(),
+            season,
+            episode,
+            monitored,
+            set_by: "user:owner@example.com".into(),
+            set_at: Utc::now(),
+        });
+        let c = Chosen::of(&rows);
+        assert!(c.episode(1, 1) && !c.episode(1, 2) && c.episode(1, 3));
+        assert!(c.episode(2, 1) && !c.episode(2, 2));
+        assert!(!c.season(0) && !c.episode(0, 1));
+        assert!(c.touches(2) && !c.touches(0) && c.any());
+        assert!(!Chosen::default().any());
+    }
+
+    /// A season reads the state that asks the most of its monitored episodes.
+    #[test]
+    fn a_season_reads_what_asks_the_most() {
+        let unverified = Reading {
+            state: Wanted::Unverified,
+            reason: Some(UNKNOWN),
+        };
+        let parts = [
+            Reading::of(Wanted::Available),
+            unverified,
+            Reading::of(Wanted::Unaired),
+            Reading::of(Wanted::Unmonitored),
+        ];
+        assert_eq!(overall(parts), Some(unverified));
+        assert_eq!(
+            overall([Reading::of(Wanted::Unaired), Reading::of(Wanted::Missing)]),
+            Some(Reading::of(Wanted::Missing))
+        );
+        assert_eq!(overall([Reading::of(Wanted::Unmonitored)]), None);
+    }
+}

@@ -31,6 +31,8 @@ pub mod journal;
 mod library_configuration;
 #[cfg(feature = "ssr")]
 pub mod metadata;
+#[cfg(feature = "ssr")]
+pub mod monitoring;
 pub mod naming;
 #[cfg(feature = "ssr")]
 pub mod native_auto;

@@ -13,19 +13,21 @@ use super::{
     state::AppState,
 };
 use crate::{
-    acquire::native::{self, DecisionView, Judge, ResultsView, Target},
+    acquire::{
+        native::{self, DecisionView, Judge, ResultsView, Target},
+        wanted::holding,
+    },
     catalog::{
         configuration::Mode,
         defined::{self, DefinedLibrary},
-        model::{CopyQuery, TitleKind},
+        model::TitleKind,
         store,
     },
     core::{
         error::{AppError, AppResult},
-        model::Paging,
         schema::ProblemDoc,
     },
-    policy::{ActivePolicy, held_context},
+    policy::ActivePolicy,
 };
 use axum::{
     Json,
@@ -35,7 +37,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use singularr_core::{
-    decision::{HeldFile, Holding, Profile},
+    decision::{Holding, Profile},
     edition::EditionList,
     policy::{Lane, Policy, evaluate},
 };
@@ -131,7 +133,7 @@ pub(super) async fn discover(
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let editions = editions.list;
-    let held = holding(s, library, title_id, episode, &editions, &wanted.tags).await?;
+    let held = holding(&s.pool, library, title_id, episode, &editions, &wanted.tags).await?;
     let results = {
         let judge = Judge {
             wanted: &wanted,
@@ -255,7 +257,7 @@ pub(crate) async fn target(
 
 /// The title's tags in its managers: the tags the Connected decision applies the policy's
 /// protections by (`hush-keep` and the like), from every manager that holds the title.
-async fn title_tags(pool: &PgPool, title_id: i64) -> AppResult<Vec<String>> {
+pub(super) async fn title_tags(pool: &PgPool, title_id: i64) -> AppResult<Vec<String>> {
     let mut tags: Vec<String> = Vec::new();
     for engine in store::title_engines(pool, title_id).await? {
         for tag in engine.tags {
@@ -265,79 +267,6 @@ async fn title_tags(pool: &PgPool, title_id: i64) -> AppResult<Vec<String>> {
         }
     }
     Ok(tags)
-}
-
-/// What a Native library holds for what is searched: the files of its media server section for
-/// the movie or the one episode, read with the title's tags; else, when the section holds the
-/// title, a current file that was not read; else nothing.
-pub(crate) async fn holding(
-    s: &AppState,
-    library: &DefinedLibrary,
-    title_id: Option<i64>,
-    episode: Option<(i32, i32)>,
-    editions: &EditionList,
-    tags: &[String],
-) -> AppResult<Holding> {
-    let Some(title_id) = title_id else {
-        return Ok(Holding::Nothing);
-    };
-    let section: Option<String> =
-        sqlx::query_scalar("SELECT library FROM defined_plex_sections WHERE id=$1")
-            .bind(&library.id)
-            .fetch_optional(&s.pool)
-            .await?;
-    let mut files = Vec::new();
-    if let Some(section) = section {
-        let q = CopyQuery {
-            library: Some(section),
-            season: episode.map(|(season, _)| season),
-            page: None,
-            per_page: None,
-        };
-        let (rows, _) =
-            store::title_copies(&s.pool, title_id, &q, Paging::new(Some(1), Some(200))).await?;
-        for row in rows {
-            if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
-                continue;
-            }
-            let parsed = row.held();
-            files.push(HeldFile {
-                name: row
-                    .relative_path
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_string(),
-                edition: editions
-                    .read_text(&row.edition_label)
-                    .unwrap_or_else(|| editions.unmarked()),
-                ctx: held_context(
-                    row.size_bytes,
-                    tags,
-                    row.original_language.as_deref(),
-                    &row.languages,
-                    row.media_info.as_ref(),
-                    row.indexer_flags.as_deref(),
-                ),
-                parsed,
-            });
-        }
-    }
-    if !files.is_empty() {
-        return Ok(Holding::Files(files));
-    }
-    let held: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM defined_plex_titles WHERE id=$1 AND title_id=$2)",
-    )
-    .bind(&library.id)
-    .bind(title_id)
-    .fetch_one(&s.pool)
-    .await?;
-    Ok(if held {
-        Holding::Unread
-    } else {
-        Holding::Nothing
-    })
 }
 
 fn current(holding: &Holding, policy: &Policy, lane: &Lane) -> Current {
@@ -476,7 +405,15 @@ pub(super) async fn releases(
     }
     let revision_now = now.map_or(q.revision, |l| l.revision);
     // What the library holds now: a file imported while the search ran holds the choice.
-    let held_now = holding(&s, &library, title_id, episode, &editions, &wanted.tags).await?;
+    let held_now = holding(
+        &s.pool,
+        &library,
+        title_id,
+        episode,
+        &editions,
+        &wanted.tags,
+    )
+    .await?;
     let profile = Profile {
         lane,
         policy: &policy.hash,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const BATCH: i64 = 128;
 // Bump when the persisted cells, facet semantics or ICU sort keys change.
-const INDEX_FORMAT: &str = "1-icu2.4";
+const INDEX_FORMAT: &str = "2-icu2.4";
 
 /// The owner serves its persisted catalog even when integration sync is disabled.
 pub fn spawn_movie_browse(state: AppState) -> tokio::task::JoinHandle<()> {

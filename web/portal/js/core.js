@@ -297,6 +297,7 @@
     [/^system\.json$/, '/system', j => Array.isArray(j.services)],
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
     [/^collections\.json$/, '/collections', j => !!j && !Array.isArray(j) && !j.items],
+    [/^monitoring\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/monitoring', j => Array.isArray(j.libraries)],
   ];
   /* A cover inside the client is {local: path}. The server may send {live: url} or a plain path: both are read into that. */
   const fixCovers = j => {
@@ -453,6 +454,7 @@
     builtin: ['Built in', 'self'],
   };
   STATES.unreleased = ['Not released', 'mute'];
+  STATES.upgrade = ['Can be upgraded', 'warn'];
   if (MQ.face === 'portal') STATES.processing = ['In progress', 'info'];
   MQ.state = key => { const s = STATES[key] || [key ? String(key)[0].toUpperCase() + String(key).slice(1) : '', 'mute']; return { key, label: s[0], tone: s[1], outline: !!s[2] }; };
   /** A dot and a word: the status form for tables and text. */

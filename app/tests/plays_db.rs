@@ -4577,6 +4577,12 @@ fn down_0071() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+/// The upgrade to 0071 and no further: once a later migration is applied, the down script of
+/// 0071 refuses, as it should, so its tests stop at 71 whatever migrations come after it.
+async fn upgrade_to_0071(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    db::MIGRATOR.run_to(71, pool).await
+}
+
 /// Run the down script of 0071 as one string on one connection. A refusal leaves the script's own
 /// transaction aborted: it is rolled back before the connection goes back to the pool.
 async fn roll_back_0071(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -4676,7 +4682,7 @@ async fn the_down_script_of_0071_gives_back_every_play_it_changed() {
         store_before_0071(p, rows).await;
     }
     let before = plays_state(p).await;
-    db::migrate(p).await.expect("the migrations apply");
+    upgrade_to_0071(p).await.expect("the upgrade applies");
     let first = repair_counts(p).await;
     let saved: i64 = sqlx::query_scalar("SELECT count(*) FROM plays_repair_0071")
         .fetch_one(p)
@@ -4696,7 +4702,7 @@ async fn the_down_script_of_0071_gives_back_every_play_it_changed() {
         .unwrap();
     assert!(newest < 71, "{newest}");
 
-    db::migrate(p).await.expect("0071 applies again");
+    upgrade_to_0071(p).await.expect("0071 applies again");
     assert_eq!(repair_counts(p).await, first);
     t.drop_db().await;
 }
@@ -4713,7 +4719,7 @@ async fn the_down_script_of_0071_refuses_what_the_version_before_cannot_hold() {
     let p = &t.pool;
     db::MIGRATOR.run_to(70, p).await.unwrap();
     store_before_0071(p, REPAIRED).await;
-    db::migrate(p).await.expect("the migrations apply");
+    upgrade_to_0071(p).await.expect("the upgrade applies");
     let migrated = plays_state(p).await;
     let below: i64 = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT max(v)::bigint FROM generate_series(1, 70) v

@@ -605,6 +605,13 @@ fn every_kind() -> Vec<Event> {
             "imports",
             import(json!({"from": "decided", "to": "not_needed", "reason": "Not an upgrade"})),
         ),
+        ev(
+            "monitoring_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television", "season": 1, "episode": null, "episodes": [], "before": null, "after": true, "replaced": [{"season": 1, "episode": 3, "monitored": false}]}),
+        ),
     ]
 }
 
@@ -1018,6 +1025,131 @@ fn a_title_gone_from_the_catalog_keeps_its_page_id() {
     let j = journal_event(&e, &names());
     assert_eq!(j.subject.id, "movie-603");
     assert_eq!(j.summary, "Removed by Radarr HD");
+}
+
+/// A monitoring change reads as the choice in its library, with the choices below it that it
+/// replaced; its scope is the subject's. A title monitoring brought into the catalog says so.
+#[test]
+fn a_monitoring_change_reads_as_the_choice_in_its_library() {
+    let names = names();
+    let body = json!({"title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad",
+        "library": "series", "library_name": "Television", "season": null, "episode": null,
+        "episodes": [], "before": null, "after": true, "replaced": []});
+    let at = |body: &Value| {
+        ev(
+            "monitoring_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            body.clone(),
+        )
+    };
+    let j = journal_event(&at(&body), &names);
+    assert_eq!(j.kind, "monitoring.changed");
+    assert_eq!(j.summary, "Monitored in Television");
+    assert_eq!(
+        (j.subject.id.as_str(), j.subject.label.as_str()),
+        ("show-1396", "Breaking Bad")
+    );
+    let mut off = body.clone();
+    off["before"] = json!(true);
+    off["after"] = json!(false);
+    off["replaced"] = json!([{"season": 1, "episode": 2, "monitored": false},
+        {"season": 2, "episode": null, "monitored": true}]);
+    assert_eq!(
+        summary(&at(&off), &names),
+        "Unmonitored in Television, 2 choices replaced"
+    );
+    off["replaced"] = json!([{"season": 1, "episode": 2, "monitored": false}]);
+    assert_eq!(
+        summary(&at(&off), &names),
+        "Unmonitored in Television, 1 choice replaced"
+    );
+    let mut one = body.clone();
+    one["season"] = json!(1);
+    one["episode"] = json!(3);
+    one["episodes"] = json!([3]);
+    assert_eq!(
+        journal_event(&at(&one), &names).subject.label,
+        "Breaking Bad S01E03"
+    );
+    let added = ev(
+        "title_added",
+        "title",
+        "7",
+        "user:owner@example.com",
+        json!({"title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad",
+            "new_to_catalog": true, "source": "monitoring", "library": "series",
+            "library_name": "Television"}),
+    );
+    assert_eq!(
+        summary(&added, &names),
+        "Added when monitored in Television"
+    );
+}
+
+/// A wanted title the media server lists for the first time reads as arrived, by the server that
+/// listed it, and the kind's filter word finds it. A title only monitoring held reads as removed
+/// from its library, or by its library's archiving; Remove from library reads the same as a
+/// change of monitoring.
+#[test]
+fn a_wanted_title_arrives_and_leaves_in_monitoring_words() {
+    let mut names = names();
+    names
+        .integrations
+        .insert("plex".to_string(), "Plex".to_string());
+    let arrived = ev(
+        "title_added",
+        "title",
+        "7",
+        "sync:plex",
+        json!({"title_id": 7, "kind": "show", "title": "Breaking Bad", "tmdb_id": 1396,
+            "engine": "plex", "new_to_catalog": false, "arrived": true,
+            "gone_from_catalog": false}),
+    );
+    let j = journal_event(&arrived, &names);
+    assert_eq!(
+        (j.kind.as_str(), j.summary.as_str()),
+        ("title.arrived", "Listed by Plex")
+    );
+    assert!(KINDS.contains(&("title_added", "title.arrived")));
+    let removed = json!({"title_id": 7, "kind": "show", "title": "Breaking Bad", "tmdb_id": 1396,
+        "library": "series", "library_name": "Television", "source": "monitoring",
+        "gone_from_catalog": true});
+    let at = |body: &Value| {
+        ev(
+            "title_removed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            body.clone(),
+        )
+    };
+    let j = journal_event(&at(&removed), &names);
+    assert_eq!(
+        (j.kind.as_str(), j.summary.as_str()),
+        ("title.removed", "Removed from Television")
+    );
+    let mut archived = removed.clone();
+    archived["archived"] = json!(true);
+    assert_eq!(
+        summary(&at(&archived), &names),
+        "Removed when Television was archived"
+    );
+    let cleared = ev(
+        "monitoring_changed",
+        "title",
+        "7",
+        "user:owner@example.com",
+        json!({"title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad",
+            "library": "series", "library_name": "Television", "removed": true,
+            "choices": [{"season": null, "episode": null, "monitored": true}]}),
+    );
+    let j = journal_event(&cleared, &names);
+    assert_eq!(
+        (j.kind.as_str(), j.summary.as_str()),
+        ("monitoring.changed", "Removed from Television")
+    );
 }
 
 /// A key is an actor by its id and its name; a key of before keys carried their id, by its name

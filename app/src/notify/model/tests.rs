@@ -150,6 +150,29 @@ fn journal_kinds_map_to_events() {
             Some("title.added"),
         ),
         ("title_added", json!({"new_to_catalog": false}), None),
+        // A title monitoring brought into the catalog is wanted, not added to a library.
+        (
+            "title_added",
+            json!({"new_to_catalog": true, "source": "monitoring"}),
+            None,
+        ),
+        // A wanted title the media server lists for the first time arrived: the new title push,
+        // whatever brought it into the catalog.
+        (
+            "title_added",
+            json!({"new_to_catalog": false, "arrived": true}),
+            Some("title.added"),
+        ),
+        (
+            "title_added",
+            json!({"new_to_catalog": false, "arrived": true, "source": "monitoring"}),
+            Some("title.added"),
+        ),
+        (
+            "title_added",
+            json!({"new_to_catalog": false, "arrived": false}),
+            None,
+        ),
         ("copy_added", none.clone(), Some("file.added")),
         (
             "copy_replaced",

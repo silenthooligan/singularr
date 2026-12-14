@@ -14,7 +14,7 @@
     'account.removed': ['Account removed', 'mute'],
     'download.added': ['Download added', 'info'], 'download.completed': ['Download completed', 'ok'], 'download.attention': ['Needs attention', 'bad'], 'download.orphaned': ['Download orphaned', 'warn'], 'download.removed': ['Download removed', 'mute'],
     'download.forced': ['Import anyway', 'warn'], 'download.dropped': ['Removed from queue', 'mute'], 'release.searched': ['Search accepted', 'info'], 'release.grabbed': ['Release grabbed', 'info'],
-    'title.added': ['Title added', 'info'], 'title.removed': ['Title removed', 'mute'],
+    'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'],
     'file.added': ['File imported', 'ok'], 'file.upgraded': ['Upgraded', 'ok'], 'file.replaced': ['File replaced', 'ok'], 'file.changed': ['File changed', 'mute'], 'file.rescored': ['Score changed', 'mute'], 'file.removed': ['File removed', 'mute'],
     'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'],
     'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'],
