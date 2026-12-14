@@ -24,20 +24,24 @@ pub const SESSIONS_KEEP: Duration = Duration::from_secs(10);
 /// An answer that misses a manager that did not answer is kept a short time only.
 pub const PARTIAL_KEEP: Duration = Duration::from_secs(20);
 
-/// One remembered answer.
+/// What a slot holds: when the answer was made, how long it is kept, and the answer.
+type Held<T> = Option<(Instant, Duration, Arc<T>)>;
+
+/// One remembered answer. It is let go when its keep time passes, not only replaced by the next
+/// one, so a large answer (a whole library's table) is not resident while nobody asks (#228).
 pub struct Slot<T> {
-    cell: Mutex<Option<(Instant, Duration, Arc<T>)>>,
+    cell: Arc<Mutex<Held<T>>>,
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
         Slot {
-            cell: Mutex::new(None),
+            cell: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-impl<T> Slot<T> {
+impl<T: Send + Sync + 'static> Slot<T> {
     /// The answer while it is fresh, else a new one from `fill`, which also says how long to
     /// keep it.
     pub async fn get<F, Fut, E>(&self, fill: F) -> Result<Arc<T>, E>
@@ -51,10 +55,10 @@ impl<T> Slot<T> {
         {
             return Ok(value.clone());
         }
+        // A stale answer goes before the new one is made: the two are not held together.
+        *cell = None;
         let (value, keep) = fill().await?;
-        let value = Arc::new(value);
-        *cell = Some((Instant::now(), keep, value.clone()));
-        Ok(value)
+        Ok(self.keep(&mut cell, value, keep))
     }
 
     /// The same for an answer that is always made.
@@ -69,10 +73,39 @@ impl<T> Slot<T> {
         {
             return value.clone();
         }
+        *cell = None;
         let (value, keep) = fill().await;
+        self.keep(&mut cell, value, keep)
+    }
+
+    /// Hold a new answer, and let it go when its keep time passes unless a newer one replaced
+    /// it by then. Callers that hold it keep their own copy as long as they need it.
+    fn keep(&self, cell: &mut Held<T>, value: T, keep: Duration) -> Arc<T> {
         let value = Arc::new(value);
         *cell = Some((Instant::now(), keep, value.clone()));
+        let (slot, made) = (Arc::downgrade(&self.cell), Arc::downgrade(&value));
+        tokio::spawn(async move {
+            tokio::time::sleep(keep).await;
+            let Some(slot) = slot.upgrade() else {
+                return;
+            };
+            let mut cell = slot.lock().await;
+            // The same answer, not a newer one: the weak reference keeps its place in memory,
+            // so no newer answer can have its address.
+            if cell
+                .as_ref()
+                .is_some_and(|(_, _, held)| std::ptr::eq(Arc::as_ptr(held), made.as_ptr()))
+            {
+                *cell = None;
+            }
+        });
         value
+    }
+
+    /// Whether the slot holds an answer now, fresh or not yet let go.
+    #[cfg(test)]
+    async fn holds(&self) -> bool {
+        self.cell.lock().await.is_some()
     }
 }
 
@@ -179,5 +212,36 @@ mod tests {
         let cache = PageCache::default();
         let d = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
         assert!(Arc::ptr_eq(&cache.calendar(d, d), &cache.calendar(d, d)));
+    }
+
+    /// An answer is let go when its keep time passes, though nobody asks again; one replaced
+    /// before then is let go on its own time.
+    #[tokio::test]
+    async fn an_answer_is_let_go_when_its_keep_time_passes() {
+        let slot: Slot<Vec<u8>> = Slot::default();
+        let held = slot
+            .make(|| async { (vec![7; 1024], Duration::from_millis(40)) })
+            .await;
+        assert!(slot.holds().await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!slot.holds().await, "the answer stayed past its keep time");
+        // A caller that still holds the answer keeps its own copy.
+        assert_eq!(held.len(), 1024);
+        // The first answer's time passes after a second one replaced it: the second stays.
+        let short: Slot<usize> = Slot::default();
+        short.make(|| async { (1, Duration::ZERO) }).await;
+        let second = short.make(|| async { (2, Duration::from_secs(60)) }).await;
+        assert_eq!(*second, 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(short.holds().await);
+        // A failed fill holds nothing.
+        let failed: Slot<usize> = Slot::default();
+        assert!(
+            failed
+                .get(|| async { Err::<(usize, Duration), _>(()) })
+                .await
+                .is_err()
+        );
+        assert!(!failed.holds().await);
     }
 }
