@@ -925,6 +925,20 @@
       if (r.ok) { MQ.toast('Marked not sent', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't mark not sent", 'bad');
     });
   };
+  /** The owner's word that what the request site no longer lists is gone: the requests and accounts its passes
+      hold back go now, the accounts with their portal sessions. `item` is the bell's item: its `holds` go back as
+      they came, and only a hold that is still the same is applied (else 409, with the reason). `done` runs once they
+      are gone. */
+  MQ.applyRemovals = (item, done) => {
+    const what = item?.detail || item?.reason || 'what is no longer listed';
+    const ask = MQ.dialog({ title: `Remove ${what}?`, body: html`<p>Removed accounts lose portal access.</p>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Remove</button>` });
+    $('[data-yes]', ask.el).addEventListener('click', async () => {
+      const r = await MQ.send('POST', '/requests/removals', { holds: item?.holds || [] });
+      ask.close();
+      if (r.ok) { MQ.toast('Removed', 'ok'); done?.(); } else MQ.toast(r.data?.detail || "Couldn't remove", 'bad');
+    });
+  };
   /* Tooltips: any element with data-tip. A control that cannot act carries aria-disabled, never the disabled
      attribute (a disabled button gets no pointer events in some browsers), so its tooltip shows under the pointer
      and on keyboard focus like any other. */
@@ -967,12 +981,25 @@
     if (copy && copy.dataset.copy) { e.preventDefault(); e.stopPropagation(); MQ.copy(copy.dataset.copy, copy.dataset.copied); return; }
   });
   /** Asks the server to read a folder of its own again (the button names the route) and says what it found. Singularr's own
-      catalog changes; no service does. In the demo, where no server can scan, the button becomes a control that cannot act. */
+      catalog changes; no service does. In the demo, where no server can scan, the button becomes a control that cannot act.
+      A button that scans libraries names their kinds (data-scan-kinds="homevideo video") and its page's library
+      (data-scan-library): a scan one of them refused or failed says so in a few words with a link to that library's
+      drawer in Settings, the page's own first, where the folder and the counts are. */
   MQ.scan = async btn => {
     if (!MQ.live) { btn.setAttribute('aria-disabled', 'true'); btn.dataset.tip = 'Not available'; showTip(btn); return; }
     btn.disabled = true;
     const r = await MQ.send('POST', btn.dataset.scan);
     btn.disabled = false;
+    const kinds = (btn.dataset.scanKinds || '').split(' ').filter(Boolean);
+    if (r.status === 502 && kinds.length) {
+      const libs = ((await api('/libraries'))?.libraries || []).filter(l => kinds.includes(l.kind) && (l.scanRefused || l.scanError));
+      const l = libs.find(x => x.id === btn.dataset.scanLibrary) || libs.find(x => x.scanRefused) || libs[0];
+      if (l) {
+        const to = MQ.to('settings', null, { tab: 'libraries', open: l.id });
+        MQ.toast(html`${l.scanRefused ? 'Scan not applied' : 'Scan failed'} <a class="mq-link" href="${to}">Library settings</a>`, 'bad');
+      } else MQ.toast("Couldn't scan", 'bad');
+      return;
+    }
     if (!r.ok) { MQ.toast(r.status === 403 ? 'Scan needs the library scope' : r.data?.detail || r.data?.title || "Couldn't scan", 'bad'); return; }
     const d = r.data || {};
     const parts = [d.added ? `${fmtNum(d.added)} added` : '', d.changed ? `${fmtNum(d.changed)} changed` : '', d.removed ? `${fmtNum(d.removed)} removed` : ''].filter(Boolean);
@@ -1194,12 +1221,15 @@
     $('#mq-bell')?.addEventListener('click', async e => {
       const a = e.currentTarget; const list = ws.attention || (MQ.live ? [] : (await MQ.maybe('home.json'))?.attention || []);
       const all = MQ.to('activity', null, { state: 'attention' });
-      /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. */
+      /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. Removals the
+         request site's passes hold lead to Requests and carry the control that applies them. */
       const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`;
-      const row = x => (x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
+      const row = x => (x.kind === 'removals' ? html`<div style="display:flex;align-items:flex-start">${item({ ...x, href: MQ.to('requests') })}<button type="button" class="mq-btn mq-btn--sm" data-removals style="margin:6px 8px 0 0">Remove</button></div>`
+        : x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
       const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
         : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in Activity</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
       m?.el.addEventListener('click', ev => {
+        if (ev.target.closest('[data-removals]')) { m.close(); MQ.applyRemovals(list.find(x => x.kind === 'removals'), () => location.reload()); return; }
         const d = ev.target.closest('[data-done]'); if (d) { m.close(); MQ.markDone(d.dataset.done, () => location.reload()); return; }
         const b = ev.target.closest('[data-notsent]'); if (!b) return;
         m.close(); MQ.notSent(b.dataset.notsent, () => location.reload());
