@@ -165,10 +165,13 @@ COPY --from=builder --chown=10001:10001 /build/rules /app/rules
 # The web client: static files that read /api/v1.
 COPY --from=builder --chown=10001:10001 /build/web /app/web
 
+# glibc gives each busy thread a malloc arena of up to 64 MiB and keeps what an arena once held;
+# two arenas keep a long-running process from growing one arena at a time.
 ENV SINGULARR_LISTEN="0.0.0.0:3000" \
     SINGULARR_POLICY="/app/rules/policy.toml" \
     SINGULARR_WEB_DIR="/app/web" \
-    RUST_LOG="info"
+    RUST_LOG="info" \
+    MALLOC_ARENA_MAX="2"
 EXPOSE 3000
 RUN mkdir -p /run/singularr-placement && chown 10001:10001 /run/singularr-placement && chmod 2770 /run/singularr-placement
 USER 10001:10001
