@@ -5,6 +5,8 @@ change settings or behavior.
 
 ## Unreleased
 
+- Memory: the server uses the mimalloc allocator, which gives freed memory back to the system where glibc's malloc kept what it once held. The location database of Statistics is read when a lookup needs it and let go after 10 minutes without one, instead of staying in memory. `/metrics` reports the process's memory: `process_resident_memory_bytes`, `process_resident_memory_anonymous_bytes` and `process_resident_memory_peak_bytes`.
+
 ## 0.2.3 (beta)
 
 0.2.3 is cut from the development line, not from the 0.2 maintenance line. Besides its security fixes (under Security below) it carries every change made since 0.2.2, listed here, with their database migrations: back up the database before upgrading, and read the lines that begin with Upgrade.
