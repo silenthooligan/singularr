@@ -278,6 +278,9 @@ pub const KINDS: &[(&str, &str)] = &[
     ("search_sent", "release.searched"),
     ("release_grabbed", "release.grabbed"),
     ("search_decided", "release.decided"),
+    // Failed downloads of Native grabs (GitHub #12).
+    ("download_failed", "download.failed"),
+    ("failed_release_allowed", "release.allowed"),
     ("engine_down", "integration.down"),
     ("engine_up", "integration.up"),
     ("integration_access_changed", "integration.access"),
@@ -841,6 +844,17 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ if n == 0 => labeled("Nothing chosen", reason),
                 _ => labeled(&format!("Nothing chosen from {judged}"), reason),
             }
+        }
+        // A Native grab's download failed in its client, and its release allowed again.
+        "download_failed" => {
+            let client = text(b, "client_name").unwrap_or("its download client");
+            labeled(
+                &format!("Failed in {client}"),
+                text(b, "release").map(str::to_string),
+            )
+        }
+        "failed_release_allowed" => {
+            labeled("Allowed again", text(b, "release").map(str::to_string))
         }
         "download_import_forced" => format!("Import requested from {}", integration("manager")),
         "download_queue_removed" => {

@@ -334,6 +334,63 @@
     mon.root?.querySelector(`[data-mon="${CSS.escape(library.id)}"]:not([data-mon-s]):not([data-mon-e])`)?.focus({ preventScroll: true });
   }
 
+  /* ------------------------------------------------------------- failed releases */
+  /* Failed downloads of Native grabs (`/titles/{id}/failed-releases`): each release whose download failed in its
+     client, refused for its scope (the movie and its cut, or one episode) until the owner allows it again. */
+  const fail = { view: null, root: null, busy: false };
+  /** A failure's scope in a few words: the episode, the cut; nothing for a movie's any cut. */
+  const failScope = f => (f.episode != null ? fmt.ep(f.season, f.episode) : f.edition || '');
+  /** One failed release: the release and where it failed, when, the search it started, and Allow again. */
+  function failRow(f) {
+    const why = monitorTip();
+    const scope = failScope(f);
+    const search = f.allowedAt ? '' : f.search === 'waiting' || f.search === 'skipped' ? f.searchReason || '' : '';
+    const action = f.allowedAt
+      ? html`<span class="mq-badge mq-badge--line" data-tip="${fmt.datetime(f.allowedAt)}">Allowed again</span>`
+      : html`<button type="button" class="mq-btn mq-btn--sm" data-allow="${f.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>Allow again</button>`;
+    return html`<li class="mq-failrel-row" data-failure="${f.id}">
+      <span class="mq-failrel-release mono">${f.release}</span>
+      <span class="mq-failrel-why"><span class="mq-failrel-state"${raw(f.message ? ` data-tip="${MQ.esc(f.message)}"` : '')}>${MQ.stateDot('failed', `Failed in ${f.clientName}`)}</span>${scope ? html`<small>${scope}</small>` : ''}<time datetime="${f.failedAt}" data-tip="${fmt.datetime(f.failedAt)}">${fmt.rel(f.failedAt)}</time>${search ? html`<small class="mq-failrel-search">${search}</small>` : ''}</span>
+      <span class="mq-failrel-action">${action}</span></li>`;
+  }
+  /** The title's failed releases, newest first; nothing when none failed. */
+  function failBlock() {
+    const failures = fail.view?.failures || [];
+    if (!failures.length) return '';
+    return html`<section class="mq-failrel" aria-labelledby="mq-failrel-h"><h3 id="mq-failrel-h" class="mq-failrel-h">Failed releases</h3>
+      <ul class="mq-failrel-list">${failures.map(failRow)}</ul></section>`;
+  }
+  function failPaint() {
+    const block = fail.root && $('[data-failed-releases]', fail.root);
+    if (block) block.innerHTML = String(failBlock());
+  }
+  /** Read the title's failed releases and draw them. A read that fails draws nothing: the list is an aside. */
+  async function wireFailed(t, root) {
+    if (!monitors(t)) return;
+    fail.root = root;
+    fail.view = await MQ.maybe(`failed-releases/${id}.json`);
+    failPaint();
+  }
+  /** Allow again pressed: the refusal lifted; the row is drawn from the answer. */
+  async function failAllow(button) {
+    if (button.getAttribute('aria-disabled') === 'true' || fail.busy) return;
+    const fid = Number(button.dataset.allow);
+    fail.busy = true; button.setAttribute('aria-busy', 'true');
+    const r = await MQ.send('POST', `/titles/${encodeURIComponent(id)}/failed-releases/${fid}/allow`);
+    fail.busy = false; button.removeAttribute('aria-busy');
+    if (!r.ok || r.data?.id !== fid) {
+      const word = 'Couldn’t allow again';
+      MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${word}</span>` : word, 'bad');
+      return;
+    }
+    fail.view.failures = fail.view.failures.map(f => (f.id === fid ? r.data : f));
+    failPaint();
+    MQ.toast('Allowed again', 'ok');
+    // The control is gone: focus stays on its row's word.
+    const badge = fail.root?.querySelector(`[data-failure="${fid}"] .mq-badge`);
+    if (badge) { badge.tabIndex = -1; badge.focus({ preventScroll: true }); }
+  }
+
   async function runSearch(anchor, t, scopes) {
     if (!scopes.length) return;
     const auto = anchor.dataset.mode === 'automatic';
@@ -665,7 +722,7 @@
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
-    const monitoring = html`${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div>` : ''}`;
+    const monitoring = html`${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
     if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
     if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`);
     const real = rows.filter(r => !r.missing);
@@ -788,7 +845,7 @@
       : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
     const opened = (tracked && counts.have > 0) || MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
     return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
-      ${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div>` : ''}
+      ${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
         ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null || monitors(t) ? '' : lib.monitored ? 'Yes' : 'No'],
@@ -1233,6 +1290,7 @@
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
       wireMonitoring(t, root);
+      wireFailed(t, root);
       wireHistory(t, root);
       wireTitleFacts(root);
       fitCast(root);
@@ -1245,6 +1303,8 @@
         const remove = e.target.closest('[data-mon-remove]');
         if (remove) { monitorRemove(remove, t); return; }
         if (e.target.closest('[data-mon-retry]')) { wireMonitoring(t, root); return; }
+        const allow = e.target.closest('[data-allow]');
+        if (allow) { failAllow(allow); return; }
         const rq = e.target.closest('[data-request]');
         if (rq) { MQ.request.open(t, rq.dataset.request === '4K' ? { targets: ['4K'] } : {}); return; }
         if (e.target.closest('[data-credits]')) { fullCredits(t); return; }

@@ -34,7 +34,7 @@ const TMDB: &str = "https://api.themoviedb.org/3";
 const PROWLARR: &str = "http://192.0.2.63:9696";
 const OWNER: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
 /// The show of the season fixture (`tmdb_tv_1396_season_1.json`: episodes 1 and 2 aired, 3 not).
-const SHOW_TVDB: i64 = 81189;
+pub(super) const SHOW_TVDB: i64 = 81189;
 /// A torrent qBittorrent lists, by its hash.
 pub(super) const HASH_1: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
 /// The release of the fixture's film the first grab sends.
@@ -208,7 +208,7 @@ pub(super) struct Fx {
 }
 
 /// A Native library's definition.
-fn native(kind: &str, name: &str, profile: &str, category: &str) -> Value {
+pub(super) fn native(kind: &str, name: &str, profile: &str, category: &str) -> Value {
     json!({"kind": kind, "choices": {"displayName": name, "mode": "native", "manager": null,
         "profile": profile, "visible": true}, "destinations": [], "downloadCategory": category})
 }

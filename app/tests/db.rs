@@ -77,6 +77,13 @@ mod callers;
 mod catalog_and_libraries;
 #[path = "db_cases/episode_workflow.rs"]
 mod episode_workflow;
+
+// Failed downloads of Native grabs (GitHub #12).
+#[path = "db_cases/failed_downloads.rs"]
+mod failed_downloads;
+#[path = "db_cases/failed_downloads_down.rs"]
+mod failed_downloads_down;
+
 #[path = "db_cases/library_configuration.rs"]
 mod library_configuration;
 #[path = "db_cases/library_folders.rs"]

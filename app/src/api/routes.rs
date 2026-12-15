@@ -317,6 +317,8 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::profiles::openapi())
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
+        // Failed downloads of Native grabs (GitHub #12).
+        .merge_from(super::failed_releases::openapi())
         .merge_from(super::acts::openapi())
         .merge_from(super::guides::openapi())
         .merge_from(super::imports::openapi())
@@ -390,6 +392,8 @@ pub fn router_with_plex_authority(
         .merge(super::profiles::router())
         .merge(super::naming::router())
         .merge(super::acquire::router())
+        // Failed downloads of Native grabs (GitHub #12).
+        .merge(super::failed_releases::router())
         .merge(super::acts::router())
         .merge(super::guides::router())
         .merge(super::imports::router())

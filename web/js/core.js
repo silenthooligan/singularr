@@ -300,6 +300,7 @@
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
     [/^collections\.json$/, '/collections', j => !!j && !Array.isArray(j) && !j.items],
     [/^monitoring\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/monitoring', j => Array.isArray(j.libraries)],
+    [/^failed-releases\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/failed-releases', j => Array.isArray(j.failures)],
   ];
   /* A cover inside the client is {local: path}. The server may send {live: url} or a plain path: both are read into that. */
   const fixCovers = j => {

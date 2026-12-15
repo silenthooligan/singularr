@@ -15998,6 +15998,145 @@
         }
       }
     },
+    "/api/v1/titles/{id}/failed-releases": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "A title's releases that failed in their download client, newest first: each refused for its\nscope until it is allowed again.",
+        "description": "**Grant:** `acquire`, whole or narrowed.",
+        "operationId": "failed_releases",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`movie-603` or `show-1396`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedReleases"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/titles/{id}/failed-releases/{failure}/allow": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Allow again: the release is no longer refused for its scope. The record stays, so the same\ndownload is never recorded again. With the grab's grant of the failure's client.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to the integration's `grab`.",
+        "operationId": "allow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`movie-603` or `show-1396`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "failure",
+            "in": "path",
+            "description": "The failure's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedRelease"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`singularr.forbidden`: a key whose grants leave the client's `grab` out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such failure of this title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/titles/{id}/grab": {
       "post": {
         "tags": [
@@ -22996,6 +23135,139 @@
           },
           "value": {
             "type": "string"
+          }
+        }
+      },
+      "FailedRelease": {
+        "type": "object",
+        "description": "One release that failed for a title's scope.",
+        "required": [
+          "id",
+          "act",
+          "library",
+          "release",
+          "indexer",
+          "client",
+          "clientName",
+          "reason",
+          "failedAt",
+          "search"
+        ],
+        "properties": {
+          "act": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The grab whose download failed."
+          },
+          "allowedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Allow again: the refusal lifted, when and by whom."
+          },
+          "allowedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client": {
+            "type": "string",
+            "description": "The download client, by integration id and by name."
+          },
+          "clientName": {
+            "type": "string"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A movie's edition, as the grab asked it."
+          },
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "failedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "indexer": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string",
+            "description": "The Native library, by its id."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client's own word for the download's state."
+          },
+          "reason": {
+            "type": "string",
+            "description": "What its searches say of the release: `Failed in qBittorrent on 2026-12-15`."
+          },
+          "release": {
+            "type": "string"
+          },
+          "search": {
+            "type": "string",
+            "description": "The search the failure starts: `due`, `started`, `waiting` (a press still searches) or\n`skipped`, with why."
+          },
+          "searchReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "searchedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A show's season and episode; absent for a movie."
+          }
+        }
+      },
+      "FailedReleases": {
+        "type": "object",
+        "description": "A title's failed releases.",
+        "required": [
+          "title",
+          "failures"
+        ],
+        "properties": {
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailedRelease"
+            },
+            "description": "Newest first."
+          },
+          "title": {
+            "type": "string",
+            "description": "`movie-603` or `show-1396`."
           }
         }
       },

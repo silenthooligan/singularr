@@ -1,0 +1,938 @@
+//! Failed downloads of Native grabs (GitHub #12). A download its client lists as Failed on two
+//! reads of the downloads pass at least five minutes apart is recorded once: its release is then
+//! refused for the title's scope, in the interactive list and in the automatic search alike, the
+//! scope is no longer held by it, and one automatic search of the scope starts again, three a day
+//! at most. Allow again lifts the refusal. The fixture is the automatic search's: a fake
+//! qBittorrent and a fake SABnzbd answer from the recorded transport, the releases come from the
+//! fixture's feed. The downloads pass's read is the client's listing given to
+//! `acquire::failed::observe`, as the pass gives it; five minutes pass by moving the first read
+//! back. Nothing here reaches a real service.
+
+use super::native_auto_search::{
+    Fx, HASH_1, SHOW_TVDB, WEB_DL, confirm, found, native, offer, setup,
+};
+use super::{
+    Area, Grant, Method, StatusCode, actors_of, acts_runtime, call, deliver_acts, fixture, get_ok,
+    granted,
+};
+use serde_json::{Value, json};
+use singularr::acquire::failed;
+use singularr::acquire::grabs::store as grabs_store;
+use singularr::engines::ClientDownload;
+use singularr::lifecycle::downloads::{Claims, GrabClaim, reconcile};
+use singularr_sdk::indexers::{IndexerOffer, ReleaseLink};
+use sqlx::PgPool;
+use std::time::Duration;
+
+const OWNER: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
+const HASH_2: &str = "D23FE1C06BBA254A9DC9F519B335AA7C1367A88B";
+const HASH_3: &str = "E34FE1C06BBA254A9DC9F519B335AA7C1367A88C";
+const HASH_4: &str = "F45FE1C06BBA254A9DC9F519B335AA7C1367A88D";
+/// The id the recorded SABnzbd history gives its failed job.
+const SAB_JOB: &str = "ae549c12-74ac-4cf8-b54b-7988205bac15";
+const CAPPED: &str = "Failed three times today: search again by hand";
+
+fn films() -> Value {
+    json!({"library": "films", "revision": 1})
+}
+
+/// One press of the automatic search of a title by the owner, followed to its end.
+async fn press(fx: &Fx, title: &str, body: Value) -> (StatusCode, Value) {
+    let path = format!("/api/v1/titles/{title}/native-search");
+    let (status, _, answer) = call(&fx.app, "POST", &path, &OWNER, Some(&body.to_string())).await;
+    if status != StatusCode::ACCEPTED {
+        return (status, answer);
+    }
+    let run = answer["run"].as_u64().expect("the press names its run");
+    let path = format!("/api/v1/titles/{title}/native-search/{run}");
+    for _ in 0..1200 {
+        let (status, _, view) = call(&fx.app, "GET", &path, &OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {view}");
+        if view["state"] != "running" {
+            return (StatusCode::OK, view);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{path} did not end within 60 s");
+}
+
+/// The one search of an answer.
+fn only(answer: &Value) -> &Value {
+    let searches = answer["searches"].as_array().unwrap();
+    assert_eq!(searches.len(), 1, "{answer}");
+    &searches[0]
+}
+
+/// Why a search was not made, and the act it names.
+fn held(one: &Value) -> (Option<&str>, Option<i64>) {
+    (one["held"]["reason"].as_str(), one["held"]["act"].as_i64())
+}
+
+/// A torrent as qBittorrent lists it.
+fn torrent(hash: &str, state: &str) -> Value {
+    json!({"hash": hash.to_lowercase(), "state": state, "name": "Fixture.Film", "tags": "singularr",
+        "progress": 0.25})
+}
+
+/// What qBittorrent lists from now on: these torrents.
+fn lists(fx: &Fx, torrents: &[Value]) {
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/torrents/info",
+        200,
+        &json!(torrents).to_string(),
+    );
+}
+
+/// A usenet release with its link and the provider IDs its indexer gives.
+fn usenet(item: &str, name: &str, tmdb: i64) -> IndexerOffer {
+    let mut offer = offer(item, name, Some(tmdb), None);
+    offer.link = ReleaseLink::new(
+        &format!("https://indexer.example/getnzb/{item}.nzb"),
+        false,
+        None,
+    );
+    assert!(offer.link.is_some());
+    offer
+}
+
+/// The adds qBittorrent was sent.
+fn adds(fx: &Fx) -> usize {
+    fx.recorded
+        .calls_sent()
+        .iter()
+        .filter(|c| c.method == Method::Post && c.url.contains("/api/v2/torrents/add"))
+        .count()
+}
+
+/// The grabs made so far, and the newest.
+async fn grabs(pool: &PgPool) -> (i64, Option<i64>) {
+    sqlx::query_as("SELECT count(*), max(id) FROM acts WHERE kind = 'client' AND action = 'grab'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn events(pool: &PgPool, kind: &str) -> Vec<(String, Value)> {
+    sqlx::query_as("SELECT actor, body FROM events WHERE kind = $1 ORDER BY id")
+        .bind(kind)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The release a grab sent.
+async fn release_of(pool: &PgPool, act: i64) -> String {
+    sqlx::query_scalar("SELECT release FROM native_grabs WHERE act_id = $1")
+        .bind(act)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// One read of the downloads pass: the client's listing, and the failures it recorded.
+async fn read(fx: &Fx, client: &str) -> usize {
+    let c = fx.st.engines.download_client(client).expect("the client");
+    let listing = c.listing().await.expect("the client answers");
+    failed::observe(&fx.t.pool, &fx.st.journal, client, &listing.downloads)
+        .await
+        .unwrap()
+}
+
+/// Five minutes and more since the first read that listed a download as Failed.
+async fn later(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE native_grabs SET failed_seen_at = failed_seen_at - interval '6 minutes'
+         WHERE failed_seen_at IS NOT NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A client's listing stored as the downloads pass stores it, so Activity lists its downloads.
+async fn store(fx: &Fx, client: &str, listing: Vec<ClientDownload>) {
+    let ids: Vec<String> = listing.iter().map(|d| d.download_id.clone()).collect();
+    let mut claims = Claims {
+        complete: true,
+        ..Claims::default()
+    };
+    claims.grabbed = GrabClaim::of(
+        grabs_store::claimed(&fx.t.pool, client, &ids)
+            .await
+            .unwrap(),
+    );
+    reconcile(&fx.t.pool, &fx.st.journal, client, listing, &claims)
+        .await
+        .unwrap();
+    let mut conn = fx.t.pool.acquire().await.unwrap();
+    grabs_store::listed(&mut conn, client, &ids).await.unwrap();
+}
+
+/// The failed releases of a title, as the owner reads them.
+async fn failures(fx: &Fx, title: &str) -> Vec<Value> {
+    let answer = get_ok(&fx.app, &format!("/api/v1/titles/{title}/failed-releases")).await;
+    answer["failures"].as_array().cloned().unwrap_or_default()
+}
+
+/// The reason a failure gives, by its day.
+fn reason(client: &str, failure: &Value) -> String {
+    let day = &failure["failedAt"].as_str().expect("when it failed")[..10];
+    format!("Failed in {client} on {day}")
+}
+
+/// The automatic search of `movie-603` with only `WEB_DL` found: its grab sent, confirmed by a
+/// read of qBittorrent as `HASH_1`.
+async fn grabbed(fx: &Fx) -> i64 {
+    found(fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(fx, "movie-603", films()).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let act = only(&answer)["grab"]["act"].as_i64().expect("a grab");
+    confirm(fx, act, HASH_1).await;
+    act
+}
+
+/// The newest grab's torrent, `hash`, failed in qBittorrent and recorded by two reads five
+/// minutes apart: the failure.
+async fn fails(fx: &Fx, hash: &str) -> Value {
+    lists(fx, &[torrent(hash, "error")]);
+    assert_eq!(read(fx, "qbittorrent").await, 0);
+    later(&fx.t.pool).await;
+    assert_eq!(read(fx, "qbittorrent").await, 1);
+    let act = grabs(&fx.t.pool).await.1;
+    failures(fx, "movie-603")
+        .await
+        .into_iter()
+        .find(|f| f["act"].as_i64() == act)
+        .expect("the newest grab's failure")
+}
+
+/// qBittorrent lists a grab's torrent as Failed on one read, and again on a read within five
+/// minutes: nothing is recorded, and the download still holds the movie.
+#[tokio::test]
+async fn a_failed_torrent_read_once_records_nothing() {
+    let Some(fx) = setup("failed_downloads_one_read").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    lists(&fx, &[torrent(HASH_1, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert_eq!(failures(&fx, "movie-603").await, Vec::<Value>::new());
+    assert!(events(pool, "download_failed").await.is_empty());
+    let (_, answer) = press(&fx, "movie-603", films()).await;
+    assert_eq!(
+        held(only(&answer)),
+        (Some("Failed in qBittorrent"), Some(act)),
+        "{answer}"
+    );
+    fx.t.drop_db().await;
+}
+
+/// Two reads five minutes apart that list the torrent as Failed record it once, with the grab's
+/// release, the client and its word, journaled once by the client's read; a third read records
+/// nothing more. A read between them that lists it downloading starts the five minutes again.
+#[tokio::test]
+async fn two_reads_five_minutes_apart_record_a_failed_torrent_once() {
+    let Some(fx) = setup("failed_downloads_two_reads").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    lists(&fx, &[torrent(HASH_1, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    lists(&fx, &[torrent(HASH_1, "downloading")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    later(pool).await;
+    lists(&fx, &[torrent(HASH_1, "error")]);
+    assert_eq!(
+        read(&fx, "qbittorrent").await,
+        0,
+        "the five minutes start again"
+    );
+    later(pool).await;
+    assert_eq!(read(&fx, "qbittorrent").await, 1);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    later(pool).await;
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    let all = failures(&fx, "movie-603").await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    let f = &all[0];
+    assert_eq!(
+        (
+            &f["act"],
+            &f["release"],
+            &f["client"],
+            &f["clientName"],
+            &f["message"]
+        ),
+        (
+            &json!(act),
+            &json!(WEB_DL),
+            &json!("qbittorrent"),
+            &json!("qBittorrent"),
+            &json!("error")
+        ),
+        "{f}"
+    );
+    assert_eq!(f["reason"], reason("qBittorrent", f), "{f}");
+    assert_eq!(f["allowedAt"], Value::Null, "{f}");
+    let journaled = events(pool, "download_failed").await;
+    assert_eq!(journaled.len(), 1, "{journaled:?}");
+    assert_eq!(journaled[0].0, "sync:qbittorrent");
+    assert_eq!(journaled[0].1["release"], WEB_DL);
+    // Activity: the download reads Failed, with the reason and the client's word.
+    let client = fx.st.engines.download_client("qbittorrent").unwrap();
+    store(
+        &fx,
+        "qbittorrent",
+        client.listing().await.unwrap().downloads,
+    )
+    .await;
+    let queue = get_ok(&fx.app, "/api/v1/activity/queue").await;
+    let id = format!("q-{}", HASH_1.to_lowercase());
+    let row = queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("{queue}"));
+    assert_eq!(
+        (
+            &row["stage"],
+            &row["attention"]["reason"],
+            &row["attention"]["message"]
+        ),
+        (
+            &json!("failed"),
+            &json!(reason("qBittorrent", f)),
+            &json!("error")
+        ),
+        "{row}"
+    );
+    fx.t.drop_db().await;
+}
+
+/// The automatic search of `movie-603` with only the usenet release `nzb-1`, named `name`,
+/// found: its grab sent to SABnzbd and named by the id SABnzbd gave it, `SAB_JOB`, which the
+/// recorded history lists as Failed.
+async fn sab_grabbed(fx: &Fx, name: &str) -> i64 {
+    found(fx, vec![usenet("nzb-1", name, 603)]).await;
+    fx.recorded.answer(
+        Method::Get,
+        "mode=addurl",
+        200,
+        &json!({"status": true, "nzo_ids": [SAB_JOB]}).to_string(),
+    );
+    // The history's jobs finished an hour ago: inside the window the history is read over.
+    let finished_at = (chrono::Utc::now().timestamp() - 3600).to_string();
+    fx.recorded.answer(
+        Method::Get,
+        "mode=history",
+        200,
+        &fixture("sabnzbd/history.json").replace("1795580820", &finished_at),
+    );
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(fx, "movie-603", films()).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let act = only(&answer)["grab"]["act"].as_i64().expect("a grab");
+    deliver_acts(&fx.st).await;
+    let download: Option<String> =
+        sqlx::query_scalar("SELECT download_id FROM native_grabs WHERE act_id = $1")
+            .bind(act)
+            .fetch_one(&fx.t.pool)
+            .await
+            .unwrap();
+    assert_eq!(download, Some(SAB_JOB.to_ascii_uppercase()));
+    act
+}
+
+/// SABnzbd's failed job, a usenet grab named by the id SABnzbd gave it, is recorded the same way:
+/// nothing on one read, once on two reads five minutes apart, nothing more on a third.
+#[tokio::test]
+async fn a_failed_usenet_job_is_recorded_the_same_way() {
+    let Some(fx) = setup("failed_downloads_usenet").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let name = "Fixture.Film.1999.1080p.WEB-DL.x265-NZB";
+    let act = sab_grabbed(&fx, name).await;
+    assert_eq!(read(&fx, "sabnzbd").await, 0);
+    assert!(failures(&fx, "movie-603").await.is_empty());
+    later(pool).await;
+    assert_eq!(read(&fx, "sabnzbd").await, 1);
+    assert_eq!(read(&fx, "sabnzbd").await, 0);
+    let all = failures(&fx, "movie-603").await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    let f = &all[0];
+    assert_eq!(
+        (&f["act"], &f["release"], &f["client"], &f["clientName"]),
+        (
+            &json!(act),
+            &json!(name),
+            &json!("sabnzbd"),
+            &json!("SABnzbd")
+        ),
+        "{f}"
+    );
+    assert_eq!(f["reason"], reason("SABnzbd", f), "{f}");
+    assert_eq!(events(pool, "download_failed").await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// A failed usenet job refuses a release by its name among usenet releases only: a torrent of the
+/// same name in the collected releases, whose protocol only its kept link names, is not refused,
+/// and the failure's search takes it.
+#[tokio::test]
+async fn a_failed_usenet_job_leaves_a_torrent_of_the_same_name_free() {
+    let Some(fx) = setup("failed_downloads_protocol").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let name = "Fixture.Film.1999.1080p.WEB-DL.x265-NZB";
+    sab_grabbed(&fx, name).await;
+    assert_eq!(read(&fx, "sabnzbd").await, 0);
+    later(pool).await;
+    assert_eq!(read(&fx, "sabnzbd").await, 1);
+    let all = failures(&fx, "movie-603").await;
+    let why = reason("SABnzbd", &all[0]);
+    found(&fx, vec![offer("rel-t", name, Some(603), None)]).await;
+    // The interactive list of the collected releases: the job refused, the torrent not.
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    let offers = list["results"]["offers"].as_array().unwrap();
+    let of = |key: &str| {
+        offers
+            .iter()
+            .find(|o| o["release"] == key)
+            .unwrap_or_else(|| panic!("{key}: {list}"))
+    };
+    let (nzb, tor) = (of("nzb-1"), of("rel-t"));
+    assert_eq!(
+        (
+            &nzb["protocol"],
+            &nzb["accepted"],
+            &nzb["reasons"][0]["label"]
+        ),
+        (&json!("usenet"), &json!(false), &json!(why)),
+        "{list}"
+    );
+    assert_eq!(
+        (&tor["name"], &tor["protocol"], &tor["accepted"]),
+        (&json!(name), &json!("torrent"), &json!(true)),
+        "{list}"
+    );
+    assert!(
+        tor["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["code"] != "failed_download"),
+        "{list}"
+    );
+    // The failure's search takes the torrent.
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (1, 0, 0));
+    let act = grabs(pool).await.1.unwrap();
+    let taken: (String, String) =
+        sqlx::query_as("SELECT release_key, protocol FROM native_grabs WHERE act_id = $1")
+            .bind(act)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(taken, ("rel-t".to_string(), "torrent".to_string()));
+    fx.t.drop_db().await;
+}
+
+/// A client that cannot be read records nothing and keeps the title held: a press says so and
+/// sends nothing, the searches again start nothing. Read again, still Failed minutes after the
+/// first read, the failure is recorded.
+#[tokio::test]
+async fn a_client_that_cannot_be_read_keeps_the_title_held() {
+    let Some(fx) = setup("failed_downloads_unread").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    lists(&fx, &[torrent(HASH_1, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    fx.recorded
+        .fail(Method::Get, "/api/v2/torrents/info", "connection refused");
+    later(pool).await;
+    let client = fx.st.engines.download_client("qbittorrent").unwrap();
+    assert!(client.listing().await.is_err());
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!(passed.started, 0);
+    assert!(failures(&fx, "movie-603").await.is_empty());
+    let (_, answer) = press(&fx, "movie-603", films()).await;
+    assert_eq!(
+        held(only(&answer)),
+        (Some("Couldn't read qBittorrent"), Some(act)),
+        "{answer}"
+    );
+    assert_eq!(adds(&fx), 1);
+    lists(&fx, &[torrent(HASH_1, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 1);
+    assert_eq!(failures(&fx, "movie-603").await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// After a failure the movie is free: a press searches it again, and the release that failed is
+/// refused with the failure's reason, by the automatic search and in the interactive list. A key
+/// cannot grab it; the owner can, after confirming.
+#[tokio::test]
+async fn after_a_failure_the_title_is_free_and_its_release_is_refused() {
+    let Some(fx) = setup("failed_downloads_refused").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    let failure = fails(&fx, HASH_1).await;
+    let why = reason("qBittorrent", &failure);
+    // The automatic search: not held, the release refused, nothing sent.
+    let (_, answer) = press(&fx, "movie-603", films()).await;
+    let one = only(&answer);
+    assert_eq!(one["held"], Value::Null, "{answer}");
+    assert_eq!(
+        (
+            &one["decision"]["action"],
+            &one["decision"]["reason"]["label"]
+        ),
+        (&json!("hold"), &json!(why)),
+        "{answer}"
+    );
+    assert_eq!((adds(&fx), grabs(pool).await.0), (1, 1));
+    // The interactive list: Refused, with the reason first.
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    let offer = &list["results"]["offers"][0];
+    assert_eq!(offer["name"], WEB_DL, "{list}");
+    assert_eq!(offer["accepted"], false, "{list}");
+    assert_eq!(
+        (&offer["reasons"][0]["code"], &offer["reasons"][0]["label"]),
+        (&json!("failed_download"), &json!(why)),
+        "{list}"
+    );
+    assert_eq!(list["decision"]["reason"]["label"], why, "{list}");
+    let grab = |confirmed: bool| {
+        json!({"library": "films", "revision": 1, "source": offer["connector"],
+            "indexer": offer["indexer"], "release": offer["release"], "again": true,
+            "confirmed": confirmed})
+        .to_string()
+    };
+    let path = "/api/v1/titles/movie-603/native-grab";
+    let (key, _) = granted(
+        &fx.st,
+        "Torrents",
+        vec![Grant::only(Area::Acquire, &[("qbittorrent", &["grab"])])],
+    )
+    .await;
+    let as_key = [("authorization", key.as_str())];
+    let (status, _, refused) = call(&fx.app, "POST", path, &as_key, Some(&grab(true))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["title"], "Not accepted", "{refused}");
+    let (status, _, refused) = call(&fx.app, "POST", path, &OWNER, Some(&grab(false))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["title"], "Confirmation needed", "{refused}");
+    let running = acts_runtime(&fx.st);
+    let (status, _, taken) = call(&fx.app, "POST", path, &OWNER, Some(&grab(true))).await;
+    running.stop().await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::ACCEPTED,
+        "{status}: {taken}"
+    );
+    assert_eq!((adds(&fx), grabs(pool).await.0), (2, 2));
+    fx.t.drop_db().await;
+}
+
+/// A recorded failure of a movie with no file starts one automatic search of it, journaled as
+/// started by the failed download, which takes the next release. Three such searches of the movie
+/// in a day; the fourth failure waits, says why, and a press still searches.
+#[tokio::test]
+async fn a_failure_searches_its_scope_again_three_times_a_day_at_most() {
+    let Some(fx) = setup("failed_downloads_search").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![
+            offer("rel-1", WEB_DL, Some(603), None),
+            offer(
+                "rel-2",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-ABC",
+                Some(603),
+                None,
+            ),
+            offer(
+                "rel-3",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-DEF",
+                Some(603),
+                None,
+            ),
+            offer(
+                "rel-4",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-XYZ",
+                Some(603),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let (_, answer) = press(&fx, "movie-603", films()).await;
+    running.stop().await;
+    assert!(only(&answer)["grab"]["act"].is_i64(), "{answer}");
+    let mut sent = Vec::new();
+    for (n, hash) in [HASH_1, HASH_2, HASH_3, HASH_4].into_iter().enumerate() {
+        let act = grabs(pool).await.1.unwrap();
+        sent.push(release_of(pool, act).await);
+        confirm(&fx, act, hash).await;
+        let failure = fails(&fx, hash).await;
+        let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+        let now = failures(&fx, "movie-603").await;
+        let this = now.iter().find(|f| f["id"] == failure["id"]).unwrap();
+        if n < 3 {
+            assert_eq!((passed.started, passed.waiting), (1, 0), "failure {n}");
+            assert_eq!(this["search"], "started", "{this}");
+            // The search took another release and sent it.
+            assert_eq!(grabs(pool).await.0, n as i64 + 2, "failure {n}");
+        } else {
+            assert_eq!((passed.started, passed.waiting), (0, 1), "failure {n}");
+            assert_eq!(
+                (&this["search"], &this["searchReason"]),
+                (&json!("waiting"), &json!(CAPPED)),
+                "{this}"
+            );
+            assert_eq!(grabs(pool).await.0, 4);
+        }
+        // Each failure searches once at most.
+        let again = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+        assert_eq!((again.started, again.waiting), (0, 0));
+    }
+    sent.sort();
+    sent.dedup();
+    assert_eq!(sent.len(), 4, "each search took another release: {sent:?}");
+    // The searches the failures started, each by the failed download.
+    let decided = events(pool, "search_decided").await;
+    let by_failure: Vec<&(String, Value)> = decided
+        .iter()
+        .filter(|(_, body)| body["failure"].is_i64())
+        .collect();
+    assert_eq!(by_failure.len(), 3, "{decided:?}");
+    assert!(
+        by_failure
+            .iter()
+            .all(|(actor, _)| actor == "user:failed-download"),
+        "{decided:?}"
+    );
+    // A press still searches: every release refused, the decision holds.
+    let (_, answer) = press(&fx, "movie-603", films()).await;
+    let one = only(&answer);
+    assert_eq!(one["held"], Value::Null, "{answer}");
+    assert_eq!(one["decision"]["action"], "hold", "{answer}");
+    assert_eq!(grabs(pool).await.0, 4);
+    fx.t.drop_db().await;
+}
+
+/// Allow again: a key without the grab's grant of the failure's client is refused; the owner
+/// lifts the refusal, journaled, and the record stays, so no later read records it again.
+#[tokio::test]
+async fn allow_again_lifts_the_refusal_for_the_owner_and_never_for_a_key_without_the_grant() {
+    let Some(fx) = setup("failed_downloads_allow").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    let failure = fails(&fx, HASH_1).await;
+    let id = failure["id"].as_i64().unwrap();
+    let path = format!("/api/v1/titles/movie-603/failed-releases/{id}/allow");
+    for grants in [
+        vec![Grant::only(Area::Acquire, &[])],
+        vec![Grant::only(Area::Acquire, &[("sabnzbd", &["grab"])])],
+    ] {
+        let (key, _) = granted(&fx.st, "Reader", grants).await;
+        let as_key = [("authorization", key.as_str())];
+        let (status, _, list) = call(
+            &fx.app,
+            "GET",
+            "/api/v1/titles/movie-603/failed-releases",
+            &as_key,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["failures"].as_array().map(Vec::len), Some(1), "{list}");
+        let (status, _, refused) = call(&fx.app, "POST", &path, &as_key, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "singularr.forbidden", "{refused}");
+    }
+    assert!(events(pool, "failed_release_allowed").await.is_empty());
+    let (status, _, allowed) = call(&fx.app, "POST", &path, &OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    assert_eq!(allowed["allowedBy"], "user:owner@example.com", "{allowed}");
+    assert!(allowed["allowedAt"].is_string(), "{allowed}");
+    assert_eq!(
+        actors_of(pool, "failed_release_allowed").await,
+        vec!["user:owner@example.com".to_string()]
+    );
+    // The list takes the release again.
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    let offer = &list["results"]["offers"][0];
+    assert_eq!(
+        (&offer["name"], &offer["accepted"]),
+        (&json!(WEB_DL), &json!(true)),
+        "{list}"
+    );
+    // The record stays, allowed: the download still failed in qBittorrent records nothing more.
+    later(pool).await;
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    let all = failures(&fx, "movie-603").await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0]["allowedAt"], allowed["allowedAt"]);
+    // Allowed already: the same answer.
+    let (status, _, again) = call(&fx.app, "POST", &path, &OWNER, None).await;
+    assert_eq!(
+        (status, &again["allowedAt"]),
+        (StatusCode::OK, &allowed["allowedAt"])
+    );
+    assert_eq!(events(pool, "failed_release_allowed").await.len(), 1);
+    fx.t.drop_db().await;
+}
+
+/// A Connected library is its manager's: a grab of a library switched to Connected, and a
+/// manager's own torrent, failed on reads five minutes apart, record nothing and start nothing.
+#[tokio::test]
+async fn a_connected_library_is_untouched() {
+    let Some(fx) = setup("failed_downloads_connected").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    sqlx::query(
+        "UPDATE defined_libraries
+         SET definition = jsonb_set(definition, '{choices,mode}', '\"connected\"'),
+             revision = revision + 1
+         WHERE id = 'films'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    lists(&fx, &[torrent(HASH_1, "error"), torrent(HASH_2, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    later(pool).await;
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 0, 0));
+    assert!(failures(&fx, "movie-603").await.is_empty());
+    assert!(events(pool, "download_failed").await.is_empty());
+    assert_eq!((adds(&fx), grabs(pool).await.0), (1, 1));
+    fx.t.drop_db().await;
+}
+
+/// A grab whose import placed its download is no failed download. Its torrent read Failed after
+/// the import (`error`, or `missingFiles` once its files were cleaned from the download folder) on
+/// reads five minutes apart records nothing, refuses nothing and starts no search: the import
+/// standing placed, examined again beside the file it placed, and closed imported with its file in
+/// the media server.
+#[tokio::test]
+async fn a_grab_whose_import_is_done_is_never_recorded_as_failed() {
+    let Some(fx) = setup("failed_downloads_imported").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    let import: i64 = sqlx::query_scalar(
+        "INSERT INTO native_imports (grab_act_id, client, download_id, library_id,
+             library_revision, kind, tmdb_id, title_id, title, profile, release, protocol, state)
+         SELECT act_id, client, download_id, library_id, library_revision, kind, tmdb_id,
+             title_id, title, profile, release, protocol, 'placed'
+         FROM native_grabs WHERE act_id = $1
+         RETURNING id",
+    )
+    .bind(act)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_import_files (import_id, ordinal, relative, source, kind, state)
+         VALUES ($1, 0, 'Fixture.Film.mkv', '/downloads/Fixture.Film/Fixture.Film.mkv', 'video',
+                 'placed')",
+    )
+    .bind(import)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (state, file, word) in [
+        ("placed", "placed", "error"),
+        ("found", "placed", "error"),
+        ("imported", "in_server", "missingFiles"),
+    ] {
+        sqlx::query(
+            "UPDATE native_imports
+             SET state = $2, closed_at = CASE WHEN $2 = 'imported' THEN now() END
+             WHERE id = $1",
+        )
+        .bind(import)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE native_import_files SET state = $2 WHERE import_id = $1")
+            .bind(import)
+            .bind(file)
+            .execute(pool)
+            .await
+            .unwrap();
+        lists(&fx, &[torrent(HASH_1, word)]);
+        assert_eq!(read(&fx, "qbittorrent").await, 0, "{state}");
+        later(pool).await;
+        assert_eq!(read(&fx, "qbittorrent").await, 0, "{state}");
+    }
+    assert!(failures(&fx, "movie-603").await.is_empty());
+    assert!(events(pool, "download_failed").await.is_empty());
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    let offer = &list["results"]["offers"][0];
+    assert_eq!(
+        (&offer["name"], &offer["accepted"]),
+        (&json!(WEB_DL), &json!(true)),
+        "{list}"
+    );
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 0, 0));
+    assert_eq!((adds(&fx), grabs(pool).await.0), (1, 1));
+    fx.t.drop_db().await;
+}
+
+/// A failed grab of an episode its library holds: the failure is recorded and its release refused,
+/// and its search is skipped as a movie's with a file is, so no other release of the episode is
+/// taken. The file came to the library after the grab, by another way.
+#[tokio::test]
+async fn a_failed_grab_of_an_episode_the_library_holds_starts_no_search() {
+    let Some(fx) = setup("failed_downloads_held_episode").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    // A Native show library over the media server section `s2`, which holds nothing of the show.
+    let mut definition = native("show", "Held shows", "shows-hd", "tv");
+    definition["plexSource"] = json!({"source": "plex-a", "machine": "m1", "section": "2",
+        "kind": "show"});
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex-a', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+           VALUES ('s2', 'Shows', 'show', 'plex-a', '2', 'm1');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO defined_libraries (id, creation_key, definition) VALUES ('held', 'held', $1)",
+    )
+    .bind(definition)
+    .execute(pool)
+    .await
+    .unwrap();
+    let name = "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP";
+    found(&fx, vec![offer("ep-2", name, None, Some(SHOW_TVDB))]).await;
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library": "held", "revision": 1, "season": 1, "episode": 2}),
+    )
+    .await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let act = only(&answer)["grab"]["act"].as_i64().expect("a grab");
+    confirm(&fx, act, HASH_1).await;
+    // The section now holds the show with a file of episode 2.
+    sqlx::raw_sql(
+        "INSERT INTO title_server (server, rating_key, library_id, title_id)
+           SELECT 'plex-a', '1396', 's2', id FROM titles WHERE ext_key = 'show:1396';
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             season_number, episode_numbers, relative_path, release_name,
+                             name_source, size_bytes, parsed, held)
+           SELECT id, 's2', 'plex-a', 1, 2, 1, '{2}',
+                  'Breaking Bad/Season 01/Breaking.Bad.S01E02.720p.HDTV.x264-GRP.mkv',
+                  'Breaking.Bad.S01E02.720p.HDTV.x264-GRP', 'scene', 1073741824, '{}', '{}'
+           FROM titles WHERE ext_key = 'show:1396';",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    lists(&fx, &[torrent(HASH_1, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    later(pool).await;
+    assert_eq!(read(&fx, "qbittorrent").await, 1);
+    let all = failures(&fx, "show-1396").await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        (&all[0]["release"], &all[0]["season"], &all[0]["episode"]),
+        (&json!(name), &json!(1), &json!(2)),
+        "{all:?}"
+    );
+    let why = reason("qBittorrent", &all[0]);
+    // Another release of the episode, which the search would take.
+    found(
+        &fx,
+        vec![offer(
+            "ep-2b",
+            "Breaking.Bad.S01E02.1080p.WEB-DL.x265-ABC",
+            None,
+            Some(SHOW_TVDB),
+        )],
+    )
+    .await;
+    // The release that failed is refused in the episode's list.
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/show-1396/native-releases?library=held&revision=1&season=1&episode=2",
+    )
+    .await;
+    let failed_one = list["results"]["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["release"] == "ep-2")
+        .unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(
+        (&failed_one["accepted"], &failed_one["reasons"][0]["label"]),
+        (&json!(false), &json!(why)),
+        "{list}"
+    );
+    // No search: the failure's is skipped with a movie's words, and nothing more is sent.
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 0, 1));
+    let now = failures(&fx, "show-1396").await;
+    assert_eq!(
+        (&now[0]["search"], &now[0]["searchReason"]),
+        (&json!("skipped"), &json!("In the library")),
+        "{now:?}"
+    );
+    assert_eq!((adds(&fx), grabs(pool).await.0), (1, 1));
+    assert!(
+        events(pool, "search_decided")
+            .await
+            .iter()
+            .all(|(_, body)| !body["failure"].is_i64())
+    );
+    fx.t.drop_db().await;
+}

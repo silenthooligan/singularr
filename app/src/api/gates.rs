@@ -118,6 +118,14 @@ pub const GATES: &[Gate] = &[
         Does::Change("indexers"),
     ),
     gate_of("get", "/titles/{id}/native-releases", ACQUIRE, Does::Read),
+    // Failed downloads of Native grabs: the list is acquire's read; Allow again is the grab's.
+    gate_of("get", "/titles/{id}/failed-releases", ACQUIRE, Does::Read),
+    gate_of(
+        "post",
+        "/titles/{id}/failed-releases/{failure}/allow",
+        ACQUIRE,
+        Does::Act(&["grab"]),
+    ),
     gate_of("get", "/titles/{id}/releases", ACQUIRE, Does::Read),
     gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
     gate_of(
