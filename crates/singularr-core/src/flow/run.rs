@@ -12,7 +12,9 @@
 //!   their settings and verdicts, and the output. Its fields are the ones the toolkit's launcher
 //!   and step runner read, and its shape is the one T1's fixtures hold. A probe's settings keep
 //!   the words of schema 2 there: `clean`, `grainy` and `grainy_when` for the flow's `under`,
-//!   `over` and `over_when`.
+//!   `over` and `over_when`. A verify step's settings there are its health check alone: the
+//!   node only decodes, and Singularr makes the step's other checks at the hand-back from the
+//!   plan ([`super::verify`]).
 
 use super::{
     After, Condition, FileFacts, Flow, Height, ImportMode, Kind, Step, StepKind, Then, To,
@@ -571,6 +573,42 @@ pub struct RunFile<'a> {
     pub recycle: Option<&'a str>,
 }
 
+/// The settings of a step the node is given: a verify step's without the checks Singularr makes
+/// at the hand-back ([`super::verify::AT_HANDBACK`]), every other step's as planned.
+pub fn node_settings(kind: StepKind, settings: &Value) -> Value {
+    let mut out = settings.clone();
+    if kind == StepKind::Verify
+        && let Some(map) = out.as_object_mut()
+    {
+        for key in super::verify::AT_HANDBACK {
+            map.remove(key);
+        }
+    }
+    out
+}
+
+/// The node checked the verify step at run step `index` itself: the run's `run.json`, as the stage
+/// wrote it, gives that step a check Singularr makes at the hand-back now. A run staged before the
+/// hand-back made them keeps its node's verdict, so no output is verified twice to two verdicts.
+pub fn node_checked(run_json: &Value, index: usize) -> bool {
+    let step = &run_json["steps"][index];
+    step["kind"] == StepKind::Verify.id()
+        && step["settings"].as_object().is_some_and(|m| {
+            super::verify::AT_HANDBACK
+                .iter()
+                .any(|k| m.contains_key(*k))
+        })
+}
+
+/// The node was given nothing of the verify step at run step `index`: the run's `run.json`, as the
+/// stage wrote it, gives that step no setting (a verify step without a health check, every check
+/// of it Singularr's at the hand-back). The hand-back then needs no record of the node's for it.
+pub fn node_given_nothing(run_json: &Value, index: usize) -> bool {
+    let step = &run_json["steps"][index];
+    step["kind"] == StepKind::Verify.id()
+        && step["settings"].as_object().is_some_and(|m| m.is_empty())
+}
+
 /// The `run.json` of a run, schema 2: the frame the launcher holds a run to (`schema`, `file`,
 /// `toolkit`), the steps the step runner runs with their settings and verdicts, and the output.
 pub fn run_json(r: &RunFile<'_>, plan: &Plan) -> Value {
@@ -578,7 +616,8 @@ pub fn run_json(r: &RunFile<'_>, plan: &Plan) -> Value {
         .steps
         .iter()
         .map(|s| {
-            let mut entry = json!({"kind": s.kind.id(), "settings": s.settings});
+            let mut entry =
+                json!({"kind": s.kind.id(), "settings": node_settings(s.kind, &s.settings)});
             if let Some(v) = &s.verdict {
                 entry["verdict"] = json!({"outcome": v.outcome, "value": v.value});
             }
@@ -1054,5 +1093,98 @@ to = "manager"
         assert_eq!(language_code_of_tag("deu"), Some("deu"));
         assert_eq!(language_code_of_tag("tlh"), None);
         assert_eq!(language_code_of_tag(""), None);
+    }
+
+    const VERIFIED: &str = r#"
+[flow]
+key = "verified"
+name = "Verified"
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+
+[[step]]
+kind = "verify"
+health = "quick"
+tracks_agree = { share = 0.02 }
+video_coverage = 0.9
+size = { min_share = 0.1, max_share = 0.9 }
+
+[output]
+to = "manager"
+"#;
+
+    fn file_of(plan_steps_hash: &str) -> RunFile<'_> {
+        RunFile {
+            run: "20261214T120000Z-0000ab01",
+            created: "2026-12-14T12:00:00Z",
+            trigger: "hand",
+            requested_by: "owner",
+            flow: "verified",
+            version: 1,
+            steps_hash: plan_steps_hash,
+            toolkit: None,
+            source: Source {
+                path: "/library/Film (2001)/Film (2001).mkv",
+                size: 1000,
+                fingerprint: None,
+                root: "plex",
+            },
+            manager: None,
+            original_language: None,
+            file: "Film (2001).mkv",
+            recycle: None,
+        }
+    }
+
+    /// The node only decodes: run.json gives a verify step its health check alone, and the plan
+    /// keeps the step's other checks for the hand-back. A run.json that gives the node one of them
+    /// is a run staged before, whose node checked them.
+    #[test]
+    fn the_node_is_asked_the_health_check_alone() {
+        let flow = Flow::from_toml(VERIFIED).unwrap();
+        let p = plan(
+            &flow,
+            &facts("Film (2001) [Bluray-1080p].mkv", 1000, None),
+            &Chosen::new(),
+        )
+        .unwrap();
+        let at = p
+            .steps
+            .iter()
+            .position(|s| s.kind == StepKind::Verify)
+            .unwrap();
+        assert_eq!(
+            p.steps[at].settings,
+            json!({"health": "quick", "tracks_agree": {"share": 0.02}, "video_coverage": 0.9,
+                   "size": {"min_share": 0.1, "max_share": 0.9}})
+        );
+        let hash = flow.steps_hash();
+        let written = run_json(&file_of(&hash), &p);
+        assert_eq!(written["steps"][at]["kind"], json!("verify"));
+        assert_eq!(written["steps"][at]["settings"], json!({"health": "quick"}));
+        // Every other step's settings as planned.
+        assert_eq!(written["steps"][0]["settings"], p.steps[0].settings);
+        assert!(!node_checked(&written, at));
+        // Without a health check the node has nothing of the step's to do.
+        let mut bare = p.clone();
+        bare.steps[at].settings = json!({"video_coverage": 0.9});
+        let bare_written = run_json(&file_of(&hash), &bare);
+        assert_eq!(bare_written["steps"][at]["settings"], json!({}));
+        assert!(node_given_nothing(&bare_written, at));
+        assert!(!node_given_nothing(&written, at), "the health check");
+        // A run.json staged before this: the node checked the step's video coverage.
+        let mut before = written.clone();
+        before["steps"][at]["settings"]["video_coverage"] = json!(0.9);
+        assert!(node_checked(&before, at));
+        assert!(!node_checked(&before, 0), "no verify step");
+        assert!(!node_checked(&json!({}), at), "no steps written");
+        let mut before = bare_written.clone();
+        before["steps"][at]["settings"]["video_coverage"] = json!(0.9);
+        assert!(!node_given_nothing(&before, at));
+        assert!(!node_given_nothing(&bare_written, 0), "no verify step");
+        assert!(!node_given_nothing(&json!({}), at), "no steps written");
     }
 }

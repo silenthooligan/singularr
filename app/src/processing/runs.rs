@@ -915,12 +915,13 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             return Err(format!("the run folder could not be written: {e}"));
         }
     };
-    // Read the approved staged copy in the background, before enqueueing it for conversion.
+    // Read the approved staged copy in the background, before enqueueing it for conversion: its
+    // picture's running time and its tracks, what the hand-back verifies the output against.
     let runtime = if plan.output.to == singularr_core::flow::To::CheckOnly {
         None
     } else {
-        let Ok(seconds) =
-            crate::core::media::primary_video_seconds(&file, Path::new(&queue_path)).await
+        let Ok((probe, seconds)) =
+            crate::core::media::measure_video(&file, Path::new(&queue_path)).await
         else {
             fail_stage(
                 deps,
@@ -930,11 +931,14 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             .await?;
             return Ok(false);
         };
-        Some(seconds)
+        Some((seconds, super::handback::tracks_of(&probe)))
     };
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
-    if let Some(seconds) = runtime {
+    if let Some((seconds, tracks)) = runtime {
         store::set_source_video_seconds(tx.conn(), &run.id, seconds)
+            .await
+            .map_err(db)?;
+        store::set_source_tracks(tx.conn(), &run.id, &json!(tracks))
             .await
             .map_err(db)?;
     }

@@ -1096,6 +1096,29 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     assert_eq!(doc["steps"].as_array().unwrap().len(), 6);
     assert_eq!(doc["output"]["to"], json!("manager"));
     assert_eq!(doc["output"]["import_mode"], json!("copy"));
+    // The stage records the source's tracks beside its running time: what the hand-back's checks
+    // compare the output's with.
+    let frame = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap()["frame"]
+        .clone();
+    let tracks = frame["source_tracks"]
+        .as_array()
+        .expect("the source's tracks");
+    let kinds: Vec<(&str, Option<&str>)> = tracks
+        .iter()
+        .map(|t| (t["kind"].as_str().unwrap(), t["language"].as_str()))
+        .collect();
+    assert_eq!(kinds, [("video", None), ("audio", Some("eng"))], "{frame}");
+    assert!(
+        tracks
+            .iter()
+            .all(|t| (t["seconds"].as_f64().unwrap() - 1.0).abs() < 0.05),
+        "{frame}"
+    );
 
     // The enqueue act hands it over: Tdarr's record of the queue path confirms it.
     let run = wait_for(&st.pool, &id, "waiting").await;
@@ -3849,6 +3872,18 @@ async fn movie_hand_back_in(
     name: Option<&str>,
     worker: bool,
 ) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    movie_hand_back_with(t, place, hex, name, worker, NAMED).await
+}
+
+/// [`movie_hand_back_in`] through this flow.
+async fn movie_hand_back_with(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    name: Option<&str>,
+    worker: bool,
+    flow: &str,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
     write_flows(place);
     let fake = Arc::new(FakeTdarr::default());
     let size = std::fs::metadata(place.source()).unwrap().len();
@@ -3882,7 +3917,7 @@ async fn movie_hand_back_in(
         &st,
         place,
         hex,
-        NAMED,
+        flow,
         frame,
         name,
         name.map(|_| "SHH"),
@@ -5649,4 +5684,631 @@ async fn an_installation_without_the_placement_worker_replaces_nothing() {
     assert_eq!(std::fs::read(place.source()).unwrap(), source);
     assert!(Path::new(&output).is_file());
     t.drop_db().await;
+}
+
+// Verify at the hand-back (#254, S5) ------------------------------------------------------------
+
+/// NAMED with these checks on its verify step, beside its health check: the checks Singularr makes
+/// at the hand-back.
+fn verified_flow(checks: &str) -> String {
+    let health = "kind = \"verify\"\nhealth = \"quick\"\n";
+    assert!(NAMED.contains(health));
+    NAMED.replace(health, &format!("{health}{checks}\n"))
+}
+
+/// Every check, each bound loose enough for an output made as the source is: tracks within 0.1 s,
+/// the video covering 90% of the source's, a size of 5% to 300% of the source's.
+const EVERY_CHECK: &str =
+    "tracks_agree = 0.1\nvideo_coverage = 0.9\nsize = { min_share = 0.05, max_share = 3.0 }";
+
+/// The verify step among the run's steps: video, audio, join, verify, result.
+const VERIFY_STEP: i32 = 3;
+
+/// A picture of `video` seconds and a sound in English of `audio` seconds, as ffmpeg's test
+/// sources make them.
+fn make_av(path: &str, video: f64, audio: f64) -> bool {
+    std::process::Command::new(FFMPEG)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc2=size=320x240:rate=25:duration={video}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency=1000:sample_rate=48000:duration={audio}"
+        ))
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "flac",
+            "-metadata:s:a:0",
+            "language=eng",
+            path,
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A movie run handing back through NAMED with these verify checks, as `movie_hand_back` makes it,
+/// with the source's tracks recorded as its stage records them.
+async fn verify_hand_back(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    checks: &str,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    verify_hand_back_through(t, place, hex, &verified_flow(checks)).await
+}
+
+/// [`verify_hand_back`] through this flow.
+async fn verify_hand_back_through(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    flow: &str,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    let made = movie_hand_back_with(
+        t,
+        place,
+        hex,
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+        true,
+        flow,
+    )
+    .await;
+    let probe = singularr::core::media::probe(Path::new(&place.source()))
+        .await
+        .unwrap();
+    let tracks = singularr::processing::handback::tracks_of(&probe);
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_tracks}', $2) WHERE id = $1",
+    )
+    .bind(&made.3)
+    .bind(json!(tracks))
+    .execute(&made.1.pool)
+    .await
+    .unwrap();
+    made
+}
+
+/// The run's output replaced: its size as the toolkit's result names it.
+async fn output_replaced(st: &AppState, id: &str, output: &str) {
+    let size = std::fs::metadata(output).unwrap().len() as i64;
+    sqlx::query(
+        "UPDATE processing_runs SET result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)),
+            output_size = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(size)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+}
+
+/// The files of a run before its hand-back: the output's bytes, the source's bytes and digest.
+struct Before {
+    output: Vec<u8>,
+    source: Vec<u8>,
+    digest: singularr_platform::placement::Content,
+}
+
+fn before(place: &Place, output: &str) -> Before {
+    Before {
+        output: std::fs::read(output).unwrap(),
+        source: std::fs::read(place.source()).unwrap(),
+        digest: singularr_platform::placement::Content::read(
+            &std::fs::File::open(place.source()).unwrap(),
+        )
+        .unwrap(),
+    }
+}
+
+/// The run failed at its verify step with why: nothing sent to Radarr, its output kept as it was
+/// (a kept output), the source as it was, its digest the same. Answers the hand-back's checks as
+/// the verify step's evidence holds them, the node's own record beside them.
+async fn failed_at_verify(
+    st: &AppState,
+    fake: &FakeTdarr,
+    id: &str,
+    place: &Place,
+    output: &str,
+    was: &Before,
+    why: &str,
+) -> Value {
+    let run = store::one(&st.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            run.state.as_str(),
+            run.failure.as_deref(),
+            run.failed_step,
+            run.detail.as_deref()
+        ),
+        ("failed", Some("verify"), Some(VERIFY_STEP), Some(why))
+    );
+    assert!(run.act_id.is_none());
+    assert!(
+        fake.arr.posts.lock().unwrap().is_empty(),
+        "nothing imported"
+    );
+    assert_eq!(
+        std::fs::read(output).unwrap(),
+        was.output,
+        "the output is kept"
+    );
+    assert_eq!(hand_back_of(st, id).await["kept"]["output"], json!(output));
+    assert_eq!(store::kept_outputs(&st.pool).await.unwrap().0, 1);
+    assert_eq!(std::fs::read(place.source()).unwrap(), was.source);
+    assert_eq!(
+        singularr_platform::placement::Content::read(&std::fs::File::open(place.source()).unwrap())
+            .unwrap(),
+        was.digest,
+        "the source's digest is unchanged"
+    );
+    let step = store::steps_of(&st.pool, id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "failed");
+    let evidence = step.evidence.unwrap();
+    assert_eq!(evidence["ok"], json!(true), "the node's record stays");
+    assert_eq!(evidence["handback"]["ok"], json!(false), "{evidence}");
+    evidence["handback"]["checks"].clone()
+}
+
+/// One check of the hand-back's, by its setting.
+fn check_of<'a>(checks: &'a Value, id: &str) -> &'a Value {
+    checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {checks}"))
+}
+
+/// An output whose sound ends half a second before its picture, past the flow's 0.1 s, places
+/// nothing: the run fails at Verify with the value and the bound.
+#[tokio::test]
+async fn an_output_whose_audio_is_short_past_the_tolerance_is_not_placed() {
+    let Some(t) = TestDb::new("verify_tracks").await else {
+        return;
+    };
+    let place = Place::new("verify-tracks");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f701", EVERY_CHECK).await;
+    assert!(make_av(&output, 1.0, 0.5));
+    output_replaced(&st, &id, &output).await;
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output tracks differ from the plan",
+    )
+    .await;
+    let tracks = check_of(&checks, "tracks_agree");
+    assert_eq!(
+        (&tracks["ok"], &tracks["unit"], &tracks["bound"]),
+        (&json!(false), &json!("seconds"), &json!({"at_most": 0.1})),
+        "{tracks}"
+    );
+    let short = tracks["value"].as_f64().unwrap();
+    assert!((short - 0.5).abs() < 0.05, "{tracks}");
+    // The other checks are made too, and pass.
+    assert_eq!(check_of(&checks, "video_coverage")["ok"], json!(true));
+    assert_eq!(check_of(&checks, "size")["ok"], json!(true));
+    t.drop_db().await;
+}
+
+/// An output cut short, half a second of the source's second, is under the flow's video coverage
+/// of 90%: the run fails at Verify with the value and the bound.
+#[tokio::test]
+async fn an_output_cut_short_under_its_video_coverage_is_not_placed() {
+    let Some(t) = TestDb::new("verify_coverage").await else {
+        return;
+    };
+    let place = Place::new("verify-coverage");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f702", EVERY_CHECK).await;
+    assert!(make_av(&output, 0.5, 0.5));
+    output_replaced(&st, &id, &output).await;
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output video covers less of the source than the flow allows",
+    )
+    .await;
+    let coverage = check_of(&checks, "video_coverage");
+    assert_eq!(
+        (&coverage["ok"], &coverage["unit"], &coverage["bound"]),
+        (&json!(false), &json!("share"), &json!({"at_least": 0.9})),
+        "{coverage}"
+    );
+    let share = coverage["value"].as_f64().unwrap();
+    assert!((share - 0.5).abs() < 0.05, "{coverage}");
+    assert_eq!(check_of(&checks, "tracks_agree")["ok"], json!(true));
+    t.drop_db().await;
+}
+
+/// An output as large as its source is over a size share of at most half the source's: the run
+/// fails at Verify with the value and the bound.
+#[tokio::test]
+async fn an_output_over_its_size_share_is_not_placed() {
+    let Some(t) = TestDb::new("verify_size").await else {
+        return;
+    };
+    let place = Place::new("verify-size");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f703", "size = { max_share = 0.5 }").await;
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output size is outside the flow's bounds",
+    )
+    .await;
+    let size = check_of(&checks, "size");
+    assert_eq!(
+        (&size["ok"], &size["unit"], &size["bound"]),
+        (&json!(false), &json!("share"), &json!({"at_most": 0.5})),
+        "{size}"
+    );
+    let source = std::fs::metadata(place.source()).unwrap().len() as f64;
+    let share = size["value"].as_f64().unwrap();
+    assert!(
+        (share - was.output.len() as f64 / source).abs() < 1e-9,
+        "{size}"
+    );
+    assert_eq!(checks.as_array().unwrap().len(), 1, "the step's own checks");
+    t.drop_db().await;
+}
+
+/// An output within every bound places as before, the three values in its verify step's evidence.
+#[tokio::test]
+async fn an_output_within_every_bound_places_with_its_checks_in_the_evidence() {
+    let Some(t) = TestDb::new("verify_within").await else {
+        return;
+    };
+    let place = Place::new("verify-within");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) = verify_hand_back(&t, &place, "0000f704", EVERY_CHECK).await;
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let step = store::steps_of(&st.pool, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "done");
+    let evidence = step.evidence.unwrap();
+    assert_eq!(evidence["handback"]["ok"], json!(true), "{evidence}");
+    let checks = &evidence["handback"]["checks"];
+    for id in ["tracks_agree", "video_coverage", "size"] {
+        let c = check_of(checks, id);
+        assert_eq!(c["ok"], json!(true), "{c}");
+        assert!(c["value"].as_f64().is_some(), "{c}");
+        assert!(c["bound"].is_object(), "{c}");
+    }
+    assert!(
+        (check_of(checks, "video_coverage")["value"]
+            .as_f64()
+            .unwrap()
+            - 1.0)
+            .abs()
+            < 0.05
+    );
+    t.drop_db().await;
+}
+
+/// An output whose probe cannot be read, a file that is no media or the first 4 KiB of a movie,
+/// fails Verify: no check passes for lack of a value. (An empty output is no output: the hand-back
+/// fails before its verification, `No output in the run folder`, as it did.)
+#[tokio::test]
+async fn an_output_that_cannot_be_probed_fails_verify() {
+    for (hex, cut) in [("0000f705", None), ("0000f706", Some(4096usize))] {
+        let label = cut.map_or_else(|| "nomedia".to_string(), |c| c.to_string());
+        let Some(t) = TestDb::new(&format!("verify_unread_{label}")).await else {
+            return;
+        };
+        let place = Place::new(&format!("verify-unread-{label}"));
+        assert!(make_movie(&place.source()));
+        let (fake, st, deps, id, _, output) = verify_hand_back(&t, &place, hex, EVERY_CHECK).await;
+        let bytes = std::fs::read(&output).unwrap();
+        let written = match cut {
+            Some(cut) => bytes[..cut].to_vec(),
+            None => b"no media here\n".repeat(512),
+        };
+        std::fs::write(&output, written).unwrap();
+        output_replaced(&st, &id, &output).await;
+        let was = before(&place, &output);
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let checks = failed_at_verify(
+            &st,
+            &fake,
+            &id,
+            &place,
+            &output,
+            &was,
+            "Output video could not be measured",
+        )
+        .await;
+        for id in ["tracks_agree", "video_coverage"] {
+            let c = check_of(&checks, id);
+            assert_eq!(
+                (&c["ok"], &c["value"]),
+                (&json!(false), &Value::Null),
+                "{label}: {c}"
+            );
+        }
+        t.drop_db().await;
+    }
+}
+
+/// Hostile bounds a save refuses, in a stored plan all the same (a negative tolerance, a coverage
+/// above 1, a negative least size), fail the run at Verify rather than passing it.
+#[tokio::test]
+async fn a_stored_bound_out_of_range_fails_the_run() {
+    let Some(t) = TestDb::new("verify_hostile").await else {
+        return;
+    };
+    let place = Place::new("verify-hostile");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f707", EVERY_CHECK).await;
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(jsonb_set(jsonb_set(plan,
+            '{steps,3,settings,tracks_agree}', '-1'),
+            '{steps,3,settings,video_coverage}', '1.5'),
+            '{steps,3,settings,size}', '{\"min_share\": -1}') WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "The flow's track tolerance is out of range",
+    )
+    .await;
+    for id in ["tracks_agree", "video_coverage", "size"] {
+        let c = check_of(&checks, id);
+        assert_eq!(
+            (&c["ok"], &c["value"]),
+            (&json!(false), &Value::Null),
+            "{c}"
+        );
+    }
+    t.drop_db().await;
+}
+
+/// A run staged before Singularr made the checks gave them to its node in run.json, and its node
+/// passed them: that verdict holds, and the hand-back does not verify them again to another. The
+/// same output on a run staged since fails the size share
+/// (`an_output_over_its_size_share_is_not_placed`).
+#[tokio::test]
+async fn a_run_its_node_verified_is_not_verified_again() {
+    let Some(t) = TestDb::new("verify_in_flight").await else {
+        return;
+    };
+    let place = Place::new("verify-in-flight");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) =
+        verify_hand_back(&t, &place, "0000f708", "size = { max_share = 0.5 }").await;
+    // run.json as a stage before this wrote it: every step with its settings as planned.
+    let plan = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    let steps: Vec<Value> = plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| json!({"kind": s["kind"], "settings": s["settings"]}))
+        .collect();
+    assert_eq!(
+        steps[VERIFY_STEP as usize]["settings"]["size"],
+        json!({"max_share": 0.5})
+    );
+    sqlx::query(
+        "UPDATE processing_runs SET run_json = jsonb_set(run_json, '{steps}', $2) WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(json!(steps))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let step = store::steps_of(&st.pool, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "done");
+    assert!(
+        step.evidence.unwrap().get("handback").is_none(),
+        "no check made again"
+    );
+    t.drop_db().await;
+}
+
+/// NAMED with these checks on its verify step and no health check: the stage gives the node
+/// nothing of the step (`"settings": {}` in run.json), every check of it Singularr's.
+fn checks_only_flow(checks: &str) -> String {
+    let health = "kind = \"verify\"\nhealth = \"quick\"\n";
+    assert!(NAMED.contains(health));
+    NAMED.replace(health, &format!("kind = \"verify\"\n{checks}\n"))
+}
+
+/// run.json's steps as the stage writes them: each step's settings for the node
+/// (`node_settings`), a verify step's without the checks Singularr makes at the hand-back.
+async fn staged_steps(st: &AppState, id: &str) -> Vec<Value> {
+    use singularr_core::flow::run::{PlannedStep, node_settings};
+    let plan = store::papers(&st.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    let steps: Vec<Value> = plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let s: PlannedStep = serde_json::from_value(s.clone()).unwrap();
+            json!({"kind": s.kind.id(), "settings": node_settings(s.kind, &s.settings)})
+        })
+        .collect();
+    sqlx::query(
+        "UPDATE processing_runs SET run_json = jsonb_set(run_json, '{steps}', $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(json!(steps))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    steps
+}
+
+/// A verify step without a health check: the stage gives the node nothing of it, and the node may
+/// write no record for it, or one that says it skipped the step. Singularr makes every check of it
+/// at the hand-back and the run places, the step done with the checks in its evidence (review 1 of
+/// #294, finding 2). A record of the node's that failed the step still fails the run.
+#[tokio::test]
+async fn a_verify_step_the_node_was_given_nothing_of_is_verified_by_singularr_and_placed() {
+    for (hex, label, state, node) in [
+        ("0000f709", "none", "waiting", None),
+        (
+            "0000f70a",
+            "skipped",
+            "skipped",
+            Some(json!({"ok": true, "skipped": true})),
+        ),
+        ("0000f70b", "failed", "failed", Some(json!({"ok": false}))),
+    ] {
+        let Some(t) = TestDb::new(&format!("verify_bare_{label}")).await else {
+            return;
+        };
+        let place = Place::new(&format!("verify-bare-{label}"));
+        assert!(make_movie(&place.source()));
+        let (fake, st, deps, id, _, _) =
+            verify_hand_back_through(&t, &place, hex, &checks_only_flow(EVERY_CHECK)).await;
+        let steps = staged_steps(&st, &id).await;
+        assert_eq!(
+            steps[VERIFY_STEP as usize],
+            json!({"kind": "verify", "settings": {}})
+        );
+        // The node's record of the step: none, skipped or failed.
+        sqlx::query(
+            "UPDATE processing_run_steps SET state = $3, evidence = $4 WHERE run = $1 AND index = $2",
+        )
+        .bind(&id)
+        .bind(VERIFY_STEP)
+        .bind(state)
+        .bind(node.clone())
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+        if label == "failed" {
+            assert_eq!(
+                (run.state.as_str(), run.detail.as_deref()),
+                ("failed", Some("Output verification did not finish"))
+            );
+            assert!(
+                fake.arr.posts.lock().unwrap().is_empty(),
+                "nothing imported"
+            );
+            t.drop_db().await;
+            continue;
+        }
+        let placement = run
+            .act_id
+            .unwrap_or_else(|| panic!("{label}: not placed: {} {:?}", run.state, run.detail));
+        st.outbox().send(placement).await.unwrap();
+        let scan = rescan_for(&st, &deps, placement, true).await;
+        fake.arr.finish_scan(&scan);
+        st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+        wait_for(&st.pool, &id, "imported").await;
+        let step = store::steps_of(&st.pool, &id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.index == VERIFY_STEP)
+            .unwrap();
+        assert_eq!(step.state, "done", "{label}");
+        let evidence = step.evidence.unwrap();
+        assert_eq!(
+            evidence["handback"]["ok"],
+            json!(true),
+            "{label}: {evidence}"
+        );
+        for c in ["tracks_agree", "video_coverage", "size"] {
+            let c = check_of(&evidence["handback"]["checks"], c);
+            assert_eq!(c["ok"], json!(true), "{label}: {c}");
+        }
+        assert_eq!(
+            evidence.get("skipped"),
+            node.as_ref().and_then(|n| n.get("skipped")),
+            "{label}: the node's record stays"
+        );
+        t.drop_db().await;
+    }
 }

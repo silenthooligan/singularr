@@ -12,7 +12,9 @@
 //! compiler adds `join` when video and audio are made apart, `result` after the flow's steps,
 //! which leaves the output in the run folder and names it in `result.json` for the hand back, and
 //! `place` after it when the node places the output (`to = in_place` or `folder`). The graph holds
-//! no Set Original File and no health check of Tdarr's: `verify.health` is the toolkit's. Basic
+//! no Set Original File and no health check of Tdarr's: `verify.health` is the toolkit's, and the
+//! only setting of a verify step `run.json` gives the node; Singularr makes the step's other checks
+//! at the hand-back ([`super::verify`]). Basic
 //! steps, built from Tdarr's Community plugins, are part P10: they take another [`Form`].
 //! A container step is one of them (Set container): the toolkit's join writes Matroska on its
 //! own, so the toolkit's form takes no container step.

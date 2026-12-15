@@ -1427,6 +1427,13 @@
   .mq-proc-services b { color: var(--text); font-weight: 600; }
   /* A drawer often holds several of these lists: their labels share one width, so the values of every list start at the same place. */
   .mq-drawer .mq-kv { grid-template-columns: minmax(132px, max-content) minmax(0, 1fr); }
+  /* A verify step's checks at the hand-back: each with its verdict, its value and its bound. */
+  .mq-proc-checks { margin-block-start: 6px; }
+  .mq-drawer .mq-proc-checks .mq-kv { grid-template-columns: max-content minmax(0, 1fr); font-size: var(--fs-sm); gap: 5px 16px; }
+  @media (max-width: 560px) {
+    .mq-drawer .mq-proc-checks .mq-kv { grid-template-columns: minmax(0, 1fr); gap: 1px 0; }
+    .mq-proc-checks .mq-kv dd + dt { margin-block-start: 6px; }
+  }
   .mq-code { display: block; padding: 10px 12px; background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r); font-family: var(--mono); font-size: var(--fs-sm); line-height: 1.55; color: var(--text); overflow-x: auto; white-space: pre; }
   .mq-code--wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
   .mq-callout { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border: 1px solid var(--line-2); border-inline-start: 3px solid var(--tone, var(--info)); border-radius: var(--r-lg); background: var(--head); font-size: var(--fs-md); }

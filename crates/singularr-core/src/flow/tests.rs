@@ -397,10 +397,6 @@ fn a_smart_step_is_refused_where_no_node_runs_the_toolkit() {
             flag_forced: Some(true),
             ..Subtitles::default()
         }),
-        Step::Verify(Verify {
-            tracks_agree: Some(Tolerance::Seconds(0.5)),
-            ..Verify::default()
-        }),
     ];
     for step in smart {
         let kind = step.kind();
@@ -423,6 +419,107 @@ fn a_smart_step_is_refused_where_no_node_runs_the_toolkit() {
         );
         assert_eq!(flow.check(&with_toolkit(&r)), Ok(()), "{kind:?}");
     }
+}
+
+/// A hostile or absurd bound of a verify step, as a stored flow can hold it (TOML writes `nan` and
+/// `inf`), is refused at save at its own field: a negative, NaN or infinite number, a share above
+/// 1 (or above 10 for a size), size bounds out of order or empty.
+#[test]
+fn a_hostile_verify_bound_is_refused_at_its_field() {
+    let flow = |line: &str| {
+        Flow::from_toml(&format!(
+            r#"
+[flow]
+key = "v"
+name = "V"
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = {{ cq = 23 }}
+
+[[step]]
+kind = "verify"
+{line}
+
+[output]
+to = "manager"
+"#
+        ))
+        .unwrap_or_else(|e| panic!("{line}: {e:?}"))
+    };
+    assert_eq!(spot_of(&flow("tracks_agree = 0.5")), None);
+    for (line, field) in [
+        ("tracks_agree = -1", "tracks_agree"),
+        ("tracks_agree = nan", "tracks_agree"),
+        ("tracks_agree = inf", "tracks_agree"),
+        ("tracks_agree = 4000", "tracks_agree"),
+        ("tracks_agree = { share = 1.5 }", "tracks_agree"),
+        ("tracks_agree = { share = -0.1 }", "tracks_agree"),
+        ("tracks_agree = { share = nan }", "tracks_agree"),
+        ("video_coverage = -0.5", "video_coverage"),
+        ("video_coverage = 0", "video_coverage"),
+        ("video_coverage = 1.5", "video_coverage"),
+        ("video_coverage = nan", "video_coverage"),
+        ("size = { min_share = -1 }", "size"),
+        ("size = { max_share = nan }", "size"),
+        ("size = { max_share = 11 }", "size"),
+        ("size = { min_share = 0.9, max_share = 0.2 }", "size"),
+        ("size = {}", "size"),
+    ] {
+        assert_eq!(
+            spot_of(&flow(line)),
+            Some(spot(Some(2), None, None, Some(field))),
+            "{line}"
+        );
+    }
+}
+
+/// A verify step's tracks agree, video coverage and size share are Singularr's at the hand-back:
+/// they need no toolkit, so a flow of basic steps with them passes on a stock Tdarr and is no
+/// draft for them, and its verify step runs on Tdarr for its health check alone.
+#[test]
+fn a_verify_step_s_checks_need_no_toolkit() {
+    let r = roots();
+    let stock = Installation {
+        toolkit: false,
+        roots: &r,
+        folder_libraries: &[],
+    };
+    let flow = Flow {
+        steps: vec![
+            Step::Video(Video {
+                codec: Some(Codec::Hevc),
+                quality: Some(Quality {
+                    cq: Some(23),
+                    ..Quality::default()
+                }),
+                ..Video::default()
+            }),
+            Step::Verify(Verify {
+                health: Some(Health::Quick),
+                tracks_agree: Some(Tolerance::Share(0.02)),
+                video_coverage: Some(0.9),
+                size: Some(SizeShare {
+                    min_share: Some(0.1),
+                    max_share: Some(0.9),
+                }),
+            }),
+        ],
+        ..example()
+    };
+    let verify = &flow.steps[1];
+    assert!(!verify.is_smart());
+    assert_eq!(verify.runs(), Runs::Tdarr);
+    assert_eq!(flow.check(&stock), Ok(()));
+    assert_eq!(flow.draft(&stock), None);
+    // Without a health check the node has nothing of it to do: Singularr's alone.
+    let mut checks_only = flow.clone();
+    if let Step::Verify(v) = &mut checks_only.steps[1] {
+        v.health = None;
+    }
+    assert_eq!(checks_only.steps[1].runs(), Runs::Singularr);
+    assert_eq!(checks_only.check(&stock), Ok(()));
 }
 
 #[test]

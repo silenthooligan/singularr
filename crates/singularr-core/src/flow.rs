@@ -28,6 +28,7 @@ pub mod languages;
 pub mod name;
 pub mod run;
 pub mod schema;
+pub mod verify;
 pub mod words;
 
 #[cfg(test)]
@@ -1168,11 +1169,12 @@ impl Format {
     }
 }
 
-/// The checks of what was made.
+/// The checks of what was made. The node decodes the output (its health check); Singularr makes
+/// the others at the hand-back, on its own probe of the output ([`verify`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verify {
-    /// The health check of the output, which the toolkit runs: no node of Tdarr's graph.
+    /// The health check of the output, which the node runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
     /// How far the output's audio and video tracks may differ in length.
@@ -1562,8 +1564,9 @@ impl Step {
     /// The step needs the toolkit on the node: Tdarr's own plugins cannot make it. A check can
     /// always be built from them. Video can unless it caps by the source's bitrate, handles
     /// Dolby Vision by dropping the RPU or stopping, or differs by height or kind. Audio can
-    /// copy, or make one codec at its bitrates. Subtitles can drop image tracks. Verify can
-    /// run the health check.
+    /// copy, or make one codec at its bitrates. Subtitles can drop image tracks. Verify never
+    /// needs it: the node runs only its health check, and Singularr its other checks at the
+    /// hand-back.
     pub fn is_smart(&self) -> bool {
         match self {
             Step::Check(_) => false,
@@ -1590,10 +1593,7 @@ impl Step {
             Step::Subtitles(s) => {
                 s.keep_text.is_some() || s.flag_forced.is_some() || s.retry_without.is_some()
             }
-            Step::Container(_) => false,
-            Step::Verify(v) => {
-                v.tracks_agree.is_some() || v.video_coverage.is_some() || v.size.is_some()
-            }
+            Step::Container(_) | Step::Verify(_) => false,
         }
     }
 
@@ -2898,13 +2898,13 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                 return Err(at("", "a verify step needs a check."));
             }
             match v.tracks_agree {
-                Some(Tolerance::Seconds(s)) if !s.is_finite() || !(0.0..=3600.0).contains(&s) => {
+                Some(t @ Tolerance::Seconds(_)) if !verify::tolerance_holds(t) => {
                     return Err(at(
                         "tracks_agree",
                         "`tracks_agree` is 0 to 3600 seconds, or { share } of the longest track.",
                     ));
                 }
-                Some(Tolerance::Share(s)) if !share(s) => {
+                Some(t @ Tolerance::Share(_)) if !verify::tolerance_holds(t) => {
                     return Err(at(
                         "tracks_agree",
                         "`tracks_agree.share` is a share above 0, at most 1.",
@@ -2918,19 +2918,13 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                     "`video_coverage` is a share above 0, at most 1.",
                 ));
             }
-            if let Some(size) = v.size {
-                let ok = |s: Option<f64>| s.is_none_or(|s| s.is_finite() && s > 0.0 && s <= 10.0);
-                let ordered = match (size.min_share, size.max_share) {
-                    (Some(min), Some(max)) => min <= max,
-                    (None, None) => false,
-                    _ => true,
-                };
-                if !ok(size.min_share) || !ok(size.max_share) || !ordered {
-                    return Err(at(
-                        "size",
-                        "`size` holds a min_share, a max_share or both, above 0 and at most 10.",
-                    ));
-                }
+            if let Some(size) = v.size
+                && !verify::size_holds(size)
+            {
+                return Err(at(
+                    "size",
+                    "`size` holds a min_share, a max_share or both, above 0 and at most 10.",
+                ));
             }
         }
     }

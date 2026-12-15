@@ -1955,6 +1955,52 @@ pub async fn set_source_video_seconds(
         .bind(id).bind(seconds).execute(conn).await.map(|_| ())
 }
 
+/// Keep the approved input's video and audio tracks, as its stage read them: what the hand-back's
+/// tracks agree compares the output's with ([`singularr_core::flow::verify`]).
+pub async fn set_source_tracks(
+    conn: &mut PgConnection,
+    id: &str,
+    tracks: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_tracks}', $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(Json(tracks))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// The hand-back's checks of a verify step, into the step's evidence under `handback` beside the
+/// node's own record, if any. The step fails when one of them failed, and is done once they pass:
+/// again after a retry of the hand-back, and also when the node was given nothing of the step and
+/// left it waiting or skipped. A step its node failed stays failed.
+pub async fn set_step_handback(
+    pool: &PgPool,
+    run: &str,
+    index: i32,
+    failed: bool,
+    handback: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_run_steps
+         SET evidence = jsonb_set(COALESCE(evidence, '{}'::jsonb), '{handback}', $3),
+             state = CASE WHEN $4 THEN 'failed'
+                          WHEN state = 'failed'
+                               AND NOT COALESCE(evidence ? 'handback', false) THEN state
+                          ELSE 'done' END
+         WHERE run = $1 AND index = $2",
+    )
+    .bind(run)
+    .bind(index)
+    .bind(Json(handback))
+    .bind(failed)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// run.json as written at the stage.
 pub async fn set_run_json(
     conn: &mut PgConnection,
