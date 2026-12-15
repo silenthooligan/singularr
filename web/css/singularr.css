@@ -616,6 +616,13 @@
   .mq-table tbody tr.mq-vpad td, .mq-table tbody tr.mq-vpad:hover td { padding: 0; border: 0; background: none; }
   /* A virtual list keeps the row on screen in place itself (table.js): the browser's own scroll anchoring stays out. */
   .mq-table[data-virtual] tbody, .mq-grid[data-virtual] { overflow-anchor: none; }
+  /* A list read in blocks: a row not read yet is a placeholder; of a block that failed, the first row on screen says
+     so with Retry and the rest stay blank. */
+  .mq-table tbody tr[data-pending] td { padding-block: 0; }
+  .mq-table tbody tr[data-pending]:hover td { background: none; }
+  .mq-vpend-bar { display: block; inline-size: min(280px, 60%); block-size: 12px; min-block-size: 0; }
+  .mq-vfail { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 10px; color: var(--text-2); font-size: var(--fs-sm); white-space: normal; }
+  [data-pending="failed"]:not([data-vretry]) .mq-vfail, [data-pending="failed"] .mq-vpend-line { visibility: hidden; }
   .mq-table tbody tr[data-open="1"] td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
   .mq-table .c-num, .mq-table th.c-num { text-align: end; font-variant-numeric: tabular-nums; }
   .mq-table .c-center { text-align: center; }
@@ -667,6 +674,8 @@
   }
   /* On a phone a row is stacked: the main cell, one cell at its right, and cells on lines below. */
   @media (max-width: 720px) {
+    /* The bulk bar stands above the phone's tab bar, so its last line (Clear) can be pressed. */
+    .mq-bulk { inset-block-end: calc(60px + env(safe-area-inset-bottom)); }
     .mq-table, .mq-table tbody { display: block; }
     .mq-table thead { display: none; }
     .mq-table tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; align-items: center; padding: 10px 12px; border-block-start: 1px solid var(--line); }
@@ -732,6 +741,10 @@
 
   .mq-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--card), 1fr)); gap: var(--s5) var(--s4); }
   .mq-grid .mq-card { inline-size: auto; }
+  /* A poster not read yet (a list read in blocks, table.js): as tall as the line, its art a placeholder. */
+  .mq-vpend-card { overflow: hidden; }
+  .mq-vpend-card .mq-card-art { display: grid; place-items: center; padding: 8px; box-shadow: none; }
+  .mq-vpend-line { display: block; inline-size: 70%; block-size: 10px; min-block-size: 0; margin-block-start: 4px; }
   .mq-grid--wide { grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
   .mq-grid--people { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); }
 

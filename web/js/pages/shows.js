@@ -106,7 +106,7 @@
       /* Bulk actions need write access to the show manager: without onClick the table draws them as controls that cannot act. */
       const bulk = label => ({ label, needs: 'manager', kind: 'show' });
       MQ.table(host, {
-        id: '', rows, columns, views, facets, noun: 'show', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true,
+        id: '', rows, columns, views, facets, noun: 'show', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
         searchPlaceholder: 'Filter by title, network, genre, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${r.network || ''} ${(r.genres || []).join(' ')} ${MQ.media.text(r.media, words)}`,
         bulk: [
