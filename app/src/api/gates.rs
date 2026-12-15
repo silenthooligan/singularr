@@ -13,7 +13,8 @@
 //!   title's manager, the download's) and checks the integration and the action with
 //!   `Caller::may` where it checks the integration's access.
 //! - A route that reads with a POST is in [`PLAIN`]. The keys' routes are the owner's alone
-//!   ([`OWNER_ONLY`]): a key never makes, widens or revokes a key.
+//!   ([`OWNER_ONLY`]): a key never makes, widens or revokes a key. So are the owner's account and
+//!   sessions. The sign-in's own steps ([`SIGN_IN`]) come before any caller: no key reaches them.
 //! - A key on any other route that is not a GET is refused: a route left out of the table is out of
 //!   every key's reach, and the test of the table names it.
 
@@ -520,6 +521,24 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/keys"),
     ("get", "/keys/grants"),
     ("delete", "/keys/{id}"),
+    ("post", "/signout"),
+    ("get", "/account"),
+    ("put", "/account/password"),
+    ("get", "/account/sessions"),
+    ("delete", "/account/sessions/{id}"),
+    ("post", "/account/second-factor"),
+    ("delete", "/account/second-factor"),
+    ("post", "/account/second-factor/confirm"),
+    ("post", "/account/recovery-codes"),
+];
+
+/// The steps that start the owner's session (`singularr_platform::signin`): before any caller,
+/// so outside the read check and this one. Each takes a secret, is throttled and carries the
+/// CSRF cookie's value.
+pub const SIGN_IN: &[(&str, &str)] = &[
+    ("post", "/signin"),
+    ("post", "/signin/setup"),
+    ("post", "/signin/reset"),
 ];
 
 /// Singularr's own changes, area by area, that a grant can be narrowed to (`singularr: [...]`).
@@ -707,6 +726,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Plex connection credentials"
         } else if path == "/setup" {
             "Installation setup"
+        } else if path == "/signout" || path.starts_with("/account") {
+            "The owner's account"
         } else {
             "API keys"
         });
@@ -744,6 +765,15 @@ pub fn grant_line(method: &str, path: &str) -> String {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     if path == "/health" {
         return "**Grant:** none; no sign-in.".to_string();
+    }
+    if path == "/signin" || SIGN_IN.contains(&(method, path)) {
+        return "**Grant:** none; no sign-in. The step before a session: no key calls it."
+            .to_string();
+    }
+    if (path == "/signout" || path.starts_with("/account")) && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. A key never reads or changes the owner's account."
+            .to_string();
     }
     if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Import also requires the manager's import access."

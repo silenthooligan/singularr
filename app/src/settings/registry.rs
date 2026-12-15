@@ -410,6 +410,36 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .env(&["SINGULARR_METRICS_TOKEN"])
                     .restart(),
+                    Field::new(
+                        "people.passwordSignIn",
+                        "Password sign-in",
+                        Kind::Bool,
+                        "Email and password sign-in for the owner; off leaves the proxy only",
+                    )
+                    .by_default(Fallback::Bool(true))
+                    .env(&["SINGULARR_PASSWORD_SIGN_IN"])
+                    .read(|c| json!(c.bootstrap.password_sign_in))
+                    .restart(),
+                    Field::new(
+                        "people.sessionIdle",
+                        "Idle limit",
+                        Kind::Duration { min: 300 },
+                        "A session not used this long ends",
+                    )
+                    .by_default(Fallback::Int(43_200))
+                    .env(&["SINGULARR_SESSION_IDLE_SECS"])
+                    .read(|c| secs(c.bootstrap.session_idle))
+                    .restart(),
+                    Field::new(
+                        "people.sessionLimit",
+                        "Session limit",
+                        Kind::Duration { min: 3600 },
+                        "A session ends this long after sign-in, used or not",
+                    )
+                    .by_default(Fallback::Int(2_592_000))
+                    .env(&["SINGULARR_SESSION_MAX_SECS"])
+                    .read(|c| secs(c.bootstrap.session_limit))
+                    .restart(),
                 ],
             },
             Group {

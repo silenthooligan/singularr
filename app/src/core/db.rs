@@ -95,6 +95,19 @@ pub fn refused(e: &sqlx::Error) -> bool {
         })
 }
 
+/// The migration that makes the owner's sign-in tables (`0077_owner_sign_in.sql`).
+pub const OWNER_SIGN_IN: i64 = 77;
+
+/// Whether the database has applied migration `version`. A database without the migrations'
+/// table has applied none. Reads only: nothing is migrated.
+pub async fn applied(pool: &PgPool, version: i64) -> Result<bool, sqlx::Error> {
+    match singularr_platform::store::applied_migrations(pool).await {
+        Ok(applied) => Ok(applied.contains(&version)),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Descriptions of the embedded migrations the database has not applied.
 pub async fn pending_migrations(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     platform::pending_migrations(pool, &MIGRATOR).await

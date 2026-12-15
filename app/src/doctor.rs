@@ -150,8 +150,9 @@ fn needs(m: &Manifest, url: &str, user: Option<&str>, secret: &str) -> String {
 
 /// The edge token and who may read `/metrics`, as the workspace's configuration sets them.
 /// A listed proxy without the token fails: its identity headers are refused, so nobody signs in
-/// as the owner through it. Either token still the placeholder fails, as does one value for
-/// both. Pure, for its test; no token is ever printed.
+/// as the owner through it. With password sign-in on, such a proxy is a warning: a TLS proxy in
+/// front of the password sign-in is listed and sends no identity. Either token still the
+/// placeholder fails, as does one value for both. Pure, for its test; no token is ever printed.
 fn edge_and_metrics(config: &Config) -> Vec<Line> {
     let b = &config.bootstrap;
     let edge_fix = "Set SINGULARR_EDGE_TOKEN (openssl rand -hex 32) and have the proxy send it as \
@@ -159,6 +160,11 @@ fn edge_and_metrics(config: &Config) -> Vec<Line> {
     let (level, found) = match (b.edge_token_set, b.edge_token_placeholder) {
         (true, _) => (Level::Ok, "Set"),
         (false, true) => (Level::Fail, "Still the placeholder"),
+        (false, false) if b.trusted_proxies.is_some() && b.password_sign_in => (
+            Level::Warn,
+            "Not set: identity headers from the listed proxy are refused; the owner signs in \
+             with a password through it",
+        ),
         (false, false) if b.trusted_proxies.is_some() => (
             Level::Fail,
             "Not set: identity headers from the listed proxy are refused, so nobody signs in as \
@@ -882,12 +888,17 @@ mod tests {
                 .map(|l| (l.0, format!("{} {}", l.2, l.3.unwrap_or_default())))
         };
         let proxy = ("SINGULARR_TRUSTED_PROXY_IPS", "192.0.2.10");
-        let (level, text) = line(&[proxy], "Edge token").expect("an edge token line");
+        let password_off = ("SINGULARR_PASSWORD_SIGN_IN", "off");
+        let (level, text) = line(&[proxy, password_off], "Edge token").expect("an edge token line");
         assert_eq!(level, Level::Fail, "{text}");
         assert!(
             text.contains("refused") && text.contains("X-Edge-Token"),
             "{text}"
         );
+        // With password sign-in on, the listed proxy may be the TLS proxy in front of it.
+        let (level, text) = line(&[proxy], "Edge token").expect("an edge token line");
+        assert_eq!(level, Level::Warn, "{text}");
+        assert!(text.contains("password"), "{text}");
         let token = ("SINGULARR_EDGE_TOKEN", "edge-s3cret");
         let (level, text) = line(&[proxy, token], "Edge token").expect("an edge token line");
         assert_eq!(level, Level::Ok, "{text}");

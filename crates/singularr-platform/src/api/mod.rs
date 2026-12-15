@@ -8,8 +8,11 @@
 //! - Their state is [`PlatformState`]: the pool, the journal, the owners and the [`Report`] the
 //!   health route shows. The app's state gives it (`FromRef`).
 //! - [`require_read`] identifies the caller once for every protected route and leaves it in the
-//!   request. The keys' routes are the owner's alone: a key never makes, widens or revokes a key
+//!   request: a key, the owner the edge names, or the owner's password session (`signin`), whose
+//!   every write carries its CSRF token. The sign-in's own routes are in [`signin`]. The keys' routes are the owner's alone: a key never makes, widens or revokes a key
 //!   ([`Caller::owner_only`]).
+
+pub mod signin;
 
 use crate::auth::{self, Caller};
 use crate::error::AppError;
@@ -23,7 +26,7 @@ use crate::model::{
 use crate::store;
 use async_trait::async_trait;
 use axum::extract::{FromRef, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -66,20 +69,50 @@ pub struct PlatformState {
     /// The addresses that are the owner (`SINGULARR_OWNER_EMAILS`).
     pub owners: Allowlist,
     pub report: Arc<dyn Report>,
+    /// The owner's built-in sign-in: its sessions are callers too.
+    pub sign_in: crate::signin::SignIn,
+}
+
+/// The caller of a request: a key, the owner the edge names, or the owner's password session.
+/// A key wins over a session, and so does the edge's identity: a session is asked for only when
+/// the request presents neither (and sends no such header twice).
+pub async fn identify_request(
+    state: &PlatformState,
+    headers: &HeaderMap,
+) -> Result<(Caller, Option<crate::signin::OwnerSession>), AppError> {
+    if auth::presents_nothing(headers)
+        && let Some(session) = state.sign_in.session(headers).await?
+    {
+        return Ok((session.caller(), Some(session)));
+    }
+    auth::identify(headers, &state.pool, &state.owners)
+        .await
+        .map(|caller| (caller, None))
 }
 
 /// Every route below this layer needs a caller: the owner's browser session through the edge,
-/// or an API key that reads. The caller is left in the request for the routes that need more
-/// than a read.
+/// the owner's password session, or an API key that reads. The caller is left in the request
+/// for the routes that need more than a read. A write of a password session carries the
+/// session's CSRF token, else 403 `singularr.csrf` before anything is done.
 pub async fn require_read(
     State(state): State<PlatformState>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let caller = match auth::identify(req.headers(), &state.pool, &state.owners).await {
-        Ok(caller) => caller,
+    let (caller, session) = match identify_request(&state, req.headers()).await {
+        Ok(found) => found,
         Err(e) => return e.into_response(),
     };
+    if let Some(session) = session {
+        let writes = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        if writes && !session.csrf_ok(req.headers()) {
+            let mut problem =
+                crate::http::Problem::new(StatusCode::FORBIDDEN, "singularr.csrf", "Not permitted");
+            problem.detail = Some("Reload the page and try again.".into());
+            return problem.into_response();
+        }
+        req.extensions_mut().insert(session);
+    }
     req.extensions_mut().insert(caller.clone());
     auth::RESPONSE_CALLER.scope(caller, next.run(req)).await
 }
@@ -91,11 +124,12 @@ pub async fn events_page(pool: &PgPool, q: &EventQuery) -> Result<Page<Event>, A
     Ok(Page::new(items, paging, total))
 }
 
-/// The kinds of subject whose events a caller does not read: the keys' (`key_created`,
-/// `key_revoked`) for a key. The keys are the owner's alone, their events too.
+/// The kinds of subject whose events a caller does not read: for a key,
+/// [`store::OWNER_ONLY_SUBJECTS`], the one list the list of events and the journal read too. The
+/// keys and the sign-in are the owner's alone, their events too.
 pub fn hidden_for(caller: &Caller) -> &'static [&'static str] {
     match caller {
-        Caller::Key { .. } => &["key"],
+        Caller::Key { .. } => store::OWNER_ONLY_SUBJECTS,
         Caller::Owner { .. } => &[],
     }
 }
@@ -112,9 +146,7 @@ async fn health(State(state): State<PlatformState>, headers: HeaderMap) -> Json<
     for e in &mut health.engines {
         e.last_error = None;
     }
-    let signed_in = auth::identify(&headers, &state.pool, &state.owners)
-        .await
-        .is_ok();
+    let signed_in = identify_request(&state, &headers).await.is_ok();
     Json(if signed_in {
         health
     } else {
@@ -325,7 +357,9 @@ where
     S: Clone + Send + Sync + 'static,
     PlatformState: FromRef<S>,
 {
-    Router::new().route("/health", get(health))
+    Router::new()
+        .route("/health", get(health))
+        .merge(signin::public())
 }
 
 /// The routes that need a caller, relative to `/api/v1`: the caller, the journal, the keys. It
@@ -343,6 +377,7 @@ where
         .route("/keys", get(keys_list).post(keys_create))
         .route("/keys/grants", get(keys_grants))
         .route("/keys/{id}", delete(keys_revoke))
+        .merge(signin::router())
 }
 
 #[derive(OpenApi)]
@@ -360,7 +395,7 @@ struct PlatformDoc;
 
 /// The platform's routes' part of the OpenAPI document. Their tags are the app's document's.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    PlatformDoc::openapi()
+    PlatformDoc::openapi().merge_from(<signin::SignInDoc as OpenApi>::openapi())
 }
 
 #[cfg(test)]
@@ -436,6 +471,7 @@ mod tests {
             journal: Journal::new(),
             owners: Allowlist::parse("owner@example.com"),
             report: Arc::new(Failing),
+            sign_in: crate::signin::SignIn::disabled(),
         }
     }
 
@@ -486,8 +522,9 @@ mod tests {
     }
 
     /// Every operation of the platform's document answers 401 without a caller, unless the
-    /// document marks it without security. Only `GET /api/v1/health` is. It holds with the read
-    /// check and without it: each protected handler takes the caller.
+    /// document marks it without security: `GET /api/v1/health` and the owner's sign-in steps
+    /// before a session ([`signin::public`]). It holds with the read check and without it: each
+    /// protected handler takes the caller.
     #[tokio::test]
     async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
         let state = state();
@@ -531,7 +568,14 @@ mod tests {
                 asked += 1;
             }
         }
-        assert_eq!(open, BTreeSet::from(["GET /api/v1/health".to_string()]));
+        let before_a_caller = [
+            "GET /api/v1/health",
+            "GET /api/v1/signin",
+            "POST /api/v1/signin",
+            "POST /api/v1/signin/reset",
+            "POST /api/v1/signin/setup",
+        ];
+        assert_eq!(open, BTreeSet::from(before_a_caller.map(String::from)));
         assert!(asked >= 6, "{asked} operations asked");
     }
 

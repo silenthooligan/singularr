@@ -329,11 +329,38 @@ To exercise both modes against the built image, run `python3 tools/test_stock_td
 
 ## Sign-in
 
+The owner signs in with an email address and a password (built-in sign-in), or through a sign-in proxy.
+
+At the first start, while no owner account exists and no edge token is set, the server prints a setup code in its
+log (`docker compose logs singularr`). Open the workspace and enter the code with an email address and a password of
+12 characters or more: that makes the owner account and signs in. The code works once. `docker compose exec singularr
+/app/singularrd setup-code` prints a new one. For a lost password, `docker compose exec singularr /app/singularrd
+reset-password` prints a reset code, valid 30 minutes: on the sign-in page, **Reset password** takes it with a new
+password, ends every session and turns the second factor off. Both commands need a database the server of the same
+version has started on once; they apply no migration.
+
+The password crosses HTTPS, or plain HTTP from the same host or a private network. Behind a TLS proxy, list the proxy
+in `SINGULARR_TRUSTED_PROXY_IPS`: Singularr then reads the scheme from its `X-Forwarded-Proto` and the client from its
+`X-Forwarded-For`. A request from a proxy that is not listed cannot be placed, and sign-in answers 403
+(`singularr.insecure`). Without the edge token, a listed proxy's identity headers are refused, and `singularrd doctor`
+warns about the missing token.
+
+Repeated wrong attempts slow further attempts from that browser and on the account, up to a bound: nothing locks the
+owner out, and a browser that signed in before is not slowed by other people's attempts. Sign-out ends the session on
+the server at once. **Account** lists every signed-in session and ends any of them, changes the password (every other
+session ends), and turns on a second factor: an authenticator app, with ten recovery codes that each work once.
+
+With `SINGULARR_EDGE_TOKEN` set, the proxy signs the owner in as before: no setup code is made and the pages do not ask
+for the password.
+
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner |
-| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the sign-in proxy, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted |
-| `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner, the start logs it and `singularrd doctor` fails "Edge token". `CHANGEME`, in any case, stops the start |
+| `SINGULARR_PASSWORD_SIGN_IN` | `on` | `off` turns the built-in sign-in off: no setup code, and only a sign-in proxy with the edge token or an API key reaches the workspace. Read at the start |
+| `SINGULARR_SESSION_IDLE_SECS` | `43200` (12 hours) | a signed-in session ends after this long without use. At least 300 |
+| `SINGULARR_SESSION_MAX_SECS` | `2592000` (30 days) | a signed-in session ends this long after sign-in, used or not. At least 3600 |
+| `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner, for a sign-in proxy |
+| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the proxy in front of Singularr, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted. A TLS proxy in front of the built-in sign-in must be listed, or sign-in answers 403 (`singularr.insecure`) |
+| `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner through the proxy, the start logs it and `singularrd doctor` fails "Edge token" (warns while password sign-in is on). `CHANGEME`, in any case, stops the start |
 | `SINGULARR_METRICS_TOKEN` | unset | the bearer token `/metrics` answers to (`Authorization: Bearer <token>`). Unset, `/metrics` answers anyone who reaches the port and `singularrd doctor` warns. `CHANGEME`, in any case, stops the start. Give it a value of its own: the doctor fails the edge token's value here |
 | `SINGULARR_BIND` | `127.0.0.1` | read by the compose file, not by Singularr: the host address the workspace's port is published on. Set it to the address a proxy on another host reaches; an IPv6 address goes in brackets (`[::1]`) |
 

@@ -3484,6 +3484,7 @@ async fn the_platform_s_routes_answer_on_their_own() {
         journal: Journal::new(),
         owners: Allowlist::parse("owner@example.com"),
         report: Arc::new(Fixed),
+        sign_in: singularr_platform::signin::SignIn::disabled(),
     };
     let protected = api::router().layer(axum::middleware::from_fn_with_state(
         state.clone(),

@@ -4,6 +4,8 @@
 //!   singularrd doctor    check the database, the migrations, the policy file and every engine
 //!   singularrd health    ask the server at SINGULARR_LISTEN whether it is ready: exit 0 or 1
 //!   singularrd version   print the version
+//!   singularrd setup-code       a new setup code for the owner account
+//!   singularrd reset-password   a reset code for the owner's password
 //!
 //!   singularrd backup                    back up the database into SINGULARR_BACKUP_DIR
 //!   singularrd restore <folder>          restore a backup into the empty database of DATABASE_URL
@@ -65,6 +67,19 @@ async fn main() -> std::process::ExitCode {
             }
         }
         Some("doctor") => doctor::run().await,
+        // A new one-time code for the owner account, printed here and nowhere else.
+        Some(command @ ("setup-code" | "reset-password")) => {
+            match boot::owner_code(command == "reset-password").await {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("singularrd: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         // Backups (singularr::backup): a backup of the database, its restore into an empty
         // database, and the check of a backup's restore into a scratch database.
         Some("backup" | "restore" | "restore-check") => {
@@ -107,6 +122,10 @@ async fn main() -> std::process::ExitCode {
                 "singularrd health    ask the server at SINGULARR_LISTEN whether it is ready: exit 0 or 1"
             );
             println!("singularrd version   print the version");
+            println!("singularrd setup-code       print a new setup code for the owner account");
+            println!(
+                "singularrd reset-password   print a reset code: a new password, every session ended"
+            );
             // Backups.
             println!(
                 "singularrd backup    back up the database into SINGULARR_BACKUP_DIR (default /backups)"

@@ -254,11 +254,14 @@
   const api = (MQ.api = path => (MQ.live ? getJson('/api/v1' + path).catch(() => null) : Promise.resolve(null)));
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
+  /** The CSRF token the server set for this browser (the cookie the page can read). Every write sends it back. */
+  const csrfToken = (MQ.csrf = () => (doc.cookie.match(/(?:^|;\s*)singularr_csrf=([^;]+)/) || [])[1] || '');
+  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key and the CSRF token. Resolves to {ok, status, data}; never rejects. */
   MQ.newRequestKey = freshKey;
   MQ.send = async (method, path, body, signal, transport = {}) => {
     try {
-      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const csrf = csrfToken();
+      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -1222,9 +1225,11 @@
     /* The color scheme, kept in this browser and applied at once (MQ.setScheme): Dark, Light, or System. */
     $('#mq-me')?.addEventListener('click', e => {
       const now = MQ.scheme();
-      MQ.menu(e.currentTarget, [{ heading: ws.user?.name || 'Owner' }, { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
+      /* Signed in with a password here: the account page, and sign-out that ends the session on the server. */
+      const own = MQ.passwordSession;
+      MQ.menu(e.currentTarget, [{ heading: ws.user?.name || MQ.caller?.name || 'Owner' }, ...(own ? [{ label: 'Account', icon: 'lock', href: MQ.to('account') }] : []), { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
         { heading: 'Color scheme' }, ...MQ.SCHEMES.map(([v, label]) => ({ label, checked: now === v, onClick: () => MQ.setScheme(v) })),
-        ...(ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
+        ...(own ? ['-', { label: 'Sign out', icon: 'lock', onClick: MQ.signOut }] : ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
     });
     $('#mq-bell')?.addEventListener('click', async e => {
       const a = e.currentTarget; const list = ws.attention || (MQ.live ? [] : (await MQ.maybe('home.json'))?.attention || []);
@@ -1630,6 +1635,22 @@
     }
     return 'down';
   }
+  /* How the owner signs in here: {password, proxy, account, setup, secondFactor}, or null without a server. */
+  const signInWay = () => fetch('/api/v1/signin', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  /** The sign-in page, coming back to this page after. */
+  const signInAddress = () => {
+    const here = location.pathname + location.search + location.hash;
+    return here === '/' ? '/signin' : `/signin?next=${encodeURIComponent(here)}`;
+  };
+  /** True once the page knows the owner signed in here with a password (no proxy). */
+  MQ.passwordSession = false;
+  /** End this session on the server, then go to the sign-in page. */
+  MQ.signOut = async () => {
+    const r = await MQ.send('POST', '/signout');
+    if (!r.ok && r.status !== 401) { MQ.toast(r.data?.detail || "Couldn't sign out", 'bad'); return; }
+    try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ }
+    location.replace('/signin');
+  };
   /* Every step the server keeps: Native walks downloads and indexers, Connected walks integrations. */
   MQ.setupSteps = ['path', 'server', 'downloads', 'indexers', 'integrations', 'libraries', 'people', 'review'];
   MQ.setupProgress = async () => {
@@ -1682,6 +1703,9 @@
     }
     if (kept && source !== 'live') { MQ.live = false; cache.delete('workspace.json'); forgetWorkspace(); delete doc.body.dataset.busy; }
     if (source === 'closed') {
+      /* Where the owner signs in with a password, the sign-in page asks and comes back here. */
+      const way = await signInWay();
+      if (way?.password && !way.proxy) { location.replace(signInAddress()); return; }
       doc.title = 'Sign in · Singularr';
       doc.body.innerHTML = String(html`<main class="mq-page" style="display:grid;place-items:center;min-block-size:100dvh">${MQ.empty('Not signed in', '', 'lock')}</main>`);
       doc.body.dataset.ready = '1';
@@ -1689,6 +1713,7 @@
     }
     MQ.live = source === 'live';
     doc.body.dataset.source = MQ.live ? 'live' : 'sample';
+    if (MQ.live && MQ.caller?.kind === 'owner') signInWay().then(way => { MQ.passwordSession = !!(way?.password && !way.proxy && way.account); });
     if (MQ.live && MQ.face === 'workspace' && opts.id === 'home' && !location.hash && !location.search && MQ.caller?.kind === 'owner') {
       try {
         const step = await MQ.setupProgress();

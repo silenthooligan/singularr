@@ -1,0 +1,14 @@
+/* Sign in: one centered card without the shell, as the Requests site's sign-in. */
+@layer pages {
+  .si { display: grid; place-items: center; min-block-size: 100dvh; padding: var(--s5) var(--gutter); }
+  .si-card { inline-size: min(420px, 100%); display: grid; gap: 16px; padding: 32px 28px 28px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--head); }
+  .si-card > header { display: grid; justify-items: center; gap: 12px; text-align: center; }
+  .si-card .mq-mark--horizon { inline-size: 56px; }
+  .si-card h1 { font-size: 1.375rem; }
+  .si-card form { display: grid; gap: 14px; }
+  .si-card .mq-btn--primary { inline-size: 100%; block-size: 44px; font-size: var(--fs-base); }
+  .si-error { color: var(--bad); font-size: var(--fs-md); }
+  .si-error:empty { display: none; }
+  .si-other { justify-self: center; }
+  .si-card .mq-empty { padding-block: 8px; }
+}

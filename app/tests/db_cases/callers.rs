@@ -21,9 +21,10 @@ fn filled(path: &str) -> String {
 }
 
 /// Every operation of the API's document answers 401 without a caller, unless the document
-/// marks it without security: `GET /api/v1/health` alone. It needs no database: a request
-/// without credentials is refused before the pool is touched. The app's router without its read
-/// check fails it.
+/// marks it without security: `GET /api/v1/health` and the owner's sign-in steps before a
+/// session (`gates::SIGN_IN` and the sign-in page's `GET /api/v1/signin`) alone. It needs no
+/// database: a request without credentials is refused before the pool is touched. The app's
+/// router without its read check fails it.
 #[tokio::test]
 async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
     let pool = PgPoolOptions::new()
@@ -54,10 +55,14 @@ async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
             asked += 1;
         }
     }
-    assert_eq!(
-        open,
-        std::collections::BTreeSet::from(["GET /api/v1/health".to_string()])
-    );
+    let mut before_a_caller = std::collections::BTreeSet::from([
+        "GET /api/v1/health".to_string(),
+        "GET /api/v1/signin".to_string(),
+    ]);
+    for (method, path) in singularr::api::gates::SIGN_IN {
+        before_a_caller.insert(format!("{} /api/v1{path}", method.to_ascii_uppercase()));
+    }
+    assert_eq!(open, before_a_caller);
     assert!(asked > 100, "{asked} operations asked");
 }
 
@@ -1360,6 +1365,9 @@ async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
     for (method, path) in OWNER_ONLY {
         let path = filled(&format!("/api/v1{path}"));
         let method = method.to_ascii_uppercase();
+        // A key of its own for each route: the owner's `DELETE /api/v1/keys/1` below revokes the
+        // first key made.
+        let (everything, _) = granted(&st, "everything", vec![Grant::whole(Area::All)]).await;
         let body =
             (method == "POST").then_some(r#"{"name": "wider", "grants": [{"area": "all"}]}"#);
         let (status, _, problem) = call(

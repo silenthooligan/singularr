@@ -21,6 +21,7 @@ use singularr::processing::service::ProcessingDeps;
 use singularr::releases::assess::Assessor;
 use singularr::requests::service::Requests;
 use singularr::settings::Settings;
+use singularr_platform::signin::{self, SignIn};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -191,6 +192,16 @@ async fn serve_owner() -> Result<(), String> {
     }
 
     let journal = Journal::new();
+    // The owner's built-in sign-in: one for the process, so its sessions outlast a change of
+    // connection.
+    let sign_in = SignIn::new(
+        pool.clone(),
+        journal.clone(),
+        signin::Settings::from_bootstrap(&config.bootstrap),
+        edge.token_configured(),
+        edge.trusted().to_vec(),
+    );
+    announce_sign_in(&sign_in).await;
     let gauges = sync::spawn_gauges(pool.clone());
     let (requested, mut requests) = tokio::sync::watch::channel(0);
     let (applied, _) = tokio::sync::watch::channel(-1);
@@ -209,6 +220,7 @@ async fn serve_owner() -> Result<(), String> {
         journal.clone(),
         updates.clone(),
         metrics.clone(),
+        sign_in.clone(),
     )
     .await?;
     let current = Arc::new(tokio::sync::RwLock::new(initial.routes()));
@@ -238,7 +250,7 @@ async fn serve_owner() -> Result<(), String> {
             database_ready().await
         })
     });
-    let app = front::router(current.clone(), edge, ready, &metrics);
+    let app = front::router_with(current.clone(), edge, sign_in.clone(), ready, &metrics);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -308,6 +320,7 @@ async fn serve_owner() -> Result<(), String> {
                 journal.clone(),
                 updates.clone(),
                 metrics.clone(),
+                sign_in.clone(),
             )
             .await?;
             Ok::<_, String>((next, generation))
@@ -433,6 +446,37 @@ impl Generation {
     }
 }
 
+/// `singularrd setup-code` and `singularrd reset-password`: a new one-time code for the owner
+/// account, for the console only (`front::owner_code`). Nothing is migrated: the server's start
+/// applies the migrations.
+pub async fn owner_code(reset: bool) -> Result<String, String> {
+    let config = Config::from_env().map_err(|e| e.to_string())?;
+    let pool = db::connect(&config).await.map_err(|e| {
+        format!(
+            "the database is not reachable: {e}. Check DATABASE_URL (now {}).",
+            singularr::core::config::redact_url(&config.bootstrap.database_url)
+        )
+    })?;
+    let edge = Edge::from_env(&ProcessEnv);
+    front::owner_code(pool, &config.bootstrap, &edge, reset).await
+}
+
+/// Say how the owner signs in. With no owner account yet, print the setup code on the console,
+/// where only someone who runs the server reads it; it never goes to the log.
+async fn announce_sign_in(sign_in: &SignIn) {
+    if !sign_in.password_on() {
+        tracing::info!("password sign-in is off (SINGULARR_PASSWORD_SIGN_IN)");
+        return;
+    }
+    match sign_in.prepare().await {
+        Ok(Some(code)) => println!("{}", signin::setup_banner(&code)),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the setup code could not be made; run `singularrd setup-code`")
+        }
+    }
+}
+
 /// The Leptos interface (`singularr-ui`), while its flag is on: `SINGULARR_LEPTOS_SHELL=on`
 /// (off by default) serves `/shell` and the build's files under `/pkg`, from the build in
 /// `SINGULARR_LEPTOS_SITE` (default `/app/site`, where the image carries it) with `hash.txt`
@@ -477,6 +521,7 @@ fn leptos_flag(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn owner_generation(
     config: Config,
     revision: i64,
@@ -485,6 +530,7 @@ async fn owner_generation(
     journal: Journal,
     updates: Arc<ConnectionUpdates>,
     metrics: front::Metrics,
+    sign_in: SignIn,
 ) -> Result<Generation, String> {
     let lease = if trusted {
         Some(singularr::lifecycle::plex_runtime::Lease::acquire(&config, revision).await?)
@@ -890,7 +936,8 @@ async fn owner_generation(
         search,
         guides,
     })
-    .with_connection_updates(updates);
+    .with_connection_updates(updates)
+    .with_sign_in(sign_in);
 
     // The interface is a client of the API: static files, handed out for every address the
     // API does not answer.

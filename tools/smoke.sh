@@ -8,6 +8,9 @@
 # no engine is asked. It runs `singularrd health`. With an image it waits for Docker to report
 # the container healthy. With an image the container has a read-only root and a new named
 # volume at /data. The doctor's write must land in that volume. With an image it also starts the
+# same image without a proxy, where the owner signs in with a password: the first owner with the
+# setup code the start printed, the returning owner, sign-out, and the recovery with
+# `singularrd reset-password`. And it starts the
 # same image as Singularr Requests (SINGULARR_FACE=requests) on the role of
 # deploy/requests-role.sql. The full process creates that role at its start. Its password reaches
 # the database as a SCRAM verifier: no statement the database logs holds it. The check then sees
@@ -51,10 +54,12 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   # The data folder: a named volume made for this run, empty, mounted at /data as the compose
   # files mount theirs. Docker gives a new volume the owner of the image's /data (uid 10001).
   DATA="$ID-data"
+  # The owner's own installation: no proxy, password sign-in.
+  OWN="$ID-own"
   cleanup() {
-    docker rm -f "$ID-curl" "$ID-face-curl" "$OFF-curl" "$APP" "$FACE" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
+    docker rm -f "$ID-curl" "$ID-face-curl" "$ID-own-curl" "$OFF-curl" "$APP" "$FACE" "$OWN" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
     docker network rm "$ID" >/dev/null 2>&1 || true
-    docker volume rm "$DATA" "$OFF_DATA" >/dev/null 2>&1 || true
+    docker volume rm "$DATA" "$OWN-data" "$OFF_DATA" >/dev/null 2>&1 || true
     # The backups volume of the image's backup checks, when they began: a run stopped between
     # its making and its removal leaves no dump behind.
     if [ -n "${BACKUPS:-}" ]; then
@@ -405,6 +410,116 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     echo "ok    search status with Meilisearch stopped: postgresql, warn"
   else
     echo "FAIL  search status with Meilisearch stopped: $st"; fail=1
+  fi
+fi
+
+# The owner's built-in sign-in (image mode): the same image with no proxy configured, on a
+# database of its own. The first owner makes the account with the setup code the start printed;
+# the pages ask for the sign-in; the owner signs in again, signs out (a copy of the cookie is
+# refused at once), and recovers with the reset code of `singularrd reset-password`, which ends
+# every session. The proxy installation above is answered as before.
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  OWN_PASS="smoke-password-$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  OWN_NEW="smoke-password-$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  docker exec "$ID-pg" psql -qU singularr -d singularr -c "CREATE DATABASE singularr_own" >/dev/null
+  docker volume create "$OWN-data" >/dev/null
+  docker run -d --name "$OWN" --network "$ID" --read-only --tmpfs /tmp:size=64m -v "$OWN-data:/data" \
+    -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/singularr_own" \
+    -e SINGULARR_SYNC_ENABLED=false -e RUST_LOG=info "$SMOKE_IMAGE" >/dev/null
+  curl_beside "$ID-own-curl" "$OWN"
+  own() { docker exec "$ID-own-curl" curl "$@"; }
+  O="http://127.0.0.1:3000"
+  own_up=0
+  for _ in $(seq 1 60); do
+    if own -fsS -o /dev/null "$O/healthz" 2>/dev/null; then own_up=1; break; fi
+    [ "$(docker inspect -f '{{.State.Running}}' "$OWN" 2>/dev/null)" = true ] || break
+    sleep 0.5
+  done
+  own_check() { # name, expected status, needle or "", curl args...
+    local name="$1" want="$2" needle="$3"; shift 3
+    local body status
+    body="$(own -sS -o - -w '\n%{http_code}' "$@" || true)"
+    status="${body##*$'\n'}"
+    body="${body%$'\n'*}"
+    if [ "$status" != "$want" ]; then
+      echo "FAIL  sign-in $name: status $status, wanted $want"; fail=1; return
+    fi
+    if [ -n "$needle" ] && ! grep -qF -- "$needle" <<<"$body"; then
+      echo "FAIL  sign-in $name: the answer does not contain: $needle"; fail=1; return
+    fi
+    echo "ok    sign-in $name"
+  }
+  # A browser: a cookie jar in the curl container, the CSRF cookie from the sign-in page.
+  jar_open() { # jar
+    own -sS -o /dev/null -c "/tmp/$1" -b "/tmp/$1" "$O/api/v1/signin"
+  }
+  jar_cookie() { # jar, cookie name: its value
+    docker exec "$ID-own-curl" sh -c "awk -v n='$2' '\$6 == n { print \$7 }' /tmp/$1" | tail -1
+  }
+  as() { # jar: the jar's cookies and its CSRF token on a request
+    printf '%s\n' -c "/tmp/$1" -b "/tmp/$1" -H "x-csrf-token: $(jar_cookie "$1" singularr_csrf)"
+  }
+  if [ "$own_up" != 1 ]; then
+    echo "FAIL  the owner's installation did not come up; its log:"; docker logs "$OWN" 2>&1 | tail -20; fail=1
+  else
+    code="$(docker logs "$OWN" 2>&1 | sed -n 's/^ *Setup code: \([0-9A-Z-]*\).*/\1/p' | tail -1)"
+    if [ -n "$code" ]; then echo "ok    sign-in: the start printed a setup code"; else echo "FAIL  sign-in: no setup code at the start"; fail=1; fi
+    own_check "page without a session goes to the sign-in" 303 "" "$O/movies"
+    own_check "sign-in page for anyone" 200 "js/pages/signin.js" "$O/signin"
+    own_check "the sign-in page offers the setup" 200 '"setup":true' "$O/api/v1/signin"
+    own_check "api without a session" 401 "" "$O/api/v1/whoami"
+    jar_open first
+    mapfile -t A < <(as first)
+    own_check "a setup code that is not the printed one" 401 "Wrong setup code." "${A[@]}" -H "content-type: application/json" \
+      -d "{\"code\":\"0000-0000-0000-0000\",\"email\":\"owner@example.com\",\"password\":\"$OWN_PASS\"}" "$O/api/v1/signin/setup"
+    own_check "a write without the CSRF token" 403 "singularr.csrf" -c /tmp/first -b /tmp/first -H "content-type: application/json" \
+      -d "{\"code\":\"$code\",\"email\":\"owner@example.com\",\"password\":\"$OWN_PASS\"}" "$O/api/v1/signin/setup"
+    own_check "first owner: the account with the setup code" 200 '"signedIn":true' "${A[@]}" -H "content-type: application/json" \
+      -d "{\"code\":\"$code\",\"email\":\"owner@example.com\",\"password\":\"$OWN_PASS\"}" "$O/api/v1/signin/setup"
+    mapfile -t A < <(as first)
+    own_check "first owner: signed in" 200 '"kind":"owner"' "${A[@]}" "$O/api/v1/whoami"
+    own_check "first owner: the pages open" 200 "js/pages/movies.js" "${A[@]}" "$O/movies"
+    own_check "the setup code works once" 409 "" "${A[@]}" -H "content-type: application/json" \
+      -d "{\"code\":\"$code\",\"email\":\"other@example.com\",\"password\":\"$OWN_PASS\"}" "$O/api/v1/signin/setup"
+    jar_open second
+    mapfile -t B < <(as second)
+    own_check "returning owner: a wrong password" 401 "Wrong email, password or code." "${B[@]}" -H "content-type: application/json" \
+      -d '{"email":"owner@example.com","password":"not the password at all"}' "$O/api/v1/signin"
+    own_check "returning owner: signed in" 200 '"signedIn":true' "${B[@]}" -H "content-type: application/json" \
+      -d "{\"email\":\"owner@example.com\",\"password\":\"$OWN_PASS\"}" "$O/api/v1/signin"
+    mapfile -t B < <(as second)
+    own_check "returning owner: the sessions" 200 '"current":true' "${B[@]}" "$O/api/v1/account/sessions"
+    session="$(jar_cookie second singularr_session)"
+    own_check "sign-out" 200 '"signedIn":false' "${B[@]}" -X POST "$O/api/v1/signout"
+    own_check "sign-out: a copy of the cookie is refused" 401 "" -H "cookie: singularr_session=$session" "$O/api/v1/whoami"
+    own_check "sign-out: the other session stays" 200 '"kind":"owner"' "${A[@]}" "$O/api/v1/whoami"
+    reset_out="$(docker exec "$OWN" /app/singularrd reset-password 2>&1 || true)"
+    reset="$(sed -n 's/^ *Reset code: \([0-9A-Z-]*\).*/\1/p' <<<"$reset_out" | tail -1)"
+    if [ -n "$reset" ]; then echo "ok    recovery: singularrd reset-password printed a code"; else echo "FAIL  recovery: no reset code: $reset_out"; fail=1; fi
+    jar_open third
+    mapfile -t C < <(as third)
+    own_check "recovery: a new password with the reset code" 200 '"signedIn":true' "${C[@]}" -H "content-type: application/json" \
+      -d "{\"code\":\"$reset\",\"password\":\"$OWN_NEW\"}" "$O/api/v1/signin/reset"
+    own_check "recovery: every other session ended" 401 "" "${A[@]}" "$O/api/v1/whoami"
+    mapfile -t C < <(as third)
+    own_check "recovery: this browser signed in" 200 '"kind":"owner"' "${C[@]}" "$O/api/v1/whoami"
+    jar_open fourth
+    mapfile -t D < <(as fourth)
+    own_check "recovery: the old password is refused" 401 "" "${D[@]}" -H "content-type: application/json" \
+      -d "{\"email\":\"owner@example.com\",\"password\":\"$OWN_PASS\"}" "$O/api/v1/signin"
+    own_check "recovery: the new password signs in" 200 '"signedIn":true' "${D[@]}" -H "content-type: application/json" \
+      -d "{\"email\":\"owner@example.com\",\"password\":\"$OWN_NEW\"}" "$O/api/v1/signin"
+    # The scan proves something only on the log the setup code was read from: an empty or failed
+    # read fails the check.
+    own_log="$(docker logs "$OWN" 2>&1)" || own_log=""
+    if [ -z "$code" ] || ! grep -qF -- "Setup code: $code" <<<"$own_log"; then
+      echo "FAIL  sign-in: the owner's log was not read (no setup code line in it)"; fail=1
+    elif grep -qF -- "$OWN_PASS" <<<"$own_log" || grep -qF -- "$OWN_NEW" <<<"$own_log" \
+        || { [ -n "$reset" ] && grep -qF -- "$reset" <<<"$own_log"; }; then
+      echo "FAIL  the owner's installation logged a password or the reset code"; fail=1
+    else
+      echo "ok    sign-in: no password or reset code in the log"
+    fi
   fi
 fi
 

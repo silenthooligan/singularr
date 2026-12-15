@@ -283,7 +283,8 @@ impl Modify for KeyScheme {
         (name = "policy", description = "The rules in force, and simulation of a proposed policy"),
         (name = "metadata", description = "Rich title, season, person and collection records, browse lists and search, from TMDB through the cache; the metadata providers compared"),
         (name = "journal", description = "Every change, as history and as a live stream"),
-        (name = "keys", description = "API keys and their grants: the owner's alone")
+        (name = "keys", description = "API keys and their grants: the owner's alone"),
+        (name = "sign-in", description = "The owner's built-in sign-in: the first owner, sessions, the password and the second factor")
     )
 )]
 struct ApiDoc;
@@ -712,7 +713,7 @@ mod tests {
     /// of a granted key's reach by mistake, and none is open to every key by mistake.
     #[test]
     fn every_route_that_is_not_a_plain_read_declares_its_grant() {
-        use super::super::gates::{GATES, OWNER_ONLY, PLAIN};
+        use super::super::gates::{GATES, OWNER_ONLY, PLAIN, SIGN_IN};
         let mut files = Vec::new();
         let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api")];
         while let Some(folder) = folders.pop() {
@@ -744,6 +745,7 @@ mod tests {
                 PLAIN
                     .iter()
                     .chain(OWNER_ONLY)
+                    .chain(SIGN_IN)
                     .map(|(m, p)| (shape(&format!("/api/v1{p}")), *m)),
             )
             .collect();

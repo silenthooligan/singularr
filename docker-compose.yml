@@ -5,10 +5,18 @@
 # Optional VPN for acquisition traffic: compose.acquisition-vpn.yml (docs/acquisition-vpn.md).
 # For connectors in singularr.toml, the optional compose.instance.yml mounts the file read-only.
 # See docs/configuration.md for the environment and recreate command.
-# The workspace is published on 127.0.0.1:SINGULARR_PORT, so only this host reaches it. Put your
-# sign-in proxy in front of it: Singularr takes the signed-in address only from that proxy, and only
-# with the edge token (README, "Sign-in"). For a proxy on another host, set SINGULARR_BIND to the
-# address the proxy reaches this host on.
+# The workspace is published on 127.0.0.1:SINGULARR_PORT, so only this host reaches it.
+# Built-in sign-in: the owner signs in with an email address and a password. The first start prints
+# a setup code in the log (docker compose logs singularr) that makes the owner account;
+# `docker compose exec singularr /app/singularrd setup-code` prints a new one, and
+# `singularrd reset-password` a code for a new password. A session ends after 12 hours without use
+# and 30 days after sign-in (SINGULARR_SESSION_IDLE_SECS, SINGULARR_SESSION_MAX_SECS). The password
+# crosses HTTPS, or plain HTTP from this host or a private network: list a TLS proxy in front of it
+# in SINGULARR_TRUSTED_PROXY_IPS, or sign-in answers 403 (singularr.insecure).
+# Or put a sign-in proxy in front of it: Singularr takes the signed-in address only from that proxy,
+# and only with the edge token (README, "Sign-in"). SINGULARR_PASSWORD_SIGN_IN=off turns the built-in
+# sign-in off. For a proxy on another host, set SINGULARR_BIND to the address the proxy reaches this
+# host on.
 #
 # Singularr Requests, the viewer portal, is optional:
 #   docker compose --profile requests up -d

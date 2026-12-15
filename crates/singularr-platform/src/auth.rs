@@ -261,6 +261,15 @@ pub fn presented<'a>(headers: &'a HeaderMap, owners: &Allowlist) -> Presented<'a
     }
 }
 
+/// Whether the headers present no caller at all: no key, no identity header, and neither
+/// `Authorization` nor an identity header sent twice. Only then may a session cookie speak.
+pub fn presents_nothing(headers: &HeaderMap) -> bool {
+    let twice = std::iter::once("authorization")
+        .chain(IDENTITY_HEADERS)
+        .any(|name| headers.get_all(name).iter().nth(1).is_some());
+    !twice && presented(headers, &Allowlist::default()) == Presented::Nothing
+}
+
 /// Resolve the caller of a request. Call only behind `strip_untrusted_identity`.
 pub async fn identify(
     headers: &HeaderMap,
