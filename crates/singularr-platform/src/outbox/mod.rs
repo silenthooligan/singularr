@@ -120,6 +120,9 @@ pub const UNRECORDED: &str = "unrecorded";
 pub const UNSEEN: &str = "unseen";
 /// The class of a failed act whose send's job ended without sending it: nothing went out.
 pub const STRANDED: &str = "stranded";
+/// The class of an unknown act that was pending or sending in the backup a restore loaded: it
+/// may have gone out after the backup was taken ([`restored`]).
+pub const RESTORED: &str = "restored";
 
 /// The kind of the job that settles the open acts no job of their own will move.
 pub const SWEEP_KIND: &str = "act.sweep";
@@ -509,6 +512,7 @@ pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
         CANCELLED => "Cancelled",
         UNRECORDED => "No answer recorded",
         UNSEEN => "Not seen",
+        RESTORED => "Open at backup",
         "sync_off" => "Sync off",
         "not_offered" => "Not supported",
         "link_gone" => "Link expired",
@@ -527,6 +531,57 @@ pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
         _ => "Failed",
     };
     word.to_string()
+}
+
+/// An event of an act's change with its words, about the act's subject when it has one.
+fn act_event(kind: &str, act: &Act, actor: &str, mut body: Map<String, Value>) -> NewEvent {
+    body.insert("act".to_string(), json!(act.id));
+    body.insert("integration".to_string(), json!(act.integration));
+    body.insert("action".to_string(), json!(act.action));
+    body.insert("state".to_string(), json!(act.state));
+    if let Some(error) = &act.error {
+        body.insert("error".to_string(), json!(error));
+    }
+    if let Some(class) = &act.error_class {
+        body.insert("error_class".to_string(), json!(class));
+    }
+    let (kind_of, id) = match (&act.subject_type, &act.subject_id) {
+        (Some(t), Some(id)) => (t.clone(), id.clone()),
+        _ => ("act".to_string(), act.id.to_string()),
+    };
+    event(kind, &kind_of, id, actor, Value::Object(body))
+}
+
+/// After a restore: every act pending or sending in the backup becomes unknown, class
+/// [`RESTORED`], each with its `act_unknown` event, in the restore's transaction. It may have
+/// gone out after the backup was taken: a read settles it as it settles any unknown act, or the
+/// owner does. It keeps its open key. A restore builds no delivery, so the events carry no
+/// words of one. The acts moved, oldest first.
+pub async fn restored(tx: &mut JournalTx, actor: &str) -> Result<Vec<Act>, sqlx::Error> {
+    let error = reason(Some(RESTORED), None);
+    let ids = store::ids_in(tx.conn(), &[PENDING, SENDING]).await?;
+    let mut moved = Vec::with_capacity(ids.len());
+    for id in ids {
+        let after = store::moved(
+            tx.conn(),
+            id,
+            &[PENDING, SENDING],
+            UNKNOWN,
+            Move {
+                result: None,
+                error: Some(&error),
+                class: Some(RESTORED),
+                free_key: false,
+            },
+        )
+        .await?;
+        if let Some(after) = after {
+            tx.append_one(act_event(ACT_UNKNOWN, &after, actor, Map::new()))
+                .await?;
+            moved.push(after);
+        }
+    }
+    Ok(moved)
 }
 
 /// A value with every object's keys in order.
@@ -700,22 +755,7 @@ impl Outbox {
 
     /// An event of an act's change, about the act's subject when it has one.
     fn event(&self, kind: &str, act: &Act, actor: &str) -> NewEvent {
-        let mut body = self.words(act);
-        body.insert("act".to_string(), json!(act.id));
-        body.insert("integration".to_string(), json!(act.integration));
-        body.insert("action".to_string(), json!(act.action));
-        body.insert("state".to_string(), json!(act.state));
-        if let Some(error) = &act.error {
-            body.insert("error".to_string(), json!(error));
-        }
-        if let Some(class) = &act.error_class {
-            body.insert("error_class".to_string(), json!(class));
-        }
-        let (kind_of, id) = match (&act.subject_type, &act.subject_id) {
-            (Some(t), Some(id)) => (t.clone(), id.clone()),
-            _ => ("act".to_string(), act.id.to_string()),
-        };
-        event(kind, &kind_of, id, actor, Value::Object(body))
+        act_event(kind, act, actor, self.words(act))
     }
 
     /// Enqueue an act in the caller's transaction: the row, the job of its send, the wake-up and

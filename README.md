@@ -140,7 +140,7 @@ docker compose up -d
 ```
 
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
-builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: point the proxy there and give it the edge token (Sign-in, below). In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. The `search` volume holds a rebuildable index.
+builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: point the proxy there and give it the edge token (Sign-in, below). In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. `singularrd backup` writes backups of the database to the `backups` volume ([Back up and restore](docs/backup.md)). The `search` volume holds a rebuildable index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
 To run Native indexer searches through a WireGuard VPN, add the optional acquisition Compose overlay. It supports multiple provider endpoints and a shared VPN namespace for acquisition clients. [Optional acquisition VPN](docs/acquisition-vpn.md)

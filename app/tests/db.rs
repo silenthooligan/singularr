@@ -69,6 +69,8 @@ const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
 #[path = "db_cases/acquire.rs"]
 mod acquire;
+#[path = "db_cases/backup.rs"]
+mod backup;
 #[path = "db_cases/callers.rs"]
 mod callers;
 #[path = "db_cases/catalog_and_libraries.rs"]

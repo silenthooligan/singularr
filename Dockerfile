@@ -10,9 +10,11 @@
 #   ffmpeg-static   ffmpeg and ffprobe: FFmpeg-Builds' LGPL static build for the target
 #             architecture, pinned to one release and checked against its SHA-256, with its
 #             license and SOURCE.txt
-#   runtime-base, media-static, media-distro   Debian slim, then Debian slim with the media tools at
-#             /usr/local/bin: the static build, or Debian's packages. FFMPEG (default `static`)
-#             picks the runtime's base
+#   pg-client   pg_dump and pg_restore of PostgreSQL 18 (singularr::backup), from the PostgreSQL
+#             project's Debian repository, with the libraries they load that the runtime lacks
+#   runtime-base, media-static, media-distro   Debian slim with pg_dump and pg_restore, then with
+#             the media tools at /usr/local/bin too: the static build, or Debian's packages.
+#             FFMPEG (default `static`) picks the runtime's base
 #   runtime   Debian slim with the binary, the rules and the web client: the image. It is the last
 #             stage, so `docker build .` builds it.
 #
@@ -127,7 +129,61 @@ RUN --mount=type=cache,id=singularr-cargo-registry,target=/usr/local/cargo/regis
     find . -path ./target -prune -o -type f -exec touch {} + \
     && bash tools/gate.sh
 
+# pg_dump and pg_restore for `singularrd backup`, `restore` and `restore-check`
+# (singularr::backup): PostgreSQL 18's client programs from the PostgreSQL project's Debian
+# repository. The package brings Perl for its wrappers: the runtime takes only the two programs
+# (at /usr/local/bin), the libraries they load that Debian slim lacks, at the paths they have
+# here, and the copyright files of their packages. A library Debian slim has is not copied: the
+# list is taken before anything is installed. Nothing records them as packages in the runtime,
+# so its `apt-get upgrade` does not update them and a scanner reading dpkg does not see them: a
+# rebuild of this stage is their update path, and the image takes PGDG's newest 18.x then. The
+# packages and versions copied are in `versions` beside the copyright files, and printed here and
+# by the runtime's build (the image job's log).
+FROM ${RUNTIME_IMAGE} AS pg-client
+RUN set -eu; \
+    find /usr/lib -name '*.so*' \( -type f -o -type l \) | sort > /tmp/runtime-libs; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates postgresql-common; \
+    /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y; \
+    apt-get install -y --no-install-recommends postgresql-client-18; \
+    bin=/usr/lib/postgresql/18/bin; \
+    licenses=/out/usr/local/share/licenses/postgresql-client; \
+    mkdir -p /out/usr/local/bin "$licenses"; \
+    install -p -m 0755 "$bin/pg_dump" "$bin/pg_restore" /out/usr/local/bin/; \
+    cp "/usr/share/doc/postgresql-client-18/copyright" "$licenses/postgresql-client-18.copyright"; \
+    ldd "$bin/pg_dump" "$bin/pg_restore" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u \
+      | while read -r lib; do \
+          path="$(realpath "$(dirname "$lib")")/$(basename "$lib")"; \
+          if grep -qxF "$path" /tmp/runtime-libs; then continue; fi; \
+          real="$(readlink -f "$path")"; \
+          mkdir -p "/out$(dirname "$path")" "/out$(dirname "$real")"; \
+          cp -p "$real" "/out$real"; \
+          if [ "$real" != "$path" ]; then ln -sf "$real" "/out$path"; fi; \
+          pkg="$(dpkg -S "$real" 2>/dev/null | head -n 1 | cut -d: -f1)"; \
+          if [ -n "$pkg" ] && [ -f "/usr/share/doc/$pkg/copyright" ]; then \
+            cp "/usr/share/doc/$pkg/copyright" "$licenses/$pkg.copyright"; \
+          fi; \
+          echo "pg-client: $path${pkg:+ ($pkg)}"; \
+          if [ -n "$pkg" ]; then echo "$pkg" >> /tmp/pg-client-packages; fi; \
+        done; \
+    { echo postgresql-client-18; cat /tmp/pg-client-packages 2>/dev/null || true; } | sort -u \
+      | xargs dpkg-query -W -f='${Package} ${Version}\n' > "$licenses/versions"; \
+    cat "$licenses/versions"; \
+    /out/usr/local/bin/pg_dump --version; \
+    /out/usr/local/bin/pg_restore --version
+
 FROM ${RUNTIME_IMAGE} AS runtime-base
+# pg_dump and pg_restore (singularr::backup), from the pg-client stage: every library they load
+# is found. /backups is where backups go (SINGULARR_BACKUP_DIR), owned by uid 10001 so a new
+# volume mounted there starts out writable. Both media stages build on this one.
+COPY --link --from=pg-client /out/ /
+RUN ldconfig \
+    && sed 's/^/pg-client package: /' /usr/local/share/licenses/postgresql-client/versions \
+    && for t in pg_dump pg_restore; do \
+         if ldd "/usr/local/bin/$t" | grep -E 'not found'; then exit 1; fi; \
+         "/usr/local/bin/$t" --version | grep -E "^$t \(PostgreSQL\) 18\." || exit 1; \
+       done \
+    && mkdir -p /backups && chown 10001:10001 /backups
 
 # Debian slim with the media tools at /usr/local/bin (core::media). FFMPEG picks one as the
 # runtime's base: `static`, the default, or `distro`, Debian's packages. Scratch files go to the

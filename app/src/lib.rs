@@ -3,7 +3,7 @@
 //!
 //! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,
 //! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `import`, `music`,
-//! `homemovies`, `search`, `notify`, `face`, `api`, `client`. A module imports only the modules before it in that
+//! `homemovies`, `search`, `notify`, `backup`, `face`, `api`, `client`. A module imports only the modules before it in that
 //! list, `singularr-core`, `singularr-sdk` and `singularr-platform`. SQL lives only in a module's own `store.rs`. Every outbound HTTP
 //! call goes through `core::outbound`. See DESIGN.md.
 //!
@@ -66,6 +66,11 @@ pub mod search;
 /// Notifications: channels, the events they subscribe to, and the messages they are sent.
 #[cfg(feature = "ssr")]
 pub mod notify;
+
+/// Backups of the workspace's database, their restore into an empty database, and the check that
+/// proves one restores (`singularrd backup`, `restore`, `restore-check`).
+#[cfg(feature = "ssr")]
+pub mod backup;
 
 /// Singularr Requests, the public face (`SINGULARR_FACE=requests`).
 #[cfg(feature = "ssr")]

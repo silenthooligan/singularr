@@ -4,6 +4,13 @@
 //!   singularrd doctor    check the database, the migrations, the policy file and every engine
 //!   singularrd health    ask the server at SINGULARR_LISTEN whether it is ready: exit 0 or 1
 //!   singularrd version   print the version
+//!
+//!   singularrd backup                    back up the database into SINGULARR_BACKUP_DIR
+//!   singularrd restore <folder>          restore a backup into the empty database of DATABASE_URL
+//!   SINGULARR_RESTORE_CHECK_DATABASE_URL=<scratch> singularrd restore-check <folder>
+//!                                        restore a backup into a scratch database and check it
+//!                                        (or --database-url <scratch>, which puts its password
+//!                                        in the process list)
 #![forbid(unsafe_code)]
 #![recursion_limit = "512"]
 
@@ -58,6 +65,12 @@ async fn main() -> std::process::ExitCode {
             }
         }
         Some("doctor") => doctor::run().await,
+        // Backups (singularr::backup): a backup of the database, its restore into an empty
+        // database, and the check of a backup's restore into a scratch database.
+        Some("backup" | "restore" | "restore-check") => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            singularr::backup::run(&args).await
+        }
         // The images' health check. The binary asks itself: the public image holds no curl.
         Some("health") => {
             let listen =
@@ -94,6 +107,16 @@ async fn main() -> std::process::ExitCode {
                 "singularrd health    ask the server at SINGULARR_LISTEN whether it is ready: exit 0 or 1"
             );
             println!("singularrd version   print the version");
+            // Backups.
+            println!(
+                "singularrd backup    back up the database into SINGULARR_BACKUP_DIR (default /backups)"
+            );
+            println!(
+                "singularrd restore <folder>    restore a backup into the empty database of DATABASE_URL"
+            );
+            println!(
+                "SINGULARR_RESTORE_CHECK_DATABASE_URL=<scratch> singularrd restore-check <folder>    restore a backup into a scratch database and check it (or --database-url <scratch>, which puts its password in the process list)"
+            );
             ExitCode::SUCCESS
         }
         Some(other) => {

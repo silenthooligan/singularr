@@ -436,6 +436,8 @@ pub async fn run() -> ExitCode {
     // Database and migrations. The libraries whose folders Singularr reads, for the folder checks
     // below.
     let mut folder_libraries = Vec::new();
+    // The database for the lines on backups below, when it answers.
+    let mut backup_pool = None;
     match db::connect(&config).await {
         Err(e) => report.line(
             Level::Fail,
@@ -496,6 +498,7 @@ pub async fn run() -> ExitCode {
             if let Ok(libraries) = folders::active(&pool, &folders::FOLDER_KINDS).await {
                 folder_libraries = libraries;
             }
+            backup_pool = Some(pool);
         }
     }
 
@@ -758,6 +761,13 @@ pub async fn run() -> ExitCode {
             &format!("{}/scratch: {e}", config.geoip.data_dir),
             Some("Mount the data folder (SINGULARR_DATA_DIR) writable by uid 10001"),
         ),
+    }
+
+    // Backups (singularr::backup): the tools, the folder, the last backup and the last check.
+    let setup = singularr::backup::Setup::from_config(&config);
+    for l in singularr::backup::doctor_lines(&setup, backup_pool.as_ref()).await {
+        let level = if l.warn { Level::Warn } else { Level::Ok };
+        report.line(level, l.what, &l.found, Some(l.hint));
     }
 
     // Metadata providers: configured or not. They are not called here.

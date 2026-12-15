@@ -52,6 +52,9 @@ services:
       # Keep this volume with the database backup. The owner service stores its local
       # connection encryption key and downloaded location database here (uid 10001).
       - data:/data
+      # Backups: `singularrd backup` writes each one to a folder of its own here (uid 10001).
+      # Copy them off this host (docs/backup.md).
+      - backups:/backups
       # Optional, read only: the music and home video folders Singularr scans and serves covers from.
       # - /path/to/music:/media/music:ro
       # - /path/to/home-videos:/media/homemovies:ro
@@ -120,6 +123,7 @@ services:
       retries: 10
 
 volumes:
+  backups:
   db:
   data:
   search:

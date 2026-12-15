@@ -147,6 +147,16 @@ elif [ -x "$PG_BIN/initdb" ]; then
   # logs every DDL statement. The check after the tests reads that log for it.
   SINGULARR_TEST_PORTAL_PASSWORD="portal-$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   export SINGULARR_TEST_PORTAL_PASSWORD
+  # Backups (singularr::backup): the tests run this server's pg_dump and pg_restore, and the
+  # logins that back up and restore over TCP sign in with a password that is new for each run.
+  # The check after the tests reads the server's log for it too.
+  export SINGULARR_PG_BIN="${SINGULARR_PG_BIN:-$PG_BIN}"
+  SINGULARR_TEST_BACKUP_PASSWORD="backup-$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  export SINGULARR_TEST_BACKUP_PASSWORD
+  # A decoy for the tools' environment (backup::tools): a service file entry no one has. Were
+  # this process's variables to reach pg_dump and pg_restore, libpq would look it up and every
+  # backup test would fail. Nothing else of the gate reads it (sqlx does not).
+  export PGSERVICE=singularr-decoy
 else
   echo "== no PostgreSQL in $PG_BIN and no SINGULARR_TEST_DATABASE_URL: the database-backed tests cannot run" >&2
   exit 1
@@ -288,7 +298,14 @@ password_unlogged() {
     echo "the server's log holds no ALTER ROLE with a verifier: the check above saw nothing" >&2
     return 1
   fi
+  # The password of the logins that back up and restore reaches pg_dump and pg_restore in
+  # PGPASSWORD alone (singularr::backup): no statement holds it.
+  if grep -qF -- "$SINGULARR_TEST_BACKUP_PASSWORD" "$PG_DIR/server.log"; then
+    echo "the server's log holds the password of the logins that back up and restore" >&2
+    return 1
+  fi
   echo "== the portal role's password: in no logged statement"
+  echo "== the backup logins' password: in no logged statement"
 }
 if [ "$PG_STARTED" = 1 ]; then
   if [ "$TESTS_FAILED" = 0 ]; then

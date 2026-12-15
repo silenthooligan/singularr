@@ -51,6 +51,11 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     docker rm -f "$ID-curl" "$ID-face-curl" "$APP" "$FACE" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
     docker network rm "$ID" >/dev/null 2>&1 || true
     docker volume rm "$DATA" >/dev/null 2>&1 || true
+    # The backups volume of the image's backup checks, when they began: a run stopped between
+    # its making and its removal leaves no dump behind.
+    if [ -n "${BACKUPS:-}" ]; then
+      docker volume rm "$BACKUPS" >/dev/null 2>&1 || true
+    fi
   }
   # A curl beside a container, in its network: `docker exec <name> curl ...` reaches its 127.0.0.1.
   curl_beside() { # name of the curl container, the container whose network it shares
@@ -435,6 +440,87 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   else
     echo "ok    the portal role's password is in no logged statement"
   fi
+fi
+
+# Backups (image mode; singularr::backup). The image's pg_dump and pg_restore are PostgreSQL 18's.
+# `singularrd backup` writes a backup into a new volume at /backups, as the public compose file
+# mounts one; `singularrd restore` loads it into a second, empty database, and `singularrd
+# restore-check` into a third, which it reads back: Verified. Each runs in a container of its own
+# on the read-only root, with the data volume, where the backup makes the connection key.
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  for tool in pg_dump pg_restore; do
+    said="$(docker run --rm "$SMOKE_IMAGE" "$tool" --version 2>&1 || true)"
+    if grep -qE "^$tool \(PostgreSQL\) 18\." <<<"$said"; then
+      echo "ok    $tool in the image: ${said#* (PostgreSQL) }"
+    else
+      echo "FAIL  $tool in the image: $said"; fail=1
+    fi
+  done
+  BACKUPS="$ID-backups"
+  docker volume create "$BACKUPS" >/dev/null
+  for db in restored scratch; do
+    docker exec "$ID-pg" psql -q -U singularr -d singularr -c "CREATE DATABASE $db" >/dev/null \
+      || { echo "FAIL  the database $db was not made"; fail=1; }
+  done
+  in_image() { # database, then the arguments of singularrd
+    local db="$1"; shift
+    docker run --rm --network "$ID" --read-only --tmpfs /tmp:size=64m \
+      -v "$DATA:/data" -v "$BACKUPS:/backups" \
+      -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/$db" \
+      "$SMOKE_IMAGE" /app/singularrd "$@" 2>&1
+  }
+  folder=""
+  if said="$(in_image singularr backup)"; then
+    folder="$(sed -n 's/^Backup: //p' <<<"$said" | head -1)"
+  fi
+  mode="$(docker run --rm -v "$BACKUPS:/backups:ro" --entrypoint sh "$CURL_IMAGE" \
+    -c "stat -c '%u %a' '${folder:-/backups/none}'" 2>&1 || true)"
+  if [ -n "$folder" ] && [ "$mode" = "10001 700" ]; then
+    echo "ok    singularrd backup: $folder, uid 10001, mode 0700"
+  else
+    echo "FAIL  singularrd backup ($mode): $said"; fail=1
+  fi
+  if [ -n "$folder" ] && said="$(in_image restored restore "$folder")"; then
+    echo "ok    singularrd restore into an empty database"
+  else
+    echo "FAIL  singularrd restore: $said"; fail=1
+  fi
+  if [ -n "$folder" ] && said="$(in_image singularr restore-check "$folder" \
+      --database-url "postgres://singularr:$PASS@$ID-pg:5432/scratch")" \
+      && grep -q '^Verified: ' <<<"$said"; then
+    echo "ok    singularrd restore-check: Verified"
+  else
+    echo "FAIL  singularrd restore-check: $said"; fail=1
+  fi
+  # The log is read once, and holds this block's own statement (log_statement=ddl records the
+  # CREATE DATABASE above): a log that was not read, or not the one this block wrote to, is no
+  # proof that the password is absent.
+  if ! pg_log="$(docker logs "$ID-pg" 2>&1)"; then
+    echo "FAIL  the database's log was not read"; fail=1
+  elif ! grep -qF "CREATE DATABASE restored" <<<"$pg_log"; then
+    echo "FAIL  the database's log holds no statement of this block (CREATE DATABASE restored)"; fail=1
+  elif grep -qF -- "$PASS" <<<"$pg_log"; then
+    echo "FAIL  the database's log holds the password of the login that backed up and restored"; fail=1
+  else
+    echo "ok    the backup login's password is in no logged statement"
+  fi
+fi
+
+# The doctor's lines on backups (image mode; singularr::backup), in a container as the public
+# compose file runs one: the backups volume at /backups. Backup tools: pg_dump and pg_restore with
+# their versions, as new as the database server. Backups: the folder takes a file, and the backup
+# and the check above are the last ones. Only these two lines count.
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  backup_doctor="$(in_image singularr doctor || true)"
+  for what in "Backup tools" "Backups"; do
+    line="$(grep -E "^OK +$what: " <<<"$backup_doctor" || true)"
+    if [ -n "$line" ]; then
+      echo "ok    doctor, $what: ${line#*: }"
+    else
+      echo "FAIL  doctor, $what: $(grep -E -A1 "^[A-Z]+ +$what: " <<<"$backup_doctor" || echo "no line")"; fail=1
+    fi
+  done
+  docker volume rm "$BACKUPS" >/dev/null 2>&1 || true
 fi
 
 # A stop ends the job runtime, then the process: exit 0 inside the 15 s a compose stop allows.

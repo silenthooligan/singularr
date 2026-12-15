@@ -58,12 +58,17 @@ pub fn plays_are_read(config: &Config) -> bool {
         || config.tautulli.as_ref().is_some_and(|t| t.configured())
 }
 
-/// Whether the data folder takes a file. It is made when it is missing, then written to once.
-/// The doctor runs the same probe.
+/// Whether the data folder takes a file. It is made when it is missing, then a new file is made
+/// in it once and removed. The doctor runs the same probe, on the backup folder too. The file is
+/// new (O_EXCL) under a name no one chose: a link planted in the folder is never followed, so no
+/// file it points at is written or truncated.
 pub fn writable(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let probe = dir.join(".singularr-write-check");
-    std::fs::write(&probe, b"")?;
+    let probe = dir.join(format!(".singularr-write-check-{}", uuid::Uuid::new_v4()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
     std::fs::remove_file(&probe)
 }
 

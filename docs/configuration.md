@@ -33,6 +33,8 @@ On Native, each library keeps its own monitoring for a movie, a whole show, a se
 
 PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. Configure all owner replicas with the same Plex deployment settings. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.
 
+[Back up and restore](backup.md) lists what else to keep and gives the steps: a backup, a move to a new host, a restore and its check.
+
 ## Management path
 
 Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. A configured Radarr or Sonarr selects the **Connected stack** (see the table below); until one is configured, the Connected stack cannot be chosen. The choice is stored for the workspace, and only the owner can change it: an API key cannot, whatever its grants. Setup and Settings ask before a switch and say who decides what to grab and who writes the files on the new path. Changing the path does not install software or grant write access.
@@ -209,6 +211,8 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 | `SINGULARR_SIGN_OUT_URL` | unset | the target of the workspace's Sign out (the sign-in proxy's sign-out address) |
 | `SINGULARR_INSTANCE` | unset | an instance file (`singularr.toml`) with workspace names and integrations beyond the environment's (below) |
 | `SINGULARR_DATA_DIR` | `/data` | the owner data folder. It contains the local connection encryption key when generated, the downloaded location database and the media tools' scratch files (`scratch`). The compose file mounts the volume `data` there. The image creates `/data` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Data folder`) |
+| `SINGULARR_BACKUP_DIR` | `/backups` | the folder `singularrd backup` writes each backup to, as a folder of its own ([Back up and restore](backup.md)). The compose file mounts the volume `backups` there. The image creates `/backups` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Backups`) |
+| `SINGULARR_PG_BIN` | unset | the folder of `pg_dump` and `pg_restore` for `singularrd backup`, `restore` and `restore-check`. Unset, they are found on `PATH`: the image carries PostgreSQL 18's at `/usr/local/bin`. A database server of a later major version needs its own |
 | `RUST_LOG` | `info` | log filter |
 | `TZ` | `UTC` | time zone of the container |
 
