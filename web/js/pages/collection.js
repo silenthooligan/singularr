@@ -47,8 +47,8 @@
         searched.length ? `${fmt.num(searched.length)} wanted` : '',
       ].filter(Boolean);
 
-      root.innerHTML = String(html`<div class="mq-hero"><div class="mq-hero-art">${c.backdrop ? html`<img src="${MQ.img(c.backdrop, 'w1280')}" alt="" data-keep="1">` : ''}</div>
-        <div class="mq-hero-body"><div class="mq-hero-poster">${MQ.art(c.poster || parts[0]?.poster, 'w500', c.name)}</div>
+      root.innerHTML = String(html`<div class="mq-hero"><div class="mq-hero-art">${c.backdrop ? html`<img src="${MQ.img(c.backdrop, 'w1280')}" alt="" data-keep="1"${MQ.th(c.backdropHash)}>` : ''}</div>
+        <div class="mq-hero-body"><div class="mq-hero-poster">${MQ.art(c.poster || parts[0]?.poster, 'w500', c.name, '', c.poster ? c.posterHash : parts[0]?.posterHash)}</div>
         <div class="mq-hero-info">
           <nav class="mq-crumbs" aria-label="Breadcrumb"><a href="${MQ.to('movies')}">Movies</a>${icon('right')}<span>${c.name}</span></nav>
           <div class="mq-hero-flags">${MQ.badge(state, state === 'missing' ? 'Not in the library' : '')}<span class="mq-badge mq-badge--plain">Collection</span></div>

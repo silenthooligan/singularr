@@ -137,7 +137,7 @@
       /* Bulk actions need write access to the movie manager: without onClick the table draws them as controls that cannot act. */
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
-        id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' },
+        id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true,
         remote, pageSize: MQ.live ? 24 : undefined,
         searchPlaceholder: 'Filter by title, studio, release group, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${(r.genres || []).join(' ')} ${r.studio || ''} ${r.collection || ''} ${r.group || ''} ${(r.editions || []).join(' ')} ${MQ.media.text(r.media, words)}`,

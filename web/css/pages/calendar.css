@@ -57,7 +57,7 @@
   .cal-cell { display: grid; align-content: start; gap: 3px; min-block-size: 128px; min-inline-size: 0; padding: 6px; background: var(--panel); }
   .cal-cell[data-out] { background: color-mix(in srgb, var(--sunk) 60%, var(--bg)); }
   .cal-cell[data-none] { background: var(--sunk); }
-  .cal-num { justify-self: start; min-inline-size: 26px; block-size: 24px; padding: 0 6px; border-radius: 12px; font-size: var(--fs-sm); font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .cal-num { justify-self: start; min-inline-size: 26px; block-size: 24px; padding: 0 6px; border-radius: var(--r); font-size: var(--fs-sm); font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
   .cal-num:hover { background: var(--raised); }
   .cal-cell[data-out] .cal-num, .cal-cell[data-none] .cal-num { color: var(--text-3); }
   .cal-cell[data-today] .cal-num { background: var(--accent); color: var(--on-accent); }

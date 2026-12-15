@@ -377,8 +377,8 @@
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
-    return html`<div class="mq-hero"><div class="mq-hero-art">${t.backdrop ? html`<img src="${MQ.img(t.backdrop, 'w1280')}" alt="" data-keep="1">` : ''}</div>
-      <div class="mq-hero-body"><div class="mq-hero-poster">${MQ.art(t.poster, 'w500', t.title)}</div>
+    return html`<div class="mq-hero"><div class="mq-hero-art">${t.backdrop ? html`<img src="${MQ.img(t.backdrop, 'w1280')}" alt="" data-keep="1"${MQ.th(t.backdropHash)}>` : ''}</div>
+      <div class="mq-hero-body"><div class="mq-hero-poster">${MQ.art(t.poster, 'w500', t.title, '', t.posterHash)}</div>
       <div class="mq-hero-info">
         <nav class="mq-crumbs" aria-label="Breadcrumb"><a href="${MQ.to(show ? 'shows' : 'movies')}">${show ? 'Shows' : 'Movies'}</a>${icon('right')}<span>${t.title}</span></nav>
         <div class="mq-hero-flags">${flags}</div>

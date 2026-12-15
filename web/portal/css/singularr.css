@@ -1,11 +1,11 @@
 /* Copy of web/css/singularr.css. Edit the original and run web/tools/sync_portal.py. */
 /* Singularr interface, fourth version. One file, written by hand, no build step.
-   The app links this file unchanged. Sections: tokens and themes, base, shell, page furniture,
+   The app links this file unchanged. Sections: tokens and the light scheme, base, shell, page furniture,
    controls, table, media (cards, sliders, people), title page, drawer and menus, pieces.
    Rules of the look: opaque surfaces, 1 px lines, small radii, an 8 px grid, one type scale,
    artwork doing the visual work. No blur, no glow, no decorative gradients. */
 
-@layer reset, tokens, base, shell, furniture, controls, table, media, title, overlay, pieces, pages, utilities;
+@layer reset, tokens, base, shell, furniture, controls, table, media, title, overlay, pieces, pages, depth, utilities;
 
 /* The identity's two faces, from its Type folder, with their OFL notices beside them in fonts/:
    DM Sans for the interface (variable: weight 100 to 1000, optical size 9 to 40), IBM Plex Mono for
@@ -40,47 +40,67 @@
 }
 
 @layer tokens {
+  /* The look (D-2026-12-14-48, #230): a warm ground from a coffee brown, toned down, so the brand's violet reads as its
+     complement; Orbit is the accent of actions and focus (Ink violet in the light scheme); poster cards and title
+     headers take a tone drawn from the title's own poster (--tint, below). Dark here, light under data-scheme. */
   :root {
     color-scheme: dark;
 
-    /* Event Horizon, the default theme: the identity's palette. Space is the page, Surface what
-       sits on it, Orbit the actions and the accent (text on Orbit is Space), Starlight the text;
-       the other tones are derived from these four. */
     /* Surfaces, darkest first. Each step is a visible one: a card is told from the page by its
        tone as well as by its line, a head from its card, a control from the head it sits in. */
-    --sunk: #08070d;          /* the sidebar, fields, wells */
-    --bg: #0e0d15;            /* Space: the page */
-    --panel: #201d2b;         /* Surface: what sits on the page: panels, tables, tiles */
-    --head: #29253a;          /* table heads, panel heads, a row under the pointer */
-    --raised: #312c44;        /* buttons, menus, hover */
-    --raised-2: #3b3550;      /* hover on a raised thing */
-    --line: #342e48;          /* the quiet divider: 1.3:1 on panel, as Mocha's */
-    --line-2: #4a4361;        /* field borders, stronger rules */
+    --sunk: #100e0c;          /* the sidebar, fields, wells */
+    --bg: #161311;            /* the page */
+    --panel: #1f1b18;         /* what sits on the page: panels, tables, tiles */
+    --head: #26211d;          /* table heads, panel heads, a row under the pointer */
+    --raised: #2e2823;        /* buttons, hover */
+    --raised-2: #38312b;      /* hover on a raised thing */
+    --overlay: #332c27;       /* menus, the search list, toasts, the palette: the top step */
+    --line: #2f2924;          /* the quiet divider */
+    --line-2: #463e36;        /* field borders, stronger rules */
 
-    --text: #f3f0f7;          /* Starlight: 17.1:1 on bg, 14.6:1 on panel, 11.8:1 on raised */
-    --text-2: #b9b2cb;        /* 9.5:1 on bg, 8.1:1 on panel, 7.3:1 on head, 6.5:1 on raised */
-    --text-3: #8c85a1;        /* placeholders, disabled; never for facts: 4.7:1 on panel */
+    /* Text roles, checked with APCA (tools/test_contrast_tokens.py): body Lc 75, secondary 60, on accent 60. */
+    --text: #f3ede5;
+    --text-2: #c8bdb0;        /* secondary lines, labels */
+    --text-3: #91877b;        /* placeholders, disabled; never for facts */
 
-    --accent: #bba4fd;        /* Orbit: 9.1:1 on bg, 7.7:1 on panel, 6.3:1 on raised */
+    --accent: #bba4fd;        /* Orbit: the fill of actions and focus */
     --accent-2: #d2c4fe;
-    --on-accent: #0e0d15;     /* Space on Orbit: 9.1:1 */
+    --accent-text: #cdbcfe;   /* Orbit as link text, one step lighter so it keeps Lc 60 on every surface */
+    --on-accent: #161311;     /* the page's tone on Orbit */
     --select: rgb(187 164 253 / 0.14);
 
-    /* Status, each 5.5:1 or more on every surface. */
+    /* Status. */
     --ok: #86d49b;
     --warn: #edc26e;
-    --bad: #f4878f;
+    --bad: #f8999f;
     --info: #86bcff;
     --proc: #e2a8f2;
-    --mute: #958eaa;
+    --mute: #bdb2a5;
 
-    --tip: #06050b;
-    --scrim: rgb(5 4 9 / 0.68);
-    --shadow: 0 12px 32px rgb(0 0 0 / 0.55);
+    --tip: #0a0807;
+    --scrim: rgb(10 8 6 / 0.66);
 
-    /* Which file of a brand mark shows: the one for a dark surface here. A light theme sets
-       --mark-dark: none and --mark-light: block, color-scheme: light and the accent Ink violet,
-       #5b3d92 (7.4:1 on Starlight, 8.3:1 on white). */
+    /* The poster tone: a card and a title header take the hue and chroma of the title's own poster (--tint-h,
+       --tint-c, set by core.js from its ThumbHash or the image) at this fixed lightness, the chroma held under
+       --tint-max, so text keeps its contrast whatever the poster. Until a poster is read, the ground's own warm hue. */
+    --tint-l: 0.25; --tint-max: 0.065;
+
+    /* Depth: four steps from one light source above. Page (--bg); panel (--panel, --e1); raised (--raised, --e2);
+       overlay (--overlay, --e3). A step is told by its tone, a 1 px highlight along its top edge (--hl) and a soft
+       shadow that falls downward. Fields are wells: lit from above, their shade is inside along the top (--well). */
+    --hl: rgb(255 238 220 / 0.06);
+    --e1: inset 0 1px 0 var(--hl), 0 1px 2px rgb(0 0 0 / 0.42), 0 3px 8px rgb(0 0 0 / 0.22);
+    --e2: inset 0 1px 0 var(--hl), 0 1px 2px rgb(0 0 0 / 0.48), 0 4px 12px rgb(0 0 0 / 0.30);
+    --e3: inset 0 1px 0 var(--hl), 0 4px 10px rgb(0 0 0 / 0.45), 0 18px 44px rgb(0 0 0 / 0.55);
+    --well: inset 0 1px 2px rgb(0 0 0 / 0.32);
+    --shadow: 0 4px 10px rgb(0 0 0 / 0.45), 0 18px 44px rgb(0 0 0 / 0.55);
+
+    /* Motion: one duration and one curve. A change moves to say what changed (a poster lifts, a menu drops from
+       its button, a drawer slides from its edge, a row that changed settles); under reduced motion nothing moves. */
+    --dur: 180ms;
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+    /* Which file of a brand mark shows: the one for a dark surface here; the light scheme shows the other. */
     --mark-dark: block;
     --mark-light: none;
 
@@ -109,24 +129,25 @@
     --row: 44px;
   }
 
-  /* Mocha: a coffee brown, the default before Event Horizon. Only the colors change. */
-  :root[data-theme="mocha"] {
-    --sunk: #251d1a; --bg: #2d2421; --panel: #3a2e29; --head: #41342e; --raised: #493b32; --raised-2: #544438;
-    --line: #4d3e35; --line-2: #625043;
-    --text: #e8d9b6; --text-2: #b6a58e; --text-3: #8f7f6c;
-    --accent: #5daeff; --accent-2: #84c1ff; --on-accent: #14100e; --select: rgb(93 174 255 / 0.13);
-    --ok: #a9b665; --warn: #d8a657; --bad: #e66e6e; --info: #5daeff; --proc: #b4a0dc; --mute: #9a8a77;
-    --tip: #120d0b; --scrim: rgb(20 15 13 / 0.62); --shadow: 0 12px 32px rgb(0 0 0 / 0.45);
-  }
-
-  /* Graphite: the neutral alternative. Only the colors change. */
-  :root[data-theme="graphite"] {
-    --sunk: #111316; --bg: #17191d; --panel: #202329; --head: #262a30; --raised: #2c3038; --raised-2: #353a43;
-    --line: #30343c; --line-2: #41464f;
-    --text: #e6e8ec; --text-2: #a5abb6; --text-3: #7b818c;
-    --accent: #6aa9ff; --accent-2: #93c1ff; --on-accent: #0c0f14; --select: rgb(106 169 255 / 0.14);
-    --ok: #7fc98a; --warn: #e0b25c; --bad: #ef7a7a; --info: #6aa9ff; --proc: #b39df0; --mute: #8a909b;
-    --tip: #0b0c0f; --scrim: rgb(8 9 11 / 0.66); --shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+  /* The light scheme (data-scheme="light", set by core.js for Light, or for System when the device asks for light):
+     the same warm ground made light, Ink violet the accent, soft warm shadows, a near white highlight, the poster tone
+     a pale wash. */
+  :root[data-scheme="light"] {
+    color-scheme: light;
+    --mark-dark: none; --mark-light: block;
+    --sunk: #ebe5dc; --bg: #f3eee7; --panel: #fdfbf8; --head: #f7f2eb; --raised: #efe8de; --raised-2: #e5ddd1;
+    --overlay: #fffdfa; --line: #e4dbcf; --line-2: #cfc4b5;
+    --text: #1f1a15; --text-2: #584e44; --text-3: #7c7166; --mute: #73685d; --tip: #fffdfa;
+    --accent: #5b3d92; --accent-2: #47297c; --accent-text: #5b3d92; --on-accent: #ffffff; --select: rgb(91 61 146 / 0.10);
+    --ok: #1d7a3e; --warn: #8a5a00; --bad: #b3232f; --info: #1d5fbf; --proc: #8a379f;
+    --hl: rgb(255 253 248 / 0.95);
+    --e1: inset 0 1px 0 var(--hl), 0 1px 2px rgb(60 40 20 / 0.08), 0 2px 6px rgb(60 40 20 / 0.06);
+    --e2: inset 0 1px 0 var(--hl), 0 1px 2px rgb(60 40 20 / 0.13), 0 3px 8px rgb(60 40 20 / 0.09);
+    --e3: inset 0 1px 0 var(--hl), 0 6px 16px rgb(60 40 20 / 0.13), 0 18px 44px rgb(60 40 20 / 0.19);
+    --well: inset 0 1px 2px rgb(60 40 20 / 0.08);
+    --shadow: 0 6px 16px rgb(60 40 20 / 0.13), 0 18px 44px rgb(60 40 20 / 0.19);
+    --scrim: rgb(30 22 14 / 0.36);
+    --tint-l: 0.94; --tint-max: 0.045;
   }
 }
 
@@ -153,7 +174,7 @@
   code, kbd, .mono { font-family: var(--mono); font-size: 0.92em; }
   /* An episode coordinate (S02E03) and a timestamp are identifiers: mono, in the line's color. */
   .mq-coord, .mq-time { font-family: var(--mono); font-size: 0.92em; font-weight: 400; letter-spacing: 0; }
-  /* A brand mark: the file for a dark surface and the one for a light surface; the theme shows one. */
+  /* A brand mark: the file for a dark surface and the one for a light surface; the scheme shows one. */
   .mq-mark { block-size: auto; flex: none; }
   .mq-mark--dark { display: var(--mark-dark); }
   .mq-mark--light { display: var(--mark-light); }
@@ -168,7 +189,7 @@
   .num { font-variant-numeric: tabular-nums; }
   .muted { color: var(--text-2); }
   .faint { color: var(--text-3); }
-  .mq-link { color: var(--accent); }
+  .mq-link { color: var(--accent-text); }
   .mq-link:hover { color: var(--accent-2); text-decoration: underline; text-underline-offset: 3px; }
   * { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
 }
@@ -198,7 +219,7 @@
   .mq-nav-item[aria-current="page"]::before { content: ""; position: absolute; inset-block: 7px; inset-inline-start: 0; inline-size: 3px; border-radius: 2px; background: var(--accent); }
   .mq-nav-item[aria-current="page"] .mq-icon { color: var(--accent); }
   .mq-nav-item > span:first-of-type { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mq-nav-count { min-inline-size: 20px; padding: 0 6px; border-radius: 10px; background: var(--warn); color: var(--on-accent); font-size: var(--fs-xs); font-weight: 650; line-height: 18px; text-align: center; }
+  .mq-nav-count { min-inline-size: 20px; padding: 0 6px; border-radius: 3px; background: var(--warn); color: var(--on-accent); font-size: var(--fs-xs); font-weight: 650; line-height: 18px; text-align: center; }
   .mq-nav-count[data-tone="bad"] { background: var(--bad); }
   .mq-nav-count[data-tone="quiet"] { background: transparent; color: var(--text-3); font-weight: 500; }
   .mq-side-foot { margin-block-start: auto; padding-block-start: 14px; display: grid; gap: 8px; }
@@ -242,13 +263,15 @@
     block-size: var(--top); padding: 0 var(--gutter);
     background: var(--bg); border-block-end: 1px solid var(--line);
   }
-  /* A page that is still reading: a thin bar runs along the lower edge of the top bar. */
-  body[data-busy] .mq-top::after {
-    content: ""; position: absolute; inset-inline: 0; inset-block-end: -1px; block-size: 2px; pointer-events: none;
-    background: linear-gradient(90deg, transparent, var(--accent), transparent) no-repeat; background-size: 34% 100%;
-    animation: mq-busy 1.15s linear infinite;
+  /* A page that is still reading: a thin bar runs along the lower edge of the top bar, inside a track that clips it,
+     so the bar on its way out never makes the page wider than the window. */
+  .mq-busy { display: none; position: absolute; inset-inline: 0; inset-block-end: -1px; block-size: 2px; overflow: hidden; pointer-events: none; }
+  body[data-busy] .mq-busy { display: block; }
+  .mq-busy::after {
+    content: ""; position: absolute; inset-block: 0; inset-inline-start: 0; inline-size: 28%; background: var(--accent);
+    animation: mq-busy 1.15s var(--ease) infinite;
   }
-  @keyframes mq-busy { from { background-position: -52% 0; } to { background-position: 152% 0; } }
+  @keyframes mq-busy { from { transform: translateX(-100%); } to { transform: translateX(360%); } }
   .mq-search { position: relative; flex: 1; max-inline-size: 560px; }
   .mq-search input {
     inline-size: 100%; block-size: 36px; padding: 0 64px 0 38px;
@@ -282,7 +305,7 @@
   .mq-search-all kbd { margin-inline-start: auto; }
   .mq-top-tools { margin-inline-start: auto; display: flex; align-items: center; gap: 6px; }
   /* How Singularr stands toward the services it reads, and a page that is not on live data yet. */
-  .mq-mode { display: inline-flex; align-items: center; gap: 6px; block-size: 26px; padding: 0 10px; margin-inline-end: 4px; border: 1px solid var(--line); border-radius: 13px; color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; }
+  .mq-mode { display: inline-flex; align-items: center; gap: 6px; block-size: 26px; padding: 0 10px; margin-inline-end: 4px; border: 1px solid var(--line); border-radius: var(--r); color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; }
   .mq-snapshot { display: flex; align-items: center; gap: 8px; padding: 7px var(--gutter); background: color-mix(in oklab, var(--warn) 12%, var(--bg)); border-block-end: 1px solid var(--line); color: var(--text-2); font-size: var(--fs-sm); }
   .mq-snapshot b { color: var(--text); font-weight: 550; }
   .mq-snapshot .mq-icon { color: var(--warn); flex: none; }
@@ -363,7 +386,7 @@
   .mq-tab:hover { color: var(--text); }
   .mq-tab[aria-selected="true"] { color: var(--text); }
   .mq-tab[aria-selected="true"]::after { content: ""; position: absolute; inset-inline: 10px; inset-block-end: -1px; block-size: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
-  .mq-tab-count { padding: 0 6px; border-radius: 9px; background: var(--raised); color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; line-height: 18px; }
+  .mq-tab-count { padding: 0 6px; border-radius: 3px; background: var(--raised); color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; line-height: 18px; }
   .mq-tab-count[data-tone="warn"] { background: var(--warn); color: var(--on-accent); }
   .mq-tab-count[data-tone="bad"] { background: var(--bad); color: var(--on-accent); }
   .mq-tabs--sticky { position: sticky; inset-block-start: var(--top); z-index: 20; background: var(--bg); }
@@ -462,7 +485,7 @@
   .mq-btn--ghost[aria-disabled="true"]:hover { background: transparent; color: var(--text-2); }
   .mq-btn--danger[aria-disabled="true"]:hover { color: var(--bad); }
   .mq-btn[aria-pressed="true"] { background: var(--select); border-color: var(--accent); color: var(--text); }
-  .mq-btn-count { margin-inline-start: 2px; padding: 0 5px; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-size: var(--fs-xs); line-height: 16px; }
+  .mq-btn-count { margin-inline-start: 2px; padding: 0 5px; border-radius: 3px; background: var(--accent); color: var(--on-accent); font-size: var(--fs-xs); line-height: 16px; }
 
   .mq-seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: var(--r); overflow: hidden; flex: none; }
   .mq-seg button, .mq-seg a { display: inline-flex; align-items: center; gap: 6px; block-size: 32px; padding: 0 12px; color: var(--text-2); font-size: var(--fs-md); font-weight: 500; white-space: nowrap; }
@@ -492,8 +515,8 @@
   .mq-check:checked, .mq-check:indeterminate { background: var(--accent); border-color: var(--accent); }
   .mq-check:checked::after { content: ""; inline-size: 9px; block-size: 5px; border: solid var(--on-accent); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
   .mq-check:indeterminate::after { content: ""; inline-size: 8px; block-size: 2px; background: var(--on-accent); }
-  .mq-switch { appearance: none; inline-size: 34px; block-size: 20px; border-radius: 10px; background: var(--line-2); position: relative; cursor: pointer; flex: none; transition: background 0.12s; }
-  .mq-switch::after { content: ""; position: absolute; inset-block-start: 3px; inset-inline-start: 3px; inline-size: 14px; block-size: 14px; border-radius: 50%; background: var(--text); transition: transform 0.12s; }
+  .mq-switch { appearance: none; inline-size: 34px; block-size: 20px; border-radius: var(--r); background: var(--line-2); position: relative; cursor: pointer; flex: none; transition: background-color 0.12s; }
+  .mq-switch::after { content: ""; position: absolute; inset-block-start: 3px; inset-inline-start: 3px; inline-size: 14px; block-size: 14px; border-radius: 2px; background: var(--text); transition: transform 0.12s; }
   .mq-switch:checked { background: var(--accent); }
   .mq-switch:checked::after { transform: translateX(14px); background: var(--on-accent); }
   .mq-switch:disabled, .mq-input:disabled, .mq-select:disabled, .mq-textarea:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -590,6 +613,10 @@
   .mq-table tbody tr:hover td { background: var(--head); }
   .mq-table tbody tr[aria-selected="true"] td { background: var(--select); }
   .mq-table tbody tr[data-open="1"] td { background: var(--head); box-shadow: inset 0 1px 0 var(--line), inset 0 -1px 0 var(--line); }
+  /* Virtual scrolling: a spacer row stands for the rows not drawn. */
+  .mq-table tbody tr.mq-vpad td, .mq-table tbody tr.mq-vpad:hover td { padding: 0; border: 0; background: none; }
+  /* A virtual list keeps the row on screen in place itself (table.js): the browser's own scroll anchoring stays out. */
+  .mq-table[data-virtual] tbody, .mq-grid[data-virtual] { overflow-anchor: none; }
   .mq-table tbody tr[data-open="1"] td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
   .mq-table .c-num, .mq-table th.c-num { text-align: end; font-variant-numeric: tabular-nums; }
   .mq-table .c-center { text-align: center; }
@@ -607,7 +634,8 @@
   .mq-cell-title { display: flex; align-items: center; gap: 11px; min-inline-size: 0; }
   .mq-cell-title img, .mq-cell-title .mq-noart { inline-size: 26px; block-size: 39px; border-radius: 2px; object-fit: cover; background: var(--sunk); flex: none; }
   .mq-cell-title--square img, .mq-cell-title--square .mq-noart { inline-size: 34px; block-size: 34px; }
-  .mq-cell-title > span { display: grid; min-inline-size: 0; }
+  .mq-cell-title > span:not(.mq-cell-art) { display: grid; min-inline-size: 0; }
+  .mq-cell-art { display: flex; flex: none; border-radius: 2px; overflow: hidden; }
   .mq-cell-title b { font-weight: 550; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
   .mq-cell-title b i { font-style: normal; font-weight: 400; color: var(--text-2); margin-inline-start: 6px; }
   .mq-cell-title small { color: var(--text-2); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; }
@@ -733,7 +761,8 @@
   .mq-billboard { position: relative; min-block-size: 440px; display: grid; align-items: end; background: var(--sunk); overflow: hidden; }
   .mq-billboard-art { position: absolute; inset: 0; }
   .mq-billboard-art img { inline-size: 100%; block-size: 100%; object-fit: cover; object-position: center 22%; }
-  .mq-billboard-art::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 82%, transparent) 34%, transparent 72%), linear-gradient(0deg, var(--bg) 0%, transparent 42%); }
+  /* One flat scrim over the artwork, so the text over it reads whatever the picture. */
+  .mq-billboard-art::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--bg) 64%, transparent); }
   .mq-billboard-body { position: relative; display: grid; gap: 12px; padding: var(--s7) var(--gutter) var(--s6); max-inline-size: 720px; }
   .mq-billboard-kicker { color: var(--warn); font-size: var(--fs-xs); font-weight: 650; letter-spacing: 0.12em; text-transform: uppercase; }
   .mq-billboard h1, .mq-billboard h2 { font-size: clamp(1.75rem, 3.4vw, 2.75rem); letter-spacing: -0.02em; }
@@ -794,7 +823,7 @@
   .mq-hero { position: relative; background: var(--sunk); }
   .mq-hero-art { position: absolute; inset: 0; overflow: hidden; }
   .mq-hero-art img { inline-size: 100%; block-size: 100%; object-fit: cover; object-position: center 18%; opacity: 0.62; }
-  .mq-hero-art::after { content: ""; position: absolute; inset: 0; background: linear-gradient(0deg, var(--bg) 2%, color-mix(in srgb, var(--bg) 50%, transparent) 50%, color-mix(in srgb, var(--bg) 22%, transparent) 100%), linear-gradient(90deg, color-mix(in srgb, var(--bg) 72%, transparent) 0%, transparent 62%); }
+  .mq-hero-art::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--ground, var(--bg)) 76%, transparent); }
   .mq-hero-body { position: relative; display: grid; grid-template-columns: 218px minmax(0, 1fr); gap: var(--s6); align-items: end; padding: var(--s7) var(--gutter) var(--s5); max-inline-size: calc(1520px + 2 * var(--gutter)); margin-inline: auto; }
   .mq-hero-poster { aspect-ratio: 2 / 3; border-radius: var(--r-lg); overflow: hidden; background: var(--raised); box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3), var(--shadow); }
   .mq-hero-poster img { inline-size: 100%; block-size: 100%; object-fit: cover; }
@@ -1117,13 +1146,15 @@
   .mq-episode-inventory summary span { color: var(--text-2); margin-inline-start: 9px; font-variant-numeric: tabular-nums; }
   .mq-episode-inventory[open] > summary { margin-block-end: 8px; }
   .mq-files-empty .mq-ask { padding: 8px 12px; }
-  /* Native monitoring: each library's Monitored switch with the state it reads; a season's and an episode's beside their state. */
+  /* Native monitoring: each library's Monitored switch with the state it reads, and Remove from library at the row's
+     end; a season's and an episode's switch beside their state. */
   .mq-monitoring { display: grid; gap: 2px; margin-block-end: 10px; }
   .mq-monitor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-block-size: 34px; font-size: var(--fs-md); }
   .mq-monitor-switch { display: inline-flex; align-items: center; gap: 8px; font-weight: 550; cursor: pointer; }
   .mq-monitor-library { color: var(--text-2); }
   .mq-monitor-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
   .mq-monitor-why { color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-monitor-remove { margin-inline-start: auto; }
   .mq-mon-cell { display: inline-flex; align-items: center; gap: 8px; }
   .mq-mon-held { display: inline-flex; }
   .mq-monitor-slot { display: contents; }
@@ -1520,5 +1551,144 @@
     .mq-kind > .mq-section-head { flex-wrap: wrap; row-gap: 2px; padding-block: 10px; }
     .mq-kind > .mq-section-head .mq-section-tools { flex-basis: 100%; margin-inline-start: 0; }
     .mq-kind-meta { flex: 1; min-inline-size: 0; font-size: var(--fs-sm); }
+  }
+}
+
+/* ------------------------------------------------------------------ depth and motion
+   Depth from one light source above, on every page: panels on --e1, controls and posters on --e2, menus, drawers,
+   dialogs, toasts, the search list and the palette on --e3; fields are wells, lit from above, so their shade is
+   inside along the top. Motion of --dur says what changed: a poster lifts under the pointer, a menu drops from its
+   button, a drawer slides from its edge, a dialog rises, a row that changed settles. Under prefers-reduced-motion
+   nothing moves: the furniture layer turns every animation and transition off and the last rule here every lift.
+   No gradient, blur or glow: the scrims over backdrops are one flat tone. After the pages layer, so a page's own
+   block takes the step of its kind. */
+@layer depth {
+  /* Panel: the first step up from the page. */
+  :is(.mq-panel, .mq-kind, .mq-stats, .mq-filterpanel, .mq-folder, .mq-ask, .mq-file, .mq-collection, .mq-proc-wflows,
+    .mq-more, .mq-list--framed, .mq-callout, .mq-native-decision, .mq-release-held, .mq-proc-files, .mq-proc-flows,
+    .mq-asset-record.media-facts, .cal-week, .cal-month, .ep-stage, .pp-lib, .pr-card, .pr-node, .pr-parity,
+    .fl-tablewrap, .fl-compare, .rq-box, .rq-rules, .rl-list, .rl-ranked, .st-role-nav, .st-scope, .st-dfacts, .st-map,
+    .su-steps, .su-path-card, .su-status, .su-typegroup, .su-roles, .su-summary, .pt-limits, .pt-rqs, .cp-show, .cp-tablewrap) { box-shadow: var(--e1); }
+  .mq-tablewrap:not(.mq-tablewrap--bare):not(:is(.mq-panel, .mq-kind, .mq-file, .mq-drawer, .mq-dialog, .mq-list--framed) .mq-tablewrap) { box-shadow: var(--e1); }
+  :is(.mq-panel, .mq-kind, .mq-file, .mq-drawer, .mq-dialog) :is(.mq-panel, .mq-file, .mq-stats, .mq-callout) { box-shadow: inset 0 1px 0 var(--hl); }
+  .st-group--flush { box-shadow: none; }
+  .mq-file[data-open="1"] { box-shadow: inset 3px 0 0 var(--accent), var(--e1); }
+  /* A head inside a block catches the light along its top edge. */
+  :is(.mq-panel-head, .mq-kind > .mq-section-head, .mq-file-head, .st-ghead, .mq-table thead th) { box-shadow: inset 0 1px 0 var(--hl); }
+  .mq-stat { outline-color: var(--line); }
+
+  /* Raised: buttons, switches between views. */
+  .mq-btn:not(.mq-btn--ghost), .mq-seg { box-shadow: var(--e2); }
+  .mq-btn:not(.mq-btn--ghost):not([disabled]):not([aria-disabled="true"]):active { transform: translateY(1px); box-shadow: var(--well); }
+  .mq-chip[aria-pressed="true"], .mq-chip[data-active="1"] { box-shadow: var(--e2); }
+  .mq-nav-item[aria-current="page"], .mq-nav-subitem[aria-current="true"] { box-shadow: inset 0 1px 0 var(--hl); }
+
+  /* Fields are wells. */
+  :is(.mq-input, .mq-select, .mq-textarea, .mq-check:not(:checked):not(:indeterminate), .mq-search input, .mq-switch) { box-shadow: var(--well); }
+  :root[data-scheme="light"] :is(.mq-input, .mq-select, .mq-textarea, .mq-check, .mq-search input) { background-color: var(--panel); }
+  :root[data-scheme="light"] .mq-check:is(:checked, :indeterminate) { background-color: var(--accent); }
+
+  /* Posters stand off the page; under the pointer one lifts toward the light. */
+  :is(.mq-card-art, .mq-person-art, .mq-video-art, .mq-tile, .pt-face-art) { box-shadow: var(--e2); }
+  :is(.mq-card:hover, .mq-card:focus-visible) .mq-card-art, :is(.mq-person:hover, .mq-person:focus-visible) .mq-person-art,
+  :is(.mq-video:hover, .mq-video:focus-visible) .mq-video-art, .mq-tile:is(:hover, :focus-visible), .pt-face:hover .pt-face-art { transform: translateY(-3px); box-shadow: 0 0 0 2px var(--accent), var(--e3); }
+  .mq-hero-poster, .pt-hero-poster { box-shadow: var(--e3); }
+  /* The corner status marker sits in a cut of the page's own tone, so it reads on any poster. */
+  .mq-card-mark { box-shadow: 0 0 0 2px var(--bg), 0 2px 4px rgb(0 0 0 / 0.45); }
+  .mq-card-flag .mq-badge { box-shadow: 0 0 0 2px var(--bg); }
+
+  /* Technical badges: what a file is (resolution, HDR, codec, audio, formats) in IBM Plex Mono. */
+  :is(.mq-qual i, .mq-copy-formats > span, .mu-format) { font-family: var(--mono); font-weight: 400; letter-spacing: 0; font-size: 0.6875rem; }
+  .mq-copy-formats > span { background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-2); }
+
+  /* The media facts block (Seerr's colors before) takes the set's surfaces, so it reads in both schemes. */
+  .mq-asset-record.media-facts { border-color: var(--line); background: var(--panel); color: var(--text); }
+  .media-facts .media-fact { border-color: var(--line); }
+  .media-facts .media-fact-value { color: var(--text-2); }
+  .media-facts .media-fact-value a:hover { color: var(--accent-text); }
+  .mq-provider-fallback { background: var(--raised); color: var(--text); }
+
+  /* Overlay: the top step. */
+  :is(.mq-menu, .mq-toast, .mq-bulk, .mq-search-pop) { background: var(--overlay); box-shadow: var(--e3); }
+  :is(.mq-drawer, .mq-dialog) { box-shadow: var(--e3); }
+  .mq-tip { box-shadow: var(--e2); }
+
+  /* Motion. */
+  :is(.mq-btn, .mq-chip, .mq-seg :is(button, a), .mq-nav-item, .mq-nav-subitem, .mq-nav-caret, .mq-fopt, .mq-menu-item, .mq-tab,
+    .mq-table tbody td, .mq-stat, .mq-search-hit, .mq-palette-item, .mq-input, .mq-select, .mq-textarea, .mq-check, a.mq-tag) {
+    transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), box-shadow var(--dur) var(--ease), border-color var(--dur) var(--ease), transform var(--dur) var(--ease);
+  }
+  :is(.mq-card-art, .mq-person-art, .mq-video-art, .mq-tile, .pt-face-art) { transition: transform var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
+  .mq-nav-caret .mq-icon, .mq-switch, .mq-switch::after, .mq-card-quick { transition-duration: var(--dur); transition-timing-function: var(--ease); }
+  /* A menu drops from its button; the search list and the palette drop from their field. */
+  :is(.mq-menu, .mq-search-pop, .mq-palette) { animation: mq-drop var(--dur) var(--ease); }
+  .mq-menu[data-above] { animation-name: mq-rise; }
+  @keyframes mq-drop { from { opacity: 0; transform: translateY(-6px); } }
+  @keyframes mq-rise { from { opacity: 0; transform: translateY(6px); } }
+  /* A drawer slides in from its edge; a toast from the edge it sits at; a dialog rises into place. */
+  .mq-drawer { animation: mq-edge var(--dur) var(--ease); }
+  .mq-toast { animation: mq-edge-short var(--dur) var(--ease); }
+  .mq-dialog { animation: mq-rise var(--dur) var(--ease); }
+  :is(.mq-scrim, .mq-palette-scrim) { animation: mq-fade var(--dur) var(--ease); }
+  @keyframes mq-edge { from { transform: translateX(100%); } }
+  @keyframes mq-edge-short { from { opacity: 0; transform: translateX(24px); } }
+  @keyframes mq-fade { from { opacity: 0; } }
+  @media (max-width: 720px) {
+    .mq-dialog--sheet { animation-name: mq-sheet; }
+    @keyframes mq-sheet { from { transform: translateY(100%); } }
+  }
+  /* A row whose state changed while the page is open settles from the selection tone into its own. */
+  .mq-table tbody tr[data-settle] td, .mq-grid > [data-settle] .mq-card-art { animation: mq-settle calc(var(--dur) * 4) var(--ease); }
+  @keyframes mq-settle { from { background-color: var(--select); box-shadow: inset 0 0 0 1px var(--accent); } }
+
+  /* The poster tone: a poster card and a title header take the tone of the title's own poster. */
+  :is(.mq-card, .mq-hero, .pt-hero) { --tint: oklch(var(--tint-l) min(calc(var(--tint-c, 0.012) * 2.5), var(--tint-max)) var(--tint-h, 65)); }
+  .mq-card:not(.mq-card--round) { padding-block-end: 9px; border-radius: var(--r-lg); background: var(--tint); box-shadow: var(--e1); transition: background-color 240ms var(--ease), transform var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
+  .mq-card:not(.mq-card--round) .mq-card-art { border-radius: var(--r-lg) var(--r-lg) 0 0; box-shadow: none; }
+  .mq-card:not(.mq-card--round) > :not(.mq-card-art) { padding-inline: 9px; }
+  .mq-card:not(.mq-card--round):is(:hover, :focus-visible) { transform: translateY(-3px); box-shadow: 0 0 0 2px var(--accent), var(--e3); }
+  .mq-card:not(.mq-card--round):is(:hover, :focus-visible) .mq-card-art { transform: none; box-shadow: none; }
+  :is(.mq-hero, .pt-hero) { --ground: var(--tint); background: var(--tint); transition: background-color 240ms var(--ease); }
+
+  /* ThumbHash: a poster or a backdrop shows its own low-resolution picture until the image has arrived. */
+  .mq-th { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; pointer-events: none; }
+  :is(.mq-card-art, .mq-hero-poster, .pt-hero-poster, .mq-person-art, .mq-video-art, .mq-cell-art) { position: relative; }
+  :is(.mq-card-art, .mq-hero-poster, .pt-hero-poster, .mq-person-art, .mq-video-art, .mq-cell-art, .mq-hero-art, .pt-hero-art) > img { position: relative; }
+  /* The image fades in over its picture (to its own opacity: a backdrop's is less than 1), then the picture goes. */
+  img[data-th] { opacity: 0; transition: opacity var(--dur) var(--ease); }
+  img[data-th][data-shown] { opacity: revert-layer; }
+  .mq-th:has(+ img[data-th][data-shown]) { opacity: 0; transition: opacity 0s linear var(--dur); }
+  :is(.mq-hero-art, .pt-hero-art) > .mq-th { opacity: 0.62; }
+
+  /* The command palette: Ctrl+K or Cmd+K on every page. */
+  .mq-palette-scrim { position: fixed; inset: 0; z-index: 96; display: grid; justify-items: center; align-items: start; padding: 12vh 12px 0; background: var(--scrim); }
+  .mq-palette { inline-size: min(640px, 100%); background: var(--overlay); border: 1px solid var(--line-2); border-radius: 8px; box-shadow: var(--e3); overflow: hidden; }
+  .mq-palette-field { display: flex; align-items: center; gap: 10px; block-size: 54px; padding: 0 16px; border-block-end: 1px solid var(--line); color: var(--text-2); }
+  .mq-palette-field input { flex: 1; min-inline-size: 0; background: none; border: 0; outline: none; color: var(--text); font-size: var(--fs-lg); }
+  .mq-palette-field input::placeholder { color: var(--text-3); }
+  .mq-palette-list { max-block-size: min(56vh, 520px); overflow-y: auto; padding: 6px; }
+  .mq-palette-group { padding: 10px 10px 4px; color: var(--text-2); font-size: var(--fs-xs); font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; }
+  .mq-palette-item { display: flex; align-items: center; gap: 10px; min-block-size: 40px; padding: 0 10px; border-radius: var(--r); color: var(--text); font-size: var(--fs-base); }
+  .mq-palette-item img, .mq-palette-item .mq-noart { inline-size: 24px; block-size: 36px; border-radius: 2px; object-fit: cover; flex: none; }
+  .mq-palette-item .mq-noart { font-size: 0; }
+  .mq-palette-item .mq-icon { color: var(--text-2); }
+  .mq-palette-item > span { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mq-palette-item > span i { margin-inline-start: 6px; color: var(--text-2); font-style: normal; }
+  .mq-palette-item small { color: var(--text-2); font-family: var(--mono); font-size: var(--fs-xs); white-space: nowrap; }
+  .mq-palette-item[aria-selected="true"] { background: var(--select); box-shadow: inset 2px 0 0 var(--accent); }
+  .mq-palette-item[aria-selected="true"] :is(small, .mq-icon, span i) { color: var(--text); }
+  .mq-palette-item[aria-disabled="true"] { color: var(--text-2); cursor: not-allowed; }
+  .mq-palette-empty { padding: 18px 12px; color: var(--text-2); }
+  .mq-palette-foot { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 9px 16px; border-block-start: 1px solid var(--line); background: var(--head); color: var(--text-2); font-size: var(--fs-sm); }
+  @media (max-width: 720px) {
+    .mq-palette-scrim { padding-block-start: 8px; }
+    .mq-palette-foot { display: none; }
+  }
+
+  /* Under reduced motion nothing moves: no lift, no press. */
+  @media (prefers-reduced-motion: reduce) {
+    :is(.mq-card:hover, .mq-card:focus-visible) .mq-card-art, :is(.mq-person:hover, .mq-person:focus-visible) .mq-person-art,
+    :is(.mq-video:hover, .mq-video:focus-visible) .mq-video-art, .mq-tile:is(:hover, :focus-visible), .pt-face:hover .pt-face-art,
+    .mq-card:is(:hover, :focus-visible), .mq-btn:active { transform: none !important; }
   }
 }

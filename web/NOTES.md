@@ -85,7 +85,7 @@ Rules for page code:
 - No wording of one installation in code or markup: names of libraries, integrations, profiles and people come from data.
 - No em dashes or en dashes anywhere, US English, sentence case for labels.
 - The brand marks come from `MQ.mark('horizon' | 'requests', alt)`: both files, the theme shows the one for its surface (`--mark-dark`, `--mark-light`). An episode coordinate (S02E03) drawn as markup takes `mq-coord`, a timestamp `mq-time` (a table's `date` cells have it): IBM Plex Mono.
-- Themes: Event Horizon on `:root` (the default, `horizon`), Mocha and Graphite by `data-theme`. A theme changes tokens only; a light theme also swaps the marks and takes Ink violet `#5b3d92` as its accent.
+- Schemes: one look, dark on `:root` and light under `data-scheme="light"`, which core.js sets for Light, or for System (the default; nothing is kept) when `prefers-color-scheme` asks for light, and again when the device changes. A choice of Dark or Light is kept in `mq:scheme`. The themes are retired: a theme a browser kept (`mq:theme`) is cleared at start. The scheme changes tokens only; light also swaps the marks and takes Ink violet `#5b3d92` as its accent.
 
 ## What a page is made of
 

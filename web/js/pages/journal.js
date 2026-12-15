@@ -129,7 +129,7 @@
       };
       const actorLabels = Object.fromEntries(events.map(e => [actorKey(e.actor), actorOf(e.actor).label]));
       const table = MQ.table($('#journal', root), {
-        id: '', rows: events, pageSize: 50, noun: 'event', searchPlaceholder: 'Filter events', sort: { key: 'at', dir: 'desc' },
+        id: '', rows: events, pageSize: 50, virtual: true, noun: 'event', searchPlaceholder: 'Filter events', sort: { key: 'at', dir: 'desc' },
         api: s => { const n = narrowing(s); return { req: `GET /api/v1/journal?limit=500${n ? '&' + n : ''}`, note: '500 per page, older pages with before=. Subject and tabs filter locally.' }; },
         search: e => `${e.subject?.label || ''} ${e.summary || ''} ${actorOf(e.actor).label} ${kindOf(e.kind)[0]} ${e.kind} ${e.id}`,
         views: [

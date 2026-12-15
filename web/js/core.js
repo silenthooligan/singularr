@@ -464,13 +464,16 @@
 
   /* ---------------------------------------------------------------------- pieces */
   /** An image with a plain fallback tile. cls adds classes to both. */
-  MQ.art = (path, size, label, cls = '') => path
-    ? html`<img class="${cls}" src="${MQ.img(path, size)}" alt="" loading="lazy" data-l="${label || ''}">`
+  /** The data-th attribute of an image with a ThumbHash (base64), or nothing. */
+  MQ.th = hash => raw(typeof hash === 'string' && hash ? ` data-th="${esc(hash)}"` : '');
+  MQ.art = (path, size, label, cls = '', hash = '') => path
+    ? html`<img class="${cls}" src="${MQ.img(path, size)}" alt="" loading="lazy" data-l="${label || ''}"${MQ.th(hash)}>`
     : html`<span class="mq-noart ${cls}">${label || ''}</span>`;
   /* An image that fails to load becomes the plain tile. */
   doc.addEventListener('error', e => {
     const t = e.target;
-    if (t?.tagName !== 'IMG' || t.dataset.keep) return;
+    /* One with a ThumbHash keeps its picture. */
+    if (t?.tagName !== 'IMG' || t.dataset.keep || (t.dataset.th != null && t.dataset.painted != null)) return;
     const s = doc.createElement('span'); s.className = ('mq-noart ' + t.className).trim(); s.textContent = t.dataset.l || ''; t.replaceWith(s);
   }, true);
   /** A poster card. opts: meta (text or markup under the title), flag (markup in the corner; '' for none), href, wide, square,
@@ -482,13 +485,14 @@
     const tag = raw(opts.href === false ? 'span' : 'a');
     const address = opts.href === false ? raw('tabindex="-1"') : raw(`href="${esc(opts.href || MQ.link(c.id))}"`);
     return html`<${tag} class="mq-card${opts.wide ? ' mq-card--wide' : ''}${opts.square ? ' mq-card--square' : ''}" ${address} data-id="${c.selectionId || c.id}">
-      <span class="mq-card-art">${MQ.art(opts.wide ? c.backdrop || c.poster : c.poster || c.cover, opts.wide ? 'w500' : 'w342', c.title)}${mark ? html`<span class="mq-card-flag">${mark}</span>` : ''}${opts.progress != null ? html`<span class="mq-card-bar"><span style="--p:${opts.progress}%"${raw(opts.progressTone ? ` data-tone="${opts.progressTone}"` : '')}></span></span>` : ''}${!c.state && opts.quick !== false && /^(movie|show)-\d+$/.test(c.id || '') ? html`<span class="mq-card-quick" role="button" tabindex="0" data-quickreq="${c.id}" data-tip="Request" aria-label="Request ${c.title}">${icon('plus')}</span>` : ''}</span>
+      <span class="mq-card-art">${MQ.art(opts.wide ? c.backdrop || c.poster : c.poster || c.cover, opts.wide ? 'w500' : 'w342', c.title, '', opts.wide && c.backdrop ? c.backdropHash : c.posterHash)}${mark ? html`<span class="mq-card-flag">${mark}</span>` : ''}${opts.progress != null ? html`<span class="mq-card-bar"><span style="--p:${opts.progress}%"${raw(opts.progressTone ? ` data-tone="${opts.progressTone}"` : '')}></span></span>` : ''}${!c.state && opts.quick !== false && /^(movie|show)-\d+$/.test(c.id || '') ? html`<span class="mq-card-quick" role="button" tabindex="0" data-quickreq="${c.id}" data-tip="Request" aria-label="Request ${c.title}">${icon('plus')}</span>` : ''}</span>
       <span class="mq-card-title">${c.title || c.name}</span><span class="mq-card-meta">${meta}</span>${MQ.ratings(c, true)}</${tag}>`;
   };
   /** The first cell of a table row about a title: thumbnail, title with year, a second line. opts: href, mono, square, noYear, note (a red
       or amber line instead of sub), plain (the title is its own link inside a plain container, so the second line can hold links). */
   MQ.titleCell = (c, sub, opts = {}) => {
-    const art = MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '');
+    /* The thumbnail has its own box, so its ThumbHash picture lies on it and not over the row. */
+    const art = html`<span class="mq-cell-art">${MQ.art(c.poster || c.cover?.local || c.cover, 'w92', '', '', c.posterHash)}</span>`;
     const title = html`<b>${c.title || c.name}${c.year && !opts.noYear ? html`<i>${c.year}</i>` : ''}</b>`;
     const cls = 'mq-cell-title' + (opts.square ? ' mq-cell-title--square' : '');
     if (opts.plain) {
@@ -817,7 +821,10 @@
     doc.body.append(el);
     const r = anchor.getBoundingClientRect(); const w = el.offsetWidth; const h = el.offsetHeight;
     el.style.left = Math.max(8, Math.min(opts.align === 'end' ? r.right - w : r.left, innerWidth - w - 8)) + 'px';
-    el.style.top = (r.bottom + 6 + h > innerHeight - 8 && r.top - h - 6 > 8 ? r.top - h - 6 : r.bottom + 6) + 'px';
+    /* A menu drops from its button; one with no room below rises from it (the stylesheet's motion reads data-above). */
+    const above = r.bottom + 6 + h > innerHeight - 8 && r.top - h - 6 > 8;
+    el.style.top = (above ? r.top - h - 6 : r.bottom + 6) + 'px';
+    if (above) el.dataset.above = '';
     menuOpeners.set(el, anchor);
     const children = () => Array.from(doc.body.querySelectorAll(':scope > .mq-menu')).filter(menu => menuOpeners.get(menu)?.closest('.mq-menu') === el);
     const close = (restore = false) => {
@@ -1184,14 +1191,14 @@
     const n = ws.counts?.attention || 0;
     return html`<header class="mq-top">
       <button class="mq-btn mq-btn--ghost mq-btn--icon mq-top-menu" data-nav-open aria-label="Sections">${icon('menu')}</button>
-      <div class="mq-search" role="search"><input type="search" id="mq-q" placeholder="Search movies, shows, people, collections" autocomplete="off" spellcheck="false" aria-label="Search" aria-controls="mq-q-pop">${icon('search')}<kbd>Ctrl K</kbd><div class="mq-search-pop" id="mq-q-pop" hidden></div></div>
+      <div class="mq-search" role="search"><input type="search" id="mq-q" placeholder="Search movies, shows, people, collections" autocomplete="off" spellcheck="false" aria-label="Search" aria-controls="mq-q-pop">${icon('search')}<kbd>/</kbd><div class="mq-search-pop" id="mq-q-pop" hidden></div></div>
       <div class="mq-top-tools">
         ${ws.mode === 'observe' ? html`<span class="mq-mode">${icon('eye', 'mq-icon--sm')}Read-only</span>` : ''}
         <a class="mq-btn mq-btn--sm" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a>
         <button class="mq-btn mq-btn--ghost mq-btn--icon" id="mq-bell" aria-label="${n ? `Needs attention, ${fmtNum(n)}` : 'Needs attention'}" data-tip="Needs attention">${icon('bell')}${n ? html`<span class="mq-btn-count" style="background:var(--bad);margin-inline-start:-8px;margin-block-start:-14px">${n}</span>` : ''}</button>
         <button class="mq-btn mq-btn--ghost mq-btn--icon" id="mq-help" aria-label="Keyboard shortcuts" data-tip="Keyboard shortcuts">${icon('help')}</button>
         <button id="mq-me" aria-label="Account">${MQ.avatar(ws.user?.name || 'Owner')}</button>
-      </div></header>`;
+      </div><span class="mq-busy" aria-hidden="true"></span></header>`;
   }
   function tabbar(current) {
     const t = (page, label, ic, key) => html`<a href="${MQ.to(page)}"${raw(key === current ? ' aria-current="page"' : '')}>${icon(ic)}${label}</a>`;
@@ -1212,11 +1219,11 @@
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });
     app.addEventListener('click', e => { if (app.dataset.nav && (e.target === app || e.target.closest('.mq-nav a'))) delete app.dataset.nav; });
+    /* The color scheme, kept in this browser and applied at once (MQ.setScheme): Dark, Light, or System. */
     $('#mq-me')?.addEventListener('click', e => {
-      const theme = doc.documentElement.dataset.theme || 'horizon';
-      const set = t => { t === 'horizon' ? delete doc.documentElement.dataset.theme : (doc.documentElement.dataset.theme = t); store('mq:theme', t); };
+      const now = MQ.scheme();
       MQ.menu(e.currentTarget, [{ heading: ws.user?.name || 'Owner' }, { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
-        { heading: 'Theme' }, { label: 'Event Horizon', checked: theme === 'horizon', onClick: () => set('horizon') }, { label: 'Mocha', checked: theme === 'mocha', onClick: () => set('mocha') }, { label: 'Graphite', checked: theme === 'graphite', onClick: () => set('graphite') },
+        { heading: 'Color scheme' }, ...MQ.SCHEMES.map(([v, label]) => ({ label, checked: now === v, onClick: () => MQ.setScheme(v) })),
         ...(ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
     });
     $('#mq-bell')?.addEventListener('click', async e => {
@@ -1236,9 +1243,132 @@
         m.close(); MQ.notSent(b.dataset.notsent, () => location.reload());
       });
     });
-    $('#mq-help')?.addEventListener('click', () => MQ.dialog({ title: 'Keyboard shortcuts', body: MQ.kv([['Search', raw('<kbd>Ctrl</kbd> <kbd>K</kbd> or <kbd>/</kbd>')], ['Move between rows', raw('<kbd>J</kbd> <kbd>K</kbd> or arrow keys')], ['Open row', raw('<kbd>Enter</kbd>')], ['Select row', raw('<kbd>X</kbd>')], ['Close drawer or menu', raw('<kbd>Esc</kbd>')]]) }));
+    $('#mq-help')?.addEventListener('click', () => MQ.dialog({ title: 'Keyboard shortcuts', body: MQ.kv([['Command palette', raw('<kbd>Ctrl</kbd> <kbd>K</kbd>')], ['Search', raw('<kbd>/</kbd>')], ['Move between rows', raw('<kbd>J</kbd> <kbd>K</kbd> or arrow keys')], ['Open row', raw('<kbd>Enter</kbd>')], ['Select row', raw('<kbd>X</kbd>')], ['Close drawer or menu', raw('<kbd>Esc</kbd>')]]) }));
     search(ws);
   }
+  /* ------------------------------------------------------------------ the command palette */
+  /* Ctrl+K or Cmd+K on every page: go to any page, find any title, run the actions of the page in view; what was
+     chosen lately comes first. Keyboard first: the arrows move, Enter opens, Esc closes and the focus goes back where
+     it was. The portal gets the pages and the titles. A page's actions are its own buttons (its header, its title
+     header, its section heads, a Retry), read before the palette makes the page inert and pressed for the person, so
+     each does exactly what pressing it does; Refresh reads the page again. A page's script may add its own with
+     MQ.palette.actions = () => [{label, icon, run}]. Recent items are kept for each face: the workspace's pages are
+     no addresses of the portal. */
+  const RECENT = `mq:palette:recent:${MQ.face}`;
+  const recentItems = () => {
+    try {
+      const r = JSON.parse(localStorage.getItem(RECENT));
+      return Array.isArray(r) ? r.filter(x => x && typeof x.href === 'string' && typeof x.label === 'string' && /^(\/|[a-z]+\.html|\?)/.test(x.href)).slice(0, 6) : [];
+    } catch { return []; }
+  };
+  const remember = it => {
+    const keep = { label: it.label, href: it.href, kind: it.kind || '', img: it.img || '', sub: it.sub || '', icon: it.icon || '', year: it.year || '' };
+    try { localStorage.setItem(RECENT, JSON.stringify([keep, ...recentItems().filter(x => x.href !== it.href)].slice(0, 6))); } catch { /* private mode */ }
+  };
+  const paletteSource = { pages: () => [], find: async () => [] };
+  function pageActions() {
+    const seen = new Set(); const out = [];
+    const own = typeof MQ.palette.actions === 'function' ? MQ.palette.actions() || [] : [];
+    for (const a of own) if (a?.label && typeof a.run === 'function' && !seen.has(a.label.toLowerCase())) { seen.add(a.label.toLowerCase()); out.push({ kind: 'action', ...a }); }
+    const zones = '.mq-page :is(.mq-head-actions, .mq-hero-actions, .mq-section-head .mq-section-tools, .mq-empty-action, .mq-failed) :is(button, a.mq-btn), .mq-page button[data-retry]';
+    for (const el of $$(zones)) {
+      if (!el.getClientRects().length || el.closest('[hidden], [inert], .mq-slider-nav')) continue;
+      const label = (el.textContent || '').replace(/\s+/g, ' ').trim() || el.getAttribute('aria-label') || '';
+      if (!label || label.length > 60 || seen.has(label.toLowerCase())) continue;
+      seen.add(label.toLowerCase());
+      out.push({ kind: 'action', label, svg: el.querySelector('svg.mq-icon'), off: el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true', tip: el.dataset.tip || '', run: () => el.click() });
+    }
+    if (!seen.has('refresh')) out.push({ kind: 'action', label: 'Refresh', icon: 'refresh', run: () => location.reload() });
+    return out;
+  }
+  /** Opens the palette; again while it is open, does nothing. */
+  MQ.palette = () => {
+    if ($('.mq-palette-scrim')) return;
+    const scrim = MQ.el(html`<div class="mq-palette-scrim"><div class="mq-palette" role="dialog" aria-modal="true" aria-label="Command palette">
+      <label class="mq-palette-field">${icon('search')}<input type="text" autofocus placeholder="${MQ.face === 'portal' ? 'Go to a page or find a title' : 'Go to a page, find a title or run an action'}" aria-label="Command" role="combobox" aria-expanded="true" aria-controls="mq-palette-list" aria-autocomplete="list" autocomplete="off" spellcheck="false"><kbd>Esc</kbd></label>
+      <div class="mq-palette-list" id="mq-palette-list" role="listbox" aria-label="Results"></div>
+      <div class="mq-palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> Move</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span></div></div></div>`);
+    /* The page's buttons are read while the page can still be read: the overlay makes it inert. */
+    const actions = MQ.face === 'portal' ? [] : pageActions();
+    const close = overlay(scrim, { scrim: false });
+    const field = $('input', scrim); const list = $('.mq-palette-list', scrim);
+    let at = 0; let items = []; let titles = []; let asked = ''; let seq = 0; let timer;
+    const pages = paletteSource.pages();
+    const matches = (label, q) => { const l = label.toLowerCase(); return q.split(/\s+/).filter(Boolean).every(w => l.includes(w)); };
+    const draw = () => {
+      const q = field.value.trim().toLowerCase();
+      const groups = q
+        ? [['Titles', titles], ['Go to', pages.filter(p => matches(p.label, q)).slice(0, 8)], ['Actions on this page', actions.filter(a => matches(a.label, q))],
+          ...(MQ.face === 'portal' ? [] : [['Search', [{ kind: 'search', label: `Search for "${field.value.trim()}"`, icon: 'search', href: MQ.to('search', { q: field.value.trim() }) }]]])]
+        : [['Recent', recentItems()], ['Actions on this page', actions], ['Go to', pages.filter(p => !p.child)]];
+      items = []; let markup = '';
+      for (const [name, group] of groups) {
+        if (!group.length) continue;
+        markup += String(html`<div class="mq-palette-group" role="presentation">${name}</div>`);
+        for (const it of group) {
+          const i = items.push(it) - 1;
+          const art = it.kind === 'title' || it.img ? MQ.art(it.img, 'w92', '') : it.svg ? html`<span data-svg></span>` : icon(it.icon || (it.kind === 'action' ? 'bolt' : 'right'));
+          const hint = it.kind === 'title' ? it.sub : it.kind === 'page' ? 'Page' : it.kind === 'action' ? (it.off ? it.tip || 'Not available' : 'Action') : '';
+          markup += String(html`<a class="mq-palette-item" role="option" id="mq-pi-${i}" data-i="${i}" aria-selected="${i === at}" href="${it.href || '#'}"${raw(it.off ? ' aria-disabled="true"' : '')}>${art}<span>${it.label}${it.year ? html`<i>${it.year}</i>` : ''}</span>${hint ? html`<small>${hint}</small>` : ''}</a>`);
+        }
+      }
+      if (!items.length) markup = String(html`<div class="mq-palette-empty">${q && asked !== q ? 'Searching' : 'No results'}</div>`);
+      list.innerHTML = markup;
+      $$('.mq-palette-item', list).forEach(a => { const it = items[a.dataset.i]; if (it.svg) $('[data-svg]', a)?.replaceWith(it.svg.cloneNode(true)); });
+      at = Math.max(0, Math.min(at, items.length - 1));
+      field.setAttribute('aria-activedescendant', items.length ? `mq-pi-${at}` : '');
+    };
+    const mark = () => { $$('.mq-palette-item', list).forEach(a => a.setAttribute('aria-selected', String(Number(a.dataset.i) === at))); field.setAttribute('aria-activedescendant', `mq-pi-${at}`); $(`#mq-pi-${at}`, list)?.scrollIntoView({ block: 'nearest' }); };
+    const ask = () => {
+      const q = field.value.trim(); const mine = ++seq;
+      clearTimeout(timer);
+      if (!q) { titles = []; asked = ''; draw(); return; }
+      timer = setTimeout(async () => {
+        const found = await paletteSource.find(q).catch(() => []);
+        if (mine !== seq || !scrim.isConnected) return;
+        titles = (found || []).slice(0, 8); asked = q.toLowerCase(); draw();
+      }, MQ.live ? 140 : 0);
+    };
+    const go = i => {
+      const it = items[i]; if (!it || it.off) return;
+      if (it.kind === 'title' || it.kind === 'page') remember(it);
+      close();
+      if (it.run) it.run(); else if (it.href) location.href = it.href;
+    };
+    field.addEventListener('input', () => { at = 0; draw(); ask(); });
+    field.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!items.length) return; at = (at + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; mark(); }
+      else if (e.key === 'Home' && items.length && !field.value) { e.preventDefault(); at = 0; mark(); }
+      else if (e.key === 'End' && items.length && !field.value) { e.preventDefault(); at = items.length - 1; mark(); }
+      else if (e.key === 'Enter') { e.preventDefault(); go(at); }
+    });
+    list.addEventListener('pointermove', e => { const a = e.target.closest('.mq-palette-item'); if (a && Number(a.dataset.i) !== at) { at = Number(a.dataset.i); mark(); } });
+    scrim.addEventListener('click', e => {
+      const a = e.target.closest('.mq-palette-item');
+      if (a) { e.preventDefault(); go(Number(a.dataset.i)); } else if (e.target === scrim) close();
+    });
+    draw(); field.focus();
+  };
+  /* Ctrl+K and Cmd+K belong to the palette on every page, before a page's own keys. */
+  addEventListener('keydown', e => {
+    if (e.key?.toLowerCase() !== 'k' || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    MQ.palette();
+  }, true);
+  /* The portal's pages and its titles, read from its own shell. */
+  if (MQ.face === 'portal') {
+    paletteSource.pages = () => {
+      const seen = new Set();
+      return $$('.pt-nav a[href], .pt-tabbar a[href]').map(a => ({ kind: 'page', label: a.textContent.replace(/\s+/g, ' ').trim(), href: a.getAttribute('href'), icon: 'right' }))
+        .filter(p => p.label && !seen.has(p.label) && seen.add(p.label));
+    };
+    paletteSource.find = async q => {
+      const P = window.PORTAL; if (!P?.searchRows || !P.find) return [];
+      const KIND = { movie: 'Movie', show: 'Show', person: 'Person', collection: 'Collection' };
+      return P.find(await P.searchRows(), q).slice(0, 8).map(r => ({ kind: 'title', label: r[1], year: r[2] || '', img: r[3], href: MQ.link(r[0]), sub: KIND[r[4]] || '' }));
+    };
+  }
+
   /* One search field: what the library has, what it does not, people, collections, pages. Enter with nothing chosen opens every result. */
   function search(ws) {
     const input = $('#mq-q'); const pop = $('#mq-q-pop'); if (!input) return;
@@ -1247,6 +1377,21 @@
     const ORDER = ['library', 'movie', 'show', 'title', 'person', 'collection', 'album', 'artist', 'page'];
     const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ label: `${it.label}: ${k.label}`, href: MQ.to(k.page || it.page, it.query, k.hash), icon: it.icon }))]);
     const all = () => MQ.to('search', { q: input.value.trim() });
+    paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p, child: p.label.includes(': ') }));
+    /* The palette finds titles, people and collections the way this field does: the server's search, or the sample's index. */
+    paletteSource.find = async q => {
+      const SUB = { movie: 'Movie', show: 'Show', person: 'Person', collection: 'Collection' };
+      const item = (id, label, year, img, kind) => ({ kind: 'title', label, year: year || '', img: img || '', href: MQ.link(id), sub: SUB[kind] || '' });
+      if (MQ.live) {
+        const r = await api('/search?q=' + encodeURIComponent(q)); const seen = new Set();
+        return [...(r?.library || []), ...(r?.titles || [])].filter(x => x?.id && !seen.has(x.id) && seen.add(x.id)).map(x => item(x.id, x.title, x.year, x.poster, x.kind))
+          .concat((r?.people || []).map(x => item(x.id, x.name, '', x.photo, 'person')), (r?.collections || []).map(x => item(x.id, x.name, '', x.poster, 'collection')));
+      }
+      if (!rows?.length) rows = (await fromSample('search.json').catch(() => null)) || [];
+      const w = words(q); const ql = q.toLowerCase(); const scored = [];
+      for (const r of rows) { const l = String(r[1]).toLowerCase(); if (!w.every(x => (l + ' ' + (r[2] || '')).includes(x))) continue; scored.push([(l.startsWith(ql) ? 0 : l.includes(' ' + ql) ? 1 : 2) + (r[5] ? 0 : 0.5), l.length, r]); }
+      return scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, 8).map(([, , r]) => item(r[0], r[1], r[2], r[3], r[4]));
+    };
     const draw = found => {
       const q = input.value.trim();
       hits = ORDER.flatMap(k => found[k] || []); at = Math.min(at, hits.length - 1);
@@ -1289,16 +1434,166 @@
     doc.addEventListener('pointerdown', e => { if (!e.target.closest('.mq-search')) pop.hidden = true; });
     doc.addEventListener('keydown', e => {
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(doc.activeElement?.tagName) || doc.activeElement?.isContentEditable;
-      if ((e.key === 'k' && (e.ctrlKey || e.metaKey)) || (e.key === '/' && !typing)) { e.preventDefault(); input.focus(); input.select(); }
+      if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey) { e.preventDefault(); input.focus(); input.select(); }
     });
   }
 
   /* ------------------------------------------------------------------ page start */
-  /* The person's appearance choices (Settings, Appearance): theme and row height apply before anything is drawn. */
+  /* The color scheme: one look, dark or light. A browser keeps its choice in mq:scheme, 'dark' or 'light'; with none it
+     is System, which follows the device (prefers-color-scheme), also when the device changes while a page is open. */
+  MQ.SCHEMES = [['dark', 'Dark'], ['light', 'Light'], ['system', 'System']];
+  const deviceLight = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: light)') : null;
+  /** The scheme chosen in this browser: 'dark', 'light' or 'system'. */
+  MQ.scheme = () => { const v = stored('mq:scheme'); return v === 'dark' || v === 'light' ? v : 'system'; };
+  function applyScheme() {
+    const v = MQ.scheme(); const light = v === 'light' || (v === 'system' && !!deviceLight?.matches);
+    light ? (doc.documentElement.dataset.scheme = 'light') : delete doc.documentElement.dataset.scheme;
+    paintBar();
+  }
+  /** Applies and keeps the scheme: 'dark', 'light', or 'system' (the default: nothing is kept). The browser's bar takes the page's tone. */
+  MQ.setScheme = scheme => {
+    if (scheme === 'dark' || scheme === 'light') store('mq:scheme', scheme);
+    else try { localStorage.removeItem('mq:scheme'); } catch { /* private mode */ }
+    applyScheme();
+  };
+  function paintBar() {
+    const tone = getComputedStyle(doc.documentElement).getPropertyValue('--bg').trim();
+    if (tone) $('meta[name="theme-color"]')?.setAttribute('content', tone);
+  }
+  /* The person's appearance choices (Settings, Appearance): the scheme and row height apply before anything is drawn.
+     The themes are retired (one look): a theme a browser kept is cleared. */
   try {
-    const t = localStorage.getItem('mq:theme'); if (t && t !== 'horizon') doc.documentElement.dataset.theme = t;
+    localStorage.removeItem('mq:theme');
     if (localStorage.getItem('mq:density') === 'compact') doc.documentElement.dataset.density = 'compact';
   } catch { /* private mode */ }
+  applyScheme();
+  deviceLight?.addEventListener?.('change', applyScheme);
+  /* The poster tone: a card and a title header take a tone from the title's poster. Its ThumbHash gives it at once
+     (MQ.thumb, below); without one, the image is read again with CORS into a small canvas. The hue and chroma in
+     OKLab, weighted toward the colorful pixels, become --tint-h and --tint-c on the card or the header, and the
+     stylesheet fixes the lightness so text keeps its contrast. */
+  {
+    const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+    const tones = new Map();
+    const put = (host, t) => { host.style.setProperty('--tint-h', t[0]); host.style.setProperty('--tint-c', t[1]); };
+    const hostOf = img => img.closest('.mq-card-art') ? img.closest('.mq-card') : img.closest('.mq-hero-poster, .pt-hero-poster') ? img.closest('.mq-hero, .pt-hero') : null;
+    const toneOf = px => {
+      let A = 0; let B = 0; let W = 0;
+      for (let i = 0; i < px.length; i += 4) {
+        const r = lin(px[i]); const gr = lin(px[i + 1]); const b = lin(px[i + 2]);
+        const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * gr + 0.0514459929 * b);
+        const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * gr + 0.1073969566 * b);
+        const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * gr + 0.6299787005 * b);
+        const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s; const bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        const w = Math.hypot(a, bb) + 0.01; A += a * w; B += bb * w; W += w;
+      }
+      return [((Math.atan2(B, A) * 180 / Math.PI + 360) % 360).toFixed(1), Math.hypot(A / W, B / W).toFixed(3)];
+    };
+    /** Tones a card or a title header from its poster's ThumbHash picture ({rgba}); MQ.thumb's painter calls it. */
+    MQ.tone = (img, pic) => {
+      const host = hostOf(img); if (!host || !pic) return;
+      const k = img.dataset.th; let t = tones.get(k);
+      if (!t) { t = toneOf(pic.rgba); tones.set(k, t); }
+      put(host, t);
+    };
+    /** Gives the cards and title headers in a node not yet drawn the tones their posters gave before: a long list makes
+        a card again as it scrolls, and the card shows its tone at once instead of fading into it a second time. */
+    MQ.toneKnown = node => {
+      for (const img of node.querySelectorAll('img')) {
+        const t = tones.get(img.dataset.th) || tones.get(new URL(img.getAttribute('src') || '', location.href).href);
+        const host = t && hostOf(img);
+        if (host) put(host, t);
+      }
+    };
+    const tint = (src, host) => {
+      if (tones.has(src)) { put(host, tones.get(src)); return; }
+      const probe = new Image(); probe.crossOrigin = 'anonymous';
+      probe.onload = () => {
+        try {
+          const c = doc.createElement('canvas'); c.width = 12; c.height = 18;
+          const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(probe, 0, 0, 12, 18);
+          const t = toneOf(g.getImageData(0, 0, 12, 18).data); tones.set(src, t); put(host, t);
+        } catch { /* a canvas the image tainted: the card keeps the neutral ground */ }
+      };
+      /* Its own small address: the poster on the page was fetched without CORS, and a CORS read of that cached
+         response fails. TMDB answers w92 with the CORS header and ignores the query. */
+      probe.src = /image\.tmdb\.org/.test(src) ? src.replace(/\/t\/p\/[a-z0-9]+\//, '/t/p/w92/') + '?tint' : src.replace(/([?&]size=)\d+/, '$164');
+    };
+    doc.addEventListener('load', e => {
+      const img = e.target; if (img.tagName !== 'IMG' || !img.src || img.dataset.th != null) return;
+      const host = hostOf(img);
+      if (host) tint(img.currentSrc || img.src, host);
+    }, true);
+  }
+  /* ThumbHash (Evan Wallace's format, MIT): a picture of about 25 bytes the server keeps beside each poster and
+     backdrop and sends with the item. An image given one (MQ.art's hash) gets a canvas under it with that picture
+     at once, and fades in over it when it arrives; if it never does, the picture stays. The hash also gives the
+     poster tone at once. Canvas, not a data: address, so the portal's policy (no data: images) holds. */
+  {
+    const bytes = s => { try { return Uint8Array.from(atob(s), ch => ch.charCodeAt(0)); } catch { return null; } };
+    const decode = hash => {
+      const { PI, min, max, cos, round } = Math;
+      const h24 = hash[0] | (hash[1] << 8) | (hash[2] << 16); const h16 = hash[3] | (hash[4] << 8);
+      const lDc = (h24 & 63) / 63; const pDc = ((h24 >> 6) & 63) / 31.5 - 1; const qDc = ((h24 >> 12) & 63) / 31.5 - 1;
+      const lScale = ((h24 >> 18) & 31) / 31; const alpha = h24 >> 23;
+      const pScale = ((h16 >> 3) & 63) / 63; const qScale = ((h16 >> 9) & 63) / 63; const landscape = h16 >> 15;
+      const lx = max(3, landscape ? (alpha ? 5 : 7) : h16 & 7); const ly = max(3, landscape ? h16 & 7 : alpha ? 5 : 7);
+      const aDc = alpha ? (hash[5] & 15) / 15 : 1; const aScale = (hash[5] >> 4) / 15;
+      const start = alpha ? 6 : 5; let at = 0;
+      const channel = (nx, ny, scale) => {
+        const ac = [];
+        for (let cy = 0; cy < ny; cy++) for (let cx = cy ? 0 : 1; cx * ny < nx * (ny - cy); cx++) ac.push((((hash[start + (at >> 1)] >> ((at++ & 1) << 2)) & 15) / 7.5 - 1) * scale);
+        return ac;
+      };
+      const lAc = channel(lx, ly, lScale); const pAc = channel(3, 3, pScale * 1.25); const qAc = channel(3, 3, qScale * 1.25); const aAc = alpha && channel(5, 5, aScale);
+      const ratio = (landscape ? (alpha ? 5 : 7) : hash[3] & 7) / (landscape ? hash[3] & 7 : alpha ? 5 : 7);
+      const w = round(ratio > 1 ? 32 : 32 * ratio); const h = round(ratio > 1 ? 32 / ratio : 32);
+      const rgba = new Uint8ClampedArray(w * h * 4); const fx = []; const fy = [];
+      for (let y = 0, i = 0; y < h; y++) {
+        for (let x = 0; x < w; x++, i += 4) {
+          let l = lDc; let p = pDc; let q = qDc; let a = aDc;
+          for (let cx = 0, n = max(lx, alpha ? 5 : 3); cx < n; cx++) fx[cx] = cos(PI / w * (x + 0.5) * cx);
+          for (let cy = 0, n = max(ly, alpha ? 5 : 3); cy < n; cy++) fy[cy] = cos(PI / h * (y + 0.5) * cy);
+          for (let cy = 0, j = 0; cy < ly; cy++) for (let cx = cy ? 0 : 1, f2 = fy[cy] * 2; cx * ly < lx * (ly - cy); cx++, j++) l += lAc[j] * fx[cx] * f2;
+          for (let cy = 0, j = 0; cy < 3; cy++) for (let cx = cy ? 0 : 1, f2 = fy[cy] * 2; cx < 3 - cy; cx++, j++) { const f = fx[cx] * f2; p += pAc[j] * f; q += qAc[j] * f; }
+          if (alpha) for (let cy = 0, j = 0; cy < 5; cy++) for (let cx = cy ? 0 : 1, f2 = fy[cy] * 2; cx < 5 - cy; cx++, j++) a += aAc[j] * fx[cx] * f2;
+          const b = l - 2 / 3 * p; const r = (3 * l - b + q) / 2; const g = r - q;
+          rgba[i] = max(0, 255 * min(1, r)); rgba[i + 1] = max(0, 255 * min(1, g)); rgba[i + 2] = max(0, 255 * min(1, b)); rgba[i + 3] = max(0, 255 * min(1, a));
+        }
+      }
+      return { w, h, rgba };
+    };
+    const pictures = new Map();
+    /** The decoded picture of a base64 ThumbHash ({w, h, rgba}), or null; kept, since a long list draws the same ones again.
+        A hash whose picture has no width or no height is no picture: the poster shows the plain tile. */
+    MQ.thumb = s => {
+      if (!s) return null;
+      if (pictures.has(s)) return pictures.get(s);
+      const b = bytes(s); let pic = null;
+      if (b && b.length >= 5) try { pic = decode(b); } catch { pic = null; }
+      if (pic && !(pic.w > 0 && pic.h > 0)) pic = null;
+      if (pictures.size > 2000) pictures.clear();
+      pictures.set(s, pic);
+      return pic;
+    };
+    const paint = img => {
+      img.dataset.painted = '';
+      const pic = MQ.thumb(img.dataset.th);
+      if (!pic) { img.removeAttribute('data-th'); return; }
+      const c = doc.createElement('canvas'); c.className = 'mq-th'; c.width = pic.w; c.height = pic.h; c.setAttribute('aria-hidden', 'true');
+      c.getContext('2d').putImageData(new ImageData(pic.rgba, pic.w, pic.h), 0, 0);
+      img.before(c);
+      MQ.tone?.(img, pic);
+      if (img.complete && img.naturalWidth) img.dataset.shown = '';
+    };
+    const look = node => {
+      if (node.nodeType !== 1) return;
+      if (node.matches('img[data-th]:not([data-painted])')) paint(node);
+      else for (const img of node.querySelectorAll('img[data-th]:not([data-painted])')) paint(img);
+    };
+    new MutationObserver(list => { for (const m of list) for (const n of m.addedNodes) look(n); }).observe(doc.documentElement, { childList: true, subtree: true });
+    doc.addEventListener('load', e => { if (e.target.tagName === 'IMG' && e.target.dataset.th != null) e.target.dataset.shown = ''; }, true);
+  }
   /* A page can declare the demo (data-source="sample"), and a page served with the sample
      workspace beside it is the demo. A failed API request in a product install stays a service error. */
   let unreached = null;
