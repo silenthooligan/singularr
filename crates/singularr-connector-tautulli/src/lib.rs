@@ -290,10 +290,12 @@ impl Tautulli {
             OutboundError::Decode(m) => OutboundError::Decode(s(m)),
             OutboundError::CircuitOpen {
                 integration,
+                kind,
                 seconds,
                 cause,
             } => OutboundError::CircuitOpen {
                 integration,
+                kind,
                 seconds,
                 cause: s(cause),
             },

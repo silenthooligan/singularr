@@ -334,6 +334,7 @@ impl ArrClient {
             headers: vec![("X-Api-Key".to_string(), self.api_key.clone())],
             body: body.map_or(Body::None, |b| Body::Json(b.to_string())),
             timeout: None,
+            kind: crate::core::outbound::CallKind::Other,
         };
         let res = self.out.send(req).await?;
         if matches!(res.status, 400 | 404 | 409 | 422) {

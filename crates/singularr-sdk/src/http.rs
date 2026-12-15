@@ -137,6 +137,33 @@ pub struct OutRequest {
     /// How long this call may take, in place of the client's own limit: for a call known to
     /// take long (a manager's search asks every indexer). `None`: the client's limit.
     pub timeout: Option<Duration>,
+    /// Which pause of its integration the call counts toward and waits on ([`CallKind`]).
+    pub kind: CallKind,
+}
+
+/// Which pause of its integration a call counts toward and waits on. Each kind keeps its own:
+/// calls of one kind that fail pause that kind alone, and the integration's other calls go on.
+/// The caller chooses the kind where it makes the call. A `Retry-After`, the rate and the calls
+/// at once stay the integration's, for every kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CallKind {
+    /// Every call without a kind of its own.
+    #[default]
+    Other,
+    /// A read of publisher ratings through a request site. The providers behind the site answer
+    /// it, and they can fail while the site answers its other reads.
+    Ratings,
+}
+
+impl CallKind {
+    /// What a pause of this kind names after the integration (`seerr ratings reads`). `None`
+    /// for the calls without a kind of their own: the integration is named alone.
+    pub fn words(self) -> Option<&'static str> {
+        match self {
+            CallKind::Other => None,
+            CallKind::Ratings => Some("ratings reads"),
+        }
+    }
 }
 
 impl OutRequest {
@@ -147,6 +174,7 @@ impl OutRequest {
             headers: Vec::new(),
             body: Body::None,
             timeout: None,
+            kind: CallKind::Other,
         }
     }
 
@@ -157,6 +185,7 @@ impl OutRequest {
             headers: Vec::new(),
             body,
             timeout: None,
+            kind: CallKind::Other,
         }
     }
 
@@ -167,6 +196,7 @@ impl OutRequest {
             headers: Vec::new(),
             body,
             timeout: None,
+            kind: CallKind::Other,
         }
     }
 
@@ -177,6 +207,7 @@ impl OutRequest {
             headers: Vec::new(),
             body: Body::None,
             timeout: None,
+            kind: CallKind::Other,
         }
     }
 
@@ -188,6 +219,12 @@ impl OutRequest {
     /// The same call with a limit of its own.
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.timeout = Some(limit);
+        self
+    }
+
+    /// The same call, counted toward the pause of this kind.
+    pub fn kind(mut self, kind: CallKind) -> Self {
+        self.kind = kind;
         self
     }
 }
@@ -1146,10 +1183,10 @@ pub struct Retry {
     pub cap: Duration,
 }
 
-/// After `failures` calls in a row that failed, an integration's calls pause for `open_for`. A
-/// call fails here with no connection, a read with no answer in time or a 502 to 504. The
-/// first call after the pause is a trial. Its success ends the pause. Its failure starts
-/// another.
+/// After `failures` calls of one kind ([`CallKind`]) in a row that failed, an integration's calls
+/// of that kind pause for `open_for`; its calls of the other kinds go on. A call fails here with
+/// no connection, a read with no answer in time or a 502 to 504. The first call of the kind after
+/// the pause is a trial. Its success ends the pause. Its failure starts another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Breaker {
     pub failures: u16,

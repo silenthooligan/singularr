@@ -2496,6 +2496,7 @@ mod tests {
                         headers: Vec::new(),
                         body: Body::Json(body.to_string()),
                         timeout: None,
+                        kind: crate::core::outbound::CallKind::Other,
                     };
                     let refused = out.send(req).await;
                     assert!(
