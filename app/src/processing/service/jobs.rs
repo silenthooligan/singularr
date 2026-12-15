@@ -15,7 +15,13 @@ pub struct ProcessingDeps {
     /// The processing controller's flows folder (`SINGULARR_FLOWS`): the flows in force the
     /// setup pass compares with what Tdarr holds.
     pub flows: Option<String>,
+    /// What starts the runs of the processing rules that name Singularr's flows: the API's, set
+    /// once the API's state is made. Unset, such a rule queues nothing.
+    pub starter: Starters,
 }
+
+/// The starter of the rules' runs, set once after the jobs are made.
+pub type Starters = Arc<std::sync::OnceLock<Arc<dyn crate::processing::triggers::Starter>>>;
 
 /// How often a service's open runs are looked at for ones that went stuck: after a pass, when the
 /// marker `stuck.at` of the last look is this old or missing ([`ProcessingJob`]).
@@ -348,13 +354,24 @@ impl Handler for RulesJob {
         let active = deps.policy.current();
         // The rules run with the sync alone.
         let outbox = super::sends::outbox(&deps.pool, &deps.journal, &deps.engines, true);
-        match super::rules::import_pass(
+        // A manager tag a processing service names protects its titles once, before the rules.
+        let unread = crate::processing::protections::unread(&deps.pool, &deps.engines).await;
+        if let Err(e) = match unread {
+            Ok(tags) => crate::processing::protections::read_tags(&deps.pool, &tags)
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e),
+        } {
+            tracing::warn!(error = %e, "the protecting tags were not read");
+        }
+        match super::rules::import_pass_with(
             &deps.pool,
             &journal,
             &deps.engines,
             &active.policy,
             true,
             &outbox,
+            deps.starter.get().map(|s| s.as_ref()),
         )
         .await
         {

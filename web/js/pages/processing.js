@@ -13,7 +13,10 @@
 
   /* ------------------------------------------------------------ words */
   const KINDS = [['transcodeGpu', 'Transcode GPU'], ['transcodeCpu', 'Transcode CPU'], ['healthGpu', 'Health check GPU'], ['healthCpu', 'Health check CPU']];
-  const OUTCOME = { shadow: ['Would send', 'info'], held: ['Held', 'warn'], skipped: ['Skipped', 'mute'], sending: ['Sending', 'info'], unconfirmed: ['Unconfirmed', 'warn'], sent: ['Sent', 'ok'], refused: ['Refused', 'bad'], failed: ['Failed', 'bad'] };
+  const OUTCOME = { shadow: ['Would send', 'info'], wouldQueue: ['Would queue', 'info'], held: ['Held', 'warn'], skipped: ['Skipped', 'mute'], sending: ['Sending', 'info'], unconfirmed: ['Unconfirmed', 'warn'], sent: ['Sent', 'ok'], queued: ['Queued', 'info'], refused: ['Refused', 'bad'], failed: ['Failed', 'bad'] };
+  /* A rule on one of Singularr's flows queues runs: its shadow would queue one. */
+  const OWN = 'singularr';
+  const outcomeOf = (rule, o) => (rule?.service === OWN && o === 'shadow' ? 'wouldQueue' : o);
   const outcome = o => { const w = OUTCOME[o] || [fmt.cap(o || ''), 'mute']; return html`<span class="mq-state" data-tone="${w[1]}"><span class="mq-dot"></span>${w[0]}</span>`; };
   /* The condition language's fields, as chips: enumerations, lists of words, numbers. */
   const FIELDS = [
@@ -267,9 +270,13 @@
       const services = (summary.services || []).filter(s => (summary.flows || []).some(f => f.service === s.id));
       /* The flows a service offers: the ones its adapter words (a flow only runs name has neither words nor tag). */
       const flowsFor = id => (summary.flows || []).filter(f => f.service === id && (f.about || f.tag));
+      /* Singularr's own flows come first in a rule's target: a rule on one queues runs of it. */
+      let ownFlows = [];
+      const targetFlows = id => (id === OWN ? ownFlows.map(f => ({ id: f.key, label: f.name })) : flowsFor(id));
       let lastRuleRun = null;
       async function rules() {
-        const list = MQ.live ? await MQ.api('/processing/rules') : null;
+        const [list, own] = MQ.live ? await Promise.all([MQ.api('/processing/rules'), MQ.api('/processing/flows')]) : [null, null];
+        ownFlows = own?.flows || [];
         if (shownTab !== 'rules') return;
         const all = list?.rules || [];
         if (lastRuleRun && !all.some(r => r.id === lastRuleRun.id && r.version === lastRuleRun.version)) lastRuleRun = null;
@@ -277,9 +284,9 @@
         const card = r => html`<article class="pr-card" data-rule="${r.id}"><header><b>${r.name}</b>${r.enabled ? MQ.badge('available', 'On') : html`<span class="mq-badge" data-tone="mute">Off</span>`}</header><div>
           <span class="pr-meta">${MQ.join([r.when === 'request' ? 'On request' : 'On import', `${r.serviceName}, ${r.flowLabel}`, `version ${r.version}`], ' · ')}</span>
           <div class="pr-chips">${conditionChips(r.conditions, ws).map(([f, v]) => html`<span class="pr-chip">${chipText(f, v, ws)}</span>`)}${preserved(r.conditions)}</div>
-          <span class="pr-meta">${MQ.join(Object.entries(r.counts || {}).filter(([, n]) => n).map(([k, n]) => `${fmt.num(n)} ${(OUTCOME[k] || [k])[0].toLowerCase()}`), ' · ') || 'No matches'}</span>
-          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-edit="${r.id}">Edit</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-log="${r.id}">View log</button>${r.when === 'request' && r.enabled ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-run="${r.id}"${raw(grant(r) ? '' : ' aria-disabled="true" data-tip="Send access is required for this rule"')}>${lastRuleRun?.id === r.id && lastRuleRun.left ? 'Run next batch' : 'Run now'}</button>` : ''}</div></div></article>`;
-        view.innerHTML = String(html`<div class="mq-toolbar"><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-add${raw(MQ.live && services.length ? '' : ` aria-disabled="true" data-tip="Not available"`)}>${icon('plus', 'mq-icon--sm')}Add rule</button></div>
+          <span class="pr-meta">${MQ.join(Object.entries(r.counts || {}).filter(([, n]) => n).map(([k, n]) => `${fmt.num(n)} ${(OUTCOME[outcomeOf(r, k)] || [k])[0].toLowerCase()}`), ' · ') || 'No matches'}</span>
+          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-edit="${r.id}">Edit</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-log="${r.id}">View log</button>${r.when === 'request' && r.enabled ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-run="${r.id}"${raw(grant(r) ? '' : ` aria-disabled="true" data-tip="${r.service === OWN ? 'Run access is required for this rule' : 'Send access is required for this rule'}"`)}>${lastRuleRun?.id === r.id && lastRuleRun.left ? 'Run next batch' : 'Run now'}</button>` : ''}</div></div></article>`;
+        view.innerHTML = String(html`<div class="mq-toolbar"><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-add${raw(MQ.live && (ownFlows.length || services.length) ? '' : ` aria-disabled="true" data-tip="Not available"`)}>${icon('plus', 'mq-icon--sm')}Add rule</button></div>
           ${lastRuleRun ? html`<section class="mq-panel pr-receipt" aria-label="Last rule run"><strong>${lastRuleRun.name}</strong><span role="status">${fmt.num(lastRuleRun.logged)} evaluated · ${fmt.num(lastRuleRun.sent)} queued · ${lastRuleRun.left ? `about ${fmt.num(lastRuleRun.left)} remaining` : 'batch sequence complete'}</span><button type="button" class="mq-btn mq-btn--sm" data-log="${lastRuleRun.id}">View rule log</button></section>` : ''}
           ${all.length ? html`<div class="pr-cards">${all.map(card)}</div>` : MQ.empty('No rules')}`);
         view.onclick = async e => {
@@ -331,7 +338,7 @@
           columns: [
             { key: 'at', label: 'Date', type: 'rel', always: true, cls: 'c-dim' },
             { key: 'file', label: 'File', render: x => html`<span class="mq-cell-two"><b>${x.title?.title || x.file}</b><small class="mono">${x.file}</small></span>` },
-            { key: 'outcome', label: 'Status', render: x => html`${outcome(x.attention ? 'unconfirmed' : x.outcome)}${x.detail ? html` <span class="pr-meta">${x.detail}</span>` : ''}${x.attention && x.act ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}">Mark not sent</button>` : ''}${x.markedNotSent ? html` <button type="button" class="mq-btn mq-btn--sm" data-resend="${x.path}">Send</button>` : ''}` },
+            { key: 'outcome', label: 'Status', render: x => html`${outcome(x.attention ? 'unconfirmed' : outcomeOf(rule, x.outcome))}${x.detail ? html` <span class="pr-meta">${x.detail}</span>` : ''}${x.attention && x.act ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}">Mark not sent</button>` : ''}${x.markedNotSent ? html` <button type="button" class="mq-btn mq-btn--sm" data-resend="${x.path}">Send</button>` : ''}` },
             { key: 'serviceDid', label: 'Service run', render: x => (x.serviceDid ? html`<span class="mq-cell-two"><b>${x.serviceDid.flow}</b><small>${MQ.join([P().word({ state: x.serviceDid.state }), x.serviceDid.trigger], ' · ')}</small></span>` : html`<span class="faint">None</span>`) },
             { key: 'evidence', label: 'Why', cls: 'hide-md c-dim' },
           ] });
@@ -339,8 +346,8 @@
 
       /* The editor: name, when, flow, conditions as chips with the live match count beside them. */
       function editor(rule) {
-        const svc0 = rule?.service || services[0]?.id || '';
-        let draft = { name: rule?.name || '', enabled: !!rule?.enabled, when: rule?.when || 'import', service: svc0, flow: rule?.flow || flowsFor(svc0)[0]?.id || '', conditions: rule?.conditions ? JSON.parse(JSON.stringify(rule.conditions)) : { file: {} } };
+        const svc0 = rule?.service || (ownFlows.length ? OWN : services[0]?.id) || '';
+        let draft = { name: rule?.name || '', enabled: !!rule?.enabled, when: rule?.when || 'import', service: svc0, flow: rule?.flow || targetFlows(svc0)[0]?.id || '', conditions: rule?.conditions ? JSON.parse(JSON.stringify(rule.conditions)) : { file: {} } };
         let editing = null;
         const dlg = MQ.dialog({ title: rule ? 'Edit rule' : 'Add rule', wide: true, body: html`<div class="pr-editor" id="pr-ed"></div>`,
           foot: html`${rule ? html`<button type="button" class="mq-btn mq-btn--danger" data-delete>Delete rule</button>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-save>Save</button>` });
@@ -384,11 +391,12 @@
         };
         const paint = () => {
           const chips = conditionChips(draft.conditions, ws);
-          const svcFlows = flowsFor(draft.service);
+          const svcFlows = targetFlows(draft.service);
+          const targets = [...(ownFlows.length ? [{ id: OWN, name: 'Singularr' }] : []), ...services];
           host.innerHTML = String(html`
             <label>Name<input class="mq-input" data-name value="${draft.name}" maxlength="120"></label>
             <label>Runs<select class="mq-select" data-when><option value="import"${raw(draft.when === 'import' ? ' selected' : '')}>On import</option><option value="request"${raw(draft.when === 'request' ? ' selected' : '')}>On request</option></select></label>
-            <label>Flow<select class="mq-select" data-flow>${services.map(s => html`<optgroup label="${s.name}">${flowsFor(s.id).map(f => html`<option value="${s.id}|${f.id}"${raw(s.id === draft.service && f.id === draft.flow ? ' selected' : '')}>${f.label || f.id}</option>`)}</optgroup>`)}</select></label>
+            <label>Flow<select class="mq-select" data-flow>${targets.map(s => html`<optgroup label="${s.name}">${targetFlows(s.id).map(f => html`<option value="${s.id}|${f.id}"${raw(s.id === draft.service && f.id === draft.flow ? ' selected' : '')}>${f.label || f.id}</option>`)}</optgroup>`)}</select></label>
             <label class="mq-row"><input type="checkbox" class="mq-switch" data-on${raw(draft.enabled ? ' checked' : '')}><span>On</span></label>
             <div><b>Conditions</b><div class="pr-chips">${chips.map(([f, v]) => html`<span class="pr-chip"><button type="button" class="mq-link" data-open="${f.key}">${chipText(f, v, ws)}</button><button type="button" data-drop="${f.key}" aria-label="Remove condition">${icon('x', 'mq-icon--sm')}</button></span>`)}${preserved(draft.conditions)}
               <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-addc>${icon('plus', 'mq-icon--sm')}Add condition</button></div></div>

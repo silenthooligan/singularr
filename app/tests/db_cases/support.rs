@@ -304,6 +304,7 @@ pub(super) async fn start_jobs_with(
                     settings: st.settings.clone(),
                     policy: st.policy.clone(),
                     flows: st.config.flows_path.clone(),
+                    starter: Default::default(),
                 }),
             imports: sync.as_ref().map(|_| {
                 singularr::import::ImportDeps::of(

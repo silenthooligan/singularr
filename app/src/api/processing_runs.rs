@@ -35,8 +35,11 @@ use crate::engines::Processor;
 use crate::processing::controller::{Documents, WORKER};
 use crate::processing::flows;
 use crate::processing::model::{Run, file_name};
+use crate::processing::rules::RuleFile;
 use crate::processing::runs::{self, Ask, QueueSettings, Refused, RetryError, RunsDeps, Started};
-use crate::processing::store;
+use crate::processing::triggers::{self, Prepared, Ready, Starter};
+use crate::processing::{protections, store};
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -197,7 +200,6 @@ fn controller_worker(state: &AppState, asked: Option<&str>) -> AppResult<Arc<dyn
 /// copy of it, the file's facts for the conditions and its probe.
 struct FileRead {
     title_ref: catalog_store::TitleRef,
-    held: catalog_store::TitleFile,
     path: String,
     copy: catalog_store::CopyRow,
     name: String,
@@ -222,6 +224,17 @@ async fn read_file(
     let copy_id = held.copy_id.ok_or_else(|| {
         AppError::bad_request("The file is no manager's: folder libraries come later.")
     })?;
+    read_copy(state, title_ref, copy_id, path, capture).await
+}
+
+/// One copy of a title at its whole path, read for its plans ([`read_file`]).
+async fn read_copy(
+    state: &AppState,
+    title_ref: catalog_store::TitleRef,
+    copy_id: i64,
+    path: String,
+    capture: bool,
+) -> AppResult<FileRead> {
     if title_ref.kind == "movie" {
         crate::catalog::edition_tags::refresh(
             &state.pool,
@@ -300,7 +313,6 @@ async fn read_file(
     };
     Ok(FileRead {
         title_ref,
-        held,
         path,
         copy,
         name,
@@ -394,14 +406,11 @@ async fn standing(
     })
 }
 
-/// The tag that keeps the file's title from every processing service, when it carries one (P6's
-/// protection takes over from the tag).
-fn protected_of(state: &AppState, held: &catalog_store::TitleFile) -> Option<&'static str> {
-    state
-        .engines
-        .processors
-        .iter()
-        .find_map(|p| super::processing::protected_by(p.as_ref(), held))
+/// Whether the title is Protected from processing: Singularr's mark, or a manager tag of a
+/// processing service that the tag read has not taken yet (`crate::processing::protections`).
+async fn protected_of(state: &AppState, title: i64) -> AppResult<bool> {
+    let unread = protections::unread(&state.pool, &state.engines).await?;
+    Ok(protections::protected(&state.pool, title, &unread).await?)
 }
 
 /// The open run a file is held by: its run id, when one is known, and its service.
@@ -451,10 +460,11 @@ async fn held_source(state: &AppState, path: &str) -> AppResult<Option<Holder>> 
     Ok(None)
 }
 
-/// The words of a plan that does not run, the same in a plan, a start and the options.
-const OPEN_RUN: &str = "The file has an open run";
-const NOT_RECORDED: &str = "Not recorded";
-const NEEDS_APPLY: &str = "Needs Apply";
+/// The words of a plan that does not run, the same in a plan, a start, the options and a rule's
+/// log.
+const OPEN_RUN: &str = crate::processing::rules::OPEN_RUN;
+const NOT_RECORDED: &str = triggers::NOT_RECORDED;
+const NEEDS_APPLY: &str = triggers::NEEDS_APPLY;
 const NO_ROOT: &str = "No queue root for this file";
 const NOT_READABLE: &str = "File not readable";
 
@@ -599,6 +609,18 @@ async fn planned(
     chosen: &Chosen,
 ) -> AppResult<Planned> {
     let read = read_file(state, title, file, true).await?;
+    plan_read(state, service, title, &read, key, chosen).await
+}
+
+/// The plan of a file read once ([`read_file`], [`read_copy`]) through one flow.
+async fn plan_read(
+    state: &AppState,
+    service: &str,
+    title: &str,
+    read: &FileRead,
+    key: &str,
+    chosen: &Chosen,
+) -> AppResult<Planned> {
     let installed = installed(state).await?;
     let in_force = installed
         .flows
@@ -747,9 +769,9 @@ async fn planned(
                 .map(|p| p.iter().fold(0, |s, v| s * 60 + v))
         });
 
-    // Why a run would not start, the first reason that holds. A title its owner protects from a
-    // processing service is never sent (P6's protection takes over from the tag).
-    let protected = protected_of(state, &read.held);
+    // Why a run would not start, the first reason that holds. A title Protected from processing
+    // is never started, by a person or a rule.
+    let protected = protected_of(state, copy.title_id).await?;
     // A source an open run holds, here or in a bridge: a file runs once at a time.
     let held_by = held_source(state, path).await?;
     let manager_word = manager_name.as_deref().unwrap_or(&copy.engine);
@@ -764,11 +786,9 @@ async fn planned(
         None
     };
     let conflict = (StatusCode::CONFLICT, "singularr.conflict");
-    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) = if let Some(tag) =
-        protected
-    {
+    let (why, refusal): (Option<String>, Option<(StatusCode, &'static str)>) = if protected {
         (
-            Some(super::processing::protected_words(tag)),
+            Some(protections::PROTECTED.to_string()),
             Some((StatusCode::FORBIDDEN, "singularr.not_allowed")),
         )
     } else if held_by.is_some() {
@@ -900,7 +920,7 @@ async fn planned(
         root: standing.root,
         source_path: path.clone(),
         source_size: copy.size_bytes,
-        planned_print: read.planned_print,
+        planned_print: read.planned_print.clone(),
         title_id: copy.title_id,
         season,
         episode: episode_numbers.first().copied(),
@@ -1014,8 +1034,8 @@ pub(super) async fn options(
     // What would start first, the most used at the top; then what fits; then what does not.
     let rank = |o: &FlowOption| (!o.fits, o.would_send == Some(false), o.runs == 0);
     options.sort_by_key(|o| (rank(o), std::cmp::Reverse(o.runs)));
-    let why = if let Some(tag) = protected_of(state, &read.held) {
-        Some(super::processing::protected_words(tag))
+    let why = if protected_of(state, read.title_ref.id).await? {
+        Some(protections::PROTECTED.to_string())
     } else if !state.config.sync.enabled {
         Some(super::processing::SYNC_OFF.to_string())
     } else {
@@ -1217,22 +1237,11 @@ fn deps(state: &AppState) -> RunsDeps {
     }
 }
 
-/// Before creating work, check the external changes implied by the resolved output.
+/// Before creating work, check the external changes implied by the resolved output
+/// ([`runs::handback_acts`]; a rule's run in a key's name asks the same, `triggers::key_held`).
 fn handback_grants(caller: &Caller, plan: &Plan, manager: Option<&Value>) -> AppResult<()> {
-    if plan.output.to == singularr_core::flow::To::CheckOnly {
-        return Ok(());
-    }
-    let manager = manager.ok_or_else(|| AppError::bad_request("The plan has no manager."))?;
-    let id = manager["integration"]
-        .as_str()
-        .ok_or_else(|| AppError::bad_request("The plan has no manager integration."))?;
-    caller.may(Need::act(
-        Area::Processing,
-        id,
-        crate::engines::arr::IMPORT_FILE,
-    ))?;
-    if manager["type"] == "radarr" && !plan.output.after.is_empty() {
-        caller.may(Need::act(Area::Processing, id, crate::engines::arr::EDIT))?;
+    for (id, action) in runs::handback_acts(plan, manager).map_err(AppError::bad_request)? {
+        caller.may(Need::act(Area::Processing, id, action))?;
     }
     Ok(())
 }
@@ -1339,6 +1348,97 @@ pub(super) async fn start(
             "The file has an open run",
             &[("run", json!(run)), ("service", json!(by))],
         )),
+    }
+}
+
+/// What starts the runs of the processing rules that name Singularr's flows: the flow's standing,
+/// and each file's plan made as Process makes it ([`plan_read`]), of the copy the rule matched
+/// ([`read_copy`]), on the worker the flow was last applied to, with no settings chosen.
+pub struct RuleStarter(pub AppState);
+
+impl RuleStarter {
+    /// The run of a file read once through one flow that is ready.
+    async fn plan(&self, title: &str, read: &FileRead, flow: &Ready) -> Result<Prepared, String> {
+        let state = &self.0;
+        if state.engines.processor(&flow.worker).is_none() {
+            return Err(format!("No worker {}", flow.worker));
+        }
+        let p = plan_read(state, &flow.worker, title, read, &flow.key, &Chosen::new())
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(why) = p.view.why.clone() {
+            return Err(why);
+        }
+        let (Some(plan), Some(found), Some(version), Some(root)) =
+            (p.plan, p.flow, p.version, p.root)
+        else {
+            return Err(triggers::NOT_STARTED.to_string());
+        };
+        // The flow as it is in force now: a version other than the one ready is a change since.
+        if version != flow.version {
+            return Err(NOT_RECORDED.to_string());
+        }
+        Ok(Prepared {
+            worker: flow.worker.clone(),
+            flow_key: found.key.clone(),
+            flow_name: found.name.clone(),
+            flow_version: version,
+            steps_hash: found.steps_hash(),
+            plan,
+            source_path: p.source_path,
+            source_size: p.source_size,
+            planned_print: p.planned_print,
+            root,
+            title_id: Some(p.title_id),
+            season: p.season,
+            episode: p.episode,
+            manager: p.manager,
+            original_language: p.language_code,
+        })
+    }
+}
+
+#[async_trait]
+impl Starter for RuleStarter {
+    async fn ready(&self, key: &str) -> Result<Ready, String> {
+        let state = &self.0;
+        // The processing setup in force, as Process reads it ([`installed`]).
+        let folder = crate::processing::flows::setup(
+            state.config.flows_path.as_deref(),
+            &state.settings,
+            false,
+        )
+        .await;
+        let origin = crate::processing::flows::origin(&state.settings);
+        triggers::ready(&state.pool, origin, Some(&*folder), key)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    }
+
+    async fn prepare(&self, file: &RuleFile, flows: &[&Ready]) -> Vec<Result<Prepared, String>> {
+        let every = |why: String| -> Vec<Result<Prepared, String>> {
+            flows.iter().map(|_| Err(why.clone())).collect()
+        };
+        let Some(title) = file
+            .title
+            .tmdb_id
+            .and_then(|tmdb| super::pages::labels::title_id(&file.title.kind, Some(tmdb)))
+        else {
+            return every("No TMDB id".to_string());
+        };
+        let Some(path) = file.path.clone() else {
+            return every("No file path".to_string());
+        };
+        // The copy the rule matched, at its own path: never another copy of the same name.
+        let read = match read_copy(&self.0, file.title.clone(), file.copy, path, true).await {
+            Ok(read) => read,
+            Err(e) => return every(e.to_string()),
+        };
+        let mut out = Vec::with_capacity(flows.len());
+        for flow in flows {
+            out.push(self.plan(&title, &read, flow).await);
+        }
+        out
     }
 }
 

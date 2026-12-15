@@ -715,13 +715,14 @@ pub async fn log_counts(pool: &PgPool) -> Result<Vec<LogCount>, sqlx::Error> {
     .await
 }
 
-/// Of these paths, the ones a rule sent.
+/// Of these paths, the ones a rule sent or queued a run of.
 pub async fn sent_paths(pool: &PgPool, paths: &[String]) -> Result<Vec<String>, sqlx::Error> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
     sqlx::query_scalar::<_, String>(
-        "SELECT path FROM processing_rule_log WHERE outcome IN ('sending', 'sent') AND path = ANY($1)",
+        "SELECT path FROM processing_rule_log
+         WHERE outcome IN ('sending', 'sent', 'queued') AND path = ANY($1)",
     )
     .bind(paths.to_vec())
     .fetch_all(pool)
@@ -861,6 +862,58 @@ pub async fn release_unqueued_claim(
     .map(|_| ())
 }
 
+/// Claim a file before a rule queues a run of one of Singularr's flows: its log row in
+/// `queued`, with the detail and evidence, in the caller's transaction. The run is stored in it
+/// too ([`name_run`]). `None` back when another claim, a send or a queued run holds the file
+/// (`processing_rule_log_sent_once`).
+pub async fn claim_run(
+    conn: &mut PgConnection,
+    e: &crate::processing::rules::NewLog,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "INSERT INTO processing_rule_log
+             (rule_id, rule_version, event_id, title_id, copy_id, path, service, flow,
+              outcome, detail, evidence)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10)
+         ON CONFLICT DO NOTHING
+         RETURNING id",
+    )
+    .bind(e.rule_id)
+    .bind(e.rule_version)
+    .bind(e.event_id)
+    .bind(e.title_id)
+    .bind(e.copy_id)
+    .bind(&e.path)
+    .bind(&e.service)
+    .bind(&e.flow)
+    .bind(&e.detail)
+    .bind(&e.evidence)
+    .fetch_optional(conn)
+    .await
+}
+
+/// A rule's claim of a run that was not stored (the source changed, another run holds it):
+/// dropped, so the entry the caller writes says why.
+pub async fn release_run_claim(conn: &mut PgConnection, claim: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM processing_rule_log WHERE id = $1 AND run_id IS NULL AND outcome = 'queued'",
+    )
+    .bind(claim)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A rule's claim names the run it queued.
+pub async fn name_run(conn: &mut PgConnection, claim: i64, run: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_rule_log SET run_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(run)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
 /// A claim names the act of its send.
 pub async fn name_act(conn: &mut PgConnection, claim: i64, act: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE processing_rule_log SET act_id = $2 WHERE id = $1")
@@ -924,7 +977,8 @@ pub async fn claim_unclear(
     .map(|_| ())
 }
 
-/// The claims and sends that hold these files: each file with the rule and the import of its row.
+/// The claims, sends and queued runs that hold these files: each file with the rule and the
+/// import of its row.
 pub async fn claims_of(
     conn: &mut PgConnection,
     paths: &[String],
@@ -934,7 +988,7 @@ pub async fn claims_of(
     }
     sqlx::query_as::<_, (String, i64, Option<i64>)>(
         "SELECT path, rule_id, event_id FROM processing_rule_log
-         WHERE outcome IN ('sending', 'sent') AND path = ANY($1)",
+         WHERE outcome IN ('sending', 'sent', 'queued') AND path = ANY($1)",
     )
     .bind(paths.to_vec())
     .fetch_all(conn)
@@ -1953,6 +2007,23 @@ pub async fn set_source_video_seconds(
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_video_seconds}', to_jsonb($2::float8)) WHERE id = $1")
         .bind(id).bind(seconds).execute(conn).await.map(|_| ())
+}
+
+/// Keep the content of a run's source read at its stage, as the source it was given.
+pub async fn set_source_content(
+    conn: &mut PgConnection,
+    id: &str,
+    content: &singularr_platform::placement::Content,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_content}', $2)
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(Json(content))
+    .execute(conn)
+    .await
+    .map(|_| ())
 }
 
 /// Keep the approved input's video and audio tracks, as its stage read them: what the hand-back's

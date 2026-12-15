@@ -15,10 +15,17 @@
 //! is kept in the rule's log. A send is an act of the outbox (`super::sends`): the claim of the
 //! file and the act commit together. The act's changes settle the claim. A confirmed send is also
 //! a `processing_sent` event in the rule's name.
+//!
+//! A rule may name one of Singularr's flows instead (`super::triggers`): an on rule queues a run
+//! of it, its claim and the run committing together. No rule sends or queues a title Protected
+//! from processing (`super::protections`), on or in shadow.
 
 use super::model::{IMPORTED, file_name};
+use super::protections::{self, PROTECTED};
+use super::runs::{self, Started};
 use super::sends::{self, RuleSend};
 use super::store;
+use super::triggers::{self, NOT_STARTED, Prepared, QUEUED_BEFORE, Ready, Starter};
 use crate::catalog::store::{self as catalog_store, RuleFileRow, TitleRef};
 use crate::core::journal::{Journal, JournalTx};
 use crate::core::outbound::Access;
@@ -29,6 +36,7 @@ use crate::engines::service::EngineSet;
 use crate::policy::held_context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use singularr_core::policy::{Condition, EvalContext, Policy};
 use singularr_core::release::ParsedRelease;
 use sqlx::PgPool;
@@ -331,6 +339,156 @@ pub fn decide(rule: &RuleRow, file: &RuleFile, facts: Facts<'_>) -> Decision {
     Decision::Send
 }
 
+/// What is known of a file and of the flow when a rule that names one of Singularr's flows
+/// decides.
+#[derive(Clone, Copy)]
+pub struct FlowFacts<'a> {
+    /// The title is Protected from processing.
+    pub protected: bool,
+    /// The flow's standing: ready, or why not.
+    pub ready: Result<&'a Ready, &'a str>,
+    /// The access of the flow's worker for `enqueue`.
+    pub access: Access,
+    pub sync: bool,
+    /// A rule queued or sent this file before.
+    pub queued_before: bool,
+    pub processed: bool,
+}
+
+/// The decision of a rule that names one of Singularr's flows, in order: a protected title is
+/// skipped and a flow that is not ready holds, on or in shadow; an off rule is a shadow; then as
+/// [`decide`], the access being the worker's `enqueue`.
+pub fn decide_flow(rule: &RuleRow, file: &RuleFile, facts: FlowFacts<'_>) -> Decision {
+    if facts.protected {
+        return Decision::Skipped(PROTECTED.to_string());
+    }
+    if let Err(why) = facts.ready {
+        return Decision::Held(why.to_string());
+    }
+    if !rule.enabled {
+        return Decision::Shadow;
+    }
+    if file.path.is_none() {
+        return Decision::Held("No file path".to_string());
+    }
+    if facts.processed {
+        return Decision::Skipped("Processing result".to_string());
+    }
+    if facts.queued_before {
+        return Decision::Skipped(QUEUED_BEFORE.to_string());
+    }
+    if facts.access != Access::Act {
+        return Decision::Held("Read-only".to_string());
+    }
+    if !facts.sync {
+        return Decision::Held("Integration sync is off".to_string());
+    }
+    Decision::Send
+}
+
+/// What a pass knows before its transaction: the protecting tags not read yet, and for the rules
+/// that name Singularr's flows, each flow's standing and the runs prepared for the files an on
+/// rule may queue ([`flow_plans`]).
+#[derive(Default)]
+pub struct FlowPlans {
+    unread: Vec<String>,
+    ready: HashMap<String, Result<Ready, String>>,
+    /// By the flow's key and the file's copy.
+    prepared: HashMap<(String, i64), Result<Prepared, String>>,
+}
+
+/// Read before a pass's transaction what its rules that name Singularr's flows need: each flow's
+/// standing, and the run of each file an on rule may queue, planned as Process plans it. A file
+/// that a rule queued or sent before, that processing made, or whose title is protected, is not
+/// read. A file is read once, whatever the rules that match it: one read, then a plan through
+/// each of their flows. Its whole content is read when its run is staged. Without a starter
+/// nothing is planned: such a rule holds, `Not started`.
+async fn flow_plans(
+    pool: &PgPool,
+    engines: &EngineSet,
+    sync: bool,
+    starter: Option<&dyn Starter>,
+    matched: &[(&RuleRow, &RuleFile)],
+) -> Result<FlowPlans, sqlx::Error> {
+    let mut plans = FlowPlans {
+        unread: protections::unread(pool, engines).await?,
+        ..FlowPlans::default()
+    };
+    let Some(starter) = starter else {
+        return Ok(plans);
+    };
+    let flow_rules: Vec<&(&RuleRow, &RuleFile)> = matched
+        .iter()
+        .filter(|(rule, _)| triggers::names_a_flow(rule))
+        .collect();
+    if flow_rules.is_empty() {
+        return Ok(plans);
+    }
+    for (rule, _) in &flow_rules {
+        if !plans.ready.contains_key(&rule.flow) {
+            plans
+                .ready
+                .insert(rule.flow.clone(), starter.ready(&rule.flow).await);
+        }
+    }
+    let paths: Vec<String> = flow_rules
+        .iter()
+        .filter_map(|(_, f)| f.path.clone())
+        .collect();
+    let claimed: HashSet<String> = store::sent_paths(pool, &paths).await?.into_iter().collect();
+    let mut titles: Vec<i64> = flow_rules.iter().map(|(_, f)| f.title.id).collect();
+    titles.sort_unstable();
+    titles.dedup();
+    let (protected, processed) = {
+        let mut conn = pool.acquire().await?;
+        let files: Vec<&RuleFile> = flow_rules.iter().map(|(_, f)| *f).collect();
+        (
+            protections::protected_titles(&mut conn, &titles, &plans.unread).await?,
+            processed_names(&mut conn, &files).await?,
+        )
+    };
+    // Each file once, with the flows its on rules may queue it through, in the rules' order.
+    let mut files: Vec<(&RuleFile, Vec<&Ready>)> = Vec::new();
+    for &(rule, file) in flow_rules {
+        let Some(Ok(ready)) = plans.ready.get(&rule.flow) else {
+            continue;
+        };
+        let Some(path) = file.path.as_deref() else {
+            continue;
+        };
+        if !rule.enabled
+            || !sync
+            || protected.contains(&file.title.id)
+            || claimed.contains(path)
+            || processed.contains(&(file.title.id, file_name(path).to_string()))
+            || engines
+                .access
+                .of(&ready.worker)
+                .of(super::controller_acts::ENQUEUE)
+                != Access::Act
+        {
+            continue;
+        }
+        match files.iter_mut().find(|(f, _)| f.copy == file.copy) {
+            Some((_, flows)) if flows.iter().any(|f| f.key == ready.key) => {}
+            Some((_, flows)) => flows.push(ready),
+            None => files.push((file, vec![ready])),
+        }
+    }
+    for (file, flows) in files {
+        let prepared = starter.prepare(file, &flows).await;
+        for (flow, p) in flows.iter().zip(prepared) {
+            plans.prepared.insert((flow.key.clone(), file.copy), p);
+        }
+    }
+    Ok(plans)
+}
+
+/// An on rule's run whose source changed or could not be read while it was planned.
+pub const SOURCE_CHANGED: &str = "Source changed or unreadable";
+/// An on rule's run of a file another run holds.
+pub const OPEN_RUN: &str = "The file has an open run";
+
 /// What the files of these titles that processing made are named: the results of their
 /// imported runs, by title.
 async fn processed_names(
@@ -348,15 +506,17 @@ async fn processed_names(
 }
 
 /// The rules and the files they matched, as entries to write: each decided. The sends of the
-/// files an on rule may send are enqueued now. `sent` holds the paths claimed or sent so far, by
-/// this call and before it.
+/// files an on rule may send are enqueued now, and the runs an on rule may queue are stored. `sent`
+/// holds the paths claimed, sent or queued so far, by this call and before it.
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     tx: &mut JournalTx,
+    pool: &PgPool,
     engines: &EngineSet,
     sync: bool,
     outbox: &Outbox,
     actor: Option<&str>,
+    flows: &FlowPlans,
     matched: Vec<(&RuleRow, &RuleFile, String, Option<i64>)>,
     sent: &mut HashSet<String>,
 ) -> Result<Vec<NewLog>, String> {
@@ -364,19 +524,26 @@ async fn apply(
     let processed = processed_names(tx.conn(), &files)
         .await
         .map_err(|e| e.to_string())?;
+    let mut titles: Vec<i64> = files.iter().map(|f| f.title.id).collect();
+    titles.sort_unstable();
+    titles.dedup();
+    let protected = protections::protected_titles(tx.conn(), &titles, &flows.unread)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(matched.len());
     for (rule, file, evidence, event) in matched {
         let processor = engines.processor(&rule.service);
         let path = file.path.clone().unwrap_or_default();
+        let was_processed = file
+            .path
+            .as_deref()
+            .is_some_and(|p| processed.contains(&(file.title.id, file_name(p).to_string())));
         let facts = Facts {
             processor,
             access: engines.access.of(&rule.service).of("send"),
             sync,
             sent_before: sent.contains(&path),
-            processed: file
-                .path
-                .as_deref()
-                .is_some_and(|p| processed.contains(&(file.title.id, file_name(p).to_string()))),
+            processed: was_processed,
         };
         let mut entry = NewLog {
             claimed: false,
@@ -393,7 +560,54 @@ async fn apply(
             evidence: Some(evidence),
             run_id: None,
         };
-        match decide(rule, file, facts) {
+        if triggers::names_a_flow(rule) {
+            let ready = flows.ready.get(&rule.flow);
+            let decision = decide_flow(
+                rule,
+                file,
+                FlowFacts {
+                    protected: protected.contains(&file.title.id),
+                    ready: match ready {
+                        Some(Ok(r)) => Ok(r),
+                        Some(Err(why)) => Err(why.as_str()),
+                        None => Err(NOT_STARTED),
+                    },
+                    access: match ready {
+                        Some(Ok(r)) => engines
+                            .access
+                            .of(&r.worker)
+                            .of(super::controller_acts::ENQUEUE),
+                        _ => Access::Read,
+                    },
+                    sync,
+                    queued_before: sent.contains(&path),
+                    processed: was_processed,
+                },
+            );
+            queue_run(
+                tx,
+                pool,
+                flows,
+                actor,
+                rule,
+                file,
+                decision,
+                ready.and_then(|r| r.as_ref().ok()),
+                &mut entry,
+                sent,
+            )
+            .await?;
+            out.push(entry);
+            continue;
+        }
+        // Singularr's mark keeps a title from a bridge's flows too, after the bridge's own tag.
+        let decision = match decide(rule, file, facts) {
+            Decision::Shadow | Decision::Send if protected.contains(&file.title.id) => {
+                Decision::Skipped(PROTECTED.to_string())
+            }
+            decision => decision,
+        };
+        match decision {
             Decision::Shadow => {}
             Decision::Held(why) => {
                 entry.outcome = "held";
@@ -465,6 +679,96 @@ async fn apply(
     Ok(out)
 }
 
+/// A rule that names one of Singularr's flows, with its decision for a file: its entry, and for
+/// an on rule that may queue it, the run stored queued in the pass's transaction with the claim
+/// of the file. The run is the one planned before the transaction ([`flow_plans`]). A file whose
+/// sampled print could not be taken when it was planned is held, `Source changed or unreadable`,
+/// and claims nothing.
+#[allow(clippy::too_many_arguments)]
+async fn queue_run(
+    tx: &mut JournalTx,
+    pool: &PgPool,
+    flows: &FlowPlans,
+    actor: Option<&str>,
+    rule: &RuleRow,
+    file: &RuleFile,
+    decision: Decision,
+    ready: Option<&Ready>,
+    entry: &mut NewLog,
+    sent: &mut HashSet<String>,
+) -> Result<(), String> {
+    let db = |e: sqlx::Error| e.to_string();
+    let held = |entry: &mut NewLog, outcome: &'static str, why: String| {
+        entry.outcome = outcome;
+        entry.detail = Some(why);
+    };
+    match decision {
+        Decision::Shadow => entry.detail = ready.map(Ready::would_queue),
+        Decision::Held(why) => held(entry, "held", why),
+        Decision::Skipped(why) => held(entry, "skipped", why),
+        Decision::Send => {
+            let prepared = flows.prepared.get(&(rule.flow.clone(), file.copy));
+            let p = match prepared {
+                Some(Ok(p)) => p,
+                Some(Err(why)) => {
+                    held(entry, "held", why.clone());
+                    return Ok(());
+                }
+                None => {
+                    held(entry, "held", NOT_STARTED.to_string());
+                    return Ok(());
+                }
+            };
+            // A source whose sampled print could not be taken is held, as Process refuses it: its
+            // run would fail at stage, every retry the same, and its claim keep every rule from it.
+            if p.unsampled() {
+                held(entry, "held", SOURCE_CHANGED.to_string());
+                return Ok(());
+            }
+            // A run on request is the person's or the key's that asked; an import's is the key's
+            // that last saved the rule, else the rule's. A key's grants cover the run's acts
+            // before the file is claimed: a run that could not be handed back takes no claim.
+            let actor = triggers::acting(rule, actor);
+            if let Some(why) = triggers::key_held(pool, &actor, p).await.map_err(db)? {
+                held(entry, "held", why);
+                return Ok(());
+            }
+            entry.detail = ready.map(Ready::would_queue);
+            let Some(claim) = store::claim_run(tx.conn(), entry).await.map_err(db)? else {
+                held(entry, "skipped", QUEUED_BEFORE.to_string());
+                return Ok(());
+            };
+            let chosen = Value::Object(Default::default());
+            // The source's whole content is read when the run is staged.
+            let started = runs::queue_in(tx, pool, &p.ask(&chosen, &actor), None)
+                .await
+                .map_err(db)?;
+            match started {
+                Started::Queued(run) => {
+                    store::name_run(tx.conn(), claim, &run.id)
+                        .await
+                        .map_err(db)?;
+                    entry.claimed = true;
+                    entry.outcome = "queued";
+                    entry.run_id = Some(run.id.clone());
+                    sent.insert(entry.path.clone());
+                }
+                other => {
+                    store::release_run_claim(tx.conn(), claim)
+                        .await
+                        .map_err(db)?;
+                    // `queue_in` reads no source: what is left is a graph changed since the plan.
+                    match other {
+                        Started::Held { .. } => held(entry, "skipped", OPEN_RUN.to_string()),
+                        _ => held(entry, "held", triggers::NEEDS_APPLY.to_string()),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What one import pass read and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportPassed {
@@ -478,7 +782,8 @@ pub struct ImportPassed {
 
 /// One pass over the imports since the last: every import rule, on or off, against every file
 /// imported, each match decided and logged. A first pass only marks where the journal stands:
-/// the rules start with the imports that come after them. The sends go to `outbox`.
+/// the rules start with the imports that come after them. The sends go to `outbox`. Without a
+/// starter ([`import_pass_with`]) a rule on one of Singularr's flows queues nothing.
 pub async fn import_pass(
     pool: &PgPool,
     journal: &Journal,
@@ -486,6 +791,19 @@ pub async fn import_pass(
     policy: &Policy,
     sync: bool,
     outbox: &Outbox,
+) -> Result<ImportPassed, String> {
+    import_pass_with(pool, journal, engines, policy, sync, outbox, None).await
+}
+
+/// [`import_pass`], with what starts the runs of the rules that name Singularr's flows.
+pub async fn import_pass_with(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: &EngineSet,
+    policy: &Policy,
+    sync: bool,
+    outbox: &Outbox,
+    starter: Option<&dyn Starter>,
 ) -> Result<ImportPassed, String> {
     let db = |e: sqlx::Error| e.to_string();
     let Some(after) = store::rules_cursor(pool).await.map_err(db)? else {
@@ -515,6 +833,30 @@ pub async fn import_pass(
         .into_iter()
         .map(|row| (row.id, RuleFile::of(row)))
         .collect();
+    // The runs the rules on Singularr's flows would queue are planned before the transaction: a
+    // plan probes the file and reads its manager.
+    let flows = {
+        let rules = match starter {
+            Some(_) if !imports.is_empty() => {
+                let mut conn = pool.acquire().await.map_err(db)?;
+                store::import_rules(&mut conn).await.map_err(db)?
+            }
+            _ => Vec::new(),
+        };
+        let mut matched = Vec::new();
+        for (_, copy) in &imports {
+            if let Some(file) = files.get(copy) {
+                for rule in rules.iter().filter(|r| triggers::names_a_flow(r)) {
+                    if matches(&rule.conditions, file, policy).is_some() {
+                        matched.push((rule, file));
+                    }
+                }
+            }
+        }
+        flow_plans(pool, engines, sync, starter, &matched)
+            .await
+            .map_err(db)?
+    };
     let mut tx = journal.begin(pool).await.map_err(db)?;
     if !store::advance_rules_cursor(tx.conn(), Some(after), last)
         .await
@@ -556,7 +898,10 @@ pub async fn import_pass(
             .is_none_or(|p| !own.contains(&(p.clone(), rule.id, *event)))
     });
     let mut sent: HashSet<String> = claims.iter().map(|(path, ..)| path.clone()).collect();
-    let entries = apply(&mut tx, engines, sync, outbox, None, matched, &mut sent).await?;
+    let entries = apply(
+        &mut tx, pool, engines, sync, outbox, None, &flows, matched, &mut sent,
+    )
+    .await?;
     passed.logged = entries.len();
     passed.sent = entries.iter().filter(|e| e.claimed).count();
     store::insert_log(tx.conn(), &entries).await.map_err(db)?;
@@ -687,7 +1032,8 @@ pub enum RequestRunError {
 
 /// Run a rule now for the files it matches: the ones not sent before, at most [`REQUEST_MAX`],
 /// each decided and logged like an import. The caller checks that the rule is on. The sends go to
-/// `outbox`.
+/// `outbox`. Without a starter ([`request_run_with`]) a rule on one of Singularr's flows queues
+/// nothing.
 #[allow(clippy::too_many_arguments)]
 pub async fn request_run(
     pool: &PgPool,
@@ -698,6 +1044,25 @@ pub async fn request_run(
     sync: bool,
     outbox: &Outbox,
     actor: &str,
+) -> Result<RequestRun, RequestRunError> {
+    request_run_with(
+        pool, journal, engines, policy, rule, sync, outbox, actor, None,
+    )
+    .await
+}
+
+/// [`request_run`], with what starts the runs of a rule that names one of Singularr's flows.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_run_with(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: &EngineSet,
+    policy: &Policy,
+    rule: &RuleRow,
+    sync: bool,
+    outbox: &Outbox,
+    actor: &str,
+    starter: Option<&dyn Starter>,
 ) -> Result<RequestRun, RequestRunError> {
     let marker = format!("manual-rule-{}", rule.id);
     let previous = crate::core::markers::get(pool, "processing", &marker).await?;
@@ -721,6 +1086,9 @@ pub async fn request_run(
         remaining: batch.remaining,
     });
 
+    let candidates: Vec<(&RuleRow, &RuleFile)> =
+        batch.files.iter().map(|(f, _)| (rule, f)).collect();
+    let flows = flow_plans(pool, engines, sync, starter, &candidates).await?;
     // The scan holds no write lock. Recheck the rule and claim the generation before queuing
     // anything. Its acts, cursor, file log and receipt either all commit or all roll back.
     let mut tx = journal.begin(pool).await?;
@@ -736,10 +1104,12 @@ pub async fn request_run(
         .collect();
     let entries = apply(
         &mut tx,
+        pool,
         engines,
         sync,
         outbox,
         Some(actor),
+        &flows,
         taken,
         &mut HashSet::new(),
     )

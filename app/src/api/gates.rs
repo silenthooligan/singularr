@@ -326,6 +326,19 @@ pub const GATES: &[Gate] = &[
         PROCESSING,
         Does::Act(&["send"]),
     ),
+    // Protected from processing: Singularr's own mark on a title.
+    gate_of(
+        "put",
+        "/processing/protections/{title}",
+        PROCESSING,
+        Does::Change("protections"),
+    ),
+    gate_of(
+        "delete",
+        "/processing/protections/{title}",
+        PROCESSING,
+        Does::Change("protections"),
+    ),
     // Library: the folder scans, the home movies, a job or an integration's read now.
     gate_of("get", "/storage/preflight", LIBRARY, Does::Read),
     gate_of("get", "/library/posters/{kind}/{tmdb}", LIBRARY, Does::Read),
@@ -553,6 +566,11 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),
     (Area::Processing, "queue", "Change the queue"),
+    (
+        Area::Processing,
+        "protections",
+        "Protect titles from processing and clear their protection",
+    ),
     (
         Area::Library,
         "configuration",

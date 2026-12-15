@@ -768,10 +768,22 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_as(app, OWNER, method, path, body).await
+}
+
+/// A call with this header for who calls: the owner's ([`OWNER`]) or a key's
+/// (`("authorization", "Bearer ...")`).
+async fn call_as(
+    app: &axum::Router,
+    who: (&str, &str),
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut req = Request::builder()
         .method(method)
         .uri(path)
-        .header(OWNER.0, OWNER.1);
+        .header(who.0, who.1);
     let body = match body {
         Some(b) => {
             req = req.header("content-type", "application/json");
@@ -1749,6 +1761,834 @@ async fn the_worker_s_options_are_the_flows_in_force_with_their_verdicts() {
 
     acts.stop().await;
     t.drop_db().await;
+}
+
+/// A processing rule on one of Singularr's flows (#254 S11): a flow not applied holds and a flow
+/// that is not in force holds, each saying why; in shadow the rule logs the run it would queue and
+/// queues none; switched on it queues one run of the class `rule` of the applied version, and the
+/// same file imported again queues no second run. A title Protected from processing is refused by
+/// the on rule, by a rule in shadow and by Process, each naming the protection. A flow that became
+/// a draft holds.
+#[tokio::test]
+async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
+    use singularr::processing::protections;
+    use singularr::processing::rules::{self, RuleBody, RuleConditions};
+    use singularr::processing::triggers::Starter;
+    let Some(t) = TestDb::new("flow_rules").await else {
+        return;
+    };
+    let place = Place::new("flow-rules");
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return;
+    }
+    write_flows(&place);
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let starter = singularr::api::processing_runs::RuleStarter(st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            &t.pool,
+            &journal,
+            &st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter as &dyn Starter),
+        )
+    };
+    // The first pass marks where the journal stands.
+    assert_eq!(pass().await.unwrap(), rules::ImportPassed::default());
+    let rule = |name: &str, enabled: bool, flow: &str| RuleBody {
+        name: name.to_string(),
+        enabled,
+        when: rules::ON_IMPORT.to_string(),
+        conditions: RuleConditions {
+            file: serde_json::from_value(json!({"video_codec": ["H264"]})).unwrap(),
+            ..RuleConditions::default()
+        },
+        service: "singularr".to_string(),
+        flow: flow.to_string(),
+    };
+    let add = |body: RuleBody| {
+        let pool = t.pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            store::insert_rule(&mut conn, &body, ACTOR).await.unwrap()
+        }
+    };
+    let watch = add(rule("Convert H.264", false, "convert-hevc")).await;
+    let gone = add(rule("Gone", true, "no-such-flow")).await;
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM copies")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let import = || {
+        let pool = t.pool.clone();
+        let journal = journal.clone();
+        async move {
+            let mut tx = journal.begin(&pool).await.unwrap();
+            tx.append_one(singularr::core::journal::event(
+                "copy_added",
+                "copy",
+                copy,
+                "sync:radarr",
+                json!({}),
+            ))
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let newest = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            let log = store::rule_log(&pool, id, 50).await.unwrap();
+            let e = log.first().expect("an entry").clone();
+            (e.outcome, e.detail, e.run_id)
+        }
+    };
+    let rule_runs = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM processing_runs WHERE class = 'rule'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Before Apply the flow holds, and a flow not in force holds: each says why, nothing runs.
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(watch.id).await,
+        ("held".to_string(), Some("Needs Apply".to_string()), None)
+    );
+    assert_eq!(
+        newest(gone.id).await,
+        ("held".to_string(), Some("Flow missing".to_string()), None)
+    );
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+
+    // In shadow: the run it would queue, and none queued.
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(watch.id).await,
+        (
+            "shadow".to_string(),
+            Some("Convert to HEVC, version 1".to_string()),
+            None
+        )
+    );
+    assert_eq!(rule_runs().await, 0);
+
+    // On: one run of the class `rule` of the applied version, named on the entry.
+    let mut on = rule("Convert H.264", true, "convert-hevc");
+    on.enabled = true;
+    let mut conn = t.pool.acquire().await.unwrap();
+    store::update_rule(&mut conn, watch.id, &on, ACTOR)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    import().await;
+    let passed = pass().await.unwrap();
+    assert_eq!((passed.imports, passed.sent), (1, 1), "{passed:?}");
+    let (outcome, detail, run) = newest(watch.id).await;
+    assert_eq!(
+        (outcome.as_str(), detail.as_deref()),
+        ("queued", Some("Convert to HEVC, version 1"))
+    );
+    let run = store::one(&t.pool, &run.expect("the run queued"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            run.class.as_deref(),
+            run.state.as_str(),
+            run.flow_key.as_deref(),
+            run.flow_version,
+            run.integration.as_str()
+        ),
+        (
+            Some("rule"),
+            "queued",
+            Some("convert-hevc"),
+            Some(1),
+            "tdarr"
+        )
+    );
+    assert_eq!(
+        run.requested_by.as_deref(),
+        Some(format!("rule:{}", watch.id).as_str())
+    );
+    assert_eq!(rule_runs().await, 1);
+
+    // The same file again: no second run.
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(watch.id).await,
+        (
+            "skipped".to_string(),
+            Some("Queued before".to_string()),
+            None
+        )
+    );
+    assert_eq!(rule_runs().await, 1);
+
+    // Protected from processing: the on rule, a rule in shadow and Process refuse the title.
+    let (status, set) = call(
+        &app,
+        "PUT",
+        "/api/v1/processing/protections/movie-603",
+        Some(json!({"reason": "Keep the remux"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(
+        (&set["title"], &set["reason"]),
+        (&json!("movie-603"), &json!("Keep the remux"))
+    );
+    let shadow = add(rule("Watch H.264", false, "convert-hevc")).await;
+    import().await;
+    pass().await.unwrap();
+    for id in [watch.id, shadow.id] {
+        assert_eq!(
+            newest(id).await,
+            (
+                "skipped".to_string(),
+                Some(protections::PROTECTED.to_string()),
+                None
+            )
+        );
+    }
+    assert_eq!(rule_runs().await, 1);
+    let ask =
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr"});
+    let (status, refused) = call(&app, "POST", "/api/v1/processing/runs", Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(
+        refused["plan"]["why"],
+        json!("Protected from processing"),
+        "{refused}"
+    );
+    let (status, plan) = call(&app, "POST", "/api/v1/processing/plans", Some(ask)).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(
+        (&plan["canRun"], &plan["why"]),
+        (&json!(false), &json!("Protected from processing"))
+    );
+    let title: i64 = sqlx::query_scalar("SELECT id FROM titles")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let held = protections::in_force(&t.pool, title, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (held.set_by.as_str(), held.reason.as_deref()),
+        (ACTOR, Some("Keep the remux"))
+    );
+
+    // Cleared, and the flow a draft (the controller without its launcher): the rules hold, with
+    // the draft's words.
+    let (status, _) = call(
+        &app,
+        "DELETE",
+        "/api/v1/processing/protections/movie-603",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    std::fs::write(
+        place.top.join("flows/_controller.toml"),
+        format!(
+            "library_template = \"_library.json\"\n\n[[root]]\nid = \"plex\"\npath = \"{}\"\ncache = \"{}\"\n",
+            place.queue(),
+            place.at("media/transcode")
+        ),
+    )
+    .unwrap();
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(shadow.id).await,
+        (
+            "held".to_string(),
+            Some("Needs the step runner".to_string()),
+            None
+        )
+    );
+    assert_eq!(rule_runs().await, 1);
+
+    acts.stop().await;
+    t.drop_db().await;
+}
+
+/// The movie, its flow recorded and applied, Tdarr's `enqueue` on: what a rule on one of
+/// Singularr's flows needs to queue a run.
+struct Ruled {
+    t: TestDb,
+    place: Place,
+    fake: Arc<FakeTdarr>,
+    st: AppState,
+    app: axum::Router,
+    acts: runtime::Running,
+}
+
+async fn ruled(name: &str) -> Option<Ruled> {
+    let t = TestDb::new(name).await?;
+    let place = Place::new(name);
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return None;
+    }
+    write_flows(&place);
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    Some(Ruled {
+        t,
+        place,
+        fake,
+        st,
+        app,
+        acts,
+    })
+}
+
+impl Ruled {
+    /// A second record of the movie under the same file name, in another library and folder:
+    /// Radarr's movie 124 and its file 457. Its whole path.
+    async fn second_copy(&self) -> String {
+        let folder = self.place.at("media/movies/Film (2001) Other");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = format!("{folder}/{NAME}");
+        std::fs::copy(self.place.source(), &path).unwrap();
+        let pool = &self.t.pool;
+        sqlx::query("INSERT INTO libraries (id, name) VALUES ('radarr-other', 'Other movies')")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, path)
+             SELECT 'radarr', 124, id, 'radarr-other', $1 FROM titles",
+        )
+        .bind(&folder)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                                 relative_path, release_name, name_source, parsed, held, size_bytes)
+             SELECT title_id, 'radarr-other', 'radarr', 124, 457, relative_path, release_name,
+                    name_source, parsed, held, size_bytes
+             FROM copies WHERE engine_file_id = 456",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut record = source_record(&path, size);
+        record["id"] = json!(457);
+        self.fake
+            .arr
+            .files
+            .lock()
+            .unwrap()
+            .insert(124, vec![record]);
+        path
+    }
+
+    /// The catalog's copy at this path.
+    async fn copy_at(&self, path: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT c.id FROM copies c
+             JOIN title_engines te ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
+             WHERE te.path || '/' || c.relative_path = $1",
+        )
+        .bind(path)
+        .fetch_one(&self.t.pool)
+        .await
+        .unwrap()
+    }
+
+    /// A rule on Singularr's `convert-hevc` for H.264 files in these libraries, through the API.
+    async fn rule(&self, who: (&str, &str), name: &str, when: &str, libraries: &[&str]) -> i64 {
+        let (status, made) = call_as(
+            &self.app,
+            who,
+            "POST",
+            "/api/v1/processing/rules",
+            Some(rule_body(name, true, when, libraries)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        made["id"].as_i64().unwrap()
+    }
+
+    /// A rule's newest entry: its path, outcome, detail and run.
+    async fn newest(&self, rule: i64) -> (String, String, Option<String>, Option<String>) {
+        let log = store::rule_log(&self.t.pool, rule, 50).await.unwrap();
+        let e = log.first().expect("an entry").clone();
+        (e.path, e.outcome, e.detail, e.run_id)
+    }
+
+    /// The runs rules queued.
+    async fn rule_runs(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE class = 'rule'")
+            .fetch_one(&self.t.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The paths a rule claimed: sending, sent or queued.
+    async fn claims(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT path FROM processing_rule_log
+             WHERE outcome IN ('sending', 'sent', 'queued') ORDER BY id",
+        )
+        .fetch_all(&self.t.pool)
+        .await
+        .unwrap()
+    }
+
+    /// An import of this copy, as the catalog's sync writes it.
+    async fn import(&self, copy: i64) {
+        let mut tx = self.st.journal.begin(&self.t.pool).await.unwrap();
+        tx.append_one(singularr::core::journal::event(
+            "copy_added",
+            "copy",
+            copy,
+            "sync:radarr",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn done(self) {
+        self.acts.stop().await;
+        self.t.drop_db().await;
+    }
+}
+
+fn rule_body(name: &str, enabled: bool, when: &str, libraries: &[&str]) -> Value {
+    json!({"name": name, "enabled": enabled, "when": when,
+           "conditions": {"file": {"video_codec": ["H264"]}, "libraries": libraries},
+           "service": "singularr", "flow": "convert-hevc"})
+}
+
+/// A key with these grants, as the header that presents it.
+async fn key_with(st: &AppState, name: &str, grants: Vec<singularr::core::model::Grant>) -> String {
+    let owner = singularr::core::auth::Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let made = singularr::core::auth::create_key(
+        &st.pool,
+        &st.journal,
+        &owner,
+        &singularr::core::model::NewApiKey {
+            name: name.into(),
+            grants,
+        },
+        &singularr::api::gates::grantable(st),
+    )
+    .await
+    .unwrap();
+    format!("Bearer {}", made.secret)
+}
+
+/// Two records of one movie under one file name, in two libraries and folders, and a rule whose
+/// conditions match only the second (by its library): the run a request queues is of the file the
+/// rule matched, and its claim and its entry name that file. The run is queued without its source
+/// read whole; the stage reads it, keeps its content with the run and stages exactly those bytes.
+#[tokio::test]
+async fn a_rule_s_run_is_of_the_copy_it_matched_and_its_source_is_read_when_staged() {
+    use singularr::processing::rules::ON_REQUEST;
+    let Some(r) = ruled("rule_copy").await else {
+        return;
+    };
+    let other = r.second_copy().await;
+    assert!(r.copy_at(&r.place.source()).await < r.copy_at(&other).await);
+    let rule = r
+        .rule(OWNER, "Convert other", ON_REQUEST, &["radarr-other"])
+        .await;
+    let (status, ran) = call(
+        &r.app,
+        "POST",
+        &format!("/api/v1/processing/rules/{rule}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(
+        (&ran["matched"], &ran["sent"]),
+        (&json!(1), &json!(1)),
+        "{ran}"
+    );
+    let (path, outcome, _, run) = r.newest(rule).await;
+    assert_eq!(
+        (path.as_str(), outcome.as_str()),
+        (other.as_str(), "queued")
+    );
+    assert_eq!(r.claims().await, vec![other.clone()]);
+    let id = run.expect("the run queued");
+    let run = store::one(&r.t.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.source_path.as_deref(), Some(other.as_str()));
+    // Queued without the source read whole: the content is the stage's to read.
+    let content = || {
+        let pool = r.t.pool.clone();
+        let id = id.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Value>>(
+                "SELECT plan #> '{frame,source_content}' FROM processing_runs WHERE id = $1",
+            )
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .unwrap_or(Value::Null)
+        }
+    };
+    assert_eq!(content().await, Value::Null);
+
+    let deps = RunsDeps {
+        pool: r.st.pool.clone(),
+        journal: r.st.journal.clone(),
+        engines: r.st.engines.clone(),
+        settings: r.st.settings.clone(),
+        flows: Some(r.place.at("flows")),
+        sync: true,
+    };
+    let tdarr = r.st.engines.processor("tdarr").unwrap().clone();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(done.staged, 1);
+    let file = std::fs::File::open(&other).unwrap();
+    let read = singularr_platform::placement::Content::read(&file).unwrap();
+    assert_eq!(content().await, serde_json::to_value(&read).unwrap());
+    let run = store::one(&r.t.pool, &id).await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(run.queue_path.unwrap()).unwrap(),
+        std::fs::read(&other).unwrap()
+    );
+    r.done().await;
+}
+
+/// A file whose sampled print cannot be taken when its rule plans it (the catalog's size is not
+/// the file's) is held as Process refuses it, `Source changed or unreadable`: no claim and no run,
+/// so the rule queues it once the catalog has its size right.
+#[tokio::test]
+async fn a_rule_holds_a_file_whose_print_cannot_be_taken_and_claims_nothing() {
+    use singularr::processing::rules::{ON_REQUEST, SOURCE_CHANGED};
+    let Some(r) = ruled("rule_unsampled").await else {
+        return;
+    };
+    let source = r.place.source();
+    let copy = r.copy_at(&source).await;
+    let size_by = |by: i64| {
+        let pool = r.t.pool.clone();
+        async move {
+            sqlx::query("UPDATE copies SET size_bytes = size_bytes + $2 WHERE id = $1")
+                .bind(copy)
+                .bind(by)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let rule = r.rule(OWNER, "Convert H.264", ON_REQUEST, &[]).await;
+    let run_path = format!("/api/v1/processing/rules/{rule}/run");
+
+    size_by(1).await;
+    let (status, ran) = call(&r.app, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    let (path, outcome, detail, run) = r.newest(rule).await;
+    assert_eq!(
+        (path.as_str(), outcome.as_str(), detail.as_deref(), run),
+        (source.as_str(), "held", Some(SOURCE_CHANGED), None)
+    );
+    assert_eq!(
+        (&ran["matched"], &ran["sent"]),
+        (&json!(1), &json!(0)),
+        "{ran}"
+    );
+    assert!(r.claims().await.is_empty());
+    assert_eq!(r.rule_runs().await, 0);
+
+    // The size right again: nothing kept the file from the rule.
+    size_by(-1).await;
+    let (status, ran) = call(&r.app, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(ran["sent"], json!(1), "{ran}");
+    let (_, outcome, _, run) = r.newest(rule).await;
+    assert_eq!(outcome, "queued");
+    assert!(run.is_some());
+    assert_eq!(r.claims().await, vec![source]);
+    assert_eq!(r.rule_runs().await, 1);
+    r.done().await;
+}
+
+/// A rule on one of Singularr's flows asks a key for what Process asks: a key that may change
+/// rules but not start runs saves one in shadow and is refused switching it on and running it; a
+/// key that may start runs and enqueue them, but not hand them back to the manager, has each file
+/// held with the reason and claims none. The owner's run of the same rule queues the file.
+#[tokio::test]
+async fn a_rule_on_a_singularr_flow_asks_a_key_for_runs_and_the_hand_back_s_grants() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::rules::ON_REQUEST;
+    let Some(r) = ruled("rule_keys").await else {
+        return;
+    };
+    let rules_only = key_with(
+        &r.st,
+        "Rules",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["rules"])])],
+    )
+    .await;
+    let runner = key_with(
+        &r.st,
+        "Runs",
+        vec![Grant::only(
+            Area::Processing,
+            &[(SINGULARR, &["rules", "runs"]), ("tdarr", &["enqueue"])],
+        )],
+    )
+    .await;
+    let rules_key = ("authorization", rules_only.as_str());
+    let runs_key = ("authorization", runner.as_str());
+    let on = rule_body("Convert H.264", true, ON_REQUEST, &[]);
+    let off = rule_body("Convert H.264", false, ON_REQUEST, &[]);
+
+    // Rules but not runs: in shadow, yes; on, no.
+    let (status, refused) = call_as(
+        &r.app,
+        rules_key,
+        "POST",
+        "/api/v1/processing/rules",
+        Some(on.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, made) = call_as(
+        &r.app,
+        rules_key,
+        "POST",
+        "/api/v1/processing/rules",
+        Some(off),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_i64().unwrap();
+    let path = format!("/api/v1/processing/rules/{id}");
+    let (status, refused) = call_as(&r.app, rules_key, "PUT", &path, Some(on.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, saved) = call(&r.app, "PUT", &path, Some(on.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let run_path = format!("{path}/run");
+    let (status, refused) = call_as(&r.app, rules_key, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(r.claims().await.is_empty());
+
+    // Runs and enqueue, but not the manager's import: held, with why, and no claim.
+    let (status, saved) = call_as(&r.app, runs_key, "PUT", &path, Some(on)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, ran) = call_as(&r.app, runs_key, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(
+        (&ran["matched"], &ran["sent"]),
+        (&json!(1), &json!(0)),
+        "{ran}"
+    );
+    let (_, outcome, detail, run) = r.newest(id).await;
+    assert_eq!(
+        (outcome.as_str(), detail.as_deref(), run),
+        (
+            "held",
+            Some("Not in the key's grants (radarr: import-file)"),
+            None
+        )
+    );
+    assert!(r.claims().await.is_empty());
+    assert_eq!(r.rule_runs().await, 0);
+
+    // The owner's run of the same rule queues it.
+    let (status, ran) = call(&r.app, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(ran["sent"], json!(1), "{ran}");
+    let (_, outcome, _, run) = r.newest(id).await;
+    assert_eq!(outcome, "queued");
+    let run = store::one(&r.t.pool, &run.unwrap()).await.unwrap().unwrap();
+    assert_eq!(run.requested_by.as_deref(), Some(ACTOR));
+    assert_eq!(r.claims().await, vec![r.place.source()]);
+    r.done().await;
+}
+
+/// A starter that keeps the files it was asked to read and how many flows each was planned
+/// through.
+struct Counting {
+    inner: singularr::api::processing_runs::RuleStarter,
+    reads: Mutex<Vec<(String, usize)>>,
+}
+
+#[async_trait::async_trait]
+impl singularr::processing::triggers::Starter for Counting {
+    async fn ready(&self, key: &str) -> Result<singularr::processing::triggers::Ready, String> {
+        singularr::processing::triggers::Starter::ready(&self.inner, key).await
+    }
+
+    async fn prepare(
+        &self,
+        file: &singularr::processing::rules::RuleFile,
+        flows: &[&singularr::processing::triggers::Ready],
+    ) -> Vec<Result<singularr::processing::triggers::Prepared, String>> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((file.path.clone().unwrap_or_default(), flows.len()));
+        singularr::processing::triggers::Starter::prepare(&self.inner, file, flows).await
+    }
+}
+
+/// An import pass reads a file once however many on rules match it, and never reads a file
+/// processing made: its rules skip it as before.
+#[tokio::test]
+async fn a_pass_reads_a_file_once_for_two_rules_and_none_that_processing_made() {
+    use singularr::processing::rules;
+    use singularr::processing::triggers::Starter;
+    let Some(r) = ruled("rule_reads").await else {
+        return;
+    };
+    let counting = Counting {
+        inner: singularr::api::processing_runs::RuleStarter(r.st.clone()),
+        reads: Mutex::new(Vec::new()),
+    };
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            &r.t.pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&counting as &dyn Starter),
+        )
+    };
+    // The first pass marks where the journal stands.
+    pass().await.unwrap();
+    let first = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let second = r.rule(OWNER, "Also H.264", rules::ON_IMPORT, &[]).await;
+    let source = r.place.source();
+    r.import(r.copy_at(&source).await).await;
+    let passed = pass().await.unwrap();
+    assert_eq!(passed.sent, 1, "{passed:?}");
+    assert_eq!(*counting.reads.lock().unwrap(), vec![(source.clone(), 1)]);
+    let mut outcomes = [r.newest(first).await, r.newest(second).await];
+    outcomes.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|(_, o, d, _)| (o.as_str(), d.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("queued", Some("Convert to HEVC, version 1")),
+            ("skipped", Some("Queued before"))
+        ]
+    );
+    assert_eq!(r.rule_runs().await, 1);
+
+    // Processing made a file of this name for the title: the same name elsewhere is its result.
+    let run: String = sqlx::query_scalar("SELECT id FROM processing_runs WHERE class = 'rule'")
+        .fetch_one(&r.t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE processing_runs SET state = 'imported', result_path = $2 WHERE id = $1")
+        .bind(&run)
+        .bind(&source)
+        .execute(&r.t.pool)
+        .await
+        .unwrap();
+    let other = r.second_copy().await;
+    r.import(r.copy_at(&other).await).await;
+    pass().await.unwrap();
+    assert_eq!(
+        *counting.reads.lock().unwrap(),
+        vec![(source, 1)],
+        "no read"
+    );
+    for rule in [first, second] {
+        let (path, outcome, detail, _) = r.newest(rule).await;
+        assert_eq!(
+            (path.as_str(), outcome.as_str(), detail.as_deref()),
+            (other.as_str(), "skipped", Some("Processing result"))
+        );
+    }
+    assert_eq!(r.rule_runs().await, 1);
+    r.done().await;
 }
 
 #[tokio::test]

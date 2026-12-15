@@ -751,7 +751,9 @@ async fn owner_generation(
     };
 
     // The processing services are engines too. With the sync, their passes and the processing
-    // rules are jobs of the runtime (below).
+    // rules are jobs of the runtime (below). The rules' runs of Singularr's flows are started by
+    // the API's starter, set once the API's state is made.
+    let rule_starter = singularr::processing::service::Starters::default();
     let processing_deps = config.sync.enabled.then(|| ProcessingDeps {
         pool: pool.clone(),
         journal: journal.clone(),
@@ -761,6 +763,7 @@ async fn owner_generation(
         settings: settings.clone(),
         policy: active.clone(),
         flows: config.flows_path.clone(),
+        starter: rule_starter.clone(),
     });
     // The location database the statistics place addresses with, whether or not the sync runs,
     // once a media server or a play history gives plays to locate. A job of the runtime (below).
@@ -938,6 +941,9 @@ async fn owner_generation(
     })
     .with_connection_updates(updates)
     .with_sign_in(sign_in);
+    let _ = rule_starter.set(Arc::new(singularr::api::processing_runs::RuleStarter(
+        state.clone(),
+    )));
 
     // The interface is a client of the API: static files, handed out for every address the
     // API does not answer.

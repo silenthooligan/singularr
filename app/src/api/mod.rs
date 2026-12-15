@@ -55,6 +55,8 @@ pub mod processing;
 #[cfg(feature = "ssr")]
 pub mod processing_flows;
 #[cfg(feature = "ssr")]
+pub mod processing_protections;
+#[cfg(feature = "ssr")]
 pub mod processing_rules;
 pub mod processing_runs;
 pub mod profiles;

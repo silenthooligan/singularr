@@ -46,17 +46,18 @@ use crate::engines::{
     WorkerQueue, WorkerReport, WorkerSetup, WorkerTotals,
 };
 use crate::metadata::record::{
-    FileProcessing, ProcessingRun, RunFlow, RunLibrary, RunWorker, TitleProcessing,
+    FileProcessing, ProcessingProtection, ProcessingRun, RunFlow, RunLibrary, RunWorker,
+    TitleProcessing,
 };
 use crate::processing::model::{
     IMPORTED, Moment, Run, RunFilter, StateFilter, VERIFYING, file_name, queue_of, run_id, unfit,
 };
-use crate::processing::sends;
 use crate::processing::service::{
     self as processing, FlowSummary, Live, LiveService, Reading, RunReports, flow_modes,
     flow_summaries, run_of, run_worker, stuck_after,
 };
 use crate::processing::store;
+use crate::processing::{protections, sends};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -1499,8 +1500,11 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     options.sort_by_key(|o| (!o.fits, o.runs == 0, std::cmp::Reverse(o.runs)));
 
     let offers = said.is_some();
+    let unread = protections::unread(&state.pool, &state.engines).await?;
     let why = if let Some(tag) = protected_by(processor.as_ref(), &held) {
         Some(protected_words(tag))
+    } else if protections::protected(&state.pool, title_ref.id, &unread).await? {
+        Some(protections::PROTECTED.to_string())
     } else if access != Access::Act {
         Some(READ_ONLY.to_string())
     } else if !state.config.sync.enabled {
@@ -1716,6 +1720,11 @@ async fn send(
     if let Some(tag) = protected_by(processor.as_ref(), &held) {
         return Ok(not_allowed(format!("{}.", protected_words(tag))));
     }
+    // Singularr's own mark keeps the title from every trigger, a bridge's send included.
+    let unread = protections::unread(&state.pool, &state.engines).await?;
+    if protections::protected(&state.pool, title_ref.id, &unread).await? {
+        return Ok(not_allowed(format!("{}.", protections::PROTECTED)));
+    }
     let service = processor.id().to_string();
     let access = state.engines.access.of(&service);
     if !access.allows("send") {
@@ -1801,8 +1810,17 @@ pub(super) async fn title_processing(
             runs: Vec::new(),
             open: 0,
             total: 0,
+            protection: None,
         }));
     };
+    let unread = protections::unread(&state.pool, &state.engines).await?;
+    let protection = protections::in_force(&state.pool, title_id, &unread)
+        .await?
+        .map(|p| ProcessingProtection {
+            by: singularr_platform::auth::response_actor(&p.set_by).to_string(),
+            at: p.set_at,
+            reason: p.reason,
+        });
     let runs = store::of_title(&state.pool, title_id, TITLE_RUNS).await?;
     let (total, open) = store::title_counts(&state.pool, title_id).await?;
     let live = live_for(state, &runs).await;
@@ -1824,6 +1842,7 @@ pub(super) async fn title_processing(
             .collect(),
         open,
         total,
+        protection,
     }))
 }
 

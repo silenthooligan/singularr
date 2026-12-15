@@ -136,12 +136,16 @@ mod plays;
 mod pools;
 #[path = "db_cases/portal_sign_in.rs"]
 mod portal_sign_in;
+#[path = "db_cases/processing_protections.rs"]
+mod processing_protections;
 #[path = "db_cases/processing_rules.rs"]
 mod processing_rules;
 #[path = "db_cases/processing_runs.rs"]
 mod processing_runs;
 #[path = "db_cases/processing_sends.rs"]
 mod processing_sends;
+#[path = "db_cases/processing_triggers_down.rs"]
+mod processing_triggers_down;
 #[path = "db_cases/processing_worker.rs"]
 mod processing_worker;
 #[path = "db_cases/release_inbox.rs"]

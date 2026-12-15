@@ -578,6 +578,31 @@
       <div class="mq-file-proc" data-tone="${r.stuck ? 'warn' : (MQ.proc.STATES[r.state] || ['', 'mute'])[1]}">${icon('refresh', 'mq-icon--sm')}<span class="mq-file-proc-text">${MQ.proc.sentence(r)}<small class="mono">${r.source?.file || ''}</small></span>
         ${MQ.proc.mark(r)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-run="${r.id}">View run${icon('right', 'mq-icon--sm')}</button></div></article>`);
   }
+  /* Protected from processing: Singularr's mark that keeps every trigger from the title, a person's Process
+     included. Set from More; cleared here or from More. */
+  function protectionLine(t) {
+    const p = t.processing?.protection;
+    if (!p) return '';
+    return html`<div class="mq-proc-protect" data-protection>${icon('shield', 'mq-icon--sm')}<span><b>Protected from processing</b><small>${MQ.join([p.reason, p.at ? fmt.date(p.at) : ''], ' · ')}</small></span>${MQ.live ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-unprotect>Clear</button>` : ''}</div>`;
+  }
+  function protect(t) {
+    const d = MQ.dialog({ title: 'Protect from processing', body: html`<div class="mq-stack"><p>Rules and Process skip ${t.title} until the protection is cleared.</p><label class="mq-field"><span>Reason</span><input class="mq-input" data-reason maxlength="200" placeholder="Optional"></label></div>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Protect</button>` });
+    $('[data-yes]', d.el).addEventListener('click', async () => {
+      const reason = $('[data-reason]', d.el).value.trim();
+      const r = await MQ.send('PUT', `/processing/protections/${encodeURIComponent(id)}`, { reason: reason || null });
+      if (!r.ok) { MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn’t protect</span>` : 'Couldn’t protect', 'bad'); return; }
+      d.close();
+      MQ.toast('Protected from processing', 'ok');
+      location.reload();
+    });
+  }
+  async function unprotect() {
+    const r = await MQ.send('DELETE', `/processing/protections/${encodeURIComponent(id)}`);
+    if (!r.ok) { MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn’t clear protection</span>` : 'Couldn’t clear protection', 'bad'); return; }
+    MQ.toast('Protection cleared', 'ok');
+    location.reload();
+  }
   const fileSize = bytes => fmt.size(bytes).replace(/([KMGT])B$/, '$1iB');
   const qualityName = f => [resolutionWord(f), f.source].filter(Boolean).join(' ') || fmt.quality(f.quality);
   const soundLanguages = f => fmt.langs(f.media?.languages?.length ? f.media.languages : f.audioLangs, 99);
@@ -640,7 +665,7 @@
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
-    const monitoring = monitors(t) ? html`<div data-monitoring></div>` : '';
+    const monitoring = html`${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div>` : ''}`;
     if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
     if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`);
     const real = rows.filter(r => !r.missing);
@@ -763,7 +788,7 @@
       : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
     const opened = (tracked && counts.have > 0) || MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
     return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
-      ${monitors(t) ? html`<div data-monitoring></div>` : ''}
+      ${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div>` : ''}
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
         ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null || monitors(t) ? '' : lib.monitored ? 'Yes' : 'No'],
@@ -1232,12 +1257,16 @@
         const all = e.target.closest('[data-castall]');
         if (all) { const grid = $('#castgrid', root); delete grid.dataset.short; [...grid.children].forEach(el => { el.hidden = false; }); all.closest('.mq-row').remove(); return; }
         if (e.target.closest('[data-tocast]')) { go('cast', true); return; }
+        if (e.target.closest('[data-unprotect]')) { unprotect(); return; }
         const more = e.target.closest('[data-more]');
         if (more) {
           MQ.menu(more, [
             plexOnly(t) ? null : { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kind) },
             inLibrary(t) && !plexOnly(t) ? { label: 'Edit quality profile and monitoring', icon: 'edit', disabled: true, tip: MQ.needTip('manager', kind) } : null,
             inLibrary(t) && !plexOnly(t) ? { label: 'Protect from replacement', icon: 'shield', disabled: true, tip: MQ.needTip('manager', kind) } : null,
+            t.processing && MQ.live ? (t.processing.protection
+              ? { label: 'Clear processing protection', icon: 'shield', onClick: () => unprotect() }
+              : { label: 'Protect from processing', icon: 'shield', onClick: () => protect(t) }) : null,
             '-',
             { label: 'Open in Journal', icon: 'journal', href: MQ.to('journal', null, { q: t.title }) },
             MQ.live && m ? { label: 'Open API record', icon: 'api', href: `/api/v1/metadata/titles/${m[1]}/${m[2]}` } : null,

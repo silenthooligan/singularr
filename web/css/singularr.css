@@ -1139,6 +1139,10 @@
   .mq-episode-number { font-size: var(--fs-sm); color: var(--text-2); font-variant-numeric: tabular-nums; }
   .mq-episode-image { display: block; width: 100%; border-radius: 6px; margin-block-start: 12px; }
   .mq-file-summary { font-size: var(--fs-md); color: var(--text-2); }
+  .mq-proc-protect { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin-block: 6px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--head); font-size: var(--fs-md); }
+  .mq-proc-protect > .mq-icon { color: var(--warn); flex: none; }
+  .mq-proc-protect > span { display: flex; flex-direction: column; min-inline-size: 0; flex: 1 1 12rem; }
+  .mq-proc-protect small { color: var(--text-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .mq-file-summary span { margin-inline-start: 8px; }
   .mq-episode-inventory { margin-block-start: 6px; font-size: var(--fs-md); }
   .mq-episode-inventory > summary { cursor: pointer; inline-size: fit-content; max-inline-size: 100%; padding-block: 7px; }
