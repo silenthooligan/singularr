@@ -1786,6 +1786,123 @@ async fn an_installed_flow_without_verify_stops_before_encoding() {
     t.drop_db().await;
 }
 
+/// A language chosen for a run is an ISO 639-2 code of the list, as a saved flow's is: a hostile
+/// one is refused at its field, no run starts and nothing reaches a `run.json`. A code of the
+/// list starts the run and reaches its `run.json`.
+#[tokio::test]
+async fn a_hostile_chosen_language_is_refused_at_its_field_and_never_reaches_run_json() {
+    let Some(t) = TestDb::new("controller_chosen").await else {
+        return;
+    };
+    let place = Place::new("chosen");
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return;
+    }
+    write_flows(&place);
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let app = routes::router(st.clone());
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    let start = |language: &str| {
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr",
+               "settings": {"audio": {"languages": {"original_and": [language]}}}})
+    };
+    for hostile in ["; rm -rf /", "-i http://x", "../", "'", "\"", "\n"] {
+        let (status, refused) = call(
+            &app,
+            "POST",
+            "/api/v1/processing/runs",
+            Some(start(hostile)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{hostile:?}: {refused}");
+        let detail = refused["detail"].as_str().unwrap();
+        assert!(detail.contains("`languages`"), "{hostile:?}: {detail}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE controller")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    // A pass stages nothing: no run.json anywhere.
+    fn run_jsons(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|e| {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        run_jsons(&e.path())
+                    } else {
+                        usize::from(e.file_name() == "run.json")
+                    }
+                })
+                .sum()
+        })
+    }
+    let deps = RunsDeps {
+        pool: st.pool.clone(),
+        journal: st.journal.clone(),
+        engines: st.engines.clone(),
+        settings: st.settings.clone(),
+        flows: Some(place.at("flows")),
+        sync: true,
+    };
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(done.staged, 0);
+    assert_eq!(run_jsons(&place.top), 0);
+
+    // A code of the list starts the run and reaches its run.json.
+    let (status, started) = call(&app, "POST", "/api/v1/processing/runs", Some(start("ger"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap().to_string();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(done.staged, 1);
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    let folder = run.run_folder.unwrap();
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(format!("{folder}/run.json")).unwrap()).unwrap();
+    let audio = doc["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "audio")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        audio["settings"]["languages"],
+        json!({"original_and": ["ger"]})
+    );
+    acts.stop().await;
+    t.drop_db().await;
+}
+
 // The hand-back (part P5) --------------------------------------------------------------------
 
 /// The engines over the fake transport alone, for a test that needs no database.

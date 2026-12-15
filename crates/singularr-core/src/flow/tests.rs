@@ -661,7 +661,7 @@ fn fields_out_of_their_range_are_refused_with_their_name() {
     cases.push((f, "`probe`"));
     let mut f = base.clone();
     f.steps[0] = probe(Some(Condition::default()), None);
-    cases.push((f, "`grainy_when`"));
+    cases.push((f, "`over_when`"));
     // The policy's part of a condition: its pattern reads, its sizes are sizes.
     let mut f = base.clone();
     f.applies.file.name = Some("(unclosed".to_string());
@@ -1553,7 +1553,7 @@ fn a_problem_is_placed_at_its_step_its_column_and_its_field() {
     });
     assert_eq!(
         spot_of(&f),
-        Some(spot(Some(1), Some("clean"), None, Some("quality")))
+        Some(spot(Some(1), Some("under"), None, Some("quality")))
     );
     let mut f = example();
     f.steps.insert(
@@ -1621,6 +1621,7 @@ fn every_new_step_of_the_form_passes_the_checks_at_save() {
             "quality_search",
             "audio",
             "subtitles",
+            "container",
             "verify"
         ]
     );
@@ -1632,6 +1633,19 @@ fn every_new_step_of_the_form_passes_the_checks_at_save() {
         ))
         .unwrap_or_else(|e| panic!("{}: {e}", step.kind));
         assert_eq!(flow.steps[0].kind().id(), step.kind);
+        // The probe's threshold has no default: a person sets it, and save asks for it at its
+        // field.
+        let flow = if step.kind == "choose_by_probe" {
+            assert_eq!(
+                flow.check(&at).err().and_then(|e| e.spot()),
+                Some(spot(Some(1), None, None, Some("threshold_kbps")))
+            );
+            let mut set = step.start.clone();
+            set["threshold_kbps"] = json!(10000);
+            Flow::from_json(flow_json(set, json!({"to": "manager"}), json!({}))).unwrap()
+        } else {
+            flow
+        };
         assert_eq!(flow.check(&at), Ok(()), "{}", step.kind);
         // At most one of each kind but the check, as the checks at save hold it.
         assert_eq!(step.most.is_none(), step.kind == "check", "{}", step.kind);
@@ -1736,7 +1750,7 @@ fn every_member_a_flow_has_is_a_field_of_the_form() {
                     assert!(form.columns.iter().any(|c| c.id == k), "{kind}: {k}");
                 }
             }
-            for m in ["when", "grainy_when"] {
+            for m in ["when", "grainy_when", "over_when"] {
                 in_condition(&step[m], m);
             }
         }
@@ -1845,4 +1859,767 @@ fn a_setting_in_a_column_of_the_form_reaches_the_files_of_that_column() {
             }
         }
     }
+}
+
+/// An installation where no node runs the step runner.
+fn without_runner(roots: &[Root]) -> Installation<'_> {
+    Installation {
+        toolkit: false,
+        roots,
+        folder_libraries: &[],
+    }
+}
+
+/// A flow of one step, to the manager, from its JSON form.
+fn one_step(step: serde_json::Value) -> Flow {
+    Flow::from_json(flow_json(step, json!({"to": "manager"}), json!({}))).expect("reads")
+}
+
+/// Where a step of this JSON form runs, as the model says.
+fn runs_of(step: serde_json::Value) -> Runs {
+    one_step(step).steps[0].runs()
+}
+
+/// The step with a setting written at its path.
+fn with_setting(
+    step: &serde_json::Value,
+    path: &[&str],
+    value: serde_json::Value,
+) -> serde_json::Value {
+    let mut out = step.clone();
+    let mut at = &mut out;
+    for p in &path[..path.len() - 1] {
+        if at.get(*p).is_none() {
+            at[*p] = json!({});
+        }
+        at = &mut at[*p];
+    }
+    at[path[path.len() - 1]] = value;
+    out
+}
+
+/// A value of a move: its first value, else one it does not except.
+fn moved_value(m: &schema::Move) -> serde_json::Value {
+    if let Some(v) = m.values.first() {
+        return v.clone();
+    }
+    match m.path.last().copied() {
+        Some("of_source") => json!(0.9),
+        Some("languages") => json!("original"),
+        Some("keep_text") => json!(["eng"]),
+        Some("health") => json!("thorough"),
+        other => panic!("no value for {other:?}"),
+    }
+}
+
+#[test]
+fn every_kind_of_the_form_says_where_it_runs_as_the_model_does() {
+    let form = schema::schema();
+    let mut outcomes: std::collections::BTreeMap<&str, Vec<Runs>> = Default::default();
+    for f in &form.steps {
+        // Its new step runs where the form says, unless a move holds for it.
+        let start = runs_of(f.start.clone());
+        let moved = f.moves.iter().find(|m| {
+            let mut at = &f.start;
+            for p in &m.path {
+                at = &at[*p];
+            }
+            !at.is_null()
+                && (m.values.contains(at) || (m.values.is_empty() && !m.except.contains(at)))
+        });
+        assert_eq!(
+            start,
+            moved.map_or(f.runs, |m| m.runs),
+            "{} as it starts",
+            f.kind
+        );
+        outcomes.entry(f.kind).or_default().push(start);
+        // Each move takes the step where it says, alone.
+        let mut bare = f.start.clone();
+        for m in &f.moves {
+            bare = with_setting(&bare, &m.path, serde_json::Value::Null);
+        }
+        assert_eq!(runs_of(bare.clone()), f.runs, "{} with no move", f.kind);
+        outcomes.entry(f.kind).or_default().push(f.runs);
+        for m in &f.moves {
+            let step = with_setting(&bare, &m.path, moved_value(m));
+            let runs = runs_of(step.clone());
+            assert_eq!(runs, m.runs, "{} with {:?}: {step}", f.kind, m.path);
+            outcomes.entry(f.kind).or_default().push(runs);
+            // A setting that moves video moves it from any column too.
+            if f.groups.iter().any(|g| g.at.is_empty() && g.columns) {
+                for column in [
+                    vec!["by_height", "2160p"],
+                    vec!["by_kind", "episode"],
+                    vec!["by_kind", "movie", "by_height", "1080p"],
+                ] {
+                    let path: Vec<&str> = column.iter().chain(m.path.iter()).copied().collect();
+                    let step = with_setting(&bare, &path, moved_value(m));
+                    assert_eq!(runs_of(step), m.runs, "{} in {column:?}", f.kind);
+                }
+                let mut step = bare.clone();
+                step["by_condition"] = json!([with_setting(
+                    &json!({"when": {"file": {"name": "grain"}}}),
+                    &m.path,
+                    moved_value(m)
+                )]);
+                assert_eq!(runs_of(step), m.runs, "{} by condition", f.kind);
+            }
+        }
+    }
+    let both = [Runs::Tdarr, Runs::Runner];
+    let want: [(&str, &[Runs]); 8] = [
+        ("check", &[Runs::Singularr]),
+        ("video", &both),
+        ("choose_by_probe", &[Runs::Runner]),
+        ("quality_search", &[Runs::Runner]),
+        ("audio", &both),
+        ("subtitles", &both),
+        ("container", &[Runs::Tdarr]),
+        ("verify", &[Runs::Singularr, Runs::Tdarr]),
+    ];
+    for (kind, runs) in want {
+        let mut seen = outcomes.remove(kind).unwrap_or_else(|| panic!("{kind}"));
+        seen.sort_by_key(|r| r.id());
+        seen.dedup();
+        let mut runs = runs.to_vec();
+        runs.sort_by_key(|r| r.id());
+        assert_eq!(seen, runs, "{kind}");
+    }
+    assert!(outcomes.is_empty(), "{outcomes:?}");
+    // Verify decodes on Tdarr; with no health check its checks are Singularr's at the hand-back.
+    assert_eq!(
+        runs_of(json!({"kind": "verify", "video_coverage": 0.9})),
+        Runs::Singularr
+    );
+    // The steps the compiler adds.
+    let added: Vec<(&str, Runs)> = form.added.iter().map(|a| (a.kind, a.runs)).collect();
+    assert_eq!(added, [("join", Runs::Runner), ("result", Runs::Tdarr)]);
+    // A setting that copies audio, adds a compatibility track and drops lossless tracks by
+    // codec stays on Tdarr; the example's video caps by the source and runs in the step runner.
+    assert_eq!(
+        runs_of(json!({"kind": "audio", "codec": "copy", "lossless": "drop"})),
+        Runs::Tdarr
+    );
+    assert_eq!(example().steps[0].runs(), Runs::Runner);
+    // As the form says it, a page reads it.
+    let served = serde_json::to_value(&form).unwrap();
+    assert_eq!(served["steps"][1]["runs"], "tdarr");
+    assert_eq!(
+        served["steps"][1]["moves"][1]["values"],
+        json!(["copy", "drop_rpu"])
+    );
+}
+
+/// Text a setting may hold that must never reach a node as an argument.
+const HOSTILE: [&str; 6] = ["; rm -rf /", "-i http://x", "../", "'", "\"", "\n"];
+
+/// Every string in a JSON document, with the member that holds it.
+fn strings<'a>(v: &'a serde_json::Value, key: &'a str, out: &mut Vec<(&'a str, &'a str)>) {
+    match v {
+        serde_json::Value::String(s) => out.push((key, s)),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, key, out)),
+        serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| strings(x, k, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_hostile_preset_or_language_is_refused_at_its_field() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let spot_at = |flow: &Flow| match flow.check_save(&at) {
+        Err(e) => e.spot(),
+        Ok(()) => None,
+    };
+    for h in HOSTILE {
+        // The preset, of the step and of a column.
+        let mut f = example();
+        let Step::Video(v) = &mut f.steps[0] else {
+            panic!("a video step");
+        };
+        v.preset = Some(h.to_string());
+        assert_eq!(
+            spot_at(&f),
+            Some(spot(Some(1), None, None, Some("preset"))),
+            "{h:?}"
+        );
+        let mut f = example();
+        let Step::Video(v) = &mut f.steps[0] else {
+            panic!("a video step");
+        };
+        v.by_height = Some(Box::new(ByHeight {
+            p2160: Some(Video {
+                preset: Some(format!("p7{h}")),
+                ..Video::default()
+            }),
+            ..ByHeight::default()
+        }));
+        assert_eq!(
+            spot_at(&f),
+            Some(spot(Some(1), None, Some("2160p"), Some("preset"))),
+            "{h:?}"
+        );
+        // A language: the audio's, the subtitles', a condition's.
+        let mut f = example();
+        let Step::Audio(a) = &mut f.steps[1] else {
+            panic!("an audio step");
+        };
+        a.languages = Some(Languages::OriginalAnd(vec![
+            "eng".to_string(),
+            h.to_string(),
+        ]));
+        assert_eq!(
+            spot_at(&f),
+            Some(spot(Some(2), None, None, Some("languages"))),
+            "{h:?}"
+        );
+        let mut f = example();
+        f.steps[2] = Step::Subtitles(Subtitles {
+            keep_text: Some(TextTracks::Languages(vec![format!("eng{h}")])),
+            ..Subtitles::default()
+        });
+        assert_eq!(
+            spot_at(&f),
+            Some(spot(Some(3), None, None, Some("keep_text"))),
+            "{h:?}"
+        );
+        let mut f = example();
+        f.applies.audio_languages = vec![h.to_string()];
+        assert_eq!(
+            spot_at(&f),
+            Some(spot(None, None, None, Some("applies"))),
+            "{h:?}"
+        );
+        let mut f = example();
+        f.steps.insert(
+            0,
+            Step::Check(Box::new(Check {
+                when: Condition {
+                    default_audio_language: vec![format!("jpn {h}")],
+                    ..Condition::default()
+                },
+                then: Then::Skip,
+                reason: "Japanese".to_string(),
+            })),
+        );
+        assert_eq!(
+            spot_at(&f),
+            Some(spot(Some(1), None, None, Some("when"))),
+            "{h:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hostile_reason_name_or_template_is_data_that_never_reaches_a_compiled_document() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    for h in HOSTILE {
+        // The reason, the name and a name template are data: kept, and never in a document the
+        // compiler writes but the name, as the flow's display name.
+        let reason = format!("Small {h} file");
+        let name = format!("Convert {h} now");
+        let template = format!("{{title}} {h} ({{year}})");
+        let mut f = example();
+        f.name = name.clone();
+        f.steps.insert(
+            0,
+            Step::Check(Box::new(Check {
+                when: Condition {
+                    file: crate::policy::Condition {
+                        max_size_gb: Some(0.05),
+                        ..crate::policy::Condition::default()
+                    },
+                    ..Condition::default()
+                },
+                then: Then::Skip,
+                reason: reason.clone(),
+            })),
+        );
+        f.output.name = Some(Name::One(template.clone()));
+        // A template holds no folder and no control character: `/` and a newline are refused at
+        // its field, the rest is kept.
+        let kept = match f.check_save(&at) {
+            Ok(()) => true,
+            Err(e) => {
+                assert!(h.contains('/') || h.contains('\n'), "{h:?}: {e}");
+                assert_eq!(e.spot(), Some(spot(None, None, None, Some("output.name"))));
+                f.output.name = None;
+                assert_eq!(f.check_save(&at), Ok(()), "{h:?}");
+                false
+            }
+        };
+        let template_json = json!({});
+        let target = Target {
+            form: Form::Toolkit,
+            launcher: "/toolkit/run",
+            template: &template_json,
+            roots: &r,
+        };
+        let out = compile::compile(&f, &target).expect("compiles");
+        let docs = json!([
+            out.flow,
+            out.libraries.iter().map(|l| &l.library).collect::<Vec<_>>()
+        ]);
+        let mut all = Vec::new();
+        strings(&docs, "", &mut all);
+        let display = format!("{name} (Singularr)");
+        for (key, s) in all {
+            assert!(!s.contains(&reason), "{h:?}: {key} = {s:?}");
+            assert!(!kept || !s.contains(&template), "{h:?}: {key} = {s:?}");
+            if s.contains(&name) {
+                assert_eq!((key, s), ("name", display.as_str()), "{h:?}");
+            }
+        }
+        // The reason and the template reach the run's plan as the flow holds them.
+        let p = run::plan(&f, &run::Facts::default(), &Default::default()).unwrap();
+        assert_eq!(p.checks[0].reason.as_deref(), Some(reason.as_str()));
+    }
+}
+
+#[test]
+fn a_name_template_holds_no_control_character() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    for c in ['\n', '\r', '\t', '\u{0}', '\u{1b}', '\u{7f}', '\u{85}'] {
+        let within = format!("{{title}}{c}({{year}})");
+        let at_end = format!("{{title}} ({{year}}){c}");
+        let names = [
+            Name::One(within.clone()),
+            Name::One(at_end),
+            Name::ByKind {
+                movie: Some("{title} ({year})".to_string()),
+                episode: Some(within),
+            },
+        ];
+        for name in names {
+            let mut f = example();
+            f.output.name = Some(name.clone());
+            let e = f.check_save(&at).expect_err("refused");
+            assert_eq!(
+                e.spot(),
+                Some(spot(None, None, None, Some("output.name"))),
+                "{name:?}"
+            );
+            assert!(e.to_string().contains("control character"), "{name:?}: {e}");
+        }
+    }
+    // Text that is no control character is kept as data.
+    let mut f = example();
+    f.output.name = Some(Name::One("{title} ({year}) 'a' \"b\" ; c".to_string()));
+    assert_eq!(f.check_save(&at), Ok(()));
+}
+
+#[test]
+fn a_stored_probe_with_the_old_words_reads_and_is_written_with_the_new() {
+    let flow = Flow::from_toml(PROBE).expect("the old words read");
+    let Step::ChooseByProbe(p) = &flow.steps[0] else {
+        panic!("a probe step");
+    };
+    assert_eq!(p.clean.quality.and_then(|q| q.qp), Some(20));
+    assert!(p.grainy_when.is_some());
+    let toml = flow.to_toml().unwrap();
+    for word in ["[step.under]", "[step.over]", "over_when"] {
+        assert!(toml.contains(word), "{word}: {toml}");
+    }
+    for word in ["clean", "grainy"] {
+        assert!(!toml.contains(word), "{word}: {toml}");
+    }
+    let json = serde_json::to_value(&flow).unwrap();
+    let mut written = members(&json["steps"][0]);
+    written.sort();
+    assert_eq!(
+        written,
+        [
+            "kind",
+            "over",
+            "over_when",
+            "probe",
+            "threshold_kbps",
+            "under"
+        ]
+    );
+    // Written with the new words, it reads back as it was; the JSON form takes both.
+    assert_eq!(Flow::from_toml(&toml).unwrap(), flow);
+    assert_eq!(Flow::from_json(json).unwrap(), flow);
+    // The toolkit's run.json, schema 2, keeps its own words.
+    let p = run::plan(&flow, &run::Facts::default(), &Default::default()).unwrap();
+    let mut schema_2 = members(&p.steps[0].settings);
+    schema_2.sort();
+    assert_eq!(
+        schema_2,
+        ["clean", "grainy", "grainy_when", "probe", "threshold_kbps"]
+    );
+    // The threshold has no default: a probe without one reads, and save refuses it at its field.
+    let mut f = flow.clone();
+    let Step::ChooseByProbe(p) = &mut f.steps[0] else {
+        panic!("a probe step");
+    };
+    p.threshold_kbps = 0;
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(Some(1), None, None, Some("threshold_kbps")))
+    );
+    let text = PROBE.replace("threshold_kbps = 10000\n", "");
+    let read = Flow::from_toml(&text).expect("reads without a threshold");
+    assert_eq!(read, f);
+}
+
+#[test]
+fn a_stored_free_text_preset_reads_and_save_refuses_it_at_its_field() {
+    let text = EXAMPLE.replace(
+        "dolby_vision = \"copy\"",
+        "dolby_vision = \"copy\"\npreset = \"hq\"",
+    );
+    let flow = Flow::from_toml(&text).expect("a stored preset outside the list reads");
+    let Step::Video(v) = &flow.steps[0] else {
+        panic!("a video step");
+    };
+    assert_eq!(v.preset.as_deref(), Some("hq"));
+    let r = roots();
+    let e = flow.check_save(&with_toolkit(&r)).unwrap_err();
+    assert_eq!(e.spot(), Some(spot(Some(1), None, None, Some("preset"))));
+    assert!(e.to_string().contains("`preset`"), "{e}");
+    // Each preset of the list passes; the form offers the list.
+    for p in PRESETS {
+        let mut f = flow.clone();
+        let Step::Video(v) = &mut f.steps[0] else {
+            panic!("a video step");
+        };
+        v.preset = Some(p.to_string());
+        assert_eq!(f.check_save(&with_toolkit(&r)), Ok(()), "{p}");
+    }
+    let form = schema::schema();
+    let preset = form.steps[1].groups[0]
+        .fields
+        .iter()
+        .find(|f| f.key == "preset")
+        .unwrap();
+    assert_eq!(preset.kind, "choice");
+    let offered: Vec<&str> = preset
+        .choices
+        .iter()
+        .filter_map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(offered, PRESETS);
+    // A language is a code of the list, which the form offers.
+    assert_eq!(form.languages.len(), languages::LANGUAGES.len());
+    assert!(languages::is_code("eng") && languages::is_code("ger") && languages::is_code("deu"));
+    assert!(!languages::is_code("en") && !languages::is_code("ENG") && !languages::is_code("qaa"));
+    let mut f = example();
+    let Step::Audio(a) = &mut f.steps[1] else {
+        panic!("an audio step");
+    };
+    a.languages = Some(Languages::OriginalAnd(vec!["en".to_string()]));
+    assert_eq!(
+        spot_of(&f),
+        Some(spot(Some(2), None, None, Some("languages")))
+    );
+}
+
+#[test]
+fn asr_is_refused_at_save_where_no_integration_offers_speech_recognition() {
+    let r = roots();
+    let asr = |on: bool| {
+        let mut f = example();
+        let Step::Audio(a) = &mut f.steps[1] else {
+            panic!("an audio step");
+        };
+        a.asr = Some(on);
+        f
+    };
+    let e = asr(true).check_save(&without_runner(&r)).unwrap_err();
+    assert_eq!(e.spot(), Some(spot(Some(2), None, None, Some("asr"))));
+    assert!(e.to_string().contains("speech recognition"), "{e}");
+    // Off, it saves; the toolkit confirms a language by speech of its own.
+    assert_eq!(asr(false).check_save(&without_runner(&r)), Ok(()));
+    assert_eq!(asr(true).check_save(&with_toolkit(&r)), Ok(()));
+}
+
+#[test]
+fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
+    let r = roots();
+    let none = without_runner(&r);
+    // The example's video caps by the source: a step of the step runner.
+    let flow = example();
+    assert_eq!(flow.check_save(&none), Ok(()));
+    let draft = flow.draft(&none).expect("a draft");
+    assert_eq!(
+        draft,
+        Refusal::NeedsRunner {
+            step: Some(1),
+            kind: StepKind::Video
+        }
+    );
+    assert_eq!(draft.to_string(), "Needs the step runner");
+    assert_eq!(draft.spot(), spot(Some(1), None, None, None));
+    assert_eq!(flow.needs_runner(), Some((Some(1), StepKind::Video)));
+    // Where a node runs it, it is no draft.
+    assert_eq!(flow.draft(&with_toolkit(&r)), None);
+    // A flow Tdarr's own plugins make is no draft either.
+    let native = one_step(json!({"kind": "video", "codec": "hevc", "quality": {"cq": 23}}));
+    assert_eq!(native.draft(&none), None);
+    // The other refusals at save still hold where no node runs the runner.
+    let mut f = example();
+    f.steps[0] = Step::Video(Video {
+        codec: Some(Codec::Copy),
+        scale: Some(Scale::P1080),
+        ..Video::default()
+    });
+    assert_eq!(
+        f.check_save(&none),
+        Err(FlowError::Refused(Refusal::CopyWithScale { step: 1 }))
+    );
+}
+
+#[test]
+fn a_flow_whose_join_runs_in_the_step_runner_is_a_draft_without_a_launcher() {
+    let r = roots();
+    let none = without_runner(&r);
+    // Every step of its own runs on Tdarr, but video and audio are made apart: the compiler adds
+    // a join, which runs in the step runner.
+    let flow = Flow::from_json(json!({"key": "new-flow", "name": "New flow",
+        "steps": [{"kind": "video", "codec": "hevc", "quality": {"cq": 23}},
+                  {"kind": "audio", "codec": "copy"},
+                  {"kind": "verify", "health": "quick"}],
+        "output": {"to": "manager"}}))
+    .expect("reads");
+    assert!(flow.steps.iter().all(|s| s.runs() == Runs::Tdarr));
+    assert!(flow.joins());
+    assert_eq!(flow.needs_runner(), Some((None, StepKind::Join)));
+    assert_eq!(flow.check_save(&none), Ok(()));
+    let draft = flow.draft(&none).expect("a draft");
+    assert_eq!(
+        draft,
+        Refusal::NeedsRunner {
+            step: None,
+            kind: StepKind::Join
+        }
+    );
+    assert_eq!(draft.to_string(), "Needs the step runner");
+    assert_eq!(draft.spot(), spot(None, None, None, Some("steps")));
+    // With a launcher it is no draft.
+    assert_eq!(flow.draft(&with_toolkit(&r)), None);
+    // Without the audio step nothing is joined: no draft.
+    let mut alone = flow.clone();
+    alone.steps.remove(1);
+    assert_eq!(alone.needs_runner(), None);
+    assert_eq!(alone.draft(&none), None);
+}
+
+#[test]
+fn the_first_override_by_condition_that_holds_for_a_file_wins() {
+    let step = json!({"kind": "video", "codec": "hevc", "quality": {"cq": 23},
+    "by_height": {"2160p": {"quality": {"cq": 25}}},
+    "by_condition": [
+        {"when": {"file": {"name": "grain"}}, "quality": {"cq": 18}},
+        {"when": {"audio_languages": ["jpn"]}, "quality": {"cq": 20}, "preset": "p7"}
+    ]});
+    let flow = one_step(step.clone());
+    let r = roots();
+    assert_eq!(flow.check_save(&with_toolkit(&r)), Ok(()));
+    let Step::Video(v) = &flow.steps[0] else {
+        panic!("a video step");
+    };
+    let cq_of = |name: &str, languages: &[&str]| {
+        let release = parse(name);
+        let ctx = EvalContext::default();
+        let languages: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
+        let file = FileFacts {
+            release: &release,
+            ctx: &ctx,
+            library: None,
+            manager: None,
+            height: None,
+            dolby_vision_profile: None,
+            video_kbps: None,
+            bitrate_kbps: None,
+            container: None,
+            audio_languages: &languages,
+            default_audio_language: None,
+        };
+        let (out, taken) = v.resolve_file(Some(Height::P2160), None, &file);
+        (out.quality.and_then(|q| q.cq), taken)
+    };
+    // Both hold: the first wins. Each alone. Neither: the height's.
+    assert_eq!(cq_of("Film.grain.mkv", &["jpn"]), (Some(18), Some(0)));
+    assert_eq!(cq_of("Film.mkv", &["jpn"]), (Some(20), Some(1)));
+    assert_eq!(cq_of("Film.grain.mkv", &["eng"]), (Some(18), Some(0)));
+    assert_eq!(cq_of("Film.mkv", &["eng"]), (Some(25), None));
+    // The plan records the overrides it asked, up to the one it took, and writes its settings.
+    let facts = run::Facts {
+        name: "Film.mkv".to_string(),
+        release: parse("Film.mkv"),
+        audio_languages: vec!["jpn".to_string()],
+        ..run::Facts::default()
+    };
+    let p = run::plan(&flow, &facts, &Default::default()).unwrap();
+    let asked: Vec<(&str, &str)> = p
+        .checks
+        .iter()
+        .map(|c| (c.what.as_str(), c.outcome.as_str()))
+        .collect();
+    assert_eq!(asked, [("by_condition", "pass"), ("by_condition", "taken")]);
+    assert_eq!(p.steps[0].settings["quality"], json!({"cq": 20}));
+    assert_eq!(p.steps[0].settings["preset"], "p7");
+    assert!(p.steps[0].settings.get("by_condition").is_none());
+    // An override's problems are placed in its column.
+    let mut bad = step.clone();
+    bad["by_condition"][1]["when"] = json!({});
+    assert_eq!(
+        spot_of(&one_step(bad)),
+        Some(spot(Some(1), None, Some("condition 2"), Some("when")))
+    );
+    let mut bad = step.clone();
+    bad["by_condition"][0]["preset"] = json!("fastest");
+    assert_eq!(
+        spot_of(&one_step(bad)),
+        Some(spot(Some(1), None, Some("condition 1"), Some("preset")))
+    );
+    let mut bad = step.clone();
+    bad["by_condition"][0]["by_height"] = json!({"1080p": {"quality": {"cq": 30}}});
+    assert_eq!(
+        spot_of(&one_step(bad)),
+        Some(spot(
+            Some(1),
+            None,
+            Some("condition 1"),
+            Some("by_condition")
+        ))
+    );
+    let mut bad = step.clone();
+    bad["when"] = json!({"file": {"name": "x"}});
+    assert_eq!(
+        spot_of(&one_step(bad)),
+        Some(spot(Some(1), None, None, Some("by_condition")))
+    );
+    let mut bad = step.clone();
+    bad["by_condition"] = json!(vec![
+        json!({"when": {"file": {"name": "x"}}, "quality": {"cq": 20}});
+        MOST_CONDITIONS + 1
+    ]);
+    assert_eq!(
+        spot_of(&one_step(bad)),
+        Some(spot(Some(1), None, None, Some("by_condition")))
+    );
+    // A copy with scale is refused where an override sets it.
+    let mut bad = step;
+    bad["codec"] = json!("copy");
+    bad["quality"] = serde_json::Value::Null;
+    bad["by_height"] = serde_json::Value::Null;
+    bad["by_condition"] = json!([{"when": {"file": {"name": "x"}}, "scale": "1080p"}]);
+    assert_eq!(
+        one_step(bad).check_save(&with_toolkit(&r)),
+        Err(FlowError::Refused(Refusal::CopyWithScale { step: 1 }))
+    );
+}
+
+/// The overrides by condition in a flow file: the form of a pinned file and of the export.
+#[test]
+fn overrides_by_condition_are_written_to_a_flow_file_and_read_back_as_they_were() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    let video = one_step(
+        json!({"kind": "video", "codec": "hevc", "quality": {"cq": 23},
+        "by_height": {"2160p": {"quality": {"cq": 25}}},
+        "by_condition": [
+            {"when": {"file": {"name": "grain"}}, "quality": {"cq": 18}},
+            {"when": {"audio_languages": ["jpn"], "video_kbps": {"min": 20000}},
+             "quality": {"cq": 20}, "preset": "p7", "cap": {"max_kbps": 16000}}
+        ]}),
+    );
+    // A probe's settings under the threshold hold overrides of their own.
+    let probe = one_step(json!({"kind": "choose_by_probe",
+        "probe": {"codec": "hevc", "quality": {"cq": 20}}, "threshold_kbps": 10000,
+        "under": {"codec": "hevc", "quality": {"qp": 20},
+                  "by_condition": [{"when": {"file": {"name": "anime"}}, "quality": {"qp": 24}}]},
+        "over": {"codec": "hevc", "quality": {"qp": 22}}}));
+    for flow in [&video, &probe] {
+        assert_eq!(flow.check_save(&at), Ok(()));
+        let text = flow.to_toml().expect("writes");
+        assert!(text.contains("by_condition"), "{text}");
+        assert_eq!(&Flow::from_toml(&text).expect("reads back"), flow, "{text}");
+    }
+    // A file written by hand reads as the same flow.
+    let text = r#"
+[flow]
+key = "new-flow"
+name = "New flow"
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+by_height."2160p" = { quality = { cq = 25 } }
+
+[[step.by_condition]]
+when = { file = { name = "grain" } }
+quality = { cq = 18 }
+
+[[step.by_condition]]
+when = { audio_languages = ["jpn"], video_kbps = { min = 20000 } }
+quality = { cq = 20 }
+preset = "p7"
+cap = { max_kbps = 16000 }
+
+[output]
+to = "manager"
+"#;
+    assert_eq!(Flow::from_toml(text).expect("reads"), video);
+}
+
+#[test]
+fn the_container_is_a_step_of_its_own() {
+    let r = roots();
+    let at = with_toolkit(&r);
+    // Matroska with a 1 ms timestamp scale by default.
+    let mut f = example();
+    f.steps.insert(3, Step::Container(Container::default()));
+    assert_eq!(f.check_save(&at), Ok(()));
+    assert_eq!(f.steps[3].runs(), Runs::Tdarr);
+    assert_eq!(
+        value(&words::settings(&f, None, None), "container.format").as_deref(),
+        Some("mkv")
+    );
+    let json = serde_json::to_value(&f).unwrap();
+    assert_eq!(json["steps"][3], json!({"kind": "container"}));
+    assert_eq!(Flow::from_json(json).unwrap(), f);
+    // It follows every step that makes a part of the output, and verify follows it.
+    let mut before = example();
+    before
+        .steps
+        .insert(1, Step::Container(Container::default()));
+    assert_eq!(spot_of(&before), Some(spot(Some(2), None, None, None)));
+    let mut after = example();
+    after.steps.push(Step::Container(Container::default()));
+    assert_eq!(spot_of(&after), Some(spot(Some(4), None, None, None)));
+    // MP4 holds no image subtitles: a flow drops them first.
+    let mut mp4 = example();
+    mp4.steps.insert(
+        3,
+        Step::Container(Container {
+            format: Some(Format::Mp4),
+        }),
+    );
+    assert_eq!(mp4.check_save(&at), Ok(()));
+    mp4.steps[2] = Step::Subtitles(Subtitles {
+        flag_forced: Some(true),
+        ..Subtitles::default()
+    });
+    assert_eq!(
+        spot_of(&mp4),
+        Some(spot(Some(4), None, None, Some("format")))
+    );
+    // The toolkit writes Matroska of its own: Apply of a flow with a container step refuses it.
+    let template = json!({});
+    let target = Target {
+        form: Form::Toolkit,
+        launcher: "/toolkit/run",
+        template: &template,
+        roots: &r,
+    };
+    let e = compile::compile(&f, &target).unwrap_err();
+    assert_eq!(e.spot(), Some(spot(Some(4), None, None, None)));
+    assert!(e.to_string().contains("container step"), "{e}");
 }

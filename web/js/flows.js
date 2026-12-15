@@ -3,9 +3,11 @@
 
    Steps is the editor, drawn from the form the server describes from the model (GET
    /api/v1/processing/flows/schema): the ordered steps on the left, Applies to first and Output last, with the
-   steps the compiler adds fixed and dim; the selected item's settings on the right as one table, a row per
-   setting and a column for All and for each height and kind; a blank cell takes the settings of the columns
-   before it (All, then the height's, then the kind's, then the kind's at that height). Save makes a new
+   steps the compiler adds fixed and dim, each step with where it runs (Singularr, Tdarr or the step runner);
+   the selected item's settings on the right as one table, a row per setting and a column for All and for
+   each height and kind; a blank cell takes the settings of the columns before it (All, then the height's,
+   then the kind's, then the kind's at that height). An override by condition is a column of its own, headed
+   by its condition; the first whose condition holds for a file is laid over every other. Save makes a new
    version (PUT); a refusal shows at its field. Runs lists the flow's runs (the runs routes) with the run's
    drawer. Tdarr is the flow in Tdarr: Apply, Show difference, Restore, Show JSON, Open in Tdarr, the
    libraries it replaces, and the comparison with the bridge's flows where the server compared them.
@@ -175,13 +177,33 @@
 
   /* ------------------------------------------------------------ the steps of a draft */
   const stepForm = kind => (FORM?.steps || []).find(s => s.kind === kind);
+  /* ------------------------------------------------------------ where a step runs */
+  const RUNS = { singularr: 'Singularr', tdarr: 'Tdarr', runner: 'Step runner' };
+  const NEEDS_RUNNER = 'Needs the step runner';
+  /** A move of the form holds for a value: one of its values, or with none, any value but its exceptions. */
+  const holdsFor = (m, v) => v != null && (m.values?.length ? m.values.some(x => same(x, v)) : !(m.except || []).some(x => same(x, v)));
+  /** Where a step runs, as the model decides it (Step::runs): the first move of its kind that holds, in its
+      own settings or, where they differ by column, in any column or override by condition. */
+  function runsOf(step) {
+    const sf = stepForm(step?.kind); if (!sf) return null;
+    const places = [step];
+    if (sf.groups.some(g => !g.at && g.columns)) {
+      for (const c of columnsOf()) { const o = at(step, c.path); if (o && typeof o === 'object') places.push(o); }
+      for (const o of step.by_condition || []) places.push(o);
+    }
+    const m = (sf.moves || []).find(x => places.some(p => holdsFor(x, at(p, x.path))));
+    return m ? m.runs : sf.runs;
+  }
+  /** Where it runs, in words: a step of the step runner on an installation without it needs it. */
+  const runsWords = (runs, all) => (runs === 'runner' && all?.controller?.runner === false ? [NEEDS_RUNNER, 'warn'] : [RUNS[runs] || '', 'mute']);
   /** The steps a run goes through, as the compiler adds them: join after the last step that makes video,
       audio or subtitles when video and audio are made apart, then Result, then Place when the node places
       the output (Flow::run_steps). Each: {kind, label, own (the flow's step index) or added}. */
   function runSteps(flow) {
-    const own = (flow.steps || []).map((s, i) => ({ kind: s.kind, label: stepForm(s.kind)?.label || fmt.cap(s.kind), index: i }));
+    const own = (flow.steps || []).map((s, i) => ({ kind: s.kind, label: stepForm(s.kind)?.label || fmt.cap(s.kind), index: i, runs: runsOf(s) }));
     const makes = s => stepForm(s.kind)?.makes;
-    const added = k => { const a = (FORM?.added || []).find(x => x.kind === k); return { kind: k, label: a?.label || fmt.cap(k), added: true }; };
+    /* Placement is Singularr's placement worker. */
+    const added = k => { const a = (FORM?.added || []).find(x => x.kind === k); return { kind: k, label: a?.label || fmt.cap(k), added: true, runs: a?.runs || 'singularr' }; };
     const video = own.some(s => s.kind === 'video' || s.kind === 'choose_by_probe');
     const audio = own.some(s => s.kind === 'audio');
     const out = [...own];
@@ -193,17 +215,23 @@
   /** The settings of a group of a step: the step itself, or one of its members. */
   const groupObj = (step, g) => (g.at ? step?.[g.at] : step);
   const columnsOf = () => (FORM?.columns || []);
-  /** The columns a group shows: All, the ones always shown, and those that hold a setting or were added. */
+  /** The overrides by condition of a group's settings, a column each (`condition 1`, as a refusal names it),
+      headed by its condition. */
+  const conditionColumns = obj => (obj?.by_condition || []).map((o, i) => ({ id: `condition ${i + 1}`, label: conditionWords(o?.when, true), path: ['by_condition', i], when: i }));
+  /** The most overrides by condition a setting holds (MOST_CONDITIONS). */
+  const MOST_CONDITIONS = 8;
+  /** The columns a group shows: All, the ones always shown, those that hold a setting or were added, then
+      its overrides by condition. */
   function shownColumns(step, g, added) {
     if (!g.columns) return [];
     const obj = groupObj(step, g) || {};
-    return columnsOf().filter(c => c.always || added.has(`${g.at}|${c.id}`) || (g.fields || []).some(f => at(obj, [...c.path, f.key]) != null));
+    return [...columnsOf().filter(c => c.always || added.has(`${g.at}|${c.id}`) || (g.fields || []).some(f => at(obj, [...c.path, f.key]) != null)), ...conditionColumns(obj)];
   }
   /** One line about a step for the list: the words of its summary settings. */
   function stepLine(step) {
     const sf = stepForm(step.kind); if (!sf) return '';
     const fields = sf.groups.flatMap(g => g.fields.map(f => ({ f, g })));
-    return sf.summary.map(key => { const x = fields.find(y => y.f.key === key); const v = x ? groupObj(step, x.g)?.[key] : undefined; return x && v != null ? words(x.f, v) : ''; }).filter(Boolean).join(', ');
+    return sf.summary.map(key => { const x = fields.find(y => y.f.key === key); const v = x ? groupObj(step, x.g)?.[key] : undefined; return x && v != null ? words(x.f, v) : x?.f.unset || ''; }).filter(Boolean).join(', ');
   }
 
   /* ------------------------------------------------------------ changes between two flows */
@@ -235,10 +263,19 @@
       if (!sa || !sb) { note(where, 'Step', sa ? 'Present' : '', sb ? 'Present' : ''); continue; }
       for (const g of sf.groups) {
         const oa = groupObj(sa, g) || {}; const ob = groupObj(sb, g) || {};
+        const named = f => (g.label ? `${g.label}, ${f.label.toLowerCase()}` : f.label);
         for (const f of g.fields) {
-          const setting = g.label ? `${g.label}, ${f.label.toLowerCase()}` : f.label;
-          note(where, setting, words(f, oa[f.key]), words(f, ob[f.key]));
-          if (g.columns) for (const c of columnsOf()) note(where, setting, words(f, at(oa, [...c.path, f.key])), words(f, at(ob, [...c.path, f.key])), c.label);
+          note(where, named(f), words(f, oa[f.key]), words(f, ob[f.key]));
+          if (g.columns) for (const c of columnsOf()) note(where, named(f), words(f, at(oa, [...c.path, f.key])), words(f, at(ob, [...c.path, f.key])), c.label);
+        }
+        /* Each override by condition: its condition, then its settings. */
+        if (g.columns) {
+          const n = Math.max((oa.by_condition || []).length, (ob.by_condition || []).length);
+          for (let k = 0; k < n; k += 1) {
+            const ca = oa.by_condition?.[k]; const cb = ob.by_condition?.[k]; const column = `Condition ${k + 1}`;
+            note(where, g.label ? `${g.label}, condition` : 'Condition', ca ? conditionWords(ca.when, true) : '', cb ? conditionWords(cb.when, true) : '', column);
+            for (const f of g.fields) note(where, named(f), words(f, ca?.[f.key]), words(f, cb?.[f.key]), column);
+          }
         }
       }
     }
@@ -256,6 +293,9 @@
   /* A flow file to download: the server's export, or the demo's sample file. */
   const exportHref = key => (MQ.live ? `/api/v1/processing/flows/${encodeURIComponent(key)}/export` : `${MQ.root}data/processing-flow-export.toml`);
   const slug = name => String(name || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '');
+  /* The language codes a field with `from: languages` takes: the form's list. */
+  let codes = null;
+  const languageCodes = () => (codes?.size ? codes : (codes = new Set((FORM?.languages || []).map(c => c.value))));
   /* The installation's choices of a field that names them (`from`): libraries, managers, queue roots. */
   const fromChoices = (f, all) => {
     if (f.from === 'libraries') return (MQ.workspace?.libraries || []).filter(l => ['movie', 'show'].includes(l.kind)).map(l => [l.id, l.name]);
@@ -538,16 +578,18 @@
     const bad = id => (st.problem && ((problemAt.step && String(problemAt.step) === id) || (!problemAt.step && id === 'applies' && /^(applies|managers|roots)$/.test(problemAt.field || '')) || (!problemAt.step && id === 'output' && /^output/.test(problemAt.field || ''))));
     const stock = flow.output?.to === 'check_only';
     const kinds = FORM.steps.filter(sf => !sf.most || flow.steps.filter(s => s.kind === sf.kind).length < sf.most);
+    /* Where a step runs, under its name. */
+    const where = runs => { if (!runs) return ''; const [w, tone] = runsWords(runs, st.all); return html`<small class="fl-runs" data-tone="${tone}">${w}</small>`; };
     const row = (id, num, label, line, o = {}) => html`<li class="fl-item${id === item ? ' is-on' : ''}${o.fixed ? ' is-fixed' : ''}${bad(id) ? ' is-bad' : ''}">${o.fixed
-      ? html`<span class="fl-num"></span><span class="fl-label">${label}</span><span class="fl-line"></span>`
-      : html`<button type="button" class="fl-pick" data-item="${id}"${raw(id === item ? ' aria-current="true"' : '')}><span class="fl-num">${num}</span><span class="fl-label">${label}</span><span class="fl-line">${line}</span></button>
+      ? html`<span class="fl-num"></span><span class="fl-label">${label}${where(o.runs)}</span><span class="fl-line"></span>`
+      : html`<button type="button" class="fl-pick" data-item="${id}"${raw(id === item ? ' aria-current="true"' : '')}><span class="fl-num">${num}</span><span class="fl-label">${label}${where(o.runs)}</span><span class="fl-line">${line}</span></button>
         ${id === item && o.tools && st.editable ? html`<span class="fl-tools">${o.tools}</span>` : ''}`}</li>`;
     const items = [row('applies', '', 'Applies to', conditionWords(flow.applies, true))];
     for (const s of run) {
-      if (s.added) { items.push(row(`+${s.kind}`, '', s.label, '', { fixed: true })); continue; }
+      if (s.added) { items.push(row(`+${s.kind}`, '', s.label, '', { fixed: true, runs: s.runs })); continue; }
       const id = String(s.index + 1);
       const tools = html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-move="-1" aria-label="Move up" data-tip="Move up"${raw(s.index === 0 ? ' aria-disabled="true"' : '')}>${icon('up', 'mq-icon--sm')}</button><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-move="1" aria-label="Move down" data-tip="Move down"${raw(s.index === flow.steps.length - 1 ? ' aria-disabled="true"' : '')}>${icon('down', 'mq-icon--sm')}</button><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-remove aria-label="Remove step" data-tip="Remove step"${raw(flow.steps.length === 1 ? ' aria-disabled="true"' : '')}>${icon('x', 'mq-icon--sm')}</button>`;
-      items.push(row(id, id, s.label, stepLine(flow.steps[s.index]), { tools }));
+      items.push(row(id, id, s.label, stepLine(flow.steps[s.index]), { tools, runs: s.runs }));
     }
     const out = flow.output || {};
     const groups = (FORM.output.find(f => f.key === 'group'));
@@ -620,7 +662,8 @@
     const sf = stepForm(step?.kind);
     if (!step || !sf) { host.innerHTML = String(MQ.empty('No step', '', 'info')); return; }
     const spot = problem?.spot?.step === i + 1 ? problem.spot : null;
-    host.innerHTML = String(html`<div class="mq-panel"><div class="mq-panel-head"><h3><span class="fl-num">${i + 1}</span>${sf.label}</h3></div>
+    const [whereWords, whereTone] = runsWords(runsOf(step), st.all);
+    host.innerHTML = String(html`<div class="mq-panel"><div class="mq-panel-head"><h3><span class="fl-num">${i + 1}</span>${sf.label}</h3><span class="mq-spacer"></span><span class="mq-state fl-where" data-tone="${whereTone}" data-tip="Where it runs"><span class="mq-dot"></span>${whereWords}</span></div>
       <div class="mq-panel-body fl-body">${spot ? callout : ''}${sf.groups.map((g, gi) => html`<div class="fl-group" data-group="${gi}"></div>`)}</div></div>`);
     sf.groups.forEach((g, gi) => {
       const obj = g.at ? (step[g.at] ||= {}) : step;
@@ -632,7 +675,9 @@
       fieldTable($(`[data-group="${gi}"]`, host), st, fields, obj, cols, {
         label: g.label, group: g, step, saved: was ? (g.at ? was[g.at] || {} : was) : null,
         spotField: f => (spot && (spot.part || '') === (g.at || '') && spot.field === f.key ? spot : null),
+        badColumn: id => !!spot && (spot.part || '') === (g.at || '') && spot.over === id && spot.field === 'when',
         canAdd: g.columns && st.editable ? columnsOf().filter(c => !cols.includes(c)) : [],
+        byCondition: g.columns && st.editable && (obj.by_condition || []).length < MOST_CONDITIONS,
       });
     });
   }
@@ -641,7 +686,12 @@
      editor; a blank override cell takes the columns before it. */
   function fieldTable(host, st, fields, obj, cols, o = {}) {
     const ed = st.editable;
-    const head = cols.length || o.canAdd?.length;
+    const adds = o.canAdd?.length || o.byCondition;
+    const head = cols.length || adds;
+    /* An override by condition is headed by its condition, which opens its editor. */
+    const colHead = c => (c.when == null ? c.label
+      : ed ? html`<button type="button" class="fl-colhead${o.badColumn?.(c.id) ? ' is-bad' : ''}" data-when="${c.when}" aria-label="Condition ${c.when + 1}: ${c.label}" data-tip="Condition ${c.when + 1}">${c.label}</button>`
+        : html`<span class="fl-colhead" data-tip="Condition ${c.when + 1}">${c.label}</span>`);
     const cell = (f, col) => {
       const path = col ? [...col.path, f.key] : [f.key];
       const v = at(obj, path);
@@ -657,12 +707,29 @@
         : html`<td${raw(col ? '' : ' class="fl-all"')}><span class="${cls}">${text}</span></td>`;
     };
     host.innerHTML = String(html`${o.label ? html`<h4 class="fl-gl">${o.label}</h4>` : ''}<div class="fl-tablewrap"><table class="fl-set">
-      ${head ? html`<thead><tr><th scope="col">Setting</th><th scope="col">All</th>${cols.map(c => html`<th scope="col">${c.label}</th>`)}${o.canAdd?.length ? html`<th class="fl-addcol"><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-addcol aria-label="Add column" data-tip="Add column">${icon('plus', 'mq-icon--sm')}</button></th>` : ''}</tr></thead>` : ''}
-      <tbody>${fields.map(f => html`<tr><th scope="row"${raw(f.help ? ` title="${MQ.esc(f.help)}"` : '')}>${f.label}</th>${cell(f, null)}${cols.map(c => cell(f, c))}${o.canAdd?.length ? html`<td></td>` : ''}</tr>`)}</tbody></table></div>`);
+      ${head ? html`<thead><tr><th scope="col">Setting</th><th scope="col">All</th>${cols.map(c => html`<th scope="col">${colHead(c)}</th>`)}${adds ? html`<th class="fl-addcol"><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-addcol aria-label="Add column" data-tip="Add column">${icon('plus', 'mq-icon--sm')}</button></th>` : ''}</tr></thead>` : ''}
+      <tbody>${fields.map(f => html`<tr><th scope="row"${raw(f.help ? ` title="${MQ.esc(f.help)}"` : '')}>${f.label}</th>${cell(f, null)}${cols.map(c => cell(f, c))}${adds ? html`<td></td>` : ''}</tr>`)}</tbody></table></div>`);
     if (!ed) return;
+    /* A new override by condition: its condition first, then its settings in its column. */
+    const addCondition = () => conditionDialog({ label: 'Condition' }, {}, c => { if (!c) return; (obj.by_condition ||= []).push({ when: c }); touched(st); });
     host.onclick = e => {
       const add = e.target.closest('[data-addcol]');
-      if (add) { MQ.menu(add, o.canAdd.map(c => ({ label: c.label, onClick: () => { st.added.add(`${o.group.at}|${c.id}`); settings($('#fl-settings', st.view), st); } })), { align: 'end' }); return; }
+      if (add) {
+        MQ.menu(add, [
+          ...(o.canAdd || []).map(c => ({ label: c.label, onClick: () => { st.added.add(`${o.group.at}|${c.id}`); settings($('#fl-settings', st.view), st); } })),
+          ...(o.byCondition ? [...(o.canAdd?.length ? ['-'] : []), { label: 'Condition', onClick: () => setTimeout(addCondition, 0) }] : []),
+        ], { align: 'end' });
+        return;
+      }
+      const head = e.target.closest('[data-when]');
+      if (head) {
+        const k = Number(head.dataset.when);
+        MQ.menu(head, [
+          { label: 'Edit condition', onClick: () => setTimeout(() => conditionDialog({ label: `Condition ${k + 1}` }, obj.by_condition[k].when, c => { if (!c) return; obj.by_condition[k].when = c; touched(st); }), 0) },
+          { label: 'Remove column', tone: 'bad', onClick: () => { obj.by_condition.splice(k, 1); if (!obj.by_condition.length) delete obj.by_condition; touched(st); } },
+        ]);
+        return;
+      }
       const b = e.target.closest('[data-cell]'); if (!b) return;
       const f = fields.find(x => x.key === b.dataset.key);
       const col = cols.find(c => c.id === b.dataset.cell) || null;
@@ -762,6 +829,9 @@
       const list = input.value.split(',').map(s => s.trim()).filter(Boolean);
       if (!list.length) return { value: undefined, error: p.required ? `${p.label}: required` : '' };
       if (list.some(w => w.length > (p.max || 120))) return { error: `${p.label}: ${p.max || 120} characters at most` };
+      /* A language is an ISO 639-2 code of the form's list. */
+      const unknown = p.from === 'languages' && languageCodes().size && list.find(w => !languageCodes().has(w));
+      if (unknown) return { error: `${p.label}: ${unknown} is no ISO 639-2 code, such as eng` };
       return { value: [...new Set(list)] };
     };
     /* A field drawn in `host` with its reader. */

@@ -2,7 +2,9 @@
 //! with no list of settings of its own (`GET /api/v1/processing/flows/schema`). Each step kind
 //! with its settings, each setting with its type, its range or its choices, its unit and its
 //! words, and whether it differs by height and kind; the columns it differs by; the steps the
-//! compiler adds; the fields of a condition; the output's settings and the flow's own.
+//! compiler adds; the fields of a condition; the output's settings and the flow's own; the
+//! languages a setting names. Each kind says where its steps run (Singularr, Tdarr or the step
+//! runner) and which of its settings move a step elsewhere, as [`super::Step::runs`] decides.
 //!
 //! A setting's `key` is its member in the flow's JSON form, under what holds it, so a form reads
 //! and writes a flow as `PUT` takes it. A choice's value is the model's own value as it
@@ -32,8 +34,9 @@
 //! - `flag`: `true` or `false`, worded by `choices`.
 
 use super::{
-    AudioCodec, AudioDefault, BitDepth, Codec, CompatCodec, DolbyVision, Hdr, Health, Height,
-    ImportMode, Kind, NAME_TOKENS, Scale, StepKind, Then, To, Tracks,
+    AudioCodec, AudioDefault, BitDepth, Codec, CompatCodec, DolbyVision, Format, Hdr, Health,
+    Height, ImportMode, Kind, NAME_TOKENS, PRESETS, Runs, Scale, StepKind, Then, To, Tracks,
+    languages::LANGUAGES,
 };
 use crate::release::{self, HdrFormat, MediaKind, Resolution, Source, VideoCodec};
 use serde::Serialize;
@@ -56,10 +59,14 @@ pub struct Schema {
     /// The output's settings.
     pub output: Vec<Field>,
     /// The fields of a condition: what a flow applies to, what a check holds on, the files that
-    /// take a probe's grainy settings, the files a release group is for.
+    /// take a probe's `over` settings, the files a release group is for, the files an override
+    /// of `by_condition` is for.
     pub condition: Vec<Field>,
     /// The tokens a name template takes, each written `{token}`.
     pub tokens: Vec<&'static str>,
+    /// The languages a setting with `from: "languages"` names: ISO 639-2 codes, each with its
+    /// English name.
+    pub languages: Vec<Choice>,
 }
 
 /// One kind of step.
@@ -72,23 +79,48 @@ pub struct StepForm {
     pub most: Option<usize>,
     /// The part of the output it makes: `video`, `audio` or `subtitles`. `None` for a check.
     pub makes: Option<&'static str>,
-    /// A new step of the kind: settings that pass the checks at save.
+    /// Where a step of the kind runs while none of `moves` holds.
+    pub runs: Runs,
+    /// The settings that move a step of the kind elsewhere: the first that holds says where it
+    /// runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<Move>,
+    /// A new step of the kind: settings that pass the checks at save, but for a `required`
+    /// setting with no default, which a person sets (the probe's threshold).
     pub start: Value,
-    /// Its settings, in groups: one for most kinds; the probe's, the clean and the grainy
+    /// Its settings, in groups: one for most kinds; the probe's, the `under` and the `over`
     /// settings for a probe.
     pub groups: Vec<Group>,
     /// The settings its line in a list of steps shows.
     pub summary: Vec<&'static str>,
 }
 
+/// A setting that moves a step elsewhere. It holds where the setting is one of `values`, or,
+/// with no `values`, where it is set to anything but one of `except`. For a group with columns
+/// it holds where any column or override of `by_condition` sets it so.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Move {
+    /// Where the setting sits in the step's settings: `["cap", "of_source"]`.
+    pub path: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<Value>,
+    /// Where the step then runs.
+    pub runs: Runs,
+}
+
 /// Settings that sit together in a step.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Group {
-    /// Where they sit in the step: the step itself (empty), or a member of it (`clean`).
+    /// Where they sit in the step: the step itself (empty), or a member of it (`under`).
     pub at: &'static str,
     /// The group's words. `None` for a step's own settings.
     pub label: Option<&'static str>,
-    /// They differ by height and kind: each of the schema's `columns` may set them again.
+    /// They differ by height and kind: each of the schema's `columns` may set them again. They
+    /// differ by condition too: each override of `by_condition` (a list, at most
+    /// [`super::MOST_CONDITIONS`]) holds a condition in `when` and settings of the group, and
+    /// the first whose condition holds for a file is laid over every other column.
     pub columns: bool,
     pub fields: Vec<Field>,
 }
@@ -115,6 +147,7 @@ pub struct AddedStep {
     pub label: &'static str,
     /// When it is added, in a few words.
     pub when: &'static str,
+    pub runs: Runs,
 }
 
 /// One setting, or one field of a condition.
@@ -151,8 +184,8 @@ pub struct Field {
     /// A condition's field that can be negated: written under `file.not` for "is not".
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub negate: bool,
-    /// Its choices are the installation's, which the page has: `libraries`, `managers` or
-    /// `roots`.
+    /// Its choices are the installation's, which the page has (`libraries`, `managers` or
+    /// `roots`), or the schema's own `languages`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<&'static str>,
     /// It is set only while another setting holds one of these values: `{key, values}`.
@@ -246,6 +279,35 @@ fn share(key: &'static str, label: &'static str, max: f64) -> Field {
         max: Some(max),
         step: Some(0.01),
         ..field(key, label, "share")
+    }
+}
+
+/// A setting that moves a step to the step runner when it is one of these values.
+fn to_runner(path: Vec<&'static str>, values: Vec<Value>) -> Move {
+    Move {
+        path,
+        values,
+        except: Vec::new(),
+        runs: Runs::Runner,
+    }
+}
+
+/// A setting that moves a step when it is set to anything but these.
+fn set_but(path: Vec<&'static str>, except: Vec<Value>, runs: Runs) -> Move {
+    Move {
+        path,
+        values: Vec::new(),
+        except,
+        runs,
+    }
+}
+
+/// A list of languages of the schema's `languages`.
+fn language_list(key: &'static str, label: &'static str) -> Field {
+    Field {
+        from: Some("languages"),
+        help: Some("ISO 639-2 codes: eng"),
+        ..words(key, label)
     }
 }
 
@@ -365,9 +427,13 @@ fn video_fields(top: bool) -> Vec<Field> {
             ],
         ),
         Field {
-            max: Some(120.0),
-            help: Some("As the encoder names it: p7"),
-            ..field("preset", "Preset", "text")
+            unset: Some("The encoder's own"),
+            help: Some("p1 to p7 for NVENC; ultrafast to placebo for x264 and x265"),
+            ..pick(
+                "preset",
+                "Preset",
+                PRESETS.into_iter().map(|p| choice(p, p)).collect(),
+            )
         },
         Field {
             unset: Some("Source size"),
@@ -410,6 +476,8 @@ fn check_form() -> StepForm {
         label: StepKind::Check.label(),
         most: None,
         makes: None,
+        runs: Runs::Singularr,
+        moves: Vec::new(),
         start: json!({"kind": "check", "when": {"file": {"max_size_gb": 0.048828125}},
                       "then": "skip", "reason": "At most 50 MiB"}),
         groups: vec![Group {
@@ -443,6 +511,8 @@ fn video_form() -> StepForm {
         label: StepKind::Video.label(),
         most: Some(1),
         makes: Some("video"),
+        runs: Runs::Tdarr,
+        moves: video_moves(),
         start: json!({"kind": "video", "codec": "hevc", "quality": {"cq": 23}}),
         groups: vec![Group {
             at: "",
@@ -452,6 +522,18 @@ fn video_form() -> StepForm {
         }],
         summary: vec!["codec", "quality"],
     }
+}
+
+/// What moves video to the step runner: a cap that is a share of the source's bitrate, and
+/// Dolby Vision copied or dropped to its base layer.
+fn video_moves() -> Vec<Move> {
+    vec![
+        set_but(vec!["cap", "of_source"], Vec::new(), Runs::Runner),
+        to_runner(
+            vec!["dolby_vision"],
+            vec![value(DolbyVision::Copy), value(DolbyVision::DropRpu)],
+        ),
+    ]
 }
 
 fn probe_form() -> StepForm {
@@ -468,11 +550,12 @@ fn probe_form() -> StepForm {
         label: StepKind::ChooseByProbe.label(),
         most: Some(1),
         makes: Some("video"),
+        runs: Runs::Runner,
+        moves: Vec::new(),
         start: json!({"kind": "choose_by_probe",
                       "probe": {"codec": "hevc", "quality": {"cq": 20}},
-                      "threshold_kbps": 10000,
-                      "clean": {"codec": "hevc", "quality": {"cq": 20}},
-                      "grainy": {"codec": "hevc", "quality": {"vbr_kbps": 10000, "peak_kbps": 14000}}}),
+                      "under": {"codec": "hevc", "quality": {"cq": 20}},
+                      "over": {"codec": "hevc", "quality": {"vbr_kbps": 10000, "peak_kbps": 14000}}}),
         groups: vec![
             Group {
                 at: "",
@@ -481,11 +564,11 @@ fn probe_form() -> StepForm {
                 fields: vec![
                     required(help(
                         kbps("threshold_kbps", "Threshold"),
-                        "The probe at or below it is clean",
+                        "The probe's peak at or under it takes the under settings; it depends on the library",
                     )),
                     help(
-                        field("grainy_when", "Grainy when", "condition"),
-                        "These files take the grainy settings with no probe",
+                        field("over_when", "Over when", "condition"),
+                        "These files take the over settings with no probe",
                     ),
                 ],
             },
@@ -496,14 +579,14 @@ fn probe_form() -> StepForm {
                 fields: vec![required(probe_codec), required(quality())],
             },
             Group {
-                at: "clean",
-                label: Some("Clean"),
+                at: "under",
+                label: Some("Under the threshold"),
                 columns: true,
                 fields: video_fields(true),
             },
             Group {
-                at: "grainy",
-                label: Some("Grainy"),
+                at: "over",
+                label: Some("Over the threshold"),
                 columns: true,
                 fields: video_fields(true),
             },
@@ -519,6 +602,8 @@ fn quality_search_form() -> StepForm {
         label: StepKind::QualitySearch.label(),
         most: Some(1),
         makes: Some("video"),
+        runs: Runs::Runner,
+        moves: Vec::new(),
         start: json!({"kind": "quality_search", "vmaf_pooled": 95.0,
                       "ladder": {"from": 18, "to": 30, "start": 23}}),
         groups: vec![Group {
@@ -552,6 +637,14 @@ fn audio_form() -> StepForm {
         label: StepKind::Audio.label(),
         most: Some(1),
         makes: Some("audio"),
+        runs: Runs::Tdarr,
+        moves: vec![
+            to_runner(vec!["codec"], vec![value(AudioCodec::Opus)]),
+            to_runner(vec!["default"], vec![value(AudioDefault::Original)]),
+            set_but(vec!["languages"], Vec::new(), Runs::Runner),
+            to_runner(vec!["commentary"], vec![value(Tracks::Drop)]),
+            to_runner(vec!["asr"], vec![json!(true)]),
+        ],
         start: json!({"kind": "audio", "codec": "opus"}),
         groups: vec![Group {
             at: "",
@@ -588,10 +681,7 @@ fn audio_form() -> StepForm {
                             label: "Original and",
                             value: None,
                             bare: false,
-                            fields: vec![required(help(
-                                words("original_and", "Languages"),
-                                "Language codes: eng",
-                            ))],
+                            fields: vec![required(language_list("original_and", "Languages"))],
                         },
                     ],
                     ..field("languages", "Languages", "one_of")
@@ -651,6 +741,16 @@ fn subtitles_form() -> StepForm {
         label: StepKind::Subtitles.label(),
         most: Some(1),
         makes: Some("subtitles"),
+        runs: Runs::Tdarr,
+        moves: vec![
+            set_but(
+                vec!["keep_text"],
+                vec![json!(true), json!(false)],
+                Runs::Runner,
+            ),
+            to_runner(vec!["flag_forced"], vec![json!(true)]),
+            to_runner(vec!["retry_without"], vec![json!(true)]),
+        ],
         start: json!({"kind": "subtitles", "drop_bitmap": true}),
         groups: vec![Group {
             at: "",
@@ -678,10 +778,7 @@ fn subtitles_form() -> StepForm {
                             label: "These languages",
                             value: None,
                             bare: true,
-                            fields: vec![required(help(
-                                words("languages", "Languages"),
-                                "Language codes: eng",
-                            ))],
+                            fields: vec![required(language_list("languages", "Languages"))],
                         },
                     ],
                     ..field("keep_text", "Text subtitles", "one_of")
@@ -701,12 +798,42 @@ fn subtitles_form() -> StepForm {
     }
 }
 
+fn container_form() -> StepForm {
+    StepForm {
+        kind: StepKind::Container.id(),
+        label: StepKind::Container.label(),
+        most: Some(1),
+        makes: None,
+        runs: Runs::Tdarr,
+        moves: Vec::new(),
+        start: json!({"kind": "container"}),
+        groups: vec![Group {
+            at: "",
+            label: None,
+            columns: false,
+            fields: vec![Field {
+                unset: Some("Matroska"),
+                help: Some("Matroska is written with a 1 ms timestamp scale"),
+                ..pick(
+                    "format",
+                    "Format",
+                    vec![choice(Format::Mkv, "Matroska"), choice(Format::Mp4, "MP4")],
+                )
+            }],
+        }],
+        summary: vec!["format"],
+    }
+}
+
 fn verify_form() -> StepForm {
     StepForm {
         kind: StepKind::Verify.id(),
         label: StepKind::Verify.label(),
         most: Some(1),
         makes: None,
+        // Its health check decodes on Tdarr; its other checks are Singularr's at the hand-back.
+        runs: Runs::Singularr,
+        moves: vec![set_but(vec!["health"], Vec::new(), Runs::Tdarr)],
         start: json!({"kind": "verify", "health": "quick"}),
         groups: vec![Group {
             at: "",
@@ -1111,14 +1238,8 @@ fn condition() -> Vec<Field> {
             negate: true,
             ..field("file.channels", "Channels", "choices")
         },
-        help(
-            words("audio_languages", "Audio language"),
-            "Language codes: eng",
-        ),
-        help(
-            words("default_audio_language", "Default audio language"),
-            "Language codes: eng",
-        ),
+        language_list("audio_languages", "Audio language"),
+        language_list("default_audio_language", "Default audio language"),
         flag(
             "file.original_language",
             "Original language",
@@ -1232,6 +1353,7 @@ pub fn schema() -> Schema {
             quality_search_form(),
             audio_form(),
             subtitles_form(),
+            container_form(),
             verify_form(),
         ],
         added: vec![
@@ -1239,16 +1361,22 @@ pub fn schema() -> Schema {
                 kind: StepKind::Join.id(),
                 label: StepKind::Join.label(),
                 when: "Video and audio made apart",
+                runs: StepKind::Join.runs(),
             },
             AddedStep {
                 kind: StepKind::Result.id(),
                 label: StepKind::Result.label(),
                 when: "Every flow",
+                runs: StepKind::Result.runs(),
             },
         ],
         columns: columns(),
         output: output(),
         condition: condition(),
         tokens: NAME_TOKENS.to_vec(),
+        languages: LANGUAGES
+            .iter()
+            .map(|(code, name)| choice(code, *name))
+            .collect(),
     }
 }

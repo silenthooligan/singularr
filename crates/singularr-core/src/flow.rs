@@ -24,6 +24,7 @@ use std::fmt;
 pub mod compare;
 pub mod compile;
 mod condition;
+pub mod languages;
 pub mod name;
 pub mod run;
 pub mod schema;
@@ -67,6 +68,31 @@ pub const NAME_TOKENS: [&str; 12] = [
 ];
 /// The word for the source's own release group in an output's `group` list.
 pub const SOURCE_GROUP: &str = "source";
+/// The presets a video setting names, as the encoders name them: NVENC's `p1` (fastest) to `p7`
+/// (`ffmpeg -h encoder=hevc_nvenc`), and the x264 and x265 presets from `ultrafast` to `placebo`
+/// (x265's documentation, Presets), which QSV takes from `veryfast` to `veryslow`.
+pub const PRESETS: [&str; 17] = [
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+    "p5",
+    "p6",
+    "p7",
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+];
+/// The most `by_condition` overrides one video setting holds: a native flow makes eight
+/// variants at most (`.agent/topics/processing-pipelines.md`, section 5.1).
+pub const MOST_CONDITIONS: usize = 8;
 
 /// Why a flow did not read or was not saved.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -128,10 +154,11 @@ pub struct Spot {
     /// The step, from 1. `None`: the flow's own field, or the output's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step: Option<usize>,
-    /// The part of a step its field sits in: a probe's `probe`, `clean` or `grainy`.
+    /// The part of a step its field sits in: a probe's `probe`, `under` or `over`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part: Option<String>,
-    /// The column of the override its field sits in: `2160p`, `episode`, `episode 1080p`.
+    /// The column of the override its field sits in: `2160p`, `episode`, `episode 1080p`, or
+    /// `condition 1` for the first of `by_condition`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub over: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,7 +204,15 @@ pub enum Refusal {
     QualitySearchWithDolbyVisionCopy { step: usize },
     /// An output imported through a manager, on a flow that serves a folder library.
     ManagerForFolderLibrary,
+    /// A step that runs in the step runner, on an installation where no node runs it: the flow
+    /// saves as a draft, and Apply refuses it ([`Flow::draft`]). `step` counts from 1; `None`
+    /// for a step the compiler adds (`join`).
+    NeedsRunner { step: Option<usize>, kind: StepKind },
 }
+
+/// What Apply of a draft answers, and what a step that needs the step runner reads where no node
+/// runs it.
+pub const NEEDS_RUNNER: &str = "Needs the step runner";
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -197,6 +232,7 @@ impl fmt::Display for Refusal {
             Refusal::ManagerForFolderLibrary => {
                 f.write_str("The output goes to a manager, and the flow serves a folder library.")
             }
+            Refusal::NeedsRunner { .. } => f.write_str(NEEDS_RUNNER),
         }
     }
 }
@@ -206,7 +242,12 @@ impl Refusal {
     pub fn spot(&self) -> Spot {
         match self {
             Refusal::SmartWithoutToolkit { step, .. }
+            | Refusal::NeedsRunner {
+                step: Some(step), ..
+            }
             | Refusal::QualitySearchWithDolbyVisionCopy { step } => Spot::step(*step),
+            // A step the compiler adds follows from the steps: the flow's `steps`.
+            Refusal::NeedsRunner { step: None, .. } => Spot::field("steps"),
             Refusal::CopyWithScale { step } => Spot {
                 field: Some("scale".to_string()),
                 ..Spot::step(*step)
@@ -461,7 +502,39 @@ pub enum Step {
     QualitySearch(QualitySearch),
     Audio(Audio),
     Subtitles(Subtitles),
+    Container(Container),
     Verify(Verify),
+}
+
+/// Where a step runs (`.agent/topics/processing-pipelines.md`, section 5): decisions and the
+/// checks of the output are Singularr's, at the plan and at the hand-back; a transformation runs
+/// on the node, in Tdarr's own plugins where they make it with fixed inputs, else in the step
+/// runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runs {
+    Singularr,
+    Tdarr,
+    Runner,
+}
+
+impl Runs {
+    pub fn id(self) -> &'static str {
+        match self {
+            Runs::Singularr => "singularr",
+            Runs::Tdarr => "tdarr",
+            Runs::Runner => "runner",
+        }
+    }
+
+    /// Its name on a page.
+    pub fn label(self) -> &'static str {
+        match self {
+            Runs::Singularr => "Singularr",
+            Runs::Tdarr => "Tdarr",
+            Runs::Runner => "Step runner",
+        }
+    }
 }
 
 /// The kind of a step a run goes through: the catalog's, and the three the compiler adds.
@@ -474,6 +547,8 @@ pub enum StepKind {
     QualitySearch,
     Audio,
     Subtitles,
+    /// The output's container.
+    Container,
     /// The compiler's: video, audio, subtitles, chapters and attachments into one file.
     Join,
     Verify,
@@ -495,6 +570,7 @@ impl StepKind {
             StepKind::QualitySearch => "quality_search",
             StepKind::Audio => "audio",
             StepKind::Subtitles => "subtitles",
+            StepKind::Container => "container",
             StepKind::Join => "join",
             StepKind::Verify => "verify",
             StepKind::Result => "result",
@@ -511,6 +587,7 @@ impl StepKind {
             StepKind::QualitySearch => "Quality search",
             StepKind::Audio => "Audio",
             StepKind::Subtitles => "Subtitles",
+            StepKind::Container => "Container",
             StepKind::Join => "Join",
             StepKind::Verify => "Verify",
             StepKind::Result => "Result",
@@ -529,6 +606,23 @@ impl StepKind {
                 | StepKind::Audio
                 | StepKind::Subtitles
         )
+    }
+
+    /// Where a step of a kind the compiler adds runs: `join` in the step runner, `result` on
+    /// Tdarr (its graph leaves the output in the run folder), `place` in Singularr's placement
+    /// worker. A kind of the catalog runs where its settings say ([`Step::runs`]); this is where
+    /// it runs with none set.
+    pub fn runs(self) -> Runs {
+        match self {
+            StepKind::Check | StepKind::Place => Runs::Singularr,
+            StepKind::ChooseByProbe | StepKind::QualitySearch | StepKind::Join => Runs::Runner,
+            StepKind::Video
+            | StepKind::Audio
+            | StepKind::Subtitles
+            | StepKind::Container
+            | StepKind::Result => Runs::Tdarr,
+            StepKind::Verify => Runs::Singularr,
+        }
     }
 }
 
@@ -560,8 +654,8 @@ impl Then {
 }
 
 /// Video settings. Every field is optional, so the same shape is a step, an override in
-/// `by_height` or `by_kind`, and each of a probe's two settings: a field an override sets
-/// replaces the one below it.
+/// `by_height`, `by_kind` or `by_condition`, and each of a probe's two settings: a field an
+/// override sets replaces the one below it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
@@ -574,7 +668,8 @@ pub struct Video {
     pub cap: Option<Cap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bit_depth: Option<BitDepth>,
-    /// The encoder's preset, as the encoder names it (`p7`).
+    /// The encoder's preset, one of [`PRESETS`] (`p7`). A stored flow may hold another word: it
+    /// reads, and the checks at save refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     /// Scale a larger picture down to this. `None`: the source's size.
@@ -591,6 +686,13 @@ pub struct Video {
     /// `by_height` of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_kind: Option<Box<ByKind>>,
+    /// Settings for the files a condition holds for, each with its `when`, laid over every other:
+    /// the first that holds for a file is its. The plan decides, with the file's facts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_condition: Vec<Video>,
+    /// The files an override of `by_condition` is for. Set there alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Box<Condition>>,
 }
 
 /// Video settings by height class.
@@ -778,18 +880,32 @@ impl DolbyVision {
     }
 }
 
-/// A probe encode picks one of two video settings: `clean` when the probe's bitrate is at or
-/// below the threshold, else `grainy`. A file `grainy_when` matches takes `grainy` with no probe.
+/// A probe encode picks one of two video settings: `under` when the probe's peak bitrate is at
+/// or under the threshold, else `over`. A file `over_when` holds for takes `over` with no probe.
+/// The words a flow writes are `under`, `over` and `over_when`; `clean`, `grainy` and
+/// `grainy_when`, the words before them, still read, and `run.json` (schema 2) keeps them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChooseByProbe {
     /// The probe's encode: a codec and a quality.
     pub probe: Video,
+    /// Required, with no default: it depends on the library. A flow without it reads as 0, which
+    /// the checks at save refuse at its field.
+    #[serde(default)]
     pub threshold_kbps: u32,
+    /// The settings at or under the threshold.
+    #[serde(rename = "under", alias = "clean")]
     pub clean: Video,
+    /// The settings over it.
+    #[serde(rename = "over", alias = "grainy")]
     pub grainy: Video,
-    /// The files that take the grainy settings without a probe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The files that take the `over` settings without a probe.
+    #[serde(
+        rename = "over_when",
+        alias = "grainy_when",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub grainy_when: Option<Condition>,
 }
 
@@ -1022,6 +1138,33 @@ impl<'de> Deserialize<'de> for TextTracks {
             }
         }
         d.deserialize_any(V)
+    }
+}
+
+/// The output's container. Matroska is written with a 1 ms timestamp scale, the format's own
+/// default and the one the step runner's join writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Container {
+    /// `None`: Matroska.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<Format>,
+}
+
+/// A container format, as its extension writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    Mkv,
+    Mp4,
+}
+
+impl Format {
+    pub fn id(self) -> &'static str {
+        match self {
+            Format::Mkv => "mkv",
+            Format::Mp4 => "mp4",
+        }
     }
 }
 
@@ -1342,7 +1485,9 @@ pub struct RunStep {
 /// What the installation offers a flow, for the checks at save.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Installation<'a> {
-    /// A Tdarr node runs the toolkit, so smart steps can run.
+    /// A Tdarr node runs the toolkit, so smart steps can run. The toolkit is the step runner of
+    /// today (contract 2): a step that runs in the step runner needs it, and it confirms a
+    /// track's language by speech (`asr`), which no integration of the product offers.
     pub toolkit: bool,
     /// The queue roots, each with the folders it holds already. A flow may name these alone, and
     /// its key may name none of the folders of a root it serves. An empty list is not checked.
@@ -1360,7 +1505,57 @@ impl Step {
             Step::QualitySearch(_) => StepKind::QualitySearch,
             Step::Audio(_) => StepKind::Audio,
             Step::Subtitles(_) => StepKind::Subtitles,
+            Step::Container(_) => StepKind::Container,
             Step::Verify(_) => StepKind::Verify,
+        }
+    }
+
+    /// Where the step runs, by its settings (`.agent/topics/processing-pipelines.md`, sections
+    /// 4 and 5). A check and the checks of the output are Singularr's. Video runs on Tdarr unless
+    /// a setting of it, or of one of its overrides, caps by the source's bitrate or copies or
+    /// drops Dolby Vision's RPU (a file Dolby Vision stops is stopped at the plan). Audio runs on
+    /// Tdarr when it copies, adds a compatibility track and drops tracks by codec; encoding,
+    /// the original language's default, the languages kept, dropping commentary and a language
+    /// by speech run in the step runner. Subtitles run on Tdarr to drop tracks by codec, in the
+    /// step runner for languages, a forced flag and a retry without them. Verify decodes on
+    /// Tdarr (its health check); its other checks are Singularr's at the hand-back. A probe and
+    /// a quality search run in the step runner; the container on Tdarr.
+    pub fn runs(&self) -> Runs {
+        match self {
+            Step::Check(_) => Runs::Singularr,
+            Step::ChooseByProbe(_) | Step::QualitySearch(_) => Runs::Runner,
+            Step::Video(v) => {
+                let runner = v.overrides().into_iter().any(|o| {
+                    o.cap.is_some_and(|c| c.of_source.is_some())
+                        || matches!(
+                            o.dolby_vision,
+                            Some(DolbyVision::Copy | DolbyVision::DropRpu)
+                        )
+                });
+                if runner { Runs::Runner } else { Runs::Tdarr }
+            }
+            Step::Audio(a) => {
+                let runner = a.codec == Some(AudioCodec::Opus)
+                    || a.default == Some(AudioDefault::Original)
+                    || a.languages.is_some()
+                    || a.commentary == Some(Tracks::Drop)
+                    || a.asr == Some(true);
+                if runner { Runs::Runner } else { Runs::Tdarr }
+            }
+            Step::Subtitles(s) => {
+                let runner = matches!(s.keep_text, Some(TextTracks::Languages(_)))
+                    || s.flag_forced == Some(true)
+                    || s.retry_without == Some(true);
+                if runner { Runs::Runner } else { Runs::Tdarr }
+            }
+            Step::Container(_) => Runs::Tdarr,
+            Step::Verify(v) => {
+                if v.health.is_some() {
+                    Runs::Tdarr
+                } else {
+                    Runs::Singularr
+                }
+            }
         }
     }
 
@@ -1395,9 +1590,20 @@ impl Step {
             Step::Subtitles(s) => {
                 s.keep_text.is_some() || s.flag_forced.is_some() || s.retry_without.is_some()
             }
+            Step::Container(_) => false,
             Step::Verify(v) => {
                 v.tracks_agree.is_some() || v.video_coverage.is_some() || v.size.is_some()
             }
+        }
+    }
+
+    /// The step's video settings as written: a video step's own, a probe's `under` and `over`
+    /// (its probe encode takes no override).
+    pub fn video_settings(&self) -> Vec<&Video> {
+        match self {
+            Step::Video(v) => vec![v],
+            Step::ChooseByProbe(p) => vec![&p.clean, &p.grainy],
+            _ => Vec::new(),
         }
     }
 
@@ -1413,6 +1619,37 @@ impl Step {
                 grainy_when: p.grainy_when.clone(),
             })),
             other => other.clone(),
+        }
+    }
+
+    /// This step with its video settings resolved for a file: by its height and kind, then the
+    /// first override of `by_condition` that holds for its facts. With each video setting's
+    /// override taken, from 0, in the order of the step's settings (a probe's `under`, then
+    /// `over`).
+    pub fn resolve_file(
+        &self,
+        height: Option<Height>,
+        kind: Option<Kind>,
+        file: &FileFacts<'_>,
+    ) -> (Step, Vec<Option<usize>>) {
+        match self {
+            Step::Video(v) => {
+                let (out, taken) = v.resolve_file(height, kind, file);
+                (Step::Video(out), vec![taken])
+            }
+            Step::ChooseByProbe(p) => {
+                let (under, a) = p.clean.resolve_file(height, kind, file);
+                let (over, b) = p.grainy.resolve_file(height, kind, file);
+                let step = Step::ChooseByProbe(Box::new(ChooseByProbe {
+                    probe: p.probe.resolve(height, kind),
+                    threshold_kbps: p.threshold_kbps,
+                    clean: under,
+                    grainy: over,
+                    grainy_when: p.grainy_when.clone(),
+                }));
+                (step, vec![a, b])
+            }
+            other => (other.clone(), Vec::new()),
         }
     }
 }
@@ -1453,6 +1690,8 @@ impl Video {
         let mut out = Video {
             by_height: None,
             by_kind: None,
+            by_condition: Vec::new(),
+            when: None,
             ..self.clone()
         };
         if let (Some(h), Some(by)) = (height, self.by_height.as_deref())
@@ -1473,14 +1712,62 @@ impl Video {
         out
     }
 
-    /// Every way this setting resolves: for no height and no kind, and for each height and kind.
+    /// The settings a file gets: [`Video::resolve`], then the first override of `by_condition`
+    /// whose `when` holds for the file, and which one it was, from 0.
+    pub fn resolve_file(
+        &self,
+        height: Option<Height>,
+        kind: Option<Kind>,
+        file: &FileFacts<'_>,
+    ) -> (Video, Option<usize>) {
+        let mut out = self.resolve(height, kind);
+        let taken = self
+            .by_condition
+            .iter()
+            .position(|o| o.when.as_ref().is_some_and(|w| w.matches(file).is_some()));
+        if let Some(i) = taken {
+            out.lay(&self.by_condition[i]);
+        }
+        (out, taken)
+    }
+
+    /// Every way this setting resolves: for no height and no kind, and for each height and kind,
+    /// each alone and with each override of `by_condition` laid over it.
     fn resolutions(&self) -> Vec<Video> {
         let heights = [None, Some(Height::P1080), Some(Height::P2160)];
         let kinds = [None, Some(Kind::Movie), Some(Kind::Episode)];
-        heights
-            .iter()
-            .flat_map(|h| kinds.iter().map(move |k| self.resolve(*h, *k)))
-            .collect()
+        let mut out = Vec::new();
+        for h in heights {
+            for k in kinds {
+                let base = self.resolve(h, k);
+                for o in &self.by_condition {
+                    let mut laid = base.clone();
+                    laid.lay(o);
+                    out.push(laid);
+                }
+                out.push(base);
+            }
+        }
+        out
+    }
+
+    /// These settings and every override's, as they are written: `by_height`'s, `by_kind`'s, a
+    /// kind's `by_height` and `by_condition`'s.
+    pub fn overrides(&self) -> Vec<&Video> {
+        let mut out = vec![self];
+        if let Some(by) = self.by_height.as_deref() {
+            out.extend(by.p1080.iter().chain(by.p2160.iter()));
+        }
+        if let Some(by) = self.by_kind.as_deref() {
+            for o in by.movie.iter().chain(by.episode.iter()) {
+                out.push(o);
+                if let Some(inner) = o.by_height.as_deref() {
+                    out.extend(inner.p1080.iter().chain(inner.p2160.iter()));
+                }
+            }
+        }
+        out.extend(self.by_condition.iter());
+        out
     }
 }
 
@@ -1635,6 +1922,38 @@ impl Flow {
         self.check_refusals(at).map_err(FlowError::Refused)
     }
 
+    /// Hold the flow to what a save takes on this installation: [`Flow::check`], but for a step
+    /// that needs the step runner where no node runs it. That flow saves as a draft
+    /// ([`Flow::draft`]), which Apply refuses.
+    pub fn check_save(&self, at: &Installation<'_>) -> Result<(), FlowError> {
+        self.check_fields(at)?;
+        self.check_kept(at).map_err(FlowError::Refused)
+    }
+
+    /// The first step a run goes through ([`Flow::run_steps`]) that runs in the step runner,
+    /// with its kind: one of the flow's own, from 1, or `None` for a step the compiler adds.
+    /// The added steps count: `join`, where video and audio are made by steps of their own,
+    /// runs in the step runner even when every step of the flow runs on Tdarr.
+    pub fn needs_runner(&self) -> Option<(Option<usize>, StepKind)> {
+        self.run_steps().into_iter().find_map(|r| {
+            let runs = match r.step.and_then(|i| self.steps.get(i)) {
+                Some(own) => own.runs(),
+                None => r.kind.runs(),
+            };
+            (runs == Runs::Runner).then_some((r.step.map(|i| i + 1), r.kind))
+        })
+    }
+
+    /// The flow is a draft on this installation: a step of it runs in the step runner, and no
+    /// node runs it. It saves; Apply refuses it with [`NEEDS_RUNNER`].
+    pub fn draft(&self, at: &Installation<'_>) -> Option<Refusal> {
+        if at.toolkit {
+            return None;
+        }
+        self.needs_runner()
+            .map(|(step, kind)| Refusal::NeedsRunner { step, kind })
+    }
+
     fn check_fields(&self, at: &Installation<'_>) -> Result<(), FlowError> {
         if !valid_key(&self.key) {
             return Err(invalid_at(
@@ -1745,7 +2064,9 @@ impl Flow {
         }
         // Verify checks what the steps before it made, and `join` follows the last of those.
         if let Some(v) = self.steps.iter().position(|s| s.kind() == StepKind::Verify)
-            && let Some(after) = self.steps[v + 1..].iter().find(|s| s.kind().makes())
+            && let Some(after) = self.steps[v + 1..]
+                .iter()
+                .find(|s| s.kind().makes() || s.kind() == StepKind::Container)
         {
             return Err(FlowError::At(
                 Spot::step(v + 1),
@@ -1753,6 +2074,57 @@ impl Flow {
                     "Step {}: verify follows every step that makes video, audio or subtitles, and a {} step comes after it.",
                     v + 1,
                     after.kind().id()
+                ),
+            ));
+        }
+        // The container holds what the steps before it made.
+        if let Some(c) = self
+            .steps
+            .iter()
+            .position(|s| s.kind() == StepKind::Container)
+        {
+            if let Some(after) = self.steps[c + 1..].iter().find(|s| s.kind().makes()) {
+                return Err(FlowError::At(
+                    Spot::step(c + 1),
+                    format!(
+                        "Step {}: container follows every step that makes video, audio or subtitles, and a {} step comes after it.",
+                        c + 1,
+                        after.kind().id()
+                    ),
+                ));
+            }
+            // MP4 holds no image subtitles (PGS, VobSub): the flow drops them first.
+            let drops_images = self
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Subtitles(t) if t.drop_bitmap == Some(true)));
+            if let Step::Container(Container {
+                format: Some(Format::Mp4),
+            }) = &self.steps[c]
+                && !drops_images
+            {
+                return Err(FlowError::At(
+                    Spot::in_step(c + 1, "", "format"),
+                    format!(
+                        "Step {}: MP4 holds no image subtitles. Drop them in a subtitles step first.",
+                        c + 1
+                    ),
+                ));
+            }
+        }
+        // A track's language confirmed by speech needs speech recognition, which no integration
+        // of the product offers (D-2026-12-14-45); the toolkit's own still does.
+        if !at.toolkit
+            && let Some(i) = self
+                .steps
+                .iter()
+                .position(|s| matches!(s, Step::Audio(a) if a.asr == Some(true)))
+        {
+            return Err(FlowError::At(
+                Spot::in_step(i + 1, "", "asr"),
+                format!(
+                    "Step {}: `asr` needs an integration that offers speech recognition.",
+                    i + 1
                 ),
             ));
         }
@@ -1806,14 +2178,14 @@ impl Flow {
                 kind: s.kind(),
             });
         }
+        self.check_kept(at)
+    }
+
+    /// The refusals at save but the toolkit's.
+    fn check_kept(&self, at: &Installation<'_>) -> Result<(), Refusal> {
         let mut dolby_vision_copied = false;
         for (i, step) in self.steps.iter().enumerate() {
-            let settings: Vec<&Video> = match step {
-                Step::Video(v) => vec![v],
-                Step::ChooseByProbe(p) => vec![&p.clean, &p.grainy],
-                _ => Vec::new(),
-            };
-            for v in settings {
+            for v in step.video_settings() {
                 for r in v.resolutions() {
                     if r.codec == Some(Codec::Copy) && r.scale.is_some() {
                         return Err(Refusal::CopyWithScale { step: i + 1 });
@@ -1861,6 +2233,18 @@ fn check_words(list: &[String], at: &str) -> Result<(), FlowError> {
         )));
     }
     Ok(())
+}
+
+/// A list of languages: [`check_words`], each an ISO 639-2 code of [`languages::LANGUAGES`].
+fn check_languages(list: &[String], at: &str) -> Result<(), FlowError> {
+    check_words(list, at)?;
+    match list.iter().find(|w| !languages::is_code(w)) {
+        Some(w) => Err(invalid(format!(
+            "`{at}` holds ISO 639-2 language codes such as eng, not `{}`.",
+            w.escape_debug()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Reasons by setting: at most [`MOST_ITEMS`], each naming a setting and saying why in words.
@@ -2062,10 +2446,14 @@ fn check_condition(c: &Condition, at: &str) -> Result<(), FlowError> {
         (&c.libraries, "libraries"),
         (&c.managers, "managers"),
         (&c.container, "container"),
+    ] {
+        check_words(list, &format!("{at}.{what}"))?;
+    }
+    for (list, what) in [
         (&c.audio_languages, "audio_languages"),
         (&c.default_audio_language, "default_audio_language"),
     ] {
-        check_words(list, &format!("{at}.{what}"))?;
+        check_languages(list, &format!("{at}.{what}"))?;
     }
     if c.dolby_vision_profile.len() > MOST_ITEMS {
         return Err(invalid(format!(
@@ -2206,9 +2594,65 @@ fn check_video(v: &Video, n: usize, what: &str, top: bool) -> Result<(), FlowErr
     }
     if v.preset
         .as_ref()
-        .is_some_and(|p| p.trim().is_empty() || p.chars().count() > LONGEST)
+        .is_some_and(|p| !PRESETS.contains(&p.as_str()))
     {
-        return Err(at("preset", "`preset` names the encoder's preset."));
+        return Err(at(
+            "preset",
+            "`preset` is one of the encoder's presets: p1 to p7, or ultrafast to placebo.",
+        ));
+    }
+    if v.when.is_some() {
+        return Err(at(
+            "by_condition",
+            "`when` belongs to an override of `by_condition`.",
+        ));
+    }
+    if !v.by_condition.is_empty() {
+        if !top {
+            return Err(at(
+                "by_condition",
+                "`by_condition` sits on a step's own settings.",
+            ));
+        }
+        if v.by_condition.len() > MOST_CONDITIONS {
+            return Err(at(
+                "by_condition",
+                &format!("`by_condition` holds {MOST_CONDITIONS} overrides at most."),
+            ));
+        }
+        for (i, o) in v.by_condition.iter().enumerate() {
+            let column = format!("condition {}", i + 1);
+            let in_column = |field: &str, why: &str| {
+                FlowError::At(
+                    Spot {
+                        over: Some(column.clone()),
+                        ..Spot::in_step(n, what, field)
+                    },
+                    format!("Step {n}, {what}: {why}"),
+                )
+            };
+            let Some(when) = o.when.as_ref().filter(|w| !w.is_empty()) else {
+                return Err(in_column(
+                    "when",
+                    "an override of `by_condition` needs a condition in `when`.",
+                ));
+            };
+            check_condition(when, "when").map_err(|e| match e {
+                FlowError::Invalid(why) => in_column("when", &why),
+                other => other,
+            })?;
+            if o.by_height.is_some() || o.by_kind.is_some() || !o.by_condition.is_empty() {
+                return Err(in_column(
+                    "by_condition",
+                    "an override of `by_condition` holds settings, nothing deeper.",
+                ));
+            }
+            let own = Video {
+                when: None,
+                ..o.clone()
+            };
+            check_video(&own, n, what, false).map_err(|e| e.over(column.clone()))?;
+        }
     }
     if let Some(by) = v.by_height.as_deref() {
         if !top {
@@ -2348,17 +2792,20 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
             }
             check_video(probe, n, "probe", true)?;
             if p.threshold_kbps == 0 {
-                return Err(at("threshold_kbps", "`threshold_kbps` is above 0."));
+                return Err(at(
+                    "threshold_kbps",
+                    "`threshold_kbps` is required, above 0: it depends on the library.",
+                ));
             }
-            check_video(&p.clean, n, "clean", true)?;
-            check_video(&p.grainy, n, "grainy", true)?;
-            copy_takes_nothing(&p.clean, n, "clean")?;
-            copy_takes_nothing(&p.grainy, n, "grainy")?;
+            check_video(&p.clean, n, "under", true)?;
+            check_video(&p.grainy, n, "over", true)?;
+            copy_takes_nothing(&p.clean, n, "under")?;
+            copy_takes_nothing(&p.grainy, n, "over")?;
             if let Some(when) = &p.grainy_when {
                 if when.is_empty() {
-                    return Err(at("grainy_when", "`grainy_when` needs a condition."));
+                    return Err(at("over_when", "`over_when` needs a condition."));
                 }
-                check_condition(when, "grainy_when").map_err(placed("grainy_when"))?;
+                check_condition(when, "over_when").map_err(placed("over_when"))?;
             }
         }
         Step::QualitySearch(q) => {
@@ -2427,7 +2874,7 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                         "`original_and` lists one language or more.",
                     ));
                 }
-                check_words(list, "original_and").map_err(placed("languages"))?;
+                check_languages(list, "original_and").map_err(placed("languages"))?;
             }
         }
         Step::Subtitles(s) => {
@@ -2441,9 +2888,11 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
                         "`keep_text` is true, false or a list of languages.",
                     ));
                 }
-                check_words(list, "keep_text").map_err(placed("keep_text"))?;
+                check_languages(list, "keep_text").map_err(placed("keep_text"))?;
             }
         }
+        // Matroska or MP4, as the model reads it: nothing to hold.
+        Step::Container(_) => {}
         Step::Verify(v) => {
             if *v == Verify::default() {
                 return Err(at("", "a verify step needs a check."));
@@ -2544,6 +2993,13 @@ fn check_output(o: &Output) -> Result<(), FlowError> {
                 return Err(invalid_at(
                     "output.name",
                     "A name template is 1 to 120 characters.",
+                ));
+            }
+            // Its text goes into a file's name, as a release group does: no control character.
+            if t.chars().any(char::is_control) {
+                return Err(invalid_at(
+                    "output.name",
+                    "A name template holds no control character, a newline among them.",
                 ));
             }
             template_tokens(t)

@@ -1440,6 +1440,89 @@ async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
     t.drop_db().await;
 }
 
+/// Where no node runs the step runner, a flow with a step of it, its own or the compiler's join,
+/// saves as a draft: the card and Apply refuse it with "Needs the step runner", and nothing is
+/// written to Tdarr. `asr` is refused at save, at its field: no integration offers speech
+/// recognition.
+#[tokio::test]
+async fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
+    let Some(t) = TestDb::new("controller_draft").await else {
+        return;
+    };
+    let dir = flows_folder("draft");
+    let controller = dir.join("_controller.toml");
+    let config = std::fs::read_to_string(&controller)
+        .unwrap()
+        .replace("launcher = \"/toolkit/run\"", "");
+    std::fs::write(controller, config).unwrap();
+    let path = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, path);
+    allow_every_action(&st).await;
+    let app = routes::router(st.clone());
+    // The folder's flow encodes its audio as Opus, in the step runner: it reads, as a draft.
+    let (status, list) = call(&app, "GET", "/api/v1/processing/flows", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["controller"]["runner"], false, "{list}");
+    assert_eq!(list["flows"][0]["key"], "convert-hevc", "{list}");
+    assert_eq!(list["flows"][0]["draft"], true, "{list}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let at = "/api/v1/processing/flows/convert-hevc";
+    let (_, one) = call(&app, "GET", at, None).await;
+    assert_eq!(one["cards"][0]["runs"], "tdarr", "{one}");
+    assert_eq!(one["cards"][1]["runs"], "runner", "{one}");
+    let mut flow = one["flow"].clone();
+    let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"], true);
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["enabled"], false, "{card}");
+    assert_eq!(card["apply"]["reason"], "Needs the step runner", "{card}");
+    let (status, refused) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Needs the step runner"),
+        "{refused}"
+    );
+    assert!(fake.writes().is_empty());
+    // Language by speech is refused at its field.
+    flow["steps"][1]["asr"] = json!(true);
+    let (status, refused) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["spot"],
+        json!({"step": 2, "field": "asr"}),
+        "{refused}"
+    );
+    // Audio Tdarr's own plugins make: the step runs on Tdarr, but video and audio made apart are
+    // joined by the compiler's join, in the step runner. Still a draft, and Apply says so.
+    flow["steps"][1] = json!({"kind": "audio", "codec": "copy"});
+    let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"], true, "{saved}");
+    assert_eq!(saved["cards"][1]["runs"], "tdarr", "{saved}");
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["reason"], "Needs the step runner", "{card}");
+    // Without the audio step nothing is joined: no draft.
+    flow["steps"].as_array_mut().unwrap().remove(1);
+    let (status, saved) = call(&app, "PUT", at, Some(flow)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"], false, "{saved}");
+    assert!(fake.writes().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
 /// An apply whose flow Tdarr refuses fails in Tdarr's words, and its libraries are never written:
 /// no library runs a flow Tdarr did not take.
 #[tokio::test]

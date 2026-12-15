@@ -4,16 +4,19 @@
 //!
 //! - **The plan** evaluates every `check` and every `grainy_when` of the flow against the file
 //!   (the toolkit evaluates no condition), resolves each step's settings for the file's height
-//!   class and kind (`by_height`, `by_kind`), lays over them the settings a person chose, and says
-//!   where the output goes. A check that holds skips the run (not needed) or stops it; the plan
+//!   class and kind (`by_height`, `by_kind`) and the first `by_condition` override that holds for
+//!   it, lays over them the settings a person chose, and says where the output goes. A check that holds skips the run (not needed) or stops it; the plan
 //!   says which, with the file's value and why.
 //! - **run.json** is the plan written for the toolkit: the run, the flow version, the source,
 //!   the manager's ids, the title's original language, the queue file's name, the steps with
 //!   their settings and verdicts, and the output. Its fields are the ones the toolkit's launcher
-//!   and step runner read, and its shape is the one T1's fixtures hold.
+//!   and step runner read, and its shape is the one T1's fixtures hold. A probe's settings keep
+//!   the words of schema 2 there: `clean`, `grainy` and `grainy_when` for the flow's `under`,
+//!   `over` and `over_when`.
 
 use super::{
     After, Condition, FileFacts, Flow, Height, ImportMode, Kind, Step, StepKind, Then, To,
+    check_step,
 };
 use crate::policy::EvalContext;
 use crate::release::ParsedRelease;
@@ -32,6 +35,17 @@ pub const PASS: &str = "pass";
 pub const GRAINY: &str = "grainy";
 /// A `grainy_when` that does not hold: the probe encode decides on the node.
 pub const PROBE: &str = "probe";
+/// An override of `by_condition` whose condition holds: the file takes its settings.
+pub const TAKEN: &str = "taken";
+/// What a plan check of `by_condition` is: the overrides asked in order, up to the first that
+/// holds.
+pub const BY_CONDITION: &str = "by_condition";
+/// The words of a probe's settings in `run.json`, schema 2, by the flow's own.
+const SCHEMA_2_WORDS: [(&str, &str); 3] = [
+    ("under", "clean"),
+    ("over", "grainy"),
+    ("over_when", "grainy_when"),
+];
 
 /// What the plan decides for the file: it runs, it is not needed (a check skips it), or a check
 /// stops it.
@@ -122,7 +136,9 @@ pub struct PlannedStep {
 pub struct PlannedCheck {
     /// The run step it is.
     pub index: usize,
-    /// `check`, or `grainy_when` for the condition of a choose by probe.
+    /// `check`, `grainy_when` for the condition of a choose by probe, or `by_condition` for an
+    /// override of a video setting (`under.by_condition` and `over.by_condition` for a probe's),
+    /// whose outcome is `taken` or `pass`.
     pub what: String,
     pub reason: Option<String>,
     /// What a check that holds does: `skip` or `stop`. `None` for a `grainy_when`.
@@ -316,18 +332,27 @@ pub fn value_of(c: &Condition, f: &Facts) -> Value {
     Value::String(parts.join(", "))
 }
 
-/// A step's settings in the flow's JSON form, without its `kind`.
+/// A step's settings in the flow's JSON form, without its `kind`, a probe's in the words of
+/// schema 2 ([`SCHEMA_2_WORDS`]).
 fn settings_of(step: &Step) -> Value {
     let mut v = serde_json::to_value(step).unwrap_or(Value::Null);
     if let Some(map) = v.as_object_mut() {
         map.remove("kind");
+        if matches!(step, Step::ChooseByProbe(_)) {
+            for (word, old) in SCHEMA_2_WORDS {
+                if let Some(value) = map.remove(word) {
+                    map.insert(old.to_string(), value);
+                }
+            }
+        }
     }
     v
 }
 
 /// The chosen settings laid over a step's: each member replaces the flow's. `Err` when the step
-/// does not read with them.
-fn lay_chosen(step: &Step, over: &Map<String, Value>) -> Result<Step, PlanError> {
+/// does not read with them, or the laid step fails the checks a save holds a step to (a
+/// language outside ISO 639-2 among them), naming the field. `n` is the step, from 1.
+fn lay_chosen(step: &Step, over: &Map<String, Value>, n: usize) -> Result<Step, PlanError> {
     let mut v = serde_json::to_value(step).unwrap_or(Value::Null);
     if let Some(map) = v.as_object_mut() {
         for (k, val) in over {
@@ -339,12 +364,20 @@ fn lay_chosen(step: &Step, over: &Map<String, Value>) -> Result<Step, PlanError>
             map.insert(k.clone(), val.clone());
         }
     }
-    serde_json::from_value(v).map_err(|e| {
+    let laid: Step = serde_json::from_value(v).map_err(|e| {
         PlanError::Chosen(format!(
             "The chosen {} settings do not read: {e}",
             step.kind().id()
         ))
-    })
+    })?;
+    check_step(&laid, n).map_err(|e| {
+        let kind = step.kind().id();
+        PlanError::Chosen(match e.spot().and_then(|s| s.field) {
+            Some(field) => format!("The chosen {kind} setting `{field}` is refused: {e}"),
+            None => format!("The chosen {kind} settings are refused: {e}"),
+        })
+    })?;
+    Ok(laid)
 }
 
 /// The plan of one file through one flow. `chosen` holds the settings a person chose, by step
@@ -375,9 +408,35 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
             });
             continue;
         };
-        let mut step = own.resolve(height, kind);
+        let (mut step, taken) = own.resolve_file(height, kind, &file);
+        let parts: &[&str] = match own {
+            Step::ChooseByProbe(_) => &["under", "over"],
+            _ => &[""],
+        };
+        for ((setting, part), taken) in own.video_settings().into_iter().zip(parts).zip(taken) {
+            // The overrides asked in order, up to the first that holds: each with the file's
+            // value of what it asks.
+            let asked = taken.map_or(setting.by_condition.len(), |i| i + 1);
+            for o in &setting.by_condition[..asked] {
+                let Some(when) = &o.when else { continue };
+                let holds = when.matches(&file);
+                checks.push(PlannedCheck {
+                    index: rs.index,
+                    what: if part.is_empty() {
+                        BY_CONDITION.to_string()
+                    } else {
+                        format!("{part}.{BY_CONDITION}")
+                    },
+                    reason: None,
+                    then: None,
+                    value: value_of(when, facts),
+                    outcome: if holds.is_some() { TAKEN } else { PASS }.to_string(),
+                    holds,
+                });
+            }
+        }
         if let Some(over) = chosen.get(step.kind().id()) {
-            step = lay_chosen(&step, over)?;
+            step = lay_chosen(&step, over, rs.step.unwrap_or(rs.index) + 1)?;
         }
         let verdict = match &step {
             Step::Check(c) => {
@@ -920,6 +979,21 @@ to = "in_place"
             json!({"codec": "mp3"}).as_object().unwrap().clone(),
         )]);
         assert!(matches!(plan(&flow, &f, &wrong), Err(PlanError::Chosen(_))));
+        // A chosen language is an ISO 639-2 code of the list, as a saved one is: refused at its
+        // field.
+        for hostile in ["; rm -rf /", "-i http://x", "../", "'", "\"", "\n", "en"] {
+            let chosen = Chosen::from([(
+                "audio".to_string(),
+                json!({"languages": {"original_and": [hostile]}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )]);
+            let Err(PlanError::Chosen(why)) = plan(&flow, &f, &chosen) else {
+                panic!("{hostile:?} is refused");
+            };
+            assert!(why.contains("`languages`"), "{hostile:?}: {why}");
+        }
     }
 
     #[test]

@@ -235,7 +235,7 @@ pub fn read_folder(path: &str) -> Folder {
             ));
             continue;
         }
-        if let Err(e) = flow.check(&at) {
+        if let Err(e) = flow.check_save(&at) {
             out.problems
                 .push(FolderProblem::new(&name, "Refused", Some(e.to_string())));
             continue;
@@ -467,10 +467,14 @@ pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
 }
 
 /// What the compiler writes for the flow, with the folder's controller and template; why not
-/// when it cannot.
+/// when it cannot. A draft (a step that needs the step runner, where no node runs it) is never
+/// written: "Needs the step runner".
 pub fn written(flow: &Flow, folder: Option<&Folder>) -> Result<Compiled, String> {
     let folder = folder.ok_or("No flows folder")?;
     let controller = folder.controller.as_ref().ok_or("No controller file")?;
+    if let Some(draft) = flow.draft(&installation(Some(controller))) {
+        return Err(draft.to_string());
+    }
     let stock = flow.output.to == singularr_core::flow::To::CheckOnly;
     let launcher = match controller.launcher.as_deref() {
         Some(path) => path,

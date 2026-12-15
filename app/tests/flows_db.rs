@@ -396,6 +396,7 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
             "quality_search",
             "audio",
             "subtitles",
+            "container",
             "verify"
         ]
     );
@@ -828,5 +829,78 @@ to = "in_place"
     assert_eq!(saved_events(&t.pool).await.len(), 8);
 
     let _ = std::fs::remove_dir_all(&dir);
+    t.drop_db().await;
+}
+
+/// A version saved in the probe's words of an earlier release (`clean`, `grainy`,
+/// `grainy_when`) is answered in today's (`under`, `over`, `over_when`): two versions of the
+/// same settings compare as the same. A version the model does not read is answered as stored.
+#[tokio::test]
+async fn each_version_is_answered_in_the_words_of_the_model() {
+    let Some(t) = TestDb::new("flows_versions").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let state = state(&t.pool, journal.clone(), &[]);
+    let author = "user:owner@example.com";
+    let old = json!({"key": "master", "name": "Master",
+        "steps": [{"kind": "choose_by_probe", "probe": {"codec": "hevc", "quality": {"cq": 20}},
+                   "threshold_kbps": 10000, "grainy_when": {"file": {"name": "grain"}},
+                   "clean": {"codec": "hevc", "quality": {"qp": 20}},
+                   "grainy": {"codec": "hevc", "quality": {"qp": 22}}},
+                  {"kind": "verify", "health": "quick"}],
+        "output": {"group": ["GRP"], "to": "manager"}});
+    let flow = singularr_core::flow::Flow::from_json(old.clone()).expect("the old words read");
+    let unread = json!({"key": "master", "name": "Master", "steps": [{"kind": "unknown"}]});
+    // Version 1 as an earlier release stored it, version 2 the same settings saved today,
+    // version 3 a body no release reads.
+    let mut conn = t.pool.acquire().await.unwrap();
+    singularr::processing::store::save_flow(
+        &mut conn,
+        "master",
+        "Master",
+        &old,
+        &flow.steps_hash(),
+        "saved",
+        author,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    flows::save(&t.pool, &journal, &flow, "saved", author)
+        .await
+        .unwrap();
+    let mut conn = t.pool.acquire().await.unwrap();
+    singularr::processing::store::save_flow(
+        &mut conn, "master", "Master", &unread, "00000000", "saved", author,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let app = routes::router(state);
+    let (status, _, versions) = call(
+        &app,
+        "GET",
+        "/api/v1/processing/flows/master/versions",
+        &[OWNER],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{versions}");
+    let all = versions["versions"].as_array().unwrap();
+    let numbers: Vec<i64> = all.iter().map(|v| v["version"].as_i64().unwrap()).collect();
+    assert_eq!(numbers, [3, 2, 1]);
+    // Versions 1 and 2 hold the same settings: the same answer, in today's words.
+    assert_eq!(all[2]["flow"], all[1]["flow"], "{versions}");
+    let probe = &all[2]["flow"]["steps"][0];
+    for word in ["under", "over", "over_when"] {
+        assert!(probe.get(word).is_some(), "{word}: {probe}");
+    }
+    for word in ["clean", "grainy", "grainy_when"] {
+        assert!(probe.get(word).is_none(), "{word}: {probe}");
+    }
+    // The body the model does not read, as stored.
+    assert_eq!(all[0]["flow"], unread);
     t.drop_db().await;
 }

@@ -203,7 +203,7 @@
     const checks = c.plan?.checks || [];
     const steps = c.steps || [];
     return html`
-      ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
+      ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
       ${outputBlock(c.plan?.output, c.handback?.naming)}
       ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
@@ -397,7 +397,7 @@
       const manager = (MQ.workspace?.integrations || []).find(i => i.id === p.title?.manager?.integration);
       const importRead = o.to === 'manager' && (manager?.actions || []).some(a => a.id === 'import-file' && a.access !== 'act');
       return html`${MQ.kv([
-        ...(plan.checks || []).map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]),
+        ...(plan.checks || []).map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]),
         ['Steps', (plan.steps || []).map(x => fmt.cap(String(x.kind).replace(/_/g, ' '))).join(' › ')],
         ['Name', o.name ? html`<code>${o.name}</code>` : ''],
         ['Release group', o.group ? html`${o.group}${n?.why ? html` <span class="muted">${n.why}</span>` : ''}` : ''],
