@@ -344,7 +344,13 @@ fn answer(
     roots: &WriterRoots,
     taken: &Taken,
 ) -> io::Result<()> {
-    let reply = match request {
+    send(&mut socket, &reply_to(request, roots, taken))
+}
+
+/// The reply to a request, worked out before it is sent: a writer drops a Place's intent from
+/// the taken list between the two.
+fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
+    match request {
         Request::Ping => Reply::Ready,
         Request::CheckPaths {
             source,
@@ -403,8 +409,7 @@ fn answer(
                 message: e.to_string(),
             },
         },
-    };
-    send(&mut socket, &reply)
+    }
 }
 
 /// The socket lives on a private shared volume. The process listens on no network interface.
@@ -471,18 +476,21 @@ pub fn serve(path: &Path, roots: WriterRoots) -> io::Result<()> {
             scope.spawn(|| {
                 loop {
                     let next = queue.lock().expect("placement queue").recv();
-                    let Ok((conn, request)) = next else { break };
+                    let Ok((mut conn, request)) = next else { break };
                     #[cfg(test)]
                     wait_while_held(path);
                     let placing = match &request {
                         Request::Place { placement } => Some(placement.id),
                         _ => None,
                     };
-                    if let Err(e) = answer(conn, request, &roots, &taken) {
-                        tracing::warn!(error = %e, "placement connection ended");
-                    }
+                    let reply = reply_to(request, &roots, &taken);
+                    // The intent leaves the taken list before its reply goes: a status read that
+                    // follows the reply reads the journal the Place wrote, never Pending.
                     if let Some(id) = placing {
                         taken.remove(id);
+                    }
+                    if let Err(e) = send(&mut conn, &reply) {
+                        tracing::warn!(error = %e, "placement connection ended");
                     }
                 }
             });
