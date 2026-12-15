@@ -347,6 +347,10 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
     // `metrics` facade, so one recorder (#213: with two versions of it in the lock file, each had
     // its own, and the platform's gauges never reached `/metrics`).
     singularr_platform::observe::engine_up("scrape-check", true);
+    // The most connections of each database pool, as a start reports them (#250).
+    singularr::lifecycle::pools::Ceiling::default()
+        .with("main", 10)
+        .report();
     let (status, _, first) = served(&app, "GET", "/metrics", stranger, &scrape).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -356,6 +360,14 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
         "the platform's gauge is not in the scrape:
 {first}"
     );
+    for pool in [r#"pool="main"} 10"#, r#"pool="runtime"} 0"#] {
+        let gauge = format!("singularr_db_pool_max_connections{{{pool}");
+        assert!(
+            first.lines().any(|l| l.starts_with(&gauge)),
+            "{gauge} is not in the scrape:
+{first}"
+        );
+    }
     let before = request_series(&first);
     assert!(
         before.iter().any(|s| s.contains(r#"endpoint="unmatched""#)),

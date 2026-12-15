@@ -49,17 +49,24 @@ impl Authority {
         id: &str,
         config: &crate::core::config::Config,
     ) -> Result<crate::core::outbound::Outbound, sqlx::Error> {
-        let permits = PgPoolOptions::new()
-            .max_connections(u32::from(out.allowlist().profile_of(id).in_flight).max(1))
-            .acquire_timeout(Duration::from_secs(5))
-            .connect_lazy(&config.bootstrap.database_url)?;
-        Ok(out.with_admission(
+        let permits = permits(&out, id, config)?;
+        Ok(self.guard_with(out, id, permits))
+    }
+
+    /// [`guard_outbound`](Self::guard_outbound) with the permits' pool made by [`permits`].
+    pub fn guard_with(
+        self,
+        out: crate::core::outbound::Outbound,
+        id: &str,
+        permits: PgPool,
+    ) -> crate::core::outbound::Outbound {
+        out.with_admission(
             id,
             std::sync::Arc::new(PlexDispatch {
                 authority: self,
                 permits,
             }),
-        ))
+        )
     }
 
     /// Every physical app connection independently fences its existing transaction against
@@ -89,6 +96,21 @@ impl Authority {
             .connect(url)
             .await
     }
+}
+
+/// The pool of a guarded server's permits: one connection for each call to it at once, its
+/// profile's `in_flight` (16 for a media server). Each call holds its permit's transaction while
+/// it is out. One process guards one server, the Plex server of its owner runtime, so this pool
+/// is one whatever the number of servers (#250).
+pub fn permits(
+    out: &crate::core::outbound::Outbound,
+    id: &str,
+    config: &crate::core::config::Config,
+) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(u32::from(out.allowlist().profile_of(id).in_flight).max(1))
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_lazy(&config.bootstrap.database_url)
 }
 
 struct PlexDispatch {

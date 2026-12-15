@@ -197,7 +197,7 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 | Setting | Default | Meaning |
 |---|---|---|
 | `POSTGRES_PASSWORD` | required | Password for the database created by Compose. Generate it with `openssl rand -hex 32` to get a value that can be inserted directly into the connection URL. Singularr connects to the `db` service and applies migrations at startup. |
-| `SINGULARR_DB_MAX_CONNECTIONS` | 10 | pool size. The job runtime keeps a pool of its own beside it: 15 connections at most (its listener, its tick, its reaper and two for each of its six workers) |
+| `SINGULARR_DB_MAX_CONNECTIONS` | 10 | the size of two of the server's pools, `main` and `fenced`. Every pool and the most connections the server holds: Database connections, below |
 | `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
 | `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
 | `SINGULARR_LISTEN` | `0.0.0.0:3000` | the address the server listens on |
@@ -225,6 +225,39 @@ without a sign-in or a key gives each part's state and its counts, with each int
 times of its last pass. The owner or any key, one without grants too, also reads the version, the
 policy and each integration's version, library and server name. No one reads why a call failed
 there.
+
+### Database connections
+
+Singularr connects to PostgreSQL through pools, each with a most it never passes. The start prints
+each pool's most and their sum. For a default install without a Plex server:
+
+```
+database pools: main 10, fenced 10, authority 1, runtime 16; at most 37 connections
+```
+
+The server's `/metrics` carries one gauge for each pool of the server, 0 for a pool not open now:
+`singularr_db_pool_max_connections{pool="main"}`. Singularr Requests serves no `/metrics`: its start
+prints its line, `database pools: requests 5; at most 5 connections` at the default.
+
+| Pool | Most connections | Serves |
+|---|---|---|
+| `main` | 10 | `SINGULARR_DB_MAX_CONNECTIONS`. The start, the migrations, the checks of the database and of the Plex connection |
+| `fenced` | 10 | `SINGULARR_DB_MAX_CONNECTIONS`. The workspace's requests and the jobs' work. The request intents' listener holds one while it listens |
+| `authority` | 1 | the session that holds the workspace's authority over its data |
+| `runtime` | 16 | the job runtime: its listener, its tick, its reaper, and 13 connections its workers take turns on. An integration adds workers and no connections |
+| `plex-permits` | 16 | with a Plex server: one for each call to Plex at once |
+| `requests` | 5 | `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`, in Singularr Requests' own process, which has no gauge |
+
+The server holds 2 x `SINGULARR_DB_MAX_CONNECTIONS` + 17, and 16 more with a Plex server: 37 at the
+defaults, 53 with a Plex server; with Singularr Requests 42 and 58. Integrations added later do not
+change these numbers.
+
+On a PostgreSQL that other applications share, set `max_connections` to at least the sum of every
+application's most, plus `superuser_reserved_connections` (3 by default) and a few for a backup or
+a `psql` session. PostgreSQL's default of 100 leaves 39 for the rest after Singularr and Singularr
+Requests at the defaults with a Plex server and the 3 reserved. A pool opens its connections as
+they are needed and closes one idle for 10 minutes, so the server holds fewer most of the time.
+`singularrd doctor` is a process of its own and opens its own connections while it runs.
 
 ## Notifications
 

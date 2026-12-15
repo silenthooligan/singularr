@@ -13,7 +13,7 @@ use std::time::Duration;
 
 #[path = "plex_runtime/store.rs"]
 mod authority_store;
-pub use authority_store::Authority;
+pub use authority_store::{Authority, permits};
 
 /// The connection is dedicated: dropping it releases its session-level advisory lock.
 pub struct Lease {

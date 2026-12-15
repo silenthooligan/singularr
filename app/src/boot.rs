@@ -84,6 +84,10 @@ async fn serve_requests() -> Result<(), String> {
                 singularr::core::config::redact_url(&config.database_url)
             ),
         })?;
+    // The most connections this process holds, said once (#250).
+    singularr::lifecycle::pools::Ceiling::default()
+        .pool("requests", &pool)
+        .report();
     // Every view the portal reads and every insert it makes, as its role (the same check as
     // /readyz): a role behind this version stops the start with fixed words.
     if let Err(e) = singularr::requests::store::face_ready(&pool).await {
@@ -382,6 +386,10 @@ struct Generation {
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
     fenced: Option<sqlx::PgPool>,
+    /// The Plex calls' permits (`plex_runtime::permits`). The old router keeps a handle until
+    /// the next generation is in place: `stop` closes it, so a connection change never holds
+    /// the old pool beside the new one (#250).
+    permits: Option<sqlx::PgPool>,
     plex_id: Option<String>,
 }
 
@@ -406,6 +414,13 @@ impl Generation {
         if let Some(pool) = self.fenced {
             pool.close().await;
         }
+        if let Some(pool) = self.permits {
+            pool.close().await;
+        }
+        // The authority's session ends with its lease. The generation's pools are gone: their
+        // gauges read 0 until the next start reports what it opened.
+        drop(self.lease);
+        singularr::lifecycle::pools::stopped();
         if let Some(id) = self.plex_id {
             singularr::core::checks::recent().forget(&id);
         }
@@ -510,12 +525,17 @@ async fn owner_generation(
     }
     let outbound =
         singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
-    let outbound = match (&lease, &plex_id) {
-        (Some(lease), Some(id)) => lease
-            .authority
-            .guard_outbound(outbound, id, &config)
-            .map_err(|e| e.to_string())?,
-        _ => outbound,
+    // The Plex server's calls take their permits from a pool of their own.
+    let (outbound, permits) = match (&lease, &plex_id) {
+        (Some(lease), Some(id)) => {
+            let permits = singularr::lifecycle::plex_runtime::permits(&outbound, id, &config)
+                .map_err(|e| e.to_string())?;
+            (
+                lease.authority.guard_with(outbound, id, permits.clone()),
+                Some(permits),
+            )
+        }
+        _ => (outbound, None),
     };
     let engines = Arc::new(EngineSet::from_config(&config, &outbound));
     // What Singularr may do with each integration: what the configuration fixes is in force
@@ -736,8 +756,9 @@ async fn owner_generation(
     // intents and the location database, whether or not the sync runs. The scans read mounts. The
     // index and the dispatcher read Singularr's own tables. With the sync it runs the passes of the
     // integrations, the processing rules and the plays too. The runtime's own statements have a
-    // pool of their own: a heartbeat never waits behind a query of the app.
-    let jobs = if trusted {
+    // pool of their own: a heartbeat never waits behind a query of the app. Its size is the same
+    // whatever the integrations (#250).
+    let (jobs, runtime) = if trusted {
         let sync_engines = sync.as_ref().map(|_| engines.as_ref());
         let runtime_pool = db::connect_url(
             &config.bootstrap.database_url,
@@ -748,7 +769,7 @@ async fn owner_generation(
         let jobs = singularr::lifecycle::jobs::start(
             &config,
             singularr::lifecycle::jobs::JobsDeps {
-                runtime: runtime_pool,
+                runtime: runtime_pool.clone(),
                 pool: pool.clone(),
                 journal: journal.clone(),
                 settings: settings.clone(),
@@ -786,10 +807,20 @@ async fn owner_generation(
         .await
         .map_err(|e| format!("the job schedules could not be written: {e}"))?;
 
-        Some(jobs)
+        (Some(jobs), Some(runtime_pool))
     } else {
-        None
+        (None, None)
     };
+
+    // The most connections this process holds now, said at each start of the owner runtime
+    // (#250).
+    singularr::lifecycle::pools::opened(
+        &updates.pool,
+        fenced.as_ref(),
+        runtime.as_ref(),
+        permits.as_ref(),
+    )
+    .report();
 
     let state = AppState::new(Inner {
         notify,
@@ -833,6 +864,45 @@ async fn owner_generation(
         sync,
         lease,
         fenced,
+        permits,
         plex_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stopped generation closes the Plex permits' pool beside its fenced pool (#250): the old
+    /// router keeps a handle to it until the next generation is in place, and a closed pool holds
+    /// no connection there.
+    #[tokio::test]
+    async fn a_stopped_generation_closes_its_permits_pool() {
+        let lazy = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy("postgres://x@127.0.0.1:1/x")
+                .unwrap()
+        };
+        let (fenced, permits) = (lazy(), lazy());
+        let generation = Generation {
+            router: Router::new(),
+            browse: tokio::spawn(async {}),
+            jobs: None,
+            sync: None,
+            lease: None,
+            fenced: Some(fenced.clone()),
+            permits: Some(permits.clone()),
+            plex_id: None,
+        };
+        generation.stop().await;
+        assert!(
+            fenced.is_closed(),
+            "the stopped generation left its fenced pool open"
+        );
+        assert!(
+            permits.is_closed(),
+            "the stopped generation left its permits' pool open"
+        );
+    }
 }

@@ -1219,6 +1219,110 @@ async fn a_long_run_keeps_its_lease() {
     t.drop_db().await;
 }
 
+/// A handler that holds each run a while, then ends it, and counts its runs.
+struct Holding {
+    hold: Duration,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Handler for Holding {
+    async fn run(&self, _cx: Cx) -> Result<Done, Failed> {
+        tokio::time::sleep(self.hold).await;
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(Done::from("held"))
+    }
+}
+
+/// The runtime's own pool does not grow with its workers (#250): 32 workers on four queues get
+/// fewer connections than there are workers, and take turns for them. Each run holds its job
+/// past a renewal of its lease, so the heartbeats wait their turn beside the claims and the
+/// ends. Every queue's jobs still run, within a bound, and none is dropped or dead (a job here
+/// has one attempt: a lease that ran out while its renewal waited would leave it dead).
+#[tokio::test]
+async fn more_workers_than_connections_run_every_queue_s_jobs() {
+    let Some(t) = TestDb::new("jobs_shared").await else {
+        return;
+    };
+    const QUEUES: [&str; 4] = ["acts", "index", "scan", "sync"];
+    const PER_QUEUE: usize = 8;
+    const JOBS: usize = 2 * PER_QUEUE;
+    let workers = QUEUES.len() * PER_QUEUE;
+    let size = runtime::connections(workers);
+    assert!(
+        (size as usize) < workers,
+        "{workers} workers get a pool of {size} connections: it grows with them"
+    );
+    let own = PgPoolOptions::new()
+        .max_connections(size)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy_with(t.pool.connect_options().as_ref().clone());
+    let mut tx = t.pool.begin().await.unwrap();
+    for queue in QUEUES {
+        for _ in 0..JOBS {
+            let job = runtime::store::NewJob {
+                kind: "hold",
+                queue,
+                integration: None,
+                payload: json!({}),
+                key: None,
+                after: Duration::ZERO,
+                max_attempts: 1,
+            };
+            assert!(
+                runtime::store::queue_job(&mut tx, job)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+    tx.commit().await.unwrap();
+    let held = Arc::new(Holding {
+        hold: Duration::from_millis(1500),
+        runs: AtomicUsize::new(0),
+    });
+    // A lease of 3 s: the heartbeat renews it every second, once or twice in each run.
+    let timing = Timing {
+        lease: Duration::from_secs(3),
+        ..quick()
+    };
+    let mut runtime = Runtime::new(own.clone(), timing).handle("hold", held.clone());
+    for queue in QUEUES {
+        runtime = runtime.workers(queue, PER_QUEUE);
+    }
+    let running = runtime.start();
+    // Two rounds of 1.5 s while no worker waits; 30 s at most.
+    let all = i64::try_from(QUEUES.len() * JOBS).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let done: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE state = 'done'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+        if done == all || Instant::now() >= end {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let states: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT queue, state, count(*) FROM jobs GROUP BY queue, state ORDER BY queue, state",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    let every_queue_done: Vec<(String, String, i64)> = QUEUES
+        .iter()
+        .map(|q| (q.to_string(), "done".to_string(), JOBS as i64))
+        .collect();
+    assert_eq!(states, every_queue_done, "within 30 s");
+    assert_eq!(held.runs.load(Ordering::SeqCst), QUEUES.len() * JOBS);
+    assert_eq!(running.restarts(), 0);
+    running.stop().await;
+    own.close().await;
+    t.drop_db().await;
+}
+
 /// A run whose lease is taken away is dropped at its next heartbeat. Its end is not written: the
 /// schedule has no last run, the job no result.
 #[tokio::test]

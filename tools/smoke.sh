@@ -416,6 +416,14 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     else
       echo "ok    the request face's log holds no secret"
     fi
+    # The most connections the portal holds, printed by its start (#250): its one pool at the
+    # default. A log that could not be read is empty here and fails the check.
+    face_pools="database pools: requests 5; at most 5 connections"
+    if grep -qF -- "$face_pools" <<<"$face_log"; then
+      echo "ok    face pool line: $face_pools"
+    else
+      echo "FAIL  the request face's log has no pool line: $face_pools"; fail=1
+    fi
   fi
   # The database's log holds every DDL statement. The role's ALTER ROLE is there with the
   # verifier. The password is in none.
@@ -452,6 +460,15 @@ elif [ -n "${MEILI_KEY:-}" ] && grep -qF -- "$MEILI_KEY" "$LOG"; then
   echo "FAIL  the log contains the search key"; fail=1
 else
   echo "ok    the log holds no secret"
+fi
+
+# The most connections the server holds, printed at the start of its owner runtime (#250): the
+# default install without a Plex server, from the pools the start opened (lifecycle::pools).
+app_pools="database pools: main 10, fenced 10, authority 1, runtime 16; at most 37 connections"
+if grep -qF -- "$app_pools" "$LOG"; then
+  echo "ok    pool line: $app_pools"
+else
+  echo "FAIL  the server's log has no pool line: $app_pools"; fail=1
 fi
 
 if [ "$fail" != 0 ]; then

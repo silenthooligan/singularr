@@ -126,6 +126,8 @@ mod pages;
 mod path_change;
 #[path = "db_cases/plays.rs"]
 mod plays;
+#[path = "db_cases/pools.rs"]
+mod pools;
 #[path = "db_cases/portal_sign_in.rs"]
 mod portal_sign_in;
 #[path = "db_cases/processing_rules.rs"]
