@@ -1,5 +1,7 @@
 use super::*;
 use crate::core::auth::Caller;
+use crate::core::model::{Area, Grant};
+use crate::processing::setup;
 use model::{FieldView, SettingsView};
 use registry::{Kind, SECTIONS};
 use serde_json::{Value, json};
@@ -619,6 +621,9 @@ fn the_registry_s_words_follow_the_copy_rules() {
                 if let Kind::Select(choices) = f.kind {
                     texts.extend(choices.iter().map(|c| c.label));
                 }
+                if let Kind::Rows { columns, .. } = f.kind {
+                    texts.extend(columns.iter().map(|c| c.label));
+                }
             }
         }
         for h in &helps {
@@ -665,7 +670,6 @@ fn a_view_serializes_in_the_contract_s_field_names() {
 
 #[test]
 fn a_settings_editor_requires_separate_grants_for_privileged_fields() {
-    use crate::core::model::{Area, Grant};
     let editor = Caller::Key {
         id: 1,
         name: "editor".into(),
@@ -679,8 +683,246 @@ fn a_settings_editor_requires_separate_grants_for_privileged_fields() {
         "general.signOutUrl",
         "portal.url",
         "general.managementPath",
+        setup::ROOTS,
+        setup::CONTAINERS,
+        setup::SCAN_THREADS,
     ] {
         assert!(!Config::need_of(field).allows(&editor), "{field}");
         assert!(Config::need_of(field).allows(&owner()));
     }
+    // The queue roots say where the server writes runs: the owner's alone, never a key's, not
+    // even one with every grant. The library defaults are the flows' change, as Apply is.
+    let all = Caller::Key {
+        id: 2,
+        name: "all".into(),
+        grants: vec![Grant::whole(Area::All)],
+    };
+    assert_eq!(Config::need_of(setup::ROOTS), FieldNeed::Owner);
+    assert!(!Config::need_of(setup::ROOTS).allows(&all));
+    let flows = Caller::Key {
+        id: 3,
+        name: "flows".into(),
+        grants: vec![Grant::only(Area::Processing, &[("singularr", &["flows"])])],
+    };
+    for (field, _) in setup::LIBRARY {
+        assert!(Config::need_of(field).allows(&flows), "{field}");
+    }
+    assert!(!Config::need_of(setup::ROOTS).allows(&flows));
+}
+
+/// A writable mount of this process, for a queue root the checks take.
+fn writable_mount() -> String {
+    let mounts = setup::Mounts::read();
+    mounts
+        .0
+        .iter()
+        .find(|m| m.writable)
+        .map(|m| m.path.clone())
+        .unwrap_or_else(|| panic!("no writable mount to hold a queue root: {mounts:?}"))
+}
+
+#[test]
+fn queue_roots_are_rows_checked_at_their_field() {
+    let f = registry::field(setup::ROOTS).unwrap();
+    let check = |raw: Value| validate(f, &raw);
+    let one = |path: &str| json!([{"id": "media", "path": path, "cache": "/srv/cache"}]);
+    assert_eq!(
+        check(json!([{"id": " media ", "path": "/srv/queue/", "cache": "/srv/cache"}])),
+        Ok(json!([{"id": "media", "path": "/srv/queue", "cache": "/srv/cache"}]))
+    );
+    assert_eq!(check(json!([])), Ok(json!([])));
+    // A relative path, a `..` or `.` part, an empty part, a line break.
+    assert_eq!(
+        check(one("queue")),
+        Err("Row 1, Path: Absolute path starting with /".to_string())
+    );
+    for bad in ["/srv/../etc", "/srv/./queue", "/srv//queue", "/.."] {
+        assert_eq!(
+            check(one(bad)),
+            Err("Row 1, Path: No empty, . or .. part in a path".to_string()),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        check(one("/srv/queue\nevil")),
+        Err("Row 1, Path: No line breaks or control characters".to_string())
+    );
+    assert_eq!(
+        check(one("/")),
+        Err("Row 1, Path: A folder below /".to_string())
+    );
+    // Rows hold exactly the columns, as text.
+    assert_eq!(
+        check(json!([{"id": "media", "path": "/srv/q"}])),
+        Err("Row 1: id, path, cache expected".to_string())
+    );
+    assert_eq!(
+        check(json!([{"id": "media", "path": "/srv/q", "cache": "/srv/c", "x": "1"}])),
+        Err("Row 1: id, path, cache expected".to_string())
+    );
+    assert_eq!(
+        check(json!([{"id": 7, "path": "/srv/q", "cache": "/srv/c"}])),
+        Err("Row 1, ID: Text expected".to_string())
+    );
+    assert_eq!(
+        check(json!("/srv/q")),
+        Err("List of rows expected".to_string())
+    );
+    let many: Vec<Value> = (0..=setup::MOST_ROOTS)
+        .map(|i| json!({"id": format!("r{i}"), "path": format!("/srv/q{i}"), "cache": "/srv/c"}))
+        .collect();
+    assert_eq!(check(json!(many)), Err("At most 16 rows".to_string()));
+}
+
+#[test]
+fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
+    let one = |path: &str| json!([{"id": "media", "path": path, "cache": "/srv/cache"}]);
+    // The mounts: a root outside every mounted volume is refused, one on a writable mount saved.
+    let config = Config::from(&vars(&[])).unwrap();
+    assert_eq!(
+        config.refuse(setup::ROOTS, &one("/singularr-nowhere/queue")),
+        Some("Row 1, Path: outside the mounted volumes".to_string())
+    );
+    let mount = writable_mount();
+    let fine = json!([{"id": "media", "path": format!("{mount}/singularr-queue"),
+                       "cache": format!("{mount}/singularr-cache")}]);
+    assert_eq!(config.refuse(setup::ROOTS, &fine), None);
+    // A library scans at least one container, each a short extension.
+    assert_eq!(
+        config.refuse(setup::CONTAINERS, &json!([])),
+        Some("At least one container".to_string())
+    );
+    let containers = registry::field(setup::CONTAINERS).unwrap();
+    assert_eq!(
+        validate(containers, &json!([".MKV", "mp4"])),
+        Ok(json!(["mkv", "mp4"]))
+    );
+    assert!(validate(containers, &json!(["mkv,mp4"])).is_err());
+}
+
+/// The app's own folders come from the configuration: the data folder, the backups folder as
+/// `singularrd backup` reads it, and the flows folder. A save of a queue root or a cache in or
+/// above one of them is refused at the field, on a writable mount all the same.
+#[test]
+fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
+    let mount = writable_mount();
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let data = leak(format!("{mount}/singularr-own-data"));
+    let flows = leak(format!("{mount}/singularr-own-flows"));
+    let env = vars(&[("SINGULARR_DATA_DIR", data), ("SINGULARR_FLOWS", flows)]);
+    let config = Config::from(&env).unwrap();
+    let backups = crate::backup::Setup::from_config(&config)
+        .dir
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        setup::own_folders(&config)
+            .iter()
+            .map(|o| (o.what, o.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("the data folder", data),
+            ("the backups folder", backups.as_str()),
+            ("the flows folder", flows),
+        ]
+    );
+    let one = |path: String, cache: String| json!([{"id": "media", "path": path, "cache": cache}]);
+    let cache = format!("{mount}/singularr-own-cache");
+    for (value, why) in [
+        (
+            one(format!("{data}/queue"), cache.clone()),
+            "Row 1, Path: in or above the data folder",
+        ),
+        (
+            one(format!("{flows}/queue"), cache.clone()),
+            "Row 1, Path: in or above the flows folder",
+        ),
+        (
+            one(
+                format!("{mount}/singularr-own-queue"),
+                format!("{data}/cache"),
+            ),
+            "Row 1, Cache: in or above the data folder",
+        ),
+    ] {
+        assert_eq!(
+            config.refuse(setup::ROOTS, &value).as_deref(),
+            Some(why),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        config.refuse(
+            setup::ROOTS,
+            &one(format!("{mount}/singularr-own-queue"), cache)
+        ),
+        None
+    );
+}
+
+#[test]
+fn queue_roots_show_their_columns_and_the_library_document_is_tdarr_s_fields() {
+    let s = settings(&[]);
+    let v = serde_json::to_value(s.view(&owner())).unwrap();
+    let roots = v["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["groups"].as_array().unwrap().iter())
+        .flat_map(|g| g["fields"].as_array().unwrap().iter())
+        .find(|f| f["key"] == setup::ROOTS)
+        .unwrap()
+        .clone();
+    assert_eq!(roots["type"], "rows");
+    assert_eq!(
+        (
+            &roots["value"],
+            &roots["source"],
+            &roots["editable"],
+            &roots["max"]
+        ),
+        (&json!([]), &json!("default"), &json!(true), &json!(16))
+    );
+    assert_eq!(
+        roots["columns"],
+        json!([
+            {"key": "id", "label": "ID", "type": "text"},
+            {"key": "path", "label": "Path", "type": "path"},
+            {"key": "cache", "label": "Cache", "type": "path"}
+        ])
+    );
+    // Without a flows folder nothing is pinned, and the library document is the defaults'.
+    assert_eq!(
+        setup::library(&s),
+        json!({
+            "containerFilter": "mkv,mp4,mov,m4v,mpg,mpeg,avi,flv,webm,wmv,vob,evo,iso,m2ts,ts",
+            "scannerThreadCount": 2, "exifToolScan": true, "mediaInfoScan": true,
+            "closedCaptionScan": false, "priority": 1, "scanButtons": true
+        })
+    );
+    save(&s, INSTANCE, setup::CONTAINERS, json!(["mkv"]));
+    save(&s, INSTANCE, setup::SCAN_THREADS, json!(1));
+    save(&s, INSTANCE, setup::CLOSED_CAPTIONS, json!(true));
+    let doc = setup::library(&s);
+    assert_eq!(
+        (
+            &doc["containerFilter"],
+            &doc["scannerThreadCount"],
+            &doc["closedCaptionScan"]
+        ),
+        (&json!("mkv"), &json!(1), &json!(true))
+    );
+    save(
+        &s,
+        INSTANCE,
+        setup::ROOTS,
+        json!([{"id": "media", "path": "/srv/queue", "cache": "/srv/cache"}]),
+    );
+    assert_eq!(
+        setup::roots(&s)
+            .iter()
+            .map(|r| (r.id.as_str(), r.path.as_str(), r.cache.as_str()))
+            .collect::<Vec<_>>(),
+        [("media", "/srv/queue", "/srv/cache")]
+    );
 }

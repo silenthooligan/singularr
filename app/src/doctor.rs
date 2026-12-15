@@ -16,7 +16,9 @@ use singularr::engines::service::{EngineSet, allowlist};
 use singularr::metadata::service::ProviderSet;
 use singularr::plays::locations;
 use singularr::policy;
+use singularr::processing::{flows, setup as processing_setup};
 use singularr::requests::store as requests_store;
+use singularr::settings::Settings;
 use singularr_sdk::manifest::Manifest;
 use std::path::Path;
 use std::process::ExitCode;
@@ -720,6 +722,45 @@ pub async fn run() -> ExitCode {
 
     for (level, what, found, hint) in media_lines(&config, &folder_libraries) {
         report.line(level, &what, &found, hint);
+    }
+
+    // The processing setup (singularr::processing::setup): each queue root in force and its
+    // cache, set in Settings or pinned by the flows folder's controller file, lies apart from the
+    // data, backups and flows folders, exists, is a folder, takes a file and lies on a mounted
+    // volume. The saved settings are read when the database answers.
+    let instance_text = config
+        .bootstrap
+        .instance_path
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let settings = Settings::new(&config, &ProcessEnv, instance_text.as_deref());
+    if let Some(pool) = backup_pool.as_ref()
+        && let Err(e) = settings.reload(pool).await
+    {
+        report.line(
+            Level::Warn,
+            "Queue roots",
+            &format!("The saved settings could not be read: {e}"),
+            Some("Check the database user's rights"),
+        );
+    }
+    let processing = flows::setup(config.flows_path.as_deref(), &settings, true).await;
+    let processor = engines
+        .processors
+        .iter()
+        .any(|p| p.kind() == singularr::processing::controller::WORKER);
+    for l in processing_setup::doctor_lines(
+        &processing,
+        processor,
+        &processing_setup::Mounts::read(),
+        &processing_setup::own_folders(&config),
+    ) {
+        let level = match l.level {
+            processing_setup::Level::Ok => Level::Ok,
+            processing_setup::Level::Warn => Level::Warn,
+            processing_setup::Level::Fail => Level::Fail,
+        };
+        report.line(level, &l.what, &l.found, Some(l.hint));
     }
 
     // The data folder: the one folder the server writes to (the location database, the media

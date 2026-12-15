@@ -40,6 +40,17 @@ pub struct OptionView {
     pub label: String,
 }
 
+/// One column of a `rows` field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ColumnView {
+    /// The key each row holds the column's value under.
+    pub key: String,
+    pub label: String,
+    /// `text` or `path`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// The installation's own value of a field each person sets for themselves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct InstanceValue {
@@ -56,7 +67,7 @@ pub struct FieldView {
     pub key: String,
     pub label: String,
     /// `text`, `secret`, `number`, `bool`, `select`, `duration` (seconds), `url`, `path`,
-    /// `list`, `timezone` or `language`.
+    /// `list`, `timezone`, `language` or `rows` (a list of objects, one value per column).
     #[serde(rename = "type")]
     pub kind: String,
     /// The value in force. Left out for a secret, which never leaves the server.
@@ -75,7 +86,8 @@ pub struct FieldView {
     /// With `environment`: the variable that fixes the value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
-    /// With `file`: the instance file that fixes the value.
+    /// With `file`: the file that fixes the value, the instance file or a file the
+    /// configuration pins the value with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// The value can be saved here: nothing fixes it and a save path exists.
@@ -90,8 +102,12 @@ pub struct FieldView {
     pub withheld: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<OptionView>>,
+    /// A `rows` field: its columns, in order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<ColumnView>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<i64>,
+    /// The largest number; for `rows`, the most rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -25,5 +25,6 @@ pub mod rules;
 pub mod runs;
 pub mod sends;
 pub mod service;
+pub mod setup;
 pub mod store;
 pub mod worker_acts;

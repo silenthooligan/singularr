@@ -9,9 +9,12 @@
 //! configuration, shown with its source, so the Settings page shows the whole configuration.
 
 use crate::core::config::{Config, redact_url};
+use crate::processing::setup;
 use serde_json::{Value, json};
 use singularr_platform::settings::registry as kit;
-pub use singularr_platform::settings::registry::{Check, Choice, Kind, choice};
+pub use singularr_platform::settings::registry::{
+    Cell, Check, Choice, Column, Kind, choice, column,
+};
 
 /// The registry's types over the app's configuration.
 pub type Field = kit::Field<Config>;
@@ -125,6 +128,14 @@ const PLAYS_KEPT: &[Choice] = &[
 ];
 
 const PORTAL_SIGN_IN: &[Choice] = &[choice("plex", "Plex")];
+
+/// A queue root's columns: the id its libraries are named by, the folder runs wait in for
+/// Tdarr, and Tdarr's cache on the same volume.
+const QUEUE_ROOT: &[Column] = &[
+    column("id", "ID", Cell::Text),
+    column("path", "Path", Cell::Path),
+    column("cache", "Cache", Cell::Path),
+];
 
 /// The sections, in the order of the Settings page's sub-pages. The words follow
 /// `docs/copy.md`: a label is a noun phrase, a help text is one line of twelve words at most
@@ -310,6 +321,62 @@ pub static SECTIONS: &[Section] = &[
                     .env(&["SINGULARR_PLEX_WEB_URL"])
                     .read(|c| json!(c.plex_web_url))
                     .restart(),
+                ],
+            },
+            // Processing setup (app/src/processing/setup.rs): the queue roots and the library
+            // defaults the Tdarr libraries of the flows start from. The flows folder's controller
+            // file pins what it names.
+            Group {
+                id: "processing",
+                label: "Processing",
+                help: "Queue roots and library defaults for Tdarr",
+                fields: &[
+                    Field::new(
+                        setup::ROOTS,
+                        "Queue roots",
+                        Kind::Rows {
+                            columns: QUEUE_ROOT,
+                            max: setup::MOST_ROOTS,
+                        },
+                        "Folders runs wait in for Tdarr, one per volume",
+                    )
+                    .by_default(Fallback::List(&[]))
+                    .saves(),
+                    Field::new(
+                        setup::CONTAINERS,
+                        "Containers scanned",
+                        Kind::List,
+                        "File extensions a library picks up",
+                    )
+                    .by_default(Fallback::List(setup::CONTAINERS_DEFAULT))
+                    .check(setup::container)
+                    .saves(),
+                    Field::new(
+                        setup::SCAN_THREADS,
+                        "Scanner threads",
+                        Kind::Number {
+                            min: 1,
+                            max: 16,
+                            unit: Some("threads"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(setup::SCAN_THREADS_DEFAULT))
+                    .saves(),
+                    Field::new(setup::EXIF_TOOL, "ExifTool scan", Kind::Bool, "")
+                        .by_default(Fallback::Bool(true))
+                        .saves(),
+                    Field::new(setup::MEDIA_INFO, "MediaInfo scan", Kind::Bool, "")
+                        .by_default(Fallback::Bool(true))
+                        .saves(),
+                    Field::new(
+                        setup::CLOSED_CAPTIONS,
+                        "Closed caption scan",
+                        Kind::Bool,
+                        "",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
                 ],
             },
         ],

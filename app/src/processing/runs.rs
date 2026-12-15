@@ -560,25 +560,18 @@ impl RunsDeps {
         crate::lifecycle::jobs::outbox(&self.pool, &self.journal, &self.engines, self.sync)
     }
 
-    /// The controller file, when the flows folder holds one.
+    /// The processing setup in force: the controller file's, with the settings' queue roots and
+    /// library template where it names none (`flows::setup`).
     pub(crate) async fn controller(&self) -> Option<singularr_core::flow::compile::Controller> {
-        match &self.flows {
-            Some(path) => super::flows::folder(path, false).await.controller.clone(),
-            None => None,
-        }
+        super::flows::setup(self.flows.as_deref(), &self.settings, false)
+            .await
+            .controller
+            .clone()
     }
 
-    /// The queue roots the controller file names.
+    /// The queue roots in force: the controller file's, or the settings'.
     pub(crate) async fn roots(&self) -> Vec<Root> {
-        match &self.flows {
-            Some(path) => super::flows::folder(path, false)
-                .await
-                .controller
-                .as_ref()
-                .map(|c| c.roots.clone())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        }
+        self.controller().await.map(|c| c.roots).unwrap_or_default()
     }
 }
 

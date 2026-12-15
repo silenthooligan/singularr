@@ -5,8 +5,9 @@
 //!
 //! A value in force comes from the environment, the instance file, a save in the interface, or
 //! the default, in that order: a variable that is set wins, then the instance file's key, then a
-//! saved value, then the default. A value the environment or the file fixes is read-only here and
-//! names the variable or the file. Saved values are kept in memory and read from the database at
+//! saved value, then the default. A file of the configuration's own can pin a value as the
+//! instance file does ([`Described::pinned`]). A value the environment or a file fixes is
+//! read-only here and names the variable or the file. Saved values are kept in memory and read from the database at
 //! start ([`Settings::reload`]); a save takes effect at once wherever the value is read through
 //! this module ([`Settings::value`], [`Settings::text`], the metadata [`Locale`]).
 
@@ -20,10 +21,10 @@ use crate::journal::{Journal, JournalTx, event};
 use crate::model::{Area, Need, SAVE_SETTINGS};
 use chrono::{DateTime, Utc};
 use model::{
-    FieldView, GroupView, InstanceValue, OptionView, SectionView, SettingsPatch, SettingsSaved,
-    SettingsView,
+    ColumnView, FieldView, GroupView, InstanceValue, OptionView, SectionView, SettingsPatch,
+    SettingsSaved, SettingsView,
 };
-use registry::{Fallback, Field, Kind};
+use registry::{Cell, Fallback, Field, Kind};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +48,13 @@ pub trait Described: Clone + Send + Sync + 'static {
 
     /// A setting constrained by the installed services, including after a configuration change.
     fn integration_value(&self, _key: &str) -> Option<Value> {
+        None
+    }
+
+    /// A value a file of the configuration's own pins, beside the instance file: the value in
+    /// force and the file's path. It reads `file` and is not editable, as the instance file's
+    /// keys are. `None`: no file pins it.
+    fn pinned(&self, _key: &str) -> Option<(Value, String)> {
         None
     }
 
@@ -344,6 +352,16 @@ impl<C: Described> Settings<C> {
             .unwrap_or(Value::Null)
     }
 
+    /// The installation's value of a setting past the pin of a file of the configuration's own
+    /// ([`Described::pinned`]): what the environment, the instance file, an integration, a save
+    /// or the default gives. The configuration merges what such a file leaves out with these, so a value the
+    /// file pinned at its last read never comes back as the settings' own.
+    pub fn unpinned(&self, key: &str) -> Value {
+        registry::field::<C>(key)
+            .map(|f| self.resolve(f, false).value)
+            .unwrap_or(Value::Null)
+    }
+
     /// [`Settings::value`] as text, when it is text that is not empty.
     pub fn text(&self, key: &str) -> Option<String> {
         match self.value(key) {
@@ -398,6 +416,11 @@ impl<C: Described> Settings<C> {
 
     /// Where the installation's value of a field comes from, and what it is.
     fn instance(&self, f: &Field<C>) -> Resolved {
+        self.resolve(f, true)
+    }
+
+    /// [`Settings::instance`], with the pin of a file of the configuration's own or past it.
+    fn resolve(&self, f: &Field<C>, pins: bool) -> Resolved {
         let set = f
             .is_secret()
             .then(|| f.env.iter().any(|v| self.env.contains_key(*v)));
@@ -433,6 +456,16 @@ impl<C: Described> Settings<C> {
                 source: "file",
                 env: None,
                 file: self.config.instance_path().map(str::to_string),
+                fixed: true,
+                set,
+            };
+        }
+        if pins && let Some((value, file)) = self.config.pinned(f.key) {
+            return Resolved {
+                value,
+                source: "file",
+                env: None,
+                file: Some(file),
                 fixed: true,
                 set,
             };
@@ -549,6 +582,7 @@ impl<C: Described> Settings<C> {
         let (min, max, step, unit) = match f.kind {
             Kind::Number { min, max, unit } => (Some(min), Some(max), Some(1), unit),
             Kind::Duration { min } => (Some(min as i64), None, Some(1), None),
+            Kind::Rows { max, .. } => (None, Some(max as i64), None, None),
             _ => (None, None, None, None),
         };
         FieldView {
@@ -578,6 +612,19 @@ impl<C: Described> Settings<C> {
                 ),
                 _ => None,
             },
+            columns: match f.kind {
+                Kind::Rows { columns, .. } => Some(
+                    columns
+                        .iter()
+                        .map(|c| ColumnView {
+                            key: c.key.to_string(),
+                            label: c.label.to_string(),
+                            kind: c.cell.name().to_string(),
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            },
             min,
             max,
             step,
@@ -602,6 +649,11 @@ impl<C: Described> Settings<C> {
     /// Why a field cannot be saved by anyone.
     fn not_saved(&self, f: &Field<C>) -> String {
         let r = self.instance(f);
+        if r.source == "file"
+            && let Some((_, path)) = self.config.pinned(f.key)
+        {
+            return format!("Set by the file {path}");
+        }
         match (r.source, &r.env, &r.file) {
             ("environment", Some(var), _) => format!("Set by {var} in the environment"),
             ("file", _, Some(path)) => format!("Set by the instance file {path}"),
@@ -886,6 +938,75 @@ fn language(text: &str) -> Result<String, String> {
     }
 }
 
+/// An absolute path as a cell of a `rows` field holds it: on one line, starting with `/`, with
+/// no empty, `.` or `..` part, and without its trailing `/`.
+fn absolute(text: &str) -> Result<String, String> {
+    plain(text, 500)?;
+    if !text.starts_with('/') {
+        return Err("Absolute path starting with /".to_string());
+    }
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("A folder below /".to_string());
+    }
+    if trimmed
+        .split('/')
+        .skip(1)
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("No empty, . or .. part in a path".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// The rows of a `rows` field: a list of objects, each with exactly the columns' keys and a
+/// text value for each, checked by its column's cell. Why not names the row, from 1, and the
+/// column.
+fn rows(
+    raw: &Value,
+    columns: &[registry::Column],
+    max: usize,
+) -> Result<Vec<serde_json::Map<String, Value>>, String> {
+    let Some(items) = raw.as_array() else {
+        return Err("List of rows expected".to_string());
+    };
+    if items.len() > max {
+        return Err(format!("At most {max} rows"));
+    }
+    let keys = columns.iter().map(|c| c.key).collect::<Vec<_>>().join(", ");
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let n = i + 1;
+        let Some(cells) = item.as_object() else {
+            return Err(format!("Row {n}: {keys} expected"));
+        };
+        if cells.len() != columns.len()
+            || !cells
+                .keys()
+                .all(|k| columns.iter().any(|c| c.key == k.as_str()))
+        {
+            return Err(format!("Row {n}: {keys} expected"));
+        }
+        let mut row = serde_json::Map::new();
+        for c in columns {
+            let at = |why: String| format!("Row {n}, {}: {why}", c.label);
+            let text = cells
+                .get(c.key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .ok_or_else(|| at("Text expected".to_string()))?;
+            let value = match c.cell {
+                Cell::Text => plain(text, 120).map(|()| text.to_string()),
+                Cell::Path => absolute(text),
+            }
+            .map_err(at)?;
+            row.insert(c.key.to_string(), json!(value));
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 /// A value checked against its field's type, as it is stored.
 pub fn validate<C>(f: &Field<C>, raw: &Value) -> Result<Value, String> {
     let text = || {
@@ -946,10 +1067,14 @@ pub fn validate<C>(f: &Field<C>, raw: &Value) -> Result<Value, String> {
                     return Err("List of text expected".to_string());
                 };
                 plain(t, 500)?;
-                out.push(t.to_string());
+                out.push(match f.check {
+                    Some(check) => check(t)?,
+                    None => t.to_string(),
+                });
             }
-            json!(out)
+            return Ok(json!(out));
         }
+        Kind::Rows { columns, max } => json!(rows(raw, columns, max)?),
         Kind::Timezone => {
             let t = text()?;
             if !zone_name(t) {

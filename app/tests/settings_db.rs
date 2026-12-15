@@ -899,3 +899,313 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
     assert_eq!(system["links"]["reference"], "/api/docs");
     t.drop_db().await;
 }
+
+/// A writable mount of this process, for a queue root the checks take.
+fn writable_mount() -> String {
+    let mounts = singularr::processing::setup::Mounts::read();
+    mounts
+        .0
+        .iter()
+        .find(|m| m.writable)
+        .map(|m| m.path.clone())
+        .unwrap_or_else(|| panic!("no writable mount to hold a queue root: {mounts:?}"))
+}
+
+// Processing setup in Settings (#254, S2): the queue roots and the library defaults are saved by
+// the owner alone (the roots) or with the flows' change (the library), refused at their field,
+// read by the compiler for the next Apply, and pinned by a flows folder's controller file. One
+// test for each, so a change that breaks one shows on its own.
+
+/// A queue root on a writable mount of this process, with its cache.
+fn s2_root() -> (String, Value) {
+    let mount = writable_mount();
+    let root = json!({"id": "media", "path": format!("{mount}/singularr-s2-queue"),
+                      "cache": format!("{mount}/singularr-s2-cache")});
+    (mount, root)
+}
+
+fn s2_patch(values: Value) -> Option<Value> {
+    Some(json!({ "values": values }))
+}
+
+#[tokio::test]
+async fn queue_roots_are_the_owner_s_alone_and_library_defaults_the_flows_change() {
+    use singularr::processing::setup;
+    let Some(t) = TestDb::new("processing_setup_grants").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let app = routes::router(state(&t.pool, journal.clone(), &[]));
+    let (_, root) = s2_root();
+
+    let (status, view) = call(&app, "GET", "/api/v1/settings", &[OWNER], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let roots = field(&view, setup::ROOTS);
+    assert_eq!(
+        (
+            &roots["type"],
+            &roots["value"],
+            &roots["source"],
+            &roots["editable"]
+        ),
+        (&json!("rows"), &json!([]), &json!("default"), &json!(true))
+    );
+    assert_eq!(roots["columns"][1]["key"], "path");
+
+    // A key never saves a queue root, not even one with every grant.
+    let all = key(&t.pool, &journal, "all", vec![Grant::whole(Area::All)]).await;
+    let (status, refused) = call(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        &[("authorization", &all)],
+        s2_patch(json!({ setup::ROOTS: [root.clone()] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("owner's alone"),
+        "{refused}"
+    );
+    // The library defaults take the flows' change beside the settings' own (the route's gate).
+    // The keys here are made with no grantable list, so their grants are whole areas.
+    let editor = key(
+        &t.pool,
+        &journal,
+        "editor",
+        vec![Grant::whole(Area::Settings)],
+    )
+    .await;
+    let (status, _) = call(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        &[("authorization", &editor)],
+        s2_patch(json!({ setup::CONTAINERS: ["mkv"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let flows_key = key(
+        &t.pool,
+        &journal,
+        "flows",
+        vec![Grant::whole(Area::Settings), Grant::whole(Area::Processing)],
+    )
+    .await;
+    let (status, saved) = call(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        &[("authorization", &flows_key)],
+        s2_patch(json!({ setup::CONTAINERS: ["mkv"], setup::SCAN_THREADS: 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn hostile_queue_roots_are_refused_at_their_field() {
+    use singularr::processing::setup;
+    let Some(t) = TestDb::new("processing_setup_hostile").await else {
+        return;
+    };
+    let state = state(&t.pool, Journal::new(), &[]);
+    let app = routes::router(state.clone());
+    let (mount, root) = s2_root();
+    for (path, why) in [
+        (
+            format!("{mount}/../etc"),
+            "Row 1, Path: No empty, . or .. part in a path",
+        ),
+        (
+            "singularr-s2-queue".to_string(),
+            "Row 1, Path: Absolute path starting with /",
+        ),
+        (
+            format!("{mount}/queue\nx"),
+            "Row 1, Path: No line breaks or control characters",
+        ),
+        (
+            "/singularr-nowhere/queue".to_string(),
+            "Row 1, Path: outside the mounted volumes",
+        ),
+    ] {
+        let mut bad = root.clone();
+        bad["path"] = json!(path);
+        let (status, refused) = call(
+            &app,
+            "PATCH",
+            "/api/v1/settings",
+            &[OWNER],
+            s2_patch(json!({ setup::ROOTS: [bad] })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {refused}"
+        );
+        assert_eq!(refused["errors"][setup::ROOTS], why, "{path}");
+    }
+    assert!(setup::roots(&state.settings).is_empty());
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn queue_roots_saved_in_settings_are_the_next_apply_s() {
+    use singularr::processing::{flows, setup};
+    let Some(t) = TestDb::new("processing_setup_apply").await else {
+        return;
+    };
+    let state = state(&t.pool, Journal::new(), &[]);
+    let app = routes::router(state.clone());
+    let (mount, root) = s2_root();
+    let values = json!({
+        setup::ROOTS: [root],
+        setup::CONTAINERS: ["mkv"],
+        setup::SCAN_THREADS: 1
+    });
+    let (status, saved) = call(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        &[OWNER],
+        s2_patch(values),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    // The compiler writes the next Apply's library under the saved root, from the saved defaults,
+    // with no flows folder.
+    let health = singularr_core::flow::Flow::from_json(json!({
+        "key": "check-health", "name": "Check health",
+        "steps": [{"kind": "verify", "health": "quick"}], "output": {"to": "check_only"}
+    }))
+    .unwrap();
+    let folder = flows::setup(None, &state.settings, false).await;
+    let written = flows::written(&health, Some(&folder)).unwrap();
+    let library = &written.libraries[0].library;
+    assert_eq!(written.libraries[0].root, "media");
+    assert_eq!(
+        library["folder"],
+        json!(format!("{mount}/singularr-s2-queue/check-health"))
+    );
+    assert_eq!(
+        library["cache"],
+        json!(format!("{mount}/singularr-s2-cache"))
+    );
+    assert_eq!(
+        (&library["containerFilter"], &library["scannerThreadCount"]),
+        (&json!("mkv"), &json!(1))
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_controller_file_pins_the_queue_roots_it_names() {
+    use singularr::processing::{flows, setup};
+    let Some(t) = TestDb::new("processing_setup_pinned").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let (_, root) = s2_root();
+    // A root saved before the folder came: the file's are in force over it.
+    let state = state(&t.pool, journal.clone(), &[]);
+    let (status, saved) = call(
+        &routes::router(state),
+        "PATCH",
+        "/api/v1/settings",
+        &[OWNER],
+        s2_patch(json!({ setup::ROOTS: [root.clone()] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    // A flows folder whose controller file names its roots and template: those are in force, as
+    // they were, shown as set by the file, and not saved here.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("singularr-s2-flows-{nanos:x}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("_controller.toml"),
+        "library_template = \"_library.json\"\n[[root]]\nid = \"lib\"\npath = \"/srv/lib/queue\"\ncache = \"/srv/lib/cache\"\nreserved = [\"old\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("_library.json"),
+        json!({"containerFilter": "mkv,mp4", "priority": 3}).to_string(),
+    )
+    .unwrap();
+    let path: &'static str = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let pinned = state_with_flows(&t.pool, &journal, path).await;
+    let app = routes::router(pinned.clone());
+    let (_, view) = call(&app, "GET", "/api/v1/settings", &[OWNER], None).await;
+    let roots = field(&view, setup::ROOTS);
+    let file = format!("{}/_controller.toml", path.trim_end_matches('/'));
+    assert_eq!(
+        (
+            &roots["value"],
+            &roots["source"],
+            &roots["file"],
+            &roots["editable"]
+        ),
+        (
+            &json!([{"id": "lib", "path": "/srv/lib/queue", "cache": "/srv/lib/cache"}]),
+            &json!("file"),
+            &json!(file),
+            &json!(false)
+        )
+    );
+    let containers = field(&view, setup::CONTAINERS);
+    assert_eq!(
+        (
+            &containers["value"],
+            &containers["source"],
+            &containers["editable"]
+        ),
+        (&json!(["mkv", "mp4"]), &json!("file"), &json!(false))
+    );
+    let mut other = root.clone();
+    other["id"] = json!("other");
+    let (status, refused) = call(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        &[OWNER],
+        s2_patch(json!({ setup::ROOTS: [other] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(
+        refused["errors"][setup::ROOTS],
+        json!(format!("Set by the file {file}"))
+    );
+    // The roots in force are the file's, as a read of the folder alone has them, the saved root
+    // aside; its library template is the file's.
+    let merged = flows::setup(Some(path), &pinned.settings, false).await;
+    let alone = flows::read_folder(path);
+    assert_eq!(
+        merged.controller.as_ref().unwrap().roots,
+        alone.controller.as_ref().unwrap().roots
+    );
+    assert_eq!(
+        merged.controller.as_ref().unwrap().roots[0].reserved,
+        ["old"]
+    );
+    assert_eq!(merged.template, alone.template);
+    let _ = std::fs::remove_dir_all(&dir);
+    t.drop_db().await;
+}
+
+/// The state over the same database with a flows folder, the saved settings read again.
+async fn state_with_flows(pool: &PgPool, journal: &Journal, flows: &'static str) -> AppState {
+    let state = state(pool, journal.clone(), &[("SINGULARR_FLOWS", flows)]);
+    state.settings.reload(pool).await.unwrap();
+    state
+}

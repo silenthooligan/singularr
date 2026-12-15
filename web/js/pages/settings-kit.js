@@ -2,8 +2,9 @@
    group of fields with its Save and Discard bar, and the one save path.
 
    A field is the settings contract's: {key, label, type, value, default, source, env, file, editable,
-   restart, scope, help, options, min, max, step, unit, placeholder, pattern}. A secret has `set`
-   instead of a value; its value is never sent to the browser.
+   restart, scope, help, options, columns, min, max, step, unit, placeholder, pattern}. A secret has
+   `set` instead of a value; its value is never sent to the browser. A `rows` field holds a list of
+   objects, one value per column ({key, label, type}), `max` rows at most.
 
    Saving: live, PATCH /api/v1/settings {values} (200 {saved, restart}, 422 {errors}). In the demo the
    values are kept in this browser's localStorage and the page says so. Nothing pretends to save.
@@ -99,6 +100,15 @@
     }
     if (f.type === 'url' && v && !/^https?:\/\/[^\s/]+/i.test(v)) return 'Must start with http:// or https://';
     if (f.type === 'path' && v && !/^(\/|[A-Za-z]:\\)/.test(v)) return 'Enter an absolute path';
+    if (f.type === 'rows') {
+      for (const [i, r] of (v || []).entries()) {
+        for (const c of f.columns || []) {
+          const x = r[c.key] || '';
+          if (!x) return `Row ${i + 1}, ${c.label}: Required`;
+          if (c.type === 'path' && (!x.startsWith('/') || x.split('/').slice(1).some(p => p === '.' || p === '..'))) return `Row ${i + 1}, ${c.label}: Enter an absolute path`;
+        }
+      }
+    }
     if ((f.type === 'text' || f.type === 'url') && f.required && !v) return 'Required';
     if (f.type === 'text' && v && f.pattern && !new RegExp(f.pattern).test(v)) return f.patternHelp || (f.placeholder ? `Format: ${f.placeholder}` : 'Invalid format');
     if (f.type === 'color' && v && !/^#[0-9a-f]{6}$/i.test(v)) return 'Enter a color as #rrggbb';
@@ -117,6 +127,9 @@
     const list = value != null && value !== '' && !options.some(o => String(o.value) === String(value)) ? [{ value, label: word(value) }, ...options] : options;
     return html`<select class="mq-select" id="${id}"${dis(off)} aria-label="${label}">${list.map(o => html`<option value="${o.value}"${raw(String(o.value) === String(value) ? ' selected' : '')}>${o.label ?? o.value}</option>`)}</select>`;
   };
+  /* A `rows` field: one line of inputs per row, each input labeled (the label shows above it on a phone), Remove on each. */
+  const rowItem = (f, r = {}) => html`<div class="st-rowsitem" data-rowitem>${(f.columns || []).map(c => html`<label class="st-cell"><span>${c.label}</span><input class="mq-input${c.type === 'path' ? ' mono' : ''}" type="text" data-col="${c.key}" value="${r[c.key] ?? ''}" spellcheck="false" autocomplete="off"></label>`)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-droprow aria-label="Remove row" data-tip="Remove">${icon('x', 'mq-icon--sm')}</button></div>`;
+  const fullRows = (f, n) => f.max != null && n >= f.max;
   /* Each type: draw(field, value, id, off) returns the control; read(row) returns the value it holds; show(field, value) is the read-only form. */
   const TYPES = {
     text: {
@@ -196,6 +209,13 @@
       draw: (f, v, id, off) => selectOf(id, langOptions(f), v, off, f.label, langWord),
       read: row => $('select', row).value,
       show: (f, v) => langWord(v),
+    },
+    rows: {
+      draw: (f, v, id) => html`<div class="st-rowsedit" id="${id}" data-rows role="group" aria-label="${f.label}"><div class="st-rowshead" aria-hidden="true">${(f.columns || []).map(c => html`<span>${c.label}</span>`)}<span></span></div>${(v || []).map(r => rowItem(f, r))}<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm st-rowsadd" data-addrow${raw(fullRows(f, (v || []).length) ? ' hidden' : '')}>${icon('plus', 'mq-icon--sm')}Add</button></div>`,
+      read: row => $$('[data-rowitem]', row).map(item => Object.fromEntries($$('[data-col]', item).map(inp => [inp.dataset.col, inp.value.trim()]))),
+      show: (f, v) => ((v || []).length
+        ? html`<table class="st-rowstable"><thead><tr>${(f.columns || []).map(c => html`<th scope="col">${c.label}</th>`)}</tr></thead><tbody>${v.map(r => html`<tr>${(f.columns || []).map(c => html`<td${raw(c.type === 'path' ? ' class="mono"' : '')}>${r[c.key] ?? ''}</td>`)}</tr>`)}</tbody></table>`
+        : html`<span class="faint">None</span>`),
     },
   };
   const typeOf = f => TYPES[f.type] || TYPES.text;
@@ -317,6 +337,17 @@
       const t = e.target;
       const drop = t.closest('[data-drop]');
       if (drop && drop.closest('[data-list]')) { const list = drop.closest('[data-list]'); drop.closest('[data-item]').remove(); changed({ target: list }); return; }
+      const addRow = t.closest('[data-addrow]');
+      const dropRow = t.closest('[data-droprow]');
+      if (addRow || dropRow) {
+        const box = (addRow || dropRow).closest('[data-rows]'); const f = box?.closest('.st-row')?._f; if (!f) return;
+        if (addRow) addRow.before(MQ.el(rowItem(f)));
+        else dropRow.closest('[data-rowitem]').remove();
+        $('[data-addrow]', box).hidden = fullRows(f, $$('[data-rowitem]', box).length);
+        changed({ target: box });
+        if (addRow) $$('[data-rowitem]', box).pop()?.querySelector('input')?.focus();
+        return;
+      }
       const chip = t.closest('.st-chips [data-v]');
       if (chip && !chip.disabled) {
         const on = chip.getAttribute('aria-pressed') !== 'true';

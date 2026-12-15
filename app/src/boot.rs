@@ -686,7 +686,7 @@ async fn owner_generation(
     if let Some(path) = config.flows_path.as_deref()
         && flows::origin(&settings) == flows::Origin::File
     {
-        let folder = flows::folder(path, true).await;
+        let folder = flows::setup(Some(path), &settings, true).await;
         for problem in &folder.problems {
             tracing::warn!(
                 folder = %path,

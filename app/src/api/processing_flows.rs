@@ -636,12 +636,11 @@ pub struct RemoveAnswer {
 
 // Reading ------------------------------------------------------------------------------------
 
-/// The flows folder, as last read when none of its files changed since; `fresh` reads it again.
+/// The processing setup in force: the flows folder, as last read when none of its files changed
+/// since, with the settings' queue roots and library template where its controller file names
+/// none, or the settings' alone without a folder (`flows::setup`); `fresh` reads it again.
 async fn folder_of(state: &AppState, fresh: bool) -> Option<Arc<Folder>> {
-    match state.config.flows_path.as_deref() {
-        Some(path) => Some(flows::folder(path, fresh).await),
-        None => None,
-    }
+    Some(flows::setup(state.config.flows_path.as_deref(), &state.settings, fresh).await)
 }
 
 fn source_view(state: &AppState, caller: &Caller, folder: Option<&Folder>) -> SourceView {
@@ -1142,7 +1141,10 @@ async fn flows_import(
             });
         }
         None => {
-            let Some(folder) = folder.as_deref() else {
+            let Some(folder) = folder
+                .as_deref()
+                .filter(|_| state.config.flows_path.is_some())
+            else {
                 return Ok(problem(
                     StatusCode::CONFLICT,
                     "singularr.flows_folder",

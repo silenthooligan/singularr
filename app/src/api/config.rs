@@ -70,7 +70,18 @@ async fn settings_view(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<SettingsView>, AppError> {
+    read_pins(&state).await;
     Ok(Json(state.settings.fresh_view(&state.pool, &caller).await?))
+}
+
+/// The settings show what the flows folder's controller file pins as it was last read
+/// (`processing::setup`): read the folder first, again only when one of its files changed, so a
+/// view and a save know what the file names.
+async fn read_pins(state: &AppState) {
+    if state.config.flows_path.is_some() {
+        crate::processing::flows::setup(state.config.flows_path.as_deref(), &state.settings, false)
+            .await;
+    }
 }
 
 /// Save settings: `{"values": {"general.name": "Home"}}`. `null` takes a saved value away.
@@ -85,6 +96,7 @@ async fn settings_patch(
     Extension(caller): Extension<Caller>,
     ApiJson(patch): ApiJson<SettingsPatch>,
 ) -> Result<Response, AppError> {
+    read_pins(&state).await;
     let saved = match state
         .settings
         .patch(&state.pool, &state.journal, &caller, &patch)
@@ -292,6 +304,7 @@ fn own_field(id: &str, name: &str, label: &str, kind: &str, part: &str) -> Field
         help: String::new(),
         withheld: false,
         options: None,
+        columns: None,
         min: None,
         max: None,
         step: None,

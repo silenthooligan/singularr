@@ -56,6 +56,8 @@
       const sampledSettings = MQ.live && MQ.sampled.has('settings.json');
       const allFields = () => sections.flatMap(s => (s.groups || []).flatMap(g => g.fields || []));
       MQ.cfg.applyDemo(allFields());
+      /* The processing setup a file pins is set in the flows folder's controller file or its library template. */
+      for (const f of allFields()) if (f.source === 'file' && f.key.startsWith('integrations.processing.')) f.fileLabel = 'the flows folder';
       const order = (MQ.SETTINGS || []).map(x => x[0]);
       sections.sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
       const iconOf = id => (MQ.SETTINGS || []).find(x => x[0] === id)?.[2] || 'settings';

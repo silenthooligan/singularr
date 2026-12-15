@@ -323,10 +323,8 @@ struct Installed {
 }
 
 async fn installed(state: &AppState) -> AppResult<Installed> {
-    let folder = match state.config.flows_path.as_deref() {
-        Some(p) => Some(flows::folder(p, false).await),
-        None => None,
-    };
+    let folder =
+        Some(flows::setup(state.config.flows_path.as_deref(), &state.settings, false).await);
     let all = flows::in_force(
         &state.pool,
         flows::origin(&state.settings),

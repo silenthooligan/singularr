@@ -80,6 +80,18 @@
   .st-item .mq-icon { inline-size: 12px; block-size: 12px; }
   .st-list-input { flex: 1; min-inline-size: 140px; block-size: 24px; border: 0; background: transparent; font-size: var(--fs-md); outline: none; }
   .st-list-input::placeholder { color: var(--text-3); }
+  /* A `rows` field: a header line, one line of inputs per row, and Add. On a phone each row is a card. */
+  .st-rowsedit { display: grid; gap: 6px; }
+  .st-rowshead, .st-rowsitem { display: grid; grid-template-columns: minmax(72px, 0.5fr) minmax(0, 1.25fr) minmax(0, 1.25fr) 30px; gap: 6px; align-items: center; }
+  .st-rowshead span { color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; }
+  .st-cell { display: grid; min-inline-size: 0; }
+  .st-cell > span { display: none; color: var(--text-2); font-size: var(--fs-sm); }
+  .st-cell .mq-input { inline-size: 100%; }
+  .st-rowsadd { justify-self: start; }
+  .st-rowstable { border-collapse: collapse; inline-size: 100%; font-size: var(--fs-md); }
+  .st-rowstable th { text-align: start; color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; padding: 0 10px 4px 0; }
+  .st-rowstable td { padding: 2px 10px 2px 0; overflow-wrap: anywhere; vertical-align: top; }
+  .st-ro:has(.st-rowstable) { max-inline-size: none; }
   .st-color { display: inline-flex; align-items: center; gap: 8px; }
   .st-color input[type="color"] { inline-size: 34px; block-size: 34px; padding: 2px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--sunk); }
   .st-color .mq-input { inline-size: 120px; }
@@ -104,6 +116,11 @@
     .st-dur { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); inline-size: 100%; }
     .st-dur .mq-input, .st-dur .mq-select { inline-size: 100%; }
     .st-num .mq-input { inline-size: 140px; }
+    .st-rowshead { display: none; }
+    .st-rowsitem { grid-template-columns: minmax(0, 1fr) 30px; padding: 8px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--sunk); }
+    .st-rowsitem .st-cell { grid-column: 1; gap: 2px; }
+    .st-rowsitem .st-cell > span { display: block; }
+    .st-rowsitem [data-droprow] { grid-column: 2; grid-row: 1; align-self: start; }
     .st-bar { padding: 10px 14px; inset-block-end: calc(58px + env(safe-area-inset-bottom)); }
     .st-bar-note { flex-basis: 100%; order: 5; }
   }
