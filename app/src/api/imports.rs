@@ -140,6 +140,48 @@ async fn import_use_current(
     answered(&state, asked, id).await
 }
 
+/// Scan again: a scan of the folder of each file still placed, sent to the library's Plex by the
+/// outbox, and the read-back begun again from it. Offered while the import waits for Plex; it
+/// needs write access to Plex (`scan`), and a key's `acquire` grant narrowed to `plex: scan`.
+#[utoipa::path(post, path = "/api/v1/imports/{id}/scan", tag = "acquire",
+    params(("id" = i64, Path, description = "The import's id")),
+    responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
+        (status = 409, description = "The import does not wait for Plex, Plex is read-only (Needs write access to Plex), or a scan of the folder is open", body = ProblemDoc),
+        (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn import_scan(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Response> {
+    let engines = state.engines.clone();
+    let asked = import::server::scan_again(
+        &state.pool,
+        &state.journal,
+        &state.outbox(),
+        id,
+        &caller.actor(),
+        |plex| engines.access.allows(plex, crate::engines::plex::SCAN),
+        |plex| caller.allows(Need::act(Area::Acquire, plex, crate::engines::plex::SCAN)),
+    )
+    .await?;
+    answered(&state, asked, id).await
+}
+
+/// Check again: the next pass reads Plex for the import at once. Offered while the import waits
+/// for Plex; nothing is sent to Plex but its reads.
+#[utoipa::path(post, path = "/api/v1/imports/{id}/check", tag = "acquire",
+    params(("id" = i64, Path, description = "The import's id")),
+    responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
+        (status = 409, description = "The import does not wait for Plex", body = ProblemDoc),
+        (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn import_check(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Response> {
+    let asked = import::server::check_again(&state.pool, &state.journal, id).await?;
+    answered(&state, asked, id).await
+}
+
 /// The import routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -148,6 +190,8 @@ pub fn router() -> Router<AppState> {
         .route("/imports/{id}/retry", post(import_retry))
         .route("/imports/{id}/cancel", post(import_cancel))
         .route("/imports/{id}/use-current", post(import_use_current))
+        .route("/imports/{id}/scan", post(import_scan))
+        .route("/imports/{id}/check", post(import_check))
 }
 
 #[derive(OpenApi)]
@@ -157,7 +201,9 @@ pub fn router() -> Router<AppState> {
         import_get,
         import_retry,
         import_cancel,
-        import_use_current
+        import_use_current,
+        import_scan,
+        import_check
     ),
     components(schemas(
         ImportView,

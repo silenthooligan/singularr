@@ -1,7 +1,10 @@
 /* The folders of an owner-defined library: destinations of a movie or show library, the folders Singularr reads for
    music, home videos and other videos. Only the mount the installation declares for the kind is browsable; the mount
    says where it comes from, as settings do. A folder that is read is read once: it may not be, hold or lie in another
-   folder of the library or of another library of a read kind (`others`: their names and folders). */
+   folder of the library or of another library of a read kind (`others`: their names and folders). A destination of a
+   movie or show library linked to a Plex section names its Plex folder: the folder as Plex sees it, one of the section's
+   locations or a folder below one (the destination's own path by default when Plex lists it). Without one, Plex is
+   asked to scan the whole section. */
 (() => {
   'use strict';
   const {html, $, fmt, icon} = MQ;
@@ -18,7 +21,7 @@
     return a === b || a === '/' || b === '/' || b.startsWith(a + '/') || a.startsWith(b + '/');
   };
   MQ.libraryFolders = (host, mediaKind, initial, others = []) => {
-    let kind = mediaKind, chosen = initial.slice(), folder = null, seq = 0, mountRoot = null;
+    let kind = mediaKind, chosen = initial.map(d => ({...d})), folder = null, seq = 0, mountRoot = null, locations = [];
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
     /* Why the folder in view cannot be added: it overlaps a chosen folder, or a folder of another library. */
@@ -31,6 +34,17 @@
     };
     /* A saved folder outside the mount the kind takes its folders from now is not read. */
     const outside = d => mountRoot != null && trimmed(d.root) !== trimmed(mountRoot);
+    /* A folder Plex lists: one of the section's locations, or a folder below one. */
+    const listed = path => locations.some(l => { const t = trimmed(l); return trimmed(path) === t || trimmed(path).startsWith(t === '/' ? '/' : t + '/'); });
+    /* The Plex folders a destination may name: the section's locations, its own path when Plex lists it, and the one
+       it names. */
+    const plexChoices = d => [...new Set([...locations.map(trimmed), ...(listed(pathOf(d)) ? [trimmed(pathOf(d))] : []), ...(d.plexFolder ? [d.plexFolder] : [])])];
+    /* A destination without a Plex folder takes its own path when Plex lists it; one that names a folder the section
+       no longer lists takes that default again. */
+    const settle = d => {
+      if (d.plexFolder && !listed(d.plexFolder)) d.plexFolder = undefined;
+      if (!d.plexFolder && d.plexFolder !== '' && listed(pathOf(d))) d.plexFolder = trimmed(pathOf(d));
+    };
     host.innerHTML = String(html`<fieldset class="st-library-folders"><legend data-legend>${imports(kind) ? 'Destination folders' : 'Folders'}</legend>
       <ol data-destinations aria-label="Folder order"></ol><span data-order-note class="sr" aria-live="polite" aria-atomic="true"></span>
       <div data-folder-status class="st-fine" role="status"></div>
@@ -55,9 +69,13 @@
       pick.disabled = browser.getAttribute('aria-busy') === 'true' || !folder?.visible || !!clash || chosen.length >= 16 || chosen.some(d => d.root === folder.root && d.relative === folder.relative);
     }
     function drawSelected() {
+      const plex = imports(kind) && locations.length;
       selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>${outside(d) ? html`<span class="tone-warn" title="Outside the mount">Unavailable</span>` : ''}
+        ${plex ? html`<label class="mq-field"><span>Plex folder</span><select class="mq-input" data-plex-folder="${i}" aria-label="Plex folder for ${pathOf(d)}">
+          <option value="">Whole section</option>${plexChoices(d).map(f => html`<option value="${f}">${f}</option>`)}</select></label>` : ''}
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
+      for (const select of selected.querySelectorAll('[data-plex-folder]')) select.value = chosen[Number(select.dataset.plexFolder)].plexFolder || '';
       selected.hidden = !chosen.length;
       updatePick();
     }
@@ -125,10 +143,18 @@
     retry.addEventListener('click', () => browse());
     pick.addEventListener('click', () => {
       if (pick.disabled || !folder) return;
-      chosen.push({root: folder.root, relative: folder.relative});
+      const added = {root: folder.root, relative: folder.relative};
+      settle(added);
+      chosen.push(added);
       drawSelected();
       focusDestination(chosen.length - 1);
       orderNote.textContent = 'Added at position ' + chosen.length + '.';
+    });
+    selected.addEventListener('change', event => {
+      const select = event.target.closest('[data-plex-folder]');
+      if (!select) return;
+      /* An empty string is a choice: the whole section, kept over the default. */
+      chosen[Number(select.dataset.plexFolder)].plexFolder = select.value;
     });
     selected.addEventListener('click', event => {
       const remove = event.target.closest('[data-remove]');
@@ -150,7 +176,13 @@
     drawSelected();
     browse();
     return {
-      value: () => chosen.slice(),
+      value: () => chosen.map(({root, relative, plexFolder}) => (plexFolder && imports(kind) && locations.length ? {root, relative, plexFolder} : {root, relative})),
+      /* The folders of the linked Plex section as Plex sees them; none without a section. */
+      setLocations(next) {
+        locations = (next || []).filter(l => typeof l === 'string' && l.startsWith('/'));
+        chosen.forEach(settle);
+        drawSelected();
+      },
       setKind(next) {
         clearTimeout(timer);
         selections.set(kind, chosen);

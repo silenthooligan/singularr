@@ -388,6 +388,14 @@ fn every_kind() -> Vec<Event> {
         ),
         ev("request_removed", "request", "9", "sync:seerr", request),
         ev(
+            "request_fulfilled",
+            "request_intent",
+            "7",
+            "imports",
+            json!({"reference": "intent:7", "scope": "s1e3", "import": 12, "library": "series",
+                   "title": "Breaking Bad", "tmdb": 1396}),
+        ),
+        ev(
             "request_intent_shadowed",
             "request_intent",
             "2",

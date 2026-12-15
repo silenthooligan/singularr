@@ -16,7 +16,7 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 /// The placement worker as its own process, stopped when dropped.
-struct Worker(Child);
+pub(super) struct Worker(Child);
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -25,13 +25,13 @@ impl Drop for Worker {
     }
 }
 
-fn socket_in(top: &Path) -> PathBuf {
+pub(super) fn socket_in(top: &Path) -> PathBuf {
     top.join("ipc").join("writer.sock")
 }
 
 /// Start the worker on these roots, its socket and roots file in `top`. A socket an earlier
 /// worker left there is removed first.
-fn start(top: &Path, libraries: &[&Path], staging: &Path) -> Worker {
+pub(super) fn start(top: &Path, libraries: &[&Path], staging: &Path) -> Worker {
     let socket = socket_in(top);
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&socket);
@@ -71,7 +71,7 @@ async fn with_worker(name: &str) -> Option<(Fx, Folder, Worker)> {
 }
 
 /// The owner switches the worker's `place` on in Settings, Integrations.
-async fn switch_on(fx: &Fx) {
+pub(super) async fn switch_on(fx: &Fx) {
     let app = routes::router(fx.st.clone());
     let (status, _, detail) = call(
         &app,
@@ -112,7 +112,7 @@ async fn read_all(fx: &Fx) {
     }
 }
 
-async fn deliver(fx: &Fx) {
+pub(super) async fn deliver(fx: &Fx) {
     send_all(fx).await;
     read_all(fx).await;
 }
@@ -141,7 +141,7 @@ async fn placed(fx: &Fx) -> Vec<(String, Value)> {
 }
 
 /// The next pass looks at every import at once.
-async fn look_now(fx: &Fx) {
+pub(super) async fn look_now(fx: &Fx) {
     sqlx::query("UPDATE native_imports SET next_look_at = NULL")
         .execute(fx.pool())
         .await

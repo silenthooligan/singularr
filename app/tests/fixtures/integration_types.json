@@ -91,7 +91,9 @@
       ],
       "selectsConnected": false,
       "type": "plex",
-      "writes": []
+      "writes": [
+        "Scan a library folder"
+      ]
     },
     {
       "available": true,

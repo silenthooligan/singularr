@@ -8,6 +8,17 @@ use utoipa::ToSchema;
 /// The states an import closes in.
 pub const CLOSED: [&str; 5] = ["imported", "not_needed", "refused", "failed", "cancelled"];
 
+/// The states of a file placed or past it: placed, then in the media server. A file in one is the
+/// library's record of what it placed: its row, its receipt and what Plex showed of it stay as
+/// they are, whatever an examination again, a Retry or Use current settings makes of the others
+/// (review 2's N6 of #186).
+pub const KEPT: [&str; 2] = ["placed", "in_server"];
+
+/// A file placed or past it ([`KEPT`]).
+pub fn kept(state: &str) -> bool {
+    KEPT.contains(&state)
+}
+
 /// One import as stored.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct ImportRow {
@@ -27,6 +38,8 @@ pub struct ImportRow {
     pub edition: Option<String>,
     pub profile: String,
     pub request_id: Option<i64>,
+    /// The portal request the grab served, when it served one (#66).
+    pub intent_id: Option<i64>,
     pub release: String,
     pub protocol: String,
     pub content_path: Option<String>,
@@ -90,6 +103,12 @@ pub struct FileRow {
     pub receipt: Option<Value>,
     /// When the workspace read the installed file back and recorded it.
     pub placed_at: Option<DateTime<Utc>>,
+    /// What Plex showed of the placed file: its item, the part and the item's edition title.
+    pub plex_item: Option<String>,
+    pub plex_part: Option<String>,
+    pub plex_edition: Option<String>,
+    /// When Plex was read to list the file under its title, episodes and cut.
+    pub in_server_at: Option<DateTime<Utc>>,
 }
 
 impl FileRow {
@@ -120,6 +139,10 @@ impl FileRow {
             act_id: None,
             receipt: None,
             placed_at: None,
+            plex_item: None,
+            plex_part: None,
+            plex_edition: None,
+            in_server_at: None,
         }
     }
 
@@ -317,11 +340,16 @@ pub struct ImportFileView {
     pub probe: Option<Probed>,
     /// How the placement worker puts it there: `Copy` (a clone where the filesystem can).
     pub mode: Option<String>,
-    /// Its placement in words: `Placing`, `Placed`, or why the installed file was not recorded.
+    /// Its placement in words: `Placing`, `Placed`, `In Plex`, or why the installed file was not
+    /// recorded.
     pub result: Option<String>,
     /// The worker's receipt of the installed file.
     pub receipt: Option<ImportReceipt>,
     pub placed_at: Option<DateTime<Utc>>,
+    /// The edition title Plex shows for the file, once Plex lists it.
+    pub plex_edition: Option<String>,
+    /// When Plex was read to list the file under its title, episodes and cut.
+    pub in_server_at: Option<DateTime<Utc>>,
 }
 
 /// The placement worker's receipt of an installed file.
@@ -409,9 +437,14 @@ pub fn status(row: &ImportRow) -> &'static str {
 
 /// What the owner can do with an import now. Use current settings is offered while the library,
 /// changed since, is Native and not archived. Once a placement is asked, the import goes on to
-/// its end: Retry only looks again while it is placing, and a placed file is the library's.
+/// its end: Retry only looks again while it is placing, and a placed file is the library's. An
+/// import that waits for Plex offers Scan again and Check again.
 pub fn actions(row: &ImportRow, library: &ImportLibrary) -> Vec<String> {
     let mut out = Vec::new();
+    if super::server::waits_for_plex(row) {
+        out.push("scan".to_string());
+        out.push("check".to_string());
+    }
     if !matches!(row.state.as_str(), "imported" | "placed") {
         out.push("retry".to_string());
     }
@@ -460,10 +493,13 @@ impl ImportFileView {
             result: match f.state.as_str() {
                 "placing" => Some(f.reason.clone().unwrap_or_else(|| "Placing".to_string())),
                 "placed" => Some("Placed".to_string()),
+                "in_server" => Some(super::server::IN_PLEX.to_string()),
                 _ => None,
             },
             receipt: f.receipt.as_ref().and_then(ImportReceipt::of),
             placed_at: f.placed_at,
+            plex_edition: f.plex_edition.clone(),
+            in_server_at: f.in_server_at,
         }
     }
 }

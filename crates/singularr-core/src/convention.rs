@@ -728,7 +728,7 @@ fn parse(template: &str) -> Vec<Part> {
 /// A value as the managers write it into a name (their colon replacement "smart", and the
 /// replacement of the characters a file system refuses): `: ` becomes ` - ` and `:` `-`, `/`
 /// and `\` become `+`, `?` `!`, `*` `-`; `<`, `>`, `|` and `"` are left out.
-fn clean(value: &str) -> String {
+pub fn clean(value: &str) -> String {
     let value = value.replace(": ", " - ").replace(':', "-");
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {

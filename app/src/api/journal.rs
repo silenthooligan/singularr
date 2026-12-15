@@ -323,6 +323,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_status_changed", "request.pending"),
     ("request_status_changed", "request.updated"),
     ("request_removed", "request.withdrawn"),
+    ("request_fulfilled", "request.fulfilled"),
     ("request_intent_shadowed", "request.asked"),
     ("request_intent_failed", "request.unreadable"),
     ("request_account_removed", "account.removed"),
@@ -1261,6 +1262,13 @@ pub fn summary(e: &Event, names: &Names) -> String {
             line
         }
         "request_removed" => "Removed from Seerr".to_string(),
+        // The import's read-back found the file in Plex: the movie, or one episode (`s1e5`).
+        "request_fulfilled" => labeled(
+            "Fulfilled in Plex",
+            text(b, "scope")
+                .filter(|s| *s != "movie")
+                .map(str::to_uppercase),
+        ),
         "request_account_removed" => {
             // Taken out with the Seerr integration at the start, or no longer listed by Seerr.
             let gone = if b.get("pruned").and_then(Value::as_bool) == Some(true) {

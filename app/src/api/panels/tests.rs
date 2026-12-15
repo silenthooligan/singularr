@@ -186,13 +186,14 @@ fn the_types_and_groups_are_data() {
         assert!(groups.contains(&k.group), "{}", k.kind);
         // Every type has a secret.
         assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
-        // Only the processing services, the managers and the download clients that add a
-        // release have something Singularr can change in them.
+        // Only the processing services, the managers, the download clients that add a
+        // release and Plex (asked to scan a library folder) have something Singularr can
+        // change in them.
         assert_eq!(
             !k.writes.is_empty(),
             matches!(
                 k.kind.as_str(),
-                "hush" | "tdarr" | "radarr" | "sonarr" | "qbittorrent" | "sabnzbd"
+                "hush" | "tdarr" | "radarr" | "sonarr" | "qbittorrent" | "sabnzbd" | "plex"
             ),
             "{}",
             k.kind

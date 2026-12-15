@@ -105,6 +105,8 @@ mod native_auto_search;
 mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
+#[path = "db_cases/native_fulfillments_down.rs"]
+mod native_fulfillments_down;
 #[path = "db_cases/native_grab.rs"]
 mod native_grab;
 #[path = "db_cases/native_import.rs"]
@@ -122,6 +124,9 @@ mod native_place;
 mod native_requests;
 #[path = "db_cases/native_requests_down.rs"]
 mod native_requests_down;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/native_server.rs"]
+mod native_server;
 #[path = "db_cases/outbound_calls.rs"]
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]

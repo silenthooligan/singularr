@@ -658,9 +658,13 @@ pub(super) async fn placing(
     let open = next
         .files
         .iter()
-        .any(|f| f.to_import() && !matches!(f.state.as_str(), "placed" | "not_needed"));
-    if !open && next.files.iter().any(|f| f.state == "placed") {
-        let placed = next.files.iter().filter(|f| f.state == "placed").count();
+        .any(|f| f.to_import() && !super::model::kept(&f.state) && f.state != "not_needed");
+    if !open && next.files.iter().any(|f| super::model::kept(&f.state)) {
+        let placed = next
+            .files
+            .iter()
+            .filter(|f| super::model::kept(&f.state))
+            .count();
         let detail = crate::core::units::counted(placed as i64, "file placed", "files placed");
         return Ok(next.to("placed").detail(detail));
     }

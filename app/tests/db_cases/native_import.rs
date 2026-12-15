@@ -117,6 +117,8 @@ pub(super) struct Fx {
     pub(super) downloads: PathBuf,
     pub(super) movies: PathBuf,
     pub(super) shows: PathBuf,
+    /// The way out the state's engines and providers call through: a test adds its answers.
+    pub(super) recorded: Arc<Recorded>,
 }
 
 impl Fx {
@@ -190,7 +192,7 @@ pub(super) async fn fixture_with(name: &str, extra: &[(&str, &str)]) -> Option<F
         ("SINGULARR_TMDB_TOKEN", "test-token"),
     ];
     env.extend_from_slice(extra);
-    let st = state_on(&db.pool, Journal::new(), &env, recorded);
+    let st = state_on(&db.pool, Journal::new(), &env, recorded.clone());
     let deps = deps_of(&st);
     Some(Fx {
         db,
@@ -200,6 +202,7 @@ pub(super) async fn fixture_with(name: &str, extra: &[(&str, &str)]) -> Option<F
         downloads,
         movies,
         shows,
+        recorded,
     })
 }
 

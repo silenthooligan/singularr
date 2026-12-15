@@ -864,6 +864,10 @@
             }
           };
           populateSources(savedSource);
+          /* The linked section's folders as Plex sees them: each destination names its Plex folder among them. */
+          const plexLocations = () => sources.find(o => sourceKey(o.binding) === sourceSelect?.value)?.locations || [];
+          folderPicker?.setLocations(plexLocations());
+          sourceSelect?.addEventListener('change', () => folderPicker?.setLocations(plexLocations()));
           const managers = chosen => populate(manager, available.managers.map(m => ({id:m.id,label:m.name})), chosen, 'Choose a manager');
           managers(c.manager || current.discoveredManager || (creating && available.managers.length === 1 ? available.managers[0].id : null));
           const note = $('[data-management-note]', form);
@@ -915,6 +919,7 @@
             available = options.data[kind] || NONE;
             kindNote();
             populateSources(null);
+            folderPicker?.setLocations(plexLocations());
             modes();
             managers(available.managers.length === 1 ? available.managers[0].id : null); fields(null); nativeFields(); folderPicker.setKind(kind);
           });

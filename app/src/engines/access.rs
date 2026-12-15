@@ -129,6 +129,7 @@ mod tests {
                         | IntegrationType::Sonarr
                         | IntegrationType::Qbittorrent
                         | IntegrationType::Sabnzbd
+                        | IntegrationType::Plex
                 ),
                 "{}",
                 kind.as_str()
@@ -137,6 +138,8 @@ mod tests {
         // The managers: search, grab, import a refused download, remove a download, import a
         // processed file; and Radarr's change of a movie.
         let ids = |kind| -> Vec<&str> { actions_of(kind).iter().map(|a| a.id).collect() };
+        // Plex: the Native import's scan of a library folder (import part 3).
+        assert_eq!(ids(IntegrationType::Plex), ["scan"]);
         assert_eq!(
             ids(IntegrationType::Radarr),
             ["search", "grab", "import", "remove", "import-file", "edit"]

@@ -107,7 +107,8 @@
 
   /* ------------------------------------------------------------------ import */
   /* The Native import of a download: where it stands, each file to import with its match, its decision and its target
-     name, the files set aside, and the owner's Retry, Cancel import and Use current settings. */
+     name, the files set aside, and the owner's Retry, Cancel import and Use current settings; while it waits for Plex,
+     Scan again (with write access to Plex) and Check again. */
   const KIND = { video: 'Video', sample: 'Sample', extra: 'Extra', subtitle: 'Subtitle', archive: 'Archive', disc: 'Disc image', executable: 'Executable',
     incomplete: 'Incomplete', other: 'Other', link: 'Link', special: 'Special file' };
   const IMPORT_TONE = { Importing: 'info', Waiting: 'warn', Refused: 'bad', Failed: 'bad', Imported: 'ok', Declined: 'mute', Canceled: 'mute' };
@@ -121,6 +122,7 @@
     if (f.state === 'refused') return ['Refused', 'bad', f.reason];
     if (f.state === 'unmatched') return ['Waiting', 'warn', f.reason || 'Needs a match'];
     if (f.state === 'placed') return ['Placed', 'ok', ''];
+    if (f.state === 'in_server') return ['In Plex', 'ok', ''];
     if (f.state === 'placing') return f.reason ? ['Failed', 'bad', f.reason] : ['Placing', 'info', ''];
     if (f.reason) return ['Waiting', f.expected ? 'mute' : 'warn', f.reason];
     if (imp.status === 'Waiting') return ['Waiting', importTone(imp), ''];
@@ -131,7 +133,8 @@
   /* A file the placement worker places: from the download to its slot, and once placed the worker's receipt (the bytes and
      their SHA-256). */
   const placement = f => html`${path('Source', f.source)}${path('Destination', f.destination)}${f.receipt
-    ? path('Receipt', `${fmt.size(f.receipt.bytes)} · SHA-256 ${f.receipt.sha256.slice(0, 16)}${f.placedAt ? ` · ${fmt.datetime(f.placedAt)}` : ''}`) : ''}`;
+    ? path('Receipt', `${fmt.size(f.receipt.bytes)} · SHA-256 ${f.receipt.sha256.slice(0, 16)}${f.placedAt ? ` · ${fmt.datetime(f.placedAt)}` : ''}`) : ''}${f.inServerAt
+    ? path('In Plex', `${f.plexEdition ? `Edition ${f.plexEdition} · ` : ''}${fmt.datetime(f.inServerAt)}`) : ''}`;
   const importFile = (f, imp) => {
     const [word, tone, why] = fileState(f, imp);
     const d = f.decision;
@@ -156,11 +159,14 @@
       ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
         <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;
   };
-  const IMPORT_ACT = { retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'] };
+  const IMPORT_ACT = { retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'],
+    scan: ['Scan again', 'refresh', 'Scan requested'], check: ['Check again', 'search', 'Checking Plex'] };
   /* Retry leads where the import stopped on something the owner can change; in motion, or at a stop that needs nothing of
      the owner, it only asks for a look. */
-  const importButtons = imp => MQ.join(['retry', 'cancel'].filter(a => imp.actions.includes(a))
-    .map(a => html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`));
+  const importButtons = imp => MQ.join(['scan', 'check', 'retry', 'cancel'].filter(a => imp.actions.includes(a))
+    .map(a => (a === 'scan'
+      ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
+      : html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
   async function importAct(q, act, d) {
     const r = await MQ.send('POST', `/imports/${encodeURIComponent(q.import.id)}/${act}`);
     if (!r.ok) { MQ.toast(r.data?.title || r.data?.detail || "Couldn't change the import", 'bad'); return; }

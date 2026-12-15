@@ -799,10 +799,14 @@ type PartRow = (
     bool,
 );
 
-/// One part of a request as it stands: listed by the media server (a file of it in the Native
-/// library's section, as the server's pass read it); else what the newest grab of it and that
-/// grab's import say. A grab or an import that failed before `since` (the request's last search
-/// taken) is the past: the part waits for what that search does.
+/// One part of a request as it stands: listed by the media server; else what the newest grab of
+/// it and that grab's import say. A grab or an import that failed before `since` (the request's
+/// last search taken) is the past: the part waits for what that search does.
+///
+/// Listed, one reading for owner and viewer, from either source: the request's fulfillment
+/// (`native_fulfillments`, written when its import closed `imported` on Plex's read-back of the
+/// placed file, import part 3) for a part Singularr imported; or a file of it in the Native
+/// library's Plex section as the server's pass read it, for a title Plex already held (#66).
 pub async fn part(
     pool: &PgPool,
     library: &str,
@@ -810,6 +814,7 @@ pub async fn part(
     tmdb: i64,
     episode: Option<(i32, i32)>,
     since: Option<DateTime<Utc>>,
+    intent: i64,
 ) -> Result<Part, sqlx::Error> {
     let (season, number) = episode.unzip();
     let row: PartRow = sqlx::query_as(
@@ -818,7 +823,11 @@ pub async fn part(
                         JOIN titles t ON t.id = c.title_id
                         WHERE p.id = $1 AND t.kind = $2 AND t.tmdb_id = $3
                           AND ($4::integer IS NULL
-                               OR (c.season_number = $4 AND $5::integer = ANY (c.episode_numbers)))),
+                               OR (c.season_number = $4 AND $5::integer = ANY (c.episode_numbers))))
+                OR EXISTS (SELECT 1 FROM native_fulfillments f
+                           WHERE f.reference = 'intent:' || $7::bigint
+                             AND f.scope = CASE WHEN $4::integer IS NULL THEN 'movie'
+                                                ELSE 's' || $4::integer || 'e' || $5::integer END),
                 a.state, a.error, n.state, n.closed_why, n.wait_reason,
                 coalesce($6::timestamptz IS NOT NULL
                          AND coalesce(n.closed_at, a.settled_at, a.updated_at) >= $6, false)
@@ -837,6 +846,7 @@ pub async fn part(
     .bind(season)
     .bind(number)
     .bind(since)
+    .bind(intent)
     .fetch_one(pool)
     .await?;
     let (listed, act_state, act_error, import_state, closed_why, wait_reason, recent) = row;

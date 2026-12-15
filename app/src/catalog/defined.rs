@@ -21,6 +21,11 @@ pub struct LibraryDestination {
     pub root: String,
     /// Directory below that root. Empty selects the mount itself.
     pub relative: String,
+    /// The folder as the library's Plex section sees it: one of the section's locations or a
+    /// folder below one, chosen in the library editor. A scan of a file placed here asks Plex for
+    /// the folder below it. Absent: Plex is asked to scan the whole section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plex_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -85,17 +90,42 @@ pub struct PlexSourceOption {
     #[sqlx(json)]
     pub binding: Binding,
     pub linked_library: Option<String>,
+    /// The folders of the section as Plex sees them, as the server pass last read them: a
+    /// destination's Plex folder is one of them or lies below one.
+    pub locations: Vec<String>,
 }
 
 pub async fn source_options(pool: &PgPool) -> Result<Vec<PlexSourceOption>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.observed_name AS name, jsonb_build_object('source',s.source,
-        'machine',s.machine,'section',s.section,'kind',s.kind) AS binding, d.id AS linked_library
+        'machine',s.machine,'section',s.section,'kind',s.kind) AS binding, d.id AS linked_library,
+        coalesce(l.locations, '{}') AS locations
         FROM linkable_plex_sections s LEFT JOIN defined_plex_sections d ON d.library=s.library
+        LEFT JOIN libraries l ON l.id=s.library
         ORDER BY lower(s.observed_name),s.source,s.section",
     )
     .fetch_all(pool)
     .await
+}
+
+/// The folders of a linked Plex section as the server pass last read them; none when the
+/// section is not observed.
+pub async fn section_locations(
+    conn: &mut PgConnection,
+    binding: &Binding,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(l.locations, '{}') FROM linkable_plex_sections s
+         JOIN libraries l ON l.id=s.library
+         WHERE (s.source,s.machine,s.section,s.kind)=($1,$2,$3,$4)",
+    )
+    .bind(&binding.source)
+    .bind(&binding.machine)
+    .bind(&binding.section)
+    .bind(&binding.kind)
+    .fetch_optional(conn)
+    .await
+    .map(Option::unwrap_or_default)
 }
 
 pub async fn observed(conn: &mut PgConnection, binding: &Binding) -> Result<bool, sqlx::Error> {

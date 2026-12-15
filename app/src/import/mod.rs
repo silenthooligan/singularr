@@ -36,6 +36,7 @@ pub mod matching;
 pub mod model;
 pub mod name;
 pub mod place;
+pub mod server;
 pub mod store;
 
 use self::decide::{Found, Verdict};
@@ -189,6 +190,9 @@ pub struct ImportDeps {
     pub access: Arc<crate::engines::access::AccessBook>,
     /// The outbox the placements' acts are enqueued in.
     pub outbox: crate::core::outbox::Outbox,
+    /// The media server's part (part 3): the Plex servers the read-back reads and scans. `None`:
+    /// an import stands at `placed` as part 2 left it.
+    pub media: Option<Arc<crate::engines::service::EngineSet>>,
 }
 
 impl ImportDeps {
@@ -235,7 +239,14 @@ impl ImportDeps {
             socket,
             access,
             outbox,
+            media: None,
         }
+    }
+
+    /// The same, with the media server's part: the engines' Plex servers.
+    pub fn with_media(mut self, engines: Arc<crate::engines::service::EngineSet>) -> ImportDeps {
+        self.media = Some(engines);
+        self
     }
 }
 
@@ -333,6 +344,10 @@ struct Next {
     acts: Vec<(i32, crate::core::outbox::NewAct)>,
     /// Events of the step beside its move: a file imported.
     events: Vec<NewEvent>,
+    /// When the pass looks again, in seconds, when the step says (the read-back's schedule).
+    look: Option<i64>,
+    /// The import closes `imported`: its fulfillments are written with it.
+    fulfill: bool,
 }
 
 impl Next {
@@ -349,6 +364,8 @@ impl Next {
             detail: None,
             acts: Vec::new(),
             events: Vec::new(),
+            look: None,
+            fulfill: false,
         }
     }
 
@@ -404,12 +421,15 @@ async fn commit(
         .waiting_since
         .filter(|_| same_class)
         .map_or(0, |since| (chrono::Utc::now() - since).num_seconds());
-    // An import at `placed` waits for the media server's part: looked at seldom.
-    let look = match wait {
+    // An import at `placed` waits for the media server's part. With it, the move to `placed` looks
+    // again at once, so the read-back runs on its schedule from the start (the scan at 0 s, the
+    // reads at 10 s and 30 s); without it, an import at `placed` is looked at seldom.
+    let look = next.look.or(match wait {
         Some((class, _)) => next_look(class, waited),
+        None if next.state == "placed" && row.state != "placed" && deps.media.is_some() => Some(0),
         None if next.state == "placed" => Some(15 * 60),
         None => None,
-    };
+    });
     if next.state == row.state
         && wait == had
         && !files_changed
@@ -444,12 +464,22 @@ async fn commit(
     )
     .await?;
     // Each placement's act in the transaction of its intent. A key or an open key another act
-    // holds writes nothing: the next pass looks again.
+    // holds writes nothing: the next pass looks again. A scan (no file's, ordinal -1) whose
+    // folder another act holds is left out, and the step is written without it: its wait and
+    // its next look stand, and the read-back's schedule asks the next one. Its attempt stays
+    // unused: the next keys follow the highest attempt used (`store::scans`), so a round written
+    // in part never asks a key another folder's scan holds.
     for (ordinal, new) in std::mem::take(&mut next.acts) {
         let act = match deps.outbox.enqueue(&mut tx, new).await {
             Ok(
                 crate::core::outbox::Enqueued::New(act) | crate::core::outbox::Enqueued::Same(act),
             ) => act,
+            Ok(crate::core::outbox::Enqueued::Open(_))
+            | Err(crate::core::outbox::EnqueueError::Mismatch(_))
+                if ordinal < 0 =>
+            {
+                continue;
+            }
             Ok(crate::core::outbox::Enqueued::Open(_))
             | Err(crate::core::outbox::EnqueueError::Mismatch(_)) => return Ok(false),
             Err(crate::core::outbox::EnqueueError::Db(e)) => return Err(e),
@@ -460,8 +490,25 @@ async fn commit(
     }
     if files_changed {
         store::put_files(tx.conn(), row.id, &next.files).await?;
+        store::in_server(tx.conn(), row.id, &next.files).await?;
+    }
+    if next.fulfill {
+        let (written, gone) = fulfill(&mut tx, row, &next.files).await?;
+        next.events.extend(written);
+        if gone {
+            next.detail = Some("Request no longer open".to_string());
+        }
     }
     let mut events = Vec::new();
+    // An import Plex now lists in full is `in_server`, then closed `imported` in the same step.
+    if next.fulfill && row.state == "placed" {
+        events.push(ev(
+            "import_moved",
+            row,
+            actor,
+            json!({"from": "placed", "to": "in_server", "detail": server::IN_PLEX}),
+        ));
+    }
     let unmatched = next.state == "unmatched" && row.state != "unmatched";
     if next.state != row.state {
         let kind = match next.state.as_str() {
@@ -501,6 +548,62 @@ async fn commit(
     }
     tx.commit().await?;
     Ok(true)
+}
+
+/// The fulfillments of an import that closes `imported`, in its transaction: one per request it
+/// serves and scope (the movie, or each episode of its files in Plex), written when no import
+/// wrote it before, each with its event `request_fulfilled`; the request is told at once. A
+/// portal request no longer open (declined, removed) is not fulfilled: `true` says so.
+async fn fulfill(
+    tx: &mut crate::core::journal::JournalTx,
+    row: &ImportRow,
+    files: &[FileRow],
+) -> Result<(Vec<NewEvent>, bool), sqlx::Error> {
+    let mut scopes: Vec<(String, i32)> = Vec::new();
+    for f in files.iter().filter(|f| f.state == "in_server") {
+        if row.show() {
+            for e in &f.episodes {
+                scopes.push((format!("s{}e{e}", f.season.unwrap_or(0)), f.ordinal));
+            }
+        } else if scopes.is_empty() {
+            scopes.push(("movie".to_string(), f.ordinal));
+        }
+    }
+    let mut references = Vec::new();
+    let mut gone = false;
+    if let Some(intent) = row.intent_id {
+        if store::wanted(tx.conn(), intent).await? {
+            references.push((format!("intent:{intent}"), "request_intent", intent));
+        } else {
+            gone = true;
+        }
+    }
+    if let Some(request) = row.request_id {
+        references.push((format!("request:{request}"), "request", request));
+    }
+    let mut events = Vec::new();
+    for (reference, subject, id) in &references {
+        for (scope, ordinal) in &scopes {
+            if store::fulfill(tx.conn(), reference, scope, row.id, *ordinal).await? {
+                events.push(event(
+                    "request_fulfilled",
+                    subject,
+                    id,
+                    ACTOR,
+                    json!({"reference": reference, "scope": scope, "import": row.id,
+                           "library": row.library_id, "title": row.title, "tmdb": row.tmdb_id}),
+                ));
+            }
+        }
+        if *subject == "request_intent" {
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(crate::requests::native::CHANNEL)
+                .bind(id.to_string())
+                .execute(tx.conn())
+                .await?;
+        }
+    }
+    Ok((events, gone))
 }
 
 /// Where a download's content lies below the download root: the root, and the path below it.
@@ -614,7 +717,7 @@ async fn plan(
     // A placement under way or done is read whatever the download does now.
     match row.state.as_str() {
         "placing" => return place::placing(deps, row, next).await,
-        "placed" => return Ok(next),
+        "placed" => return server::placed(deps, row, next).await,
         _ => {}
     }
     let listed = store::listed(&deps.pool, row).await?;
@@ -679,7 +782,7 @@ fn changed(next: Next) -> Next {
     let mut next = next
         .to("found")
         .waiting(Wait::of("download_changed", CHANGED));
-    if !next.files.iter().any(|f| f.state == "placed") {
+    if !next.files.iter().any(|f| model::kept(&f.state)) {
         next.files.clear();
     }
     next.detail(CHANGED.to_string())
@@ -688,10 +791,10 @@ fn changed(next: Next) -> Next {
 /// What an import with placed files says when it ends with files left unplaced: `1 of 2 files
 /// placed; not placed: ...`. Nothing when no file is placed or none is left.
 fn unplaced(files: &[FileRow]) -> Option<String> {
-    let placed = files.iter().filter(|f| f.state == "placed").count();
+    let placed = files.iter().filter(|f| model::kept(&f.state)).count();
     let left: Vec<String> = files
         .iter()
-        .filter(|f| f.to_import() && !matches!(f.state.as_str(), "placed" | "not_needed"))
+        .filter(|f| f.to_import() && !model::kept(&f.state) && f.state != "not_needed")
         .map(|f| f.name().to_string())
         .collect();
     if placed == 0 || left.is_empty() {
@@ -738,7 +841,7 @@ fn beside_placed(placed: Vec<FileRow>, examined: Vec<FileRow>) -> Vec<FileRow> {
     for mut f in examined {
         if files
             .iter()
-            .any(|p| p.state == "placed" && p.source == f.source)
+            .any(|p| model::kept(&p.state) && p.source == f.source)
         {
             continue;
         }
@@ -769,7 +872,7 @@ async fn examine_step(
     let placed: Vec<FileRow> = next
         .files
         .iter()
-        .filter(|f| f.state == "placed")
+        .filter(|f| model::kept(&f.state))
         .cloned()
         .collect();
     let kept = !placed.is_empty();
@@ -829,7 +932,7 @@ async fn verify(root: &str, below: &str, files: &[FileRow], listed: bool) -> Ver
     let prefix = format!("{root}/");
     for f in files
         .iter()
-        .filter(|f| f.to_import() && f.state != "placed")
+        .filter(|f| f.to_import() && !model::kept(&f.state))
     {
         let Some(relative) = f.source.strip_prefix(&prefix).map(str::to_string) else {
             return Verified::Changed;
@@ -947,7 +1050,7 @@ async fn title_of(
 async fn match_step(deps: &ImportDeps, row: &ImportRow, next: Next) -> Result<Next, sqlx::Error> {
     // Nothing examined beside the files placed before: the import stands placed with them.
     if !next.files.iter().any(|f| f.state == "examined")
-        && next.files.iter().any(|f| f.state == "placed")
+        && next.files.iter().any(|f| model::kept(&f.state))
     {
         return Ok(next.to("placed"));
     }
@@ -1043,6 +1146,16 @@ async fn decide_step(
     Ok(settle_decided(next))
 }
 
+/// Where an import stands when no file is left to name: placed beside a file placed before or past
+/// it, which stands; else closed, naming why (`close_unplaced`). A file that is not placed never
+/// makes the import placed.
+fn without_named(next: Next, files: &[FileRow]) -> Next {
+    if files.iter().any(|f| model::kept(&f.state)) {
+        return next.to("placed");
+    }
+    close_unplaced(next, files)
+}
+
 /// Where an import stands once its files are decided: unmatched, closed when no file is to place,
 /// else decided, waiting while no file can be named.
 fn settle_decided(next: Next) -> Next {
@@ -1054,11 +1167,7 @@ fn settle_decided(next: Next) -> Next {
     }
     let to_place: Vec<&FileRow> = files.iter().filter(|f| f.state == "decided").collect();
     if to_place.is_empty() {
-        // A file placed before stands: the import is placed with it.
-        if files.iter().any(|f| f.state == "placed") {
-            return next.to("placed");
-        }
-        return close_unplaced(next, &files);
+        return without_named(next, &files);
     }
     match to_place.iter().find(|f| f.reason.is_none()) {
         Some(_) => next.to("decided"),
@@ -1165,11 +1274,7 @@ async fn name_step(
         return Ok(next.to("decided").waiting(Wait::of(class_of(&why), &why)));
     }
     if !files.iter().any(|f| f.state == "named") {
-        // A file placed before stands: the import is placed with it.
-        if files.iter().any(|f| f.state == "placed") {
-            return Ok(next.to("placed"));
-        }
-        return Ok(close_unplaced(next, &files));
+        return Ok(without_named(next, &files));
     }
     // Named: the next pass checks each file with the worker and records its placement.
     Ok(next.to("named"))
@@ -1285,7 +1390,7 @@ pub async fn retry(
             // Examined from the start. Beside a file placed before, the others keep their rows
             // until the examination replaces them, so an import that ends again names them.
             let files = store::files(pool, id).await?;
-            if !files.iter().any(|f| f.state == "placed") {
+            if !files.iter().any(|f| model::kept(&f.state)) {
                 store::put_files(tx.conn(), id, &[]).await?;
             }
             tx.append_one(ev(
@@ -1352,7 +1457,7 @@ pub async fn use_current(
         let files: Vec<FileRow> = files
             .into_iter()
             .map(|mut f| {
-                if f.decision.is_some() && f.state != "placed" {
+                if f.decision.is_some() && !model::kept(&f.state) {
                     f.state = "matched".to_string();
                     f.reason = None;
                     f.decision = None;
@@ -1524,6 +1629,8 @@ mod tests {
             detail: None,
             acts: Vec::new(),
             events: Vec::new(),
+            look: None,
+            fulfill: false,
         }
     }
 
@@ -1543,5 +1650,32 @@ mod tests {
             (next.state.as_str(), next.closed_why.as_deref()),
             ("not_needed", Some("Library holds as good"))
         );
+    }
+
+    /// `name_step`'s guard (D-2026-12-14-20): with no file left to name, only a file placed or
+    /// past it makes the import placed. A row that is not placed (placing, refused, not needed,
+    /// decided and waiting) never does: the import closes as `close_unplaced` says.
+    #[test]
+    fn with_no_file_to_name_only_a_file_placed_or_past_it_makes_the_import_placed() {
+        for kept in ["placed", "in_server"] {
+            let next = without_named(
+                decided(vec![row(0, "E01.mkv", kept)]),
+                &[row(0, "E01.mkv", kept)],
+            );
+            assert_eq!(next.state, "placed", "{kept}");
+        }
+        for state in [
+            "placing",
+            "refused",
+            "not_needed",
+            "decided",
+            "named",
+            "matched",
+        ] {
+            let mut f = row(0, "E01.mkv", state);
+            f.reason = Some("Library holds as good".to_string());
+            let next = without_named(decided(vec![f.clone()]), &[f]);
+            assert_ne!(next.state, "placed", "{state}");
+        }
     }
 }

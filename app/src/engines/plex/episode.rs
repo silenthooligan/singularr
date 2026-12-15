@@ -14,7 +14,7 @@ fn rows<'a>(plex: &Plex, body: &'a Value, field: &str) -> Result<&'a [Value], En
     Err(plex.incomplete())
 }
 
-fn flag(row: &Value, field: &str) -> Option<bool> {
+pub(super) fn flag(row: &Value, field: &str) -> Option<bool> {
     row[field].as_bool().or_else(|| match int(row, field) {
         Some(0) => Some(false),
         Some(1) => Some(true),
@@ -22,7 +22,7 @@ fn flag(row: &Value, field: &str) -> Option<bool> {
     })
 }
 
-fn native_order(item: &Value) -> Option<(i64, i64)> {
+pub(super) fn native_order(item: &Value) -> Option<(i64, i64)> {
     let season = int(item, "parentIndex")?;
     let episode = int(item, "index")?;
     (season >= 0 && episode > 0).then_some((season, episode))

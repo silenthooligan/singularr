@@ -3035,6 +3035,76 @@
         }
       }
     },
+    "/api/v1/imports/{id}/check": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Check again: the next pass reads Plex for the import at once. Offered while the import waits\nfor Plex; nothing is sent to Plex but its reads.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: imports`.",
+        "operationId": "import_check",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The import's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The import does not wait for Plex",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/imports/{id}/retry": {
       "post": {
         "tags": [
@@ -3095,6 +3165,76 @@
           },
           "409": {
             "description": "The import is imported, or a Retry was asked moments ago",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/imports/{id}/scan": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Scan again: a scan of the folder of each file still placed, sent to the library's Plex by the\noutbox, and the read-back begun again from it. Offered while the import waits for Plex; it\nneeds write access to Plex (`scan`), and a key's `acquire` grant narrowed to `plex: scan`.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to the integration's `scan`.",
+        "operationId": "import_scan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The import's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The import does not wait for Plex, Plex is read-only (Needs write access to Plex), or a scan of the folder is open",
             "content": {
               "application/json": {
                 "schema": {
@@ -26024,6 +26164,14 @@
             "type": "boolean",
             "description": "Its reason to wait needs nothing of the owner: an upgrade held, a protected file."
           },
+          "inServerAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When Plex was read to list the file under its title, episodes and cut."
+          },
           "kind": {
             "type": "string",
             "description": "`video`, `sample`, `extra`, `subtitle`, `archive`, `disc`, `executable`, `incomplete`,\n`other`, `link`, `special`."
@@ -26056,6 +26204,13 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "plexEdition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The edition title Plex shows for the file, once Plex lists it."
           },
           "probe": {
             "oneOf": [
@@ -26093,7 +26248,7 @@
               "string",
               "null"
             ],
-            "description": "Its placement in words: `Placing`, `Placed`, or why the installed file was not recorded."
+            "description": "Its placement in words: `Placing`, `Placed`, `In Plex`, or why the installed file was not\nrecorded."
           },
           "season": {
             "type": [
@@ -27677,6 +27832,13 @@
           "relative"
         ],
         "properties": {
+          "plexFolder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The folder as the library's Plex section sees it: one of the section's locations or a\nfolder below one, chosen in the library editor. A scan of a file placed here asks Plex for\nthe folder below it. Absent: Plex is asked to scan the whole section."
+          },
           "relative": {
             "type": "string",
             "description": "Directory below that root. Empty selects the mount itself."
@@ -34120,7 +34282,8 @@
         "type": "object",
         "required": [
           "name",
-          "binding"
+          "binding",
+          "locations"
         ],
         "properties": {
           "binding": {
@@ -34131,6 +34294,13 @@
               "string",
               "null"
             ]
+          },
+          "locations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The folders of the section as Plex sees them, as the server pass last read them: a\ndestination's Plex folder is one of them or lies below one."
           },
           "name": {
             "type": "string"

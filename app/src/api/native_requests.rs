@@ -97,7 +97,18 @@ async fn parts(s: &AppState, row: &NativeRow) -> AppResult<Option<Vec<Part>>> {
     let since = row.searched_at;
     let mut out = Vec::new();
     if row.kind != "show" {
-        out.push(native::part(&s.pool, library, &row.kind, row.tmdb_id, None, since).await?);
+        out.push(
+            native::part(
+                &s.pool,
+                library,
+                &row.kind,
+                row.tmdb_id,
+                None,
+                since,
+                row.intent_id,
+            )
+            .await?,
+        );
         return Ok(Some(out));
     }
     let records = s.metadata.records(&s.pool);
@@ -128,6 +139,7 @@ async fn parts(s: &AppState, row: &NativeRow) -> AppResult<Option<Vec<Part>>> {
                     row.tmdb_id,
                     Some((*season, number)),
                     since,
+                    row.intent_id,
                 )
                 .await?,
             );

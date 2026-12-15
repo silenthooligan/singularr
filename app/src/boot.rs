@@ -896,6 +896,7 @@ async fn owner_generation(
                         Arc::new(editions.list.clone()),
                         metadata.clone(),
                     )
+                    .with_media(engines.clone())
                 }),
                 plays: plays_deps,
                 locations: location_deps,

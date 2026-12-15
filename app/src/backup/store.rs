@@ -485,6 +485,7 @@ END $$;"#,
             r#"REVOKE ALL ON native_request_states FROM PUBLIC;"#,
         ],
     ),
+    (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
 ];
 
 /// The privileges of the migrations among `versions`, set again in the caller's transaction.
@@ -509,6 +510,7 @@ const CLOSED_RELATIONS: &[&str] = &[
     "request_viewer_access",
     "native_requests",
     "native_request_states",
+    "native_fulfillments",
 ];
 
 /// The functions the migrations take EXECUTE of from PUBLIC.

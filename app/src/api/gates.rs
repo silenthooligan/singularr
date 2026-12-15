@@ -182,6 +182,15 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Change("imports"),
     ),
+    // Native import, part 3: Scan again asks Plex to scan the folder (its act `scan`); Check again
+    // only reads Plex.
+    gate_of("post", "/imports/{id}/scan", ACQUIRE, Does::Act(&["scan"])),
+    gate_of(
+        "post",
+        "/imports/{id}/check",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
     // Native monitoring: a title's choices and states are acquire's reads; a change and Remove
     // from library are Singularr's own and send nothing.
     gate_of("get", "/titles/{id}/monitoring", ACQUIRE, Does::Read),
@@ -611,16 +620,25 @@ const AREAS: &[(Area, &str, &str)] = &[
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
 /// The area of an integration's action: a manager's search, grab, import or removal is
-/// acquire's, and so is a download client's grab.
+/// acquire's, and so are a download client's grab, the placement worker's `place` and a Plex
+/// server's `scan`.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
     let client_grab = action == crate::acquire::grabs::GRAB
         && state.config.downloads.iter().any(|c| c.id == integration);
     // The placement worker's `place`: an import's, Acquire's.
     let placement =
         integration == crate::engines::access::PLACEMENT && action == crate::engines::access::PLACE;
+    // A Plex server's `scan`: an import's Scan again, Acquire's.
+    let plex_scan = action == crate::engines::plex::SCAN
+        && state
+            .engines
+            .plexes
+            .iter()
+            .any(|p| crate::engines::MediaServer::id(p.as_ref()) == integration);
     if (state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action))
         || client_grab
         || placement
+        || plex_scan
     {
         Area::Acquire
     } else {
