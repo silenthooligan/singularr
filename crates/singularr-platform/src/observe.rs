@@ -12,6 +12,8 @@ pub const DOWNLOADS: &str = "singularr_downloads";
 pub const DOWNLOAD_ORPHANS: &str = "singularr_download_orphans";
 pub const DOWNLOADS_STUCK: &str = "singularr_downloads_stuck";
 pub const SHADOW_DISAGREEMENTS: &str = "singularr_shadow_disagreements";
+/// The most connections each database pool of the process opens, by `pool`.
+pub const DB_POOL_MAX: &str = "singularr_db_pool_max_connections";
 
 /// One pass of one engine: how long it took and how it ended.
 pub fn sync_pass(engine: &str, pass: &'static str, took: Duration, ok: bool) {

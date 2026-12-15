@@ -920,7 +920,8 @@ async fn request_title(
                     .map(|(_, stage)| stage.as_str())
                 {
                     Some("needsIdentity") => reconfirm = true,
-                    Some("catalogOnly") => {}
+                    // Declined by the owner (#66): the viewer may ask for it again.
+                    Some("catalogOnly" | "declined") => {}
                     None if !matches!(
                         taken.get(&season).map(String::as_str),
                         Some("requested" | "processing")

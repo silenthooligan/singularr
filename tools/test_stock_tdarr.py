@@ -53,6 +53,40 @@ def run_detail(owner, started, state):
     return wait("Singularr native run to reach " + state, finished, 210)
 
 
+def settings_setup(owner, inside, app):
+    """Processing setup in Settings, in the built image with its own mounts and no flows folder:
+    the roots saved in Settings are in force, hostile roots are refused at the field against the
+    container's mounts, and the doctor names the setting."""
+    key = "integrations.processing.queueRoots"
+    roots = [{"id": "media", "path": "/stock/queue", "cache": "/stock/cache"}]
+
+    def field():
+        view = owner("settings")
+        return next(f for s in view["sections"] for g in s.get("groups", []) for f in g.get("fields", [])
+                    if f["key"] == key)
+
+    def doctor():
+        return docker("exec", app, "/app/singularrd", "doctor", check=False, timeout=120)
+
+    for rows, why in [
+        ([{**roots[0], "path": "/stock/../etc"}], "Row 1, Path: No empty, . or .. part in a path"),
+        ([{**roots[0], "path": "stock/queue"}], "Row 1, Path: Absolute path starting with /"),
+        ([{**roots[0], "path": "/stock/queue\nx"}], "Row 1, Path: No line breaks or control characters"),
+        ([{**roots[0], "path": "/srv/queue"}], "Row 1, Path: outside the mounted volumes"),
+    ]:
+        try:
+            owner("settings", {"values": {key: rows}}, "PATCH")
+        except RuntimeError as err:
+            assert why in str(err), (why, str(err))
+        else:
+            raise AssertionError(f"saved {rows}")
+    saved = field()
+    assert saved["source"] == "saved" and saved["editable"] and saved["value"] == roots, saved
+    report = doctor()
+    assert f"Queue root media: /stock/queue, writable ({key})" in report, report
+    print("PASS processing setup in Settings: roots saved, refused at the field and checked", flush=True)
+
+
 def check(image):
     name = "singularr-stock-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(6)
     td, pg, app, vol = [f"{name}-{suffix}" for suffix in ("td", "pg", "app", "media")]
@@ -90,15 +124,9 @@ def check(image):
                "-e", "healthcheckcpuWorkers=0", "-e", "healthcheckgpuWorkers=0", TDARR)
         wait("Tdarr server", lambda: json.loads(inside("curl", "-fsS", "http://127.0.0.1:8266/api/v2/status")).get("version") == "3.10.00")
         wait("Tdarr CPU node", lambda: json.loads(inside("curl", "-fsS", "http://127.0.0.1:8266/api/v2/get-nodes")))
-        for folder in ("flows", "queue", "cache", "movies"):
+        for folder in ("queue", "cache", "movies"):
             inside("mkdir", "-p", "/stock/" + folder)
             inside("chmod", "0777", "/stock/" + folder)
-        inside("tee", "/stock/flows/_controller.toml", stdin=(
-            'library_template = "_library.json"\n[[root]]\nid = "media"\n'
-            'path = "/stock/queue"\ncache = "/stock/cache"\n'))
-        inside("tee", "/stock/flows/_library.json", stdin=json.dumps({
-            "containerFilter": "mkv", "scannerThreadCount": 1, "priority": 1,
-            "exifToolScan": True, "mediaInfoScan": True, "scanButtons": True}))
         inside("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=12",
                "-f", "lavfi", "-i", "sine=frequency=410", "-t", "2", "-c:v", "mpeg4", "-c:a", "aac", SOURCE)
         original, size = digest(), int(inside("stat", "-c", "%s", SOURCE))
@@ -106,7 +134,6 @@ def check(image):
                "-e", f"DATABASE_URL=postgres://singularr:{password}@{pg}:5432/singularr",
                "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_EDGE_TOKEN=" + edge,
                "-e", "SINGULARR_TRUSTED_PROXY_IPS=127.0.0.1", "-e", "TDARR_URL=http://127.0.0.1:8266",
-               "-e", "SINGULARR_FLOWS=/stock/flows", "-e", "SINGULARR_FLOWS_SOURCE=saved",
                "-e", "SINGULARR_SYNC_PROCESSING_SECS=15", image)
         wait("Singularr", lambda: inside("curl", "-fsS", "http://127.0.0.1:3000/healthz"))
         # Supply a fixture catalog row as if read from a manager. The test runs no manager.
@@ -122,6 +149,10 @@ def check(image):
               FROM titles WHERE ext_key='movie:603';
         """)
         owner("integrations/tdarr", {"access": "act"}, "PATCH")
+        # No flows folder: the queue root and the library defaults are set in Settings alone.
+        owner("settings", {"values": {
+            "integrations.processing.queueRoots": [{"id": "media", "path": "/stock/queue", "cache": "/stock/cache"}],
+            "integrations.processing.containers": ["mkv"], "integrations.processing.scanThreads": 1}}, "PATCH")
         for mode in ("quick", "thorough"):
             key = "health-" + mode
             at = "processing/flows/" + key
@@ -191,6 +222,7 @@ assert result.returncode != 0, "fixture was still decodable"
         assert detail["handback"] is None and detail["result"] is None
         assert inside("sha256sum", bad_path).split()[0] == damaged_digest and digest() == original
         print("PASS stock Tdarr failed damaged video and preserved both original files", flush=True)
+        settings_setup(owner, inside, app)
     finally:
         docker("rm", "-fv", app, td, pg, check=False)
         docker("volume", "rm", vol, check=False)

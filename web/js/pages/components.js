@@ -15,12 +15,12 @@
   const MORE = ['pending', 'queued', 'unassigned', 'monitored', 'unmonitored', 'ok', 'warn', 'down', 'continuing', 'ended', 'upcoming'];
   const ICONS = ['home', 'discover', 'movie', 'show', 'music', 'homevideo', 'video', 'requests', 'activity', 'calendar', 'rules', 'journal', 'settings', 'search', 'left', 'right', 'down', 'up', 'sort', 'grid', 'table', 'columns', 'density', 'more', 'filter', 'check', 'x', 'plus', 'minus', 'external', 'star', 'play', 'pause', 'download', 'upload', 'refresh', 'clock', 'alert', 'info', 'bell', 'user', 'users', 'link', 'code', 'copy', 'trash', 'edit', 'eye', 'eyeoff', 'lock', 'shield', 'disk', 'plug', 'wand', 'layers', 'file', 'folder', 'tag', 'flag', 'bolt', 'sliders', 'panel', 'help', 'globe', 'ticket', 'person', 'collection', 'album', 'subtitles', 'hd', 'sun', 'api'];
 
-  function themeTokens() {
-    const out = { horizon: {}, mocha: {}, graphite: {} };
-    const walk = list => { for (const r of list) { if (typeof CSSMediaRule !== 'undefined' && r instanceof CSSMediaRule) continue; if (r.cssRules && !r.selectorText) { walk(r.cssRules); continue; } const sel = r.selectorText || ''; const named = /^:root\[data-theme="(mocha|graphite)"\]$/.exec(sel); const into = sel === ':root' ? out.horizon : named ? out[named[1]] : null; if (into) for (const p of r.style) if (p.startsWith('--')) into[p] = r.style.getPropertyValue(p).trim(); } };
+  /** The tokens of the one look in its two schemes, read from the stylesheet: :root (dark) and :root[data-scheme="light"]. */
+  function schemeTokens() {
+    const out = { dark: {}, light: {} };
+    const walk = list => { for (const r of list) { if (typeof CSSMediaRule !== 'undefined' && r instanceof CSSMediaRule) continue; if (r.cssRules && !r.selectorText) { walk(r.cssRules); continue; } const sel = r.selectorText || ''; const into = sel === ':root' ? out.dark : sel === ':root[data-scheme="light"]' ? out.light : null; if (into) for (const p of r.style) if (p.startsWith('--')) into[p] = r.style.getPropertyValue(p).trim(); } };
     for (const sh of document.styleSheets) { try { walk(sh.cssRules); } catch { /* another origin */ } }
-    out.mocha = { ...out.horizon, ...out.mocha };
-    out.graphite = { ...out.horizon, ...out.graphite };
+    out.light = { ...out.dark, ...out.light };
     return out;
   }
   const sec = (id, title, code, body, note) => html`<section class="cp-sec" id="cp-${id}"><header class="cp-sec-head"><h2>${title}</h2>${code ? html`<code class="cp-name">${code}</code>` : ''}</header>${note ? html`<p class="cp-note">${note}</p>` : ''}${body}</section>`;
@@ -34,13 +34,13 @@
       const cards = (disc?.rows || []).flatMap(r => r.items);
       const lead = disc?.billboard?.[0];
       const rec = lead ? await MQ.title(lead.id) : null;
-      const tokens = themeTokens();
+      const tokens = schemeTokens();
       const sections = [['tokens', 'Color'], ['type', 'Type'], ['space', 'Space'], ['buttons', 'Buttons'], ['seg', 'Segments and tabs'], ['chips', 'Chips and tags'], ['inputs', 'Inputs'], ['status', 'Status'], ['progress', 'Progress and steps'], ['stats', 'Stats and panels'], ['facts', 'Facts and lists'], ['timeline', 'Timeline and trace'], ['callouts', 'Callouts and empty states'], ['media', 'Media pieces'], ['cards', 'Cards'], ['table', 'Table'], ['overlays', 'Overlays'], ['icons', 'Icons']];
 
       /* color */
-      const THEME_NAMES = { horizon: 'Event Horizon', mocha: 'Mocha', graphite: 'Graphite' };
-      const swatches = theme => html`<div class="cp-theme"><h3>${THEME_NAMES[theme]}${theme === 'horizon' ? html`<span class="mq-badge mq-badge--line">Default</span>` : ''}<code class="cp-name">${theme === 'horizon' ? ':root' : `:root[data-theme="${theme}"]`}</code></h3>
-        ${TOKEN_GROUPS.map(([g, names]) => html`<div class="cp-swatches"><span class="cp-kicker">${g}</span>${names.map(n => { const v = tokens[theme]['--' + n]; return html`<div class="cp-swatch"><span class="cp-chip" style="background:${v || 'transparent'}"></span><code>--${n}</code><small>${v || 'not set'}</small></div>`; })}</div>`)}</div>`;
+      const SCHEME_NAMES = { dark: 'Dark', light: 'Light' };
+      const swatches = scheme => html`<div class="cp-theme"><h3>${SCHEME_NAMES[scheme]}<code class="cp-name">${scheme === 'dark' ? ':root' : ':root[data-scheme="light"]'}</code></h3>
+        ${TOKEN_GROUPS.map(([g, names]) => html`<div class="cp-swatches"><span class="cp-kicker">${g}</span>${names.map(n => { const v = tokens[scheme]['--' + n]; return html`<div class="cp-swatch"><span class="cp-chip" style="background:${v || 'transparent'}"></span><code>--${n}</code><small>${v || 'not set'}</small></div>`; })}</div>`)}</div>`;
 
       /* cards with every corner mark */
       const used = new Set();
@@ -58,7 +58,7 @@
       })}
       <div class="cp-layout"><nav class="cp-toc" aria-label="On this page">${sections.map(([id, label]) => html`<a href="#cp-${id}" data-jump="${id}">${label}</a>`)}</nav><div class="cp-main">
 
-      ${sec('tokens', 'Color tokens', 'var(--name)', html`<div class="cp-themes">${swatches('horizon')}${swatches('mocha')}${swatches('graphite')}</div>`, 'Tokens on :root. A theme changes colors only. Status colors come from MQ.state.')}
+      ${sec('tokens', 'Color tokens', 'var(--name)', html`<div class="cp-themes">${swatches('dark')}${swatches('light')}</div>`, 'Tokens on :root, and the light scheme\'s on :root[data-scheme="light"]. The scheme changes colors only. Status colors come from MQ.state.')}
 
       ${sec('type', 'Type scale', 'var(--fs-*)', html`<div class="cp-type">${TYPE.map(([k, use]) => html`<div class="cp-typerow"><code>--fs-${k}</code><span style="font-size:var(--fs-${k});font-weight:${['3xl', '2xl', 'xl', 'lg'].includes(k) ? 600 : 400}">Movies, shows and music</span><small>${use}</small></div>`)}
         <div class="cp-typerow"><code>--mono</code><span class="mono">Clayface.2026.1080p.BluRay.x265</span><small>Release names, paths, keys, code</small></div></div>`, 'One scale. Weights: 400 for text, 500 to 550 for emphasis in dense rows, 600 for headings. Numbers in tables are tabular.')}
@@ -144,8 +144,8 @@
       </div></div></div>`);
 
       /* live pieces */
-      const cur = () => document.documentElement.dataset.theme || 'horizon';
-      $('#theme-seg', root).replaceWith(MQ.seg([{ id: 'horizon', label: 'Event Horizon' }, { id: 'mocha', label: 'Mocha' }, { id: 'graphite', label: 'Graphite' }], cur(), v => { if (v === 'horizon') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v; try { localStorage.setItem('mq:theme', v); } catch { /* private mode */ } }, 'Theme'));
+      /* The scheme switch: Dark, Light or System, kept in this browser like the account menu's (MQ.setScheme). */
+      $('#theme-seg', root).replaceWith(MQ.seg(MQ.SCHEMES.map(([id, label]) => ({ id, label })), MQ.scheme(), v => MQ.setScheme(v), 'Color scheme'));
       $('#seg-demo', root).replaceWith(MQ.seg([{ id: 'all', label: 'All', count: 34 }, { id: 'movie', label: 'Movies', count: 19 }, { id: 'show', label: 'Shows', count: 15 }], 'all', v => MQ.toast(`Selected ${v}`), 'Kind'));
       $('#seg-demo2', root).replaceWith(MQ.seg([{ id: 'grid', icon: 'grid', tip: 'Posters' }, { id: 'table', icon: 'table', tip: 'Table' }], 'table', () => {}, 'View'));
       MQ.tabs.mount($('#tabs-demo', root), [{ id: 'queue', label: 'Queue', count: 34, tone: 'bad' }, { id: 'history', label: 'History' }, { id: 'wanted', label: 'Wanted', count: 96 }], t => { $('#tabs-out', root).textContent = `Address: demo=${t}`; }, { param: 'demo' });

@@ -59,11 +59,17 @@ pub struct LibraryRow {
     pub in_cinemas: Option<DateTime<Utc>>,
     pub digital_release: Option<DateTime<Utc>>,
     pub next_airing: Option<DateTime<Utc>>,
+    /// The managers' monitoring, else the Native libraries' choice: monitored in any active
+    /// Native library of its kind, unmonitored when its section holds it and nothing monitors it.
+    /// Null for a title a media server holds that neither manager nor Native library covers.
     pub monitored: Option<bool>,
+    /// Whether the title's files are known: false for a title a Native media server section
+    /// holds and no manager tracks, whose files were not read.
+    pub files_known: bool,
     pub native_libraries: Vec<String>,
     pub profile: Option<String>,
     /// The server's section that holds the title, else the section its engine manages, else
-    /// the engine's own library.
+    /// the engine's own library, else the Native library that monitors it.
     pub library: Option<String>,
     pub engine_added: Option<DateTime<Utc>>,
     pub server_added: Option<DateTime<Utc>>,
@@ -126,13 +132,25 @@ pub async fn library_rows_for(
     kind: &str,
     ids: Option<&[i64]>,
 ) -> Result<Vec<LibraryRow>, sqlx::Error> {
-    const SELECT: &str = "SELECT t.id, t.sort_title, t.tmdb_id, t.title, t.year, t.poster_url, t.rating, t.imdb_rating,
+    // The sections the active Native libraries stand for: a title one of them holds is
+    // unmonitored until a choice monitors it (`native_monitoring`, 0073).
+    const SELECT: &str = "WITH native_sections AS MATERIALIZED (
+             SELECT s.source, s.library, s.kind FROM defined_plex_sections s
+             JOIN defined_libraries d ON d.id = s.id
+             WHERE d.definition->'choices'->>'mode' = 'native')
+         SELECT t.id, t.sort_title, t.tmdb_id, t.title, t.year, t.poster_url, t.rating, t.imdb_rating,
                 t.certification, t.runtime_minutes, t.genres, t.studio, t.network, t.collection,
                 t.collection_tmdb_id, t.status, t.in_cinemas, t.digital_release, t.next_airing,
-                CASE WHEN cardinality(srv.native_libraries) > 0 THEN e.monitored
-                     ELSE COALESCE(e.monitored, false) END AS monitored, e.profile,
+                CASE WHEN e.monitored IS NOT NULL THEN e.monitored
+                     WHEN nm.monitored IS NOT NULL THEN nm.monitored
+                     WHEN srv.native_defined THEN false
+                     WHEN cardinality(srv.native_libraries) > 0 THEN NULL
+                     ELSE false END AS monitored,
+                NOT (COALESCE(cardinality(srv.native_libraries), 0) > 0 AND e.monitored IS NULL)
+                    AS files_known,
+                e.profile,
                 COALESCE(srv.native_libraries, '{}') AS native_libraries,
-                COALESCE(srv.library, e.section, e.library) AS library,
+                COALESCE(srv.library, e.section, e.library, nm.library) AS library,
                 e.added AS engine_added, srv.added AS server_added,
                 COALESCE(srv.plays, 0)::bigint AS plays, srv.critics,
                 (SELECT count(*) FROM seasons se
@@ -170,10 +188,23 @@ pub async fn library_rows_for(
                     (array_agg(sl.name ORDER BY ts.plays DESC, ts.rating_key)
                          FILTER (WHERE sl.name IS NOT NULL))[1] AS library,
                     max(CASE WHEN ts.server_kind = 'plex' AND ts.critic_image IN ('rottentomatoes://image.rating.ripe','rottentomatoes://image.rating.rotten','rottentomatoes://image.rating.certified') AND ts.critic_rating BETWEEN 0 AND 10
-                             THEN round(ts.critic_rating * 10)::int END) AS critics
+                             THEN round(ts.critic_rating * 10)::int END) AS critics,
+                    bool_or(EXISTS (SELECT 1 FROM native_sections ns
+                                    WHERE ns.source = ts.server AND ns.library = ts.library_id
+                                      AND ns.kind = t.kind)) AS native_defined
              FROM title_server ts LEFT JOIN workspace_library_sources sl ON sl.id = ts.library_id
              WHERE ts.title_id = t.id
          ) srv ON true
+         LEFT JOIN LATERAL (
+             SELECT bool_or(m.monitored) AS monitored,
+                    (array_agg(d.definition->'choices'->>'displayName'
+                               ORDER BY m.monitored DESC, d.id))[1] AS library
+             FROM native_monitoring m
+             JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                  AND d.definition->>'kind' = m.kind
+                  AND d.definition->'choices'->>'mode' = 'native'
+             WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id
+         ) nm ON true
          LEFT JOIN LATERAL (
              SELECT (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies,
                     (SELECT COALESCE(sum(c.size_bytes), 0) FROM copies c

@@ -1,0 +1,87 @@
+# Back up and restore
+
+Singularr records everything it knows in its PostgreSQL database. A backup is one consistent copy of that database, made while Singularr runs. `singularrd backup` makes it, `singularrd restore` loads it into an empty database, and `singularrd restore-check` proves that it restores. The files of your deployment and its secrets are not in a backup: keep them yourself.
+
+## What to keep
+
+| What | Where | Kept by |
+|---|---|---|
+| The workspace: settings, integrations and their permissions, API keys, rules, requests, history, the journal and its acts | The PostgreSQL database | `singularrd backup` |
+| The deployment | `.env`, the instance file (`SINGULARR_INSTANCE`), a pinned policy file (`SINGULARR_POLICY`), a flows folder (`SINGULARR_FLOWS`), the placement worker's configuration (`SINGULARR_PLACEMENT_CONFIG`) | You, with your Compose files |
+| The connection key | `connection.key` in the `data` volume (mode 0600, owned by uid 10001), or `SINGULARR_CONNECTION_KEY` | You, apart from the backups |
+| The other secrets | The integrations' keys and passwords in `.env`, `POSTGRES_PASSWORD`, `MEILI_MASTER_KEY`, the edge token (`SINGULARR_EDGE_TOKEN`), the portal's database password (`SINGULARR_REQUESTS_DB_PASSWORD`) and session secret (`SINGULARR_REQUESTS_SESSION_SECRET`) | You, apart from the backups |
+| Rebuilt by Singularr | The `search` volume (the first start gives it every title again, and the release search follows within a day), the location database and the scratch folder under `/data`, and the built-in search index | Nothing to keep |
+
+A backup leaves out the rows of four tables. The first start after a restore writes the built-in search index (`search_documents`, `search_state`) again. `backups` and `restore_checks` record the backups and checks of the host that made them.
+
+The database holds the Plex connection, the indexers' keys and the release links sealed with the connection key. They open only with that key: without it, connect them again after a restore. With no connection key in place, a backup of a database that holds sealed values stops and names the key: put `connection.key` or `SINGULARR_CONNECTION_KEY` back first. A new key would open none of them.
+
+A backup also holds, in clear as the database does, what is not sealed: the notification channels' secrets (webhook addresses, tokens and passwords), the viewers' play history with their network addresses, the requests and the journal. Keep every backup and every copy of it as private as the database itself. Singularr does not encrypt backups yet: encrypt a copy before it leaves the host.
+
+## Back up
+
+```sh
+docker compose exec singularr /app/singularrd backup
+```
+
+The backup goes to the `backups` volume, which the compose file mounts at `/backups` in the container. The container's root is read-only: with a compose file that lacks the volume, `singularrd backup` stops and says the folder is not writable. `SINGULARR_BACKUP_DIR` names another folder. Each backup is a folder `singularr-<UTC time>` (mode 0700) with two files (mode 0600):
+
+- `database.dump`: the database from one snapshot, as `pg_dump --format=custom` writes it.
+- `manifest.json`: what the dump holds. It names the program, every migration, each table's row count and digest, and the dump's size and digest. It is sealed with a key derived from the connection key. A restore checks the seal before it loads anything.
+
+The connection key is never in a backup. Copy backups off the host, encrypted, and keep the key in another place. Singularr does not make backups on a schedule: run the command from the host's scheduler.
+
+A backup that is stopped before it finishes leaves a folder `.singularr-<UTC time>.partial`. The next backup removes those older than a day, unless one holds a `manifest.json`: that is a finished backup under another name, and it stays.
+
+A restore and a check read a backup only when its folder and files belong to the account that runs them (uid 10001 in the container) and no other account may write them: modes 0700 and 0600, as `singularrd backup` makes them and `cp -a` keeps them. They read the dump once: the bytes they load are the bytes whose digest they checked. `singularrd backup` holds the backup folder itself to the same rule: it refuses a folder another account may write.
+
+On a network share the owner and modes shown are the mount's, not the files' own, and another client of the share can change a backup while it loads: restore from a local copy.
+
+`singularrd doctor` (`docker compose exec singularr /app/singularrd doctor`) shows `pg_dump` and `pg_restore` with their versions (Backup tools), and the last backup and the last check (Backups). It warns when `/backups` takes no file or another account may write it, when no backup is younger than 7 days, when an attempt failed after the last backup, when the last check failed, and when a partial folder is older than an hour.
+
+The image holds PostgreSQL 18's `pg_dump` and `pg_restore`. A database server of a later major version needs its own client programs: set `SINGULARR_PG_BIN` to their folder. The commands refuse programs older than the server and name both versions.
+
+## Move to a new host
+
+The commands below copy through a folder `move` beside your Compose files. It holds the connection key: it belongs to uid 10001, the user Singularr runs as, and only that user reads it.
+
+1. On the old host, stop Singularr and the portal, keep the database running, and back up. Copy the backup and the connection key into `move`. Leave the old installation stopped: nothing it does after the backup is in it.
+
+   ```sh
+   docker compose stop singularr requests
+   docker compose run --rm --no-deps singularr /app/singularrd backup
+   sudo install -d -o 10001 -g 10001 -m 0700 move
+   docker compose run --rm --no-deps -v "$PWD/move:/move" singularr \
+     sh -c 'cp -a /backups/singularr-20261207T031500Z /data/connection.key /move/'
+   ```
+
+   Use the folder name the backup printed. With `SINGULARR_CONNECTION_KEY` in `.env`, leave out `/data/connection.key`.
+2. Copy your Compose files, `.env`, the files of the deployment and the `move` folder to the new host, with their owners (`sudo rsync -a`, for example).
+3. On the new host, start the database alone. Do not start Singularr yet: its first start makes the database's tables, and a restore goes only into an empty database. Then put the backup and the key in their volumes, and restore:
+
+   ```sh
+   docker compose up -d db
+   docker compose run --rm --no-deps -v "$PWD/move:/move:ro" singularr \
+     sh -c 'cp -a /move/singularr-20261207T031500Z /backups/ && cp -p /move/connection.key /data/'
+   docker compose run --rm --no-deps singularr /app/singularrd restore /backups/singularr-20261207T031500Z
+   ```
+
+   The restore checks the manifest's seal and the dump's digest, loads the dump in one transaction, then holds each table to the manifest's row count and digest. When anything differs it stops and leaves the database empty. It refuses a backup sealed under another connection key: `--unverified-source` restores it anyway. Use that only for a backup you know, because the dump runs with the rights of the database's login. It refuses a template database and the server's maintenance databases (`postgres`, `template0`, `template1`).
+
+   A restore that is stopped after the load, before it finishes, leaves the database marked: Singularr refuses to start on it, so nothing that waited to go out at the backup is sent. Drop the database, make it again and restore again.
+4. Check the backup (below), then start everything: `docker compose up -d`. Delete the `move` folder on both hosts.
+
+The first start applies the migrations newer than the backup, gives the portal's role its permissions again and writes the search index. An act that was waiting to go out, or going out, when the backup was made is marked unknown: it may have gone out after the backup. Singularr settles it when it finds the result at the service. Otherwise it waits for you.
+
+## Check a backup
+
+`singularrd restore-check` restores a backup into a scratch database and reads it back. It holds each table to the manifest, opens the saved credentials with the connection key in force and checks the database permissions. It contacts no service. Make an empty database for it, check, then drop the database:
+
+```sh
+docker compose exec db createdb -U singularr singularr_check
+docker compose run --rm --no-deps singularr sh -c \
+  'SINGULARR_RESTORE_CHECK_DATABASE_URL="${DATABASE_URL%/*}/singularr_check" exec /app/singularrd restore-check /backups/singularr-20261207T031500Z'
+docker compose exec db dropdb -U singularr singularr_check
+```
+
+`SINGULARR_RESTORE_CHECK_DATABASE_URL` names the scratch database and keeps its password out of the process list; `--database-url <address>` names it on the command line instead, and the command warns when that address holds a password. It prints the rows of each group of tables (settings, keys and grants, rules, requests and their scopes, history), then a verdict: `Verified`, or `Failed` with the reason, such as `2 of 3 sealed values open with the connection key in force`. A backup whose seal does not verify is never `Verified`: with `--unverified-source` the check loads it and reports what holds, then fails, since nothing shows where the backup came from. Singularr records the result in its database, with whether the seal verified.

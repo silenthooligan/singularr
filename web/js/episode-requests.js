@@ -19,7 +19,7 @@
   function mapped(i) {
     if (i.kind !== 'show' || !positive(i.id) || !positive(i.tmdb_id) || !positive(i.episode_number)
         || !Array.isArray(i.seasons) || i.seasons.length !== 1 || !Number.isInteger(i.seasons[0]) || i.seasons[0] < 0
-        || !Object.hasOwn(states, i.episodeState)) return null;
+        || !Object.hasOwn(states, i.episodeState) || (i.nativeState && i.nativeState !== 'requested')) return null;
     const season = i.seasons[0], episode = i.episode_number;
     return {
       id: 'episode-' + i.id, intentId: i.id, season, episode, code: code(season, episode), tmdbId: i.tmdb_id,

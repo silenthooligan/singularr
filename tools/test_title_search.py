@@ -43,6 +43,10 @@ def serve(route):
     if url.hostname != "singularr.test":
         return route.abort()
     if url.path.startswith("/api/v1/"):
+        name = url.path.removeprefix("/api/v1/")
+        # The Native libraries' monitoring of a title: none chosen here (tools/test_native_monitoring.py covers it).
+        if name.startswith("titles/") and name.endswith("/monitoring"):
+            return route.fulfill(json={"title": name.split("/")[1], "titleId": None, "libraries": []})
         endpoints = {
             "whoami": {"name": "Tester", "kind": "owner"},
             "workspace": {"name": "Test", "user": {"name": "Tester", "role": "owner"},

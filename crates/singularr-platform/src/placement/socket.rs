@@ -1,11 +1,15 @@
 //! Local IPC. Only the dedicated process needs writable library mounts or a recovery journal.
 use super::{Placement, Receipt, WriterRoots};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 const LIMIT: u64 = 32 * 1024;
 
@@ -17,6 +21,15 @@ enum Request {
         source: PathBuf,
         queue: PathBuf,
         output_folder: Option<PathBuf>,
+    },
+    /// An import's check before its act: the download's file under a staging root, the slot
+    /// under a library root, room for its bytes.
+    CheckImport {
+        source: PathBuf,
+        destination: PathBuf,
+        bytes: u64,
+        #[serde(default)]
+        folders: u8,
     },
     Place {
         placement: Placement,
@@ -33,12 +46,37 @@ enum Request {
 #[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
 enum Reply {
     Ready,
-    Placed { receipt: Receipt },
+    Placed {
+        receipt: Receipt,
+    },
     Pending,
     Absent,
-    Review { message: String },
-    Released { bytes: u64 },
+    Review {
+        message: String,
+    },
+    Released {
+        bytes: u64,
+    },
+    /// A status the worker could not read for a reason that may pass, in its words: the
+    /// placement may still be under way, and the next read answers.
+    Unread {
+        message: String,
+    },
 }
+
+/// A placement's status the worker could not read for a reason that may pass (an I/O error, a
+/// journal it may not open), or a reply of the worker this version cannot read: its words.
+/// Nothing is settled by it.
+#[derive(Debug)]
+pub struct Unread(pub String);
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unread {}
 
 fn read<T: DeserializeOwned>(socket: &UnixStream) -> io::Result<T> {
     let mut bytes = Vec::new();
@@ -48,7 +86,53 @@ fn read<T: DeserializeOwned>(socket: &UnixStream) -> io::Result<T> {
     if bytes.len() > LIMIT as usize || !bytes.ends_with(b"\n") {
         return Err(Error::other("invalid placement protocol message"));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    // A reply this version cannot read (a worker of another version) settles nothing: it reads as
+    // a status not read, whichever request it answers, never as the worker's refusal.
+    serde_json::from_slice(&bytes).map_err(|e| {
+        tracing::warn!(error = %e, "a placement worker reply could not be read");
+        Error::other(Unread(UNKNOWN_REPLY.to_string()))
+    })
+}
+
+/// The words of a reply this version cannot read.
+const UNKNOWN_REPLY: &str =
+    "Reply not understood. Start the placement worker from the same Singularr image.";
+
+/// How long a connection has, from its accept, to send its whole request.
+const REQUEST: Duration = Duration::from_secs(10);
+
+/// A request line read by `deadline`: each read waits what is left of it, 5 s at most, so a peer
+/// that sends a byte now and then holds its connection no longer than the deadline.
+fn read_by<T: DeserializeOwned>(socket: &UnixStream, deadline: Instant) -> io::Result<T> {
+    let invalid = || Error::other("invalid placement protocol message");
+    let mut reader = socket;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let line = loop {
+        if let Some(end) = bytes.iter().position(|b| *b == b'\n') {
+            break end + 1;
+        }
+        if bytes.len() > LIMIT as usize {
+            return Err(invalid());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(
+                io::ErrorKind::TimedOut,
+                "a placement request took too long",
+            ));
+        }
+        socket.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Err(invalid());
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    };
+    if line > LIMIT as usize {
+        return Err(invalid());
+    }
+    Ok(serde_json::from_slice(&bytes[..line])?)
 }
 
 fn send(socket: &mut UnixStream, body: &impl Serialize) -> io::Result<()> {
@@ -63,7 +147,10 @@ fn send(socket: &mut UnixStream, body: &impl Serialize) -> io::Result<()> {
 fn request(socket: &Path, body: Request) -> io::Result<Reply> {
     let mut conn = UnixStream::connect(socket)?;
     conn.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let seconds = if matches!(body, Request::Ping | Request::CheckPaths { .. }) {
+    let seconds = if matches!(
+        body,
+        Request::Ping | Request::CheckPaths { .. } | Request::CheckImport { .. }
+    ) {
         2
     } else {
         30
@@ -100,6 +187,30 @@ pub fn check_paths(
     }
 }
 
+/// An import's check: `Ok` when the worker can place `bytes` from `source` at `destination`,
+/// making at most `folders` missing folders. A refusal is `InvalidInput` with the worker's words.
+pub fn check_import(
+    socket: &Path,
+    source: PathBuf,
+    destination: PathBuf,
+    bytes: u64,
+    folders: u8,
+) -> io::Result<()> {
+    match request(
+        socket,
+        Request::CheckImport {
+            source,
+            destination,
+            bytes,
+            folders,
+        },
+    )? {
+        Reply::Ready => Ok(()),
+        Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidInput, message)),
+        _ => Err(Error::other("unexpected placement worker response")),
+    }
+}
+
 /// A communication failure leaves the caller uncertain. Reconcile by the same durable ID.
 pub fn submit(socket: &Path, placement: &Placement) -> io::Result<Receipt> {
     match request(
@@ -128,6 +239,7 @@ pub fn receipt(socket: &Path, placement: &Placement) -> io::Result<Option<Receip
             "The worker has no placement intent",
         )),
         Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidData, message)),
+        Reply::Unread { message } => Err(Error::other(Unread(message))),
         _ => Err(Error::other("unexpected placement receipt")),
     }
 }
@@ -156,10 +268,89 @@ pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
     }
 }
 
-fn handle(mut socket: UnixStream, roots: &WriterRoots) -> io::Result<()> {
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+/// The connections being read at once. One more is closed unread until one of them is read: a
+/// connection whose request is read, a Place waiting for a writer among them, holds no slot.
+const CONNECTIONS: usize = 64;
+
+/// The pause after an accept that failed: at the open-file limit the next one fails too until a
+/// connection ends, and the loop does not spin meanwhile.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// The writes go to the queue of the four threads that place and release, in turn. Everything
+/// else is answered at once, on the connection's own thread: a copy under way never holds up a
+/// ping, an import check or a status read.
+type Writes = std::sync::mpsc::SyncSender<(UnixStream, Request)>;
+
+/// The intents of the Places taken for writing and not answered yet, each with how many of its
+/// requests are in hand. A status read of one answers Pending before its journal is read: a Place
+/// still queued behind other copies has no journal yet, and is not absent.
+#[derive(Default)]
+struct Taken(Mutex<HashMap<Uuid, usize>>);
+
+impl Taken {
+    fn add(&self, id: Uuid) {
+        *self.0.lock().expect("taken intents").entry(id).or_default() += 1;
+    }
+
+    fn remove(&self, id: Uuid) {
+        let mut taken = self.0.lock().expect("taken intents");
+        if let Some(count) = taken.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                taken.remove(&id);
+            }
+        }
+    }
+
+    fn has(&self, id: Uuid) -> bool {
+        self.0.lock().expect("taken intents").contains_key(&id)
+    }
+}
+
+/// A connection's request, read on its own thread by [`REQUEST`] from its accept.
+fn read_request(socket: &UnixStream, accepted: Instant) -> io::Result<Request> {
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let reply = match read::<Request>(&socket)? {
+    read_by::<Request>(socket, accepted + REQUEST)
+}
+
+/// A request read: a write goes to the writers' queue, its intent counted as taken until it is
+/// answered; anything else is answered here.
+fn take(
+    socket: UnixStream,
+    request: Request,
+    roots: &WriterRoots,
+    writes: &Writes,
+    taken: &Taken,
+) -> io::Result<()> {
+    let placing = match &request {
+        Request::Place { placement } => Some(placement.id),
+        Request::Release { .. } => None,
+        _ => return answer(socket, request, roots, taken),
+    };
+    if let Some(id) = placing {
+        taken.add(id);
+    }
+    writes.send((socket, request)).map_err(|_| {
+        if let Some(id) = placing {
+            taken.remove(id);
+        }
+        Error::other("the placement queue is closed")
+    })
+}
+
+fn answer(
+    mut socket: UnixStream,
+    request: Request,
+    roots: &WriterRoots,
+    taken: &Taken,
+) -> io::Result<()> {
+    send(&mut socket, &reply_to(request, roots, taken))
+}
+
+/// The reply to a request, worked out before it is sent: a writer drops a Place's intent from
+/// the taken list between the two.
+fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
+    match request {
         Request::Ping => Reply::Ready,
         Request::CheckPaths {
             source,
@@ -172,6 +363,17 @@ fn handle(mut socket: UnixStream, roots: &WriterRoots) -> io::Result<()> {
                 message: e.to_string(),
             },
         },
+        Request::CheckImport {
+            source,
+            destination,
+            bytes,
+            folders,
+        } => match super::filesystem::check_import(roots, &source, &destination, bytes, folders) {
+            Ok(()) => Reply::Ready,
+            Err(e) => Reply::Review {
+                message: e.to_string(),
+            },
+        },
         Request::Place { placement } => match super::place(roots, &placement) {
             Ok(receipt) => Reply::Placed { receipt },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
@@ -179,13 +381,25 @@ fn handle(mut socket: UnixStream, roots: &WriterRoots) -> io::Result<()> {
                 message: e.to_string(),
             },
         },
+        // A Place of the intent taken and not answered yet: in hand, whatever its journal says.
+        Request::Status { placement } if taken.has(placement.id) => Reply::Pending,
+        // Only a definite answer is one to review: another request's intent, its files released,
+        // a placement that stopped, a file no longer as recorded, a destination under none of the
+        // worker's library roots. Any other error may pass: the status is unread, in the worker's
+        // words, and the next read answers.
         Request::Status { placement } => match super::filesystem::receipt(roots, &placement) {
             Ok(Some(receipt)) => Reply::Placed { receipt },
             Ok(None) => Reply::Pending,
             Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
-            Err(e) => Reply::Review {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
                 message: e.to_string(),
             },
+            Err(e) => {
+                tracing::warn!(placement = %placement.id, error = %e, "a placement's status was not read");
+                Reply::Unread {
+                    message: e.to_string(),
+                }
+            }
         },
         Request::Release { placement } => match super::filesystem::release(roots, &placement) {
             Ok(bytes) => Reply::Released { bytes },
@@ -195,8 +409,7 @@ fn handle(mut socket: UnixStream, roots: &WriterRoots) -> io::Result<()> {
                 message: e.to_string(),
             },
         },
-    };
-    send(&mut socket, &reply)
+    }
 }
 
 /// The socket lives on a private shared volume. The process listens on no network interface.
@@ -252,25 +465,125 @@ pub fn serve(path: &Path, roots: WriterRoots) -> io::Result<()> {
     super::filesystem::recover(&roots)?;
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-    // Health and receipt reads can proceed while a library file is being copied.
-    let (send, receive) = std::sync::mpsc::sync_channel::<UnixStream>(16);
-    let receive = std::sync::Mutex::new(receive);
+    // Each connection is read on a thread of its own: one that sends nothing holds no other's
+    // turn. Health, checks and receipt reads are answered there while a library file is copied.
+    let (writes, queue) = std::sync::mpsc::sync_channel::<(UnixStream, Request)>(16);
+    let queue = Mutex::new(queue);
+    let open = AtomicUsize::new(0);
+    let taken = Taken::default();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 loop {
-                    let next = receive.lock().expect("placement queue").recv();
-                    let Ok(conn) = next else { break };
-                    if let Err(e) = handle(conn, &roots) {
+                    let next = queue.lock().expect("placement queue").recv();
+                    let Ok((mut conn, request)) = next else { break };
+                    #[cfg(test)]
+                    wait_while_held(path);
+                    let placing = match &request {
+                        Request::Place { placement } => Some(placement.id),
+                        _ => None,
+                    };
+                    let reply = reply_to(request, &roots, &taken);
+                    // The intent leaves the taken list before its reply goes: a status read that
+                    // follows the reply reads the journal the Place wrote, never Pending.
+                    if let Some(id) = placing {
+                        taken.remove(id);
+                    }
+                    if let Err(e) = send(&mut conn, &reply) {
                         tracing::warn!(error = %e, "placement connection ended");
                     }
                 }
             });
         }
         for conn in listener.incoming() {
-            send.send(conn?).map_err(Error::other)?;
+            #[cfg(test)]
+            let conn = fail_accept(path, conn);
+            // An accept that fails (the open-file limit, a peer gone before it was taken) ends no
+            // other connection: logged, and the next one is accepted after a pause.
+            let conn = match conn {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::warn!(error = %e, "a placement connection could not be accepted");
+                    std::thread::sleep(ACCEPT_PAUSE);
+                    continue;
+                }
+            };
+            let at = Instant::now();
+            if open.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
+                open.fetch_sub(1, Ordering::AcqRel);
+                tracing::warn!(
+                    "a placement connection was closed unread: {CONNECTIONS} are being read"
+                );
+                continue;
+            }
+            let (writes, roots, open, taken) = (writes.clone(), &roots, &open, &taken);
+            let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let read = read_request(&conn, at);
+                // Read: its slot is free, whatever its request waits for.
+                open.fetch_sub(1, Ordering::AcqRel);
+                let done = read.and_then(|request| take(conn, request, roots, &writes, taken));
+                if let Err(e) = done {
+                    tracing::warn!(error = %e, "placement connection ended");
+                }
+            });
+            if let Err(e) = reader {
+                open.fetch_sub(1, Ordering::AcqRel);
+                tracing::warn!(error = %e, "a placement connection was closed unread");
+            }
         }
-        drop(send);
+        // The four threads end once the last reader is done with the queue.
+        drop(writes);
         Ok(())
     })
+}
+
+/// The sockets whose writers a test holds before they answer: a copy in hand that does not end.
+#[cfg(test)]
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Hold the writers of the worker serving `socket` before their next answer, or let them go.
+#[cfg(test)]
+pub(super) fn hold_writers(socket: &Path, held: bool) {
+    let mut sockets = HELD.lock().expect("held writers");
+    sockets.retain(|s| s != socket);
+    if held {
+        sockets.push(socket.to_path_buf());
+    }
+    RELEASED.notify_all();
+}
+
+/// The sockets whose worker's next accept fails, once, as at the open-file limit.
+#[cfg(test)]
+static FAIL_ACCEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The next accept of the worker serving `socket` fails, once: its connection is closed unread.
+#[cfg(test)]
+pub(super) fn fail_next_accept(socket: &Path) {
+    FAIL_ACCEPT
+        .lock()
+        .expect("failing accepts")
+        .push(socket.to_path_buf());
+}
+
+#[cfg(test)]
+fn fail_accept(socket: &Path, conn: io::Result<UnixStream>) -> io::Result<UnixStream> {
+    let mut failing = FAIL_ACCEPT.lock().expect("failing accepts");
+    let Some(at) = failing.iter().position(|s| s == socket) else {
+        return conn;
+    };
+    failing.remove(at);
+    drop(conn);
+    Err(Error::from_raw_os_error(
+        rustix::io::Errno::MFILE.raw_os_error(),
+    ))
+}
+
+#[cfg(test)]
+fn wait_while_held(socket: &Path) {
+    let mut sockets = HELD.lock().expect("held writers");
+    while sockets.iter().any(|s| s == socket) {
+        sockets = RELEASED.wait(sockets).expect("held writers");
+    }
 }

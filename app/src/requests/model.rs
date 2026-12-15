@@ -290,9 +290,37 @@ pub struct RequestIntent {
     pub state: String,
     pub processed_at: Option<DateTime<Utc>>,
     /// The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the
-    /// gate declines everything) and `sent`, false in R1.
+    /// gate declines everything) and `sent`, false in R1; `auto_approve` when its viewer was set to
+    /// automatic approval as it was read (a Native request, approved by the fulfillment).
     #[cfg_attr(feature = "ssr", schema(value_type = Option<Object>))]
     pub outcome: Option<serde_json::Value>,
+    /// A Native request's state (`requested`, `approved`, `downloading`, `importing`,
+    /// `available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a
+    /// request fulfilled another way (Seerr, an episode imported through a manager).
+    #[serde(
+        default,
+        rename = "nativeState",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub native_state: Option<String>,
+    /// Why a Native request was declined, or what holds or failed its fulfillment.
+    #[serde(
+        default,
+        rename = "nativeReason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub native_reason: Option<String>,
+    /// The scope the owner decided on for a Native request: the seasons approved (the request
+    /// rules may have trimmed what was asked), or the one episode's season. Absent until then.
+    #[serde(
+        default,
+        rename = "nativeSeasons",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub native_seasons: Option<Vec<i32>>,
 }
 
 /// Filters of `GET /api/v1/requests/intents`.
@@ -300,7 +328,8 @@ pub struct RequestIntent {
 #[cfg_attr(feature = "ssr", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "ssr", into_params(parameter_in = Query))]
 pub struct IntentQuery {
-    /// Limit the page and total to individual episodes with `scope=episode`.
+    /// Limit the page and total to individual episodes with `scope=episode`, or to the requests
+    /// fulfilled by Singularr Native with `scope=native`.
     pub scope: Option<String>,
     /// `new`, `shadow` or `failed`.
     pub state: Option<String>,
@@ -339,6 +368,10 @@ pub struct PortalViewer {
     pub allowed: bool,
     /// `native` for an explicit owner decision, or `seerr` for a connected account.
     pub source: String,
+    /// Their requests are approved at once (Native requests, #66).
+    #[serde(default)]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub auto_approve: bool,
 }
 
 /// One title of a discover list as the face shows it.
@@ -397,4 +430,8 @@ pub struct FaceMyRequest {
     pub gate_reason: Option<String>,
     pub poster_path: Option<String>,
     pub is_4k: bool,
+    /// Fulfilled by Singularr: `status` is the Native state, the owner's own.
+    #[serde(default)]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub native: bool,
 }

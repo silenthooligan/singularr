@@ -114,6 +114,8 @@ fn timeline(events: &[&Event], client: &str, owned: bool, usenet: bool) -> Vec<T
                         "examined" => ("examined", detail),
                         "decided" => ("decided", detail),
                         "named" => ("named", detail),
+                        "placing" => ("placing", detail),
+                        "placed" => ("placed", detail),
                         "found" => ("importing", detail),
                         _ => return None,
                     }

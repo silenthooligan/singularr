@@ -33,6 +33,8 @@ struct ViewerAccess {
     allowed: bool,
     /// `native` for owner-managed access or `seerr` for a synced account.
     source: String,
+    /// Their requests are approved at once.
+    auto_approve: bool,
 }
 
 impl From<PortalViewer> for ViewerAccess {
@@ -42,6 +44,7 @@ impl From<PortalViewer> for ViewerAccess {
             display_name: viewer.display_name,
             allowed: viewer.allowed,
             source: viewer.source,
+            auto_approve: viewer.auto_approve,
         }
     }
 }
@@ -52,6 +55,9 @@ struct ChangeAccess {
     allowed: bool,
     /// Optional label for this viewer. The verified Plex account ID controls admission.
     display_name: Option<String>,
+    /// Approve their requests at once; unchanged when absent.
+    #[serde(default)]
+    auto_approve: Option<bool>,
 }
 
 fn label(id: i64, name: Option<&str>) -> AppResult<String> {
@@ -105,7 +111,16 @@ async fn update(
     // Another site's page cannot make this change: `api::origin` refuses it first.
     caller.owner_only("Viewer portal access")?;
     let name = label(id, change.display_name.as_deref())?;
-    let viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
+    let mut viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
+    if let Some(on) = change.auto_approve {
+        store::set_auto_approve(&state.pool, id, on).await?;
+        viewer.auto_approve = on;
+    } else {
+        viewer.auto_approve = store::portal_viewers(&state.pool)
+            .await?
+            .into_iter()
+            .any(|v| v.plex_account_id == id && v.auto_approve);
+    }
     Ok(reply(ViewerAccess::from(viewer)))
 }
 

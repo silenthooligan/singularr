@@ -469,7 +469,8 @@ pub struct LibraryFacts {
     pub manager: Option<String>,
     /// A native Plex observation without tracked file details is `inPlex`.
     pub state: String,
-    /// Null when no manager supplies monitoring.
+    /// The managers' monitoring; for a title no manager holds, the Native libraries' choice
+    /// (monitored in any active Native library of its kind). Null without either.
     pub monitored: Option<bool>,
     /// The name of the library the title is in: the media server's section, else the
     /// manager's.
@@ -663,6 +664,10 @@ pub struct TitlePlay {
 pub struct PlayPerson {
     pub id: Option<i64>,
     pub name: Option<String>,
+    /// The media server whose account it is, by its integration id: an account is a person of
+    /// one server. Given where a list names people of several servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// The file of an episode in the library.
@@ -1135,6 +1140,22 @@ pub struct TitleProcessing {
     pub open: i64,
     /// How many runs it has in all.
     pub total: i64,
+    /// Protected from processing: no trigger starts a run of the title, a person's included.
+    /// Absent when it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<ProcessingProtection>,
+}
+
+/// Singularr's mark that keeps a title from processing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+pub struct ProcessingProtection {
+    /// Who set it: a person, a key, or `tag:<tag>` for a manager tag read once.
+    pub by: String,
+    /// When it was set. Null for a title a manager tag protects until the tag is read.
+    pub at: Option<DateTime<Utc>>,
+    /// Why, in the words of who set it.
+    pub reason: Option<String>,
 }
 
 /// What processing did or does to a file of the library.

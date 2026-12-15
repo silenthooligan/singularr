@@ -22,7 +22,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-pub const UNKNOWN: &str = "Current file unknown";
+pub const UNKNOWN: &str = crate::acquire::wanted::UNKNOWN;
 pub const SEVERAL: &str = "Several folders for this title";
 pub const UPGRADE_HELD: &str = "Upgrade held";
 pub const PROTECTED: &str = "Protected";

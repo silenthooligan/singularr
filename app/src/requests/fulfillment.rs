@@ -307,6 +307,15 @@ impl Workflow<'_> {
         if f.version > 0 {
             return Ok(());
         }
+        // A request the owner decided as fulfilled by Singularr (#66) is not imported here too.
+        let native: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_requests WHERE intent_id = $1)")
+                .bind(id)
+                .fetch_one(tx.conn())
+                .await?;
+        if native {
+            return Err(conflict("Request fulfilled through Singularr Native"));
+        }
         if !f.approvable() {
             return Err(conflict(
                 "This request was declined or failed its intake checks.",

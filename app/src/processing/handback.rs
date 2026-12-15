@@ -53,8 +53,8 @@ use serde_json::{Map, Value, json};
 use singularr_core::flow::name::{
     self, Candidate, Decision, NameInputs, Naming, Parsed, SourceScore,
 };
-use singularr_core::flow::run::{Facts, Plan};
-use singularr_core::flow::{Flow, Group, Kind, To};
+use singularr_core::flow::run::{self as flow_run, Facts, Plan};
+use singularr_core::flow::{Flow, Group, Kind, To, verify};
 use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -67,13 +67,16 @@ pub const KIND: &str = "manager";
 pub const ACTIONS: [&str; 2] = [IMPORT_FILE, EDIT];
 
 /// The classes of a hand-back that did not go through: the identity check refused it, the import
-/// or the profile change failed, a place was not seen.
+/// or the profile change failed, a place was not seen, the output's verification failed (at the
+/// flow's verify step).
 pub const IDENTITY: &str = "identity";
 pub const IMPORT: &str = "import";
 pub const AFTER: &str = "after";
 pub const CONFIRM: &str = "confirm";
-/// The classes a retry hands back again.
-pub const RETRIED: [&str; 3] = [IMPORT, AFTER, CONFIRM];
+pub const VERIFY: &str = "verify";
+/// The classes a retry hands back again. A verification is made again on the same output: no new
+/// encode.
+pub const RETRIED: [&str; 4] = [IMPORT, AFTER, CONFIRM, VERIFY];
 
 /// The note of a run whose cancel came once its import went through: it closes imported.
 pub const CANCEL_NOTE: &str = "Cancel asked after the import was sent";
@@ -1109,11 +1112,23 @@ async fn fail(
     class: &str,
     why: &str,
 ) -> Result<bool, String> {
+    fail_at(deps, run, hb, class, None, why).await
+}
+
+/// [`fail`] at a step of the run.
+async fn fail_at(
+    deps: &RunsDeps,
+    run: &Run,
+    hb: &Handback,
+    class: &str,
+    step: Option<i32>,
+    why: &str,
+) -> Result<bool, String> {
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
     store::set_handback(tx.conn(), &run.id, &hb.value())
         .await
         .map_err(db)?;
-    if let Some(f) = store::fail_run(tx.conn(), &run.id, None, class, why)
+    if let Some(f) = store::fail_run(tx.conn(), &run.id, step, class, why)
         .await
         .map_err(db)?
     {
@@ -1341,7 +1356,7 @@ async fn verified_output(
     run: &Run,
     p: &mut Papers,
     path: &Path,
-) -> Result<singularr_platform::placement::Content, String> {
+) -> Result<singularr_platform::placement::Content, Unverified> {
     let file = file_version(path).map_err(|e| e.to_string())?;
     if let Some(kept) = p.hb.verified.as_ref()
         && kept["file"] == file
@@ -1356,12 +1371,109 @@ async fn verified_output(
     Ok(content)
 }
 
+/// Why the output's verification failed, as the run's detail says it, and the verify step whose
+/// check failed (`None`: the run's first verify step).
+struct Unverified {
+    step: Option<i32>,
+    why: String,
+}
+
+impl From<String> for Unverified {
+    fn from(why: String) -> Unverified {
+        Unverified { step: None, why }
+    }
+}
+
+impl From<&str> for Unverified {
+    fn from(why: &str) -> Unverified {
+        why.to_string().into()
+    }
+}
+
+/// The video and audio tracks of a probe, as the hand-back's checks compare them: each with its
+/// language and its length (the container's `DURATION` tag, else the stream's own duration). A
+/// cover picture is no track.
+pub fn tracks_of(probe: &crate::core::media::Probe) -> Vec<verify::Track> {
+    probe
+        .streams
+        .iter()
+        .filter_map(|s| {
+            let kind = match s.codec_type.as_deref() {
+                Some("video") => verify::TrackKind::Video,
+                Some("audio") => verify::TrackKind::Audio,
+                _ => return None,
+            };
+            if ["attached_pic", "timed_thumbnails", "still_image"]
+                .iter()
+                .any(|flag| s.disposition.get(*flag).copied().unwrap_or(0) != 0)
+            {
+                return None;
+            }
+            let tagged = s
+                .tags
+                .iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("DURATION")
+                        || k.to_ascii_uppercase().starts_with("DURATION-")
+                })
+                .and_then(|(_, v)| tag_seconds(v));
+            let seconds = tagged
+                .or_else(|| s.duration.as_deref().and_then(|d| d.trim().parse().ok()))
+                .filter(|n: &f64| n.is_finite() && *n > 0.0);
+            let language = s
+                .tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("language"))
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+                .filter(|l| !l.is_empty() && l != "und");
+            Some(verify::Track {
+                kind,
+                language,
+                seconds,
+            })
+        })
+        .collect()
+}
+
+/// Seconds from a Matroska `DURATION` tag: `HH:MM:SS.nnnnnnnnn`.
+fn tag_seconds(text: &str) -> Option<f64> {
+    let mut parts = text.trim().split(':');
+    let (h, m, s) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let seconds = h.parse::<u64>().ok()? as f64 * 3600.0
+        + m.parse::<u64>().ok()? as f64 * 60.0
+        + s.parse::<f64>().ok()?;
+    seconds.is_finite().then_some(seconds)
+}
+
+/// The node's record of a verify step says it passed: done, or failed by the hand-back's own
+/// checks (the node's record beside them) for a retry of the hand-back. A step the node was given
+/// nothing of (`given_nothing`, [`flow_run::node_given_nothing`]) needs no record of the node's,
+/// every check of it being the hand-back's: no record goes on, and so does one the node wrote
+/// done or skipped; one it wrote failed does not.
+fn node_passed(e: &store::StepRow, given_nothing: bool) -> bool {
+    let record = e.evidence.as_ref();
+    if e.kind != "verify" {
+        return false;
+    }
+    if given_nothing {
+        return record
+            .and_then(|r| r.get("ok"))
+            .is_none_or(|ok| ok.as_bool() == Some(true));
+    }
+    record.and_then(|r| r["ok"].as_bool()) == Some(true)
+        && (e.state == "done"
+            || (e.state == "failed" && record.is_some_and(|r| r.get("handback").is_some())))
+}
+
 async fn verify_media(
     deps: &RunsDeps,
     run: &Run,
     p: &Papers,
     path: &Path,
-) -> Result<singularr_platform::placement::Content, String> {
+) -> Result<singularr_platform::placement::Content, Unverified> {
     let verifications: Vec<_> = p
         .plan
         .steps
@@ -1371,15 +1483,10 @@ async fn verify_media(
     let evidence = store::steps_of(&deps.pool, &run.id).await.map_err(db)?;
     if verifications.is_empty()
         || verifications.iter().any(|v| {
-            !evidence.iter().any(|e| {
-                e.index == v.index as i32
-                    && e.kind == "verify"
-                    && e.state == "done"
-                    && e.evidence
-                        .as_ref()
-                        .and_then(|record| record["ok"].as_bool())
-                        == Some(true)
-            })
+            let given_nothing = flow_run::node_given_nothing(&p.run_json, v.index);
+            !evidence
+                .iter()
+                .any(|e| e.index == v.index as i32 && node_passed(e, given_nothing))
         })
     {
         return Err("Output verification did not finish".into());
@@ -1465,9 +1572,24 @@ async fn verify_media(
     };
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let before = file.metadata().map_err(|e| e.to_string())?;
-    let seconds = crate::core::media::primary_video_seconds(&file, path)
-        .await
-        .map_err(|_| "Output video could not be measured".to_string())?;
+    let measured = crate::core::media::measure_video(&file, path).await.ok();
+    // The flow's own checks first, each into its step's evidence: an output that cannot be
+    // measured fails them with nothing measured.
+    let output = verify::Probed {
+        tracks: measured.as_ref().map(|(probe, _)| tracks_of(probe)),
+        video_seconds: measured.as_ref().map(|(_, seconds)| *seconds),
+        bytes: Some(before.len()),
+    };
+    let failed = flow_checks(deps, run, p, &verifications, src, &output).await?;
+    let Some((_, seconds)) = measured else {
+        return Err(Unverified {
+            step: failed.and_then(|f| f.step),
+            why: "Output video could not be measured".into(),
+        });
+    };
+    if let Some(failed) = failed {
+        return Err(failed);
+    }
     // A re-encode keeps each frame's time. The picture's covered time differs from the
     // source's by the frames an encoder drops before a first keyframe or in an unfinished last
     // group: a fraction of a second. 0.1% of the source, at least 0.1 s and at most 2 s, takes
@@ -1493,7 +1615,72 @@ async fn verify_media(
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string().into())
+}
+
+/// The checks of the flow's verify steps that Singularr makes at the hand-back (tracks agree, video
+/// coverage, size share: [`verify`]), each step's into its evidence. The first that failed, with
+/// its step. A run staged before Singularr made them had its node check them: that verdict holds
+/// ([`flow_run::node_checked`]), and they are not made again.
+async fn flow_checks(
+    deps: &RunsDeps,
+    run: &Run,
+    p: &Papers,
+    verifications: &[&singularr_core::flow::run::PlannedStep],
+    source_seconds: f64,
+    output: &verify::Probed,
+) -> Result<Option<Unverified>, Unverified> {
+    let source = verify::Probed {
+        tracks: serde_json::from_value(p.frame["source_tracks"].clone()).ok(),
+        video_seconds: Some(source_seconds),
+        bytes: run.source_size.and_then(|b| u64::try_from(b).ok()),
+    };
+    let makes = verify::Makes::of(p.plan.steps.iter().map(|s| s.kind));
+    let mut first = None;
+    for v in verifications {
+        if flow_run::node_checked(&p.run_json, v.index) {
+            continue;
+        }
+        let step = v.index as i32;
+        let measures =
+            match serde_json::from_value::<singularr_core::flow::Verify>(v.settings.clone()) {
+                Ok(settings) => verify::checks(&settings, &source, output, makes),
+                // A stored step that does not read fails rather than passes.
+                Err(_) => {
+                    let record = json!({"ok": false, "at": Utc::now(), "checks": [],
+                                    "detail": "The step's settings do not read"});
+                    store::set_step_handback(&deps.pool, &run.id, step, true, &record)
+                        .await
+                        .map_err(db)?;
+                    if first.is_none() {
+                        first = Some(Unverified {
+                            step: Some(step),
+                            why: "Verify settings could not be read".into(),
+                        });
+                    }
+                    continue;
+                }
+            };
+        // A step the node was given nothing of is the hand-back's alone: its record says so even
+        // with no check in it.
+        if measures.is_empty() && !flow_run::node_given_nothing(&p.run_json, v.index) {
+            continue;
+        }
+        let failed = measures.iter().find(|m| !m.ok);
+        let record = json!({"ok": failed.is_none(), "at": Utc::now(), "checks": measures});
+        store::set_step_handback(&deps.pool, &run.id, step, failed.is_some(), &record)
+            .await
+            .map_err(db)?;
+        if let Some(m) = failed
+            && first.is_none()
+        {
+            first = Some(Unverified {
+                step: Some(step),
+                why: m.why().into(),
+            });
+        }
+    }
+    Ok(first)
 }
 
 async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, String> {
@@ -1582,7 +1769,21 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
     };
     let output_content = match verified_output(deps, run, p, &output).await {
         Ok(content) => content,
-        Err(why) => return fail(deps, run, &p.hb, IMPORT, &why).await,
+        // Nothing is placed: the run fails at its verify step and keeps its output.
+        Err(u) => {
+            let step = u.step.or_else(|| {
+                p.plan
+                    .steps
+                    .iter()
+                    .find(|s| s.kind == singularr_core::flow::StepKind::Verify)
+                    .map(|s| s.index as i32)
+            });
+            if p.hb.kept.is_none() {
+                let output = output.to_string_lossy();
+                p.hb.kept = Some(json!({"folder": run.run_folder, "output": output}));
+            }
+            return fail_at(deps, run, &p.hb, VERIFY, step, &u.why).await;
+        }
     };
     // The name from the output's streams, the group chosen again when that changed it.
     let planned = p.plan.output.naming.clone();
@@ -1909,6 +2110,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         staged: target.clone(),
         expected,
         output: output_content,
+        folders: 0,
     };
     let root = &root.path;
     let act = NewAct {
@@ -2569,8 +2771,9 @@ fn release_call(
 // Retry -----------------------------------------------------------------------------------------
 
 /// Hand a run whose hand-back failed back again, without a new encode: the identity check and the
-/// import again (`import`, `confirm`), or the profile change alone once the import was confirmed
-/// (`after`). Refused while the action it needs is read-only.
+/// import again (`import`, `confirm`), the output's verification and all after it (`verify`), or
+/// the profile change alone once the import was confirmed (`after`). Refused while the action it
+/// needs is read-only.
 pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs::RetryError> {
     let papers = store::papers(&deps.pool, &run.id).await?;
     let mut hb = Handback::of(papers.as_ref().and_then(|p| p.handback.as_ref()));
@@ -2581,13 +2784,17 @@ pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs:
         .unwrap_or(Value::Null);
     let needs = match run.failure.as_deref() {
         Some(AFTER) => Some(EDIT),
-        Some(IMPORT) => Some(IMPORT_FILE),
+        Some(IMPORT | VERIFY) => Some(IMPORT_FILE),
         _ => None,
     };
     if let (Some(action), Some(ids)) = (needs, Ids::of(&frame))
         && !deps.engines.access.allows(&ids.manager, action)
     {
         return Err(runs::Refused::ReadOnly(format!("Needs write access to {}", ids.name)).into());
+    }
+    // The output a failed verification kept goes on to its place if it passes now.
+    if run.failure.as_deref() == Some(VERIFY) {
+        hb.kept = None;
     }
     match run.failure.as_deref() {
         Some(AFTER) => hb.after = None,

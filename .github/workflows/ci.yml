@@ -98,6 +98,7 @@ jobs:
           python tools/test_naming_preview.py
           python tools/test_native_catalog_ui.py
           python tools/test_storage_check.py
+          python tools/test_owner_sign_in.py
           python tools/test_episode_experience.py
           python tools/test_viewer_access_ui.py
 

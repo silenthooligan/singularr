@@ -34,6 +34,7 @@ fn fixture() -> (Library, WriterRoots, Placement) {
         output: digest(&staged),
         staged,
         original,
+        folders: 0,
     };
     (
         Library(root),
@@ -559,4 +560,657 @@ fn the_sampled_print_reads_sixteen_blocks_of_a_large_file() {
         sampled_print(&File::open(&large).unwrap()).unwrap(),
         format!("sha256:{}", hex::encode(sampled.finalize()))
     );
+}
+
+/// An import's placement into an empty slot of the fixture's library, as the workspace sends it:
+/// the staged file is the download's, `folders` the missing folders above the slot the worker
+/// may make (left out at 0, as the workspace leaves it out).
+fn import_job(roots: &WriterRoots, below: &str, folders: u8) -> Placement {
+    let staged = roots.staging[0].join("processed.mkv");
+    let slot = roots.libraries[0].join(below);
+    let mut wire = serde_json::json!({
+        "mode": "replace", "id": Uuid::new_v4(), "original": slot, "destination": slot,
+        "staged": staged, "expected": null, "output": digest(&staged),
+    });
+    if folders > 0 {
+        wire["folders"] = folders.into();
+    }
+    serde_json::from_value(wire).unwrap()
+}
+
+fn job_dir(roots: &WriterRoots, job: &Placement) -> PathBuf {
+    roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string())
+}
+
+/// The worker serving these roots on a socket of its own folder, as the workspace reaches it.
+fn served(roots: &WriterRoots) -> (Library, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("singularr-ipc-{}", Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let socket = dir.join("writer.sock");
+    let (path, serving) = (socket.clone(), roots.clone());
+    std::thread::spawn(move || super::socket::serve(&path, serving));
+    for _ in 0..150 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (Library(dir), socket)
+}
+
+/// One request line to the worker and its answer line.
+fn ask(socket: &Path, request: serde_json::Value) -> serde_json::Value {
+    use std::io::{BufRead, Write};
+    let mut conn = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    writeln!(conn, "{request}").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&conn).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn an_import_makes_the_title_and_season_folders_it_may_and_journals_them_first() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, roots, _) = fixture();
+    let staged = roots.staging[0].join("processed.mkv");
+    let before = fs::metadata(&staged).unwrap();
+    let job = import_job(&roots, "Show (2001)/Season 01/Show - S01E01.mkv", 2);
+    let receipt = place(&roots, &job).unwrap();
+    assert_eq!(receipt.path, job.destination);
+    assert_eq!(digest(&job.destination), job.output);
+    let group = rustix::process::getegid().as_raw();
+    for folder in ["Show (2001)", "Show (2001)/Season 01"] {
+        let made = fs::metadata(roots.libraries[0].join(folder)).unwrap();
+        assert_eq!(
+            (made.mode() & 0o777, made.gid()),
+            (0o750, group),
+            "{folder}"
+        );
+    }
+    let journaled: Vec<String> =
+        serde_json::from_slice(&fs::read(job_dir(&roots, &job).join("folders.json")).unwrap())
+            .unwrap();
+    assert_eq!(journaled, ["Show (2001)", "Season 01"]);
+    // The installed file is a copy with one name, the library's: the journal keeps no second
+    // name of it once its record is durable. The download keeps its one name, its inode, its
+    // bytes and its mode.
+    let installed = fs::metadata(&job.destination).unwrap();
+    assert_eq!(installed.nlink(), 1, "the library's name alone");
+    assert!(!job_dir(&roots, &job).join("ready").exists());
+    assert_ne!(installed.ino(), before.ino());
+    let after = fs::metadata(&staged).unwrap();
+    assert_eq!(
+        (after.ino(), after.nlink(), after.mode(), after.len()),
+        (before.ino(), 1, before.mode(), before.len())
+    );
+    assert_eq!(fs::read(&staged).unwrap(), b"verified processed video");
+    // Sent again: the same receipt, and so reads its status.
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
+fn an_import_makes_no_more_folders_than_it_may_and_only_above_an_empty_slot() {
+    let (_area, roots, _) = fixture();
+    let library = &roots.libraries[0];
+    // Two missing where one may be made: refused before anything is journaled or made.
+    let job = import_job(&roots, "Show (2001)/Season 01/Show - S01E01.mkv", 1);
+    assert!(place(&roots, &job).is_err());
+    assert!(!library.join("Show (2001)").exists());
+    assert!(!job_dir(&roots, &job).exists());
+    // Never more than the title's folder and a season folder.
+    let three = import_job(&roots, "A/B/C/Film.mkv", 3);
+    assert!(place(&roots, &three).is_err());
+    assert!(!library.join("A").exists());
+    // Never for a replacement.
+    let mut replace = import_job(&roots, "Film.mkv", 1);
+    replace.expected = Some(digest(&library.join("Film.mkv")));
+    assert!(place(&roots, &replace).is_err());
+    assert_eq!(
+        fs::read(library.join("Film.mkv")).unwrap(),
+        b"original video"
+    );
+}
+
+#[test]
+fn the_status_of_an_import_never_placed_reads_absent_while_its_folder_is_missing() {
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 0);
+    let status = super::filesystem::receipt(&roots, &job).map(|_| ());
+    let release = super::filesystem::release(&roots, &job).map(|_| ());
+    for answer in [status, release] {
+        assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!roots.libraries[0].join("New Film (2002)").exists());
+}
+
+#[test]
+fn the_import_check_reads_both_roots_and_the_room_and_writes_nothing() {
+    let (area, roots, existing) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let staged = roots.staging[0].join("processed.mkv");
+    let library = &roots.libraries[0];
+    let check = |source: &Path, destination: &Path, bytes: u64, folders: u8| {
+        ask(
+            &socket,
+            serde_json::json!({"operation": "checkImport", "source": source,
+                "destination": destination, "bytes": bytes, "folders": folders}),
+        )
+    };
+    let ready = serde_json::json!({"status": "ready"});
+    let review = |message: &str| serde_json::json!({"status": "review", "message": message});
+    let slot = library.join("New Film (2002)/New Film (2002).mkv");
+    assert_eq!(check(&staged, &slot, 24, 1), ready);
+    assert_eq!(
+        check(
+            &staged,
+            &library.join("Show (2001)/Season 01/E1.mkv"),
+            24,
+            2
+        ),
+        ready
+    );
+    // A source outside the staging roots, a link, a destination outside the library roots or
+    // below more missing folders than allowed, an occupied slot, a volume without room.
+    assert_eq!(
+        check(&existing.original, &slot, 24, 1),
+        review("Download folder not mapped")
+    );
+    let link = roots.staging[0].join("linked.mkv");
+    std::os::unix::fs::symlink(&staged, &link).unwrap();
+    assert_eq!(check(&link, &slot, 24, 1), review("Download not readable"));
+    let unavailable = review("Library folder unavailable");
+    assert_eq!(
+        check(&staged, &area.0.join("elsewhere/Film.mkv"), 24, 1),
+        unavailable
+    );
+    assert_eq!(
+        check(&staged, &library.join("A/B/Film.mkv"), 24, 1),
+        unavailable
+    );
+    assert_eq!(
+        check(&staged, &existing.original, 24, 0),
+        review("Name in use")
+    );
+    assert_eq!(
+        check(&staged, &slot, u64::MAX / 2, 1),
+        review("Not enough space")
+    );
+    // A check makes no folder and no journal.
+    assert!(!library.join("New Film (2002)").exists());
+    assert!(!library.join(".singularr-recovery").exists());
+}
+
+#[test]
+fn an_install_into_an_empty_slot_keeps_no_second_name_once_recorded() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let receipt = place(&roots, &job).unwrap();
+    let ready = job_dir(&roots, &job).join("ready");
+    assert_eq!(fs::metadata(&job.destination).unwrap().nlink(), 1);
+    assert!(!ready.exists());
+    // Its status and a resend answer from the record, the download gone meanwhile: nothing is
+    // copied again.
+    fs::remove_file(&job.staged).unwrap();
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap().as_ref(),
+        Some(&receipt)
+    );
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+    assert!(!ready.exists());
+    // A stop between the record and the removal of the second name: the worker's start
+    // removes it.
+    fs::hard_link(&job.destination, &ready).unwrap();
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!ready.exists());
+    assert_eq!(fs::metadata(&job.destination).unwrap().nlink(), 1);
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap().as_ref(),
+        Some(&receipt)
+    );
+    // Deleted from the library, its bytes have no other name; its status says the file is
+    // gone, a definite answer.
+    fs::remove_file(&job.destination).unwrap();
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn a_status_read_while_the_folders_are_made_answers_pending() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let wire = serde_json::json!({"operation": "status", "placement": job});
+    super::filesystem::look_after_folders(Box::new(move |roots, request| {
+        // The job is locked from its first folder to its record: the copy is under way.
+        assert_eq!(super::filesystem::receipt(roots, request).unwrap(), None);
+        assert_eq!(ask(&socket, wire), serde_json::json!({"status": "pending"}));
+    }));
+    let receipt = place(&roots, &job).unwrap();
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
+fn a_place_sent_again_while_the_first_runs_answers_pending_and_places_one_file() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let wire = serde_json::json!({"operation": "place", "placement": job});
+    super::filesystem::look_after_folders(Box::new(move |roots, request| {
+        // A resend while the copy runs: the same intent waits for the first.
+        assert_eq!(
+            place(roots, request).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(ask(&socket, wire), serde_json::json!({"status": "pending"}));
+    }));
+    let receipt = place(&roots, &job).unwrap();
+    assert_eq!(digest(&job.destination), job.output);
+    let library = &roots.libraries[0];
+    let title = library.join("New Film (2002)");
+    assert_eq!(fs::read_dir(&title).unwrap().count(), 1, "one file");
+    let jobs = fs::read_dir(library.join(".singularr-recovery"))
+        .unwrap()
+        .count();
+    assert_eq!(jobs, 1, "one job");
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+}
+
+#[test]
+fn a_place_that_makes_its_folders_takes_its_job_lock_once() {
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    assert!(!roots.libraries[0].join("New Film (2002)").exists());
+    super::filesystem::locks_taken();
+    place(&roots, &job).unwrap();
+    // The lock taken before the first folder holds to the record: never dropped and taken again.
+    assert_eq!(super::filesystem::locks_taken(), 1);
+}
+
+#[test]
+fn a_ping_answers_while_four_connections_send_nothing() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let silent: Vec<_> = (0..4)
+        .map(|_| std::os::unix::net::UnixStream::connect(&socket).unwrap())
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    super::socket::ping(&socket).unwrap();
+    // An import check and a status read have their own turn too.
+    let staged = roots.staging[0].join("processed.mkv");
+    let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
+    super::socket::check_import(&socket, staged, slot, 24, 1).unwrap();
+    let never = import_job(&roots, "Other (2003)/Other (2003).mkv", 0);
+    assert_eq!(
+        super::socket::receipt(&socket, &never).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    drop(silent);
+}
+
+/// The process's umask, set back when dropped.
+struct Umask(rustix::fs::Mode);
+
+impl Drop for Umask {
+    fn drop(&mut self) {
+        rustix::process::umask(self.0);
+    }
+}
+
+#[test]
+fn a_made_folder_has_mode_0750_and_the_worker_s_group_whatever_the_umask_and_its_parent() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, roots, _) = fixture();
+    let library = &roots.libraries[0];
+    let group = rustix::process::getegid().as_raw();
+    let made = |path: &Path| {
+        let m = fs::metadata(path).unwrap();
+        (m.mode() & 0o7777, m.gid())
+    };
+    // Under umask 077, set back after.
+    {
+        let _umask = Umask(rustix::process::umask(rustix::fs::Mode::from_raw_mode(
+            0o077,
+        )));
+        let job = import_job(&roots, "Show (2001)/Season 01/Show - S01E01.mkv", 2);
+        place(&roots, &job).unwrap();
+    }
+    for folder in ["Show (2001)", "Show (2001)/Season 01"] {
+        assert_eq!(made(&library.join(folder)), (0o750, group), "{folder}");
+    }
+    // Below a folder kept with setgid, the made folder keeps the bit; when that folder is of
+    // another group (where the test may give it one), the made one takes the worker's.
+    let shared = library.join("Shared");
+    fs::create_dir(&shared).unwrap();
+    let other = rustix::fs::chown(
+        shared.as_path(),
+        None,
+        Some(rustix::fs::Gid::from_raw(group + 1)),
+    )
+    .is_ok();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o2770)).unwrap();
+    let job = import_job(&roots, "Shared/Film (2002)/Film (2002).mkv", 1);
+    place(&roots, &job).unwrap();
+    assert_eq!(
+        made(&shared.join("Film (2002)")),
+        (0o2750, group),
+        "parent of another group: {other}"
+    );
+}
+
+#[test]
+fn an_import_makes_no_folder_through_a_parent_a_link_or_the_journal_s_name() {
+    let (area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let library = &roots.libraries[0];
+    let staged = roots.staging[0].join("processed.mkv");
+    let check = |destination: &Path| {
+        ask(
+            &socket,
+            serde_json::json!({"operation": "checkImport", "source": staged,
+                "destination": destination, "bytes": 24, "folders": 1}),
+        )
+    };
+    let review = |message: &str| serde_json::json!({"status": "review", "message": message});
+    let outside = area.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, library.join("Linked (2002)")).unwrap();
+    for below in [
+        "../outside/Film (2002)/Film (2002).mkv",
+        "Linked (2002)/Film (2002)/Film (2002).mkv",
+        ".singularr-recovery/Film (2002).mkv",
+        "Film (2002)/.singularr-recovery",
+    ] {
+        let job = import_job(&roots, below, 1);
+        assert_eq!(
+            check(&job.destination),
+            review("Library folder unavailable"),
+            "{below}"
+        );
+        assert!(place(&roots, &job).is_err(), "{below}");
+    }
+    // Nothing made outside the library, through the link, or above a slot of the journal's name.
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!library.join("Film (2002)").exists());
+    // A slot that is a link to nothing: in use, and nothing is written at its target.
+    let target = area.0.join("target.mkv");
+    fs::create_dir(library.join("Dangling (2002)")).unwrap();
+    let slot = library.join("Dangling (2002)/Dangling (2002).mkv");
+    std::os::unix::fs::symlink(&target, &slot).unwrap();
+    assert_eq!(check(&slot), review("Name in use"));
+    let job = import_job(&roots, "Dangling (2002)/Dangling (2002).mkv", 1);
+    assert!(place(&roots, &job).is_err());
+    assert!(!target.exists());
+    assert!(slot.is_symlink());
+}
+
+/// A Place sent on a thread of its own: its answer once the worker gives it.
+fn sent(socket: &Path, job: &Placement) -> std::thread::JoinHandle<io::Result<Receipt>> {
+    let (socket, job) = (socket.to_path_buf(), job.clone());
+    std::thread::spawn(move || super::socket::submit(&socket, &job))
+}
+
+#[test]
+fn a_place_queued_behind_four_copies_reads_pending_while_reads_answer() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    // Four copies in hand that do not end, a fifth Place queued behind them.
+    super::socket::hold_writers(&socket, true);
+    let jobs: Vec<Placement> = (0..5)
+        .map(|n| import_job(&roots, &format!("Film {n} (2002)/Film {n} (2002).mkv"), 1))
+        .collect();
+    let answers: Vec<_> = jobs.iter().map(|job| sent(&socket, job)).collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Each is in the worker's hand: pending, never absent.
+    for job in &jobs {
+        assert_eq!(
+            super::socket::receipt(&socket, job).unwrap(),
+            None,
+            "{}",
+            job.destination.display()
+        );
+    }
+    // A ping, an import check and a status read have their own turn meanwhile.
+    super::socket::ping(&socket).unwrap();
+    let staged = roots.staging[0].join("processed.mkv");
+    let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
+    super::socket::check_import(&socket, staged, slot, 24, 1).unwrap();
+    let never = import_job(&roots, "Other (2003)/Other (2003).mkv", 0);
+    assert_eq!(
+        super::socket::receipt(&socket, &never).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    // The copies go on: each is placed once and read so.
+    super::socket::hold_writers(&socket, false);
+    for (job, answer) in jobs.iter().zip(answers) {
+        let receipt = answer.join().unwrap().unwrap();
+        assert_eq!(super::socket::receipt(&socket, job).unwrap(), Some(receipt));
+    }
+}
+
+#[test]
+fn with_the_writers_queue_full_a_ping_answers_and_only_unread_connections_count() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    // Four Places in hand, sixteen queued and sixty-four read and waiting for the queue.
+    super::socket::hold_writers(&socket, true);
+    // One after another, each read before the next connects.
+    let answers: Vec<_> = (0..84)
+        .map(|n| {
+            let job = import_job(&roots, &format!("Film {n} (2002)/Film {n} (2002).mkv"), 1);
+            let answer = sent(&socket, &job);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            answer
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    super::socket::ping(&socket).unwrap();
+    // Sixty-four connections that send nothing: the next one is closed unread, until one of
+    // them ends.
+    let silent: Vec<_> = (0..64)
+        .map(|_| std::os::unix::net::UnixStream::connect(&socket).unwrap())
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(super::socket::ping(&socket).is_err(), "closed unread");
+    drop(silent);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    super::socket::ping(&socket).unwrap();
+    super::socket::hold_writers(&socket, false);
+    for answer in answers {
+        answer.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_request_sent_a_byte_at_a_time_is_closed_at_its_deadline_while_a_ping_answers() {
+    use std::io::{Read, Write};
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let started = std::time::Instant::now();
+    let mut slow = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    slow.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    // A byte a second, never a newline, until the worker closes the connection.
+    let dribble = std::thread::spawn(move || {
+        let mut answer = [0u8; 64];
+        for _ in 0..16 {
+            if slow.write_all(b" ").is_err() {
+                return Some(started.elapsed());
+            }
+            match slow.read(&mut answer) {
+                Ok(0) => return Some(started.elapsed()),
+                Ok(_) => return None,
+                Err(_) => {}
+            }
+        }
+        None
+    });
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    super::socket::ping(&socket).unwrap();
+    let closed = dribble.join().unwrap().expect("closed by the worker");
+    assert!(
+        closed < std::time::Duration::from_secs(13),
+        "closed after {closed:?}"
+    );
+}
+
+#[test]
+fn a_status_for_a_destination_under_no_library_root_is_a_definite_answer() {
+    let (area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let mut job = import_job(&roots, "Film (2002)/Film (2002).mkv", 0);
+    let elsewhere = area.0.join("elsewhere/Film (2002).mkv");
+    job.original = elsewhere.clone();
+    job.destination = elsewhere;
+    let answer = ask(
+        &socket,
+        serde_json::json!({"operation": "status", "placement": job}),
+    );
+    assert_eq!(answer["status"], "review", "{answer}");
+    assert_eq!(
+        super::socket::receipt(&socket, &job).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn a_status_not_read_for_a_reason_that_may_pass_answers_unread_in_the_worker_s_words() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    place(&roots, &job).unwrap();
+    super::filesystem::UNREADABLE.lock().unwrap().push(job.id);
+    let answer = ask(
+        &socket,
+        serde_json::json!({"operation": "status", "placement": job}),
+    );
+    // Neither settled nor refused: the worker's words go with it.
+    assert_eq!(answer["status"], "unread", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Input/output error")),
+        "{answer}"
+    );
+    let unread = super::socket::receipt(&socket, &job).unwrap_err();
+    assert!(
+        !matches!(
+            unread.kind(),
+            io::ErrorKind::NotConnected | io::ErrorKind::InvalidData
+        ),
+        "{unread}"
+    );
+    assert!(
+        unread.to_string().contains("Input/output error"),
+        "{unread}"
+    );
+}
+
+#[test]
+fn a_failed_removal_of_the_second_name_after_the_record_still_answers_the_receipt() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    super::filesystem::fail_next_drop();
+    let receipt = place(&roots, &job).unwrap();
+    let ready = job_dir(&roots, &job).join("ready");
+    assert!(ready.exists());
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap().as_ref(),
+        Some(&receipt)
+    );
+    // The worker's next start removes the second name.
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!ready.exists());
+    assert_eq!(fs::metadata(&job.destination).unwrap().nlink(), 1);
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
+fn a_place_sent_again_after_its_record_removes_a_second_name_left_behind() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let receipt = place(&roots, &job).unwrap();
+    let ready = job_dir(&roots, &job).join("ready");
+    fs::hard_link(&job.destination, &ready).unwrap();
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+    assert!(!ready.exists());
+    assert_eq!(fs::metadata(&job.destination).unwrap().nlink(), 1);
+}
+
+#[test]
+fn a_slot_filled_between_its_check_and_the_link_is_never_replaced() {
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    super::filesystem::look_before_link(Box::new(|_, request| {
+        fs::write(&request.destination, b"a file of the owner's").unwrap();
+    }));
+    let refused = place(&roots, &job).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+    assert_eq!(
+        fs::read(&job.destination).unwrap(),
+        b"a file of the owner's"
+    );
+    // The copy it could not link has no other name: the journal keeps none of it.
+    let ready = job_dir(&roots, &job).join("ready");
+    assert!(!ready.exists(), "{}", ready.display());
+}
+
+#[test]
+fn an_import_check_refuses_a_folder_on_another_device_than_its_library() {
+    let (_area, roots, _) = fixture();
+    let staged = roots.staging[0].join("processed.mkv");
+    fs::create_dir(roots.libraries[0].join("Mounted (2002)")).unwrap();
+    let slot = roots.libraries[0].join("Mounted (2002)/Mounted (2002).mkv");
+    // The title's folder a mount of its own: the journal's copy on the root could not be linked
+    // there.
+    super::filesystem::other_device_next();
+    let refused = super::filesystem::check_import(&roots, &staged, &slot, 24, 0).unwrap_err();
+    assert_eq!(
+        (refused.kind(), refused.to_string().as_str()),
+        (io::ErrorKind::InvalidInput, "Library folder unavailable")
+    );
+    // On the root's own device, the same slot passes.
+    super::filesystem::check_import(&roots, &staged, &slot, 24, 0).unwrap();
+}
+
+#[test]
+fn an_accept_that_fails_ends_no_later_connection() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    super::socket::ping(&socket).unwrap();
+    // The next accept fails, as at the open-file limit: that connection is closed unread.
+    super::socket::fail_next_accept(&socket);
+    assert!(super::socket::ping(&socket).is_err());
+    // The worker serves on.
+    super::socket::ping(&socket).unwrap();
+    let staged = roots.staging[0].join("processed.mkv");
+    let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
+    super::socket::check_import(&socket, staged, slot, 24, 1).unwrap();
+}
+
+#[test]
+fn a_place_whose_download_is_gone_names_the_download_in_its_refusal() {
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    fs::remove_file(&job.staged).unwrap();
+    let refused = place(&roots, &job).unwrap_err().to_string();
+    assert!(refused.starts_with("Source unreadable"), "{refused}");
+    assert!(!job.destination.exists());
 }

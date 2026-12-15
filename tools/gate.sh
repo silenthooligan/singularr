@@ -10,14 +10,15 @@
 # Every step runs, also after one failed, and every test binary runs (`--no-fail-fast`), so a run
 # names all of its failures. The gate ends with a summary (tools/gate_summary.awk): each step that
 # failed, every failing test with the place and first line of its panic, compile errors and lints
-# with their places, the files whose formatting differs, the new OpenAPI pin with the command that
-# sets it, and last `GATE_OK in <s> s` or `GATE_FAILED in <s> s: ...`. The exit status is 0 only
-# when every step passed.
+# with their places, the files whose formatting differs, what changed in the OpenAPI document with
+# the commands that write the new one, and last `GATE_OK in <s> s` or `GATE_FAILED in <s> s: ...`.
+# The exit status is 0 only when every step passed.
 #
 # The quick check (SINGULARR_GATE_MODE=quick) builds what the gate builds and runs one test: fmt,
-# both clippy steps, every test binary (`cargo test --no-run`), the core for wasm32 and the guide
-# sample's program, with the gate's flags; then the OpenAPI document's pin (a unit test, no
-# database), so a changed document shows its new pin without a gate. No PostgreSQL. It ends with
+# the clippy steps, every test binary (`cargo test --no-run`), the core and the API types for
+# wasm32, the interface's browser side and the guide sample's program, with the gate's flags;
+# then the OpenAPI document's pin (a unit test, no database), so a changed document names its
+# changes without a gate. No PostgreSQL. It ends with
 # `QUICK_OK` or `QUICK_FAILED`, never with GATE_OK: it is no gate.
 #
 # Extra features (SINGULARR_GATE_FEATURES): clippy over every target with them on, then the
@@ -147,6 +148,16 @@ elif [ -x "$PG_BIN/initdb" ]; then
   # logs every DDL statement. The check after the tests reads that log for it.
   SINGULARR_TEST_PORTAL_PASSWORD="portal-$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   export SINGULARR_TEST_PORTAL_PASSWORD
+  # Backups (singularr::backup): the tests run this server's pg_dump and pg_restore, and the
+  # logins that back up and restore over TCP sign in with a password that is new for each run.
+  # The check after the tests reads the server's log for it too.
+  export SINGULARR_PG_BIN="${SINGULARR_PG_BIN:-$PG_BIN}"
+  SINGULARR_TEST_BACKUP_PASSWORD="backup-$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  export SINGULARR_TEST_BACKUP_PASSWORD
+  # A decoy for the tools' environment (backup::tools): a service file entry no one has. Were
+  # this process's variables to reach pg_dump and pg_restore, libpq would look it up and every
+  # backup test would fail. Nothing else of the gate reads it (sqlx does not).
+  export PGSERVICE=singularr-decoy
 else
   echo "== no PostgreSQL in $PG_BIN and no SINGULARR_TEST_DATABASE_URL: the database-backed tests cannot run" >&2
   exit 1
@@ -160,8 +171,8 @@ step build "clippy (ssr, workspace, all targets)" \
 tests "ssr, workspace" --workspace --no-default-features --features ssr
 # The quick check runs one test: the OpenAPI document's pin, from the test binary the step above
 # built (the same packages and flags, so nothing compiles again). A changed document fails it, and
-# the summary prints the new pin with the command that sets it. The step also fails when no test of
-# that name ran, so a renamed or moved test cannot leave it passing on nothing.
+# the summary names what changed with the commands that write the new document. The step also
+# fails when no test of that name ran, so a renamed or moved test cannot leave it passing on nothing.
 PIN_TEST=api::routes::tests::the_openapi_document_is_the_pinned_one
 openapi_pin() {
   cargo test --locked --workspace --lib --no-default-features --features ssr -- --exact "$PIN_TEST" 2>&1 \
@@ -246,6 +257,17 @@ step other "singularr-platform depends on no app" no_app_in_platform
 # The core is pure logic: no IO, no clock and no thread. It builds for the browser's target.
 step build "singularr-core builds for wasm32-unknown-unknown" \
   cargo build --locked -p singularr-core --target wasm32-unknown-unknown
+# The request and response types the server and the browser share build for the browser too.
+step build "singularr-api builds for wasm32-unknown-unknown" \
+  cargo build --locked -p singularr-api --target wasm32-unknown-unknown
+# The interface's browser side, as cargo leptos builds it: singularr-ui with `hydrate` alone, for
+# wasm32. The WebAssembly itself and its size budget (tools/leptos_budget.sh) are the image's
+# build (the Dockerfile's builder stage), not this script's: the public tree's check stage runs
+# this script too and has no cargo leptos. So a change under crates/singularr-ui, to the Leptos
+# pins or to the wasm-release profile is checked with the image build as well.
+step build "clippy (singularr-ui, hydrate, wasm32-unknown-unknown)" \
+  cargo clippy --locked -p singularr-ui --target wasm32-unknown-unknown \
+  --no-default-features --features hydrate -- -D warnings
 # The sample of the Guides tab is what the routes' functions give over the pinned copy of the
 # guide: the reduced copy the server's tests read and the demo's record. web/data is no part of
 # the check stage's tree. The demo's record is held there by its digest
@@ -288,7 +310,14 @@ password_unlogged() {
     echo "the server's log holds no ALTER ROLE with a verifier: the check above saw nothing" >&2
     return 1
   fi
+  # The password of the logins that back up and restore reaches pg_dump and pg_restore in
+  # PGPASSWORD alone (singularr::backup): no statement holds it.
+  if grep -qF -- "$SINGULARR_TEST_BACKUP_PASSWORD" "$PG_DIR/server.log"; then
+    echo "the server's log holds the password of the logins that back up and restore" >&2
+    return 1
+  fi
   echo "== the portal role's password: in no logged statement"
+  echo "== the backup logins' password: in no logged statement"
 }
 if [ "$PG_STARTED" = 1 ]; then
   if [ "$TESTS_FAILED" = 0 ]; then

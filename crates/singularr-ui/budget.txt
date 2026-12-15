@@ -1,0 +1,12 @@
+# The Leptos interface's size budget, per route: what the route loads of the build, in bytes after
+# gzip -9 (tools/leptos_budget.sh checks it in the image's build). Set from the first build, a
+# little above it. A change that grows a file past its budget raises the budget in the same
+# commit, with the reason.
+#
+# The first build (14 December 2026, cargo leptos 0.3.11, wasm-release): wasm 286884 bytes, 114927
+# after gzip -9; js 20271 and 6017; css 2656 and 1279.
+#
+# route  file  bytes
+/shell   wasm  131072
+/shell   js    7168
+/shell   css   1536

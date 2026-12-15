@@ -11,7 +11,9 @@
 //! - **Stage.** The run folder `<queue root>/<flow key>/<run id>/`: `run.json` (schema 2) first,
 //!   then the link to the library file under its own name, so Tdarr never finds the file without
 //!   its run.json. Then the act `enqueue` hands the queue path to the flow's library for the
-//!   run's root. While `enqueue` is read-only the run stops at staged, with the reason.
+//!   run's root. While `enqueue` is read-only the run stops at staged, with the reason. A run a
+//!   person started carries its source's content from the start; a run a rule queued has it read
+//!   here, and kept with the run.
 //! - **Follow.** Tdarr's record of the queue path, the worker on it (by its footprint), and the
 //!   evidence files in the run folder as they appear (`steps/<index>-<kind>.json`, then
 //!   `result.json`) move the run and its steps. Tdarr done or not required with `result.json`
@@ -52,6 +54,8 @@ use std::sync::Arc;
 /// The queue classes, in the order their runs reach Tdarr.
 pub const CLASSES: [&str; 3] = ["hand", "rule", "batch"];
 pub const HAND: &str = "hand";
+/// The class of a run a processing rule started.
+pub const RULE: &str = "rule";
 
 /// The runs pass: its handler in the runtime and its schedule.
 pub const KIND: &str = "processing.runs";
@@ -383,35 +387,97 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
             by: open.integration.clone(),
         });
     }
-    let content = if a.plan.output.to == singularr_core::flow::To::CheckOnly {
-        None
-    } else {
-        let Some(sample) = a.planned_print.map(str::to_owned) else {
-            return Ok(Started::SourceChanged);
-        };
-        let path = PathBuf::from(a.source_path);
-        let size = a.source_size;
-        let checked = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-            use singularr_platform::placement::{Content, same_version};
-            use std::io::Seek;
-            let mut opened = std::fs::File::open(&path)?;
-            let initial = opened.metadata()?;
-            let size = u64::try_from(size).map_err(std::io::Error::other)?;
-            if fingerprint_file(&opened, size)? != sample {
-                return Ok(None);
-            }
-            opened.rewind()?;
-            let content = Content::read(&opened)?;
-            Ok((same_version(&initial, &opened.metadata()?)?
-                && same_version(&initial, &std::fs::metadata(path)?)?)
-            .then_some(content))
-        })
-        .await;
-        let Ok(Ok(Some(content))) = checked else {
-            return Ok(Started::SourceChanged);
-        };
-        Some(content)
+    let Ok(content) = source_content(a).await else {
+        return Ok(Started::SourceChanged);
     };
+    let mut tx = journal.begin(pool).await?;
+    let started = queue_in(&mut tx, pool, a, content).await?;
+    if matches!(started, Started::Queued(_)) {
+        tx.commit().await?;
+    }
+    Ok(started)
+}
+
+/// A run's source is not the file planned, changed while it was read, or cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceChanged;
+
+/// The source as a run is stored with it, read before the run's transaction: its content, or
+/// `None` for a flow that only checks.
+pub async fn source_content(
+    a: &Ask<'_>,
+) -> Result<Option<singularr_platform::placement::Content>, SourceChanged> {
+    if a.plan.output.to == singularr_core::flow::To::CheckOnly {
+        return Ok(None);
+    }
+    let Some(sample) = a.planned_print else {
+        return Err(SourceChanged);
+    };
+    content_of(a.source_path, a.source_size, sample)
+        .await
+        .map(Some)
+}
+
+/// The whole content of a source whose sampled print is still `sample`: read once, and refused
+/// when the file changed while it was read.
+async fn content_of(
+    path: &str,
+    size: i64,
+    sample: &str,
+) -> Result<singularr_platform::placement::Content, SourceChanged> {
+    let path = PathBuf::from(path);
+    let sample = sample.to_owned();
+    let checked = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use singularr_platform::placement::{Content, same_version};
+        use std::io::Seek;
+        let mut opened = std::fs::File::open(&path)?;
+        let initial = opened.metadata()?;
+        let size = u64::try_from(size).map_err(std::io::Error::other)?;
+        if fingerprint_file(&opened, size)? != sample {
+            return Ok(None);
+        }
+        opened.rewind()?;
+        let content = Content::read(&opened)?;
+        Ok((same_version(&initial, &opened.metadata()?)?
+            && same_version(&initial, &std::fs::metadata(path)?)?)
+        .then_some(content))
+    })
+    .await;
+    match checked {
+        Ok(Ok(Some(content))) => Ok(content),
+        _ => Err(SourceChanged),
+    }
+}
+
+/// The acts a run's hand-back makes of the title's manager, as Process asks them of its caller
+/// before it creates work: the manager's `import-file`, and for Radarr with steps after the
+/// import its `edit`. None for a flow that only checks. `Err` names what the plan lacks.
+pub fn handback_acts<'a>(
+    plan: &Plan,
+    manager: Option<&'a Value>,
+) -> Result<Vec<(&'a str, &'static str)>, &'static str> {
+    if plan.output.to == singularr_core::flow::To::CheckOnly {
+        return Ok(Vec::new());
+    }
+    let manager = manager.ok_or("The plan has no manager.")?;
+    let id = manager["integration"]
+        .as_str()
+        .ok_or("The plan has no manager integration.")?;
+    let mut acts = vec![(id, crate::engines::arr::IMPORT_FILE)];
+    if manager["type"] == "radarr" && !plan.output.after.is_empty() {
+        acts.push((id, crate::engines::arr::EDIT));
+    }
+    Ok(acts)
+}
+
+/// Store a run queued with its event in the caller's transaction, its source read before
+/// ([`source_content`]). The caller commits a run [`Started::Queued`] and nothing else.
+pub async fn queue_in(
+    tx: &mut JournalTx,
+    pool: &PgPool,
+    a: &Ask<'_>,
+    content: Option<singularr_platform::placement::Content>,
+) -> Result<Started, sqlx::Error> {
     let run = new_run_id(Utc::now());
     let id = super::model::run_id(a.service, &run);
     let folder = run_folder(a.root, a.flow_key, &run);
@@ -422,7 +488,6 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
     let mut plan = serde_json::to_value(a.plan).unwrap_or(Value::Null);
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
                          "source_fingerprint": a.planned_print, "source_content": content, "steps_hash": a.steps_hash});
-    let mut tx = journal.begin(pool).await?;
     if a.plan.output.to == singularr_core::flow::To::CheckOnly {
         store::lock_flow(tx.conn(), a.flow_key).await?;
         if !store::stock_graph_current(tx.conn(), a.flow_key, a.service, a.steps_hash).await? {
@@ -482,7 +547,6 @@ pub async fn start(pool: &PgPool, journal: &Journal, a: &Ask<'_>) -> Result<Star
         json!({"steps_hash": a.steps_hash}),
     ))
     .await?;
-    tx.commit().await?;
     Ok(Started::Queued(Box::new(row)))
 }
 
@@ -560,25 +624,18 @@ impl RunsDeps {
         crate::lifecycle::jobs::outbox(&self.pool, &self.journal, &self.engines, self.sync)
     }
 
-    /// The controller file, when the flows folder holds one.
+    /// The processing setup in force: the controller file's, with the settings' queue roots and
+    /// library template where it names none (`flows::setup`).
     pub(crate) async fn controller(&self) -> Option<singularr_core::flow::compile::Controller> {
-        match &self.flows {
-            Some(path) => super::flows::folder(path, false).await.controller.clone(),
-            None => None,
-        }
+        super::flows::setup(self.flows.as_deref(), &self.settings, false)
+            .await
+            .controller
+            .clone()
     }
 
-    /// The queue roots the controller file names.
+    /// The queue roots in force: the controller file's, or the settings'.
     pub(crate) async fn roots(&self) -> Vec<Root> {
-        match &self.flows {
-            Some(path) => super::flows::folder(path, false)
-                .await
-                .controller
-                .as_ref()
-                .map(|c| c.roots.clone())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        }
+        self.controller().await.map(|c| c.roots).unwrap_or_default()
     }
 }
 
@@ -905,10 +962,26 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         PathBuf::from(&source),
         written.clone(),
     );
-    let expected = serde_json::from_value::<singularr_platform::placement::Content>(
+    // A run a rule queued was not read whole when it was queued: its source is read here, once
+    // its sampled print matched the plan's, and kept with the run as the source it was given.
+    let mut read_now = None;
+    let expected = match serde_json::from_value::<singularr_platform::placement::Content>(
         frame["source_content"].clone(),
-    )
-    .ok();
+    ) {
+        Ok(content) => Some(content),
+        Err(_)
+            if plan.output.to != singularr_core::flow::To::CheckOnly
+                && run.class.as_deref() == Some(RULE) =>
+        {
+            let Ok(content) = content_of(&source, size, &fp).await else {
+                fail_stage(deps, run, "Source changed or unreadable").await?;
+                return Ok(false);
+            };
+            read_now = Some(content.clone());
+            Some(content)
+        }
+        Err(_) => None,
+    };
     let wrote = tokio::task::spawn_blocking(move || {
         write_run_folder(&top, &dir, &link, &src, &doc, expected.as_ref())
     })
@@ -922,12 +995,13 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             return Err(format!("the run folder could not be written: {e}"));
         }
     };
-    // Read the approved staged copy in the background, before enqueueing it for conversion.
+    // Read the approved staged copy in the background, before enqueueing it for conversion: its
+    // picture's running time and its tracks, what the hand-back verifies the output against.
     let runtime = if plan.output.to == singularr_core::flow::To::CheckOnly {
         None
     } else {
-        let Ok(seconds) =
-            crate::core::media::primary_video_seconds(&file, Path::new(&queue_path)).await
+        let Ok((probe, seconds)) =
+            crate::core::media::measure_video(&file, Path::new(&queue_path)).await
         else {
             fail_stage(
                 deps,
@@ -937,11 +1011,19 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             .await?;
             return Ok(false);
         };
-        Some(seconds)
+        Some((seconds, super::handback::tracks_of(&probe)))
     };
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
-    if let Some(seconds) = runtime {
+    if let Some((seconds, tracks)) = runtime {
         store::set_source_video_seconds(tx.conn(), &run.id, seconds)
+            .await
+            .map_err(db)?;
+        store::set_source_tracks(tx.conn(), &run.id, &json!(tracks))
+            .await
+            .map_err(db)?;
+    }
+    if let Some(content) = &read_now {
+        store::set_source_content(tx.conn(), &run.id, content)
             .await
             .map_err(db)?;
     }

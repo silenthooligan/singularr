@@ -669,12 +669,13 @@ pub fn label(act: &Act) -> String {
 pub const ACQUIRE_ACTIONS: [&str; 4] = [SEARCH, GRAB, IMPORT, REMOVE];
 
 /// The area of an act of the outbox: a manager's search, grab, import or removal is acquire's,
-/// and so is a download client's grab. Every other act is processing's (a send, the worker's
-/// actions, a run's hand-back).
+/// and so are a download client's grab and a Plex server's `scan` (an import's). Every other act
+/// is processing's (a send, the worker's actions, a run's hand-back).
 pub fn area_of_act(kind: &str, action: &str) -> crate::core::model::Area {
     use crate::core::model::Area;
     if (kind == KIND && ACQUIRE_ACTIONS.contains(&action))
         || (kind == super::grabs::KIND && action == super::grabs::GRAB)
+        || (kind == crate::engines::plex::KIND && action == crate::engines::plex::SCAN)
     {
         Area::Acquire
     } else {

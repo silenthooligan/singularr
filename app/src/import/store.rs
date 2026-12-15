@@ -3,18 +3,20 @@
 
 use super::model::{FileRow, ImportQuery, ImportRow};
 use crate::core::model::Paging;
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 
 const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.library_id,
         i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season, i.episodes,
-        i.edition, i.profile, i.request_id, i.release, i.protocol, i.content_path, i.size_bytes,
-        i.save_path, i.state, i.wait_class, i.wait_reason, i.waiting_since, i.revision,
-        i.created_at, i.updated_at, i.closed_at, i.closed_why
+        i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol, i.content_path,
+        i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason, i.waiting_since,
+        i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why
     FROM native_imports i";
 
 const FILE: &str = "SELECT f.import_id, f.ordinal, f.relative, f.source, f.size_bytes, f.version,
         f.print, f.links, f.kind, f.probe, f.season, f.episodes, f.cut, f.cut_label, f.matched_by,
-        f.decision, f.destination, f.convention, f.state, f.reason
+        f.decision, f.destination, f.convention, f.state, f.reason, f.content, f.placement,
+        f.act_id, f.receipt, f.placed_at, f.plex_item, f.plex_part, f.plex_edition, f.in_server_at
     FROM native_import_files f";
 
 /// An import for every completed download a confirmed grab names that no import names yet, with
@@ -28,10 +30,12 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
     sqlx::query_as::<_, ImportRow>(
         "INSERT INTO native_imports AS i (grab_act_id, client, download_id, library_id,
              library_revision, kind, tmdb_id, title_id, title, year, season, episodes, edition,
-             profile, request_id, release, protocol, content_path, size_bytes, save_path)
+             profile, request_id, intent_id, release, protocol, content_path, size_bytes,
+             save_path)
          SELECT g.act_id, g.client, g.download_id, g.library_id, g.library_revision, g.kind,
              g.tmdb_id, g.title_id, g.title, g.year, g.season, g.episodes, g.edition, g.profile,
-             g.request_id, g.release, g.protocol, d.content_path, d.size_bytes, d.save_path
+             g.request_id, g.intent_id, g.release, g.protocol, d.content_path, d.size_bytes,
+             d.save_path
          FROM native_grabs g
          JOIN acts a ON a.id = g.act_id AND a.state = 'confirmed'
          JOIN downloads d ON d.client = g.client AND d.hash = g.download_id
@@ -49,7 +53,7 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
          ON CONFLICT (grab_act_id) DO NOTHING
          RETURNING i.id, i.grab_act_id, i.client, i.download_id, i.library_id,
              i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season,
-             i.episodes, i.edition, i.profile, i.request_id, i.release, i.protocol,
+             i.episodes, i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol,
              i.content_path, i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason,
              i.waiting_since, i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why",
     )
@@ -211,21 +215,25 @@ pub async fn write(conn: &mut PgConnection, id: i64, w: &Write<'_>) -> Result<()
     .map(|_| ())
 }
 
-/// Replace an import's files, in the caller's transaction.
+/// Replace an import's files, in the caller's transaction. A file placed or past it
+/// ([`super::model::KEPT`]) is the library's record of what it placed: its row, its receipt and
+/// what Plex showed of it stay as they are, whatever the files given.
 pub async fn put_files(
     conn: &mut PgConnection,
     id: i64,
     files: &[FileRow],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM native_import_files WHERE import_id = $1")
+    sqlx::query("DELETE FROM native_import_files WHERE import_id = $1 AND state <> ALL($2)")
         .bind(id)
+        .bind(super::model::KEPT.as_slice())
         .execute(&mut *conn)
         .await?;
     for chunk in files.chunks(500) {
         let mut qb = QueryBuilder::<Postgres>::new(
             "INSERT INTO native_import_files (import_id, ordinal, relative, source, size_bytes,
                  version, print, links, kind, probe, season, episodes, cut, cut_label, matched_by,
-                 decision, destination, convention, state, reason) ",
+                 decision, destination, convention, state, reason, content, placement, act_id,
+                 receipt, placed_at) ",
         );
         qb.push_values(chunk, |mut b, f| {
             b.push_bind(id)
@@ -247,11 +255,173 @@ pub async fn put_files(
                 .push_bind(&f.destination)
                 .push_bind(&f.convention)
                 .push_bind(&f.state)
-                .push_bind(&f.reason);
+                .push_bind(&f.reason)
+                .push_bind(&f.content)
+                .push_bind(&f.placement)
+                .push_bind(f.act_id)
+                .push_bind(&f.receipt)
+                .push_bind(f.placed_at);
         });
+        qb.push(" ON CONFLICT (import_id, ordinal) DO NOTHING");
         qb.build().execute(&mut *conn).await?;
     }
     Ok(())
+}
+
+/// The placed files Plex now lists under their title, episodes and cut: each moves to
+/// `in_server` with its item, part and edition, in the caller's transaction. A file no longer
+/// `placed` is left as it is.
+pub async fn in_server(
+    conn: &mut PgConnection,
+    id: i64,
+    files: &[FileRow],
+) -> Result<(), sqlx::Error> {
+    for f in files.iter().filter(|f| f.state == "in_server") {
+        sqlx::query(
+            "UPDATE native_import_files SET state = 'in_server', reason = NULL, plex_item = $3,
+                 plex_part = $4, plex_edition = $5, in_server_at = coalesce($6, now()),
+                 updated_at = now()
+             WHERE import_id = $1 AND ordinal = $2 AND state = 'placed'",
+        )
+        .bind(id)
+        .bind(f.ordinal)
+        .bind(&f.plex_item)
+        .bind(&f.plex_part)
+        .bind(&f.plex_edition)
+        .bind(f.in_server_at)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The scans asked for an import's folders: when the read-back's schedule began (the latest file
+/// placed, or a later Scan again by a person), the rounds asked since (a round asks one scan per
+/// folder: the most scans of one folder), the highest attempt a scan key of the import holds (the
+/// next key's attempt follows it), whether one is still open, and why the last was refused.
+pub async fn scans(pool: &PgPool, id: i64, actor: &str) -> Result<Scans, sqlx::Error> {
+    let key = format!("import:{id}:scan:%");
+    let (since, auto, last_attempt, open, refused): (
+        Option<DateTime<Utc>>,
+        i64,
+        i64,
+        bool,
+        Option<String>,
+    ) = sqlx::query_as(
+        "WITH s AS (SELECT greatest(
+                        (SELECT max(placed_at) FROM native_import_files WHERE import_id = $1),
+                        (SELECT max(created_at) FROM acts
+                          WHERE idempotency_key LIKE $2 AND actor <> $3)) AS at)
+         SELECT s.at,
+                (SELECT coalesce(max(n), 0) FROM
+                    (SELECT count(*) AS n FROM acts
+                      WHERE idempotency_key LIKE $2 AND created_at >= s.at
+                      GROUP BY request->>'folder') AS rounds),
+                (SELECT coalesce(max(substring(idempotency_key FROM ':scan:([0-9]+)$')::bigint), 0)
+                   FROM acts WHERE idempotency_key LIKE $2),
+                EXISTS (SELECT 1 FROM acts WHERE idempotency_key LIKE $2
+                        AND state NOT IN ('confirmed', 'failed', 'cancelled')),
+                (SELECT CASE WHEN state = 'failed' AND error_class = 'refused' THEN error END
+                   FROM acts WHERE idempotency_key LIKE $2 ORDER BY id DESC LIMIT 1)
+         FROM s",
+    )
+    .bind(id)
+    .bind(&key)
+    .bind(actor)
+    .fetch_one(pool)
+    .await?;
+    Ok(Scans {
+        since,
+        auto,
+        last_attempt,
+        open,
+        refused,
+    })
+}
+
+/// What [`scans`] reads.
+#[derive(Debug, Clone)]
+pub struct Scans {
+    pub since: Option<DateTime<Utc>>,
+    /// Rounds of scans asked since the schedule began, by the pass or a person: the most scans
+    /// asked of one folder.
+    pub auto: i64,
+    /// The highest attempt a scan key of the import holds (`import:<id>:scan:<attempt>`): the
+    /// next scans take the attempts after it. Not the count of the scans: a round written in part
+    /// (a folder another act holds is left out) leaves an attempt unused, and a count would then
+    /// ask a key a later scan of another folder holds.
+    pub last_attempt: i64,
+    /// A scan of the import not settled yet: no other is asked meanwhile.
+    pub open: bool,
+    /// The words of the last scan when Plex's adapter refused it: nothing was sent.
+    pub refused: Option<String>,
+}
+
+/// One fulfillment per request and scope, in the transaction that closes the import: written
+/// when no import wrote it before. Returns whether it was written now.
+pub async fn fulfill(
+    conn: &mut PgConnection,
+    reference: &str,
+    scope: &str,
+    import: i64,
+    ordinal: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO native_fulfillments (reference, scope, import_id, ordinal)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (reference, scope) DO NOTHING",
+    )
+    .bind(reference)
+    .bind(scope)
+    .bind(import)
+    .bind(ordinal)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// Whether the portal request an import serves still wants it: approved, and neither declined
+/// nor removed since.
+pub async fn wanted(conn: &mut PgConnection, intent: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM native_requests n JOIN request_intents i ON i.id = n.intent_id
+                        WHERE n.intent_id = $1 AND n.state <> 'declined')",
+    )
+    .bind(intent)
+    .fetch_one(conn)
+    .await
+}
+
+/// The placements made of an import's file, by their keys: how many, how many the worker
+/// refused since the last Retry, and the last failure's words.
+pub async fn place_tries(
+    pool: &PgPool,
+    import: i64,
+    ordinal: i32,
+) -> Result<(i64, i64, Option<String>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT count(a.id),
+                count(a.id) FILTER (WHERE a.state = 'failed' AND a.error_class = 'refused'
+                                      AND a.created_at > coalesce(i.retried_at, '-infinity')),
+                (array_agg(a.error ORDER BY a.id DESC) FILTER (WHERE a.state = 'failed'))[1]
+           FROM native_imports i
+           LEFT JOIN acts a ON a.idempotency_key LIKE $2
+          WHERE i.id = $1
+          GROUP BY i.id",
+    )
+    .bind(import)
+    .bind(format!("import:{import}:place:{ordinal}:%"))
+    .fetch_optional(pool)
+    .await
+    .map(|r| r.unwrap_or((0, 0, None)))
+}
+
+/// Another act holds a placement's slot (its open key): pending, in hand or unconfirmed.
+pub async fn slot_held(pool: &PgPool, open_key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM acts WHERE open_key = $1 AND state = ANY($2))")
+        .bind(open_key)
+        .bind(crate::core::outbox::HOLDING.to_vec())
+        .fetch_one(pool)
+        .await
 }
 
 /// A download as the client last listed it, for an import that reads it.

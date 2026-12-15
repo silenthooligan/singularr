@@ -175,6 +175,9 @@ pub struct ServerInventory {
     pub added: Vec<ServerTitleChange>,
     pub updated: Vec<ServerTitleChange>,
     pub removed: Vec<ServerTitleChange>,
+    /// The titles the pass holds that, before it, nothing but a Native library's choice held:
+    /// wanted titles that arrived.
+    pub arrived: Vec<ServerTitleChange>,
 }
 
 /// Reconcile the complete listing for one server, inside the inventory transaction.
@@ -195,6 +198,12 @@ pub async fn write_title_server(
     .bind(server)
     .fetch_all(&mut *conn)
     .await?;
+    let held_before: std::collections::HashSet<i64> = previous.iter().copied().collect();
+    // The titles the pass finds that this server did not hold: each may be a wanted title that
+    // arrived. A title this pass brought in through another item is new to the catalog, never
+    // arrived.
+    let mut fresh = Vec::new();
+    let mut introduced = std::collections::HashSet::new();
     let identities = super::server_identity::identities(rows);
     let mut inventory = ServerInventory::default();
     let mut observed = Vec::with_capacity(rows.len());
@@ -248,6 +257,11 @@ pub async fn write_title_server(
         if let Some((id, added, updated)) = record {
             observed.push(r.rating_key.as_str());
             inventory.matched += 1;
+            if added {
+                introduced.insert(id);
+            } else if !held_before.contains(&id) && !introduced.contains(&id) {
+                fresh.push(id);
+            }
             if added || updated {
                 let change = ServerTitleChange {
                     id,
@@ -268,11 +282,54 @@ pub async fn write_title_server(
         .bind(&observed)
         .execute(&mut *conn)
         .await?;
+    inventory.arrived = arrived_titles(conn, server, &fresh).await?;
+    if !inventory.arrived.is_empty() {
+        // An arrival is journaled as one; its refresh is part of it.
+        let arrived: std::collections::HashSet<i64> =
+            inventory.arrived.iter().map(|t| t.id).collect();
+        inventory.updated.retain(|t| !arrived.contains(&t.id));
+    }
     inventory.removed = remove_unheld_titles(conn, &previous).await?;
     Ok(inventory)
 }
 
-pub(super) async fn remove_unheld_titles(
+/// Of the titles a pass found that this server did not hold before it, those it holds now that
+/// nothing but a Native library's choice held: no other server's row that holds them, no
+/// manager's link, and a choice, on or off, in a library that is not archived. They arrived.
+async fn arrived_titles(
+    conn: &mut PgConnection,
+    server: &str,
+    fresh: &[i64],
+) -> Result<Vec<ServerTitleChange>, sqlx::Error> {
+    if fresh.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT t.id, t.kind, t.title, t.tmdb_id FROM titles t
+         WHERE t.id = ANY($1)
+           AND EXISTS (SELECT 1 FROM title_server ts
+                       WHERE ts.title_id = t.id AND ts.server = $2 AND ts.native_holding)
+           AND NOT EXISTS (SELECT 1 FROM title_server ts
+                           WHERE ts.title_id = t.id AND ts.server <> $2 AND ts.native_holding)
+           AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id)
+           AND EXISTS (SELECT 1 FROM native_monitoring m
+                       JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                       WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id)
+         ORDER BY t.id",
+    )
+    .bind(fresh)
+    .bind(server)
+    .fetch_all(conn)
+    .await
+}
+
+/// Remove the candidates nothing holds: no media server row that holds them, no manager's link,
+/// and no Native library's choice, on or off, in a library that is not archived
+/// (`native_monitoring`, 0073, by kind and TMDB id). A title a choice holds stays when the
+/// server drops it, and reads Missing or Unmonitored; a title only choices held leaves when
+/// Remove from library takes the last of them or their library is archived
+/// (`api/monitoring.rs`, `api/defined_libraries.rs`).
+pub async fn remove_unheld_titles(
     conn: &mut PgConnection,
     candidates: &[i64],
 ) -> Result<Vec<ServerTitleChange>, sqlx::Error> {
@@ -282,7 +339,11 @@ pub(super) async fn remove_unheld_titles(
     sqlx::query_as(
         "DELETE FROM titles t WHERE t.id = ANY($1)
          AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id=t.id AND ts.native_holding)
-         AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id) RETURNING id,kind,title,tmdb_id",
+         AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id)
+         AND NOT EXISTS (SELECT 1 FROM native_monitoring m
+                         JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                         WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id)
+         RETURNING id,kind,title,tmdb_id",
     )
     .bind(candidates)
     .fetch_all(conn)

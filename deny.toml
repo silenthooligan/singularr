@@ -24,6 +24,10 @@ ignore = [
 allow = [
     "Apache-2.0",
     "BSD-3-Clause",
+    # D-2026-12-14-51: the Boost license, xxhash-rust's (through Leptos's server_fn).
+    "BSL-1.0",
+    # D-2026-12-14-51: the Creative Commons Zero dedication, base16's (through wasm_split_macros).
+    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",

@@ -283,7 +283,8 @@ impl Modify for KeyScheme {
         (name = "policy", description = "The rules in force, and simulation of a proposed policy"),
         (name = "metadata", description = "Rich title, season, person and collection records, browse lists and search, from TMDB through the cache; the metadata providers compared"),
         (name = "journal", description = "Every change, as history and as a live stream"),
-        (name = "keys", description = "API keys and their grants: the owner's alone")
+        (name = "keys", description = "API keys and their grants: the owner's alone"),
+        (name = "sign-in", description = "The owner's built-in sign-in: the first owner, sessions, the password and the second factor")
     )
 )]
 struct ApiDoc;
@@ -293,6 +294,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(singularr_platform::api::openapi())
         .merge_from(super::sections::openapi())
         .merge_from(super::episode_requests::openapi())
+        .merge_from(super::native_requests::openapi())
         .merge_from(super::portal_viewers::openapi())
         .merge_from(super::storage::openapi())
         .merge_from(super::metadata::openapi())
@@ -310,13 +312,15 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::worker::openapi())
         .merge_from(super::processing_rules::openapi())
         .merge_from(super::processing_flows::openapi())
+        .merge_from(super::processing_protections::openapi())
         .merge_from(super::processing_runs::openapi())
         .merge_from(super::profiles::openapi())
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
         .merge_from(super::acts::openapi())
         .merge_from(super::guides::openapi())
-        .merge_from(super::imports::openapi());
+        .merge_from(super::imports::openapi())
+        .merge_from(super::monitoring::openapi());
     // Each operation says which grant it needs.
     super::gates::annotate(&mut doc);
     doc
@@ -363,6 +367,7 @@ pub fn router_with_plex_authority(
         .merge(singularr_platform::api::router())
         .merge(super::sections::router())
         .merge(super::episode_requests::router())
+        .merge(super::native_requests::router())
         .merge(super::portal_viewers::router())
         .merge(super::storage::router())
         .merge(super::metadata::router())
@@ -380,6 +385,7 @@ pub fn router_with_plex_authority(
         .merge(super::worker::router())
         .merge(super::processing_rules::router())
         .merge(super::processing_flows::router())
+        .merge(super::processing_protections::router())
         .merge(super::processing_runs::router())
         .merge(super::profiles::router())
         .merge(super::naming::router())
@@ -387,6 +393,7 @@ pub fn router_with_plex_authority(
         .merge(super::acts::router())
         .merge(super::guides::router())
         .merge(super::imports::router())
+        .merge(super::monitoring::router())
         .fallback(|| async { AppError::not_found("Unknown route.") });
     let protected = match plex {
         Some((id, authority)) => protected.layer(axum::middleware::from_fn_with_state(
@@ -452,6 +459,7 @@ async fn admit_plex_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The methods a route can declare, as axum's method routers and OpenAPI both name them.
@@ -708,7 +716,7 @@ mod tests {
     /// of a granted key's reach by mistake, and none is open to every key by mistake.
     #[test]
     fn every_route_that_is_not_a_plain_read_declares_its_grant() {
-        use super::super::gates::{GATES, OWNER_ONLY, PLAIN};
+        use super::super::gates::{GATES, OWNER_ONLY, PLAIN, SIGN_IN};
         let mut files = Vec::new();
         let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api")];
         while let Some(folder) = folders.pop() {
@@ -740,6 +748,7 @@ mod tests {
                 PLAIN
                     .iter()
                     .chain(OWNER_ONLY)
+                    .chain(SIGN_IN)
                     .map(|(m, p)| (shape(&format!("/api/v1{p}")), *m)),
             )
             .collect();
@@ -881,23 +890,161 @@ mod tests {
         );
     }
 
-    /// The OpenAPI document as `/api/v1/openapi.json` serves it, byte for byte: its SHA-256 and
-    /// its length are pinned in `tests/fixtures/openapi.sha256`. A move of types between crates
-    /// leaves it as it was. A change to the API changes the pin. The failure names the new one.
+    /// The committed OpenAPI document, from the workspace's root.
+    const OPENAPI_FILE: &str = "app/tests/fixtures/openapi.json";
+
+    /// Writes the document to `OPENAPI_FILE`: what the pin test's failure says to run.
+    const OPENAPI_WRITE: &str = "SINGULARR_OPENAPI_OUT=app/tests/fixtures/openapi.json cargo test \
+        --locked -p singularr --lib --no-default-features --features ssr -- --exact \
+        api::routes::tests::the_openapi_document_is_the_pinned_one";
+
+    /// The members of two JSON objects (none of anything else) that differ, by name, each
+    /// `added`, `removed` or `changed`, with the value of each side.
+    fn differing<'a>(
+        was: Option<&'a Value>,
+        now: Option<&'a Value>,
+    ) -> Vec<(&'a str, &'static str, Option<&'a Value>, Option<&'a Value>)> {
+        let members = |v: Option<&'a Value>| -> BTreeMap<&'a str, &'a Value> {
+            v.and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+                .unwrap_or_default()
+        };
+        let (was, now) = (members(was), members(now));
+        let names: BTreeSet<&'a str> = was.keys().chain(now.keys()).copied().collect();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let (a, b) = (was.get(name).copied(), now.get(name).copied());
+                let how = match (a, b) {
+                    (None, Some(_)) => "added",
+                    (Some(_), None) => "removed",
+                    (Some(a), Some(b)) if a != b => "changed",
+                    _ => return None,
+                };
+                Some((name, how, a, b))
+            })
+            .collect()
+    }
+
+    /// What differs between two OpenAPI documents, by name: each path with its methods, then
+    /// each component as `<section>/<name>`, then each other top-level member (`info`, `tags`).
+    fn openapi_changes(was: &Value, now: &Value) -> Vec<String> {
+        let (mut paths, mut components, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for (top, how, a, b) in differing(Some(was), Some(now)) {
+            match top {
+                "paths" => {
+                    for (path, how, a, b) in differing(a, b) {
+                        let methods: Vec<String> = differing(a, b)
+                            .into_iter()
+                            .map(|(m, inner, ..)| match how {
+                                "changed" => format!("{m} {inner}"),
+                                _ => m.to_string(),
+                            })
+                            .collect();
+                        paths.push(format!("{how} {path} ({})", methods.join(", ")));
+                    }
+                }
+                "components" => {
+                    for (section, _, a, b) in differing(a, b) {
+                        for (name, how, ..) in differing(a, b) {
+                            components.push(format!("{how} {section}/{name}"));
+                        }
+                    }
+                }
+                _ => rest.push(format!("{how} {top}")),
+            }
+        }
+        paths.extend(components);
+        paths.extend(rest);
+        if paths.is_empty() && was != now {
+            paths.push("changed the document".to_string());
+        }
+        paths
+    }
+
+    /// The OpenAPI document as `/api/v1/openapi.json` serves it, pretty-printed (one member or
+    /// item per line, maps in the serializer's sorted order) with a final newline, is
+    /// `tests/fixtures/openapi.json` byte for byte. A route added changes the file at its path
+    /// and its schemas, so two branches that change different routes merge. A move of types
+    /// between crates leaves it as it was. The failure names each path and component that
+    /// differs and how to write the new file; with SINGULARR_OPENAPI_OUT set to a file (a
+    /// relative name from the workspace's root), the test writes the new document there.
     #[test]
     fn the_openapi_document_is_the_pinned_one() {
-        use sha2::{Digest, Sha256};
-        let text = openapi().to_json().unwrap();
-        let found = format!(
-            "{}  {}",
-            hex::encode(Sha256::digest(text.as_bytes())),
-            text.len()
+        let mut found = openapi().to_pretty_json().unwrap();
+        found.push('\n');
+        let committed = include_str!("../../tests/fixtures/openapi.json").replace("\r\n", "\n");
+        if found == committed {
+            return;
+        }
+        let mut written = String::new();
+        if let Some(out) = std::env::var_os("SINGULARR_OPENAPI_OUT") {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap();
+            let out = root.join(out);
+            std::fs::write(&out, &found).unwrap();
+            written = format!("\nThe new document is written to {}.", out.display());
+        }
+        let now: Value = serde_json::from_str(&found).unwrap();
+        let changes = match serde_json::from_str::<Value>(&committed) {
+            Ok(was) if was == now => {
+                "the same JSON, written differently (spaces or the order of members)".to_string()
+            }
+            Ok(was) => {
+                let all = openapi_changes(&was, &now);
+                let mut named: Vec<String> = all.iter().take(40).cloned().collect();
+                if all.len() > 40 {
+                    named.push(format!("and {} more", all.len() - 40));
+                }
+                named.join("; ")
+            }
+            Err(e) => format!("the committed file is not JSON (conflict markers?): {e}"),
+        };
+        panic!(
+            "the OpenAPI document is not the committed one ({OPENAPI_FILE}): {changes}\n\
+             If the change is meant, write the new document from the clone's root and commit \
+             it: `bash tools/warm.sh pin` on the warm workspace writes it into the working copy; \
+             with cargo, `{OPENAPI_WRITE}`.{written}"
         );
-        let pinned = include_str!("../../tests/fixtures/openapi.sha256").trim();
+    }
+
+    /// The pin test's failure names what changed: each path with its methods, each component
+    /// with its section, each other top-level member.
+    #[test]
+    fn the_openapi_changes_are_named_by_path_and_component() {
+        let was = serde_json::json!({
+            "info": {"version": "1"},
+            "paths": {"/a": {"get": {}}, "/b": {"get": {}, "post": {}}, "/c": {"get": {}}},
+            "components": {"schemas": {"A": {}, "B": {"type": "object"}}},
+            "tags": [{"name": "a"}]
+        });
+        let now = serde_json::json!({
+            "info": {"version": "2"},
+            "paths": {
+                "/a": {"get": {}},
+                "/b": {"get": {"deprecated": true}, "delete": {}},
+                "/d": {"get": {}, "put": {}}
+            },
+            "components": {
+                "schemas": {"A": {}, "B": {"type": "string"}, "C": {}},
+                "responses": {"R": {}}
+            },
+            "tags": [{"name": "a"}]
+        });
         assert_eq!(
-            found, pinned,
-            "the OpenAPI document is not the pinned one. Its pin now: {found}"
+            openapi_changes(&was, &now),
+            [
+                "changed /b (delete added, get changed, post removed)",
+                "removed /c (get)",
+                "added /d (get, put)",
+                "added responses/R",
+                "changed schemas/B",
+                "added schemas/C",
+                "changed info",
+            ]
         );
+        assert!(openapi_changes(&was, &was).is_empty());
     }
 
     /// The patch of an integration takes a map of action ids to access words, and the document

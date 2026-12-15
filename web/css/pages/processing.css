@@ -18,7 +18,7 @@
 .pr-busy { display: grid; gap: 6px; }
 .pr-busy-row { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center; font-size: 12.5px; }
 .pr-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.pr-chip { display: inline-flex; align-items: center; gap: 6px; background: var(--raised); border: 1px solid var(--line); border-radius: 999px; padding: 3px 6px 3px 10px; font-size: 12.5px; }
+.pr-chip { display: inline-flex; align-items: center; gap: 6px; background: var(--raised); border: 1px solid var(--line); border-radius: var(--r); padding: 3px 6px 3px 10px; font-size: 12.5px; }
 .pr-chip button { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 2px; }
 .pr-field { background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r); padding: 10px; display: grid; gap: 8px; }
 .pr-options { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -79,6 +79,12 @@
 .fl-item.is-bad .fl-label { color: var(--bad); }
 .fl-num { color: var(--text-3); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; text-align: end; }
 .fl-label { font-weight: 550; white-space: nowrap; }
+.fl-runs { display: block; color: var(--text-3); font-size: var(--fs-xs); font-weight: 400; }
+.fl-runs[data-tone="warn"] { color: var(--warn); }
+.fl-settings .mq-panel-head .fl-where { font-size: var(--fs-sm); }
+.fl-colhead { display: block; max-inline-size: 16em; overflow: hidden; text-overflow: ellipsis; color: inherit; font: inherit; text-align: start; white-space: nowrap; }
+button.fl-colhead:hover { color: var(--text); text-decoration: underline; }
+.fl-colhead.is-bad { color: var(--bad); }
 .fl-line { color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: end; }
 .fl-tools { display: flex; gap: 2px; padding-inline-end: 6px; }
 .fl-add { padding: 4px 8px; }

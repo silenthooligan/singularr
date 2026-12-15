@@ -109,6 +109,11 @@ pub async fn append_events(
     })
 }
 
+/// The kinds of subject whose events only the owner reads: the keys' (`key_created`,
+/// `key_revoked`) and the owner's sign-in (the account and its codes, the sessions). A key reads
+/// none of them, in the list of events, the journal or the stream (`api::hidden_for`).
+pub const OWNER_ONLY_SUBJECTS: &[&str] = &["key", "owner_account", "owner_session"];
+
 /// Project before filtering, counting or ordering, so a search cannot recover an audit
 /// identity that the response would hide.
 fn events_from(qb: &mut QueryBuilder<Postgres>, caller: Option<&super::auth::Caller>) {
@@ -120,8 +125,16 @@ fn events_from(qb: &mut QueryBuilder<Postgres>, caller: Option<&super::auth::Cal
     if !caller.allows(super::model::Need::read(Area::Settings)) {
         qb.push("WHEN actor LIKE 'user:%' THEN 'user:Owner' ");
     }
-    qb.push("WHEN actor LIKE 'key:%' AND actor NOT LIKE ").push_bind(format!("key:{id}:%"))
-      .push(" THEN 'key:API key' ELSE actor END AS actor FROM events WHERE subject_type <> 'key') visible");
+    qb.push("WHEN actor LIKE 'key:%' AND actor NOT LIKE ")
+        .push_bind(format!("key:{id}:%"))
+        .push(" THEN 'key:API key' ELSE actor END AS actor FROM events WHERE subject_type <> ALL(")
+        .push_bind(
+            OWNER_ONLY_SUBJECTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<String>>(),
+        )
+        .push(")) visible");
 }
 
 fn event_filters(qb: &mut QueryBuilder<Postgres>, q: &EventQuery) {
@@ -179,8 +192,8 @@ pub async fn list_events(
     list_events_hiding(pool, q, paging, None).await
 }
 
-/// [`list_events`] without the events about these kinds of subject: `key` for a caller that is a
-/// key (the keys' events are the owner's to read).
+/// [`list_events`] as `caller` reads it: a key reads none of the events about
+/// [`OWNER_ONLY_SUBJECTS`].
 pub async fn list_events_hiding(
     pool: &PgPool,
     q: &EventQuery,
@@ -241,8 +254,8 @@ pub async fn find_events(
     find_events_hiding(pool, kinds, actors, words, before, limit, None).await
 }
 
-/// [`find_events`] without the events about these kinds of subject: `key` for a caller that is a
-/// key.
+/// [`find_events`] as `caller` reads it: a key reads none of the events about
+/// [`OWNER_ONLY_SUBJECTS`].
 pub async fn find_events_hiding(
     pool: &PgPool,
     kinds: &[String],

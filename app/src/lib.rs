@@ -3,12 +3,14 @@
 //!
 //! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,
 //! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `import`, `music`,
-//! `homemovies`, `search`, `notify`, `face`, `api`, `client`. A module imports only the modules before it in that
-//! list, `singularr-core`, `singularr-sdk` and `singularr-platform`. SQL lives only in a module's own `store.rs`. Every outbound HTTP
+//! `homemovies`, `search`, `notify`, `backup`, `face`, `api`, `client`. A module imports only the modules before it in that
+//! list, `singularr-core`, `singularr-sdk`, `singularr-platform` and `singularr-api`; `client` also imports `singularr-ui`, the
+//! Leptos interface it renders. SQL lives only in a module's own `store.rs`. Every outbound HTTP
 //! call goes through `core::outbound`. See DESIGN.md.
 //!
 //! The interface is not in this crate: it is the web client in `web/`, static files that read
-//! `/api/v1`, which `client` hands out.
+//! `/api/v1`, which `client` hands out; and, behind a flag that is off by default, the Leptos
+//! interface of `singularr-ui`, which `client` renders.
 #![forbid(unsafe_code)]
 #![recursion_limit = "512"]
 
@@ -66,6 +68,11 @@ pub mod search;
 /// Notifications: channels, the events they subscribe to, and the messages they are sent.
 #[cfg(feature = "ssr")]
 pub mod notify;
+
+/// Backups of the workspace's database, their restore into an empty database, and the check that
+/// proves one restores (`singularrd backup`, `restore`, `restore-check`).
+#[cfg(feature = "ssr")]
+pub mod backup;
 
 /// Singularr Requests, the public face (`SINGULARR_FACE=requests`).
 #[cfg(feature = "ssr")]

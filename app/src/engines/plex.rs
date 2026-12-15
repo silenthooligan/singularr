@@ -31,11 +31,19 @@ pub const KIND: &str = "plex";
 pub const WEB_APP: &str = "https://app.plex.tv/desktop";
 
 mod episode;
+mod readback;
+
+pub use readback::{
+    ACTIONS, Episodes, NOT_THIS_SECTION, NotScanned, OUTSIDE, PlacedFile, SCAN, Shown,
+    clean_folder, inside,
+};
 
 /// The calls the adapter sends, the only GETs Plex is sent: the paths above, each with any
-/// query.
+/// query; and its one act, `scan`: a section's refresh with `path` alone, or with no query at
+/// all (the whole section, for a destination that names no Plex folder), passed only while the
+/// integration's `scan` is `act`.
 pub fn calls() -> Calls {
-    [
+    let reads = [
         "/",
         "/library/sections",
         "/library/sections/{id}/all",
@@ -48,7 +56,20 @@ pub fn calls() -> Calls {
         "/photo/:/transcode",
     ]
     .into_iter()
-    .fold(Calls::default(), |calls, path| calls.get(path))
+    .fold(Calls::default(), |calls, path| calls.get(path));
+    reads
+        .act_query(
+            SCAN,
+            crate::core::outbound::Method::Get,
+            "/library/sections/{id}/refresh",
+            &[("path", crate::core::outbound::QueryValue::Text)],
+        )
+        .act_query(
+            SCAN,
+            crate::core::outbound::Method::Get,
+            "/library/sections/{id}/refresh",
+            &[],
+        )
 }
 
 /// The address of an item in Plex's web app: the server's machine identifier and the item's
@@ -673,11 +694,14 @@ pub fn server_play(v: &Value) -> Option<ServerPlay> {
     })
 }
 
-/// A page of the server's history, with the size of the whole history.
+/// A page of the server's history, with the number of entries it sent and the size of the
+/// whole history.
 pub fn history_page(v: &Value) -> ServerPlayPage {
     let c = v.get("MediaContainer").unwrap_or(&Value::Null);
+    let sent = metadata(v);
     ServerPlayPage {
-        plays: metadata(v).iter().filter_map(server_play).collect(),
+        plays: sent.iter().filter_map(server_play).collect(),
+        received: sent.len(),
         total: int(c, "totalSize").or_else(|| int(c, "size")).unwrap_or(0),
     }
 }
@@ -1506,6 +1530,146 @@ mod tests {
             web_url: None,
         };
         Plex::new(&config, Outbound::with_transport(allow, recorded)).unwrap()
+    }
+
+    /// The one write: a section of this server and a clean folder inside its locations, read live;
+    /// any other section, a folder outside, a `..` or an encoded part sends no refresh. The
+    /// allowlist still refuses every other write, and the refresh itself under read access.
+    #[tokio::test]
+    async fn the_scan_is_one_section_s_refresh_of_a_folder_inside_it_and_nothing_else() {
+        use crate::core::outbound::Access;
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Get,
+            &format!("{BASE}/library/sections"),
+            200,
+            r#"{"MediaContainer":{"size":2,"Directory":[
+                {"key":"1","type":"movie","title":"Films","Location":[{"path":"/data/movies"}]},
+                {"key":"2","type":"show","title":"Shows","Location":[{"path":"/data/tv/"}]}]}}"#,
+        );
+        recorded.answer(
+            Method::Get,
+            &format!("{BASE}/library/sections/1/refresh"),
+            200,
+            "",
+        );
+        let mut allow = Allowlist::default();
+        allow.allow_integration("plex", BASE, calls()).unwrap();
+        let switch = allow.switch("plex").unwrap();
+        let config = MediaServerConfig {
+            id: "plex".to_string(),
+            kind: crate::core::config::MediaServerKind::Plex,
+            url: Some(BASE.to_string()),
+            secret: Some("test-token".to_string()),
+            web_url: None,
+        };
+        let plex = Plex::new(
+            &config,
+            Outbound::with_transport(allow.clone(), recorded.clone()),
+        )
+        .unwrap();
+        let refreshes = || {
+            recorded
+                .urls_seen()
+                .into_iter()
+                .filter(|u| u.contains("/refresh"))
+                .collect::<Vec<_>>()
+        };
+        // Read access: the exact forms are refused at the allowlist, after the live read.
+        assert!(matches!(
+            plex.scan("1", Some("/data/movies/Film (1999)")).await,
+            Err(NotScanned::Failed(_))
+        ));
+        assert!(matches!(
+            plex.scan("1", None).await,
+            Err(NotScanned::Failed(_))
+        ));
+        assert!(refreshes().is_empty());
+        assert!(
+            allow
+                .check(Method::Get, &format!("{BASE}/library/sections/1/refresh"))
+                .is_err()
+        );
+        switch.set(Access::Act);
+        for (section, folder, why) in [
+            ("3", "/data/movies/Film (1999)", NOT_THIS_SECTION),
+            ("x1", "/data/movies/Film (1999)", NOT_THIS_SECTION),
+            ("1", "/data/tv/Show", OUTSIDE),
+            ("1", "/data/movies-old/Film", OUTSIDE),
+            ("1", "/data/movies/../tv/Show", OUTSIDE),
+            ("1", "/data/movies/%2e%2e/tv/Show", OUTSIDE),
+            ("1", "/data/movies/%2E%2E%2Ftv", OUTSIDE),
+            ("1", "/data/movies/a%2Fb", OUTSIDE),
+            ("1", "data/movies/Film", OUTSIDE),
+            ("2", "/data/movies/Film (1999)", OUTSIDE),
+        ] {
+            match plex.scan(section, Some(folder)).await {
+                Err(NotScanned::Refused(refused)) => assert_eq!(refused, why, "{folder}"),
+                other => panic!("{section} {folder}: {other:?}"),
+            }
+        }
+        // The whole section: only a section of this server.
+        for section in ["3", "x1"] {
+            match plex.scan(section, None).await {
+                Err(NotScanned::Refused(refused)) => assert_eq!(refused, NOT_THIS_SECTION),
+                other => panic!("{section}: {other:?}"),
+            }
+        }
+        assert!(refreshes().is_empty(), "nothing but reads was sent");
+        plex.scan("1", Some("/data/movies/Film (1999)"))
+            .await
+            .unwrap();
+        plex.scan("1", Some("/data/movies/100% Wolf (2020)"))
+            .await
+            .unwrap();
+        plex.scan("1", None).await.unwrap();
+        assert_eq!(
+            refreshes(),
+            [
+                format!(
+                    "{BASE}/library/sections/1/refresh?path=%2Fdata%2Fmovies%2FFilm%20%281999%29"
+                ),
+                format!(
+                    "{BASE}/library/sections/1/refresh?path=%2Fdata%2Fmovies%2F100%25%20Wolf%20%282020%29"
+                ),
+                format!("{BASE}/library/sections/1/refresh"),
+            ]
+        );
+        assert!(
+            allow
+                .check(Method::Get, &format!("{BASE}/library/sections/1/refresh"))
+                .is_ok()
+        );
+        // Every other write stays refused, act or not.
+        for path in [
+            "/library/sections/1/refresh?path=",
+            "/library/sections/1/refresh?path=%2Fdata%2Fmovies&force=1",
+            "/library/sections/1/refresh?path=%2Fa&path=%2Fb",
+            "/library/sections/1/refresh?force=1",
+            "/library/sections/1/refresh/",
+            "/library/metadata/109882/refresh?path=%2Fdata",
+            "/library/metadata/109882/refresh",
+            "/library/sections/all/refresh?path=%2Fdata",
+            "/library/sections/all/refresh",
+            "/library/sections/1/emptyTrash",
+            "/library/optimize",
+        ] {
+            assert!(
+                allow.check(Method::Get, &format!("{BASE}{path}")).is_err(),
+                "{path} must be refused"
+            );
+        }
+        for method in [Method::Post, Method::Put, Method::Delete] {
+            for path in [
+                "/library/sections/1/refresh?path=%2Fdata",
+                "/library/sections/1/refresh",
+            ] {
+                assert!(
+                    allow.check(method, &format!("{BASE}{path}")).is_err(),
+                    "{path}"
+                );
+            }
+        }
     }
 
     /// Plex starts work on some GETs: the adapter's own paths pass, those do not.

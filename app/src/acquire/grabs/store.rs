@@ -358,6 +358,16 @@ pub async fn insert(conn: &mut PgConnection, act: i64, g: &Grab) -> Result<(), s
     .map(|_| ())
 }
 
+/// The Native request a new grab serves (its portal intent), in the transaction that records it.
+pub async fn serves(conn: &mut PgConnection, act: i64, intent: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE native_grabs SET intent_id = $2 WHERE act_id = $1")
+        .bind(act)
+        .bind(intent)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
 /// The id the client's row carries, once a read named the download. A name once given stays.
 pub async fn named(conn: &mut PgConnection, act: i64, download: &str) -> Result<(), sqlx::Error> {
     sqlx::query(

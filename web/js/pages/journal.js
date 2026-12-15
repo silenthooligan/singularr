@@ -14,15 +14,15 @@
     'account.removed': ['Account removed', 'mute'],
     'download.added': ['Download added', 'info'], 'download.completed': ['Download completed', 'ok'], 'download.attention': ['Needs attention', 'bad'], 'download.orphaned': ['Download orphaned', 'warn'], 'download.removed': ['Download removed', 'mute'],
     'download.forced': ['Import anyway', 'warn'], 'download.dropped': ['Removed from queue', 'mute'], 'release.searched': ['Search accepted', 'info'], 'release.grabbed': ['Release grabbed', 'info'],
-    'title.added': ['Title added', 'info'], 'title.removed': ['Title removed', 'mute'],
+    'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'],
     'file.added': ['File imported', 'ok'], 'file.upgraded': ['Upgraded', 'ok'], 'file.replaced': ['File replaced', 'ok'], 'file.changed': ['File changed', 'mute'], 'file.rescored': ['Score changed', 'mute'], 'file.removed': ['File removed', 'mute'],
-    'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'],
+    'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'], 'file.imported': ['Imported', 'ok'],
     'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'],
     'key.created': ['Key created', 'info'], 'key.used': ['Key used', 'mute'], 'key.revoked': ['Key revoked', 'mute'], 'policy.changed': ['Policy changed', 'proc'], 'policy.saved': ['Profiles saved', 'proc'], 'setting.changed': ['Setting changed', 'proc'],
     'guide.updated': ['Guide catalog updated', 'info'],
     'album.added': ['Album added', 'ok'], 'album.removed': ['Album removed', 'mute'],
     'tape.added': ['Recording added', 'ok'], 'tape.missing': ['Recording missing', 'bad'], 'tape.moved': ['Recording moved', 'mute'], 'tape.annotated': ['Notes changed', 'mute'],
-    'download.grabbed': ['Grabbed', 'info'], 'download.failed': ['Download failed', 'bad'], 'file.imported': ['Imported', 'ok'], 'sync.completed': ['Synced', 'mute'],
+    'download.grabbed': ['Grabbed', 'info'], 'download.failed': ['Download failed', 'bad'], 'sync.completed': ['Synced', 'mute'],
   };
   const TONE_KEY = { ok: 'ok', info: 'approved', warn: 'requested', bad: 'failed', proc: 'processing', mute: 'declined' };
   const kindOf = k => KINDS[k] || [fmt.cap(String(k || 'event').replace(/[._]/g, ' ')), 'mute'];
@@ -129,7 +129,7 @@
       };
       const actorLabels = Object.fromEntries(events.map(e => [actorKey(e.actor), actorOf(e.actor).label]));
       const table = MQ.table($('#journal', root), {
-        id: '', rows: events, pageSize: 50, noun: 'event', searchPlaceholder: 'Filter events', sort: { key: 'at', dir: 'desc' },
+        id: '', rows: events, pageSize: 50, virtual: true, noun: 'event', searchPlaceholder: 'Filter events', sort: { key: 'at', dir: 'desc' },
         api: s => { const n = narrowing(s); return { req: `GET /api/v1/journal?limit=500${n ? '&' + n : ''}`, note: '500 per page, older pages with before=. Subject and tabs filter locally.' }; },
         search: e => `${e.subject?.label || ''} ${e.summary || ''} ${actorOf(e.actor).label} ${kindOf(e.kind)[0]} ${e.kind} ${e.id}`,
         views: [

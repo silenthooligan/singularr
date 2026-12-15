@@ -53,6 +53,7 @@ pub mod placement;
 pub mod queue_directory;
 pub mod runtime;
 pub mod settings;
+pub mod signin;
 pub mod smtp;
 pub mod storage;
 pub mod store;

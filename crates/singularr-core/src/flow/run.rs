@@ -4,16 +4,21 @@
 //!
 //! - **The plan** evaluates every `check` and every `grainy_when` of the flow against the file
 //!   (the toolkit evaluates no condition), resolves each step's settings for the file's height
-//!   class and kind (`by_height`, `by_kind`), lays over them the settings a person chose, and says
-//!   where the output goes. A check that holds skips the run (not needed) or stops it; the plan
+//!   class and kind (`by_height`, `by_kind`) and the first `by_condition` override that holds for
+//!   it, lays over them the settings a person chose, and says where the output goes. A check that holds skips the run (not needed) or stops it; the plan
 //!   says which, with the file's value and why.
 //! - **run.json** is the plan written for the toolkit: the run, the flow version, the source,
 //!   the manager's ids, the title's original language, the queue file's name, the steps with
 //!   their settings and verdicts, and the output. Its fields are the ones the toolkit's launcher
-//!   and step runner read, and its shape is the one T1's fixtures hold.
+//!   and step runner read, and its shape is the one T1's fixtures hold. A probe's settings keep
+//!   the words of schema 2 there: `clean`, `grainy` and `grainy_when` for the flow's `under`,
+//!   `over` and `over_when`. A verify step's settings there are its health check alone: the
+//!   node only decodes, and Singularr makes the step's other checks at the hand-back from the
+//!   plan ([`super::verify`]).
 
 use super::{
     After, Condition, FileFacts, Flow, Height, ImportMode, Kind, Step, StepKind, Then, To,
+    check_step,
 };
 use crate::policy::EvalContext;
 use crate::release::ParsedRelease;
@@ -32,6 +37,17 @@ pub const PASS: &str = "pass";
 pub const GRAINY: &str = "grainy";
 /// A `grainy_when` that does not hold: the probe encode decides on the node.
 pub const PROBE: &str = "probe";
+/// An override of `by_condition` whose condition holds: the file takes its settings.
+pub const TAKEN: &str = "taken";
+/// What a plan check of `by_condition` is: the overrides asked in order, up to the first that
+/// holds.
+pub const BY_CONDITION: &str = "by_condition";
+/// The words of a probe's settings in `run.json`, schema 2, by the flow's own.
+const SCHEMA_2_WORDS: [(&str, &str); 3] = [
+    ("under", "clean"),
+    ("over", "grainy"),
+    ("over_when", "grainy_when"),
+];
 
 /// What the plan decides for the file: it runs, it is not needed (a check skips it), or a check
 /// stops it.
@@ -122,7 +138,9 @@ pub struct PlannedStep {
 pub struct PlannedCheck {
     /// The run step it is.
     pub index: usize,
-    /// `check`, or `grainy_when` for the condition of a choose by probe.
+    /// `check`, `grainy_when` for the condition of a choose by probe, or `by_condition` for an
+    /// override of a video setting (`under.by_condition` and `over.by_condition` for a probe's),
+    /// whose outcome is `taken` or `pass`.
     pub what: String,
     pub reason: Option<String>,
     /// What a check that holds does: `skip` or `stop`. `None` for a `grainy_when`.
@@ -316,18 +334,27 @@ pub fn value_of(c: &Condition, f: &Facts) -> Value {
     Value::String(parts.join(", "))
 }
 
-/// A step's settings in the flow's JSON form, without its `kind`.
+/// A step's settings in the flow's JSON form, without its `kind`, a probe's in the words of
+/// schema 2 ([`SCHEMA_2_WORDS`]).
 fn settings_of(step: &Step) -> Value {
     let mut v = serde_json::to_value(step).unwrap_or(Value::Null);
     if let Some(map) = v.as_object_mut() {
         map.remove("kind");
+        if matches!(step, Step::ChooseByProbe(_)) {
+            for (word, old) in SCHEMA_2_WORDS {
+                if let Some(value) = map.remove(word) {
+                    map.insert(old.to_string(), value);
+                }
+            }
+        }
     }
     v
 }
 
 /// The chosen settings laid over a step's: each member replaces the flow's. `Err` when the step
-/// does not read with them.
-fn lay_chosen(step: &Step, over: &Map<String, Value>) -> Result<Step, PlanError> {
+/// does not read with them, or the laid step fails the checks a save holds a step to (a
+/// language outside ISO 639-2 among them), naming the field. `n` is the step, from 1.
+fn lay_chosen(step: &Step, over: &Map<String, Value>, n: usize) -> Result<Step, PlanError> {
     let mut v = serde_json::to_value(step).unwrap_or(Value::Null);
     if let Some(map) = v.as_object_mut() {
         for (k, val) in over {
@@ -339,12 +366,20 @@ fn lay_chosen(step: &Step, over: &Map<String, Value>) -> Result<Step, PlanError>
             map.insert(k.clone(), val.clone());
         }
     }
-    serde_json::from_value(v).map_err(|e| {
+    let laid: Step = serde_json::from_value(v).map_err(|e| {
         PlanError::Chosen(format!(
             "The chosen {} settings do not read: {e}",
             step.kind().id()
         ))
-    })
+    })?;
+    check_step(&laid, n).map_err(|e| {
+        let kind = step.kind().id();
+        PlanError::Chosen(match e.spot().and_then(|s| s.field) {
+            Some(field) => format!("The chosen {kind} setting `{field}` is refused: {e}"),
+            None => format!("The chosen {kind} settings are refused: {e}"),
+        })
+    })?;
+    Ok(laid)
 }
 
 /// The plan of one file through one flow. `chosen` holds the settings a person chose, by step
@@ -375,9 +410,35 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
             });
             continue;
         };
-        let mut step = own.resolve(height, kind);
+        let (mut step, taken) = own.resolve_file(height, kind, &file);
+        let parts: &[&str] = match own {
+            Step::ChooseByProbe(_) => &["under", "over"],
+            _ => &[""],
+        };
+        for ((setting, part), taken) in own.video_settings().into_iter().zip(parts).zip(taken) {
+            // The overrides asked in order, up to the first that holds: each with the file's
+            // value of what it asks.
+            let asked = taken.map_or(setting.by_condition.len(), |i| i + 1);
+            for o in &setting.by_condition[..asked] {
+                let Some(when) = &o.when else { continue };
+                let holds = when.matches(&file);
+                checks.push(PlannedCheck {
+                    index: rs.index,
+                    what: if part.is_empty() {
+                        BY_CONDITION.to_string()
+                    } else {
+                        format!("{part}.{BY_CONDITION}")
+                    },
+                    reason: None,
+                    then: None,
+                    value: value_of(when, facts),
+                    outcome: if holds.is_some() { TAKEN } else { PASS }.to_string(),
+                    holds,
+                });
+            }
+        }
         if let Some(over) = chosen.get(step.kind().id()) {
-            step = lay_chosen(&step, over)?;
+            step = lay_chosen(&step, over, rs.step.unwrap_or(rs.index) + 1)?;
         }
         let verdict = match &step {
             Step::Check(c) => {
@@ -512,6 +573,42 @@ pub struct RunFile<'a> {
     pub recycle: Option<&'a str>,
 }
 
+/// The settings of a step the node is given: a verify step's without the checks Singularr makes
+/// at the hand-back ([`super::verify::AT_HANDBACK`]), every other step's as planned.
+pub fn node_settings(kind: StepKind, settings: &Value) -> Value {
+    let mut out = settings.clone();
+    if kind == StepKind::Verify
+        && let Some(map) = out.as_object_mut()
+    {
+        for key in super::verify::AT_HANDBACK {
+            map.remove(key);
+        }
+    }
+    out
+}
+
+/// The node checked the verify step at run step `index` itself: the run's `run.json`, as the stage
+/// wrote it, gives that step a check Singularr makes at the hand-back now. A run staged before the
+/// hand-back made them keeps its node's verdict, so no output is verified twice to two verdicts.
+pub fn node_checked(run_json: &Value, index: usize) -> bool {
+    let step = &run_json["steps"][index];
+    step["kind"] == StepKind::Verify.id()
+        && step["settings"].as_object().is_some_and(|m| {
+            super::verify::AT_HANDBACK
+                .iter()
+                .any(|k| m.contains_key(*k))
+        })
+}
+
+/// The node was given nothing of the verify step at run step `index`: the run's `run.json`, as the
+/// stage wrote it, gives that step no setting (a verify step without a health check, every check
+/// of it Singularr's at the hand-back). The hand-back then needs no record of the node's for it.
+pub fn node_given_nothing(run_json: &Value, index: usize) -> bool {
+    let step = &run_json["steps"][index];
+    step["kind"] == StepKind::Verify.id()
+        && step["settings"].as_object().is_some_and(|m| m.is_empty())
+}
+
 /// The `run.json` of a run, schema 2: the frame the launcher holds a run to (`schema`, `file`,
 /// `toolkit`), the steps the step runner runs with their settings and verdicts, and the output.
 pub fn run_json(r: &RunFile<'_>, plan: &Plan) -> Value {
@@ -519,7 +616,8 @@ pub fn run_json(r: &RunFile<'_>, plan: &Plan) -> Value {
         .steps
         .iter()
         .map(|s| {
-            let mut entry = json!({"kind": s.kind.id(), "settings": s.settings});
+            let mut entry =
+                json!({"kind": s.kind.id(), "settings": node_settings(s.kind, &s.settings)});
             if let Some(v) = &s.verdict {
                 entry["verdict"] = json!({"outcome": v.outcome, "value": v.value});
             }
@@ -920,6 +1018,21 @@ to = "in_place"
             json!({"codec": "mp3"}).as_object().unwrap().clone(),
         )]);
         assert!(matches!(plan(&flow, &f, &wrong), Err(PlanError::Chosen(_))));
+        // A chosen language is an ISO 639-2 code of the list, as a saved one is: refused at its
+        // field.
+        for hostile in ["; rm -rf /", "-i http://x", "../", "'", "\"", "\n", "en"] {
+            let chosen = Chosen::from([(
+                "audio".to_string(),
+                json!({"languages": {"original_and": [hostile]}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )]);
+            let Err(PlanError::Chosen(why)) = plan(&flow, &f, &chosen) else {
+                panic!("{hostile:?} is refused");
+            };
+            assert!(why.contains("`languages`"), "{hostile:?}: {why}");
+        }
     }
 
     #[test]
@@ -980,5 +1093,98 @@ to = "manager"
         assert_eq!(language_code_of_tag("deu"), Some("deu"));
         assert_eq!(language_code_of_tag("tlh"), None);
         assert_eq!(language_code_of_tag(""), None);
+    }
+
+    const VERIFIED: &str = r#"
+[flow]
+key = "verified"
+name = "Verified"
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 23 }
+
+[[step]]
+kind = "verify"
+health = "quick"
+tracks_agree = { share = 0.02 }
+video_coverage = 0.9
+size = { min_share = 0.1, max_share = 0.9 }
+
+[output]
+to = "manager"
+"#;
+
+    fn file_of(plan_steps_hash: &str) -> RunFile<'_> {
+        RunFile {
+            run: "20261214T120000Z-0000ab01",
+            created: "2026-12-14T12:00:00Z",
+            trigger: "hand",
+            requested_by: "owner",
+            flow: "verified",
+            version: 1,
+            steps_hash: plan_steps_hash,
+            toolkit: None,
+            source: Source {
+                path: "/library/Film (2001)/Film (2001).mkv",
+                size: 1000,
+                fingerprint: None,
+                root: "plex",
+            },
+            manager: None,
+            original_language: None,
+            file: "Film (2001).mkv",
+            recycle: None,
+        }
+    }
+
+    /// The node only decodes: run.json gives a verify step its health check alone, and the plan
+    /// keeps the step's other checks for the hand-back. A run.json that gives the node one of them
+    /// is a run staged before, whose node checked them.
+    #[test]
+    fn the_node_is_asked_the_health_check_alone() {
+        let flow = Flow::from_toml(VERIFIED).unwrap();
+        let p = plan(
+            &flow,
+            &facts("Film (2001) [Bluray-1080p].mkv", 1000, None),
+            &Chosen::new(),
+        )
+        .unwrap();
+        let at = p
+            .steps
+            .iter()
+            .position(|s| s.kind == StepKind::Verify)
+            .unwrap();
+        assert_eq!(
+            p.steps[at].settings,
+            json!({"health": "quick", "tracks_agree": {"share": 0.02}, "video_coverage": 0.9,
+                   "size": {"min_share": 0.1, "max_share": 0.9}})
+        );
+        let hash = flow.steps_hash();
+        let written = run_json(&file_of(&hash), &p);
+        assert_eq!(written["steps"][at]["kind"], json!("verify"));
+        assert_eq!(written["steps"][at]["settings"], json!({"health": "quick"}));
+        // Every other step's settings as planned.
+        assert_eq!(written["steps"][0]["settings"], p.steps[0].settings);
+        assert!(!node_checked(&written, at));
+        // Without a health check the node has nothing of the step's to do.
+        let mut bare = p.clone();
+        bare.steps[at].settings = json!({"video_coverage": 0.9});
+        let bare_written = run_json(&file_of(&hash), &bare);
+        assert_eq!(bare_written["steps"][at]["settings"], json!({}));
+        assert!(node_given_nothing(&bare_written, at));
+        assert!(!node_given_nothing(&written, at), "the health check");
+        // A run.json staged before this: the node checked the step's video coverage.
+        let mut before = written.clone();
+        before["steps"][at]["settings"]["video_coverage"] = json!(0.9);
+        assert!(node_checked(&before, at));
+        assert!(!node_checked(&before, 0), "no verify step");
+        assert!(!node_checked(&json!({}), at), "no steps written");
+        let mut before = bare_written.clone();
+        before["steps"][at]["settings"]["video_coverage"] = json!(0.9);
+        assert!(!node_given_nothing(&before, at));
+        assert!(!node_given_nothing(&bare_written, 0), "no verify step");
+        assert!(!node_given_nothing(&json!({}), at), "no steps written");
     }
 }

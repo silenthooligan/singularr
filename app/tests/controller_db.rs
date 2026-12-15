@@ -1440,6 +1440,89 @@ async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
     t.drop_db().await;
 }
 
+/// Where no node runs the step runner, a flow with a step of it, its own or the compiler's join,
+/// saves as a draft: the card and Apply refuse it with "Needs the step runner", and nothing is
+/// written to Tdarr. `asr` is refused at save, at its field: no integration offers speech
+/// recognition.
+#[tokio::test]
+async fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
+    let Some(t) = TestDb::new("controller_draft").await else {
+        return;
+    };
+    let dir = flows_folder("draft");
+    let controller = dir.join("_controller.toml");
+    let config = std::fs::read_to_string(&controller)
+        .unwrap()
+        .replace("launcher = \"/toolkit/run\"", "");
+    std::fs::write(controller, config).unwrap();
+    let path = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, path);
+    allow_every_action(&st).await;
+    let app = routes::router(st.clone());
+    // The folder's flow encodes its audio as Opus, in the step runner: it reads, as a draft.
+    let (status, list) = call(&app, "GET", "/api/v1/processing/flows", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["controller"]["runner"], false, "{list}");
+    assert_eq!(list["flows"][0]["key"], "convert-hevc", "{list}");
+    assert_eq!(list["flows"][0]["draft"], true, "{list}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let at = "/api/v1/processing/flows/convert-hevc";
+    let (_, one) = call(&app, "GET", at, None).await;
+    assert_eq!(one["cards"][0]["runs"], "tdarr", "{one}");
+    assert_eq!(one["cards"][1]["runs"], "runner", "{one}");
+    let mut flow = one["flow"].clone();
+    let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"], true);
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["enabled"], false, "{card}");
+    assert_eq!(card["apply"]["reason"], "Needs the step runner", "{card}");
+    let (status, refused) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Needs the step runner"),
+        "{refused}"
+    );
+    assert!(fake.writes().is_empty());
+    // Language by speech is refused at its field.
+    flow["steps"][1]["asr"] = json!(true);
+    let (status, refused) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["spot"],
+        json!({"step": 2, "field": "asr"}),
+        "{refused}"
+    );
+    // Audio Tdarr's own plugins make: the step runs on Tdarr, but video and audio made apart are
+    // joined by the compiler's join, in the step runner. Still a draft, and Apply says so.
+    flow["steps"][1] = json!({"kind": "audio", "codec": "copy"});
+    let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"], true, "{saved}");
+    assert_eq!(saved["cards"][1]["runs"], "tdarr", "{saved}");
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["reason"], "Needs the step runner", "{card}");
+    // Without the audio step nothing is joined: no draft.
+    flow["steps"].as_array_mut().unwrap().remove(1);
+    let (status, saved) = call(&app, "PUT", at, Some(flow)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"], false, "{saved}");
+    assert!(fake.writes().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
 /// An apply whose flow Tdarr refuses fails in Tdarr's words, and its libraries are never written:
 /// no library runs a flow Tdarr did not take.
 #[tokio::test]
@@ -1864,6 +1947,124 @@ async fn a_flow_deleted_turns_its_libraries_off_and_leaves_tdarr() {
             .is_some()
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+    t.drop_db().await;
+}
+
+/// A controller file that pins the queue roots, with other roots saved in Settings, and then does
+/// not parse (a typo) keeps its pin: no root is in force, the saved ones neither. The roots stay
+/// the file's in the settings and a save of them is refused; the card and Apply say why, and
+/// Apply writes and removes nothing: the libraries of the file's roots stay in Tdarr (#254 S2,
+/// review 1, note 2).
+#[tokio::test]
+async fn a_controller_file_that_does_not_read_keeps_its_pin_and_apply_removes_nothing() {
+    use singularr::processing::setup;
+    use singularr::settings::{INSTANCE, store as settings_store};
+    let Some(t) = TestDb::new("controller_unread").await else {
+        return;
+    };
+    let dir = flows_folder("unread");
+    std::fs::remove_file(dir.join("convert-hevc.toml")).unwrap();
+    let controller = dir.join("_controller.toml");
+    let text = std::fs::read_to_string(&controller)
+        .unwrap()
+        .replace("launcher = \"/toolkit/run\"", "");
+    std::fs::write(&controller, &text).unwrap();
+    let path: &'static str = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, path);
+    // Queue roots saved in Settings before the file pinned them.
+    let other = json!([{"id": "other", "path": "/srv/other/queue", "cache": "/srv/other/cache"}]);
+    let mut conn = t.pool.acquire().await.unwrap();
+    settings_store::put(&mut conn, INSTANCE, setup::ROOTS, &other, ACTOR)
+        .await
+        .unwrap();
+    drop(conn);
+    st.settings.reload(&t.pool).await.unwrap();
+    allow_every_action(&st).await;
+    let app = routes::router(st.clone());
+    let at = "/api/v1/processing/flows/check-health";
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let health = json!({"key": "check-health", "name": "Check health",
+        "steps": [{"kind": "verify", "health": "quick"}], "output": {"to": "check_only"}});
+    let (status, saved) = call(&app, "PUT", at, Some(health)).await;
+    assert!(status.is_success(), "{saved}");
+    // Applied with the file's roots: a library for each.
+    let running = acts_runtime(&st);
+    let (status, applied) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    let libraries = ["singularr-check-health-media", "singularr-check-health-lib"];
+    for id in libraries {
+        assert!(fake.doc(LIBRARIES, id).is_some(), "{id}");
+    }
+
+    // A typo in the file: it does not parse.
+    std::fs::write(&controller, text.replacen("[[root]]", "[[root]", 1)).unwrap();
+    let folder = flows::setup(Some(path), &st.settings, false).await;
+    assert!(
+        folder
+            .controller
+            .as_ref()
+            .is_none_or(|c| c.roots.is_empty()),
+        "no root is in force, the saved ones neither: {:?}",
+        folder.controller
+    );
+    let file = format!("{path}/_controller.toml");
+    let (status, view) = call(&app, "GET", "/api/v1/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let roots = view["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["groups"].as_array().unwrap().iter())
+        .flat_map(|g| g["fields"].as_array().unwrap().iter())
+        .find(|f| f["key"] == setup::ROOTS)
+        .unwrap();
+    assert_eq!(
+        (
+            &roots["value"],
+            &roots["source"],
+            &roots["file"],
+            &roots["editable"]
+        ),
+        (&json!([]), &json!("file"), &json!(file), &json!(false))
+    );
+    let (status, refused) = call(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        Some(json!({"values": { setup::ROOTS: other }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(
+        refused["errors"][setup::ROOTS],
+        json!(format!("Set by the file {file}"))
+    );
+    // The card and Apply say why; Apply writes and removes nothing.
+    let why = "_controller.toml in the flows folder could not be read";
+    let before = fake.writes();
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(
+        (&card["apply"]["enabled"], &card["writtenError"]),
+        (&json!(false), &json!(why)),
+        "{card}"
+    );
+    let (status, refused) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"], json!(format!("{why}.")), "{refused}");
+    assert_eq!(fake.writes(), before, "nothing written or removed");
+    for id in libraries {
+        assert!(fake.doc(LIBRARIES, id).is_some(), "{id} stays");
+    }
     let _ = std::fs::remove_dir_all(&dir);
     t.drop_db().await;
 }

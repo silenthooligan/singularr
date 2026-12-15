@@ -10,7 +10,7 @@
      under Importing), else its stage. */
   const stageOf = q => (q.attention ? 'attention' : q.import?.expected ? 'waiting' : q.stage);
   const TONE = { searching: 'info', grabbed: 'info', downloading: 'info', importing: 'info', processing: 'proc', seeding: 'ok', completed: 'ok', attention: 'bad', failed: 'bad', unassigned: 'warn',
-    examined: 'info', decided: 'info', named: 'info', waiting: 'mute', refused: 'bad', canceled: 'mute', declined: 'mute' };
+    examined: 'info', decided: 'info', named: 'info', placing: 'info', placed: 'ok', waiting: 'mute', refused: 'bad', canceled: 'mute', declined: 'mute' };
   /* No longer in motion: a torrent that seeds, a usenet download its client is done with, a download whose import
      was refused. */
   const done = q => ['seeding', 'completed', 'failed', 'refused'].includes(q.stage);
@@ -107,7 +107,8 @@
 
   /* ------------------------------------------------------------------ import */
   /* The Native import of a download: where it stands, each file to import with its match, its decision and its target
-     name, the files set aside, and the owner's Retry, Cancel import and Use current settings. */
+     name, the files set aside, and the owner's Retry, Cancel import and Use current settings; while it waits for Plex,
+     Scan again (with write access to Plex) and Check again. */
   const KIND = { video: 'Video', sample: 'Sample', extra: 'Extra', subtitle: 'Subtitle', archive: 'Archive', disc: 'Disc image', executable: 'Executable',
     incomplete: 'Incomplete', other: 'Other', link: 'Link', special: 'Special file' };
   const IMPORT_TONE = { Importing: 'info', Waiting: 'warn', Refused: 'bad', Failed: 'bad', Imported: 'ok', Declined: 'mute', Canceled: 'mute' };
@@ -115,26 +116,35 @@
   const importTone = imp => (imp.expected ? 'mute' : IMPORT_TONE[imp.status] || 'mute');
   const dot = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
   const setAside = f => ['skipped', 'not_needed'].includes(f.state);
-  /* A file's state and its own reason: refused, waiting, else as its import stands. The import's own wait is said once,
-     at the top of the drawer. */
+  /* A file's state and its own reason: refused, waiting, placing or placed, else as its import stands. The import's own
+     wait is said once, at the top of the drawer. */
   const fileState = (f, imp) => {
     if (f.state === 'refused') return ['Refused', 'bad', f.reason];
     if (f.state === 'unmatched') return ['Waiting', 'warn', f.reason || 'Needs a match'];
+    if (f.state === 'placed') return ['Placed', 'ok', ''];
+    if (f.state === 'in_server') return ['In Plex', 'ok', ''];
+    if (f.state === 'placing') return f.reason ? ['Failed', 'bad', f.reason] : ['Placing', 'info', ''];
     if (f.reason) return ['Waiting', f.expected ? 'mute' : 'warn', f.reason];
     if (imp.status === 'Waiting') return ['Waiting', importTone(imp), ''];
     return ['Refused', 'Failed', 'Canceled', 'Declined'].includes(imp.status) ? [imp.status, IMPORT_TONE[imp.status], ''] : ['Importing', 'info', ''];
   };
   const episodes = f => (f.episodes?.length ? f.episodes.map(n => fmt.ep(f.season, n)).join(', ') : '');
+  const path = (label, value) => html`<div class="mq-file-name ac-import-target"><span>${label}</span><code>${value}</code></div>`;
+  /* A file the placement worker places: from the download to its slot, and once placed the worker's receipt (the bytes and
+     their SHA-256). */
+  const placement = f => html`${path('Source', f.source)}${path('Destination', f.destination)}${f.receipt
+    ? path('Receipt', `${fmt.size(f.receipt.bytes)} · SHA-256 ${f.receipt.sha256.slice(0, 16)}${f.placedAt ? ` · ${fmt.datetime(f.placedAt)}` : ''}`) : ''}${f.inServerAt
+    ? path('In Plex', `${f.plexEdition ? `Edition ${f.plexEdition} · ` : ''}${fmt.datetime(f.inServerAt)}`) : ''}`;
   const importFile = (f, imp) => {
     const [word, tone, why] = fileState(f, imp);
     const d = f.decision;
     const facts = [['Size', f.size != null ? fmt.size(f.size) : '', ''], [imp.kind === 'show' ? 'Episode' : 'Edition', imp.kind === 'show' ? episodes(f) : f.edition || '', ''],
-      ['Decision', d ? d.label : '', d && d.score != null ? `Score ${fmt.num(d.score)}` : '']].filter(x => x[1]);
-    return html`<article class="mq-file ac-import-file" data-import-file="${f.ordinal}">
+      ['Decision', d ? d.label : '', d && d.score != null ? `Score ${fmt.num(d.score)}` : ''], ['Import mode', f.mode || '', '']].filter(x => x[1]);
+    return html`<article class="mq-file ac-import-file" data-import-file="${f.ordinal}" data-file-state="${f.state}">
       <div class="mq-file-head"><div class="mq-file-id"><b>${KIND[f.kind] || f.kind}</b>${dot(word, tone)}</div></div>
       <div class="mq-file-name">${icon('file', 'mq-icon--sm')}<code>${f.name}</code></div>
       ${facts.length ? html`<dl class="mq-facts-row">${facts.map(x => html`<div class="mq-fact"><dt>${x[0]}</dt><dd><b>${x[1]}</b><small>${x[2]}</small></dd></div>`)}</dl>` : ''}
-      ${f.target ? html`<div class="mq-file-name ac-import-target"><span>Target name</span><code>${f.target}</code></div>` : ''}
+      ${f.mode && f.destination ? placement(f) : f.target ? path('Target name', f.target) : ''}
       ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
     </article>`;
   };
@@ -149,10 +159,14 @@
       ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
         <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;
   };
-  const IMPORT_ACT = { retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'] };
-  /* Retry leads where it can change something; at a stop that needs nothing of the owner it only asks for a look. */
-  const importButtons = imp => MQ.join(['retry', 'cancel'].filter(a => imp.actions.includes(a))
-    .map(a => html`<button type="button" class="mq-btn${a === 'retry' && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`));
+  const IMPORT_ACT = { retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'],
+    scan: ['Scan again', 'refresh', 'Scan requested'], check: ['Check again', 'search', 'Checking Plex'] };
+  /* Retry leads where the import stopped on something the owner can change; in motion, or at a stop that needs nothing of
+     the owner, it only asks for a look. */
+  const importButtons = imp => MQ.join(['scan', 'check', 'retry', 'cancel'].filter(a => imp.actions.includes(a))
+    .map(a => (a === 'scan'
+      ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
+      : html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
   async function importAct(q, act, d) {
     const r = await MQ.send('POST', `/imports/${encodeURIComponent(q.import.id)}/${act}`);
     if (!r.ok) { MQ.toast(r.data?.title || r.data?.detail || "Couldn't change the import", 'bad'); return; }
@@ -494,11 +508,13 @@
         const tables = {};
         for (const [k, label] of KINDS) {
           if (kind !== 'all' && kind !== k) continue;
+          /* One kind alone is one long list, drawn as it scrolls; a list whose rows are picked (Wanted) keeps its pages,
+             so "Select all on this page" picks a page, as many as Search takes at a time. */
           tables[k] = MQ.table($('#tables', view), {
             id: `${tab}-${k}`, toolbar: 'mini', rows: [], columns: set.columns(k), sort: set.sort,
             title: html`<span class="mq-kind-icon">${icon(k)}</span>${label}`,
             extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k}" data-only="${k}">View all</a>` : ''}`,
-            pageSize: kind === 'all' ? SHARED_ROWS : set.pageSize ?? 0,
+            pageSize: kind === 'all' ? SHARED_ROWS : set.pageSize ?? 0, virtual: kind !== 'all' && !set.selectable,
             onRow: set.onRow, selectable: set.selectable, bulk: typeof set.bulk === 'function' ? set.bulk(k) : set.bulk, sticky: 'tabs', api: set.api, empty: set.empty,
           });
           tables[k].el.classList.add('mq-kind');

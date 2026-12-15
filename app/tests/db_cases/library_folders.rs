@@ -384,6 +384,34 @@ async fn the_down_script_of_0067_refuses_what_main_cannot_hold() {
     t.drop_db().await;
 }
 
+/// T6 of the review of #187: the migrations after 67 themselves (0069, 0071 and any later one),
+/// applied by the upgrade, make the down script of 0067 refuse, and it changes nothing.
+#[tokio::test]
+async fn the_down_script_of_0067_refuses_once_later_migrations_are_applied() {
+    let Some(t) = TestDb::bare("libtypes_down_later").await else {
+        return;
+    };
+    let p = &t.pool;
+    db::MIGRATOR.run_to(66, p).await.unwrap();
+    sqlx::raw_sql(MAIN_SHAPE).execute(p).await.unwrap();
+    db::migrate(p).await.expect("every migration applies");
+    assert!(applied(p, 67).await && applied(p, 69).await && applied(p, 71).await);
+    let before = snapshot(p).await;
+    let refused = roll_back(p).await.expect_err("migrations applied after 67");
+    assert!(
+        refused
+            .to_string()
+            .contains("the down script of 0067 refuses: a migration was applied after 67"),
+        "{refused}"
+    );
+    let after = snapshot(p).await;
+    assert_eq!(after.len(), before.len());
+    for ((name, was), (_, now)) in before.iter().zip(&after) {
+        assert_eq!(now, was, "{name} changed by the refused down script");
+    }
+    t.drop_db().await;
+}
+
 /// R1. Run bare, as `psql -f` runs a file given no flag (each statement on its own, going on
 /// after an error), the down script holds its own transaction: when its guard refuses, nothing
 /// changes.

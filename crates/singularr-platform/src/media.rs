@@ -403,6 +403,12 @@ impl VideoCoverage {
 /// ffprobe reads the already opened inode on Linux. Audio, attachments and copied duration tags
 /// cannot extend the measured picture. Overlapping presentation intervals count once.
 pub async fn primary_video_seconds(file: &std::fs::File, path: &Path) -> Result<f64, MediaError> {
+    measure_video(file, path).await.map(|(_, seconds)| seconds)
+}
+
+/// [`primary_video_seconds`] with the probe it read the file's streams from: the tracks the
+/// hand-back's checks compare come from the same read of the same file.
+pub async fn measure_video(file: &std::fs::File, path: &Path) -> Result<(Probe, f64), MediaError> {
     let before = file
         .metadata()
         .map_err(|e| MediaError::Unreadable(e.to_string()))?;
@@ -502,8 +508,10 @@ pub async fn primary_video_seconds(file: &std::fs::File, path: &Path) -> Result<
             "file changed during video measurement".into(),
         ));
     }
-    span.map_err(|e| MediaError::Unreadable(e.to_string()))?
-        .ok_or_else(|| MediaError::Unreadable("no timed video sequence".into()))
+    let seconds = span
+        .map_err(|e| MediaError::Unreadable(e.to_string()))?
+        .ok_or_else(|| MediaError::Unreadable("no timed video sequence".into()))?;
+    Ok((probed, seconds))
 }
 
 /// Probes a file with ffprobe at [`FFPROBE`].

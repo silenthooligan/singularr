@@ -26,10 +26,12 @@
 //!   pause. A stop gives running jobs a grace period. A job still running then is dropped and
 //!   goes back to its queue with its attempt returned.
 //!
-//! The runtime's pool serves its own statements. The listener holds one connection. The tick and
-//! the reaper use one each. Each worker uses up to two: its claims and ends, the heartbeat of its
-//! run. [`connections`] gives that size. A pool of its own keeps a heartbeat from waiting behind
-//! the handlers' queries.
+//! The runtime's pool serves its own statements. The listener holds one connection while it
+//! listens. The tick and the reaper use one each. A worker holds one at a time, for a statement or
+//! a short transaction: a claim, the end of its run, or a renewal of its run's lease by the
+//! heartbeat while the worker waits for the run. The workers share [`SHARED`] connections and wait
+//! their turn beyond that: the pool does not grow with them ([`connections`]). A pool of its own
+//! keeps a heartbeat from waiting behind the handlers' queries.
 
 pub mod store;
 
@@ -511,10 +513,25 @@ pub async fn states(
     store::states(pool, since, keys).await
 }
 
-/// The size of a pool of the runtime's own for `workers` workers in all: the listener, the tick,
-/// the reaper and two for each worker.
+/// The connections of the runtime's own pool that its workers share (#250). A worker holds one
+/// at a time and only for a statement or a short transaction: its claim, the end of its run, or
+/// a renewal of its run's lease, which the heartbeat sends while the worker waits for the run.
+/// No worker holds one across a run: the handlers write on the app's pool, and a transaction
+/// there locks the job's row only from its proof to its commit. 13 is one for each worker of the
+/// app's six fixed queues (scan 3, index 1, notify 2, default 3, the outbox's sends 2 and reads 2):
+/// those never wait on one another. The sync's workers, three for a manager and one or more for
+/// every other integration, take turns on the same connections, in the order they asked: a claim
+/// waits up to the pool's acquire timeout and is tried again after the poll, a renewal at the
+/// next beat (a third of the lease), and a lease runs out only when no renewal went through for
+/// its whole length.
+pub const SHARED: usize = 13;
+
+/// The size of a pool of the runtime's own for `workers` workers in all: one for the listener,
+/// which holds it while it listens, one each for the tick and the reaper, and one for each worker
+/// up to [`SHARED`]. More workers share those: the size does not grow with them, so the integrations
+/// a user adds never raise it.
 pub fn connections(workers: usize) -> u32 {
-    u32::try_from(3 + 2 * workers).unwrap_or(u32::MAX)
+    u32::try_from(3 + workers.min(SHARED)).unwrap_or(u32::MAX)
 }
 
 /// The runtime of one process, before it starts: its handlers and its workers per queue.
@@ -1164,6 +1181,15 @@ mod tests {
             done.stored(),
             json!({ "detail": "3 albums", "value": { "found": 3 } })
         );
-        assert_eq!(connections(4), 11);
+        // One for each worker up to the shared ones, then no more (#250).
+        assert_eq!(
+            (
+                connections(4),
+                connections(13),
+                connections(14),
+                connections(60)
+            ),
+            (7, 16, 16, 16)
+        );
     }
 }

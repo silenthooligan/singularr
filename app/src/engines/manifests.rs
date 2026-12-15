@@ -117,7 +117,7 @@ pub const PLEX: Manifest = Manifest {
     web_url: false,
     default_address: "http://plex:32400",
     max_instances: Some(1),
-    actions: &[],
+    actions: super::plex::ACTIONS,
     passes: SERVER_PASSES,
     counts: SERVER_COUNTS,
     maturity: Maturity::Stable,

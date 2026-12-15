@@ -69,6 +69,8 @@ const RADARR: &str = "http://192.0.2.61:7979";
 const RADARR4K: &str = "http://192.0.2.61:7978";
 #[path = "db_cases/acquire.rs"]
 mod acquire;
+#[path = "db_cases/backup.rs"]
+mod backup;
 #[path = "db_cases/callers.rs"]
 mod callers;
 #[path = "db_cases/catalog_and_libraries.rs"]
@@ -103,10 +105,28 @@ mod native_auto_search;
 mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
+#[path = "db_cases/native_fulfillments_down.rs"]
+mod native_fulfillments_down;
 #[path = "db_cases/native_grab.rs"]
 mod native_grab;
 #[path = "db_cases/native_import.rs"]
 mod native_import;
+#[path = "db_cases/native_monitoring.rs"]
+mod native_monitoring;
+#[path = "db_cases/native_monitoring_down.rs"]
+mod native_monitoring_down;
+#[path = "db_cases/native_monitoring_holds.rs"]
+mod native_monitoring_holds;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/native_place.rs"]
+mod native_place;
+#[path = "db_cases/native_requests.rs"]
+mod native_requests;
+#[path = "db_cases/native_requests_down.rs"]
+mod native_requests_down;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/native_server.rs"]
+mod native_server;
 #[path = "db_cases/outbound_calls.rs"]
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]
@@ -117,14 +137,20 @@ mod pages;
 mod path_change;
 #[path = "db_cases/plays.rs"]
 mod plays;
+#[path = "db_cases/pools.rs"]
+mod pools;
 #[path = "db_cases/portal_sign_in.rs"]
 mod portal_sign_in;
+#[path = "db_cases/processing_protections.rs"]
+mod processing_protections;
 #[path = "db_cases/processing_rules.rs"]
 mod processing_rules;
 #[path = "db_cases/processing_runs.rs"]
 mod processing_runs;
 #[path = "db_cases/processing_sends.rs"]
 mod processing_sends;
+#[path = "db_cases/processing_triggers_down.rs"]
+mod processing_triggers_down;
 #[path = "db_cases/processing_worker.rs"]
 mod processing_worker;
 #[path = "db_cases/release_inbox.rs"]

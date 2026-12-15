@@ -96,6 +96,12 @@ impl Sealer {
         self.key(false)?.open(context.as_bytes(), sealed).ok()
     }
 }
+/// What a direct indexer's key is sealed for: the indexer, its revision, protocol and address. A
+/// restore check opens it through this context too (`backup`).
+pub fn key_context(id: &str, revision: i64, protocol: &str, endpoint: &str) -> String {
+    format!("singularr/indexer/v1\0{id}\0{revision}\0{protocol}\0{endpoint}")
+}
+
 fn credential_key(c: &Config, create: bool) -> AppResult<CredentialKey> {
     CredentialKey::load(
         Path::new(&c.geoip.data_dir),
@@ -118,10 +124,7 @@ impl Saved {
         }
     }
     fn context(&self) -> String {
-        format!(
-            "singularr/indexer/v1\0{}\0{}\0{}\0{}",
-            self.id, self.revision, self.protocol, self.endpoint
-        )
+        key_context(&self.id, self.revision, &self.protocol, &self.endpoint)
     }
     fn key(&self, c: &Config) -> AppResult<Option<String>> {
         self.sealed_key

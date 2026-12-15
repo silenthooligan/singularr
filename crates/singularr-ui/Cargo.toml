@@ -1,0 +1,47 @@
+[package]
+name = "singularr-ui"
+description = "Singularr's Leptos interface: the design tokens and the components, rendered on the server (`ssr`) and hydrated in the browser (`hydrate`)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the browser's WebAssembly (cargo leptos builds it with `hydrate`); rlib: the server's.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Leptos 0.9.0-rc2, pinned exactly in the workspace's dependencies.
+leptos = { workspace = true }
+leptos_router = { workspace = true }
+leptos_meta = { workspace = true }
+leptos_axum = { workspace = true, optional = true }
+# Leptos's executor on Tokio (`server::Site::new`): leptos_axum without its default features
+# leaves it to the server. The version Leptos itself locks.
+any_spawner = { version = "0.3", features = ["tokio"], optional = true }
+# The request a page is rendered for and its answer (`server::Site::render`).
+axum = { version = "0.8", default-features = false, optional = true }
+# The version of the wasm-bindgen command line the build image carries (rust-leptos-builder):
+# cargo leptos picks the command line by this version, so the two must match.
+wasm-bindgen = { version = "=0.2.130", optional = true }
+
+[dev-dependencies]
+# The render's tests run on Tokio, as the server does.
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[features]
+# No feature by default: the server takes `ssr`, cargo leptos builds the browser's side with
+# `hydrate`.
+default = []
+# The server: pages rendered in order, with their hydration script under the response's nonce.
+ssr = [
+    "leptos/ssr",
+    "leptos/nonce",
+    "leptos_meta/ssr",
+    "leptos_router/ssr",
+    "dep:leptos_axum",
+    "dep:any_spawner",
+    "dep:axum",
+]
+# The browser: the WebAssembly that hydrates what the server rendered.
+hydrate = ["leptos/hydrate", "dep:wasm-bindgen"]

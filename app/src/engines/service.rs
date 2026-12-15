@@ -63,6 +63,8 @@ pub struct EngineSet {
     /// The media servers that are configured (Plex, Jellyfin, Emby), in the configuration's
     /// order.
     pub media_servers: Vec<Arc<dyn MediaServer>>,
+    /// The Plex servers among them, as the Native import reads and scans them (part 3).
+    pub plexes: Vec<Arc<Plex>>,
     /// The processing services that are configured: workers and bridges.
     pub processors: Vec<Arc<dyn Processor>>,
     /// The play history plays are imported from (Tautulli), when it is configured.
@@ -178,10 +180,14 @@ fn media_server(
     m: &MediaServerConfig,
     config: &Config,
     out: &Outbound,
+    plexes: &mut Vec<Arc<Plex>>,
 ) -> Option<Arc<dyn MediaServer>> {
     match m.kind {
-        MediaServerKind::Plex => Plex::new(m, out.clone())
-            .map(|p| Arc::new(p.with_web(&config.plex_web_url)) as Arc<dyn MediaServer>),
+        MediaServerKind::Plex => Plex::new(m, out.clone()).map(|p| {
+            let p = Arc::new(p.with_web(&config.plex_web_url));
+            plexes.push(p.clone());
+            p as Arc<dyn MediaServer>
+        }),
         #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Jellyfin => Jellyfin::new(m, Dialect::Jellyfin, out.clone())
             .map(|j| Arc::new(j) as Arc<dyn MediaServer>),
@@ -330,8 +336,9 @@ impl EngineSet {
             }
         }
         let mut media_servers: Vec<Arc<dyn MediaServer>> = Vec::new();
+        let mut plexes = Vec::new();
         for m in &config.media_servers {
-            let server = media_server(m, config, out);
+            let server = media_server(m, config, out, &mut plexes);
             slots.push(EngineSlot {
                 id: m.id.clone(),
                 kind: m.kind.as_str().to_string(),
@@ -404,6 +411,7 @@ impl EngineSet {
             .as_ref()
             .map(std::path::PathBuf::from);
         set.media_servers = media_servers;
+        set.plexes = plexes;
         set.play_history = play_history;
         set.indexers = indexers;
         set.sealer = super::feeds::Sealer::of(config);
@@ -425,6 +433,7 @@ impl EngineSet {
             download_clients: download_clients.into_iter().collect(),
             request_sites: Vec::new(),
             media_servers: Vec::new(),
+            plexes: Vec::new(),
             processors: Vec::new(),
             play_history: None,
             indexers: Vec::new(),
@@ -1259,7 +1268,19 @@ mod tests {
             .find(|(h, _)| h.as_str() == "http://10.0.0.30:32400")
             .map(|(_, r)| r.clone())
             .expect("the Plex server is listed");
-        assert!(rule.read_only && rule.reads.is_empty() && rule.acts.is_empty());
+        assert!(rule.read_only && rule.reads.is_empty());
+        // Its one act, the scan of a library folder or of the whole section, passes only while
+        // its access is `act`.
+        assert_eq!(
+            rule.acts
+                .iter()
+                .map(|a| (a.action, a.path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (plex::SCAN, "/library/sections/{id}/refresh"),
+                (plex::SCAN, "/library/sections/{id}/refresh")
+            ]
+        );
         // Plex starts work on some GETs: the adapter's own paths are the GETs it is sent.
         assert_eq!(rule.gets.len(), plex::calls().gets.len());
         assert!(

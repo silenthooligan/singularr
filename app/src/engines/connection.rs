@@ -145,10 +145,7 @@ impl Saved {
     }
 
     fn context(&self, endpoint: &str, revision: i64) -> String {
-        format!(
-            "singularr/plex/v1\0{}\0{revision}\0{endpoint}",
-            self.installation
-        )
+        token_context(&self.installation, endpoint, revision)
     }
 
     fn key(config: &Config, create: bool) -> AppResult<CredentialKey> {
@@ -194,6 +191,12 @@ impl Saved {
 
 fn key_error(e: CredentialError) -> AppError {
     AppError::Internal(e.to_string())
+}
+
+/// What a saved Plex token is sealed for: the installation, the revision and the address. A
+/// restore check opens it through this context too (`backup`).
+pub fn token_context(installation: &str, endpoint: &str, revision: i64) -> String {
+    format!("singularr/plex/v1\0{installation}\0{revision}\0{endpoint}")
 }
 
 /// Serialize installing derived Plex state with the credential transaction.

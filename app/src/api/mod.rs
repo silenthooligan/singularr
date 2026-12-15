@@ -31,10 +31,14 @@ pub mod journal;
 mod library_configuration;
 #[cfg(feature = "ssr")]
 pub mod metadata;
+#[cfg(feature = "ssr")]
+pub mod monitoring;
 pub mod naming;
 #[cfg(feature = "ssr")]
 pub mod native_auto;
 mod native_grab;
+#[cfg(feature = "ssr")]
+pub mod native_requests;
 mod native_search;
 #[cfg(feature = "ssr")]
 pub mod notifications;
@@ -50,6 +54,8 @@ pub mod portal_viewers;
 pub mod processing;
 #[cfg(feature = "ssr")]
 pub mod processing_flows;
+#[cfg(feature = "ssr")]
+pub mod processing_protections;
 #[cfg(feature = "ssr")]
 pub mod processing_rules;
 pub mod processing_runs;

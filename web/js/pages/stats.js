@@ -52,6 +52,9 @@
     return '#' + new URLSearchParams({ ...keep, ...hash });
   };
   const more = (label, hash) => html`<a class="mq-link" href="${to(hash)}">${label}</a>`;
+  /** A person's page. A person is an account of one media server, named by `of`; the page's media server filter stays as
+      it was. */
+  const personAt = (id, server) => to({ tab: 'users', person: String(id), ...(server ? { of: server } : {}) });
 
   /* ------------------------------------------------------------------ data */
   const sample = () => MQ.data('stats.json');
@@ -74,7 +77,7 @@
   }
   async function person(id, s) {
     if (!MQ.live) { const d = await sample(); return d.person[String(id)] || null; }
-    return MQ.api(`/stats/people/${encodeURIComponent(id)}?${query(s)}`);
+    return MQ.api(`/stats/people/${encodeURIComponent(id)}?${query(s, { server: MQ.hash.get('of') })}`);
   }
   async function options() {
     if (!MQ.live) return (await sample()).options || null;
@@ -88,7 +91,7 @@
       const since = s.range === 'all' ? null : new Date(MQ.now - (Number(s.range) - 1) * 864e5).setUTCHours(0, 0, 0, 0);
       const kinds = { movie: ['movie'], show: ['show'], music: ['track'] }[s.kind];
       const rows = d.plays.plays.filter(p => (!since || new Date(p.at) >= since) && (!kinds || kinds.includes(p.title.kind))
-        && (!f.decision || p.delivery?.decision === f.decision) && (f.person == null || String(p.person?.id) === String(f.person))
+        && (!f.decision || p.delivery?.decision === f.decision) && (f.person == null || (String(p.person?.id) === String(f.person) && (!f.of || p.server?.id === f.of)))
         && (!s.server || p.server?.id === s.server) && (!f.player || p.player === f.player) && (!f.platform || p.platform === f.platform)
         && (!f.product || p.product === f.product) && (!f.from || p.at.slice(0, 10) >= f.from) && (!f.to || p.at.slice(0, 10) <= f.to));
       return { plays: rows, next: null, total: rows.length, limit: rows.length, page: 1 };
@@ -97,7 +100,7 @@
     const sort = SORT_PARAM[key] || 'date';
     const order = sort === 'date' && dir !== 'asc' ? { before } : { page, sort, dir };
     return MQ.api('/stats/plays?' + query(s, {
-      limit: PAGE, ...order, person: f.person, player: f.player, platform: f.platform,
+      limit: PAGE, ...order, person: f.person, server: f.person != null ? f.of : null, player: f.player, platform: f.platform,
       product: f.product, decision: f.decision ? f.decision.replace(' ', '-') : null, from: f.from, to: f.to,
     }));
   }
@@ -189,7 +192,7 @@
       <b>${fmt.num(r.plays)}</b><small>${r.hours != null ? `${fmt.num(r.hours)} h` : ''}</small></li>`)}</ol>`;
   }
   const titleName = r => (r.title.id ? html`<a class="st-rank-name" href="${MQ.link(r.title.id)}">${r.title.title}</a>` : html`<span class="st-rank-name">${r.title.title}</span>`);
-  const userName = r => html`<a class="st-rank-name" href="${to({ tab: 'users', person: String(r.id) })}">${r.name || 'Unknown'}</a>`;
+  const userName = r => html`<a class="st-rank-name" href="${personAt(r.id, r.server?.id)}">${r.name || 'Unknown'}</a>`;
   const plainName = r => html`<span class="st-rank-name">${r.name}${r.platform ? html` <small>${r.platform}</small>` : ''}</span>`;
   const labelName = r => html`<span class="st-rank-name">${r.label}</span>`;
   const serverName = r => html`<span class="st-rank-name">${serverLine(r.server)}</span>`;
@@ -246,11 +249,19 @@
   /** History: every play, sorted by any column on the server, filtered, a page at a time. */
   async function historyView(host, s, ctx) {
     const opts = ctx.options;
-    const f = () => ({ person: MQ.hash.get('user') ?? null, player: MQ.hash.get('player') || null, platform: MQ.hash.get('platform') || null, product: MQ.hash.get('app') || null, decision: MQ.hash.get('stream') || null, from: MQ.hash.get('from') || null, to: MQ.hash.get('to') || null, sort: MQ.hash.get('plays.sort') || null });
-    const pick = (key, label, list, cur) => html`<label class="mq-inline"><span class="sr">${label}</span><select class="mq-select" data-filter="${key}" aria-label="${label}"><option value="">${label}</option>${(list || []).map(([v, l]) => html`<option value="${v}"${raw(String(cur ?? '') === String(v) ? ' selected' : '')}>${l}</option>`)}</select></label>`;
+    const f = () => ({ person: MQ.hash.get('user') ?? null, of: MQ.hash.get('of') || null, player: MQ.hash.get('player') || null, platform: MQ.hash.get('platform') || null, product: MQ.hash.get('app') || null, decision: MQ.hash.get('stream') || null, from: MQ.hash.get('from') || null, to: MQ.hash.get('to') || null, sort: MQ.hash.get('plays.sort') || null });
+    /* A person's option names their media server (`data-of`): a person is an account of one server. */
+    const pick = (key, label, list, cur, of) => html`<label class="mq-inline"><span class="sr">${label}</span><select class="mq-select" data-filter="${key}" aria-label="${label}"><option value="">${label}</option>${(list || []).map(([v, l, srv]) => html`<option value="${v}" data-of="${srv || ''}"${raw(String(cur ?? '') === String(v) && (!srv || !of || of === srv) ? ' selected' : '')}>${l}</option>`)}</select></label>`;
     const cur = f();
+    const several = (opts?.servers?.length || 0) > 1 && !s.server;
+    const personLabel = p => {
+      const name = p.name || `User ${p.id}`;
+      const at = several && p.server ? (opts.servers.find(x => x.id === p.server)?.name || p.server) : '';
+      return at ? `${name} · ${at}` : name;
+    };
+    const people = (opts?.people || []).filter(p => !s.server || !p.server || p.server === s.server);
     host.innerHTML = String(html`<div class="mq-toolbar st-filters">
-        ${pick('user', 'All users', (opts?.people || []).map(p => [p.id, p.name || `User ${p.id}`]), cur.person)}
+        ${pick('user', 'All users', people.map(p => [p.id, personLabel(p), p.server]), cur.person, cur.of)}
         ${pick('player', 'All players', (opts?.players || []).map(v => [v, v]), cur.player)}
         ${pick('platform', 'All platforms', (opts?.platforms || []).map(v => [v, v]), cur.platform)}
         ${pick('app', 'All apps', (opts?.products || []).map(v => [v, v]), cur.product)}
@@ -261,7 +272,7 @@
       </div><div id="plays"></div><div class="mq-more" id="more" hidden></div><div id="credit"></div>`);
     const columns = [
       { key: 'at', label: 'Date', type: 'date', always: true, width: '128px', cls: 'c-dim', m: 'sub', value: r => r.at, render: r => html`<span data-tip="${fmt.datetime(r.at)}">${fmt.rel(r.at)}</span>` },
-      { key: 'user', label: 'User', value: r => r.person?.name || '', render: r => (r.person?.id != null ? html`<a class="mq-link" href="${to({ tab: 'users', person: String(r.person.id) })}">${r.person.name || 'Unknown'}</a>` : '') },
+      { key: 'user', label: 'User', value: r => r.person?.name || '', render: r => (r.person?.id != null ? html`<a class="mq-link" href="${personAt(r.person.id, r.server?.id)}">${r.person.name || 'Unknown'}</a>` : '') },
       { key: 'title', label: 'Title', always: true, m: 'main', width: '26%', value: r => r.title.title, render: r => MQ.titleCell(r.title, epLine(r)) },
       { key: 'server', label: 'Media server', cls: 'hide-xl', optional: !(opts?.servers?.length > 1), value: r => r.server?.name || '' },
       { key: 'player', label: 'Player', cls: 'hide-md', value: r => r.player || '', render: r => html`<span class="mq-cell-two"><b style="font-weight:500">${r.player || ''}</b><small>${app(r.product, r.productVersion)}</small></span>` },
@@ -300,12 +311,14 @@
     }
     host.addEventListener('change', e => {
       const el = e.target.closest('[data-filter]'); if (!el) return;
-      MQ.hash.set({ [el.dataset.filter]: el.value || null });
+      // A person is an account of one media server: their option names it.
+      const of = el.dataset.filter === 'user' ? { of: el.selectedOptions?.[0]?.dataset.of || null } : {};
+      MQ.hash.set({ [el.dataset.filter]: el.value || null, ...of });
     });
     host.addEventListener('click', e => {
       if (e.target.closest('[data-load]')) { load(true); return; }
       if (e.target.closest('[data-retry-history]')) { load(false); return; }
-      if (e.target.closest('[data-clear-filters]')) MQ.hash.set({ user: null, player: null, platform: null, app: null, stream: null, from: null, to: null });
+      if (e.target.closest('[data-clear-filters]')) MQ.hash.set({ user: null, of: null, player: null, platform: null, app: null, stream: null, from: null, to: null });
     });
     let last = JSON.stringify(f());
     ctx.onHash(() => { const now = JSON.stringify(f()); if (now === last) return; last = now; load(false); });
@@ -323,6 +336,7 @@
       id: 'people', toolbar: 'mini', title: 'Users', rows, sort: { key: 'plays', dir: 'desc' }, pageSize: 50, sticky: 'tabs',
       columns: [
         { key: 'name', label: 'User', always: true, m: 'main', value: u => u.name || '', render: u => html`<span class="mq-cell-user">${MQ.avatar(u.name || '?', 'mq-avatar--sm')}${u.name || 'Unknown'}</span>` },
+        { key: 'server', label: 'Media server', cls: 'hide-md', optional: !(ctx.options?.servers?.length > 1), value: u => u.server?.name || '' },
         { key: 'plays', label: 'Plays', type: 'num', value: u => u.plays },
         { key: 'hours', label: 'Hours', type: 'num', cls: 'hide-sm', value: u => u.hours },
         { key: 'lastSeen', label: 'Last seen', type: 'rel', m: 'side', value: u => u.lastSeen },
@@ -332,7 +346,7 @@
         { key: 'devices', label: 'Players', type: 'num', cls: 'hide-lg', value: u => u.devices },
         { key: 'addresses', label: 'IP addresses', type: 'num', cls: 'hide-lg', optional: true, value: u => u.addresses ?? 0 },
       ],
-      rowHref: u => to({ tab: 'users', person: String(u.id) }),
+      rowHref: u => personAt(u.id, u.server?.id), rowId: u => `${u.server?.id ?? ''}:${u.id}`,
       api: 'GET /api/v1/stats/people', empty: { title: 'No users' },
     });
     if (rows.some(u => u.lastLocation && !u.lastLocation.local)) $('#credit', host).innerHTML = String(credit(ctx.options?.locations));
@@ -344,10 +358,13 @@
     const r = await person(id, s);
     if (!r?.person) { host.innerHTML = String(MQ.empty('User not found', '', 'user', html`<a class="mq-link" href="#tab=users">Back to Users</a>`)); return ''; }
     const u = r.person;
-    const toHistory = to({ tab: 'history', user: String(u.id) });
+    /* The account's media server: named where the page shows several. */
+    const of = MQ.hash.get('of') || u.server?.id || null;
+    const at = ctx.options?.servers?.length > 1 && !s.server ? u.server?.name : '';
+    const toHistory = to({ tab: 'history', user: String(u.id), ...(of ? { of } : {}) });
     const t = r.series?.points?.reduce((a, p) => a + p.plays, 0) ?? u.plays;
     host.innerHTML = String(html`<div class="st-person">
-        <nav class="mq-crumbs" aria-label="Breadcrumb"><a href="${to({ tab: 'users' })}">Users</a>${icon('right')}<span>${u.name || 'Unknown'}</span></nav>
+        <nav class="mq-crumbs" aria-label="Breadcrumb"><a href="${to({ tab: 'users' })}">Users</a>${icon('right')}<span>${MQ.join([u.name || 'Unknown', at], ' · ')}</span></nav>
         <div class="mq-stats st-tiles">
           <div class="mq-stat"><span class="mq-stat-label">Plays</span><span class="mq-stat-value">${fmt.num(u.plays)}</span><span class="mq-stat-sub">${r.delivery ? `Direct play ${pct(r.delivery.directPlay, t)}%` : ''}</span></div>
           <div class="mq-stat"><span class="mq-stat-label">Hours</span><span class="mq-stat-value">${fmt.num(u.hours)}<small>h</small></span><span class="mq-stat-sub"></span></div>
@@ -479,7 +496,7 @@
       let drawn = '';
       async function draw(tab) {
         const s = state();
-        const key = JSON.stringify([tab, s, tab === 'users' ? MQ.hash.get('person') : null]);
+        const key = JSON.stringify([tab, s, tab === 'users' ? [MQ.hash.get('person'), MQ.hash.get('of')] : null]);
         if (key === drawn) { listeners.forEach(fn => fn()); return; }
         drawn = key; listeners = [];
         $('#range', root).replaceChildren(MQ.seg(RANGES.map(([id, label]) => ({ id, label })), s.range, v => MQ.hash.set({ range: v === '30' ? null : v }), 'Range'));
@@ -508,7 +525,7 @@
       });
       const tabs = MQ.tabs.mount($('#tabs', root), TABS, tab => draw(tab));
       /* A tab chosen leaves a person's view: Users from a person lists everyone again. */
-      $('#tabs', root).addEventListener('click', e => { if (e.target.closest('.mq-tab') && MQ.hash.get('person')) MQ.hash.set({ person: null }); });
+      $('#tabs', root).addEventListener('click', e => { if (e.target.closest('.mq-tab') && MQ.hash.get('person')) MQ.hash.set({ person: null, of: null }); });
       addEventListener('mq:hash', () => draw(tabs.current()));
     },
   });

@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 # The way out's types and rules. `outbound` hands the recorded transport on (`testkit`).
 singularr-sdk = { workspace = true, features = ["testkit"] }
+# The types the server and the browser share (`access::ActionView` re-exports one), with their
+# schemas for the OpenAPI document.
+singularr-api = { workspace = true, features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -36,6 +39,12 @@ hex = "0.4"
 ring = "0.17"
 libc = "0.2"
 subtle = "2.6"
+# The owner's password (`signin::password`): Argon2id, the memory-hard hash OWASP names first.
+# No features: the hash itself. Its `alloc` and `password-hash` features would bring the
+# password-hash crate; the PHC string is written here (`signin::password`).
+argon2 = { version = "0.6", default-features = false }
+# The salt and the hash in the stored PHC string, in constant time. Argon2's own dependency.
+base64ct = { version = "1.8", features = ["alloc"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 utoipa = { version = "6", features = ["chrono"] }
 metrics = "0.25"

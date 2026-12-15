@@ -1,5 +1,6 @@
 //! SQL over the catalog's tables: `libraries`, `titles`, `title_engines`, `seasons`,
-//! `episodes`, `copies`, `title_editions`, `untracked_files` and `movie_folder_scan`.
+//! `episodes`, `copies`, `title_editions`, `untracked_files`, `movie_folder_scan` and
+//! `native_monitoring`.
 
 use super::ingest::{self, Assessment, EngineRef, FileFacts, TitleFacts};
 use super::model::{
@@ -16,6 +17,7 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 
 mod copies;
 mod editions;
+mod monitoring;
 mod pages;
 mod server;
 mod titles;
@@ -23,6 +25,7 @@ mod writes;
 
 pub use copies::*;
 pub use editions::*;
+pub use monitoring::*;
 pub use pages::*;
 pub use server::*;
 pub use titles::*;

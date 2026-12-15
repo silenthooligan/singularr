@@ -22,8 +22,8 @@
         const q = P.quota().movies;
         const line = missing.length ? `${MQ.plural(missing.length, 'movie')} of this collection ${missing.length === 1 ? 'is' : 'are'} not in the library and nobody has asked for ${missing.length === 1 ? 'it' : 'them'}.`
           : going ? 'Every part is in the library or on its way.' : 'Every part is in the library.';
-        root.innerHTML = String(html`<header class="pt-hero${c.backdrop ? '' : ' pt-hero--plain'}">${c.backdrop ? html`<div class="pt-hero-art"><img src="${MQ.img(c.backdrop, 'w1280')}" alt="" data-keep="1"></div>` : ''}
-          <div class="pt-hero-body pt-wrap"><div class="pt-hero-poster">${MQ.art(c.poster, 'w500', c.name)}</div>
+        root.innerHTML = String(html`<header class="pt-hero${c.backdrop ? '' : ' pt-hero--plain'}">${c.backdrop ? html`<div class="pt-hero-art"><img src="${MQ.img(c.backdrop, 'w1280')}" alt="" data-keep="1"${MQ.th(c.backdropHash)}></div>` : ''}
+          <div class="pt-hero-body pt-wrap"><div class="pt-hero-poster">${MQ.art(c.poster, 'w500', c.name, '', c.posterHash)}</div>
             <div class="pt-hero-head"><div class="pt-hero-flags">${st ? P.badge(st, 'movie') : P.badge(null)}</div><h1>${c.name}</h1>
               ${MQ.metaline([MQ.plural(parts.length, 'movie'), have ? `${have} in the library` : '', going ? `${going} on the way` : '', missing.length ? `${missing.length} not asked for` : ''])}</div>
             <div class="pt-hero-more"><p class="pt-req-line">${line}</p>

@@ -51,7 +51,11 @@ pub struct Inner {
 }
 
 #[derive(Clone)]
-pub struct AppState(Arc<Inner>, Option<Arc<ConnectionUpdates>>);
+pub struct AppState(
+    Arc<Inner>,
+    Option<Arc<ConnectionUpdates>>,
+    singularr_platform::signin::SignIn,
+);
 
 /// Shared by successive owner routers. A committed change is acknowledged only after
 /// the replacement router and its jobs have been installed.
@@ -64,7 +68,21 @@ pub struct ConnectionUpdates {
 
 impl AppState {
     pub fn new(inner: Inner) -> Self {
-        AppState(Arc::new(inner), None)
+        AppState(
+            Arc::new(inner),
+            None,
+            singularr_platform::signin::SignIn::disabled(),
+        )
+    }
+
+    /// The owner's built-in sign-in, shared by every workspace of the process.
+    pub fn with_sign_in(mut self, sign_in: singularr_platform::signin::SignIn) -> Self {
+        self.2 = sign_in;
+        self
+    }
+
+    pub fn sign_in(&self) -> singularr_platform::signin::SignIn {
+        self.2.clone()
     }
 
     pub fn with_connection_updates(mut self, updates: Arc<ConnectionUpdates>) -> Self {
@@ -219,6 +237,7 @@ impl axum::extract::FromRef<AppState> for singularr_platform::api::PlatformState
             journal: state.journal.clone(),
             owners: state.owners.clone(),
             report: Arc::new(state.clone()),
+            sign_in: state.sign_in(),
         }
     }
 }

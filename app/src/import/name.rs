@@ -80,7 +80,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 /// A folder or file name the library can hold: not empty, `.` or `..`, no `/`, no control
 /// character, at most 255 bytes, and no space or dot at its end nor space at its start, which
-/// SMB and Windows clients cannot keep.
+/// SMB and Windows clients cannot keep. No character nobody sees either (an override of
+/// direction, a character of no width, the soft hyphen): a name that shows as another is not
+/// written. The two joiners that scripts and emoji are written with are kept.
 fn usable(name: &str) -> Result<(), String> {
     if name.len() > 255 {
         return Err(TOO_LONG.to_string());
@@ -90,6 +92,9 @@ fn usable(name: &str) -> Result<(), String> {
         || name.contains('/')
         || name.ends_with(['.', ' '])
         || name.starts_with(' ')
+        || name
+            .chars()
+            .any(|c| singularr_core::guide::is_unseen(c) && !singularr_core::guide::is_joiner(c))
     {
         return Err("Name not usable".to_string());
     }
@@ -344,5 +349,27 @@ mod tests {
             assert!(usable(name).is_err(), "{name:?}");
         }
         assert_eq!(usable(&"x".repeat(256)), Err(TOO_LONG.to_string()));
+    }
+
+    #[test]
+    fn a_name_with_a_character_nobody_sees_is_not_usable() {
+        // An override that turns the order of what follows, a space of no width, a byte order
+        // mark, an isolate, a soft hyphen: the name reads otherwise than it is.
+        for name in [
+            "Film\u{202E}vkm.(2001)",
+            "Film\u{200B} (2001)",
+            "\u{FEFF}Film (2001)",
+            "Film\u{2066} (2001)",
+            "Fi\u{00AD}lm (2001)",
+        ] {
+            assert_eq!(usable(name), Err("Name not usable".to_string()), "{name:?}");
+        }
+        // The joiners that scripts and emoji are written with stay.
+        for name in [
+            "\u{0645}\u{06CC}\u{200C}\u{0634}\u{0648}\u{062F} (2001)",
+            "Film \u{1F469}\u{200D}\u{1F467} (2001)",
+        ] {
+            assert_eq!(usable(name), Ok(()), "{name:?}");
+        }
     }
 }

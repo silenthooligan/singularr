@@ -22,7 +22,7 @@
 use super::acquire::not_asked;
 use super::acts::{ActView, key_of, mismatch_problem};
 use super::config::conflict_of;
-use super::native_search::{holding, target};
+use super::native_search::target;
 use super::processing::{SEND_WAIT, SYNC_OFF, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
@@ -262,6 +262,8 @@ pub(super) struct Offered<'a> {
     pub release: String,
     pub again: bool,
     pub confirmed: bool,
+    /// The Native request the grab serves (its portal intent), when a request's search took it.
+    pub intent: Option<i64>,
 }
 
 /// What a grab came to.
@@ -299,6 +301,7 @@ pub(super) async fn take(
         release,
         again,
         confirmed,
+        intent,
     } = o;
     let choices = &library.definition.choices;
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
@@ -328,7 +331,15 @@ pub(super) async fn take(
     // The search's verdict holds while the search does: within its minutes, judged by the
     // policy in force now, against the files the library holds now.
     let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
-    let held = holding(s, library, title_id, episode, &editions.list, &wanted.tags).await?;
+    let held = crate::acquire::wanted::holding(
+        &s.pool,
+        library,
+        title_id,
+        episode,
+        &editions.list,
+        &wanted.tags,
+    )
+    .await?;
     let since = chrono::Utc::now() - chrono::Duration::minutes(VERDICT_MINUTES);
     if tie.searched_at < since || tie.policy_hash != policy || tie.held != held.fingerprint() {
         return Ok(Taken::Refused(conflict(
@@ -472,6 +483,9 @@ pub(super) async fn take(
     let act = match outbox.enqueue(&mut tx, new).await {
         Ok(Enqueued::New(act)) => {
             grabs::store::insert(tx.conn(), act.id, &g).await?;
+            if let Some(intent) = intent {
+                grabs::store::serves(tx.conn(), act.id, intent).await?;
+            }
             act
         }
         Ok(Enqueued::Same(act)) => act,
@@ -613,6 +627,7 @@ pub(super) async fn native_grab(
         release: body.release,
         again: body.again,
         confirmed: body.confirmed,
+        intent: None,
     };
     Ok(
         match take(&s, &caller, &headers, offered, SEND_WAIT).await? {

@@ -164,6 +164,17 @@
   const stepWord = s => (STEP_WORDS[s.state] || [fmt.cap(s.state), 'mute']);
   const stepNote = s => (s.state === 'skipped' ? (s.evidence?.notes || [])[0] || 'Skipped' : s.evidence?.reason || '');
   const code = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
+  /* The checks the hand-back made of a verify step's output (tracks agree, video coverage, size share), each with
+     its verdict, its value and its bound, and why one failed. A share is written as a percentage, a tolerance in
+     seconds. */
+  const CHECK_WORDS = { tracks_agree: 'Track tolerance', video_coverage: 'Video coverage', size: 'Size' };
+  const measure = (n, unit) => (n == null ? '' : unit === 'share' ? `${+(n * 100).toFixed(1)}%` : `${+Number(n).toFixed(2)} s`);
+  const bound = (b, unit) => (b?.at_least != null && b?.at_most != null ? `${measure(b.at_least, unit)} to ${measure(b.at_most, unit)}`
+    : b?.at_least != null ? `At least ${measure(b.at_least, unit)}` : b?.at_most != null ? `At most ${measure(b.at_most, unit)}` : '');
+  const checksBlock = h => (!h?.checks?.length ? '' : html`<div class="mq-proc-checks">${MQ.kv(h.checks.map(c => [
+    CHECK_WORDS[c.check] || fmt.cap(String(c.check).replace(/_/g, ' ')),
+    html`${c.ok ? stateMark('Passed', 'ok') : stateMark('Failed', 'bad')} ${c.value == null ? html`<span class="faint">Not measured</span>` : html`<span class="num">${measure(c.value, c.unit)}</span>`} <span class="muted">${MQ.join([bound(c.bound, c.unit), c.ok ? '' : c.detail], ' · ')}</span>`,
+  ]))}</div>`);
   /* The name and release group, with the scores the manager gave each name tried: the hand-back's when the
      output's streams changed the planned name, else the plan's. */
   const TRIED = { chosen: 'Chosen', below: 'Lower score', not_scored: 'Not scored', last_resort: 'Last resort', only: 'Only release group' };
@@ -203,9 +214,9 @@
     const checks = c.plan?.checks || [];
     const steps = c.steps || [];
     return html`
-      ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
+      ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
       ${outputBlock(c.plan?.output, c.handback?.naming)}
-      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
+      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${checksBlock(s.evidence?.handback)}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
       ${handbackBlock(c.handback)}
       ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>Retry</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
@@ -217,7 +228,7 @@
       if (r.ok) { MQ.toast(typeof word === 'function' ? word(r.data || {}) : word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
       else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
     };
-    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', ['import', 'after', 'confirm'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
+    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', ['import', 'after', 'confirm', 'verify'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
     const cancel = $('[data-cancel]', el);
     /* A run that closes at once is Canceled; one whose act settles first, or whose import went through, goes on. */
     if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', a => (a.state === 'cancelled' ? 'Canceled' : 'Cancel asked')); }));
@@ -397,7 +408,7 @@
       const manager = (MQ.workspace?.integrations || []).find(i => i.id === p.title?.manager?.integration);
       const importRead = o.to === 'manager' && (manager?.actions || []).some(a => a.id === 'import-file' && a.access !== 'act');
       return html`${MQ.kv([
-        ...(plan.checks || []).map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]),
+        ...(plan.checks || []).map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]),
         ['Steps', (plan.steps || []).map(x => fmt.cap(String(x.kind).replace(/_/g, ' '))).join(' › ')],
         ['Name', o.name ? html`<code>${o.name}</code>` : ''],
         ['Release group', o.group ? html`${o.group}${n?.why ? html` <span class="muted">${n.why}</span>` : ''}` : ''],

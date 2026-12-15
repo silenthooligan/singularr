@@ -217,7 +217,7 @@ async fn fail_unreadable(pool: &PgPool, journal: &Journal, id: i64) -> Result<bo
 /// Evaluate intake through this intent. Approving a later episode from the owner screen
 /// settles earlier reservations in the same order as the scheduled worker. Every lock wait of
 /// its transaction is bounded ([`VIEWER_WAIT`]); one that runs out fails with 55P03.
-pub(super) async fn process_one(
+pub async fn process_one(
     pool: &PgPool,
     journal: &Journal,
     rules: &Rules,
@@ -243,9 +243,25 @@ pub(super) async fn process_one(
         } else {
             Vec::new()
         };
-        let outcome = shadow_outcome(&queued, rules, &others, held);
+        let mut outcome = shadow_outcome(&queued, rules, &others, held);
+        // A request of a viewer set to automatic approval is marked to be approved at once: the
+        // fulfillment, woken at the commit, reads the title's record (TMDB may take seconds, so
+        // never in this transaction) and approves it under the rules' outcome, as the owner's
+        // Approve does. A refusal (declined, no Native library) leaves it as recorded.
+        let auto = queued.seerr_user_id.is_none()
+            && super::native::auto_approves(tx.conn(), queued.id).await?;
+        if auto {
+            outcome["auto_approve"] = Value::Bool(true);
+        }
         if record_outcome(&mut tx, &queued, outcome).await? {
             handled += 1;
+            if auto {
+                sqlx::query("SELECT pg_notify($1, $2)")
+                    .bind(super::native::CHANNEL)
+                    .bind(queued.id.to_string())
+                    .execute(tx.conn())
+                    .await?;
+            }
         }
     }
     tx.commit().await?;
@@ -432,8 +448,10 @@ pub async fn list_scoped(
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
-    if scope.is_some_and(|word| word != "episode") {
-        return Err(AppError::bad_request("Use episode for the intent scope."));
+    if scope.is_some_and(|word| !matches!(word, "episode" | "native")) {
+        return Err(AppError::bad_request(
+            "Use episode or native for the intent scope.",
+        ));
     }
     let state = state.map(str::trim).filter(|s| !s.is_empty());
     if let Some(s) = state
@@ -444,7 +462,7 @@ pub async fn list_scoped(
         )));
     }
     let paging = Paging::new(page, per_page);
-    let (items, total) = store::list_intents(pool, state, scope.is_some(), paging).await?;
+    let (items, total) = store::list_intents(pool, state, scope, paging).await?;
     Ok(Page::new(items, paging, total))
 }
 
@@ -465,6 +483,9 @@ mod tests {
         RequestIntent {
             id: 7,
             episode_state: None,
+            native_state: None,
+            native_reason: None,
+            native_seasons: None,
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
             seerr_user_id: Some(user),

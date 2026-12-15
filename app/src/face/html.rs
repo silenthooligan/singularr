@@ -842,7 +842,7 @@ pub fn episode_picker(
             .map(String::as_str)
             .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
         let action = match state {
-            None | Some("catalogOnly" | "needsIdentity") => {
+            None | Some("catalogOnly" | "needsIdentity" | "declined") => {
                 let (caption, explanation) = match state {
                     Some("needsIdentity") => (
                         "Confirm episode",
@@ -852,6 +852,9 @@ pub fn episode_picker(
                         "Request episode",
                         "In the catalog. Playback in Plex is unconfirmed.",
                     ),
+                    // Declined by the owner (#66): the reason is in My requests, and the episode
+                    // may be asked for again.
+                    Some("declined") => ("Request again", "Declined. See My requests for why."),
                     _ => ("Request episode", ""),
                 };
                 match ep.tmdb_episode_id {
@@ -877,11 +880,13 @@ pub fn episode_picker(
                 let label = match s {
                     "requested" => "Awaiting approval",
                     "approved" => "Approved",
+                    "downloading" => "Downloading",
                     "importing" => "Import in progress",
                     "awaitingPlex" => "Imported · Waiting for Plex",
                     "available" => "Available",
                     "processing" => "Processing",
                     "recorded" => "Recorded",
+                    "failed" => "Failed",
                     _ => "Status unavailable",
                 };
                 format!(
@@ -924,11 +929,17 @@ pub fn episode_picker(
 
 /// The words of one of the person's requests.
 fn request_status(r: &FaceMyRequest) -> String {
+    // An episode request waiting for the owner asks its viewer to confirm the episode, Native or
+    // not: an episode import through a manager may still take it.
     if r.needs_identity
         && matches!(r.status.as_str(), "requested" | "approved")
         && r.gate.as_deref() != Some("decline")
     {
         return "Confirm the episode to continue".into();
+    }
+    // A Native request reads the owner's state, in the same words.
+    if r.native {
+        return crate::requests::native::label(&r.status).to_string();
     }
     match (r.source.as_str(), r.status.as_str()) {
         ("intent", status)
@@ -1017,7 +1028,10 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
             let reason = r
                 .gate_reason
                 .as_deref()
-                .filter(|_| r.source == "intent" && r.episode_number.is_none())
+                .filter(|_| {
+                    r.source == "intent"
+                        && (r.episode_number.is_none() || (r.native && r.status == "declined"))
+                })
                 .map(|g| format!(r#"<span class="rq-facts">{}</span>"#, esc(g)))
                 .unwrap_or_default();
             out.push_str(&format!(
@@ -1371,6 +1385,71 @@ mod tests {
         }
     }
 
+    /// Requests fulfilled by Singularr (#66) on the season page and in My requests: Downloading and
+    /// Failed read as such, an episode the owner declined may be asked again, and an episode request
+    /// waiting for the owner asks its viewer to confirm the episode, as an episode request did
+    /// before.
+    #[test]
+    fn native_episode_requests_read_their_own_states() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let season = crate::metadata::records::season_record(
+            42,
+            1,
+            &serde_json::json!({
+                "season_number": 1, "episodes": [
+                    {"id": 81, "episode_number": 1, "name": "First"}, {"id": 82, "episode_number": 2, "name": "Second"}
+                ]
+            }),
+        )
+        .unwrap();
+        for (state, words) in [("downloading", "Downloading"), ("failed", "Failed")] {
+            let states = [(1, state.to_owned())].into_iter().collect();
+            let page = episode_picker(&shell, 42, &season, &states, None);
+            assert!(
+                page.contains("S01E01 status: ") && page.contains(words),
+                "{state}"
+            );
+            assert!(!page.contains("Request S01E01") && !page.contains("Status unavailable"));
+        }
+        let states = [(1, "declined".to_owned())].into_iter().collect();
+        let page = episode_picker(&shell, 42, &season, &states, None);
+        assert!(page.contains("Declined") && page.contains("Request again"));
+        assert!(page.contains("Request S01E01") && page.contains("Request S01E02"));
+
+        let mut item = FaceMyRequest {
+            needs_identity: true,
+            source: "intent".into(),
+            id: 10,
+            kind: "show".into(),
+            tmdb_id: Some(42),
+            seasons: vec![1],
+            episode_number: Some(1),
+            title: Some("Signal Coast".into()),
+            year: None,
+            asked_at: Utc::now(),
+            status: "requested".into(),
+            gate: Some("approve".into()),
+            gate_reason: Some("Within the season limit".into()),
+            poster_path: None,
+            is_4k: false,
+            native: true,
+        };
+        assert_eq!(request_status(&item), "Confirm the episode to continue");
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(page.contains("Confirm S01E01") && !page.contains("Within the season limit"));
+        item.needs_identity = false;
+        item.status = "declined".into();
+        item.gate_reason = Some("Not this one".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(page.contains("Declined") && page.contains("Not this one"));
+    }
+
     #[test]
     fn viewer_episode_progress_distinguishes_import_from_plex() {
         let viewer = person(false);
@@ -1396,6 +1475,7 @@ mod tests {
             gate_reason: Some("Superseded season rule".into()),
             poster_path: None,
             is_4k: false,
+            native: false,
         };
         for (status, label) in [
             ("requested", "Awaiting owner approval"),
@@ -1449,6 +1529,7 @@ mod tests {
             gate_reason: None,
             poster_path: None,
             is_4k: false,
+            native: false,
         };
         assert_eq!(requested(&[]), None);
         let older = ask(1, "movie", vec![], 30);

@@ -7,7 +7,8 @@
 //! schedule is written only when this start has its handler. The acts of the outbox (B10) are jobs
 //! of no schedule on the `acts` queue: each act's send and each read that confirms it.
 //!
-//! The runtime runs on a pool of its own ([`connections`]). The handlers write on the app's pool.
+//! The runtime runs on a pool of its own ([`connections`]), of one size whatever the integrations.
+//! The handlers write on the app's pool.
 //! The folder scans, the sync's passes, the processing rules and the intents write through a
 //! journal fenced by their run's lease: a run whose lease is lost commits nothing. A sync pass
 //! ends its job in the transaction that writes its pass row (`integration_health`). The index and
@@ -63,10 +64,11 @@ pub const WORKERS: [(&str, usize); 6] = [
 /// delivers the processing sends, the managers' acts (grab, search, import, remove), a download
 /// client's grab, the
 /// worker's changes (limits, pause, cancel, requeue, scan, watch, flow), the processing
-/// controller's writes to the worker (its flows and libraries, its runs' files) and its runs'
-/// hand-back to their managers (a processed file's import, a movie's profile change). Without
-/// the sync (`sync` false) each is held back: it fails before anything is sent. A rule's claim
-/// is settled then.
+/// controller's writes to the worker (its flows and libraries, its runs' files), its runs'
+/// hand-back to their managers (a processed file's import, a movie's profile change) and a
+/// Native import's placement of a file by the placement worker. Without the sync (`sync` false)
+/// each is held back: it fails before anything is sent. A rule's claim is settled then. The
+/// placement also holds by its own switch: its socket and `place`.
 pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
     let acts = crate::processing::sends::with(
         Outbox::new(pool.clone(), journal.clone()),
@@ -79,6 +81,8 @@ pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: 
     let acts = crate::acquire::grabs::with(acts, pool, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, engines, sync);
     let acts = crate::processing::handback::with(acts, pool, engines, sync);
+    let acts = crate::import::place::with(acts, pool, engines, sync);
+    let acts = crate::import::server::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
 }
 
@@ -131,7 +135,9 @@ pub fn workers(sync: Option<&EngineSet>) -> Vec<(&'static str, usize)> {
     out
 }
 
-/// The size of the runtime's own pool for these workers.
+/// The size of the runtime's own pool for these workers: its listener, tick and reaper, and one
+/// connection for each worker of the six fixed queues ([`WORKERS`], 13), 16 in all. The sync's
+/// workers share those (`runtime::SHARED`): the pool is the same size whatever the integrations.
 pub fn connections(sync: Option<&EngineSet>) -> u32 {
     runtime::connections(workers(sync).iter().map(|(_, n)| n).sum())
 }
@@ -965,7 +971,12 @@ mod tests {
             (listed("seerr:accounts"), listed("seerr:discover")),
             (None, None)
         );
-        assert_eq!(connections(None), 29);
+        // The fixed queues' workers each have a connection of the runtime's pool: 16 in all.
+        assert_eq!(
+            WORKERS.iter().map(|(_, n)| n).sum::<usize>(),
+            runtime::SHARED
+        );
+        assert_eq!(connections(None), 16);
 
         let without_roots = Config::from(&BTreeMap::from([(
             "DATABASE_URL",
@@ -978,6 +989,48 @@ mod tests {
                 .iter()
                 .all(|s| s.key != "folder:movie-folders")
         );
+    }
+
+    /// The runtime's own pool does not grow with the integrations (#250): ten more sync workers
+    /// leave its size as it is.
+    #[test]
+    fn ten_more_sync_workers_leave_the_runtime_s_pool_as_it_is() {
+        let engines = |extra: &[(&'static str, &'static str)]| {
+            let mut env = BTreeMap::from([
+                ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+                ("RADARR_URL", "http://radarr.example.test:7878"),
+                ("RADARR_API_KEY", "test-only"),
+            ]);
+            env.extend(extra.iter().copied());
+            let config = Config::from(&env).unwrap();
+            let allow = crate::engines::service::allowlist(&config).unwrap();
+            let out = crate::core::outbound::Outbound::new(allow, Duration::from_secs(5)).unwrap();
+            EngineSet::from_config(&config, &out)
+        };
+        let one = engines(&[]);
+        let more = engines(&[
+            ("SONARR_URL", "http://sonarr.example.test:8989"),
+            ("SONARR_API_KEY", "test-only"),
+            ("QBIT_URL", "http://qbit.example.test:8080"),
+            ("QBIT_USER", "test"),
+            ("QBIT_PASS", "test-only"),
+            ("DELUGE_URL", "http://deluge.example.test:8112"),
+            ("DELUGE_PASS", "test-only"),
+            ("SABNZBD_URL", "http://sabnzbd.example.test:8085"),
+            ("SABNZBD_API_KEY", "test-only"),
+            ("PLEX_URL", "http://plex.example.test:32400"),
+            ("PLEX_TOKEN", "test-only"),
+            ("TRANSMISSION_URL", "http://transmission.example.test:9091"),
+            ("NZBGET_URL", "http://nzbget.example.test:6789"),
+        ]);
+        let count = |e: &EngineSet| workers(Some(e)).iter().map(|(_, n)| n).sum::<usize>();
+        assert!(
+            count(&more) >= count(&one) + 10,
+            "{} sync workers against {}",
+            count(&more),
+            count(&one)
+        );
+        assert_eq!(connections(Some(&more)), connections(Some(&one)));
     }
 
     #[test]

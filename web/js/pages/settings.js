@@ -44,10 +44,20 @@
     async render(root, ws) {
       const st = await MQ.data('settings.json');
       const sections = (st.sections || []).filter(s => s && s.id);
+      /* The color scheme is this browser's own choice (Dark, Light or System, drawn on Appearance). The themes are
+         retired, so a server that still sends its theme field has it left off the page, and a group it leaves empty goes. */
+      for (const s of sections) {
+        s.groups = (s.groups || []).flatMap(g => {
+          const fields = (g.fields || []).filter(f => f.key !== 'appearance.theme');
+          return fields.length || !(g.fields || []).length ? [{ ...g, fields }] : [];
+        });
+      }
       /* Live, but the server does not answer /settings yet: the values are the sample's and nothing can be saved. */
       const sampledSettings = MQ.live && MQ.sampled.has('settings.json');
       const allFields = () => sections.flatMap(s => (s.groups || []).flatMap(g => g.fields || []));
       MQ.cfg.applyDemo(allFields());
+      /* The processing setup a file pins is set in the flows folder's controller file or its library template. */
+      for (const f of allFields()) if (f.source === 'file' && f.key.startsWith('integrations.processing.')) f.fileLabel = 'the flows folder';
       const order = (MQ.SETTINGS || []).map(x => x[0]);
       sections.sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
       const iconOf = id => (MQ.SETTINGS || []).find(x => x[0] === id)?.[2] || 'settings';
@@ -86,14 +96,15 @@
         host.innerHTML = String(html`${MQ.head({ title: s.label, crumbs: [{ label: 'Settings', href: MQ.to('settings') }, { label: s.label }], actions: actionsFor(s) })}
           ${locked ? MQ.callout('Sample values', 'Settings cannot be saved on this server', 'warn') : ''}
           <div data-panels="top"></div>
-          ${groups.map(g => group(g, { locked, widgets: WIDGETS, userSection: s.id === 'appearance' }))}
+          ${s.id === 'appearance' ? schemeChoice() : ''}
+          ${groups.map(g => group(g, { locked, userSection: s.id === 'appearance' }))}
           ${s.id === 'appearance' ? html`<fieldset class="mq-rating-prefs"><legend>Ratings on posters</legend><p>Choose which sources appear on posters in this browser. Title pages show every available source.</p>
             <div>${Object.entries(MQ.ratingDisplay.sources).map(([id, source]) => html`<label><input type="checkbox" data-card-source="${id}" ${MQ.ratingDisplay.selected().includes(id) ? 'checked' : ''}>${source.label}</label>`)}</div></fieldset>` : ''}
           <div data-panels="bottom"></div>`);
         $('#st-section', root).replaceChildren(host);
-        ctl = wire(host, groups, { locked, widgets: WIDGETS, userSection: s.id === 'appearance', confirm: confirmSave,
-          onChange: (f, v) => { preview(f, v); if (f.key === PATH) pathNeed(v); },
-          onDiscard: g => { undoPreview(g); pathNeed(); },
+        ctl = wire(host, groups, { locked, userSection: s.id === 'appearance', confirm: confirmSave,
+          onChange: (f, v) => { if (f.key === PATH) pathNeed(v); },
+          onDiscard: () => { pathNeed(); },
           onSaved: (...saved) => { applySaved(...saved); pathNeed(); } });
         pathNeed();
         host.querySelector('.mq-rating-prefs')?.addEventListener('change', () => {
@@ -122,48 +133,44 @@
         }[s.id] || '';
       }
 
-      /* ------------------------------------------------- appearance widgets */
-      /* The theme field: cards that preview each theme with its own colors, read from the stylesheet. */
-      function themeTokens() {
-        const out = {};
+      /* ------------------------------------------------- appearance: the color scheme */
+      /* Dark, Light and System as cards that preview each with its own colors, read from the stylesheet. The choice
+         applies at once and is kept in this browser (MQ.setScheme), like the ratings on posters; System shows the
+         scheme the device asks for now. */
+      function schemeTokens() {
+        const out = { dark: {}, light: {} };
         const walk = list => {
           for (const r of list) {
             if (typeof CSSMediaRule !== 'undefined' && r instanceof CSSMediaRule) continue;
             if (r.cssRules && !r.selectorText) { walk(r.cssRules); continue; }
-            const sel = r.selectorText || '';
-            const m = sel === ':root' ? ['', 'horizon'] : /^:root\[data-theme="([a-z0-9-]+)"\]$/.exec(sel);
-            if (!m) continue;
-            const into = (out[m[1]] ||= {});
-            for (const p of r.style) if (p.startsWith('--')) into[p] = r.style.getPropertyValue(p).trim();
+            const into = r.selectorText === ':root' ? out.dark : r.selectorText === ':root[data-scheme="light"]' ? out.light : null;
+            if (into) for (const p of r.style) if (p.startsWith('--')) into[p] = r.style.getPropertyValue(p).trim();
           }
         };
         for (const sh of document.styleSheets) { try { walk(sh.cssRules); } catch { /* another origin */ } }
-        for (const k of Object.keys(out)) if (k !== 'horizon') out[k] = { ...out.horizon, ...out[k] };
+        out.light = { ...out.dark, ...out.light };
         return out;
       }
-      const WIDGETS = {
-        theme(f, value, id, off) {
-          const tokens = themeTokens();
-          return html`<div class="st-themes" id="${id}" role="radiogroup" aria-label="${f.label}">${(f.options || []).map(o => {
-            const k = tokens[o.value] || tokens.horizon || {}; const v = n => k['--' + n] || '';
-            return html`<button type="button" class="st-theme" data-theme-pick="${o.value}" role="radio" aria-checked="${String(o.value) === String(value)}" aria-pressed="${String(o.value) === String(value)}"${raw(off ? ' disabled' : '')}>
-              <span class="st-preview" style="--p-bg:${v('bg')};--p-sunk:${v('sunk')};--p-raised:${v('raised')};--p-line:${v('line')};--p-text:${v('text')};--p-text2:${v('text-2')};--p-accent:${v('accent')};--p-ok:${v('ok')};--p-warn:${v('warn')};--p-bad:${v('bad')};--p-proc:${v('proc')}">
-                <span class="st-p-side"><i></i><i></i><i></i><i></i></span><span class="st-p-main"><span class="st-p-title"></span><span class="st-p-line"></span><span class="st-p-line st-p-line--short"></span><span class="st-p-row"><i data-c="ok"></i><i data-c="warn"></i><i data-c="bad"></i><i data-c="proc"></i></span><span class="st-p-btn"></span></span></span>
-              <span class="st-theme-name"><b>${o.label || o.value}</b>${String(o.value) === String(f.default) ? html`<span class="mq-badge mq-badge--line">Default</span>` : ''}<span class="st-theme-check">${icon('check', 'mq-icon--sm')}</span></span>
-              <span class="st-swatches">${[['bg', 'Page'], ['raised', 'Controls'], ['text', 'Text'], ['accent', 'Accent'], ['ok', 'Healthy'], ['warn', 'Waiting'], ['bad', 'Problem'], ['proc', 'Processing']].map(([n, w]) => html`<i style="--c:${v(n)}" data-tip="${w}"></i>`)}</span></button>`;
-          })}</div>`;
-        },
-        read: { theme: row => $('[data-theme-pick][aria-pressed="true"]', row)?.dataset.themePick },
-      };
-      const setTheme = t => { if (!t || t === 'horizon') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t; };
-      const storedTheme = () => { try { return localStorage.getItem('mq:theme') || 'horizon'; } catch { return 'horizon'; } };
+      function schemeChoice() {
+        const tokens = schemeTokens(); const now = MQ.scheme();
+        const device = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        const card = ([v, label]) => {
+          const k = tokens[v === 'system' ? device : v]; const c = n => k['--' + n] || '';
+          return html`<button type="button" class="st-theme" data-scheme-pick="${v}" role="radio" aria-checked="${String(v === now)}">
+            <span class="st-preview" style="--p-bg:${c('bg')};--p-sunk:${c('sunk')};--p-raised:${c('raised')};--p-line:${c('line')};--p-text:${c('text')};--p-text2:${c('text-2')};--p-accent:${c('accent')};--p-ok:${c('ok')};--p-warn:${c('warn')};--p-bad:${c('bad')};--p-proc:${c('proc')}">
+              <span class="st-p-side"><i></i><i></i><i></i><i></i></span><span class="st-p-main"><span class="st-p-title"></span><span class="st-p-line"></span><span class="st-p-line st-p-line--short"></span><span class="st-p-row"><i data-c="ok"></i><i data-c="warn"></i><i data-c="bad"></i><i data-c="proc"></i></span><span class="st-p-btn"></span></span></span>
+            <span class="st-theme-name"><b>${label}</b>${v === 'system' ? html`<small>${device === 'light' ? 'Light now' : 'Dark now'}</small>` : ''}<span class="st-theme-check">${icon('check', 'mq-icon--sm')}</span></span>
+            <span class="st-swatches">${[['bg', 'Page'], ['raised', 'Controls'], ['text', 'Text'], ['accent', 'Accent'], ['ok', 'Healthy'], ['warn', 'Waiting'], ['bad', 'Problem'], ['proc', 'Processing']].map(([n, w]) => html`<i style="--c:${c(n)}" data-tip="${w}"></i>`)}</span></button>`;
+        };
+        return html`<section class="mq-panel st-group" data-group="scheme" id="group-scheme"><header class="st-ghead"><div><h3>Color scheme</h3><p>Kept in this browser. System follows the device's light or dark setting.</p></div></header>
+          <div class="st-rows"><div class="st-row st-row--solo" data-key="scheme"><div class="st-row-label"><span class="sr">Color scheme</span></div>
+            <div class="st-row-control"><div class="st-themes" role="radiogroup" aria-label="Color scheme">${MQ.SCHEMES.map(card)}</div></div></div></div></section>`;
+      }
       root.addEventListener('click', e => {
-        const b = e.target.closest('[data-theme-pick]'); if (!b || b.disabled) return;
-        $$('[data-theme-pick]', b.parentElement).forEach(x => { x.setAttribute('aria-pressed', String(x === b)); x.setAttribute('aria-checked', String(x === b)); });
-        b.dispatchEvent(new Event('input', { bubbles: true }));
+        const b = e.target.closest('[data-scheme-pick]'); if (!b) return;
+        MQ.setScheme(b.dataset.schemePick);
+        $$('[data-scheme-pick]', b.parentElement).forEach(x => x.setAttribute('aria-checked', String(x === b)));
       });
-      function preview(f, v) { if (f.widget === 'theme' || f.key === 'appearance.theme') setTheme(v); }
-      function undoPreview() { setTheme(storedTheme()); }
       /* The management path. The integrations answer it is judged by: live, a fresh read (null when it fails, never the
          sample); in the demo, the sample. */
       const PATH = 'general.managementPath';
@@ -176,7 +183,7 @@
         const d = await pathFacts();
         if (!d) return { message: "Couldn't load Integrations" };
         if (to === 'connected' && !MQ.stack.managersOf(d).length) return { errors: { [PATH]: MQ.stack.NEEDS_MANAGER }, message: "Couldn't save" };
-        return MQ.stack.confirmPath(to, !!d.nativeImport);
+        return MQ.stack.confirmPath(to, MQ.stack.places(d));
       }
       /* The Connected stack, saved or picked, with no manager configured: the need line under the path, with the managers
          to add. Drawn again after a save or a discard draws the group again. value: the value picked. */
@@ -200,7 +207,6 @@
         const put = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
         for (const k of keys) {
           const v = values[k];
-          if (k === 'appearance.theme') { put('mq:theme', v); setTheme(v); }
           if (k === 'appearance.density') { put('mq:density', v); document.documentElement.dataset.density = v; }
           if (k === 'appearance.startPage') put('mq:start', v);
           if (k === 'appearance.sidebar') {
@@ -446,7 +452,7 @@
               { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]), render: i => accessCell([i]) },
               { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${ago(i.lastSync)}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
-              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(i.type === 'prowlarr' ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
+              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(['prowlarr', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
             ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(id); } });
         };
         section.addEventListener('click', e => {
@@ -858,6 +864,10 @@
             }
           };
           populateSources(savedSource);
+          /* The linked section's folders as Plex sees them: each destination names its Plex folder among them. */
+          const plexLocations = () => sources.find(o => sourceKey(o.binding) === sourceSelect?.value)?.locations || [];
+          folderPicker?.setLocations(plexLocations());
+          sourceSelect?.addEventListener('change', () => folderPicker?.setLocations(plexLocations()));
           const managers = chosen => populate(manager, available.managers.map(m => ({id:m.id,label:m.name})), chosen, 'Choose a manager');
           managers(c.manager || current.discoveredManager || (creating && available.managers.length === 1 ? available.managers[0].id : null));
           const note = $('[data-management-note]', form);
@@ -909,6 +919,7 @@
             available = options.data[kind] || NONE;
             kindNote();
             populateSources(null);
+            folderPicker?.setLocations(plexLocations());
             modes();
             managers(available.managers.length === 1 ? available.managers[0].id : null); fields(null); nativeFields(); folderPicker.setKind(kind);
           });
@@ -1445,7 +1456,7 @@
               },
             });
             $('[data-stay]', dlg.el).addEventListener('click', () => dlg.close());
-            $('[data-leave]', dlg.el).addEventListener('click', () => { leave = true; dlg.close(); plexEditor?.discard(); ctl.discardAll(); undoPreview(); shownTab = current(); draw().then(() => scrollTo({ top: 0 })); });
+            $('[data-leave]', dlg.el).addEventListener('click', () => { leave = true; dlg.close(); plexEditor?.discard(); ctl.discardAll(); shownTab = current(); draw().then(() => scrollTo({ top: 0 })); });
             return;
           }
           shownTab = tab; draw().then(() => scrollTo({ top: 0 }));

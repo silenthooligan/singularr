@@ -13,6 +13,8 @@
 //! - `acts`: their delivery through the outbox: the send, the read that confirms it, the events.
 //! - `grabs`: a release a Native search found, sent to a download client as an act, and the
 //!   record of what it was grabbed for.
+//! - `wanted`: what a Native library's monitoring choices cover and the state each scope of a
+//!   title reads; what the library holds, and whether an episode has aired.
 
 pub mod acts;
 pub mod episode;
@@ -23,3 +25,4 @@ pub mod native;
 pub mod refusal;
 pub mod service;
 pub mod verdict;
+pub mod wanted;

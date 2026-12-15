@@ -143,6 +143,12 @@ pub struct Bootstrap {
     /// a listed proxy's identity headers count. The doctor fails it.
     pub metrics_token_is_edge_token: bool,
     pub http_timeout: Duration,
+    /// Password sign-in for the owner (`SINGULARR_PASSWORD_SIGN_IN`, `on` unless `off`).
+    pub password_sign_in: bool,
+    /// A signed-in session ends after this long without use (`SINGULARR_SESSION_IDLE_SECS`).
+    pub session_idle: Duration,
+    /// A signed-in session ends this long after it started (`SINGULARR_SESSION_MAX_SECS`).
+    pub session_limit: Duration,
 }
 
 impl Bootstrap {
@@ -160,7 +166,10 @@ impl Bootstrap {
             .ok_or(ConfigError::Missing("DATABASE_URL"))?;
         let owner_emails = set(env, "SINGULARR_OWNER_EMAILS").unwrap_or_default();
         if owner_emails.is_empty() {
-            warnings.push("SINGULARR_OWNER_EMAILS is empty: no owner sign-in".to_string());
+            warnings.push(
+                "SINGULARR_OWNER_EMAILS is empty: nobody signs in as the owner through a proxy"
+                    .to_string(),
+            );
         }
         // No proxy is trusted until one is listed (`identity`).
         let trusted_proxies = set(env, "SINGULARR_TRUSTED_PROXY_IPS");
@@ -182,6 +191,27 @@ impl Bootstrap {
             token("SINGULARR_METRICS_TOKEN"),
         );
         let metrics_token_is_edge_token = metrics_token.is_some() && metrics_token == edge_token;
+        // Password sign-in is on unless it is switched off; a word that is neither is a warning
+        // and leaves it on.
+        let password_sign_in = match set(env, "SINGULARR_PASSWORD_SIGN_IN")
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("on" | "true" | "1" | "yes") => true,
+            Some("off" | "false" | "0" | "no") => false,
+            Some(_) => {
+                warnings.push(
+                    "SINGULARR_PASSWORD_SIGN_IN is neither on nor off: password sign-in stays on"
+                        .to_string(),
+                );
+                true
+            }
+        };
+        if !password_sign_in && edge_token.is_none() {
+            warnings.push(
+                "SINGULARR_PASSWORD_SIGN_IN is off and no proxy signs the owner in (SINGULARR_EDGE_TOKEN): only API keys reach the API".to_string(),
+            );
+        }
         Ok(Bootstrap {
             database_url,
             db_max_connections: set(env, "SINGULARR_DB_MAX_CONNECTIONS")
@@ -197,6 +227,15 @@ impl Bootstrap {
             metrics_token_placeholder: placeholder("SINGULARR_METRICS_TOKEN"),
             metrics_token_is_edge_token,
             http_timeout: seconds(env, "SINGULARR_HTTP_TIMEOUT_SECS", 30, 5, warnings),
+            password_sign_in,
+            session_idle: seconds(env, "SINGULARR_SESSION_IDLE_SECS", 43_200, 300, warnings),
+            session_limit: seconds(
+                env,
+                "SINGULARR_SESSION_MAX_SECS",
+                2_592_000,
+                3_600,
+                warnings,
+            ),
         })
     }
 }

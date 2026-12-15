@@ -24,6 +24,7 @@ use singularr::core::{db, store as core_store};
 use singularr::engines::service::{EngineSet, allowlist, statuses};
 use singularr::homemovies::service::HomeMovies;
 use singularr::lifecycle::jobs as runtime_jobs;
+use singularr::lifecycle::plex_runtime::Lease;
 use singularr::metadata::service::ProviderSet;
 use singularr::music::service::MusicLibrary;
 use singularr::plays::model::{PlayRecord, from_history_play, from_server_play};
@@ -59,6 +60,13 @@ struct TestDb {
 impl TestDb {
     /// `None` when no test server is configured.
     async fn new(test: &str) -> Option<TestDb> {
+        let t = TestDb::bare(test).await?;
+        db::migrate(&t.pool).await.expect("the migrations apply");
+        Some(t)
+    }
+
+    /// A database of its own with no migration applied: a test of a migration applies them.
+    async fn bare(test: &str) -> Option<TestDb> {
         let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
             // The gate sets SINGULARR_TEST_DATABASE=required: a skip fails there.
             assert!(
@@ -93,8 +101,14 @@ impl TestDb {
             .connect(&format!("{base}/{name}"))
             .await
             .expect("connect to the test database");
-        db::migrate(&pool).await.expect("the migrations apply");
         Some(TestDb { pool, admin, name })
+    }
+
+    /// The address of this database, for a process of its own (a Plex runtime's lease).
+    fn url(&self) -> String {
+        let admin = std::env::var("SINGULARR_TEST_DATABASE_URL").unwrap();
+        let base = admin.rsplit_once('/').map(|(b, _)| b).unwrap_or(&admin);
+        format!("{base}/{}", self.name)
     }
 
     async fn drop_db(self) {
@@ -135,7 +149,19 @@ fn make_deps(pool: &PgPool, recorded: &Arc<Recorded>) -> PlaysDeps {
     )
 }
 
+/// The machine identifier of the fixtures' Plex server (`plex_root.json`), and another server's.
+const MACHINE: &str = "0123456789abcdef";
+const OTHER_MACHINE: &str = "fedcba9876543210";
+
+/// The Plex server says which server it is: `machine`.
+fn record_identity(recorded: &Recorded, machine: &str) {
+    let mut root: Value = serde_json::from_str(&fixture("plex_root.json")).unwrap();
+    root["MediaContainer"]["machineIdentifier"] = json!(machine);
+    recorded.answer(Method::Get, &format!("{PLEX}/"), 200, &root.to_string());
+}
+
 fn record_server(recorded: &Recorded) {
+    record_identity(recorded, MACHINE);
     let at = |path: &str| format!("{PLEX}{path}");
     recorded.answer(
         Method::Get,
@@ -2054,7 +2080,10 @@ async fn the_history_sorts_and_filters_and_each_address_is_placed() {
             {"id": "jellyfin", "kind": "jellyfin", "name": "jellyfin"}
         ])
     );
-    assert_eq!(options["people"][0], json!({"id": 2, "name": "friend"}));
+    assert_eq!(
+        options["people"][0],
+        json!({"id": 2, "name": "friend", "server": "plex"})
+    );
     assert_eq!(
         (
             options["players"][0].clone(),
@@ -2185,13 +2214,16 @@ fn quick() -> Timing {
 }
 
 /// The plays schedules of the test configuration (a Plex server and Tautulli) as a start writes
-/// them, the location database's aside: `kinds` picks them. No first run waits.
+/// them, the location database's aside: `kinds` picks them. No run is due before a test asks for
+/// one: a run the runtime started by itself at its start would race the test's own (a second
+/// reading of a playing session moves the play's last reading, so its stop).
 fn plays_schedules(deps: &PlaysDeps, kinds: &[&str]) -> Vec<Schedule> {
     runtime_jobs::schedules(deps.settings.config(), &deps.settings, Some(&deps.engines))
         .into_iter()
         .filter(|s| kinds.contains(&s.kind.as_str()))
         .map(|mut s| {
             s.jitter = Duration::ZERO;
+            s.first = Duration::from_secs(3600);
             s
         })
         .collect()
@@ -2261,14 +2293,14 @@ async fn next_in(pool: &PgPool, key: &str) -> f64 {
     .unwrap()
 }
 
-/// A play of the sessions: its session, whether it is open, its watched seconds, when it was last
-/// written.
+/// A play of the sessions: its session, whether it is open, its watched seconds, its last
+/// reading.
 type SessionPlay = (Option<String>, bool, Option<i32>, DateTime<Utc>);
 
 /// The plays the sessions told of, oldest first. The histories' plays are left out.
 async fn session_plays(pool: &PgPool) -> Vec<SessionPlay> {
     sqlx::query_as(
-        "SELECT session_id, stopped_at IS NULL, watched_secs, updated_at FROM plays
+        "SELECT session_id, stopped_at IS NULL, watched_secs, last_seen_at FROM plays
          WHERE session_id IS NOT NULL ORDER BY id",
     )
     .fetch_all(pool)
@@ -2696,7 +2728,9 @@ async fn a_failed_sessions_run_is_tried_again_soon_while_something_plays() {
 }
 
 /// A reading whose write fails leaves the sessions followed as they were. The session it saw end
-/// ends at the next reading that is written, as of the last reading that saw it.
+/// ends at the next reading that is written, as of the last reading that saw it. However many
+/// runs read it playing before it ended, its stop is the last of them: the play's own last
+/// reading, as written.
 #[tokio::test]
 async fn a_failed_write_keeps_the_stop() {
     let Some(t) = TestDb::new("plays_unwritten").await else {
@@ -2727,7 +2761,14 @@ async fn a_failed_write_keeps_the_stop() {
         200,
         &fixture("plex_sessions_idle.json"),
     );
+    // A run asked for waits for any run that is going on: once it ended, every reading sees the
+    // session gone, and the play's last reading is the one written.
     failed(&t.pool, "plex:sessions").await;
+    let last: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_seen_at FROM plays WHERE session_id IS NOT NULL")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
     // The play is still followed: the next reading comes soon.
     assert_eq!(next_in(&t.pool, "plex:sessions").await, 10.0);
     assert!(session_plays(&t.pool).await[0].1);
@@ -2743,9 +2784,10 @@ async fn a_failed_write_keeps_the_stop() {
             .fetch_one(&t.pool)
             .await
             .unwrap();
-    // The one reading that saw it.
-    assert_eq!(stopped, Some(started));
-    assert!(started < seen);
+    // The last reading that saw it.
+    assert!(last.is_some());
+    assert_eq!(stopped, last);
+    assert!(started < seen && started <= stopped.unwrap());
     running.stop().await;
     t.drop_db().await;
 }
@@ -2932,7 +2974,7 @@ async fn a_session_that_goes_on_to_the_next_episode_is_two_plays() {
     let mut before = plays::Following::default();
     assert_eq!(before.read(&deps, &server).await.unwrap(), 1);
     let written: DateTime<Utc> =
-        sqlx::query_scalar("SELECT updated_at FROM plays WHERE rating_key = '5003'")
+        sqlx::query_scalar("SELECT last_seen_at FROM plays WHERE rating_key = '5003'")
             .fetch_one(&t.pool)
             .await
             .unwrap();
@@ -2954,6 +2996,2609 @@ async fn a_session_that_goes_on_to_the_next_episode_is_two_plays() {
             four[3].3
         ),
         (Some("5003"), Some(written), Some("5004"), None)
+    );
+    t.drop_db().await;
+}
+
+// Identity across change: a moved, rebuilt or reinstalled service -----------------------------------
+
+/// The test configuration without its Plex server: Tautulli alone, as after the owner removed the
+/// Plex connection.
+fn deps_without_plex(pool: &PgPool, recorded: &Arc<Recorded>) -> PlaysDeps {
+    let env = BTreeMap::from([
+        ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+        ("SINGULARR_OWNER_EMAILS", "owner@example.com"),
+        ("TAUTULLI_URL", TAUTULLI),
+        ("TAUTULLI_API_KEY", KEY),
+    ]);
+    let config = Config::from(&env).unwrap();
+    let out = Outbound::with_transport(allowlist(&config).unwrap(), recorded.clone());
+    PlaysDeps::new(
+        pool.clone(),
+        Journal::new(),
+        Arc::new(EngineSet::from_config(&config, &out)),
+        Arc::new(Settings::new(&config, &env, None)),
+    )
+}
+
+/// A start of the application after one that read the fixtures' Plex server at another address:
+/// it takes the Plex runtime's lease with this address (`None`: no Plex server any more), as a
+/// start takes it. One lease per test: a dropped lease's session lets go of its lock a moment
+/// later.
+async fn switch_plex(t: &TestDb, url: Option<&'static str>) {
+    sqlx::query(
+        "UPDATE plex_runtime SET revision = 0, integration = 'plex',
+                endpoint_hash = 'endpoint-before', credential_hash = NULL
+         WHERE singleton",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let database = t.url();
+    let mut env = BTreeMap::from([("DATABASE_URL", database.as_str())]);
+    if let Some(url) = url {
+        env.insert("PLEX_URL", url);
+        env.insert("PLEX_TOKEN", "plex-token");
+    }
+    let config = Config::from(&env).unwrap();
+    drop(Lease::acquire(&config, 0).await.unwrap());
+}
+
+/// How many plays each server holds, by its id.
+async fn plays_by_server(pool: &PgPool) -> Vec<(String, i64)> {
+    sqlx::query_as("SELECT server, count(*) FROM plays GROUP BY server ORDER BY server")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Each play's stop, by its id.
+async fn stops(pool: &PgPool) -> Vec<(i64, Option<DateTime<Utc>>)> {
+    sqlx::query_as("SELECT id, stopped_at FROM plays ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The plays Tautulli's row `id` names, oldest first: (account, item).
+async fn by_tautulli_all(pool: &PgPool, id: i64) -> Vec<(Option<i64>, Option<String>)> {
+    sqlx::query_as("SELECT account_id, rating_key FROM plays WHERE tautulli_id = $1 ORDER BY id")
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The review's sequence A (finding 1): the owner removes the Plex connection, and Tautulli is
+/// read on alone, its newest days and then all of it. Each play stays one play of the Plex
+/// server, the owner's plays the owner account's, and no stop changes.
+#[tokio::test]
+async fn a_disconnected_plex_keeps_each_play_once_and_its_owner() {
+    let Some(t) = TestDb::new("plays_disconnect").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    record_tautulli(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let history = deps.engines.play_history.clone().unwrap();
+    plays::server_history_pass(&deps, &server).await.unwrap();
+    plays::tautulli_pass(&deps, &history, true).await.unwrap();
+    assert_eq!(count(&t.pool).await, 53);
+    let before = stops(&t.pool).await;
+
+    switch_plex(&t, None).await;
+    let alone = deps_without_plex(&t.pool, &recorded);
+    let tautulli = alone.engines.play_history.clone().unwrap();
+    for whole in [false, true] {
+        let pass = plays::tautulli_pass(&alone, &tautulli, whole)
+            .await
+            .unwrap();
+        assert_eq!(pass.counts["new"], 0, "whole: {whole}");
+    }
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![("plex".to_string(), 53)]
+    );
+    assert_eq!(stops(&t.pool).await, before);
+    let owner = by_tautulli(&t.pool, 6671).await;
+    assert_eq!((owner.0, owner.2), (Some(8690), Some(1)));
+    t.drop_db().await;
+}
+
+/// The review's sequence B (finding 1): the owner gives the same Plex server another address.
+/// Nothing about its plays changes: not their server, not their stops, not the play that is
+/// open. The history and Tautulli read on from where they stood.
+#[tokio::test]
+async fn a_new_address_of_the_same_plex_server_changes_no_play() {
+    let Some(t) = TestDb::new("plays_readdress").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    record_tautulli(&recorded);
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        &session("playing", 60),
+    );
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let history = deps.engines.play_history.clone().unwrap();
+    plays::server_history_pass(&deps, &server).await.unwrap();
+    plays::tautulli_pass(&deps, &history, true).await.unwrap();
+    let mut following = plays::Following::default();
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 1);
+    assert_eq!(count(&t.pool).await, 54);
+    let before = stops(&t.pool).await;
+
+    switch_plex(&t, Some(PLEX)).await;
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![("plex".to_string(), 54)]
+    );
+    assert_eq!(stops(&t.pool).await, before);
+    let open = session_plays(&t.pool).await;
+    assert_eq!((open.len(), open[0].1), (1, true), "{open:?}");
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "No new entries"
+    );
+    let again = plays::tautulli_pass(&deps, &history, true).await.unwrap();
+    assert_eq!(again.counts["new"], 0);
+    assert_eq!(count(&t.pool).await, 54);
+    t.drop_db().await;
+}
+
+/// Another Plex server behind the address the fixtures' server had: its machine identifier says
+/// so (finding 1). The first server's plays are retired as they were: its open play is closed at
+/// its last reading, no other play is given a stop. The other server's history is read from its
+/// start. The first server's keys name nothing of the other's (finding 3): no retired play is
+/// linked by key, nor a play Tautulli tells of from before the change. The filter offers the
+/// server in use alone, and every play counts once.
+#[tokio::test]
+async fn another_plex_server_behind_the_address_is_another_server() {
+    let Some(t) = TestDb::new("plays_other_server").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        &session("playing", 60),
+    );
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "40 entries, 40 new plays"
+    );
+    let mut following = plays::Following::default();
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 1);
+
+    // The other server: an identifier of its own and a history of two entries, numbered from 1.
+    // Its item 139879 is not the first server's (The Odyssey there).
+    record_identity(&recorded, OTHER_MACHINE);
+    let an_hour_ago = Utc::now() - chrono::Duration::hours(1);
+    let mut first = history_entry(1, an_hour_ago);
+    first["ratingKey"] = json!("139879");
+    let second = history_entry(2, an_hour_ago - chrono::Duration::minutes(5));
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions/history/all"),
+        200,
+        &history_page(&[first, second], 2),
+    );
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "2 entries, 2 new plays"
+    );
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![
+            ("plex".to_string(), 2),
+            ("retired:plex:0123456789abcdef".to_string(), 41)
+        ]
+    );
+    let history_stops: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM plays
+         WHERE stopped_at IS NOT NULL AND session_id IS NULL AND tautulli_id IS NULL",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(history_stops, 0, "a play of the history alone has no stop");
+    let (started, stopped): (DateTime<Utc>, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT started_at, stopped_at FROM plays WHERE session_id IS NOT NULL")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(stopped, Some(started), "the one reading that saw it");
+
+    // The catalog knows the other server's item 139879. Tautulli tells late of a play a month
+    // old: the first server's.
+    let title: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         VALUES ('test:another', 'movie', 900001, 'Another Movie', 'another movie', 2026)
+         RETURNING id",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO title_server (server, rating_key, title_id) VALUES ('plex', '139879', $1)",
+    )
+    .bind(title)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    plays::absorb_all(
+        &deps,
+        vec![sitting(
+            7001,
+            1,
+            "owner",
+            ("movie", "139879", "The Odyssey"),
+            None,
+            Utc::now() - chrono::Duration::days(30),
+            60,
+            ("direct play", "lan", "Android", "TV"),
+        )],
+    )
+    .await
+    .unwrap();
+    plays::housekeeping(&deps).await.unwrap();
+    let linked: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT server, history_id, tautulli_id FROM plays WHERE title_id IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, vec![("plex".to_string(), Some(1), None)]);
+
+    let app = app(&t.pool, &deps.journal, &recorded);
+    let options = owner_get(&app, "/api/v1/stats/options").await;
+    let offered: Vec<&str> = options["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["plex"]);
+    let all = owner_get(&app, "/api/v1/stats/overview?days=all").await;
+    assert_eq!(all["totals"]["plays"], 44);
+    t.drop_db().await;
+}
+
+/// Plays a release before 0071 retired at a new address of the same server (finding 1), whose
+/// entries the history had not told again before the upgrade (Plex removed then, or its next
+/// read not yet run): each comes back to the server when the history tells its entry again (the
+/// same entry, item, person and moment marked played), and is stored once. A retired play whose
+/// entry the history marks played at another moment stays retired.
+#[tokio::test]
+async fn a_play_an_earlier_release_retired_comes_back_with_its_entry() {
+    let Some(t) = TestDb::new("plays_come_back").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let base: DateTime<Utc> = DateTime::from_timestamp(Utc::now().timestamp() - 86_400, 0).unwrap();
+    let at = |id: i64| base + chrono::Duration::minutes(id - 2600);
+    // As the rename left them: entry 2001 of the history alone; a play its sessions followed,
+    // which the history marked played as entry 2002; entry 2003, marked played a minute later
+    // than the history says now.
+    let retired = [
+        (2001, at(2001), at(2001), None, None),
+        (
+            2002,
+            at(2002) - chrono::Duration::minutes(40),
+            at(2002),
+            Some("abc-1"),
+            Some(at(2002)),
+        ),
+        (
+            2003,
+            at(2003),
+            at(2003) + chrono::Duration::minutes(1),
+            None,
+            None,
+        ),
+    ];
+    for (entry, started, viewed, session, stopped) in retired {
+        sqlx::query(
+            "INSERT INTO plays (server, kind, title, rating_key, account_id, history_id,
+                                session_id, started_at, stopped_at, viewed_at, raw)
+             VALUES ('retired:plex:endpoint-before', 'movie', $1, $2, 1, $3, $4, $5, $6, $7,
+                     '{\"server\": {}}')",
+        )
+        .bind(format!("Movie {entry}"))
+        .bind((entry + 100_000).to_string())
+        .bind(entry)
+        .bind(session)
+        .bind(started)
+        .bind(stopped)
+        .bind(viewed)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
+    let entries: Vec<Value> = (2001..=2004)
+        .rev()
+        .map(|id| history_entry(id, at(id)))
+        .collect();
+    record_history_at(&recorded, 0, &entries, 4);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "4 entries, 2 new plays"
+    );
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![
+            ("plex".to_string(), 4),
+            ("retired:plex:endpoint-before".to_string(), 1)
+        ]
+    );
+    type Entry = (i64, String, Option<String>, Option<DateTime<Utc>>);
+    let entries_now: Vec<Entry> = sqlx::query_as(
+        "SELECT history_id, server, session_id, stopped_at FROM plays
+         WHERE history_id IN (2001, 2002, 2003) ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        entries_now,
+        vec![
+            (2001, "plex".to_string(), None, None),
+            (
+                2002,
+                "plex".to_string(),
+                Some("abc-1".to_string()),
+                Some(at(2002))
+            ),
+            (2003, "retired:plex:endpoint-before".to_string(), None, None),
+            (2003, "plex".to_string(), None, None),
+        ]
+    );
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "No new entries"
+    );
+    assert_eq!(count(&t.pool).await, 5);
+    t.drop_db().await;
+}
+
+/// A source's row number names a stored play only when that play is the record's: the same item
+/// and person at a near time (finding 2). A reinstalled Tautulli numbers its rows again: its row
+/// 6700 is now another person's play of another item, a new play; its row 6701 is a play the
+/// server's history holds, found by what it is. A rebuilt Plex database numbers its history
+/// again: its entry 9001 is another play too. Nothing overwrites another play.
+#[tokio::test]
+async fn a_source_s_reused_id_never_overwrites_another_play() {
+    let Some(t) = TestDb::new("plays_generations").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let today = Utc::now().date_naive();
+    let day = |days: i64, hour: u32| {
+        (today - chrono::Duration::days(days))
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+            .and_utc()
+    };
+    let how = ("direct play", "lan", "Android", "TV");
+    // The first Tautulli: Alice's movies A and B.
+    let first = plays::absorb_all(
+        &deps,
+        vec![
+            sitting(
+                6700,
+                5,
+                "alice",
+                ("movie", "100", "Movie A"),
+                None,
+                day(34, 20),
+                90,
+                how,
+            ),
+            sitting(
+                6701,
+                5,
+                "alice",
+                ("movie", "101", "Movie B"),
+                None,
+                day(41, 20),
+                90,
+                how,
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.new, 2);
+    // The reinstalled one: its row 6700 is Bob's movie C.
+    let reused = plays::absorb_all(
+        &deps,
+        vec![sitting(
+            6700,
+            6,
+            "bob",
+            ("movie", "102", "Movie C"),
+            None,
+            day(17, 21),
+            60,
+            how,
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!((reused.new, reused.changed), (1, 0));
+    assert_eq!(
+        by_tautulli_all(&t.pool, 6700).await,
+        vec![
+            (Some(5), Some("100".to_string())),
+            (Some(6), Some("102".to_string()))
+        ]
+    );
+    // The server's history holds Carol's movie D yesterday. The reinstalled Tautulli's row 6701
+    // is that play.
+    let names = HashMap::from([(7, "carol".to_string())]);
+    let entry = |id: i64, key: &str, title: &str, at: DateTime<Utc>| {
+        let v = json!({
+            "historyKey": format!("/status/sessions/history/{id}"), "ratingKey": key,
+            "type": "movie", "title": title, "viewedAt": at.timestamp(), "accountID": 7
+        });
+        from_server_play(
+            "plex",
+            &singularr::engines::plex::server_play(&v).unwrap(),
+            &names,
+            &HashMap::new(),
+        )
+    };
+    let marked = day(1, 21) + chrono::Duration::minutes(50);
+    let held = plays::absorb_all(&deps, vec![entry(9001, "103", "Movie D", marked)])
+        .await
+        .unwrap();
+    assert_eq!(held.new, 1);
+    let found = plays::absorb_all(
+        &deps,
+        vec![sitting(
+            6701,
+            7,
+            "carol",
+            ("movie", "103", "Movie D"),
+            None,
+            day(1, 21),
+            55,
+            how,
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!((found.new, found.changed), (0, 1));
+    let carol = by_history(&t.pool, 9001).await;
+    assert_eq!((carol.1, carol.2), (Some(6701), Some(7)));
+    assert_eq!(
+        by_tautulli_all(&t.pool, 6701).await,
+        vec![
+            (Some(5), Some("101".to_string())),
+            (Some(7), Some("103".to_string()))
+        ]
+    );
+    // The rebuilt Plex database: its entry 9001 is Carol's movie E three hours ago.
+    let rebuilt = plays::absorb_all(
+        &deps,
+        vec![entry(
+            9001,
+            "104",
+            "Movie E",
+            Utc::now() - chrono::Duration::hours(3),
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!((rebuilt.new, rebuilt.changed), (1, 0));
+    let entries: Vec<(Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT rating_key, tautulli_id FROM plays WHERE history_id = 9001 ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        entries,
+        vec![
+            (Some("103".to_string()), Some(6701)),
+            (Some("104".to_string()), None)
+        ]
+    );
+    assert_eq!(count(&t.pool).await, 5);
+    t.drop_db().await;
+}
+
+/// A play keeps the title it was linked to (finding 3). The Plex server's item is another title
+/// now, as after a rebuilt database: Tautulli's next whole read leaves the link as it was.
+#[tokio::test]
+async fn a_play_keeps_the_title_it_was_linked_to() {
+    let Some(t) = TestDb::new("plays_kept_link").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_tautulli(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let history = deps.engines.play_history.clone().unwrap();
+    let mut titles = Vec::new();
+    for (key, tmdb, name) in [
+        ("test:first", 900_011_i64, "First Title"),
+        ("test:second", 900_012_i64, "Second Title"),
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+             VALUES ($1, 'movie', $2, $3, lower($3), 2026) RETURNING id",
+        )
+        .bind(key)
+        .bind(tmdb)
+        .bind(name)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        titles.push(id);
+    }
+    sqlx::query(
+        "INSERT INTO title_server (server, rating_key, title_id) VALUES ('plex', '138963', $1)",
+    )
+    .bind(titles[0])
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let linked = || async {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT title_id FROM plays WHERE tautulli_id = 6680")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap()
+    };
+    plays::tautulli_pass(&deps, &history, true).await.unwrap();
+    assert_eq!(linked().await, Some(titles[0]));
+    // The server's item 138963 is the second title now.
+    sqlx::query(
+        "UPDATE title_server SET title_id = $1 WHERE server = 'plex' AND rating_key = '138963'",
+    )
+    .bind(titles[1])
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    plays::tautulli_pass(&deps, &history, true).await.unwrap();
+    assert_eq!(linked().await, Some(titles[0]));
+    t.drop_db().await;
+}
+
+/// An entry of the Plex server's history: entry `id`, an item of its own, marked played at `at`
+/// by the owner.
+fn history_entry(id: i64, at: DateTime<Utc>) -> Value {
+    json!({
+        "historyKey": format!("/status/sessions/history/{id}"),
+        "ratingKey": (id % 1_000_000 + 100_000).to_string(), "type": "movie",
+        "title": format!("Movie {id}"), "viewedAt": at.timestamp(), "accountID": 1,
+        "deviceID": 161
+    })
+}
+
+/// A page of the Plex server's history: these entries, of a history `total` entries long.
+fn history_page(entries: &[Value], total: usize) -> String {
+    json!({"MediaContainer": {"size": entries.len(), "totalSize": total, "Metadata": entries}})
+        .to_string()
+}
+
+/// The Plex server answers the page of its history that starts at `start` with these entries.
+fn record_history_at(recorded: &Recorded, start: u32, entries: &[Value], total: usize) {
+    recorded.answer(
+        Method::Get,
+        &format!(
+            "{PLEX}/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Start={start}&"
+        ),
+        200,
+        &history_page(entries, total),
+    );
+}
+
+/// The review's finding 5: an entry of the server's history that cannot be read (here one without
+/// a title) ends no read. The pages are read on by the entries received, and the entry is counted.
+/// Finding F6 of the outbound review: an entry whose id lies far from its page's others (here the
+/// largest id there is) is refused and holds no cursor, so the next entries are read.
+#[tokio::test]
+async fn the_server_history_is_read_to_its_end() {
+    let Some(t) = TestDb::new("plays_history_end").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let base = Utc::now() - chrono::Duration::days(1);
+    let at = |id: i64| base + chrono::Duration::minutes(id - 2600);
+    // 520 entries, the newest first: 2520 to 2001. One on the first page has no title.
+    let mut entries: Vec<Value> = (2001..=2520)
+        .rev()
+        .map(|id| history_entry(id, at(id)))
+        .collect();
+    entries[100]["title"] = json!("");
+    let page = plays::SERVER_PAGE as usize;
+    record_history_at(&recorded, 0, &entries[..page], 520);
+    record_history_at(&recorded, plays::SERVER_PAGE, &entries[page..], 520);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "519 entries, 519 new plays, 1 skipped"
+    );
+    assert_eq!(count(&t.pool).await, 519);
+
+    // The newest entry has the largest id there is, the next one is real.
+    let mut newest = vec![history_entry(i64::MAX, base), history_entry(2521, at(2521))];
+    newest.extend(entries[..20].iter().cloned());
+    record_history_at(&recorded, 0, &newest, 542);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "1 entry, 1 new play, 1 skipped"
+    );
+    let mut next = vec![history_entry(2522, at(2522)), history_entry(2521, at(2521))];
+    next.extend(entries[..20].iter().cloned());
+    record_history_at(&recorded, 0, &next, 542);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "1 entry, 1 new play"
+    );
+    assert_eq!(count(&t.pool).await, 521);
+    let far: i64 = sqlx::query_scalar("SELECT count(*) FROM plays WHERE history_id > 1000000")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(far, 0);
+    t.drop_db().await;
+}
+
+/// Two more ways the cursor skipped entries (finding 5, F6). A play reported late (a new id, an
+/// old time) sorts onto a page an ordinary read never reaches: the whole history is read again
+/// each day, and finds it. A rebuilt Plex database numbers its history from 1 again, below the
+/// cursor: the whole history is read, and the cursor starts again from it.
+#[tokio::test]
+async fn the_server_history_is_read_whole_each_day_and_when_its_ids_start_again() {
+    let Some(t) = TestDb::new("plays_history_whole").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let base = Utc::now() - chrono::Duration::days(1);
+    let at = |id: i64| base + chrono::Duration::minutes(id - 2600);
+    // 501 entries: 2501 to 2001.
+    let entries: Vec<Value> = (2001..=2501)
+        .rev()
+        .map(|id| history_entry(id, at(id)))
+        .collect();
+    record_history_at(&recorded, 0, &entries[..500], 501);
+    record_history_at(&recorded, 500, &entries[500..], 501);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "501 entries, 501 new plays"
+    );
+
+    // A new play, and one reported late: its id is new, its time that of the oldest entries.
+    let mut first = vec![history_entry(2503, at(2503))];
+    first.extend(entries[..499].iter().cloned());
+    let late = history_entry(2502, at(2001) + chrono::Duration::seconds(30));
+    let second = vec![entries[499].clone(), late, entries[500].clone()];
+    record_history_at(&recorded, 0, &first, 503);
+    record_history_at(&recorded, 500, &second, 503);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "1 entry, 1 new play"
+    );
+    assert_eq!(count(&t.pool).await, 502);
+    // A day later the whole history is read again.
+    sqlx::query(
+        "UPDATE markers SET value = jsonb_build_object('at', '2026-01-01T00:00:00Z')
+         WHERE scope = 'plex' AND name = $1",
+    )
+    .bind(plays::WHOLE_AT)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let said = plays::server_history_pass(&deps, &server).await.unwrap();
+    assert!(said.ends_with(", 1 new play"), "{said}");
+    assert_eq!(count(&t.pool).await, 503);
+
+    // The Plex database is rebuilt: its history starts again from 1.
+    let now = Utc::now();
+    let restarted: Vec<Value> = (1..=3)
+        .rev()
+        .map(|id| history_entry(id, now - chrono::Duration::minutes(10 - id)))
+        .collect();
+    record_history_at(&recorded, 0, &restarted, 3);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "3 entries, 3 new plays"
+    );
+    let mut more = vec![history_entry(4, now - chrono::Duration::minutes(1))];
+    more.extend(restarted.iter().cloned());
+    record_history_at(&recorded, 0, &more, 4);
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "1 entry, 1 new play"
+    );
+    assert_eq!(count(&t.pool).await, 507);
+    t.drop_db().await;
+}
+
+/// A row of Tautulli's history: play `id` of movie `key` by account `user`, an hour from `start`.
+fn tautulli_row(id: i64, user: i64, key: &str, title: &str, start: DateTime<Utc>) -> Value {
+    json!({
+        "id": id, "reference_id": id, "user_id": user, "friendly_name": format!("person-{user}"),
+        "rating_key": key, "media_type": "movie", "title": title,
+        "started": start.timestamp(), "stopped": start.timestamp() + 3600,
+        "play_duration": 3600, "paused_counter": 0, "percent_complete": 90,
+        "player": "TV", "platform": "Android", "transcode_decision": "direct play",
+        "location": "lan"
+    })
+}
+
+/// One page of Tautulli's history holding these rows.
+fn tautulli_page(rows: &[Value]) -> String {
+    json!({"response": {"result": "success", "message": null, "data": {
+        "recordsFiltered": rows.len(), "recordsTotal": rows.len(), "data": rows
+    }}})
+    .to_string()
+}
+
+/// The review's finding 6: one row fails nothing else. Control characters are taken out of the
+/// text and of the record kept (here U+0000, which PostgreSQL refuses in text and in JSON). A row
+/// the database refuses all the same (here by a check this test adds) is skipped and counted, and
+/// the rest of the page is written.
+#[tokio::test]
+async fn one_bad_row_is_skipped_and_counted() {
+    let Some(t) = TestDb::new("plays_bad_row").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_tautulli(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let history = deps.engines.play_history.clone().unwrap();
+    sqlx::query(
+        "ALTER TABLE plays ADD CONSTRAINT plays_test_refused
+         CHECK (title <> 'Refused by the database') NOT VALID",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let start = Utc::now() - chrono::Duration::days(1);
+    let mut nul = tautulli_row(
+        7202,
+        2,
+        "202",
+        "Night\u{0}fall",
+        start + chrono::Duration::hours(2),
+    );
+    nul["player"] = json!("TV\u{0} room");
+    nul["note\u{0}"] = json!("a\u{0}b");
+    let rows = [
+        tautulli_row(7201, 2, "201", "Daybreak", start),
+        nul,
+        tautulli_row(
+            7203,
+            2,
+            "203",
+            "Refused by the database",
+            start + chrono::Duration::hours(4),
+        ),
+    ];
+    recorded.answer(Method::Get, "cmd=get_history", 200, &tautulli_page(&rows));
+    let pass = plays::tautulli_pass(&deps, &history, true)
+        .await
+        .expect("one bad row fails nothing else");
+    assert_eq!(
+        (
+            pass.counts["read"].clone(),
+            pass.counts["new"].clone(),
+            pass.counts["skipped"].clone()
+        ),
+        (json!(3), json!(2), json!(1))
+    );
+    let kept: (String, Option<String>, Value) = sqlx::query_as(
+        "SELECT title, player, raw -> 'tautulli' FROM plays WHERE tautulli_id = 7202",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (kept.0.as_str(), kept.1.as_deref(), kept.2["note"].clone()),
+        ("Nightfall", Some("TV room"), json!("ab"))
+    );
+    assert_eq!(count(&t.pool).await, 2);
+    t.drop_db().await;
+}
+
+/// The review's finding 8: a Tautulli play dated ahead of now (a clock set wrong) does not hold
+/// back the ordinary reads. They read from the newest play that has begun.
+#[tokio::test]
+async fn a_tautulli_play_dated_ahead_does_not_hold_the_newest_reads() {
+    let Some(t) = TestDb::new("plays_ahead").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_tautulli(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let history = deps.engines.play_history.clone().unwrap();
+    let yesterday = Utc::now() - chrono::Duration::days(1);
+    let ahead: DateTime<Utc> = "2031-06-01T20:00:00Z".parse().unwrap();
+    let how = ("direct play", "lan", "Android", "TV");
+    let stored = plays::absorb_all(
+        &deps,
+        vec![
+            sitting(
+                7301,
+                2,
+                "friend",
+                ("movie", "301", "Movie F"),
+                None,
+                yesterday,
+                60,
+                how,
+            ),
+            sitting(
+                7302,
+                2,
+                "friend",
+                ("movie", "302", "Movie G"),
+                None,
+                ahead,
+                60,
+                how,
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored.new, 2);
+    let before = recorded.urls_seen().len();
+    plays::tautulli_pass(&deps, &history, false).await.unwrap();
+    let from = (yesterday - chrono::Duration::days(2)).date_naive();
+    let asked: Vec<String> = recorded.urls_seen()[before..]
+        .iter()
+        .filter(|u| u.contains("cmd=get_history"))
+        .cloned()
+        .collect();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|u| u.contains(&format!("after={from}"))),
+        "{asked:?}"
+    );
+    t.drop_db().await;
+}
+
+/// The review's finding 9: a play's stop is its own last reading, which no other writer moves.
+/// The process stops while a play is open; meanwhile the housekeeping links the play to its title
+/// and writes its row. The next start finds the session gone and ends the play at the reading
+/// that last saw it. A play left open by a media server no longer read is closed by the
+/// housekeeping.
+#[tokio::test]
+async fn a_play_stops_at_its_last_reading() {
+    let Some(t) = TestDb::new("plays_last_reading").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let sessions = format!("{PLEX}/status/sessions");
+    recorded.answer(Method::Get, &sessions, 200, &session("playing", 60));
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let mut before = plays::Following::default();
+    assert_eq!(before.read(&deps, &server).await.unwrap(), 1);
+    let title: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         VALUES ('test:book-of-secrets', 'movie', 6637, 'National Treasure: Book of Secrets',
+                 'national treasure book of secrets', 2007)
+         RETURNING id",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO title_server (server, rating_key, title_id) VALUES ('plex', '72171', $1)",
+    )
+    .bind(title)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    plays::housekeeping(&deps).await.unwrap();
+    // The session ended while no process ran. The next start reads the table first.
+    recorded.answer(
+        Method::Get,
+        &sessions,
+        200,
+        &fixture("plex_sessions_idle.json"),
+    );
+    let mut after = plays::Following::default();
+    assert_eq!(after.read(&deps, &server).await.unwrap(), 0);
+    let (started, stopped, linked): (DateTime<Utc>, Option<DateTime<Utc>>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT started_at, stopped_at, title_id FROM plays WHERE session_id IS NOT NULL",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(linked, Some(title));
+    assert_eq!(stopped, Some(started), "the one reading that saw it");
+
+    // A media server no longer read left a play open.
+    let mut gone = sitting(
+        7401,
+        9,
+        "guest",
+        ("movie", "401", "Movie H"),
+        None,
+        Utc::now() - chrono::Duration::hours(5),
+        30,
+        ("direct play", "lan", "Android", "TV"),
+    );
+    gone.server = "emby-old".to_string();
+    gone.server_kind = Some("emby".to_string());
+    gone.tautulli_id = None;
+    gone.session_id = Some("emby-session".to_string());
+    gone.stopped_at = None;
+    plays::absorb_all(&deps, vec![gone]).await.unwrap();
+    plays::housekeeping(&deps).await.unwrap();
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM plays WHERE stopped_at IS NULL")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+    t.drop_db().await;
+}
+
+/// A session of the media server without an id of its own: Plex names it by its counter, `12`.
+fn counted_session(account: i64, name: &str) -> String {
+    let mut v: Value = serde_json::from_str(&session("playing", 60)).unwrap();
+    let item = &mut v["MediaContainer"]["Metadata"][0];
+    item.as_object_mut().unwrap().remove("Session");
+    item["User"] = json!({"id": account.to_string(), "title": name});
+    v.to_string()
+}
+
+/// The review's finding 12: a person is an account of one media server. Account 5 of two servers
+/// is two people, and one key on two servers two titles. A Plex session without an id of its own
+/// is followed by a counter Plex reuses: another person's session under the same counter is
+/// another play.
+#[tokio::test]
+async fn people_are_accounts_of_one_server_and_a_reused_counter_is_another_play() {
+    let Some(t) = TestDb::new("plays_people_servers").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let yesterday = Utc::now() - chrono::Duration::days(1);
+    let how = ("direct play", "lan", "Android", "TV");
+    let alice = sitting(
+        7501,
+        5,
+        "alice",
+        ("movie", "100", "Movie A"),
+        None,
+        yesterday,
+        60,
+        how,
+    );
+    let mut bob = sitting(
+        7502,
+        5,
+        "bob",
+        ("movie", "100", "Movie Z"),
+        None,
+        yesterday + chrono::Duration::hours(3),
+        60,
+        how,
+    );
+    bob.server = "jellyfin".to_string();
+    bob.server_kind = Some("jellyfin".to_string());
+    bob.tautulli_id = None;
+    bob.session_id = Some("jellyfin-session".to_string());
+    plays::absorb_all(&deps, vec![alice, bob]).await.unwrap();
+    let app = app(&t.pool, &deps.journal, &recorded);
+    let overview = owner_get(&app, "/api/v1/stats/overview?days=7").await;
+    assert_eq!(
+        (
+            overview["totals"]["people"].clone(),
+            overview["totals"]["titles"].clone()
+        ),
+        (json!(2), json!(2))
+    );
+    let people = owner_get(&app, "/api/v1/stats/people?days=7").await;
+    let mut who: Vec<(String, String)> = people["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["name"].as_str().unwrap_or_default().to_string(),
+                p["server"]["id"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    who.sort();
+    assert_eq!(
+        who,
+        vec![
+            ("alice".to_string(), "plex".to_string()),
+            ("bob".to_string(), "jellyfin".to_string())
+        ],
+        "{people}"
+    );
+    let bob = owner_get(&app, "/api/v1/stats/people/5?days=7&server=jellyfin").await;
+    assert_eq!(
+        (
+            bob["person"]["name"].clone(),
+            bob["person"]["plays"].clone()
+        ),
+        (json!("bob"), json!(1))
+    );
+    let options = owner_get(&app, "/api/v1/stats/options").await;
+    assert_eq!(options["people"].as_array().unwrap().len(), 2, "{options}");
+
+    // A Plex session named by its counter. Plex restarts and gives the counter to another
+    // person's session of the same item.
+    let sessions = format!("{PLEX}/status/sessions");
+    let server = deps.engines.media_server().cloned().unwrap();
+    let mut following = plays::Following::default();
+    recorded.answer(Method::Get, &sessions, 200, &counted_session(1, "owner"));
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 1);
+    recorded.answer(Method::Get, &sessions, 200, &counted_session(7, "person-7"));
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 1);
+    let counted: Vec<(Option<i64>, bool)> = sqlx::query_as(
+        "SELECT account_id, stopped_at IS NULL FROM plays WHERE session_id = 'key-12' ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(counted, vec![(Some(1), false), (Some(7), true)]);
+    t.drop_db().await;
+}
+
+/// `n` hours after the moment the rows of the tests of 0071 count from.
+fn at_hour(n: i64) -> DateTime<Utc> {
+    "2026-11-20T20:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::hours(n)
+}
+
+/// Store plays as a release before 0071 left them, one row each: (server, title, item, account,
+/// history entry, Tautulli row, session, start, stop, marked played, in hours after
+/// `at_hour(0)`; the sources' records). Each was last written ten minutes after its start.
+async fn store_before_0071(pool: &PgPool, rows: &[&str]) {
+    for row in rows {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO plays (server, kind, title, rating_key, account_id, history_id,
+                                tautulli_id, session_id, started_at, stopped_at, viewed_at, raw,
+                                updated_at)
+             SELECT v.server, 'movie', v.title, v.item, v.account::bigint, v.history::bigint,
+                    v.tautulli::bigint, v.session::text, $1 + v.start::int * interval '1 hour',
+                    $1 + v.stop::int * interval '1 hour', $1 + v.marked::int * interval '1 hour',
+                    v.raw::jsonb, $1 + v.start::int * interval '1 hour' + interval '10 minutes'
+             FROM (VALUES {row}) AS v(server, title, item, account, history, tautulli, session,
+                                      start, stop, marked, raw)"
+        )))
+        .bind(at_hour(0))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// What the defects left, as [`store_before_0071`] stores it: on an empty table the play of row
+/// n has the id n.
+const REPAIRED: &[&str] = &[
+    // 1, 2: an entry of the history stored twice, before a rename (with the stop the rename gave
+    // it) and after.
+    "('retired:plex:aaaa', 'Movie A', '10', 5, 100, NULL, NULL, 0, 1, 0, '{\"server\": {}}')",
+    "('plex', 'Movie A', '10', 5, 100, NULL, NULL, 0, NULL, 0, '{\"server\": {}}')",
+    // 3, 4: a Tautulli row stored twice, on the retired server and while no Plex server was
+    // configured (the owner by Tautulli's id).
+    "('retired:plex:aaaa', 'Movie C', '20', 1, NULL, 200, NULL, 2, 3, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    "('tautulli', 'Movie C', '20', 16289551, NULL, 200, NULL, 2, 3, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    // 5: the owner's play by Tautulli's id, once.
+    "('tautulli', 'Movie E', '21', 16289551, NULL, 201, NULL, 4, 5, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    // 6: another person's play.
+    "('plex', 'Movie F', '22', 30303244, NULL, 202, NULL, 6, 7, NULL,
+      '{\"tautulli\": {\"user_id\": 30303244}}')",
+    // 7, 8: an open play of the sessions, and a closed one.
+    "('plex', 'Movie G', '23', 1, NULL, NULL, 'abc-123', 8, NULL, NULL, '{\"live\": {}}')",
+    "('plex', 'Movie H', '24', 1, NULL, NULL, 'def-456', 9, 10, NULL, '{\"live\": {}}')",
+    // 9: a play of the history alone on the retired server, with a stop a rename gave it.
+    "('retired:plex:aaaa', 'Movie I', '25', 5, 300, NULL, NULL, 11, 12, 11,
+      '{\"server\": {}}')",
+    // 10, 11: one entry number, two plays.
+    "('retired:plex:aaaa', 'Movie J', '26', 5, 400, NULL, NULL, 13, NULL, 13,
+      '{\"server\": {}}')",
+    "('plex', 'Movie K', '27', 5, 400, NULL, NULL, 14, NULL, 14, '{\"server\": {}}')",
+    // 12, 13: a play its sessions followed, which the history marked played, before a rename;
+    // the entry stored again after it, of the history alone. Their starts differ, the moment
+    // marked played does not.
+    "('retired:plex:aaaa', 'Movie L', '28', 5, 500, NULL, 'ghi-789', 15, 16, 16,
+      '{\"server\": {}, \"live\": {}}')",
+    "('plex', 'Movie L', '28', 5, 500, NULL, NULL, 16, NULL, 16, '{\"server\": {}}')",
+    // 14 to 21: twins the guards keep, the newer holding a source the older lacks. Of one entry:
+    // a session (14, 15), a Tautulli row (16, 17). Of one Tautulli row: a session (18, 19), an
+    // entry of the history (20, 21).
+    "('retired:plex:aaaa', 'Movie R', '33', 5, 800, NULL, NULL, 24, NULL, 24,
+      '{\"server\": {}}')",
+    "('plex', 'Movie R', '33', 5, 800, NULL, 'jkl-012', 24, 25, 24,
+      '{\"server\": {}, \"live\": {}}')",
+    "('retired:plex:aaaa', 'Movie S', '36', 5, 810, NULL, NULL, 26, NULL, 26,
+      '{\"server\": {}}')",
+    "('plex', 'Movie S', '36', 5, 810, 215, NULL, 26, 27, 26,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 5}}')",
+    "('retired:plex:aaaa', 'Movie T', '34', 7, NULL, 208, NULL, 28, 29, NULL,
+      '{\"tautulli\": {\"user_id\": 7}}')",
+    "('plex', 'Movie T', '34', 7, NULL, 208, 'mno-345', 28, 29, NULL,
+      '{\"tautulli\": {\"user_id\": 7}, \"live\": {}}')",
+    "('tautulli', 'Movie U', '35', 7, NULL, 209, NULL, 30, 31, NULL,
+      '{\"tautulli\": {\"user_id\": 7}}')",
+    "('plex', 'Movie U', '35', 7, 820, 209, NULL, 30, 31, 31,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 7}}')",
+    // 22 to 29: entries of one server that differ in one key each, two plays each: the item (22,
+    // 23), the moment marked played (24, 25), the account (26, 27), the entry (28, 29).
+    "('retired:plex:aaaa', 'Movie V', '37', 5, 830, NULL, NULL, 32, NULL, 32,
+      '{\"server\": {}}')",
+    "('plex', 'Movie V2', '38', 5, 830, NULL, NULL, 32, NULL, 32, '{\"server\": {}}')",
+    "('retired:plex:aaaa', 'Movie W', '39', 5, 840, NULL, NULL, 33, NULL, 33,
+      '{\"server\": {}}')",
+    "('plex', 'Movie W', '39', 5, 840, NULL, NULL, 33, NULL, 34, '{\"server\": {}}')",
+    "('retired:plex:aaaa', 'Movie X', '40', 5, 850, NULL, NULL, 35, NULL, 35,
+      '{\"server\": {}}')",
+    "('plex', 'Movie X', '40', 6, 850, NULL, NULL, 35, NULL, 35, '{\"server\": {}}')",
+    "('retired:plex:aaaa', 'Movie Y', '41', 5, 860, NULL, NULL, 36, NULL, 36,
+      '{\"server\": {}}')",
+    "('plex', 'Movie Y', '41', 5, 861, NULL, NULL, 36, NULL, 36, '{\"server\": {}}')",
+    // 30 to 35: Tautulli rows of one id that differ in one key each, two plays each: the start
+    // (a reinstalled Tautulli; 30, 31), the user (32, 33), the item (34, 35).
+    "('retired:plex:aaaa', 'Movie Z', '42', 7, NULL, 211, NULL, 37, 38, NULL,
+      '{\"tautulli\": {\"user_id\": 7}}')",
+    "('tautulli', 'Movie Z', '42', 7, NULL, 211, NULL, 39, 40, NULL,
+      '{\"tautulli\": {\"user_id\": 7}}')",
+    "('plex', 'Movie Z2', '43', 8, NULL, 212, NULL, 41, 42, NULL,
+      '{\"tautulli\": {\"user_id\": 8}}')",
+    "('tautulli', 'Movie Z2', '43', 9, NULL, 212, NULL, 41, 42, NULL,
+      '{\"tautulli\": {\"user_id\": 9}}')",
+    "('plex', 'Movie Z3', '44', 8, NULL, 213, NULL, 43, 44, NULL,
+      '{\"tautulli\": {\"user_id\": 8}}')",
+    "('tautulli', 'Movie Z4', '45', 8, NULL, 213, NULL, 43, 44, NULL,
+      '{\"tautulli\": {\"user_id\": 8}}')",
+    // 36: a play an earlier release merged across two people: the owner's entry of the history
+    // (the owner account) onto another person's Tautulli row. It proves no owner, and it keeps
+    // the stop Tautulli told.
+    "('plex', 'Movie Q', '32', 1, 700, 207, NULL, 22, 23, 23,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 30303244}}')",
+];
+
+/// B1 of the review of #187: twins under the name in use and under a retired name. The server
+/// moved to another address and back (A, B, then A again): the plays of A stand under its id, and
+/// their twins of B under a retired name. Of one entry, of one Tautulli row, and of one entry three
+/// times (retired, in use, retired again).
+const IN_USE: &[&str] = &[
+    "('plex', 'Movie M', '29', 5, 600, NULL, NULL, 17, NULL, 17, '{\"server\": {}}')",
+    "('retired:plex:bbbb', 'Movie M', '29', 5, 600, NULL, NULL, 17, NULL, 17,
+      '{\"server\": {}}')",
+    "('plex', 'Movie N', '30', 1, NULL, 205, NULL, 18, 19, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    "('retired:plex:bbbb', 'Movie N', '30', 1, NULL, 205, NULL, 18, 19, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    "('retired:plex:aaaa', 'Movie O', '47', 5, 870, NULL, NULL, 19, NULL, 19,
+      '{\"server\": {}}')",
+    "('plex', 'Movie O', '47', 5, 870, NULL, NULL, 19, NULL, 19, '{\"server\": {}}')",
+    "('retired:plex:cccc', 'Movie O', '47', 5, 870, NULL, NULL, 19, NULL, 19,
+      '{\"server\": {}}')",
+];
+
+/// B2 of the review of #187: a play of the history and of Tautulli under a retired name of the
+/// Plex server, and its Tautulli row stored again while no Plex server was configured.
+const HISTORY_ENTRY: &[&str] = &[
+    "('retired:plex:aaaa', 'Movie P', '31', 1, 610, 206, NULL, 20, 21, 21,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 16289551}}')",
+    "('tautulli', 'Movie P', '31', 16289551, NULL, 206, NULL, 20, 21, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+];
+
+/// The counts of the repair, as its marker keeps them.
+async fn repair_counts(pool: &PgPool) -> Value {
+    sqlx::query_scalar(
+        "SELECT value - 'at' FROM markers WHERE scope = 'plays' AND name = 'repair.0071'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Every play as an object, by its id.
+async fn plays_by_id(pool: &PgPool) -> BTreeMap<i64, Value> {
+    sqlx::query_as::<_, (i64, Value)>("SELECT id, to_jsonb(p) FROM plays p")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+/// The repair of 0071 alone (its `DO` block), as a second run of it by hand would run it.
+fn repair_block() -> String {
+    let path = format!(
+        "{}/migrations/0071_plays_integrity.sql",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let sql = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let start = sql.find("DO $repair$").expect("the repair's block");
+    let end = sql
+        .rfind("$repair$;")
+        .expect("the end of the repair's block")
+        + "$repair$;".len();
+    sql[start..end].to_string()
+}
+
+/// What migration 0071 repairs in the rows the defects left, proven from the rows alone. Twins of
+/// one entry of the history (by the moment it was marked played: a play its sessions followed
+/// starts before it), and of one Tautulli row, are one play: the oldest is kept, and a twin goes
+/// only where the kept row holds every source it holds (the others stay, counted). Rows that
+/// differ in any one key of an entry or of a Tautulli row are two plays. A play of the history
+/// alone loses the stop a rename gave it; a play Tautulli told of keeps its stop. The owner's
+/// plays Tautulli told of without the owner account get it back, the owner proven by a play
+/// Tautulli alone told of. An open play's last reading is its last write. Each play deleted or
+/// changed is kept first as it was. A second run of the repair changes nothing, its counts
+/// included.
+#[tokio::test]
+async fn migration_0071_repairs_what_the_stored_rows_prove() {
+    let Some(t) = TestDb::bare("plays_repair").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(&t.pool, REPAIRED).await;
+    let before = plays_by_id(&t.pool).await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let h = at_hour;
+
+    type Repaired = (
+        String,
+        String,
+        Option<i64>,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    );
+    let repaired: Vec<Repaired> = sqlx::query_as(
+        "SELECT title, server, account_id, stopped_at, last_seen_at FROM plays ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    let row = |title: &str, server: &str, account: i64, stop: Option<DateTime<Utc>>| {
+        (
+            title.to_string(),
+            server.to_string(),
+            Some(account),
+            stop,
+            None,
+        )
+    };
+    let open = (
+        "Movie G".to_string(),
+        "plex".to_string(),
+        Some(1),
+        None,
+        Some(h(8) + chrono::Duration::minutes(10)),
+    );
+    let retired = "retired:plex:aaaa";
+    assert_eq!(
+        repaired,
+        vec![
+            row("Movie A", "plex", 5, None),
+            row("Movie C", "tautulli", 1, Some(h(3))),
+            row("Movie E", "tautulli", 1, Some(h(5))),
+            row("Movie F", "plex", 30_303_244, Some(h(7))),
+            open,
+            row("Movie H", "plex", 1, Some(h(10))),
+            row("Movie I", retired, 5, None),
+            row("Movie J", retired, 5, None),
+            row("Movie K", "plex", 5, None),
+            row("Movie L", "plex", 5, Some(h(16))),
+            row("Movie R", retired, 5, None),
+            row("Movie R", "plex", 5, Some(h(25))),
+            row("Movie S", retired, 5, None),
+            row("Movie S", "plex", 5, Some(h(27))),
+            row("Movie T", retired, 7, Some(h(29))),
+            row("Movie T", "plex", 7, Some(h(29))),
+            row("Movie U", "tautulli", 7, Some(h(31))),
+            row("Movie U", "plex", 7, Some(h(31))),
+            row("Movie V", retired, 5, None),
+            row("Movie V2", "plex", 5, None),
+            row("Movie W", retired, 5, None),
+            row("Movie W", "plex", 5, None),
+            row("Movie X", retired, 5, None),
+            row("Movie X", "plex", 6, None),
+            row("Movie Y", retired, 5, None),
+            row("Movie Y", "plex", 5, None),
+            row("Movie Z", retired, 7, Some(h(38))),
+            row("Movie Z", "tautulli", 7, Some(h(40))),
+            row("Movie Z2", "plex", 8, Some(h(42))),
+            row("Movie Z2", "tautulli", 9, Some(h(42))),
+            row("Movie Z3", "plex", 8, Some(h(44))),
+            row("Movie Z4", "tautulli", 8, Some(h(44))),
+            row("Movie Q", "plex", 1, Some(h(23))),
+        ]
+    );
+    assert_eq!(
+        repair_counts(&t.pool).await,
+        json!({"duplicatesRemoved": 3, "keptMoved": 3, "heldByGuard": 4, "stopsCleared": 2,
+               "ownerIds": 1, "ownerRows": 1, "openPlays": 1})
+    );
+
+    // Each play the repair deleted (with the play it was one with) or changed, as it was.
+    let saved: Vec<(i64, Option<i64>, Value)> =
+        sqlx::query_as("SELECT id, kept, play - 'last_seen_at' FROM plays_repair_0071 ORDER BY id")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    let ids: Vec<(i64, Option<i64>)> = saved.iter().map(|s| (s.0, s.1)).collect();
+    assert_eq!(
+        ids,
+        vec![
+            (1, None),
+            (2, Some(1)),
+            (3, None),
+            (4, Some(3)),
+            (5, None),
+            (9, None),
+            (12, None),
+            (13, Some(12))
+        ]
+    );
+    for (id, _, play) in &saved {
+        assert_eq!(Some(play), before.get(id), "play {id} as it was");
+    }
+
+    // The repair run again by hand: nothing to repair, and the counts of the run that repaired
+    // stay.
+    let marker = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT value FROM markers WHERE scope = 'plays' AND name = 'repair.0071'",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .unwrap()
+    };
+    let (first, rows) = (marker().await, plays_by_id(&t.pool).await);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(repair_block()))
+        .execute(&t.pool)
+        .await
+        .expect("the repair runs again");
+    assert_eq!(marker().await, first);
+    assert_eq!(plays_by_id(&t.pool).await, rows);
+    t.drop_db().await;
+}
+
+/// B1 of the review of #187: where every twin goes, the kept row takes the name in use among them
+/// (the newest), else the newest retired name. A server moved back to an address it had before
+/// keeps its plays under its id: each stays one play there, also of three twins.
+#[tokio::test]
+async fn migration_0071_keeps_each_play_under_the_name_in_use() {
+    let Some(t) = TestDb::bare("plays_repair_in_use").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(&t.pool, IN_USE).await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let kept: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT id, title, server FROM plays ORDER BY id")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        kept,
+        vec![
+            (1, "Movie M".to_string(), "plex".to_string()),
+            (3, "Movie N".to_string(), "plex".to_string()),
+            (5, "Movie O".to_string(), "plex".to_string()),
+        ]
+    );
+    let counts = repair_counts(&t.pool).await;
+    assert_eq!(
+        (
+            counts["duplicatesRemoved"].clone(),
+            counts["keptMoved"].clone()
+        ),
+        (json!(4), json!(1))
+    );
+    t.drop_db().await;
+}
+
+/// An entry of the Plex server's history as its pass makes it a record: entry `id` of item `key`,
+/// marked played at `at` by the owner.
+fn plex_entry(id: i64, key: &str, title: &str, at: DateTime<Utc>) -> PlayRecord {
+    let mut v = history_entry(id, at);
+    v["ratingKey"] = json!(key);
+    v["title"] = json!(title);
+    from_server_play(
+        "plex",
+        &singularr::engines::plex::server_play(&v).unwrap(),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+/// B2 of the review of #187: a kept play that holds an entry of a server's history keeps a name of
+/// that server, where the history finds its entry. Its twin, the Tautulli row stored again while
+/// no Plex server was configured, goes. The next read of the entry brings the play back to the
+/// server: one play.
+#[tokio::test]
+async fn migration_0071_leaves_a_play_where_its_history_finds_it() {
+    let Some(t) = TestDb::bare("plays_repair_history").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(&t.pool, HISTORY_ENTRY).await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let of_item = || async {
+        sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
+            "SELECT server, history_id, tautulli_id FROM plays WHERE rating_key = '31'
+             ORDER BY id",
+        )
+        .fetch_all(&t.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        of_item().await,
+        vec![("retired:plex:aaaa".to_string(), Some(610), Some(206))]
+    );
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    plays::absorb_all(&deps, vec![plex_entry(610, "31", "Movie P", at_hour(21))])
+        .await
+        .unwrap();
+    assert_eq!(
+        of_item().await,
+        vec![("plex".to_string(), Some(610), Some(206))]
+    );
+    t.drop_db().await;
+}
+
+/// B3 of the review of #187: the owner's plays Tautulli told of without the owner account, the
+/// owner proven by a play Tautulli alone told of (no entry of the history, no session) under the
+/// owner account with another Tautulli user than 1 (T4: a play of Tautulli's user 1 under the
+/// owner account proves nothing). A play an earlier release merged across two people proves
+/// nothing either: the other person's plays stay theirs.
+const OWNER_PROOF: &[&str] = &[
+    "('tautulli', 'Movie C2', '50', 1, NULL, 300, NULL, 0, 1, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    "('tautulli', 'Movie E2', '51', 16289551, NULL, 301, NULL, 2, 3, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    "('plex', 'Movie Q', '32', 1, 700, 207, NULL, 22, 23, 23,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 30303244}}')",
+    "('plex', 'Movie F2', '56', 30303244, NULL, 302, NULL, 6, 7, NULL,
+      '{\"tautulli\": {\"user_id\": 30303244}}')",
+    "('tautulli', 'Movie OA', '46', 1, NULL, 214, NULL, 45, 46, NULL,
+      '{\"tautulli\": {\"user_id\": 1}}')",
+];
+
+/// The accounts of the plays, by title.
+async fn accounts(pool: &PgPool) -> Vec<(String, Option<i64>)> {
+    sqlx::query_as("SELECT title, account_id FROM plays ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// B3 and T4 of the review of #187: the owner's id in Tautulli is proven only by a play Tautulli
+/// alone told of under the owner account, with another Tautulli user than 1.
+#[tokio::test]
+async fn migration_0071_proves_the_owner_only_by_plays_tautulli_alone_told_of() {
+    let Some(t) = TestDb::bare("plays_repair_owner").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(&t.pool, OWNER_PROOF).await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let of = |title: &str, account: i64| (title.to_string(), Some(account));
+    assert_eq!(
+        accounts(&t.pool).await,
+        vec![
+            of("Movie C2", 1),
+            of("Movie E2", 1),
+            of("Movie Q", 1),
+            of("Movie F2", 30_303_244),
+            of("Movie OA", 1),
+        ]
+    );
+    let counts = repair_counts(&t.pool).await;
+    assert_eq!(
+        (counts["ownerIds"].clone(), counts["ownerRows"].clone()),
+        (json!(1), json!(1))
+    );
+    t.drop_db().await;
+}
+
+/// B3 of the review of #187: where plays Tautulli alone told of prove two Tautulli users the owner,
+/// no play is given the owner account, and the marker counts the two.
+#[tokio::test]
+async fn migration_0071_gives_no_play_to_the_owner_where_two_are_proven() {
+    let Some(t) = TestDb::bare("plays_repair_owners").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('tautulli', 'Movie C3', '52', 1, NULL, 310, NULL, 0, 1, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+            "('tautulli', 'Movie D3', '53', 1, NULL, 311, NULL, 2, 3, NULL,
+              '{\"tautulli\": {\"user_id\": 30303244}}')",
+            "('tautulli', 'Movie E3', '54', 16289551, NULL, 312, NULL, 4, 5, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+            "('tautulli', 'Movie F3', '55', 30303244, NULL, 313, NULL, 6, 7, NULL,
+              '{\"tautulli\": {\"user_id\": 30303244}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let of = |title: &str, account: i64| (title.to_string(), Some(account));
+    assert_eq!(
+        accounts(&t.pool).await,
+        vec![
+            of("Movie C3", 1),
+            of("Movie D3", 1),
+            of("Movie E3", 16_289_551),
+            of("Movie F3", 30_303_244),
+        ]
+    );
+    let counts = repair_counts(&t.pool).await;
+    assert_eq!(
+        (counts["ownerIds"].clone(), counts["ownerRows"].clone()),
+        (json!(2), json!(0))
+    );
+    t.drop_db().await;
+}
+
+/// The down script of 0071, read when the test runs.
+fn down_0071() -> String {
+    let path = format!(
+        "{}/rollback/0071_plays_integrity.sql",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// The upgrade to 0071 and no further: once a later migration is applied, the down script of
+/// 0071 refuses, as it should, so its tests stop at 71 whatever migrations come after it.
+async fn upgrade_to_0071(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    db::MIGRATOR.run_to(71, pool).await
+}
+
+/// Run the down script of 0071 as one string on one connection. A refusal leaves the script's own
+/// transaction aborted: it is rolled back before the connection goes back to the pool.
+async fn roll_back_0071(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let done = sqlx::raw_sql(sqlx::AssertSqlSafe(down_0071()))
+        .execute(&mut *conn)
+        .await
+        .map(|_| ());
+    if done.is_err() {
+        sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await?;
+    }
+    done
+}
+
+/// The plays, their columns and indexes, the tables, the markers, the sources' cursors and the
+/// migrations applied, as values that compare exactly.
+async fn plays_state(pool: &PgPool) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    for (name, sql) in [
+        (
+            "plays",
+            "SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.id), '[]') FROM plays p",
+        ),
+        (
+            "columns",
+            "SELECT jsonb_agg(jsonb_build_array(column_name, data_type, is_nullable,
+                    column_default) ORDER BY ordinal_position)
+             FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'plays'",
+        ),
+        (
+            "indexes",
+            "SELECT jsonb_agg(jsonb_build_array(indexname, indexdef) ORDER BY indexname)
+             FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'plays'",
+        ),
+        (
+            "tables",
+            "SELECT jsonb_agg(tablename ORDER BY tablename) FROM pg_tables
+             WHERE schemaname = 'public'",
+        ),
+        (
+            "markers",
+            "SELECT coalesce(jsonb_agg(jsonb_build_array(scope, name, value)
+                    ORDER BY scope, name), '[]')
+             FROM markers",
+        ),
+        (
+            "cursors",
+            "SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.source), '[]') FROM play_sources s",
+        ),
+        (
+            "migrations",
+            "SELECT jsonb_agg(jsonb_build_array(version, description, success,
+                    encode(checksum, 'hex')) ORDER BY version)
+             FROM _sqlx_migrations",
+        ),
+    ] {
+        let value: Value = sqlx::query_scalar(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        out.push((name, value));
+    }
+    out
+}
+
+/// T6 of the re-review of #187: a play rule 1 moves and rule 2 then deletes. Of one entry, a row
+/// under a retired name and its twin under a newer retired name (marked played an hour after the
+/// row under the id, which rule 1 therefore leaves apart): rule 1 keeps the first and moves it to
+/// the newer name. Of one Tautulli row, the row under the id and that first row: rule 2 keeps the
+/// row under the id and deletes the first, whose saved copy is still the row as it was before
+/// 0071.
+const MOVED_THEN_GONE: &[&str] = &[
+    "('plex', 'Movie D2', '60', 1, 950, 230, NULL, 70, 71, 71,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 16289551}}')",
+    "('retired:plex:aaaa', 'Movie D2', '60', 1, 950, 230, NULL, 70, 71, 72,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 16289551}}')",
+    "('retired:plex:bbbb', 'Movie D2', '60', 1, 950, NULL, NULL, 70, NULL, 72,
+      '{\"server\": {}}')",
+];
+
+/// B4 of the review of #187: the way back from 0071. Its down script puts back every play the
+/// repair deleted or changed, as it was, the unique indexes of 0016, the plays' columns, the
+/// tables, the markers and the migrations as they were (the newest one below 71 here, 70 where
+/// it is applied). 0071 then applies again, to the same counts. T6 of the re-review: a play moved
+/// by rule 1 and deleted by rule 2 comes back as it was before 0071. Finding 4 of review 3: the
+/// fold of B1, where two plays of one server share an entry until the script gives the kept row
+/// its name back, so the script checks for such plays only after it gives back.
+#[tokio::test]
+async fn the_down_script_of_0071_gives_back_every_play_it_changed() {
+    let Some(t) = TestDb::bare("plays_repair_down").await else {
+        return;
+    };
+    let p = &t.pool;
+    db::MIGRATOR.run_to(70, p).await.unwrap();
+    for rows in [REPAIRED, IN_USE, HISTORY_ENTRY, MOVED_THEN_GONE, FOLD] {
+        store_before_0071(p, rows).await;
+    }
+    let before = plays_state(p).await;
+    upgrade_to_0071(p).await.expect("the upgrade applies");
+    let first = repair_counts(p).await;
+    let saved: i64 = sqlx::query_scalar("SELECT count(*) FROM plays_repair_0071")
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert!(saved > 0, "{first}");
+
+    roll_back_0071(p).await.expect("the down script applies");
+    let after = plays_state(p).await;
+    assert_eq!(after.len(), before.len());
+    for ((name, was), (_, now)) in before.iter().zip(&after) {
+        assert_eq!(now, was, "{name} differs after the down script");
+    }
+    let newest: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+        .fetch_one(p)
+        .await
+        .unwrap();
+    assert!(newest < 71, "{newest}");
+
+    upgrade_to_0071(p).await.expect("0071 applies again");
+    assert_eq!(repair_counts(p).await, first);
+    t.drop_db().await;
+}
+
+/// B4 of the review of #187: the down script of 0071 refuses, and changes nothing, while a
+/// migration applied after 71 stands (a later version, or another branch's below it applied
+/// after it), and where two plays of one server share a Tautulli row (a reinstalled Tautulli's:
+/// the version before 0071 holds one per server).
+#[tokio::test]
+async fn the_down_script_of_0071_refuses_what_the_version_before_cannot_hold() {
+    let Some(t) = TestDb::bare("plays_repair_refused").await else {
+        return;
+    };
+    let p = &t.pool;
+    db::MIGRATOR.run_to(70, p).await.unwrap();
+    store_before_0071(p, REPAIRED).await;
+    upgrade_to_0071(p).await.expect("the upgrade applies");
+    let migrated = plays_state(p).await;
+    let below: i64 = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT max(v)::bigint FROM generate_series(1, 70) v
+         WHERE NOT EXISTS (SELECT FROM _sqlx_migrations WHERE version = v)",
+    )
+    .fetch_one(p)
+    .await
+    .unwrap()
+    .expect("a version below 71 that no migration uses");
+    for (version, why) in [
+        (72, "a later version"),
+        (below, "another branch's, after 71"),
+    ] {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum,
+                                           execution_time)
+             VALUES ($1, 'another branch', true, '\\x00'::bytea, 0)",
+        )
+        .bind(version)
+        .execute(p)
+        .await
+        .unwrap();
+        let refused = roll_back_0071(p).await.expect_err(why);
+        assert!(refused.to_string().contains("0071"), "{why}: {refused}");
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(version)
+            .execute(p)
+            .await
+            .unwrap();
+        assert_eq!(plays_state(p).await, migrated, "{why}");
+    }
+
+    // A reinstalled Tautulli's row 7801 names two plays of the Plex server.
+    let recorded = Recorded::new();
+    let deps = make_deps(p, &recorded);
+    let how = ("direct play", "lan", "Android", "TV");
+    let wrote = plays::absorb_all(
+        &deps,
+        vec![
+            sitting(
+                7801,
+                5,
+                "alice",
+                ("movie", "60", "Movie 60"),
+                None,
+                at_hour(50),
+                60,
+                how,
+            ),
+            sitting(
+                7801,
+                6,
+                "bob",
+                ("movie", "61", "Movie 61"),
+                None,
+                at_hour(80),
+                60,
+                how,
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrote.new, 2);
+    let shared = plays_state(p).await;
+    let refused = roll_back_0071(p)
+        .await
+        .expect_err("two plays of one server share a Tautulli row");
+    assert!(refused.to_string().contains("0071"), "{refused}");
+    assert_eq!(plays_state(p).await, shared);
+    t.drop_db().await;
+}
+
+/// S1 of the review of #187: a play Tautulli told of while no Plex server was configured stands
+/// under Tautulli's id. Once the Plex server Tautulli reads is configured, its history's entry of
+/// that play finds it (the same item and person at a near time): the play moves to the server and
+/// is one play, read again by either. A play Tautulli told of from before the server's id stood
+/// for the server it stands for now is another server's: an entry of the same key joins it not.
+#[tokio::test]
+async fn a_play_tautulli_told_of_without_plex_meets_its_entry_of_the_history() {
+    let Some(t) = TestDb::new("plays_tautulli_meets").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let day = Utc::now() - chrono::Duration::days(1);
+    let h = |n: i64| day + chrono::Duration::hours(n);
+    let told = |id: i64, key: &str, start: DateTime<Utc>, server: &str| {
+        let mut r = sitting(
+            id,
+            OWNER_IN_TAUTULLI,
+            "owner",
+            ("movie", key, "Movie"),
+            None,
+            start,
+            120,
+            ("direct play", "lan", "Android", "TV"),
+        );
+        r.server = server.to_string();
+        r.account_id = Some(1);
+        r
+    };
+    let of_item = |key: &'static str| {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<i64>, Option<i64>, Option<i64>)>(
+                "SELECT server, history_id, tautulli_id, account_id FROM plays
+                 WHERE rating_key = $1 ORDER BY id",
+            )
+            .bind(key)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let alone = plays::absorb_all(&deps, vec![told(7601, "40", h(0), "tautulli")])
+        .await
+        .unwrap();
+    assert_eq!(alone.new, 1);
+    let entry = plays::absorb_all(&deps, vec![plex_entry(9100, "40", "Movie", h(2))])
+        .await
+        .unwrap();
+    assert_eq!((entry.new, entry.changed), (0, 1));
+    let one = vec![("plex".to_string(), Some(9100), Some(7601), Some(1))];
+    assert_eq!(of_item("40").await, one);
+    // Tautulli reads its row again, now with the Plex server configured.
+    let again = plays::absorb_all(&deps, vec![told(7601, "40", h(0), "plex")])
+        .await
+        .unwrap();
+    assert_eq!(again.new, 0);
+    assert_eq!(of_item("40").await, one);
+
+    // Another server took the id at h(10): a play Tautulli told of before is the other one's.
+    sqlx::query("INSERT INTO markers (scope, name, value) VALUES ('plex', 'plays.machine', $1)")
+        .bind(json!({"id": MACHINE, "since": h(10).to_rfc3339()}))
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    plays::absorb_all(&deps, vec![told(7602, "41", h(8), "tautulli")])
+        .await
+        .unwrap();
+    let entry = plays::absorb_all(&deps, vec![plex_entry(9101, "41", "Movie", h(11))])
+        .await
+        .unwrap();
+    assert_eq!(entry.new, 1);
+    assert_eq!(of_item("41").await.len(), 2);
+    t.drop_db().await;
+}
+
+/// S2 of the review of #187: another Plex server answers at the address, and its sessions are read
+/// before the next history pass. The sessions pass confirms the server first: the plays of the one
+/// before are retired, and the play the new one's sessions tell of stays its own, open.
+#[tokio::test]
+async fn a_new_server_s_first_sessions_are_its_own() {
+    let Some(t) = TestDb::new("plays_new_machine").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "40 entries, 40 new plays"
+    );
+    record_identity(&recorded, OTHER_MACHINE);
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        &session("playing", 60),
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions/history/all"),
+        200,
+        &history_page(&[], 0),
+    );
+    let mut following = plays::Following::default();
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 1);
+    plays::server_history_pass(&deps, &server).await.unwrap();
+    let on: Vec<String> =
+        sqlx::query_scalar("SELECT server FROM plays WHERE session_id IS NOT NULL")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(on, ["plex"]);
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![
+            ("plex".to_string(), 1),
+            ("retired:plex:0123456789abcdef".to_string(), 40)
+        ]
+    );
+    assert!(session_plays(&t.pool).await[0].1, "the play goes on");
+    t.drop_db().await;
+}
+
+/// S2 of the review of #187, from the other side: a pass of the history meets another Plex server
+/// while a session of the one before is followed, between two confirmations of the sessions. The
+/// next reading finds the machine changed and takes up the sessions from the table: the play of the
+/// one before stays retired, ended at its last reading, and nothing is written again under the id.
+#[tokio::test]
+async fn a_session_of_the_server_before_is_not_written_again_under_the_id() {
+    let Some(t) = TestDb::new("plays_machine_met_by_history").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let sessions = format!("{PLEX}/status/sessions");
+    recorded.answer(Method::Get, &sessions, 200, &session("playing", 60));
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    assert_eq!(
+        plays::server_history_pass(&deps, &server).await.unwrap(),
+        "40 entries, 40 new plays"
+    );
+    let mut following = plays::Following::default();
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 1);
+
+    record_identity(&recorded, OTHER_MACHINE);
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions/history/all"),
+        200,
+        &history_page(&[], 0),
+    );
+    plays::server_history_pass(&deps, &server).await.unwrap();
+    recorded.answer(
+        Method::Get,
+        &sessions,
+        200,
+        &fixture("plex_sessions_idle.json"),
+    );
+    assert_eq!(following.read(&deps, &server).await.unwrap(), 0);
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![("retired:plex:0123456789abcdef".to_string(), 41)]
+    );
+    t.drop_db().await;
+}
+
+/// N2 and T7 of the review of #187: a machine identifier is letters, digits and `-`, 64 at most.
+/// Anything else (a NUL, ten thousand characters) is none: the history pass reads on, and no name
+/// of a server or of its cursor grows past the bound.
+#[tokio::test]
+async fn a_machine_identifier_out_of_its_bounds_is_none() {
+    let Some(t) = TestDb::new("plays_odd_machine").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    plays::server_history_pass(&deps, &server).await.unwrap();
+    let long = "x".repeat(10_000);
+    for machine in ["a\u{0}b", long.as_str(), MACHINE] {
+        record_identity(&recorded, machine);
+        let pass = plays::server_history_pass(&deps, &server).await;
+        assert!(pass.is_ok(), "{} characters: {pass:?}", machine.len());
+    }
+    let (server_name, cursor): (i32, i32) = sqlx::query_as(
+        "SELECT coalesce((SELECT max(length(server)) FROM plays), 0),
+                coalesce((SELECT max(length(source)) FROM play_sources), 0)",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let bound = "retired:plex:".len() as i32 + 64;
+    assert!(
+        server_name <= bound && cursor <= bound + ":history".len() as i32,
+        "{server_name}, {cursor}"
+    );
+    assert_eq!(
+        plays_by_server(&t.pool).await,
+        vec![("plex".to_string(), 40)]
+    );
+    t.drop_db().await;
+}
+
+/// N5 of the review of #187: a play is found by its Tautulli id however many plays share that id.
+/// A Tautulli reinstalled again and again gave its row 7700 to twenty-five plays, each of another
+/// item; Tautulli tells of the last of them again with the Plex server configured: one play.
+#[tokio::test]
+async fn a_play_is_found_by_its_tautulli_id_however_many_plays_share_it() {
+    let Some(t) = TestDb::new("plays_many_generations").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let start = Utc::now() - chrono::Duration::days(40);
+    let play = |n: i64, server: &str| {
+        let key = (1000 + n).to_string();
+        let title = format!("Movie {n}");
+        let mut r = sitting(
+            7700,
+            5,
+            "alice",
+            ("movie", key.as_str(), title.as_str()),
+            None,
+            start + chrono::Duration::days(n),
+            60,
+            ("direct play", "lan", "Android", "TV"),
+        );
+        r.server = server.to_string();
+        r
+    };
+    let generations: Vec<PlayRecord> = (0..25).map(|n| play(n, "tautulli")).collect();
+    assert_eq!(plays::absorb_all(&deps, generations).await.unwrap().new, 25);
+    let again = plays::absorb_all(&deps, vec![play(24, "plex")])
+        .await
+        .unwrap();
+    assert_eq!(again.new, 0);
+    assert_eq!(by_tautulli_all(&t.pool, 7700).await.len(), 25);
+    t.drop_db().await;
+}
+
+/// The plays as (id, item, server), by id.
+async fn items_and_servers(pool: &PgPool) -> Vec<(i64, String, String)> {
+    sqlx::query_as("SELECT id, rating_key, server FROM plays ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Plays as `items_and_servers` reads them: (id, item, server).
+fn on(rows: &[(i64, &str, &str)]) -> Vec<(i64, String, String)> {
+    rows.iter()
+        .map(|(id, item, server)| (*id, item.to_string(), server.to_string()))
+        .collect()
+}
+
+/// The repair's counts of twins: removed, moved, kept by a guard.
+async fn twin_counts(pool: &PgPool) -> (Value, Value, Value) {
+    let c = repair_counts(pool).await;
+    (
+        c["duplicatesRemoved"].clone(),
+        c["keptMoved"].clone(),
+        c["heldByGuard"].clone(),
+    )
+}
+
+/// B1 and T1 of the re-review of #187: a play folded into the name in use where another play
+/// holds its entry there (Movie P2 beside Movie New), and twins left where one of them stays
+/// (Movie P3). After 0071 two plays of the Plex id share entry 900 until the down script gives the
+/// kept row its retired name back.
+const FOLD: &[&str] = &[
+    "('retired:plex:aaaa', 'Movie P2', '57', 1, 900, 220, NULL, 50, 51, 51,
+      '{\"server\": {}, \"tautulli\": {\"user_id\": 16289551}}')",
+    "('plex', 'Movie P2', '57', 1, NULL, 220, NULL, 50, 51, NULL,
+      '{\"tautulli\": {\"user_id\": 16289551}}')",
+    "('plex', 'Movie New', '90', 1, 900, NULL, NULL, 60, NULL, 60, '{\"server\": {}}')",
+    "('retired:plex:aaaa', 'Movie P3', '58', 5, 910, NULL, NULL, 52, 53, 53,
+      '{\"server\": {}}')",
+    "('retired:plex:bbbb', 'Movie P3', '58', 5, 910, NULL, 'pqr-678', 52, 53, 53,
+      '{\"server\": {}, \"live\": {}}')",
+    "('plex', 'Movie P3', '58', 5, 910, NULL, NULL, 52, NULL, 53, '{\"server\": {}}')",
+];
+
+/// B1 and T1 of the re-review of #187: a play is folded into the name in use even where another
+/// play holds its entry there. Main renamed Plex at a new address, the server's database was
+/// rebuilt (its history numbered again from 1), and Tautulli's whole read stored each row again
+/// under the id: Movie P2's twin under the id goes, and its kept row takes the id, beside Movie
+/// New, which holds entry 900 of the rebuilt history. Where a twin stays (Movie P3's, held for a
+/// session its kept row lacks), the kept row keeps its retired name, and its twin under the id
+/// stays too: neither is deleted for a play that would then stand on a retired name only.
+#[tokio::test]
+async fn migration_0071_folds_a_play_into_the_name_in_use_where_another_holds_its_entry() {
+    let Some(t) = TestDb::bare("plays_repair_fold").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(&t.pool, FOLD).await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(
+        items_and_servers(&t.pool).await,
+        on(&[
+            (1, "57", "plex"),
+            (3, "90", "plex"),
+            (4, "58", "retired:plex:aaaa"),
+            (5, "58", "retired:plex:bbbb"),
+            (6, "58", "plex"),
+        ])
+    );
+    assert_eq!(twin_counts(&t.pool).await, (json!(1), json!(1), json!(2)));
+    t.drop_db().await;
+}
+
+/// N4 of the re-review of #187: a play stored under the Plex id and again under Tautulli's id
+/// (Plex removed for a while, then configured again) keeps the name in use it has: the oldest row
+/// stays, under the Plex id, in its server's filter and with the owner's person there.
+#[tokio::test]
+async fn migration_0071_keeps_a_play_under_the_name_in_use_it_has() {
+    let Some(t) = TestDb::bare("plays_repair_keeps_name").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('plex', 'Movie N', '30', 1, NULL, 205, NULL, 18, 19, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+            "('tautulli', 'Movie N', '30', 16289551, NULL, 205, NULL, 18, 19, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(items_and_servers(&t.pool).await, on(&[(1, "30", "plex")]));
+    assert_eq!(twin_counts(&t.pool).await, (json!(1), json!(0), json!(0)));
+    t.drop_db().await;
+}
+
+/// N1 of the re-review of #187: a twin a guard keeps counts once, however many rules keep it. Row
+/// 3 holds a Tautulli row its twin of one entry lacks (rule 1), and an entry its twin of one
+/// Tautulli row lacks (rule 2).
+#[tokio::test]
+async fn migration_0071_counts_each_twin_a_guard_keeps_once() {
+    let Some(t) = TestDb::bare("plays_repair_held_once").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('tautulli', 'Movie S2', '61', 5, NULL, 216, NULL, 26, 27, NULL,
+              '{\"tautulli\": {\"user_id\": 5}}')",
+            "('retired:plex:aaaa', 'Movie S2', '61', 5, 811, NULL, NULL, 26, NULL, 26,
+              '{\"server\": {}}')",
+            "('plex', 'Movie S2', '61', 5, 811, 216, NULL, 26, 27, 26,
+              '{\"server\": {}, \"tautulli\": {\"user_id\": 5}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(
+        items_and_servers(&t.pool).await,
+        on(&[
+            (1, "61", "tautulli"),
+            (2, "61", "retired:plex:aaaa"),
+            (3, "61", "plex"),
+        ])
+    );
+    assert_eq!(twin_counts(&t.pool).await, (json!(0), json!(0), json!(1)));
+    t.drop_db().await;
+}
+
+/// Finding 6 of review 3: a twin a guard of rule 1 keeps and rule 2 then deletes is not counted
+/// as kept. One entry of the history under three names of the server: rule 1 keeps the oldest
+/// (entry alone) and holds both others, which hold a Tautulli row it lacks. Rule 2 finds those two
+/// one Tautulli row, keeps the older (moved to the name in use) and deletes the newer.
+#[tokio::test]
+async fn migration_0071_counts_no_twin_a_later_rule_deleted() {
+    let Some(t) = TestDb::bare("plays_repair_held_then_gone").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('retired:plex:aaaa', 'Movie S5', '74', 5, 812, NULL, NULL, 26, NULL, 26,
+              '{\"server\": {}}')",
+            "('retired:plex:bbbb', 'Movie S5', '74', 5, 812, 217, NULL, 26, 27, 26,
+              '{\"server\": {}, \"tautulli\": {\"user_id\": 5}}')",
+            "('plex', 'Movie S5', '74', 5, 812, 217, NULL, 26, 27, 26,
+              '{\"server\": {}, \"tautulli\": {\"user_id\": 5}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(
+        items_and_servers(&t.pool).await,
+        on(&[(1, "74", "retired:plex:aaaa"), (2, "74", "plex")])
+    );
+    assert_eq!(twin_counts(&t.pool).await, (json!(1), json!(1), json!(1)));
+    t.drop_db().await;
+}
+
+/// Finding 2 of review 3: the owner's Tautulli id is proven before the twins go. Tautulli was
+/// configured before Plex: its row was stored under Tautulli's id with Tautulli's user as the
+/// account, and again under the Plex id with the owner account. Rule 2 keeps the first and
+/// deletes the second, the only proof; the proof read before the twins still gives the kept play
+/// the owner account.
+#[tokio::test]
+async fn migration_0071_proves_the_owner_by_a_twin_it_deletes() {
+    let Some(t) = TestDb::bare("plays_repair_owner_twin").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('tautulli', 'Movie C6', '75', 16289551, NULL, 350, NULL, 0, 1, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+            "('plex', 'Movie C6', '75', 1, NULL, 350, NULL, 0, 1, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(
+        accounts(&t.pool).await,
+        vec![("Movie C6".to_string(), Some(1))]
+    );
+    assert_eq!(
+        items_and_servers(&t.pool).await,
+        on(&[(1, "75", "tautulli")])
+    );
+    let counts = repair_counts(&t.pool).await;
+    assert_eq!(
+        (
+            counts["duplicatesRemoved"].clone(),
+            counts["ownerIds"].clone(),
+            counts["ownerRows"].clone()
+        ),
+        (json!(1), json!(1), json!(1))
+    );
+    t.drop_db().await;
+}
+
+/// T2 of the re-review of #187: a kept row that holds an entry of the history takes the name in
+/// use of its server before a newer retired name: the twins of its Tautulli row stand under the
+/// Plex id and under a retired name newer than its own.
+#[tokio::test]
+async fn migration_0071_brings_a_play_with_an_entry_to_its_server_s_name_in_use() {
+    let Some(t) = TestDb::bare("plays_repair_entry_in_use").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('retired:plex:aaaa', 'Movie P4', '62', 1, 920, 221, NULL, 54, 55, 55,
+              '{\"server\": {}, \"tautulli\": {\"user_id\": 16289551}}')",
+            "('plex', 'Movie P4', '62', 1, NULL, 221, NULL, 54, 55, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+            "('retired:plex:bbbb', 'Movie P4', '62', 1, NULL, 221, NULL, 54, 55, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(items_and_servers(&t.pool).await, on(&[(1, "62", "plex")]));
+    assert_eq!(twin_counts(&t.pool).await, (json!(2), json!(1), json!(0)));
+    t.drop_db().await;
+}
+
+/// T3 of the re-review of #187: a play of the sessions proves no owner. Its account is the owner's
+/// and its Tautulli row names another user (an earlier release merged the two): the other user's
+/// plays keep their account.
+#[tokio::test]
+async fn migration_0071_proves_no_owner_by_a_play_of_the_sessions() {
+    let Some(t) = TestDb::bare("plays_repair_owner_session").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('plex', 'Movie S3', '63', 1, NULL, 320, 'stu-901', 0, 1, NULL,
+              '{\"tautulli\": {\"user_id\": 30303244}, \"live\": {}}')",
+            "('tautulli', 'Movie F4', '64', 30303244, NULL, 321, NULL, 2, 3, NULL,
+              '{\"tautulli\": {\"user_id\": 30303244}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let of = |title: &str, account: i64| (title.to_string(), Some(account));
+    assert_eq!(
+        accounts(&t.pool).await,
+        vec![of("Movie S3", 1), of("Movie F4", 30_303_244)]
+    );
+    let counts = repair_counts(&t.pool).await;
+    assert_eq!(
+        (counts["ownerIds"].clone(), counts["ownerRows"].clone()),
+        (json!(0), json!(0))
+    );
+    t.drop_db().await;
+}
+
+/// T4 of the re-review of #187: with the owner's Tautulli id proven, only the plays whose account
+/// and Tautulli user are both that id take the owner account. A play under that account whose
+/// Tautulli row names another user, or none, keeps it.
+#[tokio::test]
+async fn migration_0071_gives_the_owner_only_the_plays_of_the_proven_user() {
+    let Some(t) = TestDb::bare("plays_repair_owner_user").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('tautulli', 'Movie C5', '65', 1, NULL, 330, NULL, 0, 1, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+            "('tautulli', 'Movie G5', '66', 16289551, NULL, 331, NULL, 2, 3, NULL,
+              '{\"tautulli\": {\"user_id\": 30303244}}')",
+            "('plex', 'Movie H5', '67', 16289551, NULL, 332, NULL, 4, 5, NULL,
+              '{\"tautulli\": {}}')",
+            "('tautulli', 'Movie E5', '68', 16289551, NULL, 333, NULL, 6, 7, NULL,
+              '{\"tautulli\": {\"user_id\": 16289551}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let of = |title: &str, account: i64| (title.to_string(), Some(account));
+    assert_eq!(
+        accounts(&t.pool).await,
+        vec![
+            of("Movie C5", 1),
+            of("Movie G5", 16_289_551),
+            of("Movie H5", 16_289_551),
+            of("Movie E5", 1),
+        ]
+    );
+    let counts = repair_counts(&t.pool).await;
+    assert_eq!(
+        (counts["ownerIds"].clone(), counts["ownerRows"].clone()),
+        (json!(1), json!(1))
+    );
+    t.drop_db().await;
+}
+
+/// T5 of the re-review of #187: rows of one Tautulli row whose user is missing, or written as a
+/// string, prove no twin: they stay two plays each.
+#[tokio::test]
+async fn migration_0071_pairs_no_tautulli_rows_without_a_numeric_user() {
+    let Some(t) = TestDb::bare("plays_repair_no_user").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(
+        &t.pool,
+        &[
+            "('retired:plex:aaaa', 'Movie Z5', '69', 7, NULL, 340, NULL, 0, 1, NULL,
+              '{\"tautulli\": {}}')",
+            "('tautulli', 'Movie Z5', '69', 7, NULL, 340, NULL, 0, 1, NULL,
+              '{\"tautulli\": {}}')",
+            "('retired:plex:aaaa', 'Movie Z6', '70', 7, NULL, 341, NULL, 2, 3, NULL,
+              '{\"tautulli\": {\"user_id\": \"7\"}}')",
+            "('tautulli', 'Movie Z6', '70', 7, NULL, 341, NULL, 2, 3, NULL,
+              '{\"tautulli\": {\"user_id\": \"7\"}}')",
+        ],
+    )
+    .await;
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    assert_eq!(
+        items_and_servers(&t.pool).await,
+        on(&[
+            (1, "69", "retired:plex:aaaa"),
+            (2, "69", "tautulli"),
+            (3, "70", "retired:plex:aaaa"),
+            (4, "70", "tautulli"),
+        ])
+    );
+    assert_eq!(twin_counts(&t.pool).await, (json!(0), json!(0), json!(0)));
+    t.drop_db().await;
+}
+
+/// S2 and T8 of the re-review of #187: the copies 0071 saved follow the owner's settings. With
+/// addresses turned off, no copy keeps one (the play's own, Tautulli's in its record, nor the
+/// three of a session's record: a Plex player's address and public address, and a Jellyfin or
+/// Emby session's remote end, finding 5 of review 3); with a retention, the copies of plays that
+/// started before it go with the plays.
+#[tokio::test]
+async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
+    let Some(t) = TestDb::bare("plays_repair_copies").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(70, &t.pool).await.unwrap();
+    store_before_0071(&t.pool, REPAIRED).await;
+    sqlx::query(
+        "UPDATE plays SET address = '10.0.0.7',
+                raw = raw || '{\"tautulli\": {\"ip_address\": \"10.0.0.7\"},
+                               \"live\": {\"Player\": {\"address\": \"10.0.0.7\",
+                                                       \"remotePublicAddress\": \"203.0.113.7\"},
+                                          \"RemoteEndPoint\": \"10.0.0.8\"}}'
+         WHERE id = 2",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    // Each copy that holds an address, with the places it holds one in.
+    let addressed = || async {
+        sqlx::query_as::<_, (i64, Vec<String>)>(
+            "SELECT id, array_remove(ARRAY[
+                        CASE WHEN play ->> 'address' IS NOT NULL THEN 'address' END,
+                        CASE WHEN play #> '{raw,tautulli,ip_address}' IS NOT NULL
+                             THEN 'tautulli.ip_address' END,
+                        CASE WHEN play #> '{raw,live,Player,address}' IS NOT NULL
+                             THEN 'live.Player.address' END,
+                        CASE WHEN play #> '{raw,live,Player,remotePublicAddress}' IS NOT NULL
+                             THEN 'live.Player.remotePublicAddress' END,
+                        CASE WHEN play #> '{raw,live,RemoteEndPoint}' IS NOT NULL
+                             THEN 'live.RemoteEndPoint' END], NULL) AS places
+             FROM plays_repair_0071 ORDER BY id",
+        )
+        .fetch_all(&t.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, places)| !places.is_empty())
+        .collect::<Vec<_>>()
+    };
+    let all = [
+        "address",
+        "tautulli.ip_address",
+        "live.Player.address",
+        "live.Player.remotePublicAddress",
+        "live.RemoteEndPoint",
+    ];
+    assert_eq!(
+        addressed().await,
+        vec![(2, all.map(String::from).to_vec())],
+        "the copy of play 2 holds its addresses"
+    );
+
+    singularr::plays::store::forget_addresses(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(addressed().await, Vec::<(i64, Vec<String>)>::new());
+
+    singularr::plays::store::forget_before(&t.pool, at_hour(1))
+        .await
+        .unwrap();
+    let copies: Vec<i64> = sqlx::query_scalar("SELECT id FROM plays_repair_0071 ORDER BY id")
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(copies, [3, 4, 5, 9, 12, 13]);
+    t.drop_db().await;
+}
+
+/// N2 of the re-review of #187: an entry of the history joins the play Tautulli alone told of
+/// that is nearest in time. The owner watched one movie twice in a day, ten hours apart, while no
+/// Plex server was configured; the entry of the second viewing joins the second play.
+#[tokio::test]
+async fn an_entry_of_the_history_joins_the_nearest_play_tautulli_alone_told_of() {
+    let Some(t) = TestDb::new("plays_tautulli_nearest").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let day = Utc::now() - chrono::Duration::days(1);
+    let h = |n: i64| day + chrono::Duration::hours(n);
+    let told = |id: i64, start: DateTime<Utc>| {
+        let mut r = sitting(
+            id,
+            OWNER_IN_TAUTULLI,
+            "owner",
+            ("movie", "42", "Movie"),
+            None,
+            start,
+            120,
+            ("direct play", "lan", "Android", "TV"),
+        );
+        r.server = "tautulli".to_string();
+        r.account_id = Some(1);
+        r
+    };
+    let alone = plays::absorb_all(&deps, vec![told(7611, h(0)), told(7612, h(10))])
+        .await
+        .unwrap();
+    assert_eq!(alone.new, 2);
+    let entry = plays::absorb_all(&deps, vec![plex_entry(9110, "42", "Movie", h(10))])
+        .await
+        .unwrap();
+    assert_eq!((entry.new, entry.changed), (0, 1));
+    let plays: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT server, history_id, tautulli_id FROM plays WHERE rating_key = '42' ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        plays,
+        vec![
+            ("tautulli".to_string(), None, Some(7611)),
+            ("plex".to_string(), Some(9110), Some(7612)),
+        ]
+    );
+    t.drop_db().await;
+}
+
+/// S1 and T7 of the re-review of #187: two confirmations of the machine at once (a pass of the
+/// history and a reading of the sessions) rename the server once. The id stood for M2, then for
+/// M1; now M2 answers again. Both read the marker (M1) before either renames: the first brings M2's
+/// plays and cursor back to the id and retires M1's; the second, once it may write, finds the
+/// marker naming M2 and changes nothing.
+#[tokio::test]
+async fn two_confirmations_at_once_rename_the_server_once() {
+    let Some(t) = TestDb::new("plays_two_confirmations").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_server(&recorded);
+    record_identity(&recorded, OTHER_MACHINE);
+    let deps = make_deps(&t.pool, &recorded);
+    let server = deps.engines.media_server().cloned().unwrap();
+    let m2 = format!("retired:plex:{OTHER_MACHINE}");
+    store_before_0071(
+        &t.pool,
+        &[
+            "('plex', 'Movie M1', '71', 5, 1, NULL, NULL, 0, NULL, 0, '{\"server\": {}}')",
+            &format!(
+                "('{m2}', 'Movie M2', '72', 5, 1, NULL, NULL, 1, NULL, 1, '{{\"server\": {{}}}}')"
+            ),
+        ],
+    )
+    .await;
+    sqlx::query("INSERT INTO play_sources (source, newest) VALUES ('plex:history', 11), ($1, 22)")
+        .bind(format!("{m2}:history"))
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO markers (scope, name, value) VALUES ('plex', 'plays.machine', $1)")
+        .bind(json!({"id": MACHINE, "since": at_hour(0).to_rfc3339()}))
+        .execute(&t.pool)
+        .await
+        .unwrap();
+
+    // The markers are held until both confirmations wait to read them: both read M1.
+    let mut gate = t.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE markers IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let release = async {
+        let mut waiting = 0;
+        for _ in 0..10_000 {
+            waiting = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+                 WHERE c.relname = 'markers' AND NOT l.granted
+                   AND l.database = (SELECT oid FROM pg_database
+                                     WHERE datname = current_database())",
+            )
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+            if waiting >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        gate.commit().await.unwrap();
+        waiting
+    };
+    let (first, second, waited) = tokio::join!(
+        plays::confirm_server(&deps, &server),
+        plays::confirm_server(&deps, &server),
+        release
+    );
+    assert_eq!(waited, 2, "both confirmations wait to read the marker");
+    first.unwrap();
+    second.unwrap();
+
+    let held: Vec<(String, String)> = sqlx::query_as("SELECT title, server FROM plays ORDER BY id")
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+    let m1 = format!("retired:plex:{MACHINE}");
+    assert_eq!(
+        held,
+        vec![
+            ("Movie M1".to_string(), m1.clone()),
+            ("Movie M2".to_string(), "plex".to_string()),
+        ]
+    );
+    let cursors: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT source, newest FROM play_sources ORDER BY source")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cursors,
+        vec![
+            ("plex:history".to_string(), Some(22)),
+            (format!("{m1}:history"), Some(11)),
+        ]
     );
     t.drop_db().await;
 }

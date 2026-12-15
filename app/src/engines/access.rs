@@ -12,9 +12,37 @@ pub fn actions_of(kind: IntegrationType) -> &'static [Action] {
     kind.manifest().actions
 }
 
+/// The placement worker as an integration: listed when its socket is configured.
+pub const PLACEMENT: &str = "placement";
+/// Its one action: place a download's file in a library.
+pub const PLACE: &str = "place";
+/// What the worker does on the workspace's word: the import's placement of a download's file.
+/// The hand-back's placement stays its manager's `import-file`.
+pub const PLACEMENT_ACTIONS: &[Action] = &[Action {
+    id: PLACE,
+    label: "Place a download's file in a library",
+}];
+
+/// The placement worker's entry in the access book, when the configuration names its socket:
+/// read-only until the owner switches `place` on; nothing in the configuration fixes it.
+pub fn placement(config: &Config) -> Option<Listed> {
+    (config.placement_socket.is_some() && config.integration(PLACEMENT).is_none()).then(|| Listed {
+        id: PLACEMENT.to_string(),
+        name: "Placement worker".to_string(),
+        actions: PLACEMENT_ACTIONS,
+        fixed: None,
+    })
+}
+
 /// The integrations of a configuration as the access book takes them: their ids and names, the
-/// actions their types declare and what the configuration fixes.
+/// actions their types declare and what the configuration fixes; the placement worker last.
 pub fn integrations(config: &Config) -> Vec<Listed> {
+    let mut listed = configured(config);
+    listed.extend(placement(config));
+    listed
+}
+
+fn configured(config: &Config) -> Vec<Listed> {
     config
         .integrations
         .iter()
@@ -101,6 +129,7 @@ mod tests {
                         | IntegrationType::Sonarr
                         | IntegrationType::Qbittorrent
                         | IntegrationType::Sabnzbd
+                        | IntegrationType::Plex
                 ),
                 "{}",
                 kind.as_str()
@@ -109,6 +138,8 @@ mod tests {
         // The managers: search, grab, import a refused download, remove a download, import a
         // processed file; and Radarr's change of a movie.
         let ids = |kind| -> Vec<&str> { actions_of(kind).iter().map(|a| a.id).collect() };
+        // Plex: the Native import's scan of a library folder (import part 3).
+        assert_eq!(ids(IntegrationType::Plex), ["scan"]);
         assert_eq!(
             ids(IntegrationType::Radarr),
             ["search", "grab", "import", "remove", "import-file", "edit"]

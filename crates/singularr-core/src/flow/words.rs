@@ -7,9 +7,9 @@
 //! `check.name`, else `check.<step number>`.
 
 use super::{
-    Audio, Cap, Check, ChooseByProbe, Codec, Condition, Flow, Group, Height, Kind, Languages,
-    Output, Quality, QualitySearch, Range, Step, Subtitles, TextTracks, Then, To, Tolerance,
-    Verify, Video,
+    Audio, Cap, Check, ChooseByProbe, Codec, Condition, Container, Flow, Format, Group, Height,
+    Kind, Languages, Output, Quality, QualitySearch, Range, Step, Subtitles, TextTracks, Then, To,
+    Tolerance, Verify, Video,
 };
 use crate::policy;
 use crate::release::{self, HdrFormat, MediaKind, Resolution, VideoCodec};
@@ -293,6 +293,16 @@ pub fn subtitles_settings(s: &Subtitles, out: &mut Vec<Setting>) {
     }
 }
 
+/// The output's container: Matroska unless it names another.
+pub fn container_settings(c: &Container, out: &mut Vec<Setting>) {
+    push(
+        out,
+        "container",
+        "format",
+        c.format.unwrap_or(Format::Mkv).id(),
+    );
+}
+
 pub fn verify_settings(v: &Verify, out: &mut Vec<Setting>) {
     let p = "verify";
     if let Some(h) = v.health {
@@ -533,6 +543,7 @@ pub fn settings(flow: &Flow, height: Option<Height>, kind: Option<Kind>) -> Vec<
             Step::QualitySearch(q) => quality_search_settings(q, &mut out),
             Step::Audio(a) => audio_settings(a, &mut out),
             Step::Subtitles(s) => subtitles_settings(s, &mut out),
+            Step::Container(c) => container_settings(c, &mut out),
             Step::Verify(v) => verify_settings(v, &mut out),
         }
     }

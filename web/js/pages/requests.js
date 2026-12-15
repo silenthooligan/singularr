@@ -83,7 +83,7 @@
   const queueLoading = new Set();
   let refreshDrawer = () => {};
   let rows = [];
-  let inbox = null, updateTotals = () => {};
+  let inbox = null, natives = null, updateTotals = () => {};
   /* Title records of requested shows (episodes and their states), and the file of requested movies. */
   const records = new Map();
   const files = new Map();
@@ -234,8 +234,15 @@
       if (!localCache.has(x.id)) localCache.set(x.id, { rules: [], ...x, local: true });
       return localCache.get(x.id);
     });
-    const episodes = data.window ? data.window.episodes.map(MQ.episodes.mapped) : [...(inbox?.rows.values() || [])];
-    return [...local, ...episodes, ...(data.requests || [])].filter(r => r && r.title && r.title.id);
+    const native = [...(natives?.rows.values() || [])];
+    /* A viewer's episode request waiting for the owner is also a Native request. With a show manager it stays an episode
+       request too, each row its own way to fulfill it; without one, or once the owner decided it as Native, the Native
+       row alone. */
+    const nativeState = new Map(native.map(r => [r.nativeId, r.status]));
+    const manager = (MQ.workspace?.integrations || []).some(i => i.type === 'sonarr');
+    const episodes = (data.window ? data.window.episodes.map(MQ.episodes.mapped) : [...(inbox?.rows.values() || [])])
+      .filter(r => !r || !nativeState.has(r.intentId) || (manager && nativeState.get(r.intentId) === 'requested'));
+    return [...local, ...native, ...episodes, ...(data.requests || [])].filter(r => r && r.title && r.title.id);
   }
 
   /* ----------------------------------------------------------- cell pieces */
@@ -246,7 +253,7 @@
     if (isRule(by)) return html`<a class="rq-user" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('wand', 'mq-icon--sm')}<span>${by.name}</span></a>`;
     return html`<a class="rq-user" href="#tab=people&who=${encodeURIComponent(by.id || '')}">${MQ.user(by)}</a>`;
   }
-  const target = r => (r.target === '4K' ? html`<span class="mq-qual"><i data-k="uhd">4K</i></span>` : html`<span class="mq-qual"><b>${r.target || 'HD'}</b></span>`);
+  const target = r => (r.nativeId ? '' : r.target === '4K' ? html`<span class="mq-qual"><i data-k="uhd">4K</i></span>` : html`<span class="mq-qual"><b>${r.target || 'HD'}</b></span>`);
   /* Movies show the pipeline as steps; a show request is several episodes, so its progress column tells it. */
   /* The request service words a show request by the whole show ("partly available"). When every episode that was
      asked for is in the library, the request itself is done, and the page says so. */
@@ -272,6 +279,7 @@
   }
   function progressCell(r) {
     if (r.intentId) return r.status === 'available' ? html`<span>Verified in Plex</span>` : html`<span class="faint">Unverified</span>`;
+    if (r.nativeId) return r.status === 'available' ? html`<span>In Plex</span>` : '';
     if (r.status === 'declined') return '';
     const p = episodeProgress(r);
     if (!p) return records.get(r.title.id) === null ? html`<span class="mq-skeleton rq-wait-bar"></span>` : '';
@@ -288,20 +296,22 @@
       : MQ.act('Decline', { icon: 'x', needs: 'requests' });
     return html`<span class="rq-acts">${approve}${decline}</span>`;
   }
-  const rowEnd = r => r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
+  const rowEnd = r => r.nativeId ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title}">Manage</button>` : r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
 
   /* --------------------------------------------------------------- columns */
   function columns(kind) {
     const titleSub = r => (r.note && ['attention', 'failed', 'requested'].includes(r.status) ? { note: r.note, noteTone: r.status === 'requested' ? 'warn' : '' } : {});
     const cols = [
-      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, width: kind === 'show' ? '25%' : '28%', value: r => r.title.title, render: r => r.intentId
+      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, width: kind === 'show' ? '25%' : '28%', value: r => r.title.title, render: r => r.nativeId
+        ? html`<span class="mq-cell-two"><a href="${MQ.link(r.title.id)}" data-native-open="${r.id}">${r.title.title}</a><small>${[r.reason, r.trimmed].filter(Boolean).join(' · ') || 'Viewer request' + (r.code ? ' · ' + r.code : '')}</small></span>`
+        : r.intentId
         ? html`<span class="mq-cell-two"><a href="${MQ.to('requests', null, {kind:'show', id:r.id})}" data-episode-open="${r.id}">${r.title.title}</a><small>Viewer request · ${r.code}</small></span>`
         : MQ.titleCell(r.title, r.local ? 'Made in this browser' : '', titleSub(r)) },
       kind === 'show' && { key: 'what', label: 'Request', m: 'sub', live: true, value: r => askedWords(r.what).text, sortValue: r => episodeProgress(r)?.asked ?? 0, render: r => r.intentId ? html`<span class="mq-cell-two"><b>${r.code}</b><small>Single episode</small></span>` : askedCell(r) },
       { key: 'by', label: 'Requested by', cls: 'hide-md', value: r => r.by?.name || '', render: r => who(r.by) },
       { key: 'at', label: 'Date', type: 'rel', cls: 'c-dim' },
       { key: 'target', label: 'Target', align: 'center', width: '64px', value: r => r.intentId ? '' : r.target || 'HD', render: r => r.intentId ? html`<span class="faint">—</span>` : target(r) },
-      { key: 'status', label: 'Status', live: true, value: r => r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
+      { key: 'status', label: 'Status', live: true, value: r => r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
       kind === 'movie' && { key: 'file', label: 'Release or file', live: true, cls: 'hide-lg', sort: false, render: fileCell },
       kind === 'show' && { key: 'progress', label: 'In the library', type: 'progress', width: '160px', live: true, m: 'sub', value: r => { const p = episodeProgress(r); return p && p.asked ? p.have / p.asked : null; }, render: progressCell, tip: 'Episodes available of requested' },
       { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: rowEnd },
@@ -542,7 +552,10 @@
         const t = tables[k.id];
         if (!t) continue;
         const mine = base.filter(r => kindOf(r) === k.id);
-        const shown = data.window ? data.window.order.map(id => byId.get(id)).filter(r => r && kindOf(r) === k.id) : mine.filter(s.view.test);
+        /* The server's window holds the synced and episode requests; the Native requests, read apart, lead it. */
+        const shown = data.window
+          ? [...mine.filter(r => r.nativeId && s.view.test(r)), ...data.window.order.map(id => byId.get(id)).filter(r => r && kindOf(r) === k.id)]
+          : mine.filter(s.view.test);
         t.cfg.empty.title = count(k.id, VIEWS[0]) && s.view.word ? `None ${s.view.word}` : words.length || s.by ? 'No results' : `No ${k.one} requests`;
         t.cfg.empty.text = '';
         t.update(shown);
@@ -556,6 +569,7 @@
     view.onclick = e => {
       if (e.target.closest("[data-retry-window]")) { scheduleWindow(view, true); return; }
       const native = e.target.closest('[data-episode-open]'); if (native) { e.preventDefault(); MQ.hash.set({ id: native.dataset.episodeOpen }); return; }
+      const fulfilled = e.target.closest('[data-native-open]'); if (fulfilled) { e.preventDefault(); openNative(fulfilled.dataset.nativeOpen); return; }
       const v = e.target.closest('[data-rqview]');
       if (v) { MQ.hash.set({ view: v.dataset.rqview === 'all' ? null : v.dataset.rqview, 'rq-movie.page': null, 'rq-show.page': null }); return; }
       const only = e.target.closest('[data-only]');
@@ -617,6 +631,19 @@
       });
     }
   }
+  /* A request fulfilled by Singularr Native opens its own drawer, with the owner's decisions. */
+  function openNative(id) {
+    const r = natives?.rows.get(id);
+    if (!r || !MQ.nativeRequests.enabled()) return;
+    MQ.nativeRequests.open(r, update => {
+      natives.rows.set(id, update);
+      rows = allRows(); drawRequests.pick?.(); updateTotals();
+    }, () => {
+      MQ.table.unmark();
+      if (document.activeElement === document.body) document.querySelector('[data-native-open="' + id + '"]')?.focus();
+    });
+  }
+
   /* #id=r-12 opens that request's drawer: a row sets it, and Home, the bell and the journal link to it, so an open
      request can be linked and reloaded. The row is marked after every table has drawn itself again. */
   function checkId() {
@@ -715,6 +742,11 @@
         inbox.controls($('[data-intake-pages]', root));
         updateTotals();
       });
+      if (MQ.nativeRequests?.enabled()) natives = MQ.nativeRequests.list(() => {
+        rows = allRows(); drawRequests.pick?.();
+        natives.controls($('[data-native-pages]', root));
+        updateTotals();
+      });
       const total = () => data.window ? countWindow('all', 'all', 'overall') : rows.length;
       const summary = () => MQ.plural(data.window ? countWindow('all','waiting','overall') : rows.filter(isWait).length, 'pending request') + ', ' + (data.window ? countWindow('all','moving','overall') : rows.filter(r => MOVING.includes(r.status)).length) + ' in progress';
       let tabs = null;
@@ -741,7 +773,7 @@
         title: 'Requests',
         meta: data.window || inbox || rows.length ? summary() : '',
         actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}Request rules</a>`,
-      })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div><div class="ep-pages" data-intake-pages></div></div>`);
+      })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div><div class="ep-pages" data-intake-pages></div><div class="ep-pages" data-native-pages></div></div>`);
       const view = $('#view', root);
       const q = $('#q', root);
       q.value = MQ.hash.get('q', '');
@@ -754,6 +786,7 @@
         MQ.drawer.current?.close();
         tab = next;
         $('[data-intake-pages]', root).hidden = next !== 'requests' || kindNow() === 'movie';
+        $('[data-native-pages]', root).hidden = next !== 'requests';
         $('#qbox', root).hidden = next !== 'requests';
         $('#kind', root).hidden = next !== 'requests';
         if (next === 'requests') { drawRequests(view, $('#kind', root)); checkId(); return; }
@@ -777,6 +810,7 @@
         checkWho();
       });
       inbox?.more();
+      natives?.more();
 
     },
   });

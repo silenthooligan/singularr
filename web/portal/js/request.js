@@ -33,7 +33,7 @@
       const targets = opts.targets || (MQ.face === 'portal' ? ['HD'] : ['HD', '4K']);
       let target = targets[0];
       const show = rec.kind === 'show';
-      const unverified = !!rec.library?.nativeHoldings?.length && rec.library.monitored == null;
+      const unverified = !!rec.library?.nativeHoldings?.length && !rec.library.manager;
       /* Seasons with their episodes; a record without an episode list gets numbers from the counts. */
       const seasons = !show ? [] : (rec.seasons || []).filter(s => Number.isInteger(s.number) && s.number >= 0).map(s => {
         const held = new Set(s.inLibrary || []);

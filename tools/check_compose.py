@@ -28,6 +28,33 @@ def published_only():
     print("The workspace is published on 127.0.0.1:7300 alone")
 
 
+def backups_volume(cfg):
+    """What breaks the backups rule in `docker compose config --format json` output, or None.
+    `singularrd backup` writes to /backups on a read-only root: the workspace mounts the project's
+    own volume `backups` there. The portal mounts neither the backups nor the data folder."""
+    if not any(m.get("type") == "volume" and m.get("source") == "backups" and m.get("target") == "/backups"
+               for m in cfg["services"]["singularr"].get("volumes", [])):
+        return "the workspace mounts no volume backups at /backups"
+    volume = cfg.get("volumes", {}).get("backups") or {}
+    if volume.get("name") != f"{cfg['name']}_backups" or volume.get("external"):
+        return f"the volume backups is not the project's own: {volume}"
+    # By where it goes and by what it is: the backups or data volume mounted anywhere counts.
+    portal = cfg["services"].get("requests", {}).get("volumes", [])
+    if any(v.get("target") in ("/backups", "/data")
+           or (v.get("type") == "volume" and v.get("source") in ("backups", "data"))
+           for v in portal):
+        return "the portal mounts the backups or the data folder"
+    return None
+
+
+def backups_only():
+    """`--backups`: only the backups rule, on a configuration read from stdin."""
+    broken = backups_volume(json.load(sys.stdin))
+    if broken:
+        sys.exit(broken)
+    print("Backups go to the project's volume at /backups, which the portal does not mount")
+
+
 def smoke_vpn(source, folder, env):
     # Exercise the shipped gateway with no tunnel, no credentials and no external network.
     name = "singularr-vpn-check-" + uuid.uuid4().hex[:12]
@@ -91,6 +118,8 @@ def main():
             assert app["SINGULARR_CONNECTION_KEY"] == "a" * 64
             assert "SINGULARR_CONNECTION_KEY" not in portal
             assert all(v.get("target") != "/data" for v in services["requests"].get("volumes", []))
+            broken = backups_volume(cfg)
+            assert broken is None, broken
             for dsn in (app["DATABASE_URL"], portal["SINGULARR_REQUESTS_DATABASE_URL"]):
                 url = urlsplit(dsn)
                 assert (url.hostname, url.port, url.path) == ("db", 5432, "/singularr")
@@ -130,5 +159,7 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--published"]:
         published_only()
+    elif sys.argv[1:] == ["--backups"]:
+        backups_only()
     else:
         main()

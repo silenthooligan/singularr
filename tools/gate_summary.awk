@@ -2,7 +2,7 @@
 # each step that failed with its exit status and time; under it the failing tests, each with the
 # place and the first line of its panic (and the `left` and `right` of an assertion), the compile
 # errors and lints with their places, the files whose formatting differs, or the step's last lines;
-# the new OpenAPI pin with the command that sets it; and the result.
+# what changed in the OpenAPI document with the commands that write the new one; and the result.
 #
 #   awk -v took=<s> [-v mode=quick] [-v stopped=1] [-v root=<dir>/] -f tools/gate_summary.awk \
 #       <steps> <log>...
@@ -12,7 +12,7 @@
 #   awk -v job=1 -f tools/gate_summary.awk <job log>
 #     a job's whole log, also with the runner's time stamps and BuildKit's step prefixes: the
 #     gate's summary when the log holds one, else what the log shows of failing tests, compile
-#     errors and the pin, else nothing.
+#     errors and the OpenAPI document, else nothing.
 #
 # A test that fails in two steps (the app's tests run with and without the extra features) is
 # named once. POSIX awk only: the check stage's awk is mawk (no interval expressions, no gawk
@@ -122,11 +122,11 @@ function section(s,    k, x) {
 }
 
 function scan(s,    x, n) {
-    # The OpenAPI document's new pin, in the pin test's message.
-    if (match(s, /Its pin now: [0-9a-f]+  [0-9]+/)) {
-        x = substr(s, RSTART + 13, RLENGTH - 13)
-        if (pin == "") pin = x
-        else if (x != pin && pin2 == "") pin2 = x
+    # What changed in the OpenAPI document, in the first line of the pin test's message.
+    if (pin == "" && (n = index(s, "the OpenAPI document is not the committed one")) > 0) {
+        x = substr(s, n)
+        if ((n = index(x, "): ")) > 0) x = substr(x, n + 3)
+        pin = x
     }
     if (want_cause == 1 && s == "Caused by:") { want_cause = 2; return }
     if (want_cause == 2 && s != "") {
@@ -306,10 +306,11 @@ function show_step(i,    j, k, key, same, lab, shown, n, line) {
 
 function show_pin(only) {
     if (pin == "") return
-    if (only) print "the OpenAPI pin: the document changed and nothing else failed. If the change is meant, set the new pin from the clone's root and commit it:"
-    else print "the OpenAPI pin: the document changed. If the change is meant, set the new pin from the clone's root and commit it:"
-    print "  printf '%s\\n' '" pin "' > app/tests/fixtures/openapi.sha256"
-    if (pin2 != "") print "  (a second pin was printed too: " pin2 ")"
+    if (only) print "the OpenAPI pin: the document changed and nothing else failed: " cut(pin, 3 * CUT)
+    else print "the OpenAPI pin: the document changed: " cut(pin, 3 * CUT)
+    print "  If the change is meant, write the new document (app/tests/fixtures/openapi.json) from the clone's root and commit it:"
+    print "  bash tools/warm.sh pin    (on the warm workspace; it writes the file into this working copy)"
+    print "  SINGULARR_OPENAPI_OUT=app/tests/fixtures/openapi.json cargo test --locked -p singularr --lib --no-default-features --features ssr -- --exact api::routes::tests::the_openapi_document_is_the_pinned_one    (with cargo)"
 }
 
 # tools/gate.sh: the list of steps first, then the logs of those that failed.

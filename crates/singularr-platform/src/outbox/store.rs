@@ -97,6 +97,15 @@ pub async fn take<'c, E: PgExecutor<'c>>(conn: E, id: i64) -> Result<Option<Act>
     .await
 }
 
+/// The ids of the acts in one of `states`, oldest first, each locked for the caller's
+/// transaction.
+pub async fn ids_in(conn: &mut PgConnection, states: &[&str]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM acts WHERE state = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(states.to_vec())
+        .fetch_all(conn)
+        .await
+}
+
 /// What a move of an act's state writes besides the state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Move<'a> {

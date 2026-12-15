@@ -6,6 +6,11 @@
 //! a `processing_sent` event in the rule's name). A rule is checked when it is saved: its service
 //! is a configured processing service and its flow one that service offers, its conditions ask
 //! something of the file, and the traits it names are the policy's.
+//!
+//! A rule may name one of Singularr's flows instead: its service is `singularr` and its flow the
+//! flow's key, one in force when it is saved. Switching it on and running it need the
+//! `processing` grant's `runs` and the flow's worker's `enqueue`; an on rule queues runs of the
+//! class `rule` (`crate::processing::triggers`).
 
 use super::processing::{RunTitle, not_allowed, problem};
 use super::routes::{ApiJson, ApiPath, ApiQuery};
@@ -16,11 +21,13 @@ use crate::core::journal::event;
 use crate::core::model::{Area, Need};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::read_only_words;
+use crate::processing::controller_acts::ENQUEUE;
 use crate::processing::model::{Run, file_name};
 use crate::processing::rules::{
     self, ON_IMPORT, ON_REQUEST, REQUEST_MAX, RuleBody, RuleConditions, RuleRow,
 };
-use crate::processing::store;
+use crate::processing::triggers::{self, SINGULARR};
+use crate::processing::{flows, protections, store};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -37,9 +44,10 @@ const PREVIEW_SHOWN: usize = 100;
 /// Entries of a log on one page by default, and at most.
 const LOG_DEFAULT: i64 = 100;
 const LOG_MAX: i64 = 500;
-/// The seven outcomes of a rule's entry: a claim stays `sending` until its act settles it.
-const OUTCOMES: [&str; 7] = [
-    "shadow", "held", "skipped", "sending", "sent", "refused", "failed",
+/// The eight outcomes of a rule's entry: a claim stays `sending` until its act settles it; a run a
+/// rule queued is `queued`.
+const OUTCOMES: [&str; 8] = [
+    "shadow", "held", "skipped", "sending", "sent", "queued", "refused", "failed",
 ];
 
 /// How many entries of each outcome.
@@ -50,6 +58,7 @@ pub struct OutcomeCounts {
     pub skipped: i64,
     pub sending: i64,
     pub sent: i64,
+    pub queued: i64,
     pub refused: i64,
     pub failed: i64,
 }
@@ -62,6 +71,7 @@ impl OutcomeCounts {
             "skipped" => &mut self.skipped,
             "sending" => &mut self.sending,
             "sent" => &mut self.sent,
+            "queued" => &mut self.queued,
             "refused" => &mut self.refused,
             "failed" => &mut self.failed,
             _ => return,
@@ -173,7 +183,7 @@ pub struct ServiceDid {
 #[serde(rename_all = "camelCase")]
 pub struct LogView {
     pub at: DateTime<Utc>,
-    /// `shadow`, `held`, `skipped`, `sending`, `sent`, `refused` or `failed`.
+    /// `shadow`, `held`, `skipped`, `sending`, `sent`, `queued`, `refused` or `failed`.
     pub outcome: String,
     /// A send not confirmed: its row is in `sending` and its act is unknown. The page offers to
     /// mark it not sent (`POST /api/v1/acts/{id}/not-sent`). The act holds the file until then.
@@ -195,7 +205,7 @@ pub struct LogView {
     pub version: i32,
     /// The import the file came with; null for a run on request.
     pub event: Option<i64>,
-    /// The run a send opened.
+    /// The run a send opened, or the run a rule on one of Singularr's flows queued.
     pub run: Option<String>,
     /// What the service did on its own for the same file. Null when it did nothing known.
     pub service_did: Option<ServiceDid>,
@@ -229,8 +239,58 @@ pub struct RunAnswer {
     pub left: usize,
 }
 
-/// The names of a rule's service and flow, from the configuration and the adapter.
-fn names(state: &AppState, rule: &RuleRow) -> (String, String) {
+/// Singularr's flows in force, by key: each with its name and the worker it was last applied to.
+type FlowInfo = HashMap<String, (String, Option<String>)>;
+
+async fn flow_info(state: &AppState) -> AppResult<FlowInfo> {
+    // The processing setup in force, as Process reads it.
+    let folder =
+        Some(flows::setup(state.config.flows_path.as_deref(), &state.settings, false).await);
+    let mut info = HashMap::new();
+    for f in flows::in_force(
+        &state.pool,
+        flows::origin(&state.settings),
+        folder.as_deref(),
+    )
+    .await?
+    {
+        let worker = store::last_apply(&state.pool, &f.flow.key)
+            .await?
+            .map(|a| a.integration);
+        info.insert(f.flow.key.clone(), (f.flow.name.clone(), worker));
+    }
+    Ok(info)
+}
+
+/// The worker a rule on one of Singularr's flows queues its runs on: the one the flow was last
+/// applied to.
+fn worker_of<'a>(rule_flow: &str, info: &'a FlowInfo) -> Option<&'a str> {
+    info.get(rule_flow).and_then(|(_, w)| w.as_deref())
+}
+
+/// What switching a rule on or running it needs of the caller: a bridge's `send`; for one of
+/// Singularr's flows, the `runs` change and the worker's `enqueue`.
+fn may_start(caller: &Caller, service: &str, flow: &str, info: &FlowInfo) -> AppResult<()> {
+    if service != SINGULARR {
+        return caller.may(Need::act(Area::Processing, service, "send"));
+    }
+    caller.may(Need::change(Area::Processing, "runs"))?;
+    if let Some(worker) = worker_of(flow, info) {
+        caller.may(Need::act(Area::Processing, worker, ENQUEUE))?;
+    }
+    Ok(())
+}
+
+/// The names of a rule's service and flow, from the configuration and the adapter; for one of
+/// Singularr's flows, Singularr and the flow's name.
+fn names(state: &AppState, rule: &RuleRow, info: &FlowInfo) -> (String, String) {
+    if rule.service == SINGULARR {
+        let flow = info
+            .get(&rule.flow)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| rule.flow.clone());
+        return ("Singularr".to_string(), flow);
+    }
     let service = state
         .config
         .integration(&rule.service)
@@ -244,8 +304,14 @@ fn names(state: &AppState, rule: &RuleRow) -> (String, String) {
     (service, flow)
 }
 
-fn view(state: &AppState, caller: &Caller, rule: &RuleRow, counts: &[store::LogCount]) -> RuleView {
-    let (service_name, flow_label) = names(state, rule);
+fn view(
+    state: &AppState,
+    caller: &Caller,
+    rule: &RuleRow,
+    counts: &[store::LogCount],
+    info: &FlowInfo,
+) -> RuleView {
+    let (service_name, flow_label) = names(state, rule, info);
     let mut c = OutcomeCounts::default();
     let mut last: Option<DateTime<Utc>> = None;
     for n in counts.iter().filter(|n| n.rule_id == rule.id) {
@@ -255,10 +321,13 @@ fn view(state: &AppState, caller: &Caller, rule: &RuleRow, counts: &[store::LogC
     RuleView {
         id: rule.id,
         can_run: rule.enabled
-            && state.engines.access.of(&rule.service).allows("send")
-            && caller
-                .may(Need::act(Area::Processing, &rule.service, "send"))
-                .is_ok(),
+            && if rule.service == SINGULARR {
+                worker_of(&rule.flow, info)
+                    .is_some_and(|w| state.engines.access.of(w).allows(ENQUEUE))
+            } else {
+                state.engines.access.of(&rule.service).allows("send")
+            }
+            && may_start(caller, &rule.service, &rule.flow, info).is_ok(),
         name: rule.name.clone(),
         enabled: rule.enabled,
         when: rule.run_on.clone(),
@@ -278,7 +347,7 @@ fn view(state: &AppState, caller: &Caller, rule: &RuleRow, counts: &[store::LogC
 }
 
 /// A rule as it may be saved: its words trimmed, and every part checked.
-fn checked(state: &AppState, mut body: RuleBody) -> AppResult<RuleBody> {
+fn checked(state: &AppState, mut body: RuleBody, info: &FlowInfo) -> AppResult<RuleBody> {
     body.name = body.name.trim().to_string();
     body.service = body.service.trim().to_string();
     body.flow = body.flow.trim().to_string();
@@ -291,20 +360,33 @@ fn checked(state: &AppState, mut body: RuleBody) -> AppResult<RuleBody> {
             body.when
         )));
     }
-    let processor = state.engines.processor(&body.service).ok_or_else(|| {
-        AppError::bad_request(format!(
-            "`service` is a configured processing service, not `{}`.",
-            body.service
-        ))
-    })?;
-    let flows = processor.flows();
-    if !flows.iter().any(|f| f.id == body.flow) {
-        let ids: Vec<&str> = flows.iter().map(|f| f.id.as_str()).collect();
-        return Err(AppError::bad_request(if ids.is_empty() {
-            format!("`{}` offers no flow.", body.service)
-        } else {
-            format!("`flow` is one of {}, not `{}`.", ids.join(", "), body.flow)
-        }));
+    if body.service == SINGULARR {
+        // One of Singularr's flows, by its key: one in force.
+        if !info.contains_key(&body.flow) {
+            let mut keys: Vec<&str> = info.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            return Err(AppError::bad_request(if keys.is_empty() {
+                "Singularr has no flow.".to_string()
+            } else {
+                format!("`flow` is one of {}, not `{}`.", keys.join(", "), body.flow)
+            }));
+        }
+    } else {
+        let processor = state.engines.processor(&body.service).ok_or_else(|| {
+            AppError::bad_request(format!(
+                "`service` is singularr or a configured processing service, not `{}`.",
+                body.service
+            ))
+        })?;
+        let flows = processor.flows();
+        if !flows.iter().any(|f| f.id == body.flow) {
+            let ids: Vec<&str> = flows.iter().map(|f| f.id.as_str()).collect();
+            return Err(AppError::bad_request(if ids.is_empty() {
+                format!("`{}` offers no flow.", body.service)
+            } else {
+                format!("`flow` is one of {}, not `{}`.", ids.join(", "), body.flow)
+            }));
+        }
     }
     let c = &body.conditions;
     if c.is_empty() {
@@ -368,10 +450,11 @@ async fn rules_list(
 ) -> AppResult<Json<RuleList>> {
     let counts = store::log_counts(&state.pool).await?;
     let rules = store::rules(&state.pool).await?;
+    let info = flow_info(&state).await?;
     Ok(Json(RuleList {
         rules: rules
             .iter()
-            .map(|r| view(&state, &caller, r, &counts))
+            .map(|r| view(&state, &caller, r, &counts, &info))
             .collect(),
     }))
 }
@@ -390,8 +473,9 @@ async fn rules_one(
         .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
     let counts = store::log_counts(&state.pool).await?;
     let versions = store::rule_versions(&state.pool, id).await?;
+    let info = flow_info(&state).await?;
     Ok(Json(RuleDetail {
-        rule: view(&state, &caller, &rule, &counts),
+        rule: view(&state, &caller, &rule, &counts, &info),
         versions: versions
             .into_iter()
             .map(|v| VersionView {
@@ -413,9 +497,10 @@ async fn rules_add(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> AppResult<Response> {
-    let body = checked(&state, body)?;
+    let info = flow_info(&state).await?;
+    let body = checked(&state, body, &info)?;
     if body.enabled {
-        caller.may(Need::act(Area::Processing, &body.service, "send"))?;
+        may_start(&caller, &body.service, &body.flow, &info)?;
     }
     let actor = caller.actor();
     let mut conn = state.pool.acquire().await?;
@@ -429,7 +514,11 @@ async fn rules_add(
         json!({"created": true}),
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(view(&state, &caller, &rule, &[]))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(view(&state, &caller, &rule, &[], &info)),
+    )
+        .into_response())
 }
 
 /// Save a rule again: its next version.
@@ -443,9 +532,10 @@ async fn rules_save(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> AppResult<Json<RuleView>> {
-    let body = checked(&state, body)?;
+    let info = flow_info(&state).await?;
+    let body = checked(&state, body, &info)?;
     if body.enabled {
-        caller.may(Need::act(Area::Processing, &body.service, "send"))?;
+        may_start(&caller, &body.service, &body.flow, &info)?;
     }
     let actor = caller.actor();
     let mut conn = state.pool.acquire().await?;
@@ -462,7 +552,7 @@ async fn rules_save(
     )
     .await?;
     let counts = store::log_counts(&state.pool).await?;
-    Ok(Json(view(&state, &caller, &rule, &counts)))
+    Ok(Json(view(&state, &caller, &rule, &counts, &info)))
 }
 
 /// Remove a rule: it is never evaluated again; its log and versions stay.
@@ -612,11 +702,12 @@ async fn rules_log(
 
 /// Run a rule now for the files it matches: the ones not sent before, at most fifty, each
 /// decided and logged like an import. For a rule that is on, while Singularr may act on its
-/// service, and for a key whose `processing` grant covers the service's `send`.
+/// service, and for a key whose `processing` grant covers the service's `send`; for a rule on one
+/// of Singularr's flows, its `runs` and the worker's `enqueue`.
 #[utoipa::path(post, path = "/api/v1/processing/rules/{id}/run", tag = "processing",
     params(("id" = i64, Path, description = "The rule's id")),
     responses((status = 200, body = RunAnswer),
-        (status = 403, description = "A key whose grants leave the service's `send` out; or `singularr.not_allowed`: the service is read-only", body = ProblemDoc),
+        (status = 403, description = "A key whose grants leave the service's `send` out (for one of Singularr's flows, `runs` or the worker's `enqueue`); or `singularr.not_allowed`: the service is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "`singularr.conflict`: the rule is off", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn rules_run(
@@ -627,7 +718,8 @@ async fn rules_run(
     let rule = store::rule(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
-    caller.may(Need::act(Area::Processing, &rule.service, "send"))?;
+    let info = flow_info(&state).await?;
+    may_start(&caller, &rule.service, &rule.flow, &info)?;
     if !rule.enabled {
         return Ok(problem(
             StatusCode::CONFLICT,
@@ -636,13 +728,30 @@ async fn rules_run(
             "Rule is off.",
         ));
     }
-    let (name, _) = names(&state, &rule);
-    let access = state.engines.access.of(&rule.service);
-    if !access.allows("send") {
-        return Ok(not_allowed(read_only_words(access.label("send"), &name)));
+    // The service whose access the rule's acts need: a bridge's `send`, or the worker's
+    // `enqueue` for one of Singularr's flows. A flow not applied holds each file, with why.
+    let (service, action) = if rule.service == SINGULARR {
+        (worker_of(&rule.flow, &info), ENQUEUE)
+    } else {
+        (Some(rule.service.as_str()), "send")
+    };
+    if let Some(service) = service {
+        let name = state
+            .config
+            .integration(service)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| service.to_string());
+        let access = state.engines.access.of(service);
+        if !access.allows(action) {
+            return Ok(not_allowed(read_only_words(access.label(action), &name)));
+        }
     }
+    // A manager tag a processing service names protects its titles once, before any rule runs.
+    let unread = protections::unread(&state.pool, &state.engines).await?;
+    protections::read_tags(&state.pool, &unread).await?;
     let active = state.policy.current();
-    let ran = match rules::request_run(
+    let starter = super::processing_runs::RuleStarter(state.clone());
+    let ran = match rules::request_run_with(
         &state.pool,
         &state.journal,
         &state.engines,
@@ -651,6 +760,7 @@ async fn rules_run(
         state.config.sync.enabled,
         &state.outbox(),
         &caller.actor(),
+        Some(&starter as &dyn triggers::Starter),
     )
     .await
     {

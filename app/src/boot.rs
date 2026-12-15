@@ -21,6 +21,7 @@ use singularr::processing::service::ProcessingDeps;
 use singularr::releases::assess::Assessor;
 use singularr::requests::service::Requests;
 use singularr::settings::Settings;
+use singularr_platform::signin::{self, SignIn};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -84,6 +85,10 @@ async fn serve_requests() -> Result<(), String> {
                 singularr::core::config::redact_url(&config.database_url)
             ),
         })?;
+    // The most connections this process holds, said once (#250).
+    singularr::lifecycle::pools::Ceiling::default()
+        .pool("requests", &pool)
+        .report();
     // Every view the portal reads and every insert it makes, as its role (the same check as
     // /readyz): a role behind this version stops the start with fixed words.
     if let Err(e) = singularr::requests::store::face_ready(&pool).await {
@@ -187,6 +192,16 @@ async fn serve_owner() -> Result<(), String> {
     }
 
     let journal = Journal::new();
+    // The owner's built-in sign-in: one for the process, so its sessions outlast a change of
+    // connection.
+    let sign_in = SignIn::new(
+        pool.clone(),
+        journal.clone(),
+        signin::Settings::from_bootstrap(&config.bootstrap),
+        edge.token_configured(),
+        edge.trusted().to_vec(),
+    );
+    announce_sign_in(&sign_in).await;
     let gauges = sync::spawn_gauges(pool.clone());
     let (requested, mut requests) = tokio::sync::watch::channel(0);
     let (applied, _) = tokio::sync::watch::channel(-1);
@@ -205,6 +220,7 @@ async fn serve_owner() -> Result<(), String> {
         journal.clone(),
         updates.clone(),
         metrics.clone(),
+        sign_in.clone(),
     )
     .await?;
     let current = Arc::new(tokio::sync::RwLock::new(initial.routes()));
@@ -234,7 +250,7 @@ async fn serve_owner() -> Result<(), String> {
             database_ready().await
         })
     });
-    let app = front::router(current.clone(), edge, ready, &metrics);
+    let app = front::router_with(current.clone(), edge, sign_in.clone(), ready, &metrics);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -304,6 +320,7 @@ async fn serve_owner() -> Result<(), String> {
                 journal.clone(),
                 updates.clone(),
                 metrics.clone(),
+                sign_in.clone(),
             )
             .await?;
             Ok::<_, String>((next, generation))
@@ -378,10 +395,16 @@ async fn effective_connection(
 struct Generation {
     router: Router,
     browse: tokio::task::JoinHandle<()>,
+    /// The requests' fulfillment, with the jobs (#66).
+    fulfillment: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
     fenced: Option<sqlx::PgPool>,
+    /// The Plex calls' permits (`plex_runtime::permits`). The old router keeps a handle until
+    /// the next generation is in place: `stop` closes it, so a connection change never holds
+    /// the old pool beside the new one (#250).
+    permits: Option<sqlx::PgPool>,
     plex_id: Option<String>,
 }
 
@@ -397,6 +420,10 @@ impl Generation {
     async fn stop(self) {
         self.browse.abort();
         let _ = self.browse.await;
+        if let Some(fulfillment) = self.fulfillment {
+            fulfillment.abort();
+            let _ = fulfillment.await;
+        }
         if let Some(sync) = &self.sync {
             sync.stop();
         }
@@ -406,12 +433,95 @@ impl Generation {
         if let Some(pool) = self.fenced {
             pool.close().await;
         }
+        if let Some(pool) = self.permits {
+            pool.close().await;
+        }
+        // The authority's session ends with its lease. The generation's pools are gone: their
+        // gauges read 0 until the next start reports what it opened.
+        drop(self.lease);
+        singularr::lifecycle::pools::stopped();
         if let Some(id) = self.plex_id {
             singularr::core::checks::recent().forget(&id);
         }
     }
 }
 
+/// `singularrd setup-code` and `singularrd reset-password`: a new one-time code for the owner
+/// account, for the console only (`front::owner_code`). Nothing is migrated: the server's start
+/// applies the migrations.
+pub async fn owner_code(reset: bool) -> Result<String, String> {
+    let config = Config::from_env().map_err(|e| e.to_string())?;
+    let pool = db::connect(&config).await.map_err(|e| {
+        format!(
+            "the database is not reachable: {e}. Check DATABASE_URL (now {}).",
+            singularr::core::config::redact_url(&config.bootstrap.database_url)
+        )
+    })?;
+    let edge = Edge::from_env(&ProcessEnv);
+    front::owner_code(pool, &config.bootstrap, &edge, reset).await
+}
+
+/// Say how the owner signs in. With no owner account yet, print the setup code on the console,
+/// where only someone who runs the server reads it; it never goes to the log.
+async fn announce_sign_in(sign_in: &SignIn) {
+    if !sign_in.password_on() {
+        tracing::info!("password sign-in is off (SINGULARR_PASSWORD_SIGN_IN)");
+        return;
+    }
+    match sign_in.prepare().await {
+        Ok(Some(code)) => println!("{}", signin::setup_banner(&code)),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the setup code could not be made; run `singularrd setup-code`")
+        }
+    }
+}
+
+/// The Leptos interface (`singularr-ui`), while its flag is on: `SINGULARR_LEPTOS_SHELL=on`
+/// (off by default) serves `/shell` and the build's files under `/pkg`, from the build in
+/// `SINGULARR_LEPTOS_SITE` (default `/app/site`, where the image carries it) with `hash.txt`
+/// beside the binary. Off, or without the build, those addresses are the web client's.
+fn leptos_interface() -> Option<Arc<singularr::client::Leptos>> {
+    let flag = std::env::var("SINGULARR_LEPTOS_SHELL").ok();
+    match leptos_flag(flag.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(other) => {
+            tracing::warn!("SINGULARR_LEPTOS_SHELL={other:?} is neither on nor off; it stays off");
+            return None;
+        }
+    }
+    let site = std::env::var("SINGULARR_LEPTOS_SITE").unwrap_or_else(|_| "/app/site".to_string());
+    match singularr::client::Leptos::load(std::path::Path::new(&site)) {
+        Ok(leptos) => {
+            tracing::info!(site = %site, "the Leptos interface is on (SINGULARR_LEPTOS_SHELL): /shell");
+            Some(Arc::new(leptos))
+        }
+        Err(why) => {
+            tracing::warn!(
+                site = %site,
+                "SINGULARR_LEPTOS_SHELL is on but the Leptos build is not there ({why}): it stays off"
+            );
+            None
+        }
+    }
+}
+
+/// What `SINGULARR_LEPTOS_SHELL` says: on for `on`, `true`, `yes` or `1`; off when it is unset,
+/// empty, `off`, `false`, `no` or `0`; any case, around spaces. Any other value is neither, and
+/// comes back (trimmed, lower case) for the warning: the interface stays off.
+fn leptos_flag(value: Option<&str>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "" | "off" | "false" | "no" | "0" => Ok(false),
+        other => Err(other.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn owner_generation(
     config: Config,
     revision: i64,
@@ -420,6 +530,7 @@ async fn owner_generation(
     journal: Journal,
     updates: Arc<ConnectionUpdates>,
     metrics: front::Metrics,
+    sign_in: SignIn,
 ) -> Result<Generation, String> {
     let lease = if trusted {
         Some(singularr::lifecycle::plex_runtime::Lease::acquire(&config, revision).await?)
@@ -510,12 +621,17 @@ async fn owner_generation(
     }
     let outbound =
         singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
-    let outbound = match (&lease, &plex_id) {
-        (Some(lease), Some(id)) => lease
-            .authority
-            .guard_outbound(outbound, id, &config)
-            .map_err(|e| e.to_string())?,
-        _ => outbound,
+    // The Plex server's calls take their permits from a pool of their own.
+    let (outbound, permits) = match (&lease, &plex_id) {
+        (Some(lease), Some(id)) => {
+            let permits = singularr::lifecycle::plex_runtime::permits(&outbound, id, &config)
+                .map_err(|e| e.to_string())?;
+            (
+                lease.authority.guard_with(outbound, id, permits.clone()),
+                Some(permits),
+            )
+        }
+        _ => (outbound, None),
     };
     let engines = Arc::new(EngineSet::from_config(&config, &outbound));
     // What Singularr may do with each integration: what the configuration fixes is in force
@@ -570,7 +686,7 @@ async fn owner_generation(
     if let Some(path) = config.flows_path.as_deref()
         && flows::origin(&settings) == flows::Origin::File
     {
-        let folder = flows::folder(path, true).await;
+        let folder = flows::setup(Some(path), &settings, true).await;
         for problem in &folder.problems {
             tracing::warn!(
                 folder = %path,
@@ -635,7 +751,9 @@ async fn owner_generation(
     };
 
     // The processing services are engines too. With the sync, their passes and the processing
-    // rules are jobs of the runtime (below).
+    // rules are jobs of the runtime (below). The rules' runs of Singularr's flows are started by
+    // the API's starter, set once the API's state is made.
+    let rule_starter = singularr::processing::service::Starters::default();
     let processing_deps = config.sync.enabled.then(|| ProcessingDeps {
         pool: pool.clone(),
         journal: journal.clone(),
@@ -645,6 +763,7 @@ async fn owner_generation(
         settings: settings.clone(),
         policy: active.clone(),
         flows: config.flows_path.clone(),
+        starter: rule_starter.clone(),
     });
     // The location database the statistics place addresses with, whether or not the sync runs,
     // once a media server or a play history gives plays to locate. A job of the runtime (below).
@@ -736,8 +855,9 @@ async fn owner_generation(
     // intents and the location database, whether or not the sync runs. The scans read mounts. The
     // index and the dispatcher read Singularr's own tables. With the sync it runs the passes of the
     // integrations, the processing rules and the plays too. The runtime's own statements have a
-    // pool of their own: a heartbeat never waits behind a query of the app.
-    let jobs = if trusted {
+    // pool of their own: a heartbeat never waits behind a query of the app. Its size is the same
+    // whatever the integrations (#250).
+    let (jobs, runtime) = if trusted {
         let sync_engines = sync.as_ref().map(|_| engines.as_ref());
         let runtime_pool = db::connect_url(
             &config.bootstrap.database_url,
@@ -748,7 +868,7 @@ async fn owner_generation(
         let jobs = singularr::lifecycle::jobs::start(
             &config,
             singularr::lifecycle::jobs::JobsDeps {
-                runtime: runtime_pool,
+                runtime: runtime_pool.clone(),
                 pool: pool.clone(),
                 journal: journal.clone(),
                 settings: settings.clone(),
@@ -776,6 +896,7 @@ async fn owner_generation(
                         Arc::new(editions.list.clone()),
                         metadata.clone(),
                     )
+                    .with_media(engines.clone())
                 }),
                 plays: plays_deps,
                 locations: location_deps,
@@ -786,10 +907,20 @@ async fn owner_generation(
         .await
         .map_err(|e| format!("the job schedules could not be written: {e}"))?;
 
-        Some(jobs)
+        (Some(jobs), Some(runtime_pool))
     } else {
-        None
+        (None, None)
     };
+
+    // The most connections this process holds now, said at each start of the owner runtime
+    // (#250).
+    singularr::lifecycle::pools::opened(
+        &updates.pool,
+        fenced.as_ref(),
+        runtime.as_ref(),
+        permits.as_ref(),
+    )
+    .report();
 
     let state = AppState::new(Inner {
         notify,
@@ -809,7 +940,11 @@ async fn owner_generation(
         search,
         guides,
     })
-    .with_connection_updates(updates);
+    .with_connection_updates(updates)
+    .with_sign_in(sign_in);
+    let _ = rule_starter.set(Arc::new(singularr::api::processing_runs::RuleStarter(
+        state.clone(),
+    )));
 
     // The interface is a client of the API: static files, handed out for every address the
     // API does not answer.
@@ -821,18 +956,85 @@ async fn owner_generation(
         );
     }
 
+    let client = singularr::client::Interface::new(web_dir, leptos_interface());
+
     let admission = plex_id
         .clone()
         .zip(lease.as_ref().map(|lease| lease.authority));
     let browse = singularr::api::pages::spawn_movie_browse(state.clone());
-    let router = front::workspace(state, admission, &metrics, web_dir);
+    // The requests' fulfillment runs where the jobs run: one process at a time.
+    let fulfillment = jobs
+        .is_some()
+        .then(|| singularr::api::native_requests::spawn(state.clone()));
+    let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
         browse,
+        fulfillment,
         jobs,
         sync,
         lease,
         fenced,
+        permits,
         plex_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stopped generation closes the Plex permits' pool beside its fenced pool (#250): the old
+    /// router keeps a handle to it until the next generation is in place, and a closed pool holds
+    /// no connection there.
+    #[tokio::test]
+    async fn a_stopped_generation_closes_its_permits_pool() {
+        let lazy = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy("postgres://x@127.0.0.1:1/x")
+                .unwrap()
+        };
+        let (fenced, permits) = (lazy(), lazy());
+        let generation = Generation {
+            router: Router::new(),
+            browse: tokio::spawn(async {}),
+            jobs: None,
+            fulfillment: None,
+            sync: None,
+            lease: None,
+            fenced: Some(fenced.clone()),
+            permits: Some(permits.clone()),
+            plex_id: None,
+        };
+        generation.stop().await;
+        assert!(
+            fenced.is_closed(),
+            "the stopped generation left its fenced pool open"
+        );
+        assert!(
+            permits.is_closed(),
+            "the stopped generation left its permits' pool open"
+        );
+    }
+
+    /// The Leptos interface's flag is off unless it says on: unset, off and its words are off;
+    /// on, true, yes and 1 are on; any other value is named for the warning and stays off.
+    #[test]
+    fn the_leptos_flag_is_off_unless_it_says_on() {
+        assert_eq!(leptos_flag(None), Ok(false));
+        for off in ["", "off", "false", "no", "0", "Off", " no "] {
+            assert_eq!(leptos_flag(Some(off)), Ok(false), "{off:?}");
+        }
+        for on in ["on", "true", "yes", "1", "ON", " Yes "] {
+            assert_eq!(leptos_flag(Some(on)), Ok(true), "{on:?}");
+        }
+        for (wrong, named) in [("enabled", "enabled"), (" Shell ", "shell"), ("2", "2")] {
+            assert_eq!(
+                leptos_flag(Some(wrong)),
+                Err(named.to_string()),
+                "{wrong:?}"
+            );
+        }
+    }
 }

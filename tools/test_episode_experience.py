@@ -50,6 +50,9 @@ def run_case(browser, base, width):
             return route.fulfill(status=409, json={"detail":"The selected file changed. Review the import again."})
         if name == "requests/intents":
             q = parse_qs(url.query)
+            # The Native requests are read apart (#66): none here.
+            if q["scope"] == ["native"]:
+                return route.fulfill(json={"page": 1, "total": 0, "per_page": 100, "items": []})
             assert q["scope"] == ["episode"]
             number = int(q["page"][0])
             ident, title = (4, "Signal Coast") if number == 1 else (8, "Harbor Line")
@@ -245,6 +248,65 @@ def run_case(browser, base, width):
     page.close()
 
 
+TRIM = "3 seasons requested, limit 2: seasons 1 and 2 approved, season 3 declined"
+
+
+def check_native_rows(browser, base, width, manager):
+    """Requests fulfilled by Singularr (#66) on the owner's pages: a request the season limit trimmed
+    names the seasons approved and why; an episode request waiting for the owner stays on the episode
+    lists, beside its Native row when a show manager can take it, alone as Native when none can."""
+    page = browser.new_page(viewport={"width": width, "height": 840}, reduced_motion="reduce")
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    episode = {"id": 4, "kind": "show", "tmdb_id": 42, "title": "Signal Coast", "seasons": [1], "episode_number": 8,
+               "asked_at": "2026-01-03T10:00:00Z", "requested_by": "Taylor", "episodeState": "requested"}
+    trimmed = {"id": 9, "kind": "show", "tmdb_id": 77, "title": "Delta Trim", "seasons": [1, 2, 3], "nativeSeasons": [1, 2],
+               "asked_at": "2026-01-04T10:00:00Z", "requested_by": "Robin", "state": "shadow", "nativeState": "approved",
+               "outcome": {"gate": {"result": "trim", "approved": [1, 2], "reason": TRIM}}}
+    integrations = [{"id": "radarr", "name": "Radarr", "type": "radarr", "actions": []}]
+    if manager:
+        integrations.append({"id": "sonarr", "name": "Sonarr", "type": "sonarr", "actions": []})
+    def api(route):
+        url = urlsplit(route.request.url)
+        name = url.path.removeprefix("/api/v1/")
+        q = parse_qs(url.query)
+        if name == "requests" and q.get("view") == ["window"]:
+            return route.fulfill(json={"requests": [], "people": [], "window": {"episodes": [episode],
+                "counts": [{"kind": "show", "bucket": "waiting", "overall": 1, "matched": 1}], "order": ["episode-4"]}})
+        if name == "requests/intents":
+            # A Native library takes every undecided request of a viewer without a Seerr account.
+            items = [{**episode, "state": "shadow", "nativeState": "requested"}]
+            if q["scope"] == ["native"]:
+                items.append(trimmed)
+            return route.fulfill(json={"page": 1, "total": len(items), "per_page": 100, "items": items})
+        replies = {
+            "whoami": {"kind": "owner", "name": "Owner", "grants": []},
+            "workspace": {"name": "Workspace", "user": {}, "integrations": integrations, "libraries": [], "server": {}},
+            "activity/queue": {"queue": []}, "activity/history": {"history": []}, "activity/wanted": {"wanted": []},
+            "people": {"people": []}, "processing": {"runs": [], "flows": [], "services": [], "counts": {}},
+        }
+        return route.fulfill(status=200 if name in replies else 404, json=replies.get(name, {}))
+    page.route("**/api/v1/**", api)
+    page.goto(base + "/requests#kind=show")
+    row = page.get_by_role("row").filter(has=page.get_by_role("link", name="Delta Trim", exact=True))
+    expect(row).to_contain_text("Seasons 1 and 2")
+    expect(row).to_contain_text(TRIM)
+    expect(row).not_to_contain_text("Seasons 1, 2 and 3")
+    row.get_by_role("link", name="Delta Trim", exact=True).click()
+    drawer = page.get_by_role("dialog", name="Viewer request")
+    expect(drawer.locator("[data-native-scope]")).to_have_text("Seasons 1, 2")
+    expect(drawer.locator("[data-native-trim]")).to_have_text(TRIM)
+    page.keyboard.press("Escape")
+    expect(page.locator('a[data-native-open="native-4"]')).to_be_visible()
+    expect(page.locator('a[data-episode-open="episode-4"]')).to_have_count(1 if manager else 0)
+    page.goto(base + "/activity#kind=show")
+    panel = page.locator("[data-episode-activity]")
+    expect(panel.get_by_role("link", name="Signal Coast")).to_be_visible()
+    expect(panel).to_contain_text("Awaiting approval")
+    assert not errors, errors
+    page.close()
+
+
 def check_native_viewer(browser, base, width, rendered):
     page = browser.new_page(viewport={"width": width, "height": 840})
     project = Path(__file__).resolve().parents[1]
@@ -283,6 +345,8 @@ if __name__ == "__main__":
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
                 for width in (390, 1440):
                     run_case(browser, f"http://127.0.0.1:{server.server_port}", width)
+                    for manager in (True, False):
+                        check_native_rows(browser, f"http://127.0.0.1:{server.server_port}", width, manager)
                     rendered = os.environ.get("SINGULARR_REVIEW_HTML")
                     if rendered:
                         check_native_viewer(browser, f"http://127.0.0.1:{server.server_port}", width,

@@ -345,10 +345,17 @@ pub async fn linked(conn: &mut PgConnection, title_id: i64) -> Result<bool, sqlx
         .await
 }
 
+/// What still holds a title: its managers' links, the media server rows that hold it, and a
+/// Native library's choice, on or off, in a library that is not archived (`native_monitoring`,
+/// 0073, by kind and TMDB id).
 pub async fn links_left(conn: &mut PgConnection, title_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT (SELECT count(*) FROM title_engines WHERE title_id = $1)
-        + (SELECT count(*) FROM title_server WHERE title_id = $1 AND native_holding)",
+        + (SELECT count(*) FROM title_server WHERE title_id = $1 AND native_holding)
+        + (SELECT count(*) FROM titles t WHERE t.id = $1 AND EXISTS (
+               SELECT 1 FROM native_monitoring m
+               JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+               WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id))",
     )
     .bind(title_id)
     .fetch_one(conn)

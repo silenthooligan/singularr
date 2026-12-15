@@ -268,12 +268,20 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
             "Choose up to 16 destination folders.",
         ));
     }
-    // A root is kept as its mount is named: without a last slash.
+    // A root is kept as its mount is named: without a last slash. So is a Plex folder; an empty
+    // one is none.
     for x in &mut d.destinations {
         x.root = library_folders::trimmed(&x.root).to_owned();
+        x.plex_folder = x
+            .plex_folder
+            .take()
+            .map(|p| library_folders::trimmed(p.trim()).to_owned())
+            .filter(|p| !p.is_empty());
     }
     for (i, x) in d.destinations.iter().enumerate() {
-        if !folders::valid_relative(&x.relative) || d.destinations[..i].contains(x) {
+        if !folders::valid_relative(&x.relative)
+            || d.destinations[..i].iter().any(|y| same_folder(x, y))
+        {
             return Err(AppError::bad_request(
                 "Choose distinct destination folders within the library mount.",
             ));
@@ -292,6 +300,13 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// Whether two destinations are the same folder: the same root and relative. A destination's Plex
+/// folder is how Plex sees that folder, not another folder: two destinations of one folder are
+/// one folder twice, and one whose Plex folder alone changed is the folder it was.
+fn same_folder(a: &LibraryDestination, b: &LibraryDestination) -> bool {
+    a.root == b.root && a.relative == b.relative
 }
 
 fn folder_paths(d: &LibraryDefinition) -> Vec<String> {
@@ -347,13 +362,47 @@ async fn validate(
     library_configuration::validate(&mut d.choices, &options)?;
     let mount = mount(s, &d.kind)?;
     let root = mount.paths.first().map(String::as_str);
-    let checks=d.destinations.iter().filter(|x| !previous.contains(x)).map(|x|async move {
+    let checks=d.destinations.iter().filter(|x| !previous.iter().any(|p| same_folder(p, x))).map(|x|async move {
         if root != Some(library_folders::trimmed(&x.root)) || !probe(&x.root,&x.relative,"",false).await?.is_some_and(|p|p.facts.visible==Some(true)) {
             return Err(AppError::bad_request("This destination is unavailable or its mount changed. Choose the folder again."));
         }
         Ok(())
     });
     futures::future::try_join_all(checks).await?;
+    Ok(())
+}
+
+/// Each destination's Plex folder lies in a folder of the library's Plex section as the server
+/// pass last read them: it is one of them or lies below one. Checked for each destination new or
+/// changed since `previous`, and for every one when the section changed (`previous` empty).
+async fn check_plex_folders(
+    conn: &mut sqlx::PgConnection,
+    d: &LibraryDefinition,
+    previous: &[LibraryDestination],
+) -> AppResult<()> {
+    let named: Vec<&str> = d
+        .destinations
+        .iter()
+        .filter(|x| !previous.contains(x))
+        .filter_map(|x| x.plex_folder.as_deref())
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let Some(binding) = &d.plex_source else {
+        return Err(AppError::bad_request(
+            "Choose a Plex section before a destination's Plex folder.",
+        ));
+    };
+    let locations = defined::section_locations(conn, binding).await?;
+    if named
+        .iter()
+        .any(|f| !locations.iter().any(|l| crate::engines::plex::inside(f, l)))
+    {
+        return Err(AppError::bad_request(
+            "Choose a Plex folder inside the folders of the library's Plex section.",
+        ));
+    }
     Ok(())
 }
 
@@ -413,6 +462,7 @@ pub(super) async fn create_library(
         ));
     }
     validate(&s, &mut d, &[]).await?;
+    check_plex_folders(tx.conn(), &d, &[]).await?;
     tx.append_one(event(
         "library_created",
         "library",
@@ -524,6 +574,19 @@ pub(super) async fn update_defined_library(
     }
     check_folders(tx.conn(), &u.definition, Some(&id)).await?;
     validate(&s, &mut u.definition, &current.definition.destinations).await?;
+    // A destination's Plex folder is read against the section's folders: all of them again
+    // when the section changed.
+    let same_section = current.definition.plex_source == u.definition.plex_source;
+    check_plex_folders(
+        tx.conn(),
+        &u.definition,
+        if same_section {
+            current.definition.destinations.as_slice()
+        } else {
+            &[]
+        },
+    )
+    .await?;
     let changed = match defined::change(tx.conn(), &id, u.revision, &u.definition).await {
         Err(e) if link_collision(&e) => {
             return Ok(conflict("Another library already uses this Plex section."));
@@ -667,6 +730,9 @@ fn scan_changed(music: bool, refused: &ScanRefusal) -> Response {
 pub(super) struct Revision {
     revision: i64,
 }
+/// Archive a library. Its Native monitoring choices hold nothing from then on: the titles only
+/// they held leave the catalog in the same transaction (`title_removed` with `source:
+/// "monitoring"` and `archived`), and the choices stay with the archived library.
 #[utoipa::path(delete,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),Revision),responses((status=204,description="Archived"),(status=409,description="Library changed")))]
 pub(super) async fn archive_library(
     State(s): State<AppState>,
@@ -675,6 +741,8 @@ pub(super) async fn archive_library(
     ApiQuery(q): ApiQuery<Revision>,
 ) -> AppResult<Response> {
     let mut tx = s.journal.begin(&s.pool).await?;
+    // A media server's pass and a change of monitoring wait: what holds a title changes here.
+    crate::catalog::store::lock_inventory(tx.conn()).await?;
     let Some(rec) = defined::archive(tx.conn(), &id, q.revision).await? else {
         let current = defined::read(tx.conn(), &id)
             .await?
@@ -688,14 +756,24 @@ pub(super) async fn archive_library(
             "This library changed. Review it again before archiving.",
         ));
     };
+    let actor = caller.actor();
     tx.append_one(event(
         "library_archived",
         "library",
         &id,
-        &caller.actor(),
+        &actor,
         json!({"revision":rec.revision}),
     ))
     .await?;
+    let chosen = crate::catalog::store::titles_chosen_in(tx.conn(), &id).await?;
+    let gone = crate::catalog::store::remove_unheld_titles(tx.conn(), &chosen).await?;
+    for chunk in gone.chunks(300) {
+        let events = chunk
+            .iter()
+            .map(|t| super::monitoring::title_left(t, &rec, &actor, true))
+            .collect();
+        tx.append(events).await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

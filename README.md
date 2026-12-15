@@ -54,8 +54,8 @@ The [roadmap](docs/roadmap.md) lists what works today and what comes next. The
 ## Contributing
 
 Contributions are welcome. An adapter for another media server or download client is self-contained
-work. Every job on the roadmap is open: native search and import, subtitles, retention, download
-cleanup and built-in sign-in. Bug reports from other setups are welcome too.
+work. Every job on the roadmap is open: native search and import, subtitles, retention and
+download cleanup. Bug reports from other setups are welcome too.
 [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and conventions. Use
 [Discussions](https://github.com/silenthooligan/singularr/discussions) for ideas and questions.
 
@@ -130,17 +130,17 @@ episodes and their availability. Your request history shows the exact episode yo
 
 ## Install
 
-Start with Docker Compose, a sign-in proxy such as oauth2-proxy, Authelia or Authentik, and a Plex server for library and playback data. Connected installations can add a movie or show manager and a download client for acquisition. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
+Start with Docker Compose and a Plex server for library and playback data. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Connected installations can add a movie or show manager and a download client for acquisition. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
 ```bash
 git clone https://github.com/silenthooligan/singularr.git
 cd singularr
-cp .env.example .env    # database password, search key, owner, sign-in proxy, integrations
+cp .env.example .env    # database password, search key, sign-in, integrations
 docker compose up -d
 ```
 
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
-builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: point the proxy there and give it the edge token (Sign-in, below). In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. The `search` volume holds a rebuildable index.
+builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: open it there and enter the setup code from the log (`docker compose logs singularr`), or point a proxy there and give it the edge token (Sign-in, below). In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. `singularrd backup` writes backups of the database to the `backups` volume ([Back up and restore](docs/backup.md)). The `search` volume holds a rebuildable index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
 To run Native indexer searches through a WireGuard VPN, add the optional acquisition Compose overlay. It supports multiple provider endpoints and a shared VPN namespace for acquisition clients. [Optional acquisition VPN](docs/acquisition-vpn.md)
@@ -176,8 +176,13 @@ cosign verify ghcr.io/silenthooligan/singularr:beta \
 
 ### Sign-in
 
-Built-in sign-in is on the roadmap. Until then, a reverse proxy signs the owner in and passes the
-owner's address in `X-Auth-Request-Email`. Singularr accepts that header only when:
+The owner signs in with an email address and a password: the first start prints a setup code in the
+log that makes the owner account. [Configuration, Sign-in](docs/configuration.md#sign-in) gives the
+steps, the session limits, `singularrd setup-code` and `singularrd reset-password`. A TLS proxy in
+front of it must be listed in `SINGULARR_TRUSTED_PROXY_IPS`, or sign-in answers 403.
+
+A reverse proxy can sign the owner in instead and pass the owner's address in
+`X-Auth-Request-Email`. Singularr accepts that header only when:
 
 - the request comes from an address in `SINGULARR_TRUSTED_PROXY_IPS`;
 - `X-Edge-Token` matches `SINGULARR_EDGE_TOKEN`;

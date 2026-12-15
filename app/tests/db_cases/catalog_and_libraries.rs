@@ -1870,9 +1870,9 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
         .fetch_one(&t.pool)
         .await
         .unwrap();
-    assert!(
-        archive.starts_with("retired:plex:"),
-        "historical play survived the switch"
+    assert_eq!(
+        archive, "plex",
+        "a new address is not another server: the play stays with its server"
     );
     drop(next);
     drop(app);

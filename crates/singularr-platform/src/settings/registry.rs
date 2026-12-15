@@ -23,6 +23,36 @@ pub const fn choice(value: &'static str, label: &'static str) -> Choice {
     Choice { value, label }
 }
 
+/// What one column of a `rows` field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cell {
+    /// Text on one line.
+    Text,
+    /// An absolute path with no empty, `.` or `..` part.
+    Path,
+}
+
+impl Cell {
+    pub fn name(self) -> &'static str {
+        match self {
+            Cell::Text => "text",
+            Cell::Path => "path",
+        }
+    }
+}
+
+/// One column of a `rows` field: every row holds a value for each column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Column {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub cell: Cell,
+}
+
+pub const fn column(key: &'static str, label: &'static str, cell: Cell) -> Column {
+    Column { key, label, cell }
+}
+
 /// A field's type, as the settings contract names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -45,10 +75,15 @@ pub enum Kind {
         relative: bool,
     },
     Path,
-    /// A list of strings.
+    /// A list of strings. A field's [`Check`] holds each one.
     List,
     Timezone,
     Language,
+    /// A list of rows, each an object with one text value per column, `max` rows at most.
+    Rows {
+        columns: &'static [Column],
+        max: usize,
+    },
 }
 
 impl Kind {
@@ -65,6 +100,7 @@ impl Kind {
             Kind::List => "list",
             Kind::Timezone => "timezone",
             Kind::Language => "language",
+            Kind::Rows { .. } => "rows",
         }
     }
 }

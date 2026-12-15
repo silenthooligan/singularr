@@ -27,9 +27,13 @@ After connecting Plex in Native mode, open **Movies** or **Shows**. Titles with 
 
 A Plex holding records what the server reported. A series may be present while individual episodes still need verification. Viewers can open the episode picker and request a specific episode. Connected installations continue to use their configured managers for monitoring and file information.
 
+On Native, each library keeps its own monitoring for a movie, a whole show, a season or an episode. The owner sets it on the title page: **Monitor** for a title outside the catalog, then the **Monitored** switch beside each library, season and episode. A choice for a show covers its regular seasons, and a choice for a season covers its episodes, until a narrower choice replaces it. Specials stay unmonitored until you choose them. Each scope reads one state: Unmonitored, Not released or Not aired, Missing, In Plex or Unverified when Plex holds it and its file has not been read, Can be upgraded, or Available. A change records the choice in the journal and starts no search or download. The owner API exposes `GET` and `PUT` on `/api/v1/titles/{id}/monitoring`, where `{id}` is `movie-<tmdb>` or `show-<tmdb>`. Choose **Unmonitored** on Movies or Shows to list the titles no library monitors.
+
 ### Back up a saved connection
 
 PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. Configure all owner replicas with the same Plex deployment settings. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.
+
+[Back up and restore](backup.md) lists what else to keep and gives the steps: a backup, a move to a new host, a restore and its check.
 
 ## Management path
 
@@ -56,7 +60,7 @@ SINGULARR_NATIVE_SHOW_ROOT=/library/shows
 SINGULARR_NATIVE_DOWNLOAD_ROOT=/downloads/complete
 ```
 
-Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. The read-only container filesystem can still use writable library bind mounts. Give the container user (UID 10001 in the standard image) the required permissions on those host folders. Use a read-only download mount when Singularr only reads completed files.
+Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. Singularr only reads them: the [placement worker](#place-a-native-import) is the one process that writes in a Native library, so mount all three read-only. Give the container user (UID 10001 in the standard image) read access to those host folders.
 
 ```yaml
 services:
@@ -65,10 +69,12 @@ services:
       - type: bind
         source: /srv/media/movies
         target: /library/movies
+        read_only: true
         bind: { create_host_path: false }
       - type: bind
         source: /srv/media/shows
         target: /library/shows
+        read_only: true
         bind: { create_host_path: false }
       - type: bind
         source: /srv/downloads/complete
@@ -93,6 +99,87 @@ A manager mapping row includes `mappingAssessment`. Automations can use these st
 | `uncomparablePath` | A client was identified, but either path was unavailable, invalid or in a different path format. |
 
 
+### Place a Native import
+
+Singularr examines a completed download, matches and decides each file and names its slot in the library. The placement worker then places each file. It makes a missing title or season folder (mode `0750`, or `2750` inside a setgid folder, with the worker's group), copies the download's file into the empty slot (a clone where the filesystem can make one) and never changes the download. Singularr then reads the placed file back through its own read-only mount: it must be a regular file of the download's size whose sampled print (sixteen blocks of 1 MiB) matches the download's. It records the worker's receipt, which holds the SHA-256 the worker verified before installing the file. Activity shows the import as Importing, with the file at Placing and then Placed.
+
+The worker sees the download root and the movie and show mounts at the same container paths as the workspace: the values of `SINGULARR_NATIVE_DOWNLOAD_ROOT`, `SINGULARR_NATIVE_MOVIE_ROOT` and `SINGULARR_NATIVE_SHOW_ROOT`, so each library's destination folders lie under its mount for both. List the mounts as `libraries` and the download root as `staging` in the worker's `roots.json`:
+
+```json
+{"libraries":["/library/movies","/library/shows"],"staging":["/downloads/complete"]}
+```
+
+For example, place the following in `compose.native.yml` with the `compose.storage.yml` above, and apply both with `docker compose -f docker-compose.yml -f compose.storage.yml -f compose.native.yml up -d`. The worker mounts the libraries with write access and the downloads read-only. Set `SINGULARR_PLACEMENT_UID` and `SINGULARR_PLACEMENT_GID` in `.env` to the library's owner and group. Singularr joins that group to read the placed files, and Plex and every other reader of the libraries need it too. The worker also joins group `10001`: the image gives its socket folder, `/run/singularr-placement`, to that group with mode `2770`, so the worker can create its socket there whatever user it runs as.
+
+```yaml
+services:
+  singularr:
+    group_add: ["${SINGULARR_PLACEMENT_GID:-10001}"]
+    environment:
+      SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
+    volumes:
+      - placement-ipc:/run/singularr-placement:ro
+
+  placement-worker:
+    image: ghcr.io/silenthooligan/singularr:${SINGULARR_VERSION:-beta}
+    command: [/app/singularrd, placement-worker]
+    restart: unless-stopped
+    read_only: true
+    network_mode: none
+    user: "${SINGULARR_PLACEMENT_UID:-10001}:${SINGULARR_PLACEMENT_GID:-10001}"
+    group_add: ["10001"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      SINGULARR_PLACEMENT_CONFIG: /etc/singularr-placement/roots.json
+      SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
+    configs:
+      - source: placement-roots
+        target: /etc/singularr-placement/roots.json
+    volumes:
+      - placement-ipc:/run/singularr-placement
+      - type: bind
+        source: /srv/media/movies
+        target: /library/movies
+        bind: { create_host_path: false }
+      - type: bind
+        source: /srv/media/shows
+        target: /library/shows
+        bind: { create_host_path: false }
+      - type: bind
+        source: /srv/downloads/complete
+        target: /downloads/complete
+        read_only: true
+        bind: { create_host_path: false }
+    healthcheck:
+      test: [CMD, /app/singularrd, placement-health]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+configs:
+  placement-roots:
+    file: ./roots.json
+
+volumes:
+  placement-ipc:
+```
+
+Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
+
+- A file goes only into an empty slot. An import whose slot another file holds waits with **Name in use**.
+- Before each placement, the worker checks that it can read the download, that the slot lies under one of its libraries, on that library's own volume and not a mount inside it, with at most the title and season folders missing, that it can write there and that the volume has room for the file. A refusal holds the import with the worker's reason, and nothing is written.
+- The placement is sent once. After a restart of either process, Singularr asks the worker for the same placement's receipt, and the worker answers with the file it placed: one file and one receipt, whichever process stopped.
+- The placed file has one name. The worker keeps a small record of each placement in `.singularr-recovery` inside the library, but no second name or copy of the file, so deleting the file from the library frees its space.
+- A download that changed after it was examined is examined again and placed as it is. Each file stands for itself: a file already placed keeps its place and its receipt, and only the files that changed are examined again. When the download is then removed, the import fails with **Download removed** and its timeline says which files were placed and which were not; the placed files stay in the library.
+- A placed file that reads back otherwise stays where it is, and the import fails with **Placed file differs** once no other file of it is being placed. The files placed beside it keep their receipts.
+- A grab asked for with an API key is placed only while the key's **Acquire** grant includes the placement worker's `place` action. A key that lacks it leaves the import waiting with **Not in the key's grants**. A key's Retry of an import needs that action too, unless the import is already placed, and so does a key's **Use current settings** while the import is Decided or Named.
+- Remote path mapping between the download client, the worker and Singularr is not supported: mount each folder at the same path in every container.
+
+Once each file is placed, Singularr reads the library's Plex section until Plex lists the file under the right title, episode and edition: after 10 seconds, every 30 seconds for 10 minutes, every 5 minutes for 2 hours, then every hour. The import then closes as In Plex and its request is Available. Until then Activity shows why it waits, with **Scan again** and **Check again**. To have Plex look at once, switch the Plex integration's action **Scan a library folder** to write access in **Settings → Integrations → Plex**. Singularr then asks Plex to scan the placed file's folder at the start, after 10 minutes and after an hour.
+
+Plex often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **Plex folder**: the same folder as Plex sees it. In **Settings → Libraries**, open the library, link its Plex section and choose each destination's Plex folder from the section's folders. The list holds the destination's own path when Plex lists it, and that is the default. A scan then asks Plex for the folder below the Plex folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A Plex folder outside the section's folders is refused when you save. A destination without a Plex folder (**Whole section**) has Plex scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include Plex's `scan` action.
+
 ### Give someone access to Requests
 
 On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a fresh Native installation.
@@ -116,7 +203,7 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 | Setting | Default | Meaning |
 |---|---|---|
 | `POSTGRES_PASSWORD` | required | Password for the database created by Compose. Generate it with `openssl rand -hex 32` to get a value that can be inserted directly into the connection URL. Singularr connects to the `db` service and applies migrations at startup. |
-| `SINGULARR_DB_MAX_CONNECTIONS` | 10 | pool size. The job runtime keeps a pool of its own beside it: 15 connections at most (its listener, its tick, its reaper and two for each of its six workers) |
+| `SINGULARR_DB_MAX_CONNECTIONS` | 10 | the size of two of the server's pools, `main` and `fenced`. Every pool and the most connections the server holds: Database connections, below |
 | `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
 | `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
 | `SINGULARR_LISTEN` | `0.0.0.0:3000` | the address the server listens on |
@@ -127,7 +214,9 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 | `SINGULARR_REQUESTS_PUBLIC_URL` | unset | the portal's public address, linked from the workspace |
 | `SINGULARR_SIGN_OUT_URL` | unset | the target of the workspace's Sign out (the sign-in proxy's sign-out address) |
 | `SINGULARR_INSTANCE` | unset | an instance file (`singularr.toml`) with workspace names and integrations beyond the environment's (below) |
-| `SINGULARR_DATA_DIR` | `/data` | the owner data folder. It contains the local connection encryption key when generated, the downloaded location database and the media tools' scratch files (`scratch`). The compose file mounts the volume `data` there. The image creates `/data` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Data folder`) |
+| `SINGULARR_DATA_DIR` | `/data` | the owner data folder. It contains the local connection encryption key when generated, the downloaded location database and the media tools' scratch files (`scratch`). The compose file mounts the volume `data` there. The image creates `/data` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Data folder`). No [queue root](#check-file-health-with-stock-tdarr) lies inside it on its own volume or holds it; a volume mounted below it is apart |
+| `SINGULARR_BACKUP_DIR` | `/backups` | the folder `singularrd backup` writes each backup to, as a folder of its own ([Back up and restore](backup.md)). The compose file mounts the volume `backups` there. The image creates `/backups` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Backups`). No [queue root](#check-file-health-with-stock-tdarr) lies inside it on its own volume or holds it; a volume mounted below it is apart |
+| `SINGULARR_PG_BIN` | unset | the folder of `pg_dump` and `pg_restore` for `singularrd backup`, `restore` and `restore-check`. Unset, they are found on `PATH`: the image carries PostgreSQL 18's at `/usr/local/bin`. A database server of a later major version needs its own |
 | `RUST_LOG` | `info` | log filter |
 | `TZ` | `UTC` | time zone of the container |
 
@@ -144,6 +233,39 @@ without a sign-in or a key gives each part's state and its counts, with each int
 times of its last pass. The owner or any key, one without grants too, also reads the version, the
 policy and each integration's version, library and server name. No one reads why a call failed
 there.
+
+### Database connections
+
+Singularr connects to PostgreSQL through pools, each with a most it never passes. The start prints
+each pool's most and their sum. For a default install without a Plex server:
+
+```
+database pools: main 10, fenced 10, authority 1, runtime 16; at most 37 connections
+```
+
+The server's `/metrics` carries one gauge for each pool of the server, 0 for a pool not open now:
+`singularr_db_pool_max_connections{pool="main"}`. Singularr Requests serves no `/metrics`: its start
+prints its line, `database pools: requests 5; at most 5 connections` at the default.
+
+| Pool | Most connections | Serves |
+|---|---|---|
+| `main` | 10 | `SINGULARR_DB_MAX_CONNECTIONS`. The start, the migrations, the checks of the database and of the Plex connection |
+| `fenced` | 10 | `SINGULARR_DB_MAX_CONNECTIONS`. The workspace's requests and the jobs' work. The request intents' listener holds one while it listens |
+| `authority` | 1 | the session that holds the workspace's authority over its data |
+| `runtime` | 16 | the job runtime: its listener, its tick, its reaper, and 13 connections its workers take turns on. An integration adds workers and no connections |
+| `plex-permits` | 16 | with a Plex server: one for each call to Plex at once |
+| `requests` | 5 | `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`, in Singularr Requests' own process, which has no gauge |
+
+The server holds 2 x `SINGULARR_DB_MAX_CONNECTIONS` + 17, and 16 more with a Plex server: 37 at the
+defaults, 53 with a Plex server; with Singularr Requests 42 and 58. Integrations added later do not
+change these numbers.
+
+On a PostgreSQL that other applications share, set `max_connections` to at least the sum of every
+application's most, plus `superuser_reserved_connections` (3 by default) and a few for a backup or
+a `psql` session. PostgreSQL's default of 100 leaves 39 for the rest after Singularr and Singularr
+Requests at the defaults with a Plex server and the 3 reserved. A pool opens its connections as
+they are needed and closes one idle for 10 minutes, so the server holds fewer most of the time.
+`singularrd doctor` is a process of its own and opens its own connections while it runs.
 
 ## Notifications
 
@@ -185,10 +307,12 @@ What the server cannot see for itself:
 In **Processing → Flows**, choose **New flow → Stock Tdarr health check**. Quick scans the file with HandBrake. Thorough decodes FFmpeg's selected streams on the CPU. Both modes keep the original file and record a per-file verdict. The stock path currently supports one **Verify** step and the **Check only** destination. Conversions, file placement, and manager imports require a toolkit launcher.
 
 1. Connect Tdarr in Settings. Enable sync and at least one CPU transcode worker on a node. The native health plugin runs inside a transcode flow. Singularr verifies the installed Community `inputFile` and `runHealthCheck` plugins, their input choices, output port, and minimum server version. The tested combination is Tdarr 3.10.00 with both plugins at 1.0.0.
-2. Mount source media read-only at the same absolute paths in Singularr and the Tdarr node. Give Singularr a writable queue directory on the same filesystem as the media. Mount that queue at the same path in the Tdarr server and node. Set up the node's cache directory with write access. The queue holds links to source media.
-3. Set `SINGULARR_FLOWS` to a mounted directory. Add the two files below there. Set `SINGULARR_FLOWS_SOURCE=saved` for in-app edits. When using Docker Compose, add the environment and mount entries to the Singularr service in a Compose override, then run `docker compose up -d`.
+2. Mount source media read-only at the same absolute paths in Singularr and the Tdarr node. Give Singularr a writable queue directory on the same filesystem as the media. Mount that queue at the same path in the Tdarr server and node. Set up the node's cache directory with write access, and mount it at the same path in Singularr so it can be checked. The queue holds links to source media.
+3. In **Settings → Integrations → Processing**, add a queue root: an ID, the queue path and the node's cache path. Each path is absolute, with no `.` or `..` part, on a volume mounted in Singularr; the queue path's volume is writable. Neither path lies inside Singularr's data, backups or flows folder on that folder's own volume, or holds one of those folders; a volume mounted below one of them, such as media mounted under `/data`, is apart from it. `SINGULARR_DATA_DIR`, `SINGULARR_BACKUP_DIR` and `SINGULARR_FLOWS` move the folders. Only the owner changes queue roots. Set the library defaults there too: the containers scanned, scanner threads and the ExifTool, MediaInfo and closed caption scans. They make the library Singularr creates in Tdarr. `singularrd doctor` checks each queue root and cache in force and names the setting or file that set it. No flows folder is needed.
 4. Save the flow and open its **Tdarr** tab. Review the plugin graph and the library changes before choosing **Apply**. Preview the plan from a title's file before starting. Grant Tdarr the configuration and queue actions requested in the workspace. Singularr checks the plugin contracts again for each file plan and start.
 5. A successful run shows **Tdarr check passed**. Open the run for its Verify step and Tdarr job reference. Tdarr uses the decoder's exit status. FFmpeg can recover from damaged packets and return success. A failed native job or a finished job without an explicit successful health result closes as failed.
+
+To pin the setup in files instead, set `SINGULARR_FLOWS` to a mounted directory and add the two files below there. The roots and template a controller file names are in force; Settings shows their values as set in the flows folder, read only. What the file leaves out comes from Settings. Set `SINGULARR_FLOWS_SOURCE=saved` to edit flows in the app with a folder set. When using Docker Compose, add the environment and mount entries to the Singularr service in a Compose override, then run `docker compose up -d`.
 
 `_controller.toml`
 
@@ -211,11 +335,38 @@ To exercise both modes against the built image, run `python3 tools/test_stock_td
 
 ## Sign-in
 
+The owner signs in with an email address and a password (built-in sign-in), or through a sign-in proxy.
+
+At the first start, while no owner account exists and no edge token is set, the server prints a setup code in its
+log (`docker compose logs singularr`). Open the workspace and enter the code with an email address and a password of
+12 characters or more: that makes the owner account and signs in. The code works once. `docker compose exec singularr
+/app/singularrd setup-code` prints a new one. For a lost password, `docker compose exec singularr /app/singularrd
+reset-password` prints a reset code, valid 30 minutes: on the sign-in page, **Reset password** takes it with a new
+password, ends every session and turns the second factor off. Both commands need a database the server of the same
+version has started on once; they apply no migration.
+
+The password crosses HTTPS, or plain HTTP from the same host or a private network. Behind a TLS proxy, list the proxy
+in `SINGULARR_TRUSTED_PROXY_IPS`: Singularr then reads the scheme from its `X-Forwarded-Proto` and the client from its
+`X-Forwarded-For`. A request from a proxy that is not listed cannot be placed, and sign-in answers 403
+(`singularr.insecure`). Without the edge token, a listed proxy's identity headers are refused, and `singularrd doctor`
+warns about the missing token.
+
+Repeated wrong attempts slow further attempts from that browser and on the account, up to a bound: nothing locks the
+owner out, and a browser that signed in before is not slowed by other people's attempts. Sign-out ends the session on
+the server at once. **Account** lists every signed-in session and ends any of them, changes the password (every other
+session ends), and turns on a second factor: an authenticator app, with ten recovery codes that each work once.
+
+With `SINGULARR_EDGE_TOKEN` set, the proxy signs the owner in as before: no setup code is made and the pages do not ask
+for the password.
+
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner |
-| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the sign-in proxy, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted |
-| `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner, the start logs it and `singularrd doctor` fails "Edge token". `CHANGEME`, in any case, stops the start |
+| `SINGULARR_PASSWORD_SIGN_IN` | `on` | `off` turns the built-in sign-in off: no setup code, and only a sign-in proxy with the edge token or an API key reaches the workspace. Read at the start |
+| `SINGULARR_SESSION_IDLE_SECS` | `43200` (12 hours) | a signed-in session ends after this long without use. At least 300 |
+| `SINGULARR_SESSION_MAX_SECS` | `2592000` (30 days) | a signed-in session ends this long after sign-in, used or not. At least 3600 |
+| `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner, for a sign-in proxy |
+| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the proxy in front of Singularr, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted. A TLS proxy in front of the built-in sign-in must be listed, or sign-in answers 403 (`singularr.insecure`) |
+| `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner through the proxy, the start logs it and `singularrd doctor` fails "Edge token" (warns while password sign-in is on). `CHANGEME`, in any case, stops the start |
 | `SINGULARR_METRICS_TOKEN` | unset | the bearer token `/metrics` answers to (`Authorization: Bearer <token>`). Unset, `/metrics` answers anyone who reaches the port and `singularrd doctor` warns. `CHANGEME`, in any case, stops the start. Give it a value of its own: the doctor fails the edge token's value here |
 | `SINGULARR_BIND` | `127.0.0.1` | read by the compose file, not by Singularr: the host address the workspace's port is published on. Set it to the address a proxy on another host reaches; an IPv6 address goes in brackets (`[::1]`) |
 
@@ -261,6 +412,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr | `edit` Change a movie's profile and folder |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place a download's file in a library, a Native import's |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.
@@ -392,7 +544,7 @@ at `GET /api/v1/search/status`.
 | `SINGULARR_POLICY` | `/app/rules/policy.toml` | the policy file. A missing file falls back to the built-in policy with a warning. An invalid file stops the start |
 | `SINGULARR_POLICY_SOURCE` | `file` when `SINGULARR_POLICY` is set, else `saved` | the source of the policy in force: the file (read only in Rules, with Import) or the saved quality profiles and lists |
 | `SINGULARR_PLACEMENT_SOCKET` | unset | Unix socket shared with the optional [library placement worker](placement-worker.md) |
-| `SINGULARR_FLOWS` | unset | the folder that pins the processing flows: one file per flow, beside the controller's `_controller.toml` and the library template it names |
+| `SINGULARR_FLOWS` | unset | the folder that pins the processing flows: one file per flow, beside the controller's `_controller.toml` and the library template it names. The queue roots and library template the controller file names pin those settings (Settings, Integrations, Processing); unset, or where the file names none, the settings are in force. No queue root lies inside the folder on its own volume or holds it; a volume mounted below it is apart |
 | `SINGULARR_FLOWS_SOURCE` | `file` when `SINGULARR_FLOWS` is set, else `saved` | the source of the processing flows in force: the folder (read only, with Import) or the saved flows |
 | `SINGULARR_EDITIONS` | `/app/rules/editions.toml` | the list of editions |
 | `SINGULARR_MOVIE_ROOTS`, `SINGULARR_MOVIE_SCAN_SECS` | unset, 21600 | movie folders mounted read only at Radarr's paths. Singularr scans them for files Radarr does not track |

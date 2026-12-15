@@ -12,15 +12,21 @@
 //! compiler adds `join` when video and audio are made apart, `result` after the flow's steps,
 //! which leaves the output in the run folder and names it in `result.json` for the hand back, and
 //! `place` after it when the node places the output (`to = in_place` or `folder`). The graph holds
-//! no Set Original File and no health check of Tdarr's: `verify.health` is the toolkit's. Basic
+//! no Set Original File and no health check of Tdarr's: `verify.health` is the toolkit's, and the
+//! only setting of a verify step `run.json` gives the node; Singularr makes the step's other checks
+//! at the hand-back ([`super::verify`]). Basic
 //! steps, built from Tdarr's Community plugins, are part P10: they take another [`Form`].
+//! A container step is one of them (Set container): the toolkit's join writes Matroska on its
+//! own, so the toolkit's form takes no container step.
 //!
 //! A library Singularr writes takes files only as Singularr sends them: no folder watching, no
 //! scan at start or by the hour, no holding of new files, and the run folders' work folders out
 //! of every scan. It runs no health check of Tdarr's either: the toolkit's verify checks the file,
 //! and Tdarr's own would decode every queue file again.
 
-use super::{Day, Flow, FlowError, LONGEST, LONGEST_TEXT, MOST_ITEMS, RunStep, valid_root_id};
+use super::{
+    Day, Flow, FlowError, LONGEST, LONGEST_TEXT, MOST_ITEMS, RunStep, Spot, StepKind, valid_root_id,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -325,6 +331,19 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
         if flow.output.to == super::To::CheckOnly {
             return Err(FlowError::Invalid(
                 "Check only uses the stock Tdarr health check.".into(),
+            ));
+        }
+        if let Some(i) = flow
+            .steps
+            .iter()
+            .position(|s| s.kind() == StepKind::Container)
+        {
+            return Err(FlowError::At(
+                Spot::step(i + 1),
+                format!(
+                    "Step {}: the toolkit writes Matroska and takes no container step. Remove it to apply the flow.",
+                    i + 1
+                ),
             ));
         }
         None

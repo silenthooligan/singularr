@@ -45,12 +45,35 @@ impl Described for Config {
         .then(|| serde_json::json!("connected"))
     }
 
-    /// The Connected stack needs a configured Radarr or Sonarr to keep the catalog.
+    /// The Connected stack needs a configured Radarr or Sonarr to keep the catalog. Queue roots
+    /// lie on the process's writable mounts, apart from each other and from the app's own
+    /// folders, and a library scans at least one container.
     fn refuse(&self, key: &str, value: &serde_json::Value) -> Option<String> {
-        (key == "general.managementPath"
-            && value.as_str() == Some("connected")
-            && !self.integrations.iter().any(|i| i.configured_manager()))
-        .then(|| "Needs a configured Radarr or Sonarr".to_string())
+        use crate::processing::setup;
+        match key {
+            "general.managementPath" => (value.as_str() == Some("connected")
+                && !self.integrations.iter().any(|i| i.configured_manager()))
+            .then(|| "Needs a configured Radarr or Sonarr".to_string()),
+            setup::ROOTS => {
+                setup::refuse_roots(value, &setup::Mounts::read(), &setup::own_folders(self))
+            }
+            setup::CONTAINERS => value
+                .as_array()
+                .is_some_and(Vec::is_empty)
+                .then(|| "At least one container".to_string()),
+            _ => None,
+        }
+    }
+
+    /// The processing setup the flows folder's controller file names, as last read: the queue
+    /// roots, and the library fields when it names a library template.
+    fn pinned(&self, key: &str) -> Option<(serde_json::Value, String)> {
+        use crate::processing::{flows, setup};
+        if !key.starts_with("integrations.processing.") {
+            return None;
+        }
+        let folder = flows::cached(self.flows_path.as_deref()?)?;
+        setup::pinned(&folder, key)
     }
 
     fn instance_path(&self) -> Option<&str> {
@@ -62,9 +85,10 @@ impl Described for Config {
     /// source (`settings: profiles`, as its import), the flows' source (`processing: flows`, as
     /// theirs); the workspace's address the portal links to, the portal's address the workspace
     /// links to, the sign-out link and the management path (who decides what to grab and who
-    /// writes the files) stay the owner's alone.
+    /// writes the files) stay the owner's alone, as do the queue roots (where the server writes
+    /// runs). The library defaults are the flows' change (`processing: flows`), as Apply is.
     fn need_of(key: &str) -> FieldNeed {
-        use crate::processing::runs;
+        use crate::processing::{runs, setup};
         const QUEUE: [&str; 8] = [
             runs::LIMIT_HAND,
             runs::LIMIT_RULE,
@@ -83,12 +107,17 @@ impl Described for Config {
             crate::processing::flows::SOURCE => {
                 FieldNeed::Grant(Need::change(Area::Processing, "flows"))
             }
+            k if setup::LIBRARY.iter().any(|(l, _)| *l == k) => {
+                FieldNeed::Grant(Need::change(Area::Processing, "flows"))
+            }
             // Where the owner's sign-out and the links between the workspace and the portal
             // lead: a key that saves settings must not point them at another site. The
             // management path decides who grabs and who writes the files.
-            "general.url" | "general.signOutUrl" | "portal.url" | "general.managementPath" => {
-                FieldNeed::Owner
-            }
+            "general.url"
+            | "general.signOutUrl"
+            | "portal.url"
+            | "general.managementPath"
+            | setup::ROOTS => FieldNeed::Owner,
             _ => FieldNeed::Grant(crate::core::model::SAVE_SETTINGS),
         }
     }

@@ -21,9 +21,10 @@ fn filled(path: &str) -> String {
 }
 
 /// Every operation of the API's document answers 401 without a caller, unless the document
-/// marks it without security: `GET /api/v1/health` alone. It needs no database: a request
-/// without credentials is refused before the pool is touched. The app's router without its read
-/// check fails it.
+/// marks it without security: `GET /api/v1/health` and the owner's sign-in steps before a
+/// session (`gates::SIGN_IN` and the sign-in page's `GET /api/v1/signin`) alone. It needs no
+/// database: a request without credentials is refused before the pool is touched. The app's
+/// router without its read check fails it.
 #[tokio::test]
 async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
     let pool = PgPoolOptions::new()
@@ -54,10 +55,14 @@ async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
             asked += 1;
         }
     }
-    assert_eq!(
-        open,
-        std::collections::BTreeSet::from(["GET /api/v1/health".to_string()])
-    );
+    let mut before_a_caller = std::collections::BTreeSet::from([
+        "GET /api/v1/health".to_string(),
+        "GET /api/v1/signin".to_string(),
+    ]);
+    for (method, path) in singularr::api::gates::SIGN_IN {
+        before_a_caller.insert(format!("{} /api/v1{path}", method.to_ascii_uppercase()));
+    }
+    assert_eq!(open, before_a_caller);
     assert!(asked > 100, "{asked} operations asked");
 }
 
@@ -343,8 +348,31 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
     }
     let from = [(stranger, &[][..]), (proxy, &owner[..])];
     unknown(&app, 0..5, from).await;
+    // What the platform records reaches the same scrape: the app and the platform share one
+    // `metrics` facade, so one recorder (#213: with two versions of it in the lock file, each had
+    // its own, and the platform's gauges never reached `/metrics`).
+    singularr_platform::observe::engine_up("scrape-check", true);
+    // The most connections of each database pool, as a start reports them (#250).
+    singularr::lifecycle::pools::Ceiling::default()
+        .with("main", 10)
+        .report();
     let (status, _, first) = served(&app, "GET", "/metrics", stranger, &scrape).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(
+        first
+            .lines()
+            .any(|l| l.starts_with(r#"singularr_engine_up{engine="scrape-check"} 1"#)),
+        "the platform's gauge is not in the scrape:
+{first}"
+    );
+    for pool in [r#"pool="main"} 10"#, r#"pool="runtime"} 0"#] {
+        let gauge = format!("singularr_db_pool_max_connections{{{pool}");
+        assert!(
+            first.lines().any(|l| l.starts_with(&gauge)),
+            "{gauge} is not in the scrape:
+{first}"
+        );
+    }
     let before = request_series(&first);
     assert!(
         before.iter().any(|s| s.contains(r#"endpoint="unmatched""#)),
@@ -1337,6 +1365,9 @@ async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
     for (method, path) in OWNER_ONLY {
         let path = filled(&format!("/api/v1{path}"));
         let method = method.to_ascii_uppercase();
+        // A key of its own for each route: the owner's `DELETE /api/v1/keys/1` below revokes the
+        // first key made.
+        let (everything, _) = granted(&st, "everything", vec![Grant::whole(Area::All)]).await;
         let body =
             (method == "POST").then_some(r#"{"name": "wider", "grants": [{"area": "all"}]}"#);
         let (status, _, problem) = call(

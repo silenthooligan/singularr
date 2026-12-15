@@ -768,10 +768,22 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_as(app, OWNER, method, path, body).await
+}
+
+/// A call with this header for who calls: the owner's ([`OWNER`]) or a key's
+/// (`("authorization", "Bearer ...")`).
+async fn call_as(
+    app: &axum::Router,
+    who: (&str, &str),
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut req = Request::builder()
         .method(method)
         .uri(path)
-        .header(OWNER.0, OWNER.1);
+        .header(who.0, who.1);
     let body = match body {
         Some(b) => {
             req = req.header("content-type", "application/json");
@@ -1096,6 +1108,29 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     assert_eq!(doc["steps"].as_array().unwrap().len(), 6);
     assert_eq!(doc["output"]["to"], json!("manager"));
     assert_eq!(doc["output"]["import_mode"], json!("copy"));
+    // The stage records the source's tracks beside its running time: what the hand-back's checks
+    // compare the output's with.
+    let frame = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap()["frame"]
+        .clone();
+    let tracks = frame["source_tracks"]
+        .as_array()
+        .expect("the source's tracks");
+    let kinds: Vec<(&str, Option<&str>)> = tracks
+        .iter()
+        .map(|t| (t["kind"].as_str().unwrap(), t["language"].as_str()))
+        .collect();
+    assert_eq!(kinds, [("video", None), ("audio", Some("eng"))], "{frame}");
+    assert!(
+        tracks
+            .iter()
+            .all(|t| (t["seconds"].as_f64().unwrap() - 1.0).abs() < 0.05),
+        "{frame}"
+    );
 
     // The enqueue act hands it over: Tdarr's record of the queue path confirms it.
     let run = wait_for(&st.pool, &id, "waiting").await;
@@ -1728,6 +1763,834 @@ async fn the_worker_s_options_are_the_flows_in_force_with_their_verdicts() {
     t.drop_db().await;
 }
 
+/// A processing rule on one of Singularr's flows (#254 S11): a flow not applied holds and a flow
+/// that is not in force holds, each saying why; in shadow the rule logs the run it would queue and
+/// queues none; switched on it queues one run of the class `rule` of the applied version, and the
+/// same file imported again queues no second run. A title Protected from processing is refused by
+/// the on rule, by a rule in shadow and by Process, each naming the protection. A flow that became
+/// a draft holds.
+#[tokio::test]
+async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
+    use singularr::processing::protections;
+    use singularr::processing::rules::{self, RuleBody, RuleConditions};
+    use singularr::processing::triggers::Starter;
+    let Some(t) = TestDb::new("flow_rules").await else {
+        return;
+    };
+    let place = Place::new("flow-rules");
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return;
+    }
+    write_flows(&place);
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let starter = singularr::api::processing_runs::RuleStarter(st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            &t.pool,
+            &journal,
+            &st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter as &dyn Starter),
+        )
+    };
+    // The first pass marks where the journal stands.
+    assert_eq!(pass().await.unwrap(), rules::ImportPassed::default());
+    let rule = |name: &str, enabled: bool, flow: &str| RuleBody {
+        name: name.to_string(),
+        enabled,
+        when: rules::ON_IMPORT.to_string(),
+        conditions: RuleConditions {
+            file: serde_json::from_value(json!({"video_codec": ["H264"]})).unwrap(),
+            ..RuleConditions::default()
+        },
+        service: "singularr".to_string(),
+        flow: flow.to_string(),
+    };
+    let add = |body: RuleBody| {
+        let pool = t.pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            store::insert_rule(&mut conn, &body, ACTOR).await.unwrap()
+        }
+    };
+    let watch = add(rule("Convert H.264", false, "convert-hevc")).await;
+    let gone = add(rule("Gone", true, "no-such-flow")).await;
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM copies")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let import = || {
+        let pool = t.pool.clone();
+        let journal = journal.clone();
+        async move {
+            let mut tx = journal.begin(&pool).await.unwrap();
+            tx.append_one(singularr::core::journal::event(
+                "copy_added",
+                "copy",
+                copy,
+                "sync:radarr",
+                json!({}),
+            ))
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let newest = |id: i64| {
+        let pool = t.pool.clone();
+        async move {
+            let log = store::rule_log(&pool, id, 50).await.unwrap();
+            let e = log.first().expect("an entry").clone();
+            (e.outcome, e.detail, e.run_id)
+        }
+    };
+    let rule_runs = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM processing_runs WHERE class = 'rule'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Before Apply the flow holds, and a flow not in force holds: each says why, nothing runs.
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(watch.id).await,
+        ("held".to_string(), Some("Needs Apply".to_string()), None)
+    );
+    assert_eq!(
+        newest(gone.id).await,
+        ("held".to_string(), Some("Flow missing".to_string()), None)
+    );
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+
+    // In shadow: the run it would queue, and none queued.
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(watch.id).await,
+        (
+            "shadow".to_string(),
+            Some("Convert to HEVC, version 1".to_string()),
+            None
+        )
+    );
+    assert_eq!(rule_runs().await, 0);
+
+    // On: one run of the class `rule` of the applied version, named on the entry.
+    let mut on = rule("Convert H.264", true, "convert-hevc");
+    on.enabled = true;
+    let mut conn = t.pool.acquire().await.unwrap();
+    store::update_rule(&mut conn, watch.id, &on, ACTOR)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    import().await;
+    let passed = pass().await.unwrap();
+    assert_eq!((passed.imports, passed.sent), (1, 1), "{passed:?}");
+    let (outcome, detail, run) = newest(watch.id).await;
+    assert_eq!(
+        (outcome.as_str(), detail.as_deref()),
+        ("queued", Some("Convert to HEVC, version 1"))
+    );
+    let run = store::one(&t.pool, &run.expect("the run queued"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            run.class.as_deref(),
+            run.state.as_str(),
+            run.flow_key.as_deref(),
+            run.flow_version,
+            run.integration.as_str()
+        ),
+        (
+            Some("rule"),
+            "queued",
+            Some("convert-hevc"),
+            Some(1),
+            "tdarr"
+        )
+    );
+    assert_eq!(
+        run.requested_by.as_deref(),
+        Some(format!("rule:{}", watch.id).as_str())
+    );
+    assert_eq!(rule_runs().await, 1);
+
+    // The same file again: no second run.
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(watch.id).await,
+        (
+            "skipped".to_string(),
+            Some("Queued before".to_string()),
+            None
+        )
+    );
+    assert_eq!(rule_runs().await, 1);
+
+    // Protected from processing: the on rule, a rule in shadow and Process refuse the title.
+    let (status, set) = call(
+        &app,
+        "PUT",
+        "/api/v1/processing/protections/movie-603",
+        Some(json!({"reason": "Keep the remux"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(
+        (&set["title"], &set["reason"]),
+        (&json!("movie-603"), &json!("Keep the remux"))
+    );
+    let shadow = add(rule("Watch H.264", false, "convert-hevc")).await;
+    import().await;
+    pass().await.unwrap();
+    for id in [watch.id, shadow.id] {
+        assert_eq!(
+            newest(id).await,
+            (
+                "skipped".to_string(),
+                Some(protections::PROTECTED.to_string()),
+                None
+            )
+        );
+    }
+    assert_eq!(rule_runs().await, 1);
+    let ask =
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr"});
+    let (status, refused) = call(&app, "POST", "/api/v1/processing/runs", Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(
+        refused["plan"]["why"],
+        json!("Protected from processing"),
+        "{refused}"
+    );
+    let (status, plan) = call(&app, "POST", "/api/v1/processing/plans", Some(ask)).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(
+        (&plan["canRun"], &plan["why"]),
+        (&json!(false), &json!("Protected from processing"))
+    );
+    let title: i64 = sqlx::query_scalar("SELECT id FROM titles")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let held = protections::in_force(&t.pool, title, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (held.set_by.as_str(), held.reason.as_deref()),
+        (ACTOR, Some("Keep the remux"))
+    );
+
+    // Cleared, and the flow a draft (the controller without its launcher): the rules hold, with
+    // the draft's words.
+    let (status, _) = call(
+        &app,
+        "DELETE",
+        "/api/v1/processing/protections/movie-603",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    std::fs::write(
+        place.top.join("flows/_controller.toml"),
+        format!(
+            "library_template = \"_library.json\"\n\n[[root]]\nid = \"plex\"\npath = \"{}\"\ncache = \"{}\"\n",
+            place.queue(),
+            place.at("media/transcode")
+        ),
+    )
+    .unwrap();
+    import().await;
+    pass().await.unwrap();
+    assert_eq!(
+        newest(shadow.id).await,
+        (
+            "held".to_string(),
+            Some("Needs the step runner".to_string()),
+            None
+        )
+    );
+    assert_eq!(rule_runs().await, 1);
+
+    acts.stop().await;
+    t.drop_db().await;
+}
+
+/// The movie, its flow recorded and applied, Tdarr's `enqueue` on: what a rule on one of
+/// Singularr's flows needs to queue a run.
+struct Ruled {
+    t: TestDb,
+    place: Place,
+    fake: Arc<FakeTdarr>,
+    st: AppState,
+    app: axum::Router,
+    acts: runtime::Running,
+}
+
+async fn ruled(name: &str) -> Option<Ruled> {
+    let t = TestDb::new(name).await?;
+    let place = Place::new(name);
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return None;
+    }
+    write_flows(&place);
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    Some(Ruled {
+        t,
+        place,
+        fake,
+        st,
+        app,
+        acts,
+    })
+}
+
+impl Ruled {
+    /// A second record of the movie under the same file name, in another library and folder:
+    /// Radarr's movie 124 and its file 457. Its whole path.
+    async fn second_copy(&self) -> String {
+        let folder = self.place.at("media/movies/Film (2001) Other");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = format!("{folder}/{NAME}");
+        std::fs::copy(self.place.source(), &path).unwrap();
+        let pool = &self.t.pool;
+        sqlx::query("INSERT INTO libraries (id, name) VALUES ('radarr-other', 'Other movies')")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, path)
+             SELECT 'radarr', 124, id, 'radarr-other', $1 FROM titles",
+        )
+        .bind(&folder)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                                 relative_path, release_name, name_source, parsed, held, size_bytes)
+             SELECT title_id, 'radarr-other', 'radarr', 124, 457, relative_path, release_name,
+                    name_source, parsed, held, size_bytes
+             FROM copies WHERE engine_file_id = 456",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut record = source_record(&path, size);
+        record["id"] = json!(457);
+        self.fake
+            .arr
+            .files
+            .lock()
+            .unwrap()
+            .insert(124, vec![record]);
+        path
+    }
+
+    /// The catalog's copy at this path.
+    async fn copy_at(&self, path: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT c.id FROM copies c
+             JOIN title_engines te ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
+             WHERE te.path || '/' || c.relative_path = $1",
+        )
+        .bind(path)
+        .fetch_one(&self.t.pool)
+        .await
+        .unwrap()
+    }
+
+    /// A rule on Singularr's `convert-hevc` for H.264 files in these libraries, through the API.
+    async fn rule(&self, who: (&str, &str), name: &str, when: &str, libraries: &[&str]) -> i64 {
+        let (status, made) = call_as(
+            &self.app,
+            who,
+            "POST",
+            "/api/v1/processing/rules",
+            Some(rule_body(name, true, when, libraries)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        made["id"].as_i64().unwrap()
+    }
+
+    /// A rule's newest entry: its path, outcome, detail and run.
+    async fn newest(&self, rule: i64) -> (String, String, Option<String>, Option<String>) {
+        let log = store::rule_log(&self.t.pool, rule, 50).await.unwrap();
+        let e = log.first().expect("an entry").clone();
+        (e.path, e.outcome, e.detail, e.run_id)
+    }
+
+    /// The runs rules queued.
+    async fn rule_runs(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE class = 'rule'")
+            .fetch_one(&self.t.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The paths a rule claimed: sending, sent or queued.
+    async fn claims(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT path FROM processing_rule_log
+             WHERE outcome IN ('sending', 'sent', 'queued') ORDER BY id",
+        )
+        .fetch_all(&self.t.pool)
+        .await
+        .unwrap()
+    }
+
+    /// An import of this copy, as the catalog's sync writes it.
+    async fn import(&self, copy: i64) {
+        let mut tx = self.st.journal.begin(&self.t.pool).await.unwrap();
+        tx.append_one(singularr::core::journal::event(
+            "copy_added",
+            "copy",
+            copy,
+            "sync:radarr",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn done(self) {
+        self.acts.stop().await;
+        self.t.drop_db().await;
+    }
+}
+
+fn rule_body(name: &str, enabled: bool, when: &str, libraries: &[&str]) -> Value {
+    json!({"name": name, "enabled": enabled, "when": when,
+           "conditions": {"file": {"video_codec": ["H264"]}, "libraries": libraries},
+           "service": "singularr", "flow": "convert-hevc"})
+}
+
+/// A key with these grants, as the header that presents it.
+async fn key_with(st: &AppState, name: &str, grants: Vec<singularr::core::model::Grant>) -> String {
+    let owner = singularr::core::auth::Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let made = singularr::core::auth::create_key(
+        &st.pool,
+        &st.journal,
+        &owner,
+        &singularr::core::model::NewApiKey {
+            name: name.into(),
+            grants,
+        },
+        &singularr::api::gates::grantable(st),
+    )
+    .await
+    .unwrap();
+    format!("Bearer {}", made.secret)
+}
+
+/// Two records of one movie under one file name, in two libraries and folders, and a rule whose
+/// conditions match only the second (by its library): the run a request queues is of the file the
+/// rule matched, and its claim and its entry name that file. The run is queued without its source
+/// read whole; the stage reads it, keeps its content with the run and stages exactly those bytes.
+#[tokio::test]
+async fn a_rule_s_run_is_of_the_copy_it_matched_and_its_source_is_read_when_staged() {
+    use singularr::processing::rules::ON_REQUEST;
+    let Some(r) = ruled("rule_copy").await else {
+        return;
+    };
+    let other = r.second_copy().await;
+    assert!(r.copy_at(&r.place.source()).await < r.copy_at(&other).await);
+    let rule = r
+        .rule(OWNER, "Convert other", ON_REQUEST, &["radarr-other"])
+        .await;
+    let (status, ran) = call(
+        &r.app,
+        "POST",
+        &format!("/api/v1/processing/rules/{rule}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(
+        (&ran["matched"], &ran["sent"]),
+        (&json!(1), &json!(1)),
+        "{ran}"
+    );
+    let (path, outcome, _, run) = r.newest(rule).await;
+    assert_eq!(
+        (path.as_str(), outcome.as_str()),
+        (other.as_str(), "queued")
+    );
+    assert_eq!(r.claims().await, vec![other.clone()]);
+    let id = run.expect("the run queued");
+    let run = store::one(&r.t.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.source_path.as_deref(), Some(other.as_str()));
+    // Queued without the source read whole: the content is the stage's to read.
+    let content = || {
+        let pool = r.t.pool.clone();
+        let id = id.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Value>>(
+                "SELECT plan #> '{frame,source_content}' FROM processing_runs WHERE id = $1",
+            )
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .unwrap_or(Value::Null)
+        }
+    };
+    assert_eq!(content().await, Value::Null);
+
+    let deps = RunsDeps {
+        pool: r.st.pool.clone(),
+        journal: r.st.journal.clone(),
+        engines: r.st.engines.clone(),
+        settings: r.st.settings.clone(),
+        flows: Some(r.place.at("flows")),
+        sync: true,
+    };
+    let tdarr = r.st.engines.processor("tdarr").unwrap().clone();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(done.staged, 1);
+    let file = std::fs::File::open(&other).unwrap();
+    let read = singularr_platform::placement::Content::read(&file).unwrap();
+    assert_eq!(content().await, serde_json::to_value(&read).unwrap());
+    let run = store::one(&r.t.pool, &id).await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(run.queue_path.unwrap()).unwrap(),
+        std::fs::read(&other).unwrap()
+    );
+    r.done().await;
+}
+
+/// A file whose sampled print cannot be taken when its rule plans it (the catalog's size is not
+/// the file's) is held as Process refuses it, `Source changed or unreadable`: no claim and no run,
+/// so the rule queues it once the catalog has its size right.
+#[tokio::test]
+async fn a_rule_holds_a_file_whose_print_cannot_be_taken_and_claims_nothing() {
+    use singularr::processing::rules::{ON_REQUEST, SOURCE_CHANGED};
+    let Some(r) = ruled("rule_unsampled").await else {
+        return;
+    };
+    let source = r.place.source();
+    let copy = r.copy_at(&source).await;
+    let size_by = |by: i64| {
+        let pool = r.t.pool.clone();
+        async move {
+            sqlx::query("UPDATE copies SET size_bytes = size_bytes + $2 WHERE id = $1")
+                .bind(copy)
+                .bind(by)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let rule = r.rule(OWNER, "Convert H.264", ON_REQUEST, &[]).await;
+    let run_path = format!("/api/v1/processing/rules/{rule}/run");
+
+    size_by(1).await;
+    let (status, ran) = call(&r.app, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    let (path, outcome, detail, run) = r.newest(rule).await;
+    assert_eq!(
+        (path.as_str(), outcome.as_str(), detail.as_deref(), run),
+        (source.as_str(), "held", Some(SOURCE_CHANGED), None)
+    );
+    assert_eq!(
+        (&ran["matched"], &ran["sent"]),
+        (&json!(1), &json!(0)),
+        "{ran}"
+    );
+    assert!(r.claims().await.is_empty());
+    assert_eq!(r.rule_runs().await, 0);
+
+    // The size right again: nothing kept the file from the rule.
+    size_by(-1).await;
+    let (status, ran) = call(&r.app, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(ran["sent"], json!(1), "{ran}");
+    let (_, outcome, _, run) = r.newest(rule).await;
+    assert_eq!(outcome, "queued");
+    assert!(run.is_some());
+    assert_eq!(r.claims().await, vec![source]);
+    assert_eq!(r.rule_runs().await, 1);
+    r.done().await;
+}
+
+/// A rule on one of Singularr's flows asks a key for what Process asks: a key that may change
+/// rules but not start runs saves one in shadow and is refused switching it on and running it; a
+/// key that may start runs and enqueue them, but not hand them back to the manager, has each file
+/// held with the reason and claims none. The owner's run of the same rule queues the file.
+#[tokio::test]
+async fn a_rule_on_a_singularr_flow_asks_a_key_for_runs_and_the_hand_back_s_grants() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::rules::ON_REQUEST;
+    let Some(r) = ruled("rule_keys").await else {
+        return;
+    };
+    let rules_only = key_with(
+        &r.st,
+        "Rules",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["rules"])])],
+    )
+    .await;
+    let runner = key_with(
+        &r.st,
+        "Runs",
+        vec![Grant::only(
+            Area::Processing,
+            &[(SINGULARR, &["rules", "runs"]), ("tdarr", &["enqueue"])],
+        )],
+    )
+    .await;
+    let rules_key = ("authorization", rules_only.as_str());
+    let runs_key = ("authorization", runner.as_str());
+    let on = rule_body("Convert H.264", true, ON_REQUEST, &[]);
+    let off = rule_body("Convert H.264", false, ON_REQUEST, &[]);
+
+    // Rules but not runs: in shadow, yes; on, no.
+    let (status, refused) = call_as(
+        &r.app,
+        rules_key,
+        "POST",
+        "/api/v1/processing/rules",
+        Some(on.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, made) = call_as(
+        &r.app,
+        rules_key,
+        "POST",
+        "/api/v1/processing/rules",
+        Some(off),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_i64().unwrap();
+    let path = format!("/api/v1/processing/rules/{id}");
+    let (status, refused) = call_as(&r.app, rules_key, "PUT", &path, Some(on.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, saved) = call(&r.app, "PUT", &path, Some(on.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let run_path = format!("{path}/run");
+    let (status, refused) = call_as(&r.app, rules_key, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(r.claims().await.is_empty());
+
+    // Runs and enqueue, but not the manager's import: held, with why, and no claim.
+    let (status, saved) = call_as(&r.app, runs_key, "PUT", &path, Some(on)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, ran) = call_as(&r.app, runs_key, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(
+        (&ran["matched"], &ran["sent"]),
+        (&json!(1), &json!(0)),
+        "{ran}"
+    );
+    let (_, outcome, detail, run) = r.newest(id).await;
+    assert_eq!(
+        (outcome.as_str(), detail.as_deref(), run),
+        (
+            "held",
+            Some("Not in the key's grants (radarr: import-file)"),
+            None
+        )
+    );
+    assert!(r.claims().await.is_empty());
+    assert_eq!(r.rule_runs().await, 0);
+
+    // The owner's run of the same rule queues it.
+    let (status, ran) = call(&r.app, "POST", &run_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(ran["sent"], json!(1), "{ran}");
+    let (_, outcome, _, run) = r.newest(id).await;
+    assert_eq!(outcome, "queued");
+    let run = store::one(&r.t.pool, &run.unwrap()).await.unwrap().unwrap();
+    assert_eq!(run.requested_by.as_deref(), Some(ACTOR));
+    assert_eq!(r.claims().await, vec![r.place.source()]);
+    r.done().await;
+}
+
+/// A starter that keeps the files it was asked to read and how many flows each was planned
+/// through.
+struct Counting {
+    inner: singularr::api::processing_runs::RuleStarter,
+    reads: Mutex<Vec<(String, usize)>>,
+}
+
+#[async_trait::async_trait]
+impl singularr::processing::triggers::Starter for Counting {
+    async fn ready(&self, key: &str) -> Result<singularr::processing::triggers::Ready, String> {
+        singularr::processing::triggers::Starter::ready(&self.inner, key).await
+    }
+
+    async fn prepare(
+        &self,
+        file: &singularr::processing::rules::RuleFile,
+        flows: &[&singularr::processing::triggers::Ready],
+    ) -> Vec<Result<singularr::processing::triggers::Prepared, String>> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((file.path.clone().unwrap_or_default(), flows.len()));
+        singularr::processing::triggers::Starter::prepare(&self.inner, file, flows).await
+    }
+}
+
+/// An import pass reads a file once however many on rules match it, and never reads a file
+/// processing made: its rules skip it as before.
+#[tokio::test]
+async fn a_pass_reads_a_file_once_for_two_rules_and_none_that_processing_made() {
+    use singularr::processing::rules;
+    use singularr::processing::triggers::Starter;
+    let Some(r) = ruled("rule_reads").await else {
+        return;
+    };
+    let counting = Counting {
+        inner: singularr::api::processing_runs::RuleStarter(r.st.clone()),
+        reads: Mutex::new(Vec::new()),
+    };
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            &r.t.pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&counting as &dyn Starter),
+        )
+    };
+    // The first pass marks where the journal stands.
+    pass().await.unwrap();
+    let first = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let second = r.rule(OWNER, "Also H.264", rules::ON_IMPORT, &[]).await;
+    let source = r.place.source();
+    r.import(r.copy_at(&source).await).await;
+    let passed = pass().await.unwrap();
+    assert_eq!(passed.sent, 1, "{passed:?}");
+    assert_eq!(*counting.reads.lock().unwrap(), vec![(source.clone(), 1)]);
+    let mut outcomes = [r.newest(first).await, r.newest(second).await];
+    outcomes.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|(_, o, d, _)| (o.as_str(), d.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("queued", Some("Convert to HEVC, version 1")),
+            ("skipped", Some("Queued before"))
+        ]
+    );
+    assert_eq!(r.rule_runs().await, 1);
+
+    // Processing made a file of this name for the title: the same name elsewhere is its result.
+    let run: String = sqlx::query_scalar("SELECT id FROM processing_runs WHERE class = 'rule'")
+        .fetch_one(&r.t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE processing_runs SET state = 'imported', result_path = $2 WHERE id = $1")
+        .bind(&run)
+        .bind(&source)
+        .execute(&r.t.pool)
+        .await
+        .unwrap();
+    let other = r.second_copy().await;
+    r.import(r.copy_at(&other).await).await;
+    pass().await.unwrap();
+    assert_eq!(
+        *counting.reads.lock().unwrap(),
+        vec![(source, 1)],
+        "no read"
+    );
+    for rule in [first, second] {
+        let (path, outcome, detail, _) = r.newest(rule).await;
+        assert_eq!(
+            (path.as_str(), outcome.as_str(), detail.as_deref()),
+            (other.as_str(), "skipped", Some("Processing result"))
+        );
+    }
+    assert_eq!(r.rule_runs().await, 1);
+    r.done().await;
+}
+
 #[tokio::test]
 async fn an_installed_flow_without_verify_stops_before_encoding() {
     let Some(t) = TestDb::new("controller_missing_verify").await else {
@@ -1782,6 +2645,123 @@ async fn an_installed_flow_without_verify_stops_before_encoding() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+    acts.stop().await;
+    t.drop_db().await;
+}
+
+/// A language chosen for a run is an ISO 639-2 code of the list, as a saved flow's is: a hostile
+/// one is refused at its field, no run starts and nothing reaches a `run.json`. A code of the
+/// list starts the run and reaches its `run.json`.
+#[tokio::test]
+async fn a_hostile_chosen_language_is_refused_at_its_field_and_never_reaches_run_json() {
+    let Some(t) = TestDb::new("controller_chosen").await else {
+        return;
+    };
+    let place = Place::new("chosen");
+    if !make_movie(&place.source()) {
+        t.drop_db().await;
+        return;
+    }
+    write_flows(&place);
+    catalog(&t.pool, &place).await;
+    let fake = Arc::new(FakeTdarr::default());
+    let size = std::fs::metadata(place.source()).unwrap().len();
+    fake.arr
+        .files
+        .lock()
+        .unwrap()
+        .insert(MOVIE, vec![source_record(&place.source(), size)]);
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(&st.pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    let app = routes::router(st.clone());
+    let (status, applied) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    let start = |language: &str| {
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr",
+               "settings": {"audio": {"languages": {"original_and": [language]}}}})
+    };
+    for hostile in ["; rm -rf /", "-i http://x", "../", "'", "\"", "\n"] {
+        let (status, refused) = call(
+            &app,
+            "POST",
+            "/api/v1/processing/runs",
+            Some(start(hostile)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{hostile:?}: {refused}");
+        let detail = refused["detail"].as_str().unwrap();
+        assert!(detail.contains("`languages`"), "{hostile:?}: {detail}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE controller")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    // A pass stages nothing: no run.json anywhere.
+    fn run_jsons(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|e| {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        run_jsons(&e.path())
+                    } else {
+                        usize::from(e.file_name() == "run.json")
+                    }
+                })
+                .sum()
+        })
+    }
+    let deps = RunsDeps {
+        pool: st.pool.clone(),
+        journal: st.journal.clone(),
+        engines: st.engines.clone(),
+        settings: st.settings.clone(),
+        flows: Some(place.at("flows")),
+        sync: true,
+    };
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(done.staged, 0);
+    assert_eq!(run_jsons(&place.top), 0);
+
+    // A code of the list starts the run and reaches its run.json.
+    let (status, started) = call(&app, "POST", "/api/v1/processing/runs", Some(start("ger"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap().to_string();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(done.staged, 1);
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    let folder = run.run_folder.unwrap();
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(format!("{folder}/run.json")).unwrap()).unwrap();
+    let audio = doc["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "audio")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        audio["settings"]["languages"],
+        json!({"original_and": ["ger"]})
+    );
     acts.stop().await;
     t.drop_db().await;
 }
@@ -3732,6 +4712,18 @@ async fn movie_hand_back_in(
     name: Option<&str>,
     worker: bool,
 ) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    movie_hand_back_with(t, place, hex, name, worker, NAMED).await
+}
+
+/// [`movie_hand_back_in`] through this flow.
+async fn movie_hand_back_with(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    name: Option<&str>,
+    worker: bool,
+    flow: &str,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
     write_flows(place);
     let fake = Arc::new(FakeTdarr::default());
     let size = std::fs::metadata(place.source()).unwrap().len();
@@ -3765,7 +4757,7 @@ async fn movie_hand_back_in(
         &st,
         place,
         hex,
-        NAMED,
+        flow,
         frame,
         name,
         name.map(|_| "SHH"),
@@ -5532,4 +6524,631 @@ async fn an_installation_without_the_placement_worker_replaces_nothing() {
     assert_eq!(std::fs::read(place.source()).unwrap(), source);
     assert!(Path::new(&output).is_file());
     t.drop_db().await;
+}
+
+// Verify at the hand-back (#254, S5) ------------------------------------------------------------
+
+/// NAMED with these checks on its verify step, beside its health check: the checks Singularr makes
+/// at the hand-back.
+fn verified_flow(checks: &str) -> String {
+    let health = "kind = \"verify\"\nhealth = \"quick\"\n";
+    assert!(NAMED.contains(health));
+    NAMED.replace(health, &format!("{health}{checks}\n"))
+}
+
+/// Every check, each bound loose enough for an output made as the source is: tracks within 0.1 s,
+/// the video covering 90% of the source's, a size of 5% to 300% of the source's.
+const EVERY_CHECK: &str =
+    "tracks_agree = 0.1\nvideo_coverage = 0.9\nsize = { min_share = 0.05, max_share = 3.0 }";
+
+/// The verify step among the run's steps: video, audio, join, verify, result.
+const VERIFY_STEP: i32 = 3;
+
+/// A picture of `video` seconds and a sound in English of `audio` seconds, as ffmpeg's test
+/// sources make them.
+fn make_av(path: &str, video: f64, audio: f64) -> bool {
+    std::process::Command::new(FFMPEG)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc2=size=320x240:rate=25:duration={video}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency=1000:sample_rate=48000:duration={audio}"
+        ))
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "flac",
+            "-metadata:s:a:0",
+            "language=eng",
+            path,
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A movie run handing back through NAMED with these verify checks, as `movie_hand_back` makes it,
+/// with the source's tracks recorded as its stage records them.
+async fn verify_hand_back(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    checks: &str,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    verify_hand_back_through(t, place, hex, &verified_flow(checks)).await
+}
+
+/// [`verify_hand_back`] through this flow.
+async fn verify_hand_back_through(
+    t: &TestDb,
+    place: &Place,
+    hex: &str,
+    flow: &str,
+) -> (Arc<FakeTdarr>, AppState, RunsDeps, String, String, String) {
+    let made = movie_hand_back_with(
+        t,
+        place,
+        hex,
+        Some("Film (2001) [Bluray-1080p]-[SHH]"),
+        true,
+        flow,
+    )
+    .await;
+    let probe = singularr::core::media::probe(Path::new(&place.source()))
+        .await
+        .unwrap();
+    let tracks = singularr::processing::handback::tracks_of(&probe);
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(plan, '{frame,source_tracks}', $2) WHERE id = $1",
+    )
+    .bind(&made.3)
+    .bind(json!(tracks))
+    .execute(&made.1.pool)
+    .await
+    .unwrap();
+    made
+}
+
+/// The run's output replaced: its size as the toolkit's result names it.
+async fn output_replaced(st: &AppState, id: &str, output: &str) {
+    let size = std::fs::metadata(output).unwrap().len() as i64;
+    sqlx::query(
+        "UPDATE processing_runs SET result = jsonb_set(result, '{output,size}', to_jsonb($2::bigint)),
+            output_size = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(size)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+}
+
+/// The files of a run before its hand-back: the output's bytes, the source's bytes and digest.
+struct Before {
+    output: Vec<u8>,
+    source: Vec<u8>,
+    digest: singularr_platform::placement::Content,
+}
+
+fn before(place: &Place, output: &str) -> Before {
+    Before {
+        output: std::fs::read(output).unwrap(),
+        source: std::fs::read(place.source()).unwrap(),
+        digest: singularr_platform::placement::Content::read(
+            &std::fs::File::open(place.source()).unwrap(),
+        )
+        .unwrap(),
+    }
+}
+
+/// The run failed at its verify step with why: nothing sent to Radarr, its output kept as it was
+/// (a kept output), the source as it was, its digest the same. Answers the hand-back's checks as
+/// the verify step's evidence holds them, the node's own record beside them.
+async fn failed_at_verify(
+    st: &AppState,
+    fake: &FakeTdarr,
+    id: &str,
+    place: &Place,
+    output: &str,
+    was: &Before,
+    why: &str,
+) -> Value {
+    let run = store::one(&st.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            run.state.as_str(),
+            run.failure.as_deref(),
+            run.failed_step,
+            run.detail.as_deref()
+        ),
+        ("failed", Some("verify"), Some(VERIFY_STEP), Some(why))
+    );
+    assert!(run.act_id.is_none());
+    assert!(
+        fake.arr.posts.lock().unwrap().is_empty(),
+        "nothing imported"
+    );
+    assert_eq!(
+        std::fs::read(output).unwrap(),
+        was.output,
+        "the output is kept"
+    );
+    assert_eq!(hand_back_of(st, id).await["kept"]["output"], json!(output));
+    assert_eq!(store::kept_outputs(&st.pool).await.unwrap().0, 1);
+    assert_eq!(std::fs::read(place.source()).unwrap(), was.source);
+    assert_eq!(
+        singularr_platform::placement::Content::read(&std::fs::File::open(place.source()).unwrap())
+            .unwrap(),
+        was.digest,
+        "the source's digest is unchanged"
+    );
+    let step = store::steps_of(&st.pool, id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "failed");
+    let evidence = step.evidence.unwrap();
+    assert_eq!(evidence["ok"], json!(true), "the node's record stays");
+    assert_eq!(evidence["handback"]["ok"], json!(false), "{evidence}");
+    evidence["handback"]["checks"].clone()
+}
+
+/// One check of the hand-back's, by its setting.
+fn check_of<'a>(checks: &'a Value, id: &str) -> &'a Value {
+    checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {checks}"))
+}
+
+/// An output whose sound ends half a second before its picture, past the flow's 0.1 s, places
+/// nothing: the run fails at Verify with the value and the bound.
+#[tokio::test]
+async fn an_output_whose_audio_is_short_past_the_tolerance_is_not_placed() {
+    let Some(t) = TestDb::new("verify_tracks").await else {
+        return;
+    };
+    let place = Place::new("verify-tracks");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f701", EVERY_CHECK).await;
+    assert!(make_av(&output, 1.0, 0.5));
+    output_replaced(&st, &id, &output).await;
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output tracks differ from the plan",
+    )
+    .await;
+    let tracks = check_of(&checks, "tracks_agree");
+    assert_eq!(
+        (&tracks["ok"], &tracks["unit"], &tracks["bound"]),
+        (&json!(false), &json!("seconds"), &json!({"at_most": 0.1})),
+        "{tracks}"
+    );
+    let short = tracks["value"].as_f64().unwrap();
+    assert!((short - 0.5).abs() < 0.05, "{tracks}");
+    // The other checks are made too, and pass.
+    assert_eq!(check_of(&checks, "video_coverage")["ok"], json!(true));
+    assert_eq!(check_of(&checks, "size")["ok"], json!(true));
+    t.drop_db().await;
+}
+
+/// An output cut short, half a second of the source's second, is under the flow's video coverage
+/// of 90%: the run fails at Verify with the value and the bound.
+#[tokio::test]
+async fn an_output_cut_short_under_its_video_coverage_is_not_placed() {
+    let Some(t) = TestDb::new("verify_coverage").await else {
+        return;
+    };
+    let place = Place::new("verify-coverage");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f702", EVERY_CHECK).await;
+    assert!(make_av(&output, 0.5, 0.5));
+    output_replaced(&st, &id, &output).await;
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output video covers less of the source than the flow allows",
+    )
+    .await;
+    let coverage = check_of(&checks, "video_coverage");
+    assert_eq!(
+        (&coverage["ok"], &coverage["unit"], &coverage["bound"]),
+        (&json!(false), &json!("share"), &json!({"at_least": 0.9})),
+        "{coverage}"
+    );
+    let share = coverage["value"].as_f64().unwrap();
+    assert!((share - 0.5).abs() < 0.05, "{coverage}");
+    assert_eq!(check_of(&checks, "tracks_agree")["ok"], json!(true));
+    t.drop_db().await;
+}
+
+/// An output as large as its source is over a size share of at most half the source's: the run
+/// fails at Verify with the value and the bound.
+#[tokio::test]
+async fn an_output_over_its_size_share_is_not_placed() {
+    let Some(t) = TestDb::new("verify_size").await else {
+        return;
+    };
+    let place = Place::new("verify-size");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f703", "size = { max_share = 0.5 }").await;
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output size is outside the flow's bounds",
+    )
+    .await;
+    let size = check_of(&checks, "size");
+    assert_eq!(
+        (&size["ok"], &size["unit"], &size["bound"]),
+        (&json!(false), &json!("share"), &json!({"at_most": 0.5})),
+        "{size}"
+    );
+    let source = std::fs::metadata(place.source()).unwrap().len() as f64;
+    let share = size["value"].as_f64().unwrap();
+    assert!(
+        (share - was.output.len() as f64 / source).abs() < 1e-9,
+        "{size}"
+    );
+    assert_eq!(checks.as_array().unwrap().len(), 1, "the step's own checks");
+    t.drop_db().await;
+}
+
+/// An output within every bound places as before, the three values in its verify step's evidence.
+#[tokio::test]
+async fn an_output_within_every_bound_places_with_its_checks_in_the_evidence() {
+    let Some(t) = TestDb::new("verify_within").await else {
+        return;
+    };
+    let place = Place::new("verify-within");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) = verify_hand_back(&t, &place, "0000f704", EVERY_CHECK).await;
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let step = store::steps_of(&st.pool, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "done");
+    let evidence = step.evidence.unwrap();
+    assert_eq!(evidence["handback"]["ok"], json!(true), "{evidence}");
+    let checks = &evidence["handback"]["checks"];
+    for id in ["tracks_agree", "video_coverage", "size"] {
+        let c = check_of(checks, id);
+        assert_eq!(c["ok"], json!(true), "{c}");
+        assert!(c["value"].as_f64().is_some(), "{c}");
+        assert!(c["bound"].is_object(), "{c}");
+    }
+    assert!(
+        (check_of(checks, "video_coverage")["value"]
+            .as_f64()
+            .unwrap()
+            - 1.0)
+            .abs()
+            < 0.05
+    );
+    t.drop_db().await;
+}
+
+/// An output whose probe cannot be read, a file that is no media or the first 4 KiB of a movie,
+/// fails Verify: no check passes for lack of a value. (An empty output is no output: the hand-back
+/// fails before its verification, `No output in the run folder`, as it did.)
+#[tokio::test]
+async fn an_output_that_cannot_be_probed_fails_verify() {
+    for (hex, cut) in [("0000f705", None), ("0000f706", Some(4096usize))] {
+        let label = cut.map_or_else(|| "nomedia".to_string(), |c| c.to_string());
+        let Some(t) = TestDb::new(&format!("verify_unread_{label}")).await else {
+            return;
+        };
+        let place = Place::new(&format!("verify-unread-{label}"));
+        assert!(make_movie(&place.source()));
+        let (fake, st, deps, id, _, output) = verify_hand_back(&t, &place, hex, EVERY_CHECK).await;
+        let bytes = std::fs::read(&output).unwrap();
+        let written = match cut {
+            Some(cut) => bytes[..cut].to_vec(),
+            None => b"no media here\n".repeat(512),
+        };
+        std::fs::write(&output, written).unwrap();
+        output_replaced(&st, &id, &output).await;
+        let was = before(&place, &output);
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let checks = failed_at_verify(
+            &st,
+            &fake,
+            &id,
+            &place,
+            &output,
+            &was,
+            "Output video could not be measured",
+        )
+        .await;
+        for id in ["tracks_agree", "video_coverage"] {
+            let c = check_of(&checks, id);
+            assert_eq!(
+                (&c["ok"], &c["value"]),
+                (&json!(false), &Value::Null),
+                "{label}: {c}"
+            );
+        }
+        t.drop_db().await;
+    }
+}
+
+/// Hostile bounds a save refuses, in a stored plan all the same (a negative tolerance, a coverage
+/// above 1, a negative least size), fail the run at Verify rather than passing it.
+#[tokio::test]
+async fn a_stored_bound_out_of_range_fails_the_run() {
+    let Some(t) = TestDb::new("verify_hostile").await else {
+        return;
+    };
+    let place = Place::new("verify-hostile");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f707", EVERY_CHECK).await;
+    sqlx::query(
+        "UPDATE processing_runs SET plan = jsonb_set(jsonb_set(jsonb_set(plan,
+            '{steps,3,settings,tracks_agree}', '-1'),
+            '{steps,3,settings,video_coverage}', '1.5'),
+            '{steps,3,settings,size}', '{\"min_share\": -1}') WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "The flow's track tolerance is out of range",
+    )
+    .await;
+    for id in ["tracks_agree", "video_coverage", "size"] {
+        let c = check_of(&checks, id);
+        assert_eq!(
+            (&c["ok"], &c["value"]),
+            (&json!(false), &Value::Null),
+            "{c}"
+        );
+    }
+    t.drop_db().await;
+}
+
+/// A run staged before Singularr made the checks gave them to its node in run.json, and its node
+/// passed them: that verdict holds, and the hand-back does not verify them again to another. The
+/// same output on a run staged since fails the size share
+/// (`an_output_over_its_size_share_is_not_placed`).
+#[tokio::test]
+async fn a_run_its_node_verified_is_not_verified_again() {
+    let Some(t) = TestDb::new("verify_in_flight").await else {
+        return;
+    };
+    let place = Place::new("verify-in-flight");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, _) =
+        verify_hand_back(&t, &place, "0000f708", "size = { max_share = 0.5 }").await;
+    // run.json as a stage before this wrote it: every step with its settings as planned.
+    let plan = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    let steps: Vec<Value> = plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| json!({"kind": s["kind"], "settings": s["settings"]}))
+        .collect();
+    assert_eq!(
+        steps[VERIFY_STEP as usize]["settings"]["size"],
+        json!({"max_share": 0.5})
+    );
+    sqlx::query(
+        "UPDATE processing_runs SET run_json = jsonb_set(run_json, '{steps}', $2) WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(json!(steps))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let step = store::steps_of(&st.pool, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "done");
+    assert!(
+        step.evidence.unwrap().get("handback").is_none(),
+        "no check made again"
+    );
+    t.drop_db().await;
+}
+
+/// NAMED with these checks on its verify step and no health check: the stage gives the node
+/// nothing of the step (`"settings": {}` in run.json), every check of it Singularr's.
+fn checks_only_flow(checks: &str) -> String {
+    let health = "kind = \"verify\"\nhealth = \"quick\"\n";
+    assert!(NAMED.contains(health));
+    NAMED.replace(health, &format!("kind = \"verify\"\n{checks}\n"))
+}
+
+/// run.json's steps as the stage writes them: each step's settings for the node
+/// (`node_settings`), a verify step's without the checks Singularr makes at the hand-back.
+async fn staged_steps(st: &AppState, id: &str) -> Vec<Value> {
+    use singularr_core::flow::run::{PlannedStep, node_settings};
+    let plan = store::papers(&st.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    let steps: Vec<Value> = plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let s: PlannedStep = serde_json::from_value(s.clone()).unwrap();
+            json!({"kind": s.kind.id(), "settings": node_settings(s.kind, &s.settings)})
+        })
+        .collect();
+    sqlx::query(
+        "UPDATE processing_runs SET run_json = jsonb_set(run_json, '{steps}', $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(json!(steps))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    steps
+}
+
+/// A verify step without a health check: the stage gives the node nothing of it, and the node may
+/// write no record for it, or one that says it skipped the step. Singularr makes every check of it
+/// at the hand-back and the run places, the step done with the checks in its evidence (review 1 of
+/// #294, finding 2). A record of the node's that failed the step still fails the run.
+#[tokio::test]
+async fn a_verify_step_the_node_was_given_nothing_of_is_verified_by_singularr_and_placed() {
+    for (hex, label, state, node) in [
+        ("0000f709", "none", "waiting", None),
+        (
+            "0000f70a",
+            "skipped",
+            "skipped",
+            Some(json!({"ok": true, "skipped": true})),
+        ),
+        ("0000f70b", "failed", "failed", Some(json!({"ok": false}))),
+    ] {
+        let Some(t) = TestDb::new(&format!("verify_bare_{label}")).await else {
+            return;
+        };
+        let place = Place::new(&format!("verify-bare-{label}"));
+        assert!(make_movie(&place.source()));
+        let (fake, st, deps, id, _, _) =
+            verify_hand_back_through(&t, &place, hex, &checks_only_flow(EVERY_CHECK)).await;
+        let steps = staged_steps(&st, &id).await;
+        assert_eq!(
+            steps[VERIFY_STEP as usize],
+            json!({"kind": "verify", "settings": {}})
+        );
+        // The node's record of the step: none, skipped or failed.
+        sqlx::query(
+            "UPDATE processing_run_steps SET state = $3, evidence = $4 WHERE run = $1 AND index = $2",
+        )
+        .bind(&id)
+        .bind(VERIFY_STEP)
+        .bind(state)
+        .bind(node.clone())
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+        if label == "failed" {
+            assert_eq!(
+                (run.state.as_str(), run.detail.as_deref()),
+                ("failed", Some("Output verification did not finish"))
+            );
+            assert!(
+                fake.arr.posts.lock().unwrap().is_empty(),
+                "nothing imported"
+            );
+            t.drop_db().await;
+            continue;
+        }
+        let placement = run
+            .act_id
+            .unwrap_or_else(|| panic!("{label}: not placed: {} {:?}", run.state, run.detail));
+        st.outbox().send(placement).await.unwrap();
+        let scan = rescan_for(&st, &deps, placement, true).await;
+        fake.arr.finish_scan(&scan);
+        st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+        wait_for(&st.pool, &id, "imported").await;
+        let step = store::steps_of(&st.pool, &id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.index == VERIFY_STEP)
+            .unwrap();
+        assert_eq!(step.state, "done", "{label}");
+        let evidence = step.evidence.unwrap();
+        assert_eq!(
+            evidence["handback"]["ok"],
+            json!(true),
+            "{label}: {evidence}"
+        );
+        for c in ["tracks_agree", "video_coverage", "size"] {
+            let c = check_of(&evidence["handback"]["checks"], c);
+            assert_eq!(c["ok"], json!(true), "{label}: {c}");
+        }
+        assert_eq!(
+            evidence.get("skipped"),
+            node.as_ref().and_then(|n| n.get("skipped")),
+            "{label}: the node's record stays"
+        );
+        t.drop_db().await;
+    }
 }

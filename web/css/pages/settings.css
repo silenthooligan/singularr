@@ -24,16 +24,17 @@
   .st-switch-btn small { color: var(--text-3); font-weight: 500; font-size: var(--fs-sm); }
   @media (max-width: 1100px) { .st-switch { display: block; } }
 
-  /* ------------------------------------------------------------ appearance */
+  /* ------------------------------------------------------------ appearance: the color scheme (Dark, Light, System) */
   .st-themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 280px)); gap: var(--s4); }
   .st-theme { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line-2); border-radius: 8px; text-align: start; background: var(--bg); }
   .st-theme:hover:not(:disabled) { border-color: var(--text-3); }
-  .st-theme[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .st-theme[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .st-theme:disabled { cursor: default; }
   .st-theme-name { display: flex; align-items: center; gap: 8px; padding-inline: 2px; }
   .st-theme-name b { font-weight: 600; }
+  .st-theme-name small { color: var(--text-2); font-size: var(--fs-sm); }
   .st-theme-check { margin-inline-start: auto; display: grid; place-items: center; inline-size: 20px; block-size: 20px; border-radius: 50%; background: var(--accent); color: var(--on-accent); visibility: hidden; }
-  .st-theme[aria-pressed="true"] .st-theme-check { visibility: visible; }
+  .st-theme[aria-checked="true"] .st-theme-check { visibility: visible; }
   .st-swatches { display: flex; gap: 4px; padding-inline: 2px; }
   .st-swatches i { inline-size: 16px; block-size: 16px; border-radius: 3px; background: var(--c); box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.25); }
   .st-preview { display: grid; grid-template-columns: 46px minmax(0, 1fr); block-size: 128px; border-radius: 6px; overflow: hidden; background: var(--p-bg); box-shadow: inset 0 0 0 1px var(--p-line); }

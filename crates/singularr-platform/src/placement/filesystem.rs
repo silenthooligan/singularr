@@ -36,7 +36,10 @@ fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
 fn regular(parent: &File, name: &OsStr) -> io::Result<File> {
     let file: File = openat(parent, name, READ, Mode::empty())?.into();
     if !file.metadata()?.is_file() {
-        return Err(Error::other("a regular file is required"));
+        return Err(Error::new(
+            io::ErrorKind::InvalidData,
+            "a regular file is required",
+        ));
     }
     Ok(file)
 }
@@ -85,25 +88,316 @@ struct Location<'a> {
     name: &'a OsStr,
 }
 
-fn open_directory(roots: &[std::path::PathBuf], path: &Path) -> io::Result<(File, File)> {
+/// The root a path lies under, the longest of them, and the path's folders below it: plain names
+/// only, the journal's name never among them.
+fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
     let root = roots
         .iter()
         .filter(|root| root.is_absolute() && path.starts_with(root))
         .max_by_key(|root| root.components().count())
         .ok_or_else(|| Error::other("directory is outside the configured roots"))?;
-    let relative = path.strip_prefix(root).map_err(Error::other)?;
-    let root: File = open(root, DIR, Mode::empty())?.into();
-    let mut dir = root.try_clone()?;
-    for component in relative.components() {
+    let mut names = Vec::new();
+    for component in path.strip_prefix(root).map_err(Error::other)?.components() {
         let Component::Normal(name) = component else {
             return Err(Error::other("invalid directory within a configured root"));
         };
         if name == RECOVERY {
             return Err(Error::other("the recovery directory is reserved"));
         }
+        names.push(name);
+    }
+    Ok((open(root, DIR, Mode::empty())?.into(), names))
+}
+
+fn open_directory(roots: &[std::path::PathBuf], path: &Path) -> io::Result<(File, File)> {
+    let (root, names) = chosen(roots, path)?;
+    let mut dir = root.try_clone()?;
+    for name in names {
         dir = child(&dir, name)?;
     }
     Ok((root, dir))
+}
+
+/// A folder opened from its root as far as it exists: the root, the deepest folder that exists
+/// and the names below it that do not, outermost first.
+fn nearest<'a>(
+    roots: &[std::path::PathBuf],
+    path: &'a Path,
+) -> io::Result<(File, File, Vec<&'a OsStr>)> {
+    let (root, names) = chosen(roots, path)?;
+    let mut dir = root.try_clone()?;
+    let mut missing = Vec::new();
+    for name in names {
+        if missing.is_empty() {
+            match child(&dir, name) {
+                Ok(next) => {
+                    dir = next;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        missing.push(name);
+    }
+    Ok((root, dir, missing))
+}
+
+/// The answer for a placement whose destination lies under none of the worker's library roots.
+pub(super) const OUTSIDE: &str =
+    "Library folder unavailable: the destination is under none of the worker's library roots";
+
+/// The journal of a placement on its destination's library root, opened without its
+/// destination's folders: a placement whose folders are still missing has one only once its
+/// intent is recorded.
+fn job_of(roots: &WriterRoots, request: &Placement) -> io::Result<File> {
+    let folder = request
+        .destination
+        .parent()
+        .ok_or_else(|| Error::other("a parent directory is required"))?;
+    // A destination under none of the worker's library roots is none it serves, now or later:
+    // a definite answer.
+    if !roots
+        .libraries
+        .iter()
+        .any(|root| root.is_absolute() && folder.starts_with(root))
+    {
+        return Err(Error::new(io::ErrorKind::InvalidData, OUTSIDE));
+    }
+    let (root, _) = chosen(&roots.libraries, folder)?;
+    match child(&root, RECOVERY.as_ref()).and_then(|r| child(&r, request.id.to_string().as_ref())) {
+        Ok(job) => Ok(job),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "No placement journal",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Record a placement's intent once: a job that has one takes only the same request again.
+fn journal_intent(job: &File, backup: &File, request: &Placement) -> io::Result<()> {
+    let body = serde_json::to_vec(request)?;
+    if let Some(mut file) = present(job, "intent.json".as_ref())? {
+        let mut saved = Vec::new();
+        (&mut file).take(32_769).read_to_end(&mut saved)?;
+        if saved != body {
+            return Err(Error::other(
+                "the placement ID already names another request",
+            ));
+        }
+        if present(job, RELEASED.as_ref())?.is_some() {
+            return Err(Error::other("the placement's retained files were released"));
+        }
+    } else {
+        if present(job, "preparing".as_ref())?.is_none()
+            && present(job, "ready".as_ref())?.is_none()
+            && present(backup, "original".as_ref())?.is_none()
+        {
+            publish_record(job, "preparing", b"")?;
+        }
+        publish_record(job, "intent.json", &body)?;
+    }
+    Ok(())
+}
+
+/// The record of the folders an import's placement makes, written before the first is made.
+const MADE: &str = "folders.json";
+
+/// A placement's journal on its library root, locked exclusive without waiting: one request of an
+/// intent at a time. Another request of it meanwhile is told the placement is in progress
+/// (`WouldBlock`), and a status read answers Pending.
+fn lock_job(root: &File, request: &Placement) -> io::Result<File> {
+    #[cfg(test)]
+    LOCKS.with(|n| n.set(n.get() + 1));
+    let journal = directory(root, RECOVERY.as_ref())?;
+    let job = directory(&journal, request.id.to_string().as_ref())?;
+    flock(&job, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(job)
+}
+
+/// Make the missing folders above an empty slot, as many as the placement may make. The job's
+/// lock comes first and stays with the placement to its record: a status read or a resend while
+/// the folders are made waits for it. The intent is journaled and the folders' names recorded
+/// before the first is made, each with mode 0750 (and the setgid bit its parent passes on) and the
+/// worker's group. A folder another hand made meanwhile is left as it is. The worker never removes
+/// a folder. Answers the root and the locked job once it made a folder, nothing when none was
+/// missing.
+fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(File, File)>> {
+    let folder = request
+        .destination
+        .parent()
+        .ok_or_else(|| Error::other("a parent directory is required"))?;
+    let (root, mut dir, missing) = nearest(&roots.libraries, folder)?;
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    if missing.len() > usize::from(request.folders) {
+        return Err(Error::new(
+            io::ErrorKind::NotFound,
+            "Library folder unavailable",
+        ));
+    }
+    let job = lock_job(&root, request)?;
+    journal_intent(&job, &job, request)?;
+    if present(&job, MADE.as_ref())?.is_none() {
+        let names: Vec<String> = missing
+            .iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        publish_record(&job, MADE, &serde_json::to_vec(&names)?)?;
+    }
+    for name in missing {
+        let made = match mkdirat(&dir, name, Mode::from_raw_mode(0o750)) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let next = child(&dir, name)?;
+        if made {
+            // A parent kept with setgid passes the bit on, as a folder made by hand keeps it.
+            let inherited = next.metadata()?.mode() & 0o2000;
+            rustix::fs::fchown(&next, None, Some(rustix::process::getegid()))?;
+            rustix::fs::fchmod(&next, Mode::from_raw_mode(0o750 | inherited))?;
+            next.sync_all()?;
+            dir.sync_all()?;
+        }
+        dir = next;
+    }
+    Ok(Some((root, job)))
+}
+
+/// What a test does where a placement's folders are made and `make_folders` has returned, its job
+/// still locked: another request of the same intent meanwhile.
+#[cfg(test)]
+pub(super) type Look = Box<dyn FnOnce(&WriterRoots, &Placement)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_FOLDERS: std::cell::RefCell<Option<Look>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `look` once, on this thread, where the next placement has made its folders.
+#[cfg(test)]
+pub(super) fn look_after_folders(look: Look) {
+    AFTER_FOLDERS.with(|slot| *slot.borrow_mut() = Some(look));
+}
+
+#[cfg(test)]
+fn after_folders(roots: &WriterRoots, request: &Placement) {
+    if let Some(look) = AFTER_FOLDERS.with(|slot| slot.borrow_mut().take()) {
+        look(roots, request);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many job locks this thread took since the last call.
+#[cfg(test)]
+pub(super) fn locks_taken() -> usize {
+    LOCKS.with(|n| n.replace(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_LINK: std::cell::RefCell<Option<Look>> = const { std::cell::RefCell::new(None) };
+    static FAIL_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OTHER_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next import check on this thread reads its slot's nearest folder as on another device than
+/// its library root, once: a mount below the root, which no test can make.
+#[cfg(test)]
+pub(super) fn other_device_next() {
+    OTHER_DEVICE.with(|other| other.set(true));
+}
+
+/// Run `look` once, on this thread, where the next placement has checked its slot and links its
+/// file into it.
+#[cfg(test)]
+pub(super) fn look_before_link(look: Look) {
+    BEFORE_LINK.with(|slot| *slot.borrow_mut() = Some(look));
+}
+
+#[cfg(test)]
+fn before_link(roots: &WriterRoots, request: &Placement) {
+    if let Some(look) = BEFORE_LINK.with(|slot| slot.borrow_mut().take()) {
+        look(roots, request);
+    }
+}
+
+/// The next removal of a second name on this thread fails, once.
+#[cfg(test)]
+pub(super) fn fail_next_drop() {
+    FAIL_DROP.with(|fail| fail.set(true));
+}
+
+/// The placements whose status cannot be read, for a reason that may pass: an I/O error.
+#[cfg(test)]
+pub(super) static UNREADABLE: std::sync::Mutex<Vec<uuid::Uuid>> = std::sync::Mutex::new(Vec::new());
+
+/// The import check, before an import's act: the source a regular file under a staging root,
+/// the destination's nearest folder under a library root, on the root's own device, with no more
+/// missing folders than the placement may make, its slot empty, the worker able to write there,
+/// and room for `bytes`.
+/// Each refusal in the words the import shows. It opens, reads and writes nothing else.
+pub(super) fn check_import(
+    roots: &WriterRoots,
+    source: &Path,
+    destination: &Path,
+    bytes: u64,
+    folders: u8,
+) -> io::Result<()> {
+    let refused = |words: &str| Error::new(io::ErrorKind::InvalidInput, words.to_string());
+    let staged = match locate(&roots.staging, source) {
+        Ok(staged) => staged,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(refused("Download not readable"));
+        }
+        Err(_) => return Err(refused("Download folder not mapped")),
+    };
+    regular(&staged.parent, staged.name).map_err(|_| refused("Download not readable"))?;
+    let unavailable = || refused("Library folder unavailable");
+    let name = destination
+        .file_name()
+        .filter(|n| *n != RECOVERY)
+        .ok_or_else(unavailable)?;
+    let folder = destination.parent().ok_or_else(unavailable)?;
+    let (root, nearest, missing) = nearest(&roots.libraries, folder).map_err(|_| unavailable())?;
+    if missing.len() > usize::from(folders.min(super::FOLDERS)) {
+        return Err(unavailable());
+    }
+    // A folder on another device than its root (a mount below it): the copy in the root's journal
+    // could not be linked there.
+    let device = |dir: &File| dir.metadata().map(|m| m.dev()).map_err(|_| unavailable());
+    let apart = device(&root)? != device(&nearest)?;
+    #[cfg(test)]
+    let apart = apart || OTHER_DEVICE.with(|other| other.replace(false));
+    if apart {
+        return Err(unavailable());
+    }
+    if missing.is_empty() {
+        match rustix::fs::statat(&nearest, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => {}
+            Ok(_) => return Err(refused("Name in use")),
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    rustix::fs::accessat(
+        &nearest,
+        ".",
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .map_err(|_| refused("Library not writable"))?;
+    let space = rustix::fs::fstatvfs(&nearest).map_err(|_| unavailable())?;
+    if space.f_bavail.saturating_mul(space.f_frsize) < bytes {
+        return Err(refused("Not enough space"));
+    }
+    Ok(())
 }
 
 fn locate<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<Location<'a>> {
@@ -254,6 +548,9 @@ fn preserve_access(original: &File, ready: &File) -> io::Result<()> {
     ready.sync_all()
 }
 
+/// The first words of a refusal about the placement's source: the download, or a processed file.
+pub(super) const SOURCE_UNREADABLE: &str = "Source unreadable";
+
 fn ensure_staged(
     job: &File,
     roots: &WriterRoots,
@@ -267,11 +564,15 @@ fn ensure_staged(
         return Ok(file);
     }
     remove_partial(job, "output.tmp")?;
-    let source = locate(&roots.staging, path)?;
-    let mut input = regular(&source.parent, source.name)?;
+    // The source's side in the worker's words: a refusal here is about the placement's source
+    // (an import's download, a processed file), never the library.
+    let unreadable = |e: Error| Error::new(e.kind(), format!("{SOURCE_UNREADABLE}: {e}"));
+    let source = locate(&roots.staging, path).map_err(unreadable)?;
+    let input = regular(&source.parent, source.name).map_err(unreadable)?;
     let staged = (|| {
-        let mut candidate = create(job, "output.tmp")?;
-        io::copy(&mut input, &mut candidate)?;
+        // A clone where the filesystem can, a copy otherwise: the staged file is only read.
+        let candidate = create(job, "output.tmp")?;
+        clone_or_copy(&input, &candidate)?;
         candidate.sync_all()?;
         let checked = regular(job, "output.tmp".as_ref())?;
         if &Content::read(&checked)? != output {
@@ -526,6 +827,9 @@ fn stamps(
     }))?)
 }
 
+/// The installed file and the retained original of a placement. The job's output is the installed
+/// file's second name until the record; an install into an empty slot keeps none after it
+/// (`drop_output`), and its record's identity alone binds the installed file.
 fn receipt_files(
     roots: &WriterRoots,
     job: &File,
@@ -533,8 +837,21 @@ fn receipt_files(
     request: &Placement,
 ) -> io::Result<(File, Option<File>)> {
     let installed = regular(&dest.parent, dest.name)?;
-    if !same_file(&installed, &regular(job, "ready".as_ref())?)? {
-        return Err(Error::other("the installed file changed"));
+    match present(job, "ready".as_ref())? {
+        Some(ready) if !same_file(&installed, &ready)? => {
+            return Err(Error::new(
+                io::ErrorKind::InvalidData,
+                "the installed file changed",
+            ));
+        }
+        Some(_) => {}
+        None if request.expected.is_none() => {}
+        None => {
+            return Err(Error::new(
+                io::ErrorKind::NotFound,
+                "the placement's output is missing",
+            ));
+        }
     }
     let retained = if request.expected.is_some() && request.mode != Destination::CopyToFolder {
         Some(regular(
@@ -579,24 +896,82 @@ fn record_placement(
     {
         commit_snapshot(backup, expected)?;
     }
-    publish_record(job, "placed", &stamps(roots, job, dest, request)?)
+    publish_record(job, "placed", &stamps(roots, job, dest, request)?)?;
+    drop_recorded_output(job, request);
+    Ok(())
 }
 
-/// Read-only reconciliation after an RPC timeout or controller restart.
-pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Option<Receipt>> {
-    let dest = locate(&roots.libraries, &request.destination)?;
-    let job = match child(&dest.root, RECOVERY.as_ref())
-        .and_then(|r| child(&r, request.id.to_string().as_ref()))
-    {
-        Ok(job) => job,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(Error::new(
-                io::ErrorKind::NotConnected,
-                "No placement journal",
-            ));
+/// [`drop_output`] once the placement is recorded: the placement stands whatever the removal
+/// does. A second name a failed removal leaves is removed at the worker's next start
+/// ([`recover`]).
+fn drop_recorded_output(job: &File, request: &Placement) {
+    if let Err(error) = drop_output(job, request) {
+        tracing::warn!(placement = %request.id, %error, "a placed file's second name stays until the worker starts again");
+    }
+}
+
+/// An install into an empty slot whose link failed: its copy has no other name and nothing reads
+/// it (a Place sent again copies anew), so the journal keeps none of it. A copy with another name
+/// stays. The link's error is the answer whatever the removal does.
+fn drop_unlinked(job: &File, ready: &File, request: &Placement) {
+    let dropped = (|| -> io::Result<()> {
+        if ready.metadata()?.nlink() == 1 {
+            remove_partial(job, "ready")?;
+            job.sync_all()?;
         }
-        Err(e) => return Err(e),
-    };
+        Ok(())
+    })();
+    if let Err(error) = dropped {
+        tracing::warn!(placement = %request.id, %error, "a copy not linked stays in the journal");
+    }
+}
+
+/// An install into an empty slot keeps no second name of its file once its placement is recorded:
+/// there is no original to restore, the record's identity binds the installed file, and a file
+/// deleted from the library frees its space. A replacement keeps its output until its release.
+fn drop_output(job: &File, request: &Placement) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DROP.with(|fail| fail.replace(false)) {
+        return Err(Error::other("the second name could not be removed"));
+    }
+    if request.expected.is_none() && present(job, "ready".as_ref())?.is_some() {
+        remove_partial(job, "ready")?;
+        job.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The answer for a recorded placement whose installed file or retained original is no longer the
+/// one recorded.
+fn changed() -> Error {
+    Error::new(
+        io::ErrorKind::InvalidData,
+        "installed file or recovery copy has changed",
+    )
+}
+
+/// An error that says a recorded file is not as it was: gone, a link or no regular file, below a
+/// name that is no folder, or another file. Any other error may pass, and the next read answers.
+fn not_as_recorded(e: &Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    ) || matches!(Errno::from_io_error(e), Some(Errno::LOOP | Errno::NOTDIR))
+}
+
+/// Read-only reconciliation after an RPC timeout or controller restart. The definite answers are
+/// `NotConnected` (no intent: never taken) and `InvalidData` (another request's intent, its files
+/// released, a placement that stopped, a file no longer as recorded). Any other error is one that
+/// may pass.
+pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Option<Receipt>> {
+    #[cfg(test)]
+    if UNREADABLE.lock().expect("unreadable").contains(&request.id) {
+        return Err(Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+    }
+    // The journal first: a placement whose folders are still missing was never taken.
+    let job = job_of(roots, request)?;
     let Some(mut saved) = present(&job, "intent.json".as_ref())? else {
         return match flock(&job, FlockOperation::NonBlockingLockShared) {
             Err(Errno::AGAIN) => Ok(None),
@@ -610,7 +985,10 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
     let mut bytes = Vec::new();
     (&mut saved).take(32_769).read_to_end(&mut bytes)?;
     if bytes != serde_json::to_vec(request)? {
-        return Err(Error::other("placement receipt belongs to another request"));
+        return Err(Error::new(
+            io::ErrorKind::InvalidData,
+            "placement receipt belongs to another request",
+        ));
     }
     if present(&job, RELEASED.as_ref())?.is_some() {
         return Err(Error::new(
@@ -631,14 +1009,18 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
     };
     let mut recorded = Vec::new();
     marker.take(1024).read_to_end(&mut recorded)?;
-    if !receipt_holds(roots, &job, &dest, request, &recorded)? {
-        return Err(Error::other("installed file or recovery copy has changed"));
+    let holds = locate(&roots.libraries, &request.destination)
+        .and_then(|dest| receipt_holds(roots, &job, &dest, request, &recorded));
+    match holds {
+        Ok(true) => Ok(Some(Receipt {
+            id: request.id,
+            path: request.destination.clone(),
+            output: request.output.clone(),
+        })),
+        Ok(false) => Err(changed()),
+        Err(e) if not_as_recorded(&e) => Err(changed()),
+        Err(e) => Err(e),
     }
-    Ok(Some(Receipt {
-        id: request.id,
-        path: request.destination.clone(),
-        output: request.output.clone(),
-    }))
 }
 
 /// The marker of a placement whose retained files were released.
@@ -650,19 +1032,7 @@ const RELEASED: &str = "released";
 /// receipt record stay, with a marker. A release cut short is finished by the next one. Answers
 /// the bytes of the original this call removed.
 pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u64> {
-    let dest = locate(&roots.libraries, &request.destination)?;
-    let job = match child(&dest.root, RECOVERY.as_ref())
-        .and_then(|r| child(&r, request.id.to_string().as_ref()))
-    {
-        Ok(job) => job,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(Error::new(
-                io::ErrorKind::NotConnected,
-                "No placement journal",
-            ));
-        }
-        Err(e) => return Err(e),
-    };
+    let job = job_of(roots, request)?;
     match flock(&job, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {}
         Err(Errno::AGAIN) => {
@@ -693,7 +1063,9 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
         };
         let mut recorded = Vec::new();
         marker.take(1024).read_to_end(&mut recorded)?;
-        if !receipt_holds(roots, &job, &dest, request, &recorded).unwrap_or(false) {
+        let holds = locate(&roots.libraries, &request.destination)
+            .and_then(|dest| receipt_holds(roots, &job, &dest, request, &recorded));
+        if !holds.unwrap_or(false) {
             return Err(Error::new(
                 io::ErrorKind::InvalidData,
                 "The library file changed since the placement. Its retained files stay for review.",
@@ -745,6 +1117,30 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
     {
         return Err(Error::other("invalid staging and library destinations"));
     }
+    // A library file's name, never the journal's: checked before any folder is made.
+    if [&request.original, &request.destination]
+        .iter()
+        .any(|path| path.file_name().is_none_or(|name| name == RECOVERY))
+    {
+        return Err(Error::other("a library filename is required"));
+    }
+    // Folders are made only above an empty slot, the title's and a season folder at most.
+    if request.folders > super::FOLDERS
+        || (request.folders > 0
+            && (request.mode != Destination::Replace || request.expected.is_some()))
+    {
+        return Err(Error::other(
+            "only an install into an empty slot makes folders, two at most",
+        ));
+    }
+    let made = if request.folders > 0 {
+        make_folders(roots, request)?
+    } else {
+        None
+    };
+    // Between the folders and the placement: the job's lock taken for the first folder holds.
+    #[cfg(test)]
+    after_folders(roots, request);
     let original = locate(&roots.libraries, &request.original)?;
     let dest = locate(&roots.libraries, &request.destination)?;
     let same_dir = same_file(&original.parent, &dest.parent)?;
@@ -754,36 +1150,23 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
     {
         return Err(Error::other("library directory changed"));
     }
-    let journal = directory(&dest.root, RECOVERY.as_ref())?;
-    let job = directory(&journal, request.id.to_string().as_ref())?;
-    flock(&job, FlockOperation::NonBlockingLockExclusive)?;
+    // One lock per request of an intent: taken before its first folder where it made one.
+    let job = match made {
+        Some((root, job)) => {
+            if !same_file(&root, &dest.root)? {
+                return Err(Error::other("library directory changed"));
+            }
+            job
+        }
+        None => lock_job(&dest.root, request)?,
+    };
     let backup = if request.mode == Destination::MoveToFolder {
         backup_dir(roots, request, true)?
     } else {
         job.try_clone()?
     };
     lock_backup(&job, &backup)?;
-    let body = serde_json::to_vec(request)?;
-    if let Some(mut file) = present(&job, "intent.json".as_ref())? {
-        let mut saved = Vec::new();
-        (&mut file).take(32_769).read_to_end(&mut saved)?;
-        if saved != body {
-            return Err(Error::other(
-                "the placement ID already names another request",
-            ));
-        }
-        if present(&job, RELEASED.as_ref())?.is_some() {
-            return Err(Error::other("the placement's retained files were released"));
-        }
-    } else {
-        if present(&job, "preparing".as_ref())?.is_none()
-            && present(&job, "ready".as_ref())?.is_none()
-            && present(&backup, "original".as_ref())?.is_none()
-        {
-            publish_record(&job, "preparing", b"")?;
-        }
-        publish_record(&job, "intent.json", &body)?;
-    }
+    journal_intent(&job, &backup, request)?;
     let result = place_locked(roots, request, &job, &backup, &original, &dest, same_name);
     if result.is_err()
         && let Err(error) = reclaim_unpublished(roots, request, &job, &backup, &original, &dest)
@@ -808,6 +1191,13 @@ fn place_locked(
         output: request.output.clone(),
     };
     let finished = present(job, "placed".as_ref())?.is_some();
+    // An install into an empty slot answers from its record: it keeps no output to stage again.
+    if finished && request.expected.is_none() {
+        let recorded = self::receipt(roots, request)?
+            .ok_or_else(|| Error::other("missing placement receipt"))?;
+        drop_recorded_output(job, request);
+        return Ok(recorded);
+    }
     let ready = ensure_staged(job, roots, &request.staged, &request.output)?;
     if let Some(current) = present(&dest.parent, dest.name)? {
         if same_file(&current, &ready)? {
@@ -891,9 +1281,13 @@ fn place_locked(
         ));
     }
     begin_library_write(job)?;
+    #[cfg(test)]
+    before_link(roots, request);
     if let Err(e) = linkat(job, "ready", &dest.parent, dest.name, AtFlags::empty()) {
         if request.expected.is_some() && request.mode != Destination::CopyToFolder {
             restore(backup, original)?;
+        } else if request.expected.is_none() {
+            drop_unlinked(job, &ready, request);
         }
         return Err(e.into());
     }
@@ -918,19 +1312,31 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
             let result = (|| -> io::Result<()> {
                 let job = child(&journal, &name)?;
                 flock(&job, FlockOperation::NonBlockingLockExclusive)?;
-                if present(&job, "placed".as_ref())?.is_some() {
-                    return Ok(());
-                }
                 let Some(intent) = present(&job, "intent.json".as_ref())? else {
                     return Ok(());
                 };
+                let request: Placement = serde_json::from_reader(intent.take(32_769))?;
+                // Recorded: a stop between the record and the removal of an empty-slot install's
+                // second name left it.
+                if present(&job, "placed".as_ref())?.is_some() {
+                    return drop_output(&job, &request);
+                }
                 // An abandoned private temporary can also outlive its selected title folder.
                 if present(&job, "output.tmp".as_ref())?.is_some() {
                     remove_partial(&job, "output.tmp")?;
                     job.sync_all()?;
                 }
-                let request: Placement = serde_json::from_reader(intent.take(32_769))?;
-                let dest = locate(&roots.libraries, &request.destination)?;
+                let dest = match locate(&roots.libraries, &request.destination) {
+                    Ok(dest) => dest,
+                    // Its folders were never made: nothing of it is in the library.
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            && present(&job, "ready".as_ref())?.is_none() =>
+                    {
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
                 if request.id != id || !same_file(&root, &dest.root)? {
                     return Err(Error::other("placement journal does not match its root"));
                 }

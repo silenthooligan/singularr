@@ -47,9 +47,9 @@
     const x = v => (v && String(v) ? html`<span class="pt-x">${v}</span>` : '');
     const meta = MQ.metaline([t.certification ? html`<span class="mq-cert">${t.certification}</span>` : '', show ? (seasons.length ? MQ.plural(seasons.length, 'season') : '') : fmt.dur(t.runtime), x(show && t.runtime ? `${t.runtime} min episodes` : ''), x(genres), x(show && t.status ? fmt.cap(t.status) : '')]);
     return html`<header class="pt-hero${t.backdrop ? '' : ' pt-hero--plain'}">
-      ${t.backdrop ? html`<div class="pt-hero-art"><img src="${MQ.img(t.backdrop, 'w1280')}" alt="" data-keep="1"></div>` : ''}
+      ${t.backdrop ? html`<div class="pt-hero-art"><img src="${MQ.img(t.backdrop, 'w1280')}" alt="" data-keep="1"${MQ.th(t.backdropHash)}></div>` : ''}
       <div class="pt-hero-body pt-wrap">
-        <div class="pt-hero-poster">${MQ.art(t.poster, 'w500', t.title)}</div>
+        <div class="pt-hero-poster">${MQ.art(t.poster, 'w500', t.title, '', t.posterHash)}</div>
         <div class="pt-hero-head">
           <div class="pt-hero-flags">${P.badge(p.st, t.kind)}</div>
           <h1>${t.title}${t.year ? html`<small>${t.year}</small>` : ''}</h1>

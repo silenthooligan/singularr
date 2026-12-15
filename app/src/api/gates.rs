@@ -13,7 +13,8 @@
 //!   title's manager, the download's) and checks the integration and the action with
 //!   `Caller::may` where it checks the integration's access.
 //! - A route that reads with a POST is in [`PLAIN`]. The keys' routes are the owner's alone
-//!   ([`OWNER_ONLY`]): a key never makes, widens or revokes a key.
+//!   ([`OWNER_ONLY`]): a key never makes, widens or revokes a key. So are the owner's account and
+//!   sessions. The sign-in's own steps ([`SIGN_IN`]) come before any caller: no key reaches them.
 //! - A key on any other route that is not a GET is refused: a route left out of the table is out of
 //!   every key's reach, and the test of the table names it.
 
@@ -181,6 +182,30 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Change("imports"),
     ),
+    // Native import, part 3: Scan again asks Plex to scan the folder (its act `scan`); Check again
+    // only reads Plex.
+    gate_of("post", "/imports/{id}/scan", ACQUIRE, Does::Act(&["scan"])),
+    gate_of(
+        "post",
+        "/imports/{id}/check",
+        ACQUIRE,
+        Does::Change("imports"),
+    ),
+    // Native monitoring: a title's choices and states are acquire's reads; a change and Remove
+    // from library are Singularr's own and send nothing.
+    gate_of("get", "/titles/{id}/monitoring", ACQUIRE, Does::Read),
+    gate_of(
+        "put",
+        "/titles/{id}/monitoring",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
+    gate_of(
+        "delete",
+        "/titles/{id}/monitoring",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
     // The acts of the outbox: of the act's own area, integration and action.
     gate_of("get", "/acts/{id}", ACTS, Does::Read),
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
@@ -309,6 +334,19 @@ pub const GATES: &[Gate] = &[
         "/processing/rules/{id}/run",
         PROCESSING,
         Does::Act(&["send"]),
+    ),
+    // Protected from processing: Singularr's own mark on a title.
+    gate_of(
+        "put",
+        "/processing/protections/{title}",
+        PROCESSING,
+        Does::Change("protections"),
+    ),
+    gate_of(
+        "delete",
+        "/processing/protections/{title}",
+        PROCESSING,
+        Does::Change("protections"),
     ),
     // Library: the folder scans, the home movies, a job or an integration's read now.
     gate_of("get", "/storage/preflight", LIBRARY, Does::Read),
@@ -492,6 +530,10 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/intents/{id}/episode/approve"),
     ("post", "/requests/intents/{id}/episode/import"),
     ("post", "/requests/intents/{id}/episode/verify"),
+    ("post", "/requests/intents/{id}/approve"),
+    ("post", "/requests/intents/{id}/decline"),
+    ("post", "/requests/intents/{id}/search"),
+    ("post", "/requests/intents/{id}/retry"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
@@ -501,16 +543,48 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/keys"),
     ("get", "/keys/grants"),
     ("delete", "/keys/{id}"),
+    ("post", "/signout"),
+    ("get", "/account"),
+    ("put", "/account/password"),
+    ("get", "/account/sessions"),
+    ("delete", "/account/sessions/{id}"),
+    ("post", "/account/second-factor"),
+    ("delete", "/account/second-factor"),
+    ("post", "/account/second-factor/confirm"),
+    ("post", "/account/recovery-codes"),
+];
+
+/// The steps that start the owner's session (`singularr_platform::signin`): before any caller,
+/// so outside the read check and this one. Each takes a secret, is throttled and carries the
+/// CSRF cookie's value.
+pub const SIGN_IN: &[(&str, &str)] = &[
+    ("post", "/signin"),
+    ("post", "/signin/setup"),
+    ("post", "/signin/reset"),
 ];
 
 /// Singularr's own changes, area by area, that a grant can be narrowed to (`singularr: [...]`).
 pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Acquire, "imports", "Retry, cancel and update imports"),
+    (
+        Area::Acquire,
+        "monitoring",
+        "Choose what Native libraries want, which adds titles to the catalog; removing a library's choices removes the titles only they held",
+    ),
     (Area::Processing, "flows", "Change processing flows"),
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),
     (Area::Processing, "queue", "Change the queue"),
-    (Area::Library, "configuration", "Configure libraries"),
+    (
+        Area::Processing,
+        "protections",
+        "Protect titles from processing and clear their protection",
+    ),
+    (
+        Area::Library,
+        "configuration",
+        "Configure libraries; archiving one removes the titles only its choices held",
+    ),
     (Area::Library, "scans", "Scan folders"),
     (Area::Library, "home-movies", "Annotate home movies"),
     (Area::Library, "jobs", "Run jobs"),
@@ -546,12 +620,25 @@ const AREAS: &[(Area, &str, &str)] = &[
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
 /// The area of an integration's action: a manager's search, grab, import or removal is
-/// acquire's, and so is a download client's grab.
+/// acquire's, and so are a download client's grab, the placement worker's `place` and a Plex
+/// server's `scan`.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
     let client_grab = action == crate::acquire::grabs::GRAB
         && state.config.downloads.iter().any(|c| c.id == integration);
+    // The placement worker's `place`: an import's, Acquire's.
+    let placement =
+        integration == crate::engines::access::PLACEMENT && action == crate::engines::access::PLACE;
+    // A Plex server's `scan`: an import's Scan again, Acquire's.
+    let plex_scan = action == crate::engines::plex::SCAN
+        && state
+            .engines
+            .plexes
+            .iter()
+            .any(|p| crate::engines::MediaServer::id(p.as_ref()) == integration);
     if (state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action))
         || client_grab
+        || placement
+        || plex_scan
     {
         Area::Acquire
     } else {
@@ -599,6 +686,23 @@ pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
                         actions,
                     });
                 }
+            }
+            // The placement worker, when its socket is configured: its `place` is Acquire's.
+            if let Some(worker) = crate::engines::access::placement(&state.config)
+                && area_of_action(state, &worker.id, crate::engines::access::PLACE) == *area
+            {
+                integrations.push(GrantableIntegration {
+                    id: worker.id.clone(),
+                    name: worker.name.clone(),
+                    actions: worker
+                        .actions
+                        .iter()
+                        .map(|a| GrantableAction {
+                            id: a.id.to_string(),
+                            label: a.label.to_string(),
+                        })
+                        .collect(),
+                });
             }
             GrantableArea {
                 area: *area,
@@ -648,6 +752,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
     if OWNER_ONLY.contains(&(method, path)) {
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
+        } else if path.starts_with("/requests/intents/{id}/") {
+            "Request fulfillment"
         } else if path.starts_with("/requests/viewers") {
             "Viewer portal access"
         } else if path == "/requests/removals" {
@@ -656,6 +762,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Plex connection credentials"
         } else if path == "/setup" {
             "Installation setup"
+        } else if path == "/signout" || path.starts_with("/account") {
+            "The owner's account"
         } else {
             "API keys"
         });
@@ -694,8 +802,21 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/health" {
         return "**Grant:** none; no sign-in.".to_string();
     }
+    if path == "/signin" || SIGN_IN.contains(&(method, path)) {
+        return "**Grant:** none; no sign-in. The step before a session: no key calls it."
+            .to_string();
+    }
+    if (path == "/signout" || path.starts_with("/account")) && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. A key never reads or changes the owner's account."
+            .to_string();
+    }
     if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Import also requires the manager's import access."
+            .into();
+    }
+    if path.starts_with("/requests/intents/{id}/") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. The owner decides each request and its recovery."
             .into();
     }
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {

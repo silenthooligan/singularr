@@ -11,12 +11,20 @@
 //! A start, and a switch of the source to the folder, record each pinned flow whose file changed
 //! as the flow's next version, so a run can name a version whatever the source.
 //!
+//! The queue roots and the library template are settings too (`super::setup`): what the
+//! controller file names pins them, and what it leaves out comes from the settings. [`setup`]
+//! reads the folder, when there is one, with the settings merged in, so an installation without
+//! a flows folder has its queue roots and library template all the same. A controller file that
+//! is there and does not read, or a folder that does not, pins both with none in force: the
+//! settings come into force only where the file is absent.
+//!
 //! Nothing here writes to Tdarr. What the compiler writes is shown (it is what Apply will
 //! write), next to what Tdarr holds under the flow's ids and the worker libraries the flow
 //! replaces. The parity compares the settings those libraries' flows give a file with the flow's
 //! own for the file's height and kind; the reader of those worker flows is part of a build with
 //! the `bridge-parity` feature alone.
 
+use super::setup::Saved;
 use super::store::{self, FlowRow};
 use crate::core::journal::{Journal, event};
 use crate::engines::WorkerSetup;
@@ -28,6 +36,7 @@ use singularr_core::flow::compile::{self, Compiled, Controller, Form, Root, Targ
 use singularr_core::flow::words::{self, Setting};
 use singularr_core::flow::{Flow, Height, Installation, Replaced};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -92,6 +101,38 @@ impl FolderProblem {
     }
 }
 
+/// What the controller file pins of the processing setup the settings otherwise give: the queue
+/// roots, when it names any, and the library template, by its file's name, when it names one.
+/// A controller file that is there but does not read, or a folder that does not, pins all of it
+/// with nothing in force (`unread`): the settings come into force only where the file is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pins {
+    pub roots: bool,
+    pub template: Option<String>,
+    /// What could not be read, as a problem of the folder names it: `.` for the folder, else
+    /// [`CONTROLLER_FILE`]. `None` when the file read or is absent.
+    pub unread: Option<String>,
+}
+
+impl Pins {
+    /// Why nothing of the setup is in force while the folder or its controller file does not read.
+    pub fn why_unread(&self) -> Option<String> {
+        self.unread.as_deref().map(|file| match file {
+            "." => "The flows folder could not be read".to_string(),
+            file => format!("{file} in the flows folder could not be read"),
+        })
+    }
+}
+
+/// What a read of the flows folder found of its controller file.
+enum ControllerRead {
+    /// No controller file in the folder.
+    Absent,
+    Read(Controller),
+    /// The folder, or the controller file, is there and could not be read: named as its problem.
+    Unread(&'static str),
+}
+
 /// What the flows folder holds.
 #[derive(Debug, Clone, Default)]
 pub struct Folder {
@@ -99,9 +140,13 @@ pub struct Folder {
     /// The flows in force, by file name, in the order of their names: each read, named by its
     /// key, and passing the checks at save.
     pub flows: Vec<(String, Flow)>,
+    /// The controller file, or with the settings merged in ([`setup`]) the setup in force.
     pub controller: Option<Controller>,
-    /// The library template the controller file names.
+    /// The library template the controller file names, or with the settings merged in the
+    /// library document they make.
     pub template: Option<Value>,
+    /// What the controller file pins.
+    pub pins: Pins,
     /// The files that are not in force, each with why.
     pub problems: Vec<FolderProblem>,
 }
@@ -134,6 +179,14 @@ fn read_file(dir: &Path, name: &str) -> Result<String, FolderProblem> {
 /// the folder, never a reason to read none of it. It reads files; call it off the async threads
 /// ([`folder`] does).
 pub fn read_folder(path: &str) -> Folder {
+    read_folder_in(path, None)
+}
+
+/// [`read_folder`], with what the settings give merged into what the controller file leaves out
+/// before the flows are held to it: the queue roots when it names none, the library template
+/// when it names none. Without a controller file the settings give both. A folder or a
+/// controller file that does not read gives neither: no queue root is in force.
+fn read_folder_in(path: &str, saved: Option<&Saved>) -> Folder {
     let mut out = Folder {
         path: path.to_string(),
         ..Folder::default()
@@ -146,6 +199,7 @@ pub fn read_folder(path: &str) -> Folder {
                 "Couldn't read",
                 Some(e.kind().to_string()),
             ));
+            out.controller = merge(&mut out, ControllerRead::Unread("."), saved);
             return out;
         }
     };
@@ -157,6 +211,7 @@ pub fn read_folder(path: &str) -> Folder {
                 "Couldn't read",
                 Some(e.kind().to_string()),
             ));
+            out.controller = merge(&mut out, ControllerRead::Unread("."), saved);
             return out;
         }
     };
@@ -173,7 +228,7 @@ pub fn read_folder(path: &str) -> Folder {
     }
     names.sort();
     // The controller's file first: every flow is held to what it says.
-    let mut controller = None;
+    let mut controller = ControllerRead::Absent;
     if names.iter().any(|n| n == CONTROLLER_FILE) {
         let read = read_file(&dir, CONTROLLER_FILE).and_then(|t| {
             Controller::from_toml(&t).map_err(|e| {
@@ -196,11 +251,15 @@ pub fn read_folder(path: &str) -> Folder {
                         Err(p) => out.problems.push(p),
                     }
                 }
-                controller = Some(c);
+                controller = ControllerRead::Read(c);
             }
-            Err(p) => out.problems.push(p),
+            Err(p) => {
+                out.problems.push(p);
+                controller = ControllerRead::Unread(CONTROLLER_FILE);
+            }
         }
     }
+    let controller = merge(&mut out, controller, saved);
     let at = installation(controller.as_ref());
     for name in names {
         if name.starts_with('_') || !name.ends_with(".toml") {
@@ -235,7 +294,7 @@ pub fn read_folder(path: &str) -> Folder {
             ));
             continue;
         }
-        if let Err(e) = flow.check(&at) {
+        if let Err(e) = flow.check_save(&at) {
             out.problems
                 .push(FolderProblem::new(&name, "Refused", Some(e.to_string())));
             continue;
@@ -246,17 +305,78 @@ pub fn read_folder(path: &str) -> Folder {
     out
 }
 
+/// What the controller file pins, and with the settings `saved` the controller in force: the
+/// file's, with the settings' queue roots and library template where it names none. A folder or
+/// a controller file that does not read pins everything and has no controller, as a read of the
+/// folder alone has: no queue root and no template are in force, the settings' included.
+fn merge(
+    out: &mut Folder,
+    controller: ControllerRead,
+    saved: Option<&Saved>,
+) -> Option<Controller> {
+    let controller = match controller {
+        ControllerRead::Unread(file) => {
+            out.pins = Pins {
+                roots: true,
+                template: None,
+                unread: Some(file.to_string()),
+            };
+            out.template = None;
+            return None;
+        }
+        ControllerRead::Absent => None,
+        ControllerRead::Read(c) => Some(c),
+    };
+    out.pins = Pins {
+        roots: controller.as_ref().is_some_and(|c| !c.roots.is_empty()),
+        template: controller.as_ref().and_then(|c| c.library_template.clone()),
+        unread: None,
+    };
+    let Some(saved) = saved else {
+        return controller;
+    };
+    let mut merged = controller.unwrap_or_default();
+    if !out.pins.roots {
+        merged.roots = saved.roots.clone();
+    }
+    if out.pins.template.is_none() {
+        out.template = Some(saved.template.clone());
+    }
+    Some(merged)
+}
+
 /// What a read of the flows folder saw of its files: each one's name, size and time of change.
 type Fingerprint = Vec<(String, u64, Option<SystemTime>)>;
 
 struct Cached {
-    path: String,
     fingerprint: Fingerprint,
+    /// What the settings gave the read; `None` for a read of the folder alone.
+    saved: Option<Saved>,
     folder: Arc<Folder>,
 }
 
-/// The flows folder as it was last read, with what its files were then.
-static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+impl Cached {
+    /// The read serves these settings: the same as it had, or nothing it took from them changed
+    /// (a read that took nothing of them, its folder or controller file unread, serves any).
+    fn serves(&self, saved: Option<&Saved>) -> bool {
+        let pins = &self.folder.pins;
+        match (self.saved.as_ref(), saved) {
+            (None, None) => true,
+            (Some(had), Some(now)) => {
+                pins.unread.is_some()
+                    || ((pins.roots || had.roots == now.roots)
+                        && (pins.template.is_some() || had.template == now.template))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Each flows folder as it was last read, by its path, with what its files were then. A process
+/// has one; the tests have one each.
+static CACHE: Mutex<BTreeMap<String, Cached>> = Mutex::new(BTreeMap::new());
+/// The most folders the cache keeps.
+const MOST_CACHED: usize = 64;
 
 fn fingerprint(path: &str) -> Fingerprint {
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -277,30 +397,41 @@ fn fingerprint(path: &str) -> Fingerprint {
     out
 }
 
-fn folder_now(path: &str, fresh: bool) -> Arc<Folder> {
+/// The folder as last read when its files and the settings it took are the same, else read
+/// again. The cache is not held while the files are read: the settings read what it pins
+/// ([`cached`]) on the async threads.
+fn folder_now(path: &str, fresh: bool, saved: Option<&Saved>) -> Arc<Folder> {
     let print = fingerprint(path);
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if !fresh
-        && let Some(c) = cache.as_ref()
-        && c.path == path
-        && c.fingerprint == print
-    {
-        return c.folder.clone();
+    if !fresh {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = cache.get(path)
+            && c.fingerprint == print
+            && c.serves(saved)
+        {
+            return c.folder.clone();
+        }
     }
-    let folder = Arc::new(read_folder(path));
-    *cache = Some(Cached {
-        path: path.to_string(),
-        fingerprint: print,
-        folder: folder.clone(),
-    });
+    let folder = Arc::new(read_folder_in(path, saved));
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MOST_CACHED && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(
+        path.to_string(),
+        Cached {
+            fingerprint: print,
+            saved: saved.cloned(),
+            folder: folder.clone(),
+        },
+    );
     folder
 }
 
-/// The flows folder, read again only when one of its files changed since the last read, or
-/// when `fresh` asks (Import). The files are read on a blocking thread.
-pub async fn folder(path: &str, fresh: bool) -> Arc<Folder> {
+/// Read the folder on a blocking thread; a thread that fails reads as a folder that could not
+/// be read.
+async fn read_off_thread(path: &str, fresh: bool, saved: Option<Saved>) -> Arc<Folder> {
     let path = path.to_string();
-    match tokio::task::spawn_blocking(move || folder_now(&path, fresh)).await {
+    match tokio::task::spawn_blocking(move || folder_now(&path, fresh, saved.as_ref())).await {
         Ok(folder) => folder,
         Err(e) => {
             tracing::warn!(error = %e, "the flows folder could not be read");
@@ -310,6 +441,43 @@ pub async fn folder(path: &str, fresh: bool) -> Arc<Folder> {
             })
         }
     }
+}
+
+/// The flows folder, read again only when one of its files changed since the last read, or
+/// when `fresh` asks (Import). The files are read on a blocking thread.
+pub async fn folder(path: &str, fresh: bool) -> Arc<Folder> {
+    read_off_thread(path, fresh, None).await
+}
+
+/// The processing setup in force: the flows folder `path` names, when it names one, with the
+/// settings' queue roots and library template where its controller file names none; without a
+/// folder, the settings' alone. Its controller is set, so the compiler says what is missing (a
+/// queue root) rather than that a file is, but for a folder or a controller file that does not
+/// read: that pins the setup with nothing in force ([`Pins::unread`]). Read again as [`folder`]
+/// is, and when a setting it took changed.
+pub async fn setup(path: Option<&str>, settings: &Settings, fresh: bool) -> Arc<Folder> {
+    let saved = Saved::of(settings);
+    match path {
+        Some(path) => read_off_thread(path, fresh, Some(saved)).await,
+        None => Arc::new(Folder {
+            controller: Some(Controller {
+                roots: saved.roots,
+                ..Controller::default()
+            }),
+            template: Some(saved.template),
+            ..Folder::default()
+        }),
+    }
+}
+
+/// The flows folder at `path` as last read, without reading it: what the settings show pinned.
+/// `None` before its first read.
+pub fn cached(path: &str) -> Option<Arc<Folder>> {
+    CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .map(|c| c.folder.clone())
 }
 
 /// The flow in its JSON form, as a version's body holds it.
@@ -467,10 +635,18 @@ pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
 }
 
 /// What the compiler writes for the flow, with the folder's controller and template; why not
-/// when it cannot.
+/// when it cannot. A draft (a step that needs the step runner, where no node runs it) is never
+/// written: "Needs the step runner". Nothing is written while the flows folder or its controller
+/// file does not read: Apply then neither writes nor removes a library.
 pub fn written(flow: &Flow, folder: Option<&Folder>) -> Result<Compiled, String> {
     let folder = folder.ok_or("No flows folder")?;
+    if let Some(why) = folder.pins.why_unread() {
+        return Err(why);
+    }
     let controller = folder.controller.as_ref().ok_or("No controller file")?;
+    if let Some(draft) = flow.draft(&installation(Some(controller))) {
+        return Err(draft.to_string());
+    }
     let stock = flow.output.to == singularr_core::flow::To::CheckOnly;
     let launcher = match controller.launcher.as_deref() {
         Some(path) => path,

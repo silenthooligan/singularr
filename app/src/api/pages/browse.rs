@@ -168,7 +168,7 @@ pub(super) struct BrowseQuery {
     dir: Option<String>,
     /// One-based page number. A page beyond the final page returns the final page.
     page: Option<i64>,
-    /// Rows per page (1–250, default 24).
+    /// Rows per page (1 to 250, default 24).
     size: Option<i64>,
     /// JSON object of facet keys and selected string values. Rating ranges use min=N and max=N.
     filters: Option<String>,
@@ -390,7 +390,17 @@ impl Search {
     fn scope(&self, b: &mut Builder) {
         if let Some(id) = &self.library {
             if self.owner_defined {
+                // What the library's section holds, and what an active Native library has a
+                // choice for (`native_monitoring`), held or not.
                 b.push(" AND b.title_id IN (SELECT title_id FROM defined_plex_titles WHERE id=")
+                    .push_bind(id.clone())
+                    .push(
+                        " UNION SELECT t.id FROM native_monitoring m
+                          JOIN titles t ON t.kind = m.kind AND t.tmdb_id = m.tmdb_id
+                          JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                           AND d.definition->'choices'->>'mode' = 'native'
+                          WHERE m.library_id=",
+                    )
                     .push_bind(id.clone())
                     .push(")");
                 return;

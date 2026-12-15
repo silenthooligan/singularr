@@ -39,6 +39,8 @@
                 are drawn as cards (a sort menu replaces the column heads). mode: 'grid' | 'table' is the first choice
      sticky     'tabs' when the page has sticky tabs above the table
      pageTotal  () -> filtered total for an externally sorted, already paged slice
+     virtual    true: a long list (rows held in the page, not remote) is one list that draws only what is on screen and a
+                margin around it, spacers standing for the rest (no paging); the keyboard and the drawer work on every row
      remote     { page(state, signal), ids(state, signal), loaded(result) } for server-side
                 rows, totals, view and facet counts, available rating sources and selection by ID
      onSize     () -> page size changed, including while already on page one
@@ -55,6 +57,9 @@
     state: v => (v ? MQ.stateDot(v) : ''), progress: v => (v == null ? '' : MQ.progress(v)),
   };
   let active = null; // the table the keyboard works on
+  /* Virtual scrolling: lists longer than this draw a window; the margin drawn beyond the screen each way, in px; the
+     columns whose change of value is a change of state (a patched row settles). */
+  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event'];
   const clearBtn = html`<button type="button" class="mq-btn mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>`;
 
   /* ---- facets, shared with the lists a page draws itself (the episodes of a show) */
@@ -135,11 +140,17 @@
     let mode = cfg.grid ? modeIn(MQ.hash.get(key('mode'))) || modeIn(store('mode')) || cfg.mode || 'grid' : 'table';
     const selected = new Set();
     const remote = cfg.remote;
+    const virtual = !!cfg.virtual && !remote && !cfg.pageTotal && !cfg.pinnedRow;
     let queryKey, criteriaKey, lastSearch, readTimer, pageRequest, selectionRequest;
     let result, metadata, readError, indexing = false;
     const available = field => !field.ratingSource || !remote || !metadata || metadata.sources.includes(field.ratingSource);
     let cursor = -1;
     let shown = [];
+    /* Virtual scrolling's state: the window drawn ({grid, item, span, a, b}), the posters' measured lines, the items
+       made by this draw (an item of an earlier draw is never kept), each row's measured height by its id (for one
+       width and row height) and the rows' tops counted from them. */
+    let win = null; let measured = null; let made = new WeakSet();
+    const heights = new Map(); let heightsFor = ''; let offsets = null;
     /* The Filter panel: open or closed, and the facets showing all their values (this page's, not the address's). */
     let panelOpen = false;
     const more = new Set();
@@ -176,7 +187,7 @@
       return {
         q: h[key('q')] || '', view: (views.find(v => v.id === h[key('view')]) || views[0] || {}).id || '',
         sort: cols.some(c => c.key === sk) ? { key: sk, dir: sd === 'desc' ? 'desc' : 'asc' } : (views.find(v => v.id === h[key('view')]) || views[0] || {}).sort || cfg.sort || null,
-        f, page: Math.max(1, parseInt(h[key('page')] || '1', 10) || 1), size: store('size') || cfg.pageSize || (cfg.pageSize === 0 ? 0 : 50),
+        f, page: Math.max(1, parseInt(h[key('page')] || '1', 10) || 1), size: virtual ? 0 : store('size') || cfg.pageSize || (cfg.pageSize === 0 ? 0 : 50),
       };
     };
     const set = patch => MQ.hash.set(Object.fromEntries(Object.entries(patch).map(([k, v]) => [key(k), v])));
@@ -336,17 +347,25 @@
             return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}${metric}</td>`;
           });
       const tb = $('tbody', table);
+      const rowHtml = (r, i) => {
+        const rid = rowId(r);
+        const href = cfg.rowHref?.(r);
+        return String(html`<tr data-i="${i}" data-id="${rid}"${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
+      };
+      win = null; made = new WeakSet(); offsets = null;
       if (gridMode) {
         tb.replaceChildren();
       } else if (!shown.length) {
         tb.innerHTML = String(html`<tr><td class="m-main m-wide" colspan="${visible.length + (cfg.selectable ? 1 : 0)}" style="white-space:normal">${empty()}</td></tr>`);
+      } else if (virtual && shown.length > VIRTUAL_MIN) {
+        win = { grid: false, item: rowHtml, span: visible.length + (cfg.selectable ? 1 : 0) };
       } else {
-        tb.innerHTML = shown.map((r, i) => {
-          const rid = rowId(r);
-          const href = cfg.rowHref?.(r);
-          return String(html`<tr data-i="${i}" data-id="${rid}"${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
-        }).join('');
+        tb.innerHTML = shown.map(rowHtml).join('');
       }
+
+      /* A screen reader is told the whole list's rows (its head is the first), and each drawn row its place. */
+      if (win) table.setAttribute('aria-rowcount', String(shown.length + 1)); else table.removeAttribute('aria-rowcount');
+      table.toggleAttribute('data-virtual', !!win);
 
       if (cfg.pinnedRow && !gridMode) {
         const pinned = cfg.pinnedRow();
@@ -365,10 +384,15 @@
       if (cfg.grid) {
         const g = mode === 'grid'; const gridEl = $('[data-grid]', el);
         table.hidden = g; gridEl.hidden = !g; $('.mq-tablewrap', el).classList.toggle('mq-tablewrap--bare', g);
-        if (g) gridEl.innerHTML = shown.length ? shown.map(r => String(remote && cfg.selectable
+        const card = r => String(remote && cfg.selectable
           ? html`<div class="mq-pick-card" data-id="${rowId(r)}">${cfg.grid(r)}<input type="checkbox" class="mq-check" data-card-select aria-label="Select ${r.title}"${raw(selected.has(rowId(r)) ? ' checked' : '')}></div>`
-          : cfg.grid(r))).join('') : String(html`<div style="grid-column:1/-1">${empty()}</div>`);
+          : cfg.grid(r));
+        gridEl.style.paddingBlock = '';
+        if (g && virtual && shown.length > VIRTUAL_MIN) win = { grid: true, item: card };
+        else if (g && shown.length) { gridEl.innerHTML = shown.map(card).join(''); number(gridEl, 0); }
+        else if (g) gridEl.innerHTML = String(html`<div style="grid-column:1/-1">${empty()}</div>`);
         else gridEl.replaceChildren();
+        gridEl.toggleAttribute('data-virtual', !!win?.grid);
         $$('[data-mode]', el).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
         $$('button[data-columns], button[data-density]', el).forEach(b => (b.hidden = g));
       }
@@ -390,12 +414,171 @@
         ${(cfg.bulk || []).map((b, i) => ((remote ? b.onIds : b.onClick)
         ? html`<button class="mq-btn mq-btn--sm${b.tone === 'bad' ? ' mq-btn--danger' : ''}${b.primary ? ' mq-btn--primary' : ''}" data-bulk="${i}">${b.icon ? icon(b.icon, 'mq-icon--sm') : ''}${b.label}</button>`
         : MQ.act(b.label, { sm: true, icon: b.icon, danger: b.tone === 'bad', needs: b.needs, kind: b.kind, action: b.action })))}<button class="mq-btn mq-btn--ghost mq-btn--sm" data-none>Clear</button>`);
+      /* A list drawn whole measures nothing: the next long list measures its own lines. */
+      if (win) paint(true); else measured = null;
       cursor = Math.min(cursor, shown.length - 1);
       if (focusAttr && !focus.isConnected) {
         const item = focusRow ? `[data-id="${CSS.escape(focusRow)}"] ` : '';
         $(`${item}[${focusAttr}="${CSS.escape(focus.getAttribute(focusAttr))}"]`, el)?.focus({ preventScroll: true });
       }
       cfg.onShow?.(shown);
+    }
+
+    /* ---- virtual scrolling. A long list draws what is on screen and a margin around it; a spacer above and below
+       stands for the rest (the grid's own padding, or a row of the table), so the page is as tall as the whole list
+       and its scroll bar true. An item that stays in the window is kept as it is (its focus, the keyboard's mark, a
+       card's tone); only the items that come into it are made, and a card made again takes at once the tone its
+       poster gave before. Posters come in lines of one height, measured from the lines drawn. Rows are measured as
+       they are drawn and keep their own heights (a phone wraps a long summary), a row not drawn yet counting as the
+       mean of those measured; when the heights above the screen change, the row on screen stays where it is. The
+       window is drawn again only when the screen nears its edge. */
+    function number(box, from) { let k = from; for (const c of box.children) c.dataset.vi = k++; }
+    const markItem = item => { item.style.outline = '1px solid var(--accent)'; item.style.outlineOffset = '-1px'; };
+    /** The items from..to as nodes not yet drawn, each marked as this draw's, cards with the tones already known. */
+    function make(from, to) {
+      const t = document.createElement('template');
+      t.innerHTML = shown.slice(from, to).map((r, k) => (win.grid ? win.item(r) : win.item(r, from + k))).join('');
+      let k = from;
+      for (const c of t.content.children) { if (win.grid) c.dataset.vi = k; k += 1; made.add(c); }
+      MQ.toneKnown?.(t.content);
+      return t.content;
+    }
+    /** Draws the items from..to in box: those already there stay, the others go, the missing ones are made. */
+    function fill(box, from, to) {
+      let lo = -1; let hi = -1;
+      for (const c of [...box.children]) {
+        const i = made.has(c) ? Number(win.grid ? c.dataset.vi : c.dataset.i) : -1;
+        if (i >= from && i < to) { if (lo < 0) lo = i; hi = i; } else c.remove();
+      }
+      if (lo < 0) box.replaceChildren(make(from, to));
+      else { if (from < lo) box.prepend(make(from, lo)); if (hi + 1 < to) box.append(make(hi + 1, to)); }
+      const at = cursor >= from && cursor < to ? itemAt(cursor) : null;
+      if (at && !at.style.outline) markItem(at);
+    }
+    /** The space the items not drawn stand for, above and below. */
+    function pads(box, above, below) {
+      if (win.grid) { box.style.paddingBlockStart = above ? `${above}px` : ''; box.style.paddingBlockEnd = below ? `${below}px` : ''; return; }
+      const pad = h => { const tr = document.createElement('tr'); tr.className = 'mq-vpad'; tr.setAttribute('aria-hidden', 'true'); tr.insertCell().colSpan = win.span; tr.style.blockSize = `${h}px`; return tr; };
+      if (above) box.prepend(pad(above));
+      if (below) box.append(pad(below));
+    }
+    /** The first drawn item whose lower edge is on screen, and where it is: [index, top]. */
+    function seen(box) {
+      for (const c of box.children) {
+        const i = win.grid ? c.dataset.vi : c.dataset.i; if (i == null) continue;
+        const r = c.getBoundingClientRect(); if (r.bottom > 0 && r.height) return [Number(i), r.top];
+      }
+      return null;
+    }
+    /** Keeps an item seen before a change where it was. */
+    function hold(box, was) {
+      if (!was) return;
+      const c = [...box.children].find(x => (win.grid ? x.dataset.vi : x.dataset.i) === String(was[0]));
+      const d = c ? c.getBoundingClientRect().top - was[1] : 0;
+      if (Math.abs(d) >= 1) scrollBy(0, d);
+    }
+    function lineOf(box) {
+      const kids = [...box.children].filter(c => c.dataset.vi != null);
+      if (!kids.length) return null;
+      const per = Math.max(1, getComputedStyle(box).gridTemplateColumns.split(' ').filter(Boolean).length);
+      const lines = Math.ceil(kids.length / per);
+      const first = kids[0].getBoundingClientRect(); const last = kids[(lines - 1) * per].getBoundingClientRect();
+      const unit = lines > 1 ? (last.top - first.top) / (lines - 1) : first.height + (parseFloat(getComputedStyle(box).rowGap) || 0);
+      return unit > 0 ? { per, unit, lines } : null;
+    }
+    function paintGrid(box, force, around) {
+      const n = shown.length; const key = `${density}:${box.clientWidth}`;
+      if (measured?.key !== key) {
+        let m = lineOf(box);
+        if (!m) { fill(box, 0, Math.min(n, 48)); m = lineOf(box); if (!m) return; }
+        measured = { key, per: m.per, unit: m.unit };
+      }
+      const { per, unit } = measured;
+      const lines = Math.ceil(n / per);
+      const near = Math.ceil(MARGIN / unit);
+      let a; let b;
+      if (around != null) { const l = Math.floor(around / per); a = l - near * 2; b = l + near * 2; }
+      else { const top = box.getBoundingClientRect().top; a = Math.floor(-top / unit) - near; b = Math.ceil((innerHeight - top) / unit) + near; }
+      a = Math.max(0, Math.min(a, lines)); b = Math.max(a, Math.min(lines, b));
+      if (!force && a >= win.a && b <= win.b) return;
+      if (around == null) { a = Math.max(0, a - near); b = Math.min(lines, b + near); }
+      fill(box, a * per, Math.min(n, b * per));
+      pads(box, a * unit, (lines - b) * unit);
+      win.a = a; win.b = b;
+      /* A card's height can change after the first measure (a font that arrives): the lines drawn say the true one. */
+      const now = lineOf(box);
+      if (now && now.per === per && now.lines > 1 && Math.abs(now.unit - unit) > 0.25) {
+        const was = seen(box);
+        measured.unit = now.unit;
+        pads(box, a * now.unit, (lines - b) * now.unit);
+        hold(box, was);
+      }
+    }
+    /** Each drawn row's height, kept by its id; whether any changed. */
+    function measureRows(box) {
+      let changed = false;
+      for (const tr of box.rows) {
+        if (tr.dataset.i == null) continue;
+        const h = tr.getBoundingClientRect().height; const id = rowId(shown[tr.dataset.i]);
+        if (h > 0 && Math.abs((heights.get(id) ?? -1) - h) > 0.5) { heights.set(id, h); changed = true; }
+      }
+      if (changed) offsets = null;
+      return changed;
+    }
+    /** The top of each row in the list and, last, the list's height: measured heights, the mean for the rest. */
+    function rowTops() {
+      if (offsets?.length === shown.length + 1) return offsets;
+      let sum = 0; for (const h of heights.values()) sum += h;
+      const mean = heights.size ? sum / heights.size : 44;
+      offsets = new Float64Array(shown.length + 1);
+      for (let i = 0; i < shown.length; i++) offsets[i + 1] = offsets[i] + (heights.get(rowId(shown[i])) ?? mean);
+      return offsets;
+    }
+    /** The first row whose lower edge is below y (in the list), or the number of rows. */
+    const rowAt = (tops, y) => { let lo = 0; let hi = tops.length - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (tops[mid + 1] > y) hi = mid; else lo = mid + 1; } return lo; };
+    function paintRows(box, force, around) {
+      const n = shown.length; const key = `${density}:${table.clientWidth}`;
+      if (heightsFor !== key) { heights.clear(); heightsFor = key; offsets = null; }
+      if (!heights.size) { fill(box, 0, Math.min(n, 40)); measureRows(box); }
+      const was = seen(box);
+      /* Rows measured for the first time can leave the screen short of rows: then the window is counted again. */
+      for (let pass = 0; pass < 4; pass += 1) {
+        let tops = rowTops(); let a; let b;
+        if (around != null) { a = around - 40; b = around + 40; }
+        else { const top = box.getBoundingClientRect().top; a = rowAt(tops, -top - MARGIN); b = rowAt(tops, innerHeight - top + MARGIN) + 1; }
+        a = Math.max(0, Math.min(a, n)); b = Math.max(a, Math.min(n, b));
+        if (!force && a >= win.a && b <= win.b) return;
+        if (around == null) { a = rowAt(tops, tops[a] - MARGIN); b = Math.min(n, rowAt(tops, tops[b] + MARGIN) + 1); }
+        fill(box, a, b);
+        const changed = measureRows(box);
+        tops = rowTops();
+        pads(box, tops[a], tops[n] - tops[b]);
+        win.a = a; win.b = b;
+        hold(box, was);
+        if (!changed || around != null) return;
+        force = false;
+      }
+    }
+    /** Draws the window over the screen; force draws it again even when it still covers the screen; around (an index)
+        draws the items around that one. */
+    function paint(force, around) {
+      if (!win || !el.isConnected) return;
+      if (win.grid) paintGrid($('[data-grid]', el), force, around);
+      else paintRows(table.tBodies[0], force, around);
+    }
+    if (virtual) {
+      let queued = false;
+      const onScroll = () => {
+        if (!el.isConnected && onPage) { removeEventListener('scroll', onScroll); removeEventListener('resize', onScroll); return; }
+        if (!win || queued) return;
+        queued = true;
+        requestAnimationFrame(() => { queued = false; paint(false); });
+      };
+      addEventListener('scroll', onScroll, { passive: true });
+      addEventListener('resize', onScroll);
+      /* The focus on an item near the window's edge (Tab, the keyboard) draws the items beyond it at once, before the
+         next key can ask for one of them. */
+      el.addEventListener('focusin', e => { if (!win) return; const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]')); if (i >= 0) paint(false, i); });
     }
 
     /* ---- events */
@@ -499,15 +682,18 @@
     }
     const inGrid = () => cfg.grid && mode === 'grid';
     const rowElements = () => inGrid() ? (remote && cfg.selectable ? $$('[data-grid] .mq-card', el) : Array.from($('[data-grid]', el).children)) : $$('tbody tr[data-i]', table);
+    /* An item's place in the whole list: a row's data-i, a card's data-vi (on the grid's child). */
+    const indexOf = item => { const at = item && el.contains(item) ? (inGrid() ? item.closest('[data-vi]')?.dataset.vi : item.dataset.i) : null; return at == null ? -1 : Number(at); };
+    const itemAt = i => rowElements().find(x => indexOf(x) === i);
     const move = delta => {
       if (!shown.length) return;
-      const items = rowElements();
-      const focused = items.indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
+      const focused = indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
       cursor = Math.max(0, Math.min(shown.length - 1, (focused >= 0 ? focused : cursor) + delta));
-      items.forEach((item, index) => {
-        item.style.outline = index === cursor ? '1px solid var(--accent)' : '';
-        if (index !== cursor) return;
-        item.style.outlineOffset = '-1px';
+      if (win && !itemAt(cursor)) paint(true, cursor);
+      rowElements().forEach(item => {
+        const on = indexOf(item) === cursor;
+        if (!on) { item.style.outline = ''; return; }
+        markItem(item);
         if (inGrid() || remote) item.focus({preventScroll:true});
         item.scrollIntoView({block:'nearest'});
       });
@@ -520,17 +706,25 @@
       /** Redraws the live cells of one row in place; the rest of the table is not touched. */
       patch(r) {
         const tr = [...table.tBodies[0].rows].find(x => x.dataset.id === String(rowId(r))); if (!tr) return;
-        for (const c of cols) { if (!c.live) continue; const td = [...tr.cells].find(x => x.dataset.k === c.key); if (td) td.innerHTML = String(c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r))); }
+        let moved = false;
+        for (const c of cols) {
+          if (!c.live) continue; const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
+          const was = td.textContent;
+          td.innerHTML = String(c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r)));
+          if (STATEFUL.includes(c.key) && td.textContent !== was) moved = true;
+        }
+        /* A row whose state changed settles: its ground lights and fades (none under reduced motion). */
+        if (moved) { tr.dataset.settle = ''; tr.addEventListener('animationend', () => tr.removeAttribute('data-settle'), { once: true }); }
       },
       key(e) {
         if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }
         else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
         else if (e.key === 'Enter' && cursor >= 0 && !e.target.closest('a, button')) {
-          const item = rowElements()[cursor];
+          const item = itemAt(cursor);
           if (item) { e.preventDefault(); if (inGrid()) item.click(); else open(item); }
         }
         else if (e.key === 'x' && cfg.selectable) {
-          const index = rowElements().indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
+          const index = indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
           if (index >= 0) cursor = index;
           if (cursor < 0) return;
           cancelSelectionRequest();
@@ -576,7 +770,7 @@
   MQ.table.filters = { pack, unpack, passes, panel: panelOf, chips: chipsOf, button: filterBtn, keepFocus };
   document.addEventListener('keydown', e => {
     if (!active || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.querySelector('.mq-drawer, .mq-dialog, .mq-menu')) return;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.querySelector('.mq-drawer, .mq-dialog, .mq-menu, .mq-palette-scrim')) return;
     if (!document.body.contains(active.el)) { active = null; return; }
     active.key(e);
   });

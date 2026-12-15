@@ -102,11 +102,15 @@ pub struct VariantView {
 pub struct StepView {
     /// Its number, from 1.
     pub number: usize,
-    /// `check`, `video`, `choose_by_probe`, `quality_search`, `audio`, `subtitles`, `verify`.
+    /// `check`, `video`, `choose_by_probe`, `quality_search`, `audio`, `subtitles`,
+    /// `container`, `verify`.
     pub kind: String,
     pub label: String,
     /// It runs the toolkit: Tdarr's own plugins cannot make it.
     pub smart: bool,
+    /// Where it runs, by its settings: `singularr` (at the plan or the hand-back), `tdarr`
+    /// (Tdarr's own plugins) or `runner` (the step runner).
+    pub runs: String,
     /// Its settings for every file, in words.
     pub settings: Vec<SettingView>,
     /// The settings it takes for some files, where they differ.
@@ -188,6 +192,7 @@ fn step_words(step: &Step, height: Option<Height>, kind: Option<Kind>) -> Vec<Se
         Step::QualitySearch(q) => words::quality_search_settings(&q, &mut out),
         Step::Audio(a) => words::audio_settings(&a, &mut out),
         Step::Subtitles(s) => words::subtitles_settings(&s, &mut out),
+        Step::Container(c) => words::container_settings(&c, &mut out),
         Step::Verify(v) => words::verify_settings(&v, &mut out),
     }
     out
@@ -199,6 +204,7 @@ fn prefix_of(step: &Step) -> &'static str {
         Step::Video(_) => "video.",
         Step::Audio(_) => "audio.",
         Step::Subtitles(_) => "subtitles.",
+        Step::Container(_) => "container.",
         Step::Verify(_) => "verify.",
         Step::QualitySearch(_) => "quality_search.",
         Step::Check(_) | Step::ChooseByProbe(_) => "",
@@ -239,6 +245,7 @@ fn step_view(number: usize, step: &Step) -> StepView {
         kind: step.kind().id().to_string(),
         label: step.kind().label().to_string(),
         smart: step.is_smart(),
+        runs: step.runs().id().to_string(),
         settings: views(base, prefix),
         variants,
     }
@@ -307,6 +314,9 @@ pub struct FlowSummary {
     /// The flow's state in Tdarr as its setup was last read: `missing` (never applied, or gone
     /// from Tdarr), `available` (as applied), `degraded` (changed in Tdarr), `unknown` (not read).
     pub tdarr: InTdarr,
+    /// It is a draft: a step of it needs the step runner, which no node runs. It saves, and
+    /// Apply refuses it ("Needs the step runner").
+    pub draft: bool,
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(serialize_with = "singularr_platform::auth::serialize_optional_actor")]
     pub updated_by: Option<String>,
@@ -344,6 +354,9 @@ pub struct RootView {
 pub struct ControllerView {
     /// The toolkit's launcher on the node. `None`: no node runs the toolkit.
     pub launcher: Option<String>,
+    /// A node runs the step runner, which a step that `runs` there needs: the toolkit, through
+    /// its launcher.
+    pub runner: bool,
     pub roots: Vec<RootView>,
     /// The library template the compiler starts from is read.
     pub template: bool,
@@ -623,12 +636,11 @@ pub struct RemoveAnswer {
 
 // Reading ------------------------------------------------------------------------------------
 
-/// The flows folder, as last read when none of its files changed since; `fresh` reads it again.
+/// The processing setup in force: the flows folder, as last read when none of its files changed
+/// since, with the settings' queue roots and library template where its controller file names
+/// none, or the settings' alone without a folder (`flows::setup`); `fresh` reads it again.
 async fn folder_of(state: &AppState, fresh: bool) -> Option<Arc<Folder>> {
-    match state.config.flows_path.as_deref() {
-        Some(path) => Some(flows::folder(path, fresh).await),
-        None => None,
-    }
+    Some(flows::setup(state.config.flows_path.as_deref(), &state.settings, fresh).await)
 }
 
 fn source_view(state: &AppState, caller: &Caller, folder: Option<&Folder>) -> SourceView {
@@ -660,6 +672,7 @@ fn controller_view(folder: Option<&Folder>) -> ControllerView {
     let c = folder.and_then(|f| f.controller.as_ref());
     ControllerView {
         launcher: c.and_then(|c| c.launcher.clone()),
+        runner: flows::installation(c).toolkit,
         roots: c
             .map(|c| {
                 c.roots
@@ -771,6 +784,12 @@ fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, runs: FlowRuns)
         roots: roots_of(&f.flow, folder),
         runs,
         tdarr,
+        draft: f
+            .flow
+            .draft(&flows::installation(
+                folder.and_then(|f| f.controller.as_ref()),
+            ))
+            .is_some(),
         updated_at: stored.filter(|_| current).map(|s| s.at),
         updated_by: stored.filter(|_| current).map(|s| s.author.clone()),
     }
@@ -898,7 +917,7 @@ fn refusal(flow: &Flow, folder: Option<&Folder>) -> Option<Response> {
         ));
     }
     let controller = folder.and_then(|f| f.controller.as_ref());
-    flow.check(&flows::installation(controller))
+    flow.check_save(&flows::installation(controller))
         .err()
         .map(refused)
 }
@@ -980,7 +999,8 @@ async fn flows_schema() -> Json<Schema> {
 
 /// Save a flow: its next version, or version 1 for a new key. While the saved flows are the
 /// source. The flow is held to the checks at save with what the installation
-/// offers (the toolkit, its queue roots).
+/// offers (the toolkit, its queue roots). A flow with a step that needs the step runner, where
+/// no node runs it, saves as a draft (`draft`), which Apply refuses.
 #[utoipa::path(put, path = "/api/v1/processing/flows/{key}", tag = "processing", request_body = Object,
     params(("key" = String, Path, description = "The flow's key")),
     responses((status = 200, body = FlowDetail),
@@ -1039,10 +1059,20 @@ async fn flows_versions(
                 at: v.at,
                 author: v.author,
                 steps_hash: v.steps_hash,
-                flow: v.body,
+                flow: version_body(v.body),
             })
             .collect(),
     }))
+}
+
+/// A version's body as the model writes it: read with the words of earlier releases (a probe's
+/// `clean`, `grainy`, `grainy_when`), written with today's, so two versions of the same settings
+/// compare as the same. A body the model does not read is answered as stored.
+fn version_body(body: Value) -> Value {
+    match Flow::from_json(body.clone()) {
+        Ok(flow) => flows::body_of(&flow),
+        Err(_) => body,
+    }
 }
 
 /// A flow in force in its file form.
@@ -1111,7 +1141,10 @@ async fn flows_import(
             });
         }
         None => {
-            let Some(folder) = folder.as_deref() else {
+            let Some(folder) = folder
+                .as_deref()
+                .filter(|_| state.config.flows_path.is_some())
+            else {
                 return Ok(problem(
                     StatusCode::CONFLICT,
                     "singularr.flows_folder",

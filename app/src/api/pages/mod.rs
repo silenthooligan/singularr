@@ -161,11 +161,18 @@ async fn library_shows(
 ) -> Result<Response, AppError> {
     if let Some(id) = query.library {
         // A scoped read never reuses the global show-table cache or falls back to a display name.
+        // What the library's section holds, and the shows an active Native library has a
+        // choice for (`native_monitoring`), held or not.
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT title_id FROM defined_plex_titles WHERE id=$1
             UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
               ON s.library=t.library_id AND s.source=t.server
-            WHERE s.library=$1 AND s.kind='show'",
+            WHERE s.library=$1 AND s.kind='show'
+            UNION SELECT t.id FROM native_monitoring m
+              JOIN titles t ON t.kind=m.kind AND t.tmdb_id=m.tmdb_id
+              JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
+               AND d.definition->'choices'->>'mode'='native'
+            WHERE m.library_id=$1 AND m.kind='show'",
         )
         .bind(id)
         .fetch_all(&state.pool)

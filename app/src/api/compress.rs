@@ -13,7 +13,7 @@ pub const MIN_BYTES: u64 = 1024;
 ///
 /// An answer that is written as it happens (the event stream) has no length and is never
 /// compressed, whatever its type: an encoder would hold its frames back. Images and WOFF fonts
-/// are compressed already; an SVG is text, and a TrueType font shrinks like text.
+/// are compressed already; an SVG is text, and a TrueType font and WebAssembly shrink like text.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Compressible;
 
@@ -46,7 +46,11 @@ fn is_text(content_type: &str) -> bool {
         .to_ascii_lowercase();
     match kind.as_str() {
         "text/event-stream" => false,
-        "application/json" | "application/javascript" | "image/svg+xml" | "font/ttf" => true,
+        "application/json"
+        | "application/javascript"
+        | "application/wasm"
+        | "image/svg+xml"
+        | "font/ttf" => true,
         other => {
             other.starts_with("text/")
                 || (other.starts_with("application/") && other.ends_with("+json"))
@@ -90,6 +94,7 @@ mod tests {
             "Text/Plain",
             "image/svg+xml",
             "font/ttf",
+            "application/wasm",
         ] {
             assert!(
                 Compressible.should_compress(&answer(kind, long())),

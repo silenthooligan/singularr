@@ -38,6 +38,12 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
     let recorded = Recorded::new();
     recorded_catalog(&t.pool, &journal, &recorded).await;
     face_data(&t.pool).await;
+    the_face_role_holds(t, &journal, &recorded).await;
+}
+
+/// The portal role's checks on `t`, which holds the recorded catalog and `face_data`: a database
+/// the migrations made, or one a backup was restored into (`backup`).
+pub(super) async fn the_face_role_holds(t: TestDb, journal: &Journal, recorded: &Arc<Recorded>) {
     let (role, face) = face_role(&t).await;
     use singularr::requests::store as rs;
 
@@ -235,7 +241,7 @@ async fn the_face_role_reads_its_views_and_nothing_else() {
 
     // The full process records what it would send, and never calls Seerr.
     let rules = request_rules();
-    let handled = singularr::requests::intents::process_new(&t.pool, &journal, &rules)
+    let handled = singularr::requests::intents::process_new(&t.pool, journal, &rules)
         .await
         .unwrap();
     assert_eq!(handled, 1);

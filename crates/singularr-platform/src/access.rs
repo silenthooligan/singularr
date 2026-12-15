@@ -15,7 +15,6 @@
 use super::integrations as store;
 use super::journal::{Journal, event};
 use super::outbound::{Access, AccessSwitch, Allowlist, Grant};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -24,16 +23,9 @@ use std::sync::{PoisonError, RwLock};
 /// One thing Singularr can do to a service beyond reading it: the SDK's, at its old path.
 pub use singularr_sdk::manifest::Action;
 
-/// One thing Singularr can do to an integration beyond reading it: `{id, label, access}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ActionView {
-    /// `send`.
-    pub id: String,
-    /// `Send a file to a flow`.
-    pub label: String,
-    /// What Singularr may do with this action: `read` (it is not done) or `act`.
-    pub access: String,
-}
+/// One thing Singularr can do to an integration beyond reading it: `{id, label, access}`. The
+/// API crate's, which the browser reads too, at its old path.
+pub use singularr_api::ActionView;
 
 /// A refused act, as a problem's sentence: `Remove a download is read-only on Radarr.`
 pub fn read_only_words(label: &str, name: &str) -> String {

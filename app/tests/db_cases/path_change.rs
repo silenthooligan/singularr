@@ -26,7 +26,7 @@ const SHOWS_NO_TVDB: &str = r#"{"MediaContainer": {"size": 1, "totalSize": 1, "o
      "Guid": [{"id": "imdb://tt11280740"}, {"id": "tmdb://95396"}]}]}}"#;
 
 /// The Plex server's answers: two movies, one of them in its Open Matte edition, and `shows`.
-fn record_plex(recorded: &Recorded, shows: &str) {
+pub(super) fn record_plex(recorded: &Recorded, shows: &str) {
     let at = |path: &str| format!("{PLEX}{path}");
     recorded.answer(Method::Get, &at("/"), 200, &fixture("plex_root.json"));
     recorded.answer(
@@ -69,7 +69,7 @@ fn record_plex(recorded: &Recorded, shows: &str) {
     }
 }
 
-fn plex(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
+pub(super) fn plex(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
     Arc::new(
         singularr::engines::plex::Plex::new(
             &singularr::core::config::MediaServerConfig {
@@ -97,7 +97,7 @@ fn settings_of(
 }
 
 /// One Plex pass under these settings.
-async fn plex_pass(
+pub(super) async fn plex_pass(
     pool: &PgPool,
     settings: &Arc<singularr::settings::Settings>,
     server: &Arc<dyn MediaServer>,

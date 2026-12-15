@@ -544,10 +544,7 @@ async fn in_force(
     settings: &Settings,
     flows_path: Option<&str>,
 ) -> Result<(Vec<flows::InForce>, Vec<String>), sqlx::Error> {
-    let folder = match flows_path {
-        Some(path) => Some(flows::folder(path, false).await),
-        None => None,
-    };
+    let folder = Some(flows::setup(flows_path, settings, false).await);
     let roots = folder
         .as_deref()
         .and_then(|f| f.controller.as_ref())
