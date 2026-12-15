@@ -118,6 +118,10 @@ mod native_monitoring_holds;
 #[cfg(target_os = "linux")]
 #[path = "db_cases/native_place.rs"]
 mod native_place;
+#[path = "db_cases/native_requests.rs"]
+mod native_requests;
+#[path = "db_cases/native_requests_down.rs"]
+mod native_requests_down;
 #[path = "db_cases/outbound_calls.rs"]
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]

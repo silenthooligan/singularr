@@ -32,7 +32,8 @@
 //!   or sources meet at the grab's open key. A season's wanted episodes ([`wanted`]) are searched
 //!   one after another, each under its episode's key, so the same caller's press of one of them
 //!   joins; an episode whose search fails is reported with why, and the season goes on. A
-//!   caller's presses have [`PER_CALLER`] runs going on at most (a season's counts once): one more
+//!   caller's presses have [`PER_CALLER`] runs going on at most (a season's counts once, and so
+//!   does a Native request's whole search, its parts searched one after another): one more
 //!   press answers 429 until one ends. Run ids count on from the process's start time.
 //! - **The journal** keeps one `search_decided` per decided search, by who started it: the offers
 //!   judged, the choice or the hold, the act. A scope held before its search, and a search that
@@ -575,6 +576,8 @@ struct Ask {
     /// The library's quality profile, by its name, as the press found it.
     profile: String,
     starter: String,
+    /// The Native request the search serves (its portal intent): its grabs carry it.
+    request: Option<i64>,
 }
 
 impl Ask {
@@ -685,15 +688,21 @@ fn begin_one(
         })
 }
 
-/// The run of a season's wanted episodes, joined while it runs, else begun; None when its caller
-/// has [`PER_CALLER`] runs going on.
-fn begin_season(s: &AppState, caller: &Caller, ask: &Ask, season: i32) -> Option<Begun> {
+/// The run of a season's wanted episodes, joined while it runs, else begun. `pressed`: begun by a
+/// press, not by a request's run; None when its caller has [`PER_CALLER`] runs going on.
+fn begin_season(
+    s: &AppState,
+    caller: &Caller,
+    ask: &Ask,
+    season: i32,
+    pressed: bool,
+) -> Option<Begun> {
     let key = ask.key(&format!("season-{season}"));
     let view = ask.view(Some(season));
     let starter = ask.starter.clone();
     let (st, caller, ask, at) = (s.clone(), caller.clone(), ask.clone(), key.clone());
     s.native_searches
-        .join_or_start(&key, &starter, true, view, move |run| {
+        .join_or_start(&key, &starter, pressed, view, move |run| {
             async move {
                 let _ends = Ends {
                     s: st.clone(),
@@ -1064,6 +1073,7 @@ async fn send(
         release: offer.release.clone(),
         again: false,
         confirmed: false,
+        intent: ask.request,
     };
     let client = route.and_then(|r| r.client_name.as_deref());
     let (reason, act) = match native_grab::take(s, caller, &HeaderMap::new(), offered, wait).await?
@@ -1109,6 +1119,7 @@ async fn record(
         "act": out.grab.as_ref().map(|g| g.act),
         "client": out.grab.as_ref().map(|g| &g.client),
         "not_sent": out.not_sent.as_ref().map(|n| &n.reason),
+        "request": ask.request,
     });
     let actor = caller.actor();
     let e = match title_id {
@@ -1185,6 +1196,184 @@ fn sendable(s: &AppState, caller: &Caller) -> Option<Problem> {
         "Not allowed",
         read_only_words(s.engines.access.of(one).label(GRAB), &name),
     ))
+}
+
+/// What a Native request's search came to (#66), in the request's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RequestSearch {
+    /// A grab was sent, or its scope is held by a grab or its download: the grab says the rest.
+    Sent,
+    /// The decision took nothing, with its reason's label.
+    NotTaken(String),
+    /// Nothing could be searched or sent, with why.
+    Failed(String),
+}
+
+/// The automatic search a Native request asked for (#66): its movie, its one episode, or the
+/// wanted episodes of each of its seasons, in the request's library, from the collected releases,
+/// as `caller`, through the same decision, checks and grab as a press; every search and grab
+/// carries the request. One run for the whole request ([`begin_request`]), its parts one after
+/// another; waits for it to end. `None`: the caller has [`PER_CALLER`] runs going on, and the
+/// request asks again later.
+pub(super) async fn for_request(
+    s: &AppState,
+    caller: &Caller,
+    library: DefinedLibrary,
+    tmdb: i64,
+    request: i64,
+    seasons: &[i32],
+    episode: Option<i32>,
+) -> Option<RequestSearch> {
+    let failed = |why: &str| Some(RequestSearch::Failed(why.to_string()));
+    if !s.config.sync.enabled {
+        return failed("Integration sync is off");
+    }
+    if library.archived || library.definition.choices.mode != Mode::Native {
+        return failed("The library is no longer Native");
+    }
+    let kind = if library.definition.kind == "show" {
+        TitleKind::Show
+    } else {
+        TitleKind::Movie
+    };
+    let policy = s.policy.current();
+    let Some(lane) = library
+        .definition
+        .choices
+        .profile
+        .as_deref()
+        .and_then(|id| policy.policy.lane(id))
+    else {
+        return failed("Quality profile unavailable");
+    };
+    if let Some(problem) = sendable(s, caller) {
+        return Some(RequestSearch::Failed(
+            problem.detail.unwrap_or(problem.title),
+        ));
+    }
+    let ask = Ask {
+        kind,
+        tmdb,
+        edition: None,
+        cut: None,
+        source: "collected".to_string(),
+        profile: lane.label.clone(),
+        library,
+        starter: starter(caller),
+        request: Some(request),
+    };
+    let begun = begin_request(s, caller, &ask, request, seasons, episode)?;
+    begun.ending.await;
+    let ended = begun.run.view();
+    if let Some(why) = ended.error {
+        return Some(RequestSearch::Failed(why));
+    }
+    Some(request_outcome(&ended.searches))
+}
+
+/// The run of a Native request's whole search, joined while it runs, else begun: its movie, its
+/// one episode in each of its seasons, or each of its seasons' wanted episodes, one part after
+/// another, each a run of its own that this run begins (not a press). The request counts once
+/// against its caller's runs, whatever its seasons; None when its caller has [`PER_CALLER`] runs
+/// going on.
+fn begin_request(
+    s: &AppState,
+    caller: &Caller,
+    ask: &Ask,
+    request: i64,
+    seasons: &[i32],
+    episode: Option<i32>,
+) -> Option<Begun> {
+    let key = ask.key(&format!("request-{request}"));
+    let view = ask.view(None);
+    let starter = ask.starter.clone();
+    let seasons = seasons.to_vec();
+    let (st, caller, ask, at) = (s.clone(), caller.clone(), ask.clone(), key.clone());
+    s.native_searches
+        .join_or_start(&key, &starter, true, view, move |run| {
+            async move {
+                let _ends = Ends {
+                    s: st.clone(),
+                    key: at,
+                    run: run.clone(),
+                };
+                request_run(&st, &caller, &ask, &seasons, episode, &run).await;
+                run.end(false);
+            }
+            .boxed()
+        })
+}
+
+/// A request's parts searched one after another, each part's results going into the request's
+/// run once it ends. A part that stopped (its season's episodes could not be read) is reported
+/// with why once every part was searched.
+async fn request_run(
+    s: &AppState,
+    caller: &Caller,
+    ask: &Ask,
+    seasons: &[i32],
+    episode: Option<i32>,
+    run: &Run,
+) {
+    let parts: Vec<(Option<i32>, Option<i32>)> = match (ask.kind, episode) {
+        (TitleKind::Movie, _) => vec![(None, None)],
+        (TitleKind::Show, Some(number)) => {
+            seasons.iter().map(|s| (Some(*s), Some(number))).collect()
+        }
+        (TitleKind::Show, None) => seasons.iter().map(|s| (Some(*s), None)).collect(),
+    };
+    let mut stopped = None;
+    for part in parts {
+        let begun = match part {
+            (Some(season), None) => begin_season(s, caller, ask, season, false),
+            (season, number) => {
+                let episode = season.zip(number);
+                begin_one(s, caller, ask, episode, SEND_WAIT, false)
+            }
+        };
+        // A request's parts are never refused: only presses count against their caller.
+        let Some(begun) = begun else {
+            stopped.get_or_insert_with(|| SEARCH_BUSY.to_string());
+            continue;
+        };
+        begun.ending.await;
+        let ended = begun.run.view();
+        if let Some(why) = ended.error {
+            stopped.get_or_insert(why);
+        }
+        run.update(|v| v.searches.extend(ended.searches));
+    }
+    if let Some(why) = stopped {
+        run.update(|v| v.error = Some(why));
+    }
+}
+
+/// A request's searches in the request's words: an error or a release not sent fails it; a
+/// decision that took nothing leaves its reason; a grab or a hold by a grab is on its way.
+fn request_outcome(searches: &[AutoSearch]) -> RequestSearch {
+    if let Some(why) = searches.iter().find_map(|r| r.error.clone()) {
+        return RequestSearch::Failed(why);
+    }
+    if let Some(not) = searches.iter().find_map(|r| r.not_sent.as_ref()) {
+        return RequestSearch::Failed(not.reason.clone());
+    }
+    if searches
+        .iter()
+        .any(|r| r.grab.is_some() || r.held.as_ref().is_some_and(|h| h.act.is_some()))
+    {
+        return RequestSearch::Sent;
+    }
+    match searches.iter().find_map(|r| {
+        r.decision
+            .as_ref()
+            .filter(|d| d.action != "take")
+            .map(|d| d.reason.label.clone())
+            .or_else(|| r.held.as_ref().map(|h| h.reason.clone()))
+    }) {
+        Some(why) => RequestSearch::NotTaken(why),
+        None if searches.is_empty() => RequestSearch::NotTaken("Nothing wanted".to_string()),
+        None => RequestSearch::Sent,
+    }
 }
 
 /// Search a Native movie, one episode, or a season's wanted episodes, and send what the decision
@@ -1303,9 +1492,10 @@ pub(super) async fn native_search(
         profile: lane.label.clone(),
         library,
         starter: starter(&caller),
+        request: None,
     };
     let begun = match season {
-        Some(season) => begin_season(&s, &caller, &ask, season),
+        Some(season) => begin_season(&s, &caller, &ask, season, true),
         None => begin_one(&s, &caller, &ask, episode, SEND_WAIT, true),
     };
     let Some(Begun { run, joined, .. }) = begun else {

@@ -744,6 +744,10 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
             if body.get("is_4k").and_then(Value::as_bool) == Some(true) {
                 out.push(Fact::new("Quality", "4K"));
             }
+            // A Native request's decline or failure says why.
+            if let Some(reason) = text(body, "reason") {
+                out.push(Fact::new("Reason", reason));
+            }
         }
         "download_added" | "download_completed" | "download_stuck" | "download_orphaned" => {
             if let Some(reason) = text(body, "reason") {

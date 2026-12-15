@@ -507,6 +507,10 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/intents/{id}/episode/approve"),
     ("post", "/requests/intents/{id}/episode/import"),
     ("post", "/requests/intents/{id}/episode/verify"),
+    ("post", "/requests/intents/{id}/approve"),
+    ("post", "/requests/intents/{id}/decline"),
+    ("post", "/requests/intents/{id}/search"),
+    ("post", "/requests/intents/{id}/retry"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
@@ -693,6 +697,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
     if OWNER_ONLY.contains(&(method, path)) {
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
+        } else if path.starts_with("/requests/intents/{id}/") {
+            "Request fulfillment"
         } else if path.starts_with("/requests/viewers") {
             "Viewer portal access"
         } else if path == "/requests/removals" {
@@ -741,6 +747,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Import also requires the manager's import access."
+            .into();
+    }
+    if path.starts_with("/requests/intents/{id}/") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. The owner decides each request and its recovery."
             .into();
     }
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {

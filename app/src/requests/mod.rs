@@ -15,6 +15,9 @@ pub mod discover;
 pub mod fulfillment;
 #[cfg(feature = "ssr")]
 pub mod intents;
+/// Requests fulfilled by Singularr on a Native library (#66).
+#[cfg(feature = "ssr")]
+pub mod native;
 #[cfg(feature = "ssr")]
 pub mod ratings;
 /// The portal's database role, kept by the full process at each start.

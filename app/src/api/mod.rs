@@ -37,6 +37,8 @@ pub mod naming;
 #[cfg(feature = "ssr")]
 pub mod native_auto;
 mod native_grab;
+#[cfg(feature = "ssr")]
+pub mod native_requests;
 mod native_search;
 #[cfg(feature = "ssr")]
 pub mod notifications;

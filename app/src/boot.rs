@@ -382,6 +382,8 @@ async fn effective_connection(
 struct Generation {
     router: Router,
     browse: tokio::task::JoinHandle<()>,
+    /// The requests' fulfillment, with the jobs (#66).
+    fulfillment: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -405,6 +407,10 @@ impl Generation {
     async fn stop(self) {
         self.browse.abort();
         let _ = self.browse.await;
+        if let Some(fulfillment) = self.fulfillment {
+            fulfillment.abort();
+            let _ = fulfillment.await;
+        }
         if let Some(sync) = &self.sync {
             sync.stop();
         }
@@ -856,10 +862,15 @@ async fn owner_generation(
         .clone()
         .zip(lease.as_ref().map(|lease| lease.authority));
     let browse = singularr::api::pages::spawn_movie_browse(state.clone());
+    // The requests' fulfillment runs where the jobs run: one process at a time.
+    let fulfillment = jobs
+        .is_some()
+        .then(|| singularr::api::native_requests::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, web_dir);
     Ok(Generation {
         router,
         browse,
+        fulfillment,
         jobs,
         sync,
         lease,
@@ -889,6 +900,7 @@ mod tests {
             router: Router::new(),
             browse: tokio::spawn(async {}),
             jobs: None,
+            fulfillment: None,
             sync: None,
             lease: None,
             fenced: Some(fenced.clone()),

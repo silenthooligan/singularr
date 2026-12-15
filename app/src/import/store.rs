@@ -29,10 +29,12 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
     sqlx::query_as::<_, ImportRow>(
         "INSERT INTO native_imports AS i (grab_act_id, client, download_id, library_id,
              library_revision, kind, tmdb_id, title_id, title, year, season, episodes, edition,
-             profile, request_id, release, protocol, content_path, size_bytes, save_path)
+             profile, request_id, intent_id, release, protocol, content_path, size_bytes,
+             save_path)
          SELECT g.act_id, g.client, g.download_id, g.library_id, g.library_revision, g.kind,
              g.tmdb_id, g.title_id, g.title, g.year, g.season, g.episodes, g.edition, g.profile,
-             g.request_id, g.release, g.protocol, d.content_path, d.size_bytes, d.save_path
+             g.request_id, g.intent_id, g.release, g.protocol, d.content_path, d.size_bytes,
+             d.save_path
          FROM native_grabs g
          JOIN acts a ON a.id = g.act_id AND a.state = 'confirmed'
          JOIN downloads d ON d.client = g.client AND d.hash = g.download_id

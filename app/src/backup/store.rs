@@ -477,6 +477,14 @@ END $$;"#,
             r#"REVOKE ALL ON FUNCTION native_monitoring_kind(), native_monitoring_library_changed() FROM PUBLIC;"#,
         ],
     ),
+    (
+        79,
+        &[
+            r#"REVOKE ALL ON native_requests FROM PUBLIC;"#,
+            r#"REVOKE EXECUTE ON FUNCTION native_requests_notify() FROM PUBLIC;"#,
+            r#"REVOKE ALL ON native_request_states FROM PUBLIC;"#,
+        ],
+    ),
 ];
 
 /// The privileges of the migrations among `versions`, set again in the caller's transaction.
@@ -499,6 +507,8 @@ const CLOSED_RELATIONS: &[&str] = &[
     "episode_fulfillment_facts",
     "request_viewer_grants",
     "request_viewer_access",
+    "native_requests",
+    "native_request_states",
 ];
 
 /// The functions the migrations take EXECUTE of from PUBLIC.
@@ -520,6 +530,7 @@ const CLOSED_FUNCTIONS: &[&str] = &[
     "end_face_session",
     "native_monitoring_kind",
     "native_monitoring_library_changed",
+    "native_requests_notify",
 ];
 
 /// Of what the migrations closed to PUBLIC: how many objects there are, and those that grant

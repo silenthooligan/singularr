@@ -1,5 +1,6 @@
 /* Owner-only access to the Requests portal. A viewer signs in with the Plex account
-   identified here. The owner workflow remains separate from request limits and approval. */
+   identified here. A viewer set to automatic approval has their requests on a Native library
+   approved at once; the others wait for the owner. */
 (() => {
   'use strict';
   const { $, html } = MQ;
@@ -7,8 +8,10 @@
   const validId = id => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id)
     && (id.length < 19 || id <= '9223372036854775807');
   const validViewer = v => v && validId(v.plexAccountId) && typeof v.displayName === 'string'
-    && typeof v.allowed === 'boolean' && ['native', 'seerr'].includes(v.source);
+    && typeof v.allowed === 'boolean' && ['native', 'seerr'].includes(v.source)
+    && (v.autoApprove === undefined || typeof v.autoApprove === 'boolean');
   const access = viewer => viewer.allowed ? 'Allowed' : 'Revoked';
+  const approval = viewer => viewer.autoApprove ? 'Automatic' : 'Manual';
   const source = viewer => viewer.source === 'native' ? 'Managed by owner' : 'Synced from Seerr';
 
   MQ.portalViewers = function (view) {
@@ -40,9 +43,10 @@
       table = MQ.table(directory, {
         id: 'viewers', rows, rowId: v => v.plexAccountId, noun: 'viewer', pageSize: 25,
         api: 'GET /api/v1/requests/viewers', sort: { key: 'displayName', dir: 'asc' },
-        searchPlaceholder: 'Filter viewers', search: v => [v.displayName, v.plexAccountId, access(v), source(v)].join(' '),
+        searchPlaceholder: 'Filter viewers', search: v => [v.displayName, v.plexAccountId, access(v), source(v), approval(v)].join(' '),
         facets: [
           { key: 'access', label: 'Access', value: access },
+          { key: 'approval', label: 'Approval', value: approval },
           { key: 'source', label: 'Access source', value: source },
         ],
         columns: [
@@ -50,6 +54,9 @@
           { key: 'plexAccountId', label: 'Plex account ID', m: 'sub', render: v => html`<span class="rq-access-id">Plex ID </span><span class="mono">${v.plexAccountId}</span>` },
           { key: 'access', label: 'Access', value: access, m: 'side', render: v => MQ.stateDot(v.allowed ? 'ok' : 'ended', access(v)) },
           { key: 'source', label: 'Access source', value: source, m: 'sub' },
+          { key: 'approval', label: 'Approval', value: approval, m: 'sub', render: v => v.allowed
+            ? html`<span class="rq-approval">${approval(v)} <button type="button" class="mq-link" data-auto="${v.plexAccountId}">${v.autoApprove ? 'Require approval' : 'Approve automatically'}</button></span>`
+            : html`<span class="faint">${approval(v)}</span>` },
           { key: 'manage', label: 'Action', always: true, sort: false, m: 'sub', render: v => html`<button type="button" class="mq-btn mq-btn--sm" data-change="${v.plexAccountId}">${v.allowed ? 'Revoke access' : 'Allow access'}</button>` },
         ],
         empty: { icon: 'users', title: 'No viewers yet', text: 'Allow a Plex account above to give someone access.' },
@@ -60,7 +67,7 @@
       busy = value;
       submit.disabled = value || !table;
       refresh.disabled = value;
-      for (const button of directory.querySelectorAll('[data-change]')) button.disabled = value;
+      for (const button of directory.querySelectorAll('[data-change], [data-auto]')) button.disabled = value;
     }
     function report(message, focus = false) {
       note.textContent = message;
@@ -84,22 +91,25 @@
         setBusy(false);
       }
     }
-    async function save(id, allowed, name) {
+    async function save(id, allowed, name, autoApprove) {
       if (busy || !panel.isConnected) return;
       setBusy(true);
-      report(allowed ? 'Allowing viewer…' : 'Revoking access…');
+      report(autoApprove !== undefined ? 'Saving approval…' : allowed ? 'Allowing viewer…' : 'Revoking access…');
       try {
-        const response = await MQ.send('PUT', path + '/' + id, { allowed, displayName: name || undefined });
+        const response = await MQ.send('PUT', path + '/' + id, { allowed, displayName: name || undefined, autoApprove });
         if (!panel.isConnected) return;
         const viewer = response.data;
-        if (!response.ok || !validViewer(viewer) || viewer.plexAccountId !== id || viewer.allowed !== allowed) {
+        if (!response.ok || !validViewer(viewer) || viewer.plexAccountId !== id || viewer.allowed !== allowed
+            || (autoApprove !== undefined && viewer.autoApprove !== autoApprove)) {
           report(response.ok ? 'The response could not be confirmed. Refresh to check access.' :
             viewer?.detail || 'Could not confirm the change. Refresh to check access.', true);
           return;
         }
         viewers.set(id, viewer);
         updateTable();
-        report('Access ' + (allowed ? 'allowed' : 'revoked') + ' for ' + viewer.displayName + '.', true);
+        report(autoApprove !== undefined
+          ? (autoApprove ? 'Automatic approval for ' : 'Manual approval for ') + viewer.displayName
+          : 'Access ' + (allowed ? 'allowed' : 'revoked') + ' for ' + viewer.displayName + '.', true);
         if (allowed && idInput.value === id) form.reset();
       } finally { setBusy(false); }
     }
@@ -120,6 +130,8 @@
       save(id, true, nameInput.value.trim() || viewers.get(id)?.displayName);
     });
     directory.addEventListener('click', async e => {
+      const auto = viewers.get(e.target.closest('[data-auto]')?.dataset.auto);
+      if (auto && !busy) { await save(auto.plexAccountId, auto.allowed, auto.displayName, !auto.autoApprove); return; }
       const button = e.target.closest('[data-change]');
       const viewer = viewers.get(button?.dataset.change);
       if (!viewer || busy) return;

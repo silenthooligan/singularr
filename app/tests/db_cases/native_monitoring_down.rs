@@ -38,7 +38,7 @@ async fn roll_back(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 /// The schema of `public` (columns, constraints, indexes, views, triggers and functions) and the
 /// migrations applied, as values that compare exactly.
-async fn schema(pool: &PgPool) -> Vec<(&'static str, Value)> {
+pub(super) async fn schema(pool: &PgPool) -> Vec<(&'static str, Value)> {
     let parts = [
         (
             "columns",
@@ -95,7 +95,7 @@ async fn schema(pool: &PgPool) -> Vec<(&'static str, Value)> {
     out
 }
 
-async fn applied(pool: &PgPool, version: i64) -> bool {
+pub(super) async fn applied(pool: &PgPool, version: i64) -> bool {
     sqlx::query_scalar("SELECT EXISTS (SELECT FROM _sqlx_migrations WHERE version = $1)")
         .bind(version)
         .fetch_one(pool)

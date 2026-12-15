@@ -262,6 +262,8 @@ pub(super) struct Offered<'a> {
     pub release: String,
     pub again: bool,
     pub confirmed: bool,
+    /// The Native request the grab serves (its portal intent), when a request's search took it.
+    pub intent: Option<i64>,
 }
 
 /// What a grab came to.
@@ -299,6 +301,7 @@ pub(super) async fn take(
         release,
         again,
         confirmed,
+        intent,
     } = o;
     let choices = &library.definition.choices;
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
@@ -480,6 +483,9 @@ pub(super) async fn take(
     let act = match outbox.enqueue(&mut tx, new).await {
         Ok(Enqueued::New(act)) => {
             grabs::store::insert(tx.conn(), act.id, &g).await?;
+            if let Some(intent) = intent {
+                grabs::store::serves(tx.conn(), act.id, intent).await?;
+            }
             act
         }
         Ok(Enqueued::Same(act)) => act,
@@ -621,6 +627,7 @@ pub(super) async fn native_grab(
         release: body.release,
         again: body.again,
         confirmed: body.confirmed,
+        intent: None,
     };
     Ok(
         match take(&s, &caller, &headers, offered, SEND_WAIT).await? {

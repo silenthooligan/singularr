@@ -36,9 +36,9 @@ const OWNER: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")]
 /// The show of the season fixture (`tmdb_tv_1396_season_1.json`: episodes 1 and 2 aired, 3 not).
 const SHOW_TVDB: i64 = 81189;
 /// A torrent qBittorrent lists, by its hash.
-const HASH_1: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
+pub(super) const HASH_1: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
 /// The release of the fixture's film the first grab sends.
-const WEB_DL: &str = "Fixture.Film.1999.1080p.WEB-DL.x265-GRP";
+pub(super) const WEB_DL: &str = "Fixture.Film.1999.1080p.WEB-DL.x265-GRP";
 
 /// What a hook does when its call arrives: the call waits for it, then is answered.
 type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
@@ -196,11 +196,11 @@ fn prowlarr(recorded: &Recorded) {
 /// The state, its router, the recorded transport and its hook, and the torrent feed of the
 /// fixture's releases. Two Native libraries: `films` (movies, category `movies`) and `series`
 /// (shows, category `tv`), neither read from a media server section, so each holds nothing.
-struct Fx {
-    t: TestDb,
-    st: AppState,
-    app: axum::Router,
-    recorded: Arc<Recorded>,
+pub(super) struct Fx {
+    pub(super) t: TestDb,
+    pub(super) st: AppState,
+    pub(super) app: axum::Router,
+    pub(super) recorded: Arc<Recorded>,
     hooked: Arc<Hooked>,
     journal: Journal,
     /// The feed's id in `native_indexers`.
@@ -213,7 +213,7 @@ fn native(kind: &str, name: &str, profile: &str, category: &str) -> Value {
         "profile": profile, "visible": true}, "destinations": [], "downloadCategory": category})
 }
 
-async fn setup(name: &str) -> Option<Fx> {
+pub(super) async fn setup(name: &str) -> Option<Fx> {
     let t = TestDb::new(name).await?;
     let journal = Journal::new();
     let recorded = Recorded::new();
@@ -334,7 +334,7 @@ async fn access(st: &AppState, pool: &PgPool, journal: &Journal, client: &str, t
 }
 
 /// A torrent release with its link and the provider IDs its indexer gives.
-fn offer(item: &str, name: &str, tmdb: Option<i64>, tvdb: Option<i64>) -> IndexerOffer {
+pub(super) fn offer(item: &str, name: &str, tmdb: Option<i64>, tvdb: Option<i64>) -> IndexerOffer {
     let offer = IndexerOffer {
         item_key: item.into(),
         published: None,
@@ -353,7 +353,7 @@ fn offer(item: &str, name: &str, tmdb: Option<i64>, tvdb: Option<i64>) -> Indexe
 
 /// Offers a direct search of the fixture's feed found: their observations and their links kept
 /// as such a search keeps them, so the collected releases of a title hold them.
-async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
+pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
     let remember = inbox::Remember {
         pool: fx.t.pool.clone(),
         id: fx.feed.clone(),
@@ -1121,7 +1121,7 @@ async fn state_of(pool: &PgPool, act: i64) -> String {
 
 /// The grab `act` confirmed as a read of qBittorrent confirms it: its torrent, carrying its mark,
 /// is `hash`. The queued jobs of the acts run at once.
-async fn confirm(fx: &Fx, act: i64, hash: &str) {
+pub(super) async fn confirm(fx: &Fx, act: i64, hash: &str) {
     let mark: String = sqlx::query_scalar("SELECT mark FROM native_grabs WHERE act_id = $1")
         .bind(act)
         .fetch_one(&fx.t.pool)

@@ -764,8 +764,21 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
+        (SELECT m.status FROM native_request_states m WHERE m.id=request_intents.id) AS native_state,
+        (SELECT m.reason FROM native_request_states m WHERE m.id=request_intents.id) AS native_reason,
+        (SELECT m.seasons FROM native_request_states m WHERE m.id=request_intents.id) AS native_seasons
      FROM request_intents";
+
+/// One intent, read in the caller's transaction.
+pub(super) async fn intent_on(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<RequestIntent>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE id=").push_bind(id);
+    qb.build_query_as().fetch_optional(conn).await
+}
 
 pub(super) async fn intent(pool: &PgPool, id: i64) -> Result<Option<RequestIntent>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
@@ -855,8 +868,9 @@ pub(super) async fn pending_show_through(
     qb.build_query_as().fetch_all(conn).await
 }
 
-/// Only accepted seasons occupy a slot. A trimmed receipt contributes its approved subset.
-/// Account identity comes from the receipt, including when its connected mapping changed.
+/// Only accepted seasons occupy a slot. A trimmed receipt contributes its approved subset; one the
+/// owner declined (a Native request, #66) none. Account identity comes from the receipt,
+/// including when its connected mapping changed.
 pub(super) async fn held_portal_seasons(
     conn: &mut PgConnection,
     id: i64,
@@ -870,6 +884,8 @@ pub(super) async fn held_portal_seasons(
            AND earlier.state = 'shadow'
            AND earlier.outcome -> 'gate' ->> 'result' IN ('approve', 'trim', 'exempt', 'not_gated')
            AND (earlier.outcome -> 'gate' -> 'approved') @> to_jsonb(ARRAY[h.season])
+           AND NOT EXISTS (SELECT FROM native_requests n
+                           WHERE n.intent_id = earlier.id AND n.state = 'declined')
          ORDER BY h.season",
     )
     .bind(id)
@@ -902,21 +918,23 @@ pub async fn finish_intent(
 pub async fn list_intents(
     pool: &PgPool,
     state: Option<&str>,
-    episode_only: bool,
+    scope: Option<&str>,
     paging: Paging,
 ) -> Result<(Vec<RequestIntent>, i64), sqlx::Error> {
-    let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND (NOT $2 OR episode_number IS NOT NULL)",
-    )
-    .bind(state).bind(episode_only)
+    // `episode`: individual episodes; `native`: the requests fulfilled by Singularr Native.
+    let scoped = match scope {
+        Some("episode") => "episode_number IS NOT NULL",
+        Some("native") => "id IN (SELECT id FROM native_request_states)",
+        _ => "true",
+    };
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND {scoped}"
+    )))
+    .bind(state)
     .fetch_one(pool)
     .await?;
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
-    if episode_only {
-        qb.push(" WHERE episode_number IS NOT NULL AND (");
-    } else {
-        qb.push(" WHERE (");
-    }
+    qb.push(" WHERE ").push(scoped).push(" AND (");
     qb.push_bind(state.map(str::to_string))
         .push("::text IS NULL OR state = ")
         .push_bind(state.map(str::to_string))
@@ -989,7 +1007,7 @@ pub const FACE_RULES: FaceGrant = FaceGrant {
 };
 pub const FACE_MY_REQUESTS: FaceGrant = FaceGrant {
     relation: "face_my_requests",
-    columns: "source, id, kind, tmdb_id, seasons, episode_number, title, year, asked_at, status, gate, gate_reason, poster_path, is_4k, needs_identity",
+    columns: "source, id, kind, tmdb_id, seasons, episode_number, title, year, asked_at, status, gate, gate_reason, poster_path, is_4k, needs_identity, native",
 };
 pub const REQUEST_INTENTS: FaceGrant = FaceGrant {
     relation: "request_intents",
@@ -1052,8 +1070,11 @@ pub async fn face_session(pool: &PgPool, token: &str) -> Result<Option<FaceSessi
 /// The owner can see native decisions and inherited access in the same list.
 pub async fn portal_viewers(pool: &PgPool) -> Result<Vec<PortalViewer>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT plex_account_id, display_name, allowed, source FROM request_viewer_access
-         ORDER BY lower(display_name), plex_account_id",
+        "SELECT a.plex_account_id, a.display_name, a.allowed, a.source,
+                COALESCE(g.auto_approve, false) AS auto_approve
+         FROM request_viewer_access a
+         LEFT JOIN request_viewer_grants g ON g.plex_account_id = a.plex_account_id
+         ORDER BY lower(a.display_name), a.plex_account_id",
     )
     .fetch_all(pool)
     .await
@@ -1091,6 +1112,31 @@ pub async fn set_portal_viewer(
     .await?;
     tx.commit().await?;
     Ok(viewer)
+}
+
+/// Set a viewer's automatic approval: their Native requests are approved at once. Only a viewer
+/// the owner admitted (a grant) takes it; false when there is none.
+pub async fn set_auto_approve(
+    pool: &PgPool,
+    plex_account_id: i64,
+    on: bool,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(plex_account_id)
+        .execute(&mut *tx)
+        .await?;
+    let done = sqlx::query(
+        "UPDATE request_viewer_grants SET auto_approve = $2 WHERE plex_account_id = $1",
+    )
+    .bind(plex_account_id)
+    .bind(on)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    tx.commit().await?;
+    Ok(done)
 }
 
 /// Look up the single verified Plex identity for the portal's sign-in callback.
@@ -1193,7 +1239,9 @@ pub async fn face_seasons(pool: &PgPool, tmdb_id: i64) -> Result<Vec<(i32, Strin
     .await
 }
 
-/// The viewer's own fulfillment stage takes precedence over general catalog inventory.
+/// The viewer's own fulfillment stage takes precedence over general catalog inventory. A request
+/// fulfilled by Singularr (#66) reads its own states too: Downloading, Declined by the owner (the
+/// episode may be asked again) and Failed.
 pub async fn face_episode_states(
     pool: &PgPool,
     token: &str,
@@ -1209,7 +1257,8 @@ pub async fn face_episode_states(
                          WHEN status IN ('new','shadow') THEN 'recorded' ELSE status END AS state
              FROM {mine}
              WHERE tmdb_id=$1 AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
-               AND status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
+               AND (status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
+                    OR (native AND status IN ('downloading','declined','failed') AND gate IS NOT NULL))
                AND gate IS DISTINCT FROM 'decline'
              ORDER BY episode_number,id DESC
          ), held AS (

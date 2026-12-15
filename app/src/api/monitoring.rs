@@ -244,7 +244,7 @@ fn shape(kind: TitleKind, changes: &[MonitoringChange]) -> Option<Response> {
 }
 
 /// The seasons a show's record lists.
-fn listed_seasons(record: &TitleRecord) -> BTreeSet<i32> {
+pub(super) fn listed_seasons(record: &TitleRecord) -> BTreeSet<i32> {
     record.seasons.iter().flatten().map(|s| s.number).collect()
 }
 
@@ -270,7 +270,7 @@ fn edition_list(s: &AppState) -> AppResult<EditionList> {
 /// A title as the catalog and the journal keep it: TMDB's, else the catalog's own, with no control
 /// characters and at most [`TITLE_MAX`] characters. A title with nothing left is named by its
 /// TMDB ID.
-fn kept_title(title: &str, tmdb: i64) -> String {
+pub(super) fn kept_title(title: &str, tmdb: i64) -> String {
     let title = singularr_sdk::read::plain_text(title, TITLE_MAX);
     if title.is_empty() {
         format!("TMDB {tmdb}")
