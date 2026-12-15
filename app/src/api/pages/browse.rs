@@ -168,7 +168,7 @@ pub(super) struct BrowseQuery {
     dir: Option<String>,
     /// One-based page number. A page beyond the final page returns the final page.
     page: Option<i64>,
-    /// Rows per page (1–250, default 24).
+    /// Rows per page (1 to 250, default 24).
     size: Option<i64>,
     /// JSON object of facet keys and selected string values. Rating ranges use min=N and max=N.
     filters: Option<String>,

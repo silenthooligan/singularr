@@ -10,15 +10,15 @@
 # Every step runs, also after one failed, and every test binary runs (`--no-fail-fast`), so a run
 # names all of its failures. The gate ends with a summary (tools/gate_summary.awk): each step that
 # failed, every failing test with the place and first line of its panic, compile errors and lints
-# with their places, the files whose formatting differs, the new OpenAPI pin with the command that
-# sets it, and last `GATE_OK in <s> s` or `GATE_FAILED in <s> s: ...`. The exit status is 0 only
-# when every step passed.
+# with their places, the files whose formatting differs, what changed in the OpenAPI document with
+# the commands that write the new one, and last `GATE_OK in <s> s` or `GATE_FAILED in <s> s: ...`.
+# The exit status is 0 only when every step passed.
 #
 # The quick check (SINGULARR_GATE_MODE=quick) builds what the gate builds and runs one test: fmt,
 # the clippy steps, every test binary (`cargo test --no-run`), the core and the API types for
 # wasm32, the interface's browser side and the guide sample's program, with the gate's flags;
-# then the OpenAPI document's pin (a unit test, no database), so a changed document shows its
-# new pin without a gate. No PostgreSQL. It ends with
+# then the OpenAPI document's pin (a unit test, no database), so a changed document names its
+# changes without a gate. No PostgreSQL. It ends with
 # `QUICK_OK` or `QUICK_FAILED`, never with GATE_OK: it is no gate.
 #
 # Extra features (SINGULARR_GATE_FEATURES): clippy over every target with them on, then the
@@ -171,8 +171,8 @@ step build "clippy (ssr, workspace, all targets)" \
 tests "ssr, workspace" --workspace --no-default-features --features ssr
 # The quick check runs one test: the OpenAPI document's pin, from the test binary the step above
 # built (the same packages and flags, so nothing compiles again). A changed document fails it, and
-# the summary prints the new pin with the command that sets it. The step also fails when no test of
-# that name ran, so a renamed or moved test cannot leave it passing on nothing.
+# the summary names what changed with the commands that write the new document. The step also
+# fails when no test of that name ran, so a renamed or moved test cannot leave it passing on nothing.
 PIN_TEST=api::routes::tests::the_openapi_document_is_the_pinned_one
 openapi_pin() {
   cargo test --locked --workspace --lib --no-default-features --features ssr -- --exact "$PIN_TEST" 2>&1 \
