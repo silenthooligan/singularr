@@ -44,13 +44,17 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   FACE_PASS="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   APP="$ID-app"
   FACE="$ID-face"
+  # With SMOKE_LEPTOS=1, a second, short container of the image without the Leptos flag, on a
+  # database and a data volume of its own.
+  OFF="$ID-off"
+  OFF_DATA="$ID-off-data"
   # The data folder: a named volume made for this run, empty, mounted at /data as the compose
   # files mount theirs. Docker gives a new volume the owner of the image's /data (uid 10001).
   DATA="$ID-data"
   cleanup() {
-    docker rm -f "$ID-curl" "$ID-face-curl" "$APP" "$FACE" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
+    docker rm -f "$ID-curl" "$ID-face-curl" "$OFF-curl" "$APP" "$FACE" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
     docker network rm "$ID" >/dev/null 2>&1 || true
-    docker volume rm "$DATA" >/dev/null 2>&1 || true
+    docker volume rm "$DATA" "$OFF_DATA" >/dev/null 2>&1 || true
     # The backups volume of the image's backup checks, when they began: a run stopped between
     # its making and its removal leaves no dump behind.
     if [ -n "${BACKUPS:-}" ]; then
@@ -93,7 +97,11 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   # run. The container runs as the compose files run it: a read-only root, a 64 MB tmpfs at /tmp
   # and the data volume at /data.
   docker volume create "$DATA" >/dev/null
-  docker run -d --name "$APP" --network "$ID" --health-interval=2s \
+  # SMOKE_LEPTOS=1: the Leptos interface's flag on (SINGULARR_LEPTOS_SHELL), so every check below
+  # runs beside it, and its own checks run too.
+  LEPTOS_ENV=()
+  if [ "${SMOKE_LEPTOS:-}" = 1 ]; then LEPTOS_ENV=(-e SINGULARR_LEPTOS_SHELL=on); fi
+  docker run -d --name "$APP" --network "$ID" --health-interval=2s "${LEPTOS_ENV[@]}" \
     --read-only --tmpfs /tmp:size=64m -v "$DATA:/data" \
     -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/singularr" \
     -e SINGULARR_REQUESTS_DB_PASSWORD="$FACE_PASS" \
@@ -243,6 +251,83 @@ check "old title address moves" 302 "" "$BASE/movies/424242"
 check "old lab address moves" 302 "" "$BASE/rules/lab?name=x"
 check "summary" 200 '"requests_pending"' "${OWNER[@]}" "$BASE/api/v1/summary"
 check "unknown page" 404 "js/pages/notfound.js" "$BASE/no-such-page"
+
+# The Leptos interface (image mode, SMOKE_LEPTOS=1): /shell rendered on the server with a nonce of
+# its own in its policy, and the build's files under /pkg. The web client's checks above ran beside
+# it. With SMOKE_BROWSER_IMAGE (the fleet's playwright-runner image), a browser in the app's
+# network loads /shell until it hydrates, and three of the web client's pages
+# (tools/smoke_leptos.py). Then the flag's default: a second, short container of the same image
+# without the flag, where /shell and /pkg are the web client's: nothing there. Without
+# SMOKE_LEPTOS the app container itself has no flag, and the same two checks run against it.
+if [ -n "${SMOKE_IMAGE:-}" ] && [ "${SMOKE_LEPTOS:-}" = 1 ]; then
+  check "leptos shell" 200 'data-hydrated="false"' "$BASE/shell"
+  shell="$(req -sS -D - "$BASE/shell" | tr -d '\r' || true)"
+  nonce="$(sed -n "s/^content-security-policy: .*'nonce-\([0-9a-f]*\)'.*/\1/p" <<<"$shell" | head -n 1)"
+  if [ -n "$nonce" ] && grep -qF "nonce=\"$nonce\"" <<<"$shell"; then
+    echo "ok    leptos shell, its scripts run by the nonce of its policy"
+  else
+    echo "FAIL  leptos shell, no nonce shared by its policy and its scripts"; fail=1
+  fi
+  if grep -qi '^cache-control: no-store' <<<"$shell"; then
+    echo "ok    leptos shell, kept by no cache"
+  else
+    echo "FAIL  leptos shell, a cache may keep it"; fail=1
+  fi
+  built="$(grep -oE '/pkg/singularr\.[A-Za-z0-9_-]+\.(js|wasm|css)' <<<"$shell" | sort -u)"
+  for kind in js wasm css; do
+    file="$(grep -E "\.$kind\$" <<<"$built" | head -n 1)"
+    if [ -n "$file" ]; then
+      check "leptos build file, $kind" 200 "" "$BASE$file"
+    else
+      echo "FAIL  leptos shell, names no $kind file of the build"; fail=1
+    fi
+  done
+  if [ -n "${SMOKE_BROWSER_IMAGE:-}" ]; then
+    if docker run --rm -i --network "container:$APP" -e SMOKE_TOKEN="$TOKEN" \
+        --entrypoint python "$SMOKE_BROWSER_IMAGE" - "$BASE" \
+        < "$ROOT/tools/smoke_leptos.py" > "$ROOT/target/smoke-leptos.log" 2>&1; then
+      cat "$ROOT/target/smoke-leptos.log"
+    else
+      cat "$ROOT/target/smoke-leptos.log"
+      echo "FAIL  the Leptos interface in a browser (tools/smoke_leptos.py)"; fail=1
+    fi
+  fi
+  # The flag's default: the same image without SINGULARR_LEPTOS_SHELL, on a database of its own.
+  docker volume create "$OFF_DATA" >/dev/null
+  if docker exec "$ID-pg" psql -q -U singularr -d singularr -c "CREATE DATABASE leptos_off" >/dev/null; then
+    docker run -d --name "$OFF" --network "$ID" --read-only --tmpfs /tmp:size=64m -v "$OFF_DATA:/data" \
+      -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/leptos_off" \
+      -e SINGULARR_OWNER_EMAILS=owner@example.com -e SINGULARR_TRUSTED_PROXY_IPS=127.0.0.1 \
+      -e SINGULARR_EDGE_TOKEN="$TOKEN" -e SINGULARR_SYNC_ENABLED=false -e RUST_LOG=info \
+      -e RADARR_URL=http://127.0.0.1:9 -e SONARR_URL=http://127.0.0.1:9 \
+      "$SMOKE_IMAGE" >/dev/null
+    curl_beside "$OFF-curl" "$OFF"
+    off_up=0
+    for _ in $(seq 1 120); do
+      if docker exec "$OFF-curl" curl -fsS -o /dev/null http://127.0.0.1:3000/healthz 2>/dev/null; then off_up=1; break; fi
+      [ "$(docker inspect -f '{{.State.Running}}' "$OFF" 2>/dev/null)" = true ] || break
+      sleep 0.5
+    done
+    if [ "$off_up" = 1 ]; then
+      # check() asks through EXEC: this container's curl for the two checks, then the app's again.
+      ON_EXEC=("${EXEC[@]}")
+      EXEC=(docker exec "$OFF-curl")
+      check "no leptos shell without its flag (a second container)" 404 "js/pages/notfound.js" "$BASE/shell"
+      check "no leptos files without its flag (a second container)" 404 "js/pages/notfound.js" "$BASE/pkg/x"
+      EXEC=("${ON_EXEC[@]}")
+    else
+      echo "FAIL  the image without the Leptos flag did not come up; its log:"
+      docker logs "$OFF" 2>&1 | tail -20
+      fail=1
+    fi
+    docker rm -f "$OFF-curl" "$OFF" >/dev/null 2>&1 || true
+  else
+    echo "FAIL  the database of the container without the Leptos flag was not made"; fail=1
+  fi
+else
+  check "no leptos shell without its flag" 404 "js/pages/notfound.js" "$BASE/shell"
+  check "no leptos files without its flag" 404 "js/pages/notfound.js" "$BASE/pkg/x"
+fi
 
 # The health check: `singularrd health` asks /readyz at the listen address. It says ready. It
 # fails where nothing listens. A proxy in its environment does not carry the call. With an image,

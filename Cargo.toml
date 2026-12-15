@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "app"]
+members = ["crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "crates/singularr-api", "crates/singularr-ui", "app"]
 
 [workspace.package]
 version = "0.3.0-dev.1"
@@ -20,3 +20,45 @@ singularr-connector-tautulli = { path = "crates/singularr-connector-tautulli" }
 singularr-core = { path = "crates/singularr-core" }
 singularr-sdk = { path = "crates/singularr-sdk" }
 singularr-platform = { path = "crates/singularr-platform" }
+singularr-api = { path = "crates/singularr-api" }
+singularr-ui = { path = "crates/singularr-ui" }
+# Leptos 0.9.0-rc2, pinned exactly: a release candidate, as the fleet's other Leptos sites run it
+# (D-2026-12-13-16). A move to 0.9.0 follows its release. The four move together.
+leptos = { version = "=0.9.0-rc2" }
+leptos_router = { version = "=0.9.0-rc2" }
+leptos_meta = { version = "=0.9.0-rc2" }
+# Without its default features: those serve the site's folder from disk (tower-http's `fs`) and
+# carry server functions over WebSockets (axum's `ws`), neither of which the server uses: it
+# serves /pkg itself (app/src/client.rs) and mounts no server function. They also start Leptos's
+# executor, which singularr-ui's `server::Site::new` starts instead.
+leptos_axum = { version = "=0.9.0-rc2", default-features = false }
+
+# The browser's WebAssembly (singularr-ui with `hydrate`, built by cargo leptos): small over fast.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# The Leptos interface, built by cargo leptos 0.3.11 (the rust-leptos-builder image):
+#   cargo leptos build --release --frontend-only --cargo-locked
+# The server is the app's own release build (the Dockerfile's builder stage). This builds the
+# browser's side alone: singularr-ui with `hydrate` for wasm32 in the wasm-release profile, and
+# the stylesheet, into target/site/pkg under hashed names, with hash.txt beside the binary
+# (target/release/hash.txt). The runtime image carries both.
+[[workspace.metadata.leptos]]
+name = "singularr"
+output-name = "singularr"
+bin-package = "singularr"
+bin-target = "singularrd"
+lib-package = "singularr-ui"
+site-root = "target/site"
+style-file = "crates/singularr-ui/style/singularr.css"
+hash-files = true
+env = "PROD"
+bin-features = ["ssr"]
+bin-default-features = false
+lib-features = ["hydrate"]
+lib-default-features = false
+lib-profile-release = "wasm-release"

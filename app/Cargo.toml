@@ -13,6 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 singularr-core = { workspace = true }
+# The request and response types the server and the browser share. `ssr` adds their schemas for
+# the OpenAPI document.
+singularr-api = { workspace = true }
 # The way out's types and rules, and the recorded transport the tests send through (`testkit`).
 singularr-sdk = { workspace = true, features = ["testkit"] }
 # The platform: the database, the journal, callers and keys, problems, the way out, mail, the
@@ -22,6 +25,8 @@ singularr-platform = { workspace = true, optional = true }
 singularr-connector-znab = { workspace = true, optional = true }
 singularr-connector-prowlarr = { workspace = true, optional = true }
 singularr-connector-tautulli = { workspace = true, optional = true }
+# The Leptos interface the server renders, behind its flag (`client`, SINGULARR_LEPTOS_SHELL).
+singularr-ui = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
@@ -114,6 +119,9 @@ ssr = [
     "dep:maxminddb",
     "dep:flate2",
     "dep:mimalloc",
+    "singularr-api/openapi",
+    "dep:singularr-ui",
+    "singularr-ui/ssr",
     "singularr-sdk/openapi",
     "singularr-sdk/sqlx",
 ]

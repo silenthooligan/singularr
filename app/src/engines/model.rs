@@ -17,43 +17,9 @@ pub use singularr_sdk::model::{ArrParse, DiscoverList};
 #[cfg(feature = "ssr")]
 pub use singularr_platform::model::{EngineStatus, Health};
 
-/// One thing Singularr can do to an integration beyond reading it: the platform's, at its old
-/// path.
-#[cfg(feature = "ssr")]
-pub use singularr_platform::access::ActionView;
-
-/// One configured integration and its health, as the workspace record names it:
-/// `{id, type, name, role, state, version, detail, access, accessSource, actions}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationView {
-    pub id: String,
-    /// `plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,
-    /// `transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `tdarr`, `hush`, `seerr` or
-    /// `tautulli`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub name: String,
-    /// What it does here: `media server`, `movies`, `shows`, `downloads`, `indexers`,
-    /// `processing`, `requests`.
-    pub role: String,
-    /// `ok` (its last call succeeded), `warn` (not configured, not contacted yet, or a type
-    /// this version lists without reading) or `down` (its last call failed).
-    pub state: String,
-    pub version: Option<String>,
-    /// The state in words: why it is `warn` or `down`, or what the last pass read.
-    pub detail: String,
-    /// What Singularr may do with it: `read`, or `act` while at least one of its `actions` has
-    /// the access `act`.
-    pub access: String,
-    /// Where `access` comes from, in the words of a setting's source: `default`,
-    /// `environment`, `file` or `saved`. The environment and the file fix it.
-    pub access_source: String,
-    /// What Singularr can do to an integration of this type beyond reading it. Empty: it can
-    /// only be read, and `access` is `read` whatever is asked.
-    pub actions: Vec<ActionView>,
-}
+/// One configured integration and its health, and one thing Singularr can do to it beyond
+/// reading it: the API crate's, which the browser reads too, at their old paths.
+pub use singularr_api::{ActionView, IntegrationView};
 
 /// The answer of `GET /api/v1/integrations`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

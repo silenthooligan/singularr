@@ -433,6 +433,50 @@ impl Generation {
     }
 }
 
+/// The Leptos interface (`singularr-ui`), while its flag is on: `SINGULARR_LEPTOS_SHELL=on`
+/// (off by default) serves `/shell` and the build's files under `/pkg`, from the build in
+/// `SINGULARR_LEPTOS_SITE` (default `/app/site`, where the image carries it) with `hash.txt`
+/// beside the binary. Off, or without the build, those addresses are the web client's.
+fn leptos_interface() -> Option<Arc<singularr::client::Leptos>> {
+    let flag = std::env::var("SINGULARR_LEPTOS_SHELL").ok();
+    match leptos_flag(flag.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(other) => {
+            tracing::warn!("SINGULARR_LEPTOS_SHELL={other:?} is neither on nor off; it stays off");
+            return None;
+        }
+    }
+    let site = std::env::var("SINGULARR_LEPTOS_SITE").unwrap_or_else(|_| "/app/site".to_string());
+    match singularr::client::Leptos::load(std::path::Path::new(&site)) {
+        Ok(leptos) => {
+            tracing::info!(site = %site, "the Leptos interface is on (SINGULARR_LEPTOS_SHELL): /shell");
+            Some(Arc::new(leptos))
+        }
+        Err(why) => {
+            tracing::warn!(
+                site = %site,
+                "SINGULARR_LEPTOS_SHELL is on but the Leptos build is not there ({why}): it stays off"
+            );
+            None
+        }
+    }
+}
+
+/// What `SINGULARR_LEPTOS_SHELL` says: on for `on`, `true`, `yes` or `1`; off when it is unset,
+/// empty, `off`, `false`, `no` or `0`; any case, around spaces. Any other value is neither, and
+/// comes back (trimmed, lower case) for the warning: the interface stays off.
+fn leptos_flag(value: Option<&str>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "" | "off" | "false" | "no" | "0" => Ok(false),
+        other => Err(other.to_string()),
+    }
+}
+
 async fn owner_generation(
     config: Config,
     revision: i64,
@@ -858,6 +902,8 @@ async fn owner_generation(
         );
     }
 
+    let client = singularr::client::Interface::new(web_dir, leptos_interface());
+
     let admission = plex_id
         .clone()
         .zip(lease.as_ref().map(|lease| lease.authority));
@@ -866,7 +912,7 @@ async fn owner_generation(
     let fulfillment = jobs
         .is_some()
         .then(|| singularr::api::native_requests::spawn(state.clone()));
-    let router = front::workspace(state, admission, &metrics, web_dir);
+    let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
         browse,
@@ -916,5 +962,25 @@ mod tests {
             permits.is_closed(),
             "the stopped generation left its permits' pool open"
         );
+    }
+
+    /// The Leptos interface's flag is off unless it says on: unset, off and its words are off;
+    /// on, true, yes and 1 are on; any other value is named for the warning and stays off.
+    #[test]
+    fn the_leptos_flag_is_off_unless_it_says_on() {
+        assert_eq!(leptos_flag(None), Ok(false));
+        for off in ["", "off", "false", "no", "0", "Off", " no "] {
+            assert_eq!(leptos_flag(Some(off)), Ok(false), "{off:?}");
+        }
+        for on in ["on", "true", "yes", "1", "ON", " Yes "] {
+            assert_eq!(leptos_flag(Some(on)), Ok(true), "{on:?}");
+        }
+        for (wrong, named) in [("enabled", "enabled"), (" Shell ", "shell"), ("2", "2")] {
+            assert_eq!(
+                leptos_flag(Some(wrong)),
+                Err(named.to_string()),
+                "{wrong:?}"
+            );
+        }
     }
 }

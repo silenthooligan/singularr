@@ -1,0 +1,21 @@
+[package]
+name = "singularr-api"
+description = "The request and response types the server and the browser share: what the server writes is what the browser reads. Builds for wasm32. No IO, no async."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+# Without the clock: the browser's build reads times, it never takes one.
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+# utoipa::ToSchema on the types: the server's OpenAPI document names them. The server alone
+# turns it on; the browser's build has no use for it.
+utoipa = { version = "6", features = ["chrono"], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[features]
+openapi = ["dep:utoipa"]

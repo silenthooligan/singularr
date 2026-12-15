@@ -4,11 +4,13 @@
 //! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,
 //! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `import`, `music`,
 //! `homemovies`, `search`, `notify`, `backup`, `face`, `api`, `client`. A module imports only the modules before it in that
-//! list, `singularr-core`, `singularr-sdk` and `singularr-platform`. SQL lives only in a module's own `store.rs`. Every outbound HTTP
+//! list, `singularr-core`, `singularr-sdk`, `singularr-platform` and `singularr-api`; `client` also imports `singularr-ui`, the
+//! Leptos interface it renders. SQL lives only in a module's own `store.rs`. Every outbound HTTP
 //! call goes through `core::outbound`. See DESIGN.md.
 //!
 //! The interface is not in this crate: it is the web client in `web/`, static files that read
-//! `/api/v1`, which `client` hands out.
+//! `/api/v1`, which `client` hands out; and, behind a flag that is off by default, the Leptos
+//! interface of `singularr-ui`, which `client` renders.
 #![forbid(unsafe_code)]
 #![recursion_limit = "512"]
 

@@ -20,7 +20,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum_prometheus::metrics_exporter_prometheus::PrometheusHandle;
 use axum_prometheus::{EndpointLabel, PrometheusMetricLayer, PrometheusMetricLayerBuilder};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower::ServiceExt;
@@ -125,16 +124,16 @@ pub struct Current {
 }
 
 /// One workspace: the API, its requests counted by route, and the web client for every address
-/// the API does not answer (not counted).
+/// the API does not answer (not counted), with the Leptos interface while its flag is on.
 pub fn workspace(
     state: AppState,
     plex: Option<(String, Authority)>,
     metrics: &Metrics,
-    web_dir: impl Into<PathBuf>,
+    client: impl Into<crate::client::Interface>,
 ) -> Router {
     routes::router_with_plex_authority(state, plex)
         .layer(metrics.layer())
-        .fallback_service(crate::client::router(web_dir))
+        .fallback_service(crate::client::router(client))
 }
 
 /// The router the process serves: the health routes and `/metrics` on the stable listener,
