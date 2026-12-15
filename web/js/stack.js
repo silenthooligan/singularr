@@ -22,7 +22,7 @@
       adds: 'A manager decides what to grab and upgrade' },
     { id: 'search', label: 'Search', note: 'Release search and the choice of a release', groups: ['managers'],
       adds: 'A manager searches its own indexers and grabs' },
-    { id: 'import', label: 'Import', note: 'Completed downloads placed in a library', groups: ['managers'],
+    { id: 'import', label: 'Import', note: 'Completed downloads placed in a library', groups: ['managers', 'placement'],
       adds: 'A manager imports, renames and writes files' },
     { id: 'requests', label: 'Request sources', note: 'Requests from viewers and their approval', groups: ['requests'],
       adds: 'A request service takes requests and decides approvals' },
@@ -114,6 +114,9 @@
       }
       /* Native imports nothing until the server does: a completed download stays where the client put it. */
       if (r.id === 'import' && path === 'native' && !builtIn && !working.length) line = 'Downloads stay in the download client';
+      /* The placement worker places a Native import's files once the owner allows its Place. */
+      const worker = r.id === 'import' && path === 'native' ? working.find(i => i.type === 'placement') : null;
+      if (worker) line = (worker.actions || []).some(a => a.id === 'place' && a.access === 'act') ? 'Files placed by the placement worker' : 'Placing needs write access';
       if (!state && roleFeeds.length) { state = enabled ? 'feeds' : 'paused'; line = enabled ? `${fmt.num(enabled)} enabled` : ''; }
       if (!state && r.id === 'indexers' && path === 'connected' && ctx.managers) { state = 'managed'; line = 'Indexers kept in each manager'; }
       if (!state) state = builtIn ? 'native' : required ? (r.id === 'indexers' && !ctx.feedsKnown ? 'unknown' : 'missing') : 'off';
@@ -167,15 +170,18 @@
       Settings. types: the integrations answer's types. */
   const managerLinks = types => (types || []).filter(t => t.selectsConnected)
     .map(t => MQ.html`<a class="mq-chip" href="${MQ.to('settings')}#tab=integrations&configure=${encodeURIComponent(t.type)}">${t.label}</a>`);
-  /** Asks before the management path changes to `to`; resolves true when the switch goes ahead. nativeImport: the
-      server imports on Native (the integrations answer says so); without it a completed download stays in the
-      download client. */
-  const confirmPath = (to, nativeImport) => MQ.ask(
+  /** Whether a completed download is copied into a Native library now, as an integrations answer says: the placement
+      worker is configured, answered its last check and may place (its Place is on). */
+  const places = d => (d?.integrations || []).some(i => i.type === 'placement' && configured(i) && i.state === 'ok'
+    && (i.actions || []).some(a => a.id === 'place' && a.access === 'act'));
+  /** Asks before the management path changes to `to`; resolves true when the switch goes ahead. placed: the placement
+      worker copies a completed download into the library (places); else it stays in the download client. */
+  const confirmPath = (to, placed) => MQ.ask(
     to === 'connected' ? 'Switch to the Connected stack?' : 'Switch to Singularr Native?',
     `${to === 'connected' ? 'Radarr and Sonarr decide what to grab and write the files'
-      : nativeImport ? 'Built-in search decides what to grab and built-in import writes the files'
+      : placed ? 'Built-in search decides what to grab and completed downloads are copied into the library'
         : 'Built-in search decides what to grab and completed downloads stay in the download client'}; no title is removed`,
     'Switch path');
 
-  MQ.stack = { ROLES, PRIMARY, NEEDS_MANAGER, build, facts, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
+  MQ.stack = { ROLES, PRIMARY, NEEDS_MANAGER, build, facts, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
 })();

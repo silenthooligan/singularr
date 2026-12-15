@@ -63,10 +63,11 @@ pub const WORKERS: [(&str, usize); 6] = [
 /// delivers the processing sends, the managers' acts (grab, search, import, remove), a download
 /// client's grab, the
 /// worker's changes (limits, pause, cancel, requeue, scan, watch, flow), the processing
-/// controller's writes to the worker (its flows and libraries, its runs' files) and its runs'
-/// hand-back to their managers (a processed file's import, a movie's profile change). Without
-/// the sync (`sync` false) each is held back: it fails before anything is sent. A rule's claim
-/// is settled then.
+/// controller's writes to the worker (its flows and libraries, its runs' files), its runs'
+/// hand-back to their managers (a processed file's import, a movie's profile change) and a
+/// Native import's placement of a file by the placement worker. Without the sync (`sync` false)
+/// each is held back: it fails before anything is sent. A rule's claim is settled then. The
+/// placement also holds by its own switch: its socket and `place`.
 pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
     let acts = crate::processing::sends::with(
         Outbox::new(pool.clone(), journal.clone()),
@@ -79,6 +80,7 @@ pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: 
     let acts = crate::acquire::grabs::with(acts, pool, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, engines, sync);
     let acts = crate::processing::handback::with(acts, pool, engines, sync);
+    let acts = crate::import::place::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
 }
 

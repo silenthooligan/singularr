@@ -1,14 +1,16 @@
 //! The `/api/v1/imports` routes: each Native import with its files, what it waits for and what
 //! the owner can do with it. Retry, Cancel import and Use current settings are Singularr's own
 //! changes (`acquire`, narrowed to `imports`), taken from the owner's workspace alone when a
-//! browser sends them; none of them writes a file or asks a service anything.
+//! browser sends them; a Retry that can lead to a placement needs `placement: place` too. None
+//! of them writes a file or asks a service anything.
 
 use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::{Page, Paging};
+use crate::core::model::{Area, Need, Page, Paging};
 use crate::core::schema::ProblemDoc;
+use crate::engines::access::{PLACE, PLACEMENT};
 use crate::import::model::{ImportQuery, ImportView};
 use crate::import::{self, Asked, store};
 use axum::extract::State;
@@ -69,14 +71,16 @@ async fn answered(state: &AppState, asked: Asked, id: i64) -> AppResult<Response
 }
 
 /// Retry: an import that closed refused, failed, not needed or canceled, or that needs a match,
-/// is examined again from the start; any other open one is looked at now. A canceled import is
-/// opened again by the owner alone, and a Retry asked again within moments is refused. Nothing
-/// is written outside the database.
+/// is examined again from the start; any other open one is looked at now. A file placed before
+/// stays as it is. A canceled import is opened again by the owner alone, and a Retry asked again
+/// within moments is refused. A Retry that can lead to a placement (of any import but a placed
+/// one) needs the `acquire` grant to cover `placement: place` too. Nothing is written outside
+/// the database.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/retry", tag = "acquire",
     params(("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
         (status = 409, description = "The import is imported, or a Retry was asked moments ago", body = ProblemDoc),
-        (status = 403, description = "A key's Retry of a canceled import, or a change from another site", body = ProblemDoc),
+        (status = 403, description = "A key's Retry of a canceled import, a key's Retry that can lead to a placement without `placement: place`, or a change from another site", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn import_retry(
     State(state): State<AppState>,
@@ -85,15 +89,26 @@ async fn import_retry(
 ) -> AppResult<Response> {
     // Reopening a canceled import is the owner's alone: the import says whether it is one.
     let owner = caller.owner_only("Reopening a canceled import").is_ok();
-    let asked = import::retry(&state.pool, &state.journal, id, &caller.actor(), owner).await?;
+    // A Retry can lead to a placement: the import says whether it can.
+    let places = caller.allows(Need::act(Area::Acquire, PLACEMENT, PLACE));
+    let asked = import::retry(
+        &state.pool,
+        &state.journal,
+        id,
+        &caller.actor(),
+        owner,
+        places,
+    )
+    .await?;
     answered(&state, asked, id).await
 }
 
-/// Cancel import: an open import closes canceled. Nothing was placed.
+/// Cancel import: an open import closes canceled before any placement is asked. One placing or
+/// placed goes on.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/cancel", tag = "acquire",
     params(("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
-        (status = 409, description = "The import is closed", body = ProblemDoc),
+        (status = 409, description = "The import is closed, placing or placed", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn import_cancel(
     State(state): State<AppState>,
@@ -105,18 +120,23 @@ async fn import_cancel(
 }
 
 /// Use current settings: an open import goes by its library's revision now, and its files are
-/// decided again under it.
+/// decided again under it. At `decided` or `named` it can lead to a placement: it needs the
+/// `acquire` grant to cover `placement: place` too.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/use-current", tag = "acquire",
     params(("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
-        (status = 409, description = "The import is closed, or its library is archived, not Native or unchanged", body = ProblemDoc),
-        (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+        (status = 409, description = "The import is closed, placing or placed, or its library is archived, not Native or unchanged", body = ProblemDoc),
+        (status = 403, description = "A key's Use current settings at `decided` or `named` without `placement: place`, or a change from another site", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
 async fn import_use_current(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
-    let asked = import::use_current(&state.pool, &state.journal, id, &caller.actor()).await?;
+    // Deciding and naming again can lead to a placement: the import says whether it can.
+    let places = caller.allows(Need::act(Area::Acquire, PLACEMENT, PLACE));
+    let asked =
+        import::use_current(&state.pool, &state.journal, id, &caller.actor(), places).await?;
     answered(&state, asked, id).await
 }
 
@@ -142,6 +162,7 @@ pub fn router() -> Router<AppState> {
     components(schemas(
         ImportView,
         crate::import::model::ImportFileView,
+        crate::import::model::ImportReceipt,
         crate::import::model::ImportLibrary,
         crate::import::model::Decided,
         crate::import::model::Probed,

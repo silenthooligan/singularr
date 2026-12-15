@@ -274,6 +274,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("import_refused", "import.refused"),
     ("import_failed", "import.failed"),
     ("import_closed", "import.closed"),
+    ("file_imported", "file.imported"),
     ("search_sent", "release.searched"),
     ("release_grabbed", "release.grabbed"),
     ("search_decided", "release.decided"),
@@ -783,6 +784,8 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 Some("matched") => "Matched",
                 Some("decided") => "Decided",
                 Some("named") => "Named",
+                Some("placing") => "Placing",
+                Some("placed") => "Placed",
                 _ => "Import moved",
             };
             labeled(step, text(b, "detail").map(str::to_string))
@@ -793,6 +796,12 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "import_failed" => labeled("Import failed", text(b, "reason").map(str::to_string)),
         "import_closed" if text(b, "to") == Some("cancelled") => "Import canceled".to_string(),
         "import_closed" => labeled("Import closed", text(b, "reason").map(str::to_string)),
+        // A file the placement worker installed, read back and recorded: its name and folder in
+        // the library, as a manager's import reads.
+        "file_imported" => match text(b, "destination").and_then(|d| d.rsplit_once('/')) {
+            Some((folder, name)) => format!("{name} into {folder}"),
+            None => labeled("Imported", text(b, "file").map(str::to_string)),
+        },
         // What the owner asked of a manager.
         "search_sent" => {
             let who = integration("manager");

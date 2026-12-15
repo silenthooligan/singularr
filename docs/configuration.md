@@ -58,7 +58,7 @@ SINGULARR_NATIVE_SHOW_ROOT=/library/shows
 SINGULARR_NATIVE_DOWNLOAD_ROOT=/downloads/complete
 ```
 
-Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. The read-only container filesystem can still use writable library bind mounts. Give the container user (UID 10001 in the standard image) the required permissions on those host folders. Use a read-only download mount when Singularr only reads completed files.
+Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. Singularr only reads them: the [placement worker](#place-a-native-import) is the one process that writes in a Native library, so mount all three read-only. Give the container user (UID 10001 in the standard image) read access to those host folders.
 
 ```yaml
 services:
@@ -67,10 +67,12 @@ services:
       - type: bind
         source: /srv/media/movies
         target: /library/movies
+        read_only: true
         bind: { create_host_path: false }
       - type: bind
         source: /srv/media/shows
         target: /library/shows
+        read_only: true
         bind: { create_host_path: false }
       - type: bind
         source: /srv/downloads/complete
@@ -94,6 +96,83 @@ A manager mapping row includes `mappingAssessment`. Automations can use these st
 | `ambiguousClient` | Multiple potential clients or completed folders share that host. |
 | `uncomparablePath` | A client was identified, but either path was unavailable, invalid or in a different path format. |
 
+
+### Place a Native import
+
+Singularr examines a completed download, matches and decides each file and names its slot in the library. The placement worker then places each file. It makes a missing title or season folder (mode `0750`, or `2750` inside a setgid folder, with the worker's group), copies the download's file into the empty slot (a clone where the filesystem can make one) and never changes the download. Singularr then reads the placed file back through its own read-only mount: it must be a regular file of the download's size whose sampled print (sixteen blocks of 1 MiB) matches the download's. It records the worker's receipt, which holds the SHA-256 the worker verified before installing the file. Activity shows the import as Importing, with the file at Placing and then Placed.
+
+The worker sees the download root and the movie and show mounts at the same container paths as the workspace: the values of `SINGULARR_NATIVE_DOWNLOAD_ROOT`, `SINGULARR_NATIVE_MOVIE_ROOT` and `SINGULARR_NATIVE_SHOW_ROOT`, so each library's destination folders lie under its mount for both. List the mounts as `libraries` and the download root as `staging` in the worker's `roots.json`:
+
+```json
+{"libraries":["/library/movies","/library/shows"],"staging":["/downloads/complete"]}
+```
+
+For example, place the following in `compose.native.yml` with the `compose.storage.yml` above, and apply both with `docker compose -f docker-compose.yml -f compose.storage.yml -f compose.native.yml up -d`. The worker mounts the libraries with write access and the downloads read-only. Set `SINGULARR_PLACEMENT_UID` and `SINGULARR_PLACEMENT_GID` in `.env` to the library's owner and group. Singularr joins that group to read the placed files, and Plex and every other reader of the libraries need it too. The worker also joins group `10001`: the image gives its socket folder, `/run/singularr-placement`, to that group with mode `2770`, so the worker can create its socket there whatever user it runs as.
+
+```yaml
+services:
+  singularr:
+    group_add: ["${SINGULARR_PLACEMENT_GID:-10001}"]
+    environment:
+      SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
+    volumes:
+      - placement-ipc:/run/singularr-placement:ro
+
+  placement-worker:
+    image: ghcr.io/silenthooligan/singularr:${SINGULARR_VERSION:-beta}
+    command: [/app/singularrd, placement-worker]
+    restart: unless-stopped
+    read_only: true
+    network_mode: none
+    user: "${SINGULARR_PLACEMENT_UID:-10001}:${SINGULARR_PLACEMENT_GID:-10001}"
+    group_add: ["10001"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      SINGULARR_PLACEMENT_CONFIG: /etc/singularr-placement/roots.json
+      SINGULARR_PLACEMENT_SOCKET: /run/singularr-placement/worker.sock
+    configs:
+      - source: placement-roots
+        target: /etc/singularr-placement/roots.json
+    volumes:
+      - placement-ipc:/run/singularr-placement
+      - type: bind
+        source: /srv/media/movies
+        target: /library/movies
+        bind: { create_host_path: false }
+      - type: bind
+        source: /srv/media/shows
+        target: /library/shows
+        bind: { create_host_path: false }
+      - type: bind
+        source: /srv/downloads/complete
+        target: /downloads/complete
+        read_only: true
+        bind: { create_host_path: false }
+    healthcheck:
+      test: [CMD, /app/singularrd, placement-health]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+configs:
+  placement-roots:
+    file: ./roots.json
+
+volumes:
+  placement-ipc:
+```
+
+Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
+
+- A file goes only into an empty slot. An import whose slot another file holds waits with **Name in use**.
+- Before each placement, the worker checks that it can read the download, that the slot lies under one of its libraries, on that library's own volume and not a mount inside it, with at most the title and season folders missing, that it can write there and that the volume has room for the file. A refusal holds the import with the worker's reason, and nothing is written.
+- The placement is sent once. After a restart of either process, Singularr asks the worker for the same placement's receipt, and the worker answers with the file it placed: one file and one receipt, whichever process stopped.
+- The placed file has one name. The worker keeps a small record of each placement in `.singularr-recovery` inside the library, but no second name or copy of the file, so deleting the file from the library frees its space.
+- A download that changed after it was examined is examined again and placed as it is. Each file stands for itself: a file already placed keeps its place and its receipt, and only the files that changed are examined again. When the download is then removed, the import fails with **Download removed** and its timeline says which files were placed and which were not; the placed files stay in the library.
+- A placed file that reads back otherwise stays where it is, and the import fails with **Placed file differs** once no other file of it is being placed. The files placed beside it keep their receipts.
+- A grab asked for with an API key is placed only while the key's **Acquire** grant includes the placement worker's `place` action. A key that lacks it leaves the import waiting with **Not in the key's grants**. A key's Retry of an import needs that action too, unless the import is already placed, and so does a key's **Use current settings** while the import is Decided or Named.
+- Remote path mapping between the download client, the worker and Singularr is not supported: mount each folder at the same path in every container.
 
 ### Give someone access to Requests
 
@@ -263,6 +342,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr | `edit` Change a movie's profile and folder |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place a download's file in a library, a Native import's |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.

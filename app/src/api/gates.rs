@@ -574,8 +574,12 @@ pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
     let client_grab = action == crate::acquire::grabs::GRAB
         && state.config.downloads.iter().any(|c| c.id == integration);
+    // The placement worker's `place`: an import's, Acquire's.
+    let placement =
+        integration == crate::engines::access::PLACEMENT && action == crate::engines::access::PLACE;
     if (state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action))
         || client_grab
+        || placement
     {
         Area::Acquire
     } else {
@@ -623,6 +627,23 @@ pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
                         actions,
                     });
                 }
+            }
+            // The placement worker, when its socket is configured: its `place` is Acquire's.
+            if let Some(worker) = crate::engines::access::placement(&state.config)
+                && area_of_action(state, &worker.id, crate::engines::access::PLACE) == *area
+            {
+                integrations.push(GrantableIntegration {
+                    id: worker.id.clone(),
+                    name: worker.name.clone(),
+                    actions: worker
+                        .actions
+                        .iter()
+                        .map(|a| GrantableAction {
+                            id: a.id.to_string(),
+                            label: a.label.to_string(),
+                        })
+                        .collect(),
+                });
             }
             GrantableArea {
                 area: *area,

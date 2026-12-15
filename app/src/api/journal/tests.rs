@@ -606,6 +606,18 @@ fn every_kind() -> Vec<Event> {
             import(json!({"from": "decided", "to": "not_needed", "reason": "Not an upgrade"})),
         ),
         ev(
+            "file_imported",
+            "download",
+            "AB12",
+            "imports",
+            import(
+                json!({"file": "Breaking.Bad.S01E03.mkv", "source": "/downloads/AB12/Breaking.Bad.S01E03.mkv",
+                       "destination": "/shows/Breaking Bad (2008)/Season 01/Breaking Bad - S01E03.mkv",
+                       "receipt": {"id": "6f1c", "path": "/shows/Breaking Bad (2008)/Season 01/Breaking Bad - S01E03.mkv"},
+                       "act": 41, "mode": "copy"}),
+            ),
+        ),
+        ev(
             "monitoring_changed",
             "title",
             "7",
@@ -644,6 +656,10 @@ fn an_import_reads_by_its_steps() {
         "Import waiting: Needs the library placement worker"
     );
     assert_eq!(line("import_closed"), "Import closed: Not an upgrade");
+    assert_eq!(
+        line("file_imported"),
+        "Breaking Bad - S01E03.mkv into /shows/Breaking Bad (2008)/Season 01"
+    );
 }
 
 /// A manager's act reads by its label: what it does, then why it failed.

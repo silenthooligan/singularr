@@ -2,6 +2,8 @@
 
 The workspace approves a file and the placement worker installs it. This overlay requires an image built with the placement worker. Only the worker mounts the selected library with write access. It receives work over a Unix socket and requires no network, database password or manager API key. Singularr asks Radarr or Sonarr to rescan the specific movie or series and verifies the manager's resulting file.
 
+On a Native installation the same worker places each imported download's file into its library. Its mounts and roots for that are in [Configuration, Place a Native import](configuration.md#place-a-native-import).
+
 ## Mount one library
 
 1. Choose a library directory and a separate processing queue on the same filesystem. The controller uses that filesystem to select the queue for an existing flow. Use the same absolute container paths that your manager and processing service report. Singularr stages a read-only copy of the approved input in the processing queue. Copy-on-write filesystems can share its data blocks. Allow space for a full source copy on other filesystems.

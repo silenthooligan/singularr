@@ -14,7 +14,8 @@ const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.lib
 
 const FILE: &str = "SELECT f.import_id, f.ordinal, f.relative, f.source, f.size_bytes, f.version,
         f.print, f.links, f.kind, f.probe, f.season, f.episodes, f.cut, f.cut_label, f.matched_by,
-        f.decision, f.destination, f.convention, f.state, f.reason
+        f.decision, f.destination, f.convention, f.state, f.reason, f.content, f.placement,
+        f.act_id, f.receipt, f.placed_at
     FROM native_import_files f";
 
 /// An import for every completed download a confirmed grab names that no import names yet, with
@@ -211,13 +212,14 @@ pub async fn write(conn: &mut PgConnection, id: i64, w: &Write<'_>) -> Result<()
     .map(|_| ())
 }
 
-/// Replace an import's files, in the caller's transaction.
+/// Replace an import's files, in the caller's transaction. A placed file is the library's record
+/// of what it placed: its row and receipt stay as they are, whatever the files given.
 pub async fn put_files(
     conn: &mut PgConnection,
     id: i64,
     files: &[FileRow],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM native_import_files WHERE import_id = $1")
+    sqlx::query("DELETE FROM native_import_files WHERE import_id = $1 AND state <> 'placed'")
         .bind(id)
         .execute(&mut *conn)
         .await?;
@@ -225,7 +227,8 @@ pub async fn put_files(
         let mut qb = QueryBuilder::<Postgres>::new(
             "INSERT INTO native_import_files (import_id, ordinal, relative, source, size_bytes,
                  version, print, links, kind, probe, season, episodes, cut, cut_label, matched_by,
-                 decision, destination, convention, state, reason) ",
+                 decision, destination, convention, state, reason, content, placement, act_id,
+                 receipt, placed_at) ",
         );
         qb.push_values(chunk, |mut b, f| {
             b.push_bind(id)
@@ -247,11 +250,50 @@ pub async fn put_files(
                 .push_bind(&f.destination)
                 .push_bind(&f.convention)
                 .push_bind(&f.state)
-                .push_bind(&f.reason);
+                .push_bind(&f.reason)
+                .push_bind(&f.content)
+                .push_bind(&f.placement)
+                .push_bind(f.act_id)
+                .push_bind(&f.receipt)
+                .push_bind(f.placed_at);
         });
+        qb.push(" ON CONFLICT (import_id, ordinal) DO NOTHING");
         qb.build().execute(&mut *conn).await?;
     }
     Ok(())
+}
+
+/// The placements made of an import's file, by their keys: how many, how many the worker
+/// refused since the last Retry, and the last failure's words.
+pub async fn place_tries(
+    pool: &PgPool,
+    import: i64,
+    ordinal: i32,
+) -> Result<(i64, i64, Option<String>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT count(a.id),
+                count(a.id) FILTER (WHERE a.state = 'failed' AND a.error_class = 'refused'
+                                      AND a.created_at > coalesce(i.retried_at, '-infinity')),
+                (array_agg(a.error ORDER BY a.id DESC) FILTER (WHERE a.state = 'failed'))[1]
+           FROM native_imports i
+           LEFT JOIN acts a ON a.idempotency_key LIKE $2
+          WHERE i.id = $1
+          GROUP BY i.id",
+    )
+    .bind(import)
+    .bind(format!("import:{import}:place:{ordinal}:%"))
+    .fetch_optional(pool)
+    .await
+    .map(|r| r.unwrap_or((0, 0, None)))
+}
+
+/// Another act holds a placement's slot (its open key): pending, in hand or unconfirmed.
+pub async fn slot_held(pool: &PgPool, open_key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM acts WHERE open_key = $1 AND state = ANY($2))")
+        .bind(open_key)
+        .bind(crate::core::outbox::HOLDING.to_vec())
+        .fetch_one(pool)
+        .await
 }
 
 /// A download as the client last listed it, for an import that reads it.

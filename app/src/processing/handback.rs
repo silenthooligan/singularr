@@ -1909,6 +1909,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         staged: target.clone(),
         expected,
         output: output_content,
+        folders: 0,
     };
     let root = &root.path;
     let act = NewAct {

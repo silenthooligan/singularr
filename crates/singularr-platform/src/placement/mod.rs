@@ -125,6 +125,18 @@ pub struct Placement {
     /// None is an authorized recovery into an empty library slot.
     pub expected: Option<Content>,
     pub output: Content,
+    /// How many missing folders above an empty slot the worker makes, [`FOLDERS`] at most: an
+    /// import's title folder and season folder. Left out at 0, so the intent of every placement
+    /// before imports keeps its bytes.
+    #[serde(default, skip_serializing_if = "no_folders")]
+    pub folders: u8,
+}
+
+/// The most folders a placement makes: the title's and a season folder.
+pub const FOLDERS: u8 = 2;
+
+fn no_folders(folders: &u8) -> bool {
+    *folders == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

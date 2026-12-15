@@ -7,8 +7,9 @@
 //! needs the owner or a key whose `settings` grant covers Singularr's `settings`; a person's own
 //! values (their appearance) need a person who signs in; what Singularr may do with an
 //! integration (`read`, or `act`) is changed by the owner or a key whose `settings` grant covers
-//! Singularr's `access` (`api::gates`). Nothing here writes to an engine: saves go to Singularr's
-//! own tables, each with a journal event.
+//! Singularr's `access` (`api::gates`), but writing into a library (the placement worker's
+//! `place`) is switched on by the owner alone. Nothing here writes to an engine: saves go to
+//! Singularr's own tables, each with a journal event.
 
 use super::panels::{
     self, CacheView, CheckEntry, IntegrationDetail, IntegrationPanel, IntegrationPanels,
@@ -209,6 +210,23 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
             )
         })
         .collect();
+    if let Some(listed) = crate::engines::access::placement(&state.config) {
+        let mut panel = panels::placement_panel(
+            &state.engines.access.of(&listed.id),
+            state.config.placement_socket.as_deref().unwrap_or_default(),
+        );
+        // Listed by a ping now, 2 s at most as a Test: the worker answers or it does not,
+        // whatever the last Test said.
+        let started = std::time::Instant::now();
+        let pinged = crate::import::place::ping(state.config.placement_socket.as_deref()).await;
+        panel.last_check = Some(Utc::now());
+        panel.latency_ms = i32::try_from(started.elapsed().as_millis()).ok();
+        if let Err(why) = pinged {
+            panel.state = "down".to_string();
+            panel.detail = why;
+        }
+        out.push(panel);
+    }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
             let mut panel =
@@ -506,6 +524,15 @@ async fn integration_detail(
         .ok_or_else(|| AppError::not_found(format!("There is no integration `{id}`.")))?;
     let settings = match state.config.integration(id) {
         Some(i) => integration_fields(state, caller, i),
+        // The placement worker: its socket, from its variable.
+        None if id == crate::engines::access::PLACEMENT => {
+            let mut f = own_field(id, "socket", "Socket", "text", "connection");
+            f.set = Some(true);
+            f.env = panel.env.clone();
+            f.source = "environment".to_string();
+            f.help = "Read from the environment".to_string();
+            vec![f]
+        }
         None => {
             // A metadata provider: its key, from its variable.
             let mut f = own_field(
@@ -583,11 +610,14 @@ async fn integration_detail(
 /// Say what Singularr may do with an integration: every action at once (`{"access": "act"}`)
 /// or action by action (`{"actions": {"grab": "act"}}`). It is in force at once, without a
 /// restart. Each action that changes is an `integration_access_changed` event.
-/// 400 for a type Singularr has no action for, or an action the type does not have. 409 when the
-/// environment or the instance file fixes the access, naming the variable or the file.
+/// 400 for a type Singularr has no action for, or an action the type does not have. 403 for a key
+/// that would switch the placement worker's `place` on: writing into a library is the owner's
+/// alone. 409 when the environment or the instance file fixes the access, naming the variable or
+/// the file.
 #[utoipa::path(patch, path = "/api/v1/integrations/{id}", tag = "system", request_body = IntegrationPatch,
     params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationDetail), (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc),
+    responses((status = 200, body = IntegrationDetail), (status = 400, body = ProblemDoc),
+        (status = 403, description = "A key whose `settings` grant does not cover Singularr's `access`, or a key that would switch the placement worker's `place` on", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "The environment or the instance file fixes it", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn integration_patch(
     State(state): State<AppState>,
@@ -617,7 +647,8 @@ async fn integration_patch(
         }
     };
     let missing = || AppError::not_found(format!("There is no integration `{id}`."));
-    if state.config.integration(&id).is_none() {
+    let worker = crate::engines::access::placement(&state.config).is_some_and(|w| w.id == id);
+    if state.config.integration(&id).is_none() && !worker {
         // A metadata provider is listed with the integrations: it is asked for records and
         // nothing else.
         let provider = state
@@ -629,6 +660,20 @@ async fn integration_patch(
             Some(p) => AppError::bad_request(format!("{} is read-only.", p.name)),
             None => missing(),
         });
+    }
+    // Writing into a library is the owner's to switch on: a key may keep `place` read-only. The
+    // platform's owner check, as the import's reopening asks it (`api::imports`).
+    let place_on = match &asked {
+        Asked::All(access) => *access == Access::Act,
+        Asked::Each(each) => each.iter().any(|(action, access)| {
+            action == crate::engines::access::PLACE && *access == Access::Act
+        }),
+    };
+    if worker && place_on && caller.owner_only("Writing into a library").is_err() {
+        return Err(AppError::Forbidden(
+            "Writing into a library is the owner's to switch on: a key cannot set `place` to `act`."
+                .to_string(),
+        ));
     }
     let book = &state.engines.access;
     let actor = caller.actor();
@@ -817,6 +862,12 @@ async fn integration_test(
         }
         None if id == "tvdb" => {
             return Ok(refused("Not tested"));
+        }
+        // The placement worker: a ping on its socket, which reads and writes nothing.
+        None if crate::engines::access::placement(&state.config).is_some_and(|w| w.id == id) => {
+            crate::import::place::ping(state.config.placement_socket.as_deref())
+                .await
+                .map(|()| (None, "Placement worker".to_string()))
         }
         None => {
             return Err(AppError::not_found(format!(

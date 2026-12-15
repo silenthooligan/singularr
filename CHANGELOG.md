@@ -6,6 +6,7 @@ change settings or behavior.
 ## Unreleased
 
 - Memory: the server uses the mimalloc allocator, which gives freed memory back to the system where glibc's malloc kept what it once held. The location database of Statistics is read when a lookup needs it and let go after 10 minutes without one, instead of staying in memory. `/metrics` reports the process's memory: `process_resident_memory_bytes`, `process_resident_memory_anonymous_bytes` and `process_resident_memory_peak_bytes`.
+- Native import places files: a completed download of a Native grab is examined, each file is matched, decided and named, and the placement worker copies it into its empty slot in the library (a clone where the filesystem can make one) once the owner switches the worker's **Place a download's file in a library** to write access. The download is never changed, an occupied slot is never written, and Activity follows each file through Placing and Placed. An API key's grab, Retry or Use current settings needs its `acquire` grant to include the worker's `place` action, and only the owner can switch Place on. The mounts and the worker's Compose service are in Configuration, Place a Native import.
 
 ## 0.2.3 (beta)
 

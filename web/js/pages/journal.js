@@ -16,13 +16,13 @@
     'download.forced': ['Import anyway', 'warn'], 'download.dropped': ['Removed from queue', 'mute'], 'release.searched': ['Search accepted', 'info'], 'release.grabbed': ['Release grabbed', 'info'],
     'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'],
     'file.added': ['File imported', 'ok'], 'file.upgraded': ['Upgraded', 'ok'], 'file.replaced': ['File replaced', 'ok'], 'file.changed': ['File changed', 'mute'], 'file.rescored': ['Score changed', 'mute'], 'file.removed': ['File removed', 'mute'],
-    'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'],
+    'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'], 'file.imported': ['Imported', 'ok'],
     'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'],
     'key.created': ['Key created', 'info'], 'key.used': ['Key used', 'mute'], 'key.revoked': ['Key revoked', 'mute'], 'policy.changed': ['Policy changed', 'proc'], 'policy.saved': ['Profiles saved', 'proc'], 'setting.changed': ['Setting changed', 'proc'],
     'guide.updated': ['Guide catalog updated', 'info'],
     'album.added': ['Album added', 'ok'], 'album.removed': ['Album removed', 'mute'],
     'tape.added': ['Recording added', 'ok'], 'tape.missing': ['Recording missing', 'bad'], 'tape.moved': ['Recording moved', 'mute'], 'tape.annotated': ['Notes changed', 'mute'],
-    'download.grabbed': ['Grabbed', 'info'], 'download.failed': ['Download failed', 'bad'], 'file.imported': ['Imported', 'ok'], 'sync.completed': ['Synced', 'mute'],
+    'download.grabbed': ['Grabbed', 'info'], 'download.failed': ['Download failed', 'bad'], 'sync.completed': ['Synced', 'mute'],
   };
   const TONE_KEY = { ok: 'ok', info: 'approved', warn: 'requested', bad: 'failed', proc: 'processing', mute: 'declined' };
   const kindOf = k => KINDS[k] || [fmt.cap(String(k || 'event').replace(/[._]/g, ' ')), 'mute'];

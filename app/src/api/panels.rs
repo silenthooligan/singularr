@@ -528,6 +528,43 @@ pub fn provider_panel(
     }
 }
 
+/// The placement worker as an integration: configured by its socket's variable, asked for its
+/// health by a ping and, once the owner switches `place` on, for an import's placements.
+pub fn placement_panel(
+    access: &crate::engines::access::AccessState,
+    socket: &str,
+) -> IntegrationPanel {
+    let actions = access.action_views();
+    IntegrationPanel {
+        id: crate::engines::access::PLACEMENT.to_string(),
+        kind: crate::engines::access::PLACEMENT.to_string(),
+        group: crate::engines::access::PLACEMENT.to_string(),
+        name: "Placement worker".to_string(),
+        role: "library placement".to_string(),
+        state: "ok".to_string(),
+        detail: "Configured".to_string(),
+        version: None,
+        address: Some(socket.to_string()),
+        source: "environment".to_string(),
+        env: Some("SINGULARR_PLACEMENT_SOCKET".to_string()),
+        file: None,
+        editable: false,
+        configured: true,
+        last_check: None,
+        last_sync: None,
+        latency_ms: None,
+        latency: Vec::new(),
+        counts: Value::Object(Default::default()),
+        reads: Vec::new(),
+        writes: actions.iter().map(|a| a.label.clone()).collect(),
+        error: None,
+        jobs: Vec::new(),
+        access: access.access.as_str().to_string(),
+        access_source: access.source.to_string(),
+        actions,
+    }
+}
+
 // Libraries --------------------------------------------------------------------------------------
 
 /// One library, as the Settings page lists it.

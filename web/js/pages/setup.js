@@ -480,7 +480,7 @@
           if (pathChanges && !skip) {
             if (!pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'))) { say('Select the current management path to continue.'); return; }
             if (picked === 'connected' && !installedManagers().length) { $('[data-path-error]', root).textContent = MQ.stack.NEEDS_MANAGER; return; }
-            if (!await MQ.stack.confirmPath(picked, !!ints?.nativeImport)) return;
+            if (!await MQ.stack.confirmPath(picked, MQ.stack.places(ints))) return;
             savingPath = true;
             for (const radio of $$('input[name="managementPath"]', root)) radio.disabled = true;
             if (!tracking) {

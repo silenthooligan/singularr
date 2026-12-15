@@ -1,9 +1,10 @@
 //! Native import (GitHub #13, `.agent/topics/import-design.md`): a finished download a confirmed grab
-//! names, taken into the Native library the grab was for. This part reads: it records the import,
-//! examines the download, matches its files to the title, its exact episodes and its cut, decides
-//! each against what the library holds and names where each would go. It writes nothing outside
-//! the database and asks no service to change anything: every file to place waits at `named` for
-//! the placement worker and its write access (part 2).
+//! names, taken into the Native library the grab was for. It records the import, examines the
+//! download, matches its files to the title, its exact episodes and its cut, decides each against
+//! what the library holds and names where each would go; then the placement worker places each
+//! named file into its empty slot ([`place`], part 2). The workspace itself writes nothing outside
+//! the database: a library is written by the worker alone, once the owner switches its `place`
+//! on, and the import stays open at `placed` for the media server (part 3).
 //!
 //! - **The record.** One import per grab act (`native_imports.grab_act_id`), written with the
 //!   grab's facts in one transaction: a second pass, a restart or a second process finds the row
@@ -34,6 +35,7 @@ pub mod examine;
 pub mod matching;
 pub mod model;
 pub mod name;
+pub mod place;
 pub mod store;
 
 use self::decide::{Found, Verdict};
@@ -98,21 +100,24 @@ pub const OVERLAP: &str = "Download folder overlaps the library";
 pub const CATEGORY: &str = "Download category changed";
 pub const RETRIED: &str = "Retry already requested";
 pub const ADDED_AGAIN: &str = "Download added again";
+pub const PLACING: &str = "Placement in progress";
 
 /// How long after a Retry another is refused.
 const RETRY_COOLDOWN: i64 = 30;
 /// How long a pass starts steps: past it, the imports left wait for the next pass.
 const BUDGET: Duration = Duration::from_secs(60);
 
-/// The wait classes that need nothing of the owner: the stop of this part, and what clears on its
-/// own or waits for a later part. Activity shows them as Waiting, not as needing attention.
+/// The wait classes that need nothing of the owner: an installation without the placement worker,
+/// what clears on its own (a copy the worker has in hand among it) or waits for a later part.
+/// Activity shows them as Waiting, not as needing attention. `place` read-only is the owner's to
+/// switch on: it needs attention.
 pub const EXPECTED: [&str; 6] = [
     "no_placement_worker",
-    "read_only",
     "incomplete",
     "download_changed",
     "upgrade_held",
     "protected",
+    "receipt_pending",
 ];
 
 /// Whether a wait of this class needs nothing of the owner.
@@ -126,6 +131,8 @@ fn next_look(class: &str, waited: i64) -> Option<i64> {
     match class {
         "upgrade_held" | "protected" | "current_unknown" | "several_folders" => Some(15 * 60),
         "no_running_time" | "no_episode_list" => Some(waited.clamp(60, 60 * 60)),
+        // A copy the worker has in hand: its receipt is read again each minute.
+        "receipt_pending" => Some(60),
         _ => None,
     }
 }
@@ -168,8 +175,6 @@ pub struct ImportDeps {
     /// `SINGULARR_NATIVE_DOWNLOAD_ROOT`: the folder of completed downloads as the workspace sees
     /// it.
     pub downloads: Option<String>,
-    /// `SINGULARR_PLACEMENT_SOCKET` is set.
-    pub placement: bool,
     pub policy: PolicyHandle,
     pub editions: Arc<EditionList>,
     pub metadata: Arc<ProviderSet>,
@@ -177,6 +182,13 @@ pub struct ImportDeps {
     pub names: Arc<HashMap<String, String>>,
     /// The held videos' probes, kept from pass to pass while each video's version stands.
     pub probes: decide::Probes,
+    /// `SINGULARR_PLACEMENT_SOCKET`: the placement worker's socket.
+    pub socket: Option<std::path::PathBuf>,
+    /// What Singularr may do with each integration, read again at each pass: the worker's
+    /// `place` among them.
+    pub access: Arc<crate::engines::access::AccessBook>,
+    /// The outbox the placements' acts are enqueued in.
+    pub outbox: crate::core::outbox::Outbox,
 }
 
 impl ImportDeps {
@@ -188,11 +200,27 @@ impl ImportDeps {
         editions: Arc<EditionList>,
         metadata: Arc<ProviderSet>,
     ) -> ImportDeps {
+        let socket = config
+            .placement_socket
+            .clone()
+            .map(std::path::PathBuf::from);
+        let access = Arc::new(crate::engines::access::access_book(
+            config,
+            &crate::core::outbound::Allowlist::default(),
+        ));
+        let outbox = place::own(
+            crate::core::outbox::Outbox::new(pool.clone(), journal.clone()),
+            place::Placing::own(
+                pool.clone(),
+                access.clone(),
+                socket.clone(),
+                config.sync.enabled,
+            ),
+        );
         ImportDeps {
             pool,
             journal,
             downloads: config.native_storage.downloads.clone(),
-            placement: config.placement_socket.is_some(),
             policy,
             editions,
             metadata,
@@ -204,6 +232,9 @@ impl ImportDeps {
                     .collect(),
             ),
             probes: decide::Probes::default(),
+            socket,
+            access,
+            outbox,
         }
     }
 }
@@ -249,6 +280,8 @@ impl Report {
 /// One pass: an import for each completed download a confirmed grab names, then one step for each
 /// open import due a look, those looked at longest ago first, until the pass's time budget.
 pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
+    // What the owner switched since the last pass, the placement worker's `place` among it.
+    deps.access.load(&deps.pool).await?;
     let mut tx = deps.journal.begin(&deps.pool).await?;
     let started = store::start(tx.conn()).await?;
     let events: Vec<NewEvent> = started
@@ -296,6 +329,10 @@ struct Next {
     library_revision: i64,
     /// The step in words, for the timeline: `1 video file, 2 skipped`.
     detail: Option<String>,
+    /// The acts of placement to enqueue with the step, by file: each file's act is recorded on it.
+    acts: Vec<(i32, crate::core::outbox::NewAct)>,
+    /// Events of the step beside its move: a file imported.
+    events: Vec<NewEvent>,
 }
 
 impl Next {
@@ -310,6 +347,8 @@ impl Next {
             size_bytes: row.size_bytes,
             library_revision: row.library_revision,
             detail: None,
+            acts: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -354,7 +393,7 @@ async fn commit(
     deps: &ImportDeps,
     row: &ImportRow,
     files: &[FileRow],
-    next: Next,
+    mut next: Next,
     actor: &str,
 ) -> Result<bool, sqlx::Error> {
     let wait = next.wait.as_ref().map(|w| (w.class, w.reason.as_str()));
@@ -365,7 +404,12 @@ async fn commit(
         .waiting_since
         .filter(|_| same_class)
         .map_or(0, |since| (chrono::Utc::now() - since).num_seconds());
-    let look = wait.and_then(|(class, _)| next_look(class, waited));
+    // An import at `placed` waits for the media server's part: looked at seldom.
+    let look = match wait {
+        Some((class, _)) => next_look(class, waited),
+        None if next.state == "placed" => Some(15 * 60),
+        None => None,
+    };
     if next.state == row.state
         && wait == had
         && !files_changed
@@ -373,6 +417,8 @@ async fn commit(
         && next.size_bytes == row.size_bytes
         && next.library_revision == row.library_revision
         && next.closed_why == row.closed_why
+        && next.acts.is_empty()
+        && next.events.is_empty()
     {
         if let Some(seconds) = look {
             store::look_later(&deps.pool, row.id, seconds).await?;
@@ -397,6 +443,21 @@ async fn commit(
         },
     )
     .await?;
+    // Each placement's act in the transaction of its intent. A key or an open key another act
+    // holds writes nothing: the next pass looks again.
+    for (ordinal, new) in std::mem::take(&mut next.acts) {
+        let act = match deps.outbox.enqueue(&mut tx, new).await {
+            Ok(
+                crate::core::outbox::Enqueued::New(act) | crate::core::outbox::Enqueued::Same(act),
+            ) => act,
+            Ok(crate::core::outbox::Enqueued::Open(_))
+            | Err(crate::core::outbox::EnqueueError::Mismatch(_)) => return Ok(false),
+            Err(crate::core::outbox::EnqueueError::Db(e)) => return Err(e),
+        };
+        if let Some(f) = next.files.iter_mut().find(|f| f.ordinal == ordinal) {
+            f.act_id = Some(act.id);
+        }
+    }
     if files_changed {
         store::put_files(tx.conn(), row.id, &next.files).await?;
     }
@@ -434,6 +495,7 @@ async fn commit(
             json!({"state": next.state, "class": class, "reason": reason}),
         ));
     }
+    events.append(&mut next.events);
     if !events.is_empty() {
         tx.append(events).await?;
     }
@@ -549,6 +611,12 @@ async fn plan(
     listings: &decide::Listings,
 ) -> Result<Next, sqlx::Error> {
     let mut next = Next::of(row, files);
+    // A placement under way or done is read whatever the download does now.
+    match row.state.as_str() {
+        "placing" => return place::placing(deps, row, next).await,
+        "placed" => return Ok(next),
+        _ => {}
+    }
     let listed = store::listed(&deps.pool, row).await?;
     // Until it is examined, the grab's download is read where its client lists it now.
     if row.state == "found"
@@ -569,14 +637,15 @@ async fn plan(
         "examined" | "unmatched" | "matched" | "decided" | "named" => {
             match verify(&root, &below, files, listed.is_some()).await {
                 Verified::Same => {}
-                Verified::Changed => {
-                    let mut next = next
-                        .to("found")
-                        .waiting(Wait::of("download_changed", CHANGED));
-                    next.files = Vec::new();
-                    return Ok(next.detail(CHANGED.to_string()));
+                Verified::Changed => return Ok(changed(next)),
+                Verified::Removed => {
+                    let left = unplaced(&next.files);
+                    let closed = next.closed("failed", REMOVED);
+                    return Ok(match left {
+                        Some(left) => closed.detail(left),
+                        None => closed,
+                    });
                 }
-                Verified::Removed => return Ok(next.closed("failed", REMOVED)),
                 Verified::Unreadable => {
                     return Ok(next.waiting(Wait::of("download_unreadable", UNREADABLE)));
                 }
@@ -596,21 +665,92 @@ async fn plan(
                 }
                 "matched" => decide_step(deps, row, next, &library, listings).await,
                 "decided" => name_step(deps, row, next, &library, listings).await,
-                _ => Ok(stop(deps, next)),
+                _ => place::named(deps, row, next, &root).await,
             }
         }
-        // Placement and the media server are later parts: nothing moves past `named` here.
         _ => Ok(next),
     }
 }
 
-/// The stop of this part: every file to place waits at `named`.
-fn stop(deps: &ImportDeps, next: Next) -> Next {
-    if deps.placement {
-        next.waiting(Wait::of("read_only", READ_ONLY))
-    } else {
-        next.waiting(Wait::of("no_placement_worker", NO_WORKER))
+/// A download changed since its examination: examined again, its files read anew. A file placed
+/// before stays as it is, with its receipt; beside it the others stay as they were until the
+/// examination replaces them, so an import that closes meanwhile names the files not placed.
+fn changed(next: Next) -> Next {
+    let mut next = next
+        .to("found")
+        .waiting(Wait::of("download_changed", CHANGED));
+    if !next.files.iter().any(|f| f.state == "placed") {
+        next.files.clear();
     }
+    next.detail(CHANGED.to_string())
+}
+
+/// What an import with placed files says when it ends with files left unplaced: `1 of 2 files
+/// placed; not placed: ...`. Nothing when no file is placed or none is left.
+fn unplaced(files: &[FileRow]) -> Option<String> {
+    let placed = files.iter().filter(|f| f.state == "placed").count();
+    let left: Vec<String> = files
+        .iter()
+        .filter(|f| f.to_import() && !matches!(f.state.as_str(), "placed" | "not_needed"))
+        .map(|f| f.name().to_string())
+        .collect();
+    if placed == 0 || left.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{placed} of {} files placed; not placed: {}",
+        placed + left.len(),
+        left.join(", ")
+    ))
+}
+
+/// An import whose download is gone or refused beside its placed files: it stands placed when no
+/// other file was to place, with the rows of the examination that read the download (`examined`)
+/// where one did; else it closes as `state` with `why`, names the files not placed and keeps its
+/// rows as they were, so a Retry finds them still to place (the same at the examination and at
+/// the read before a step).
+fn beside_left(
+    next: Next,
+    examined: Option<Vec<FileRow>>,
+    left: Option<String>,
+    state: &str,
+    why: &str,
+) -> Next {
+    match (left, examined) {
+        (Some(left), _) => next.closed(state, why).detail(left),
+        (None, Some(files)) => Next { files, ..next }.to("placed"),
+        (None, None) => next.to("placed"),
+    }
+}
+
+/// A download examined again beside the files placed before: a placed file and its receipt stay
+/// as they are, and the examination does not bring its source back. The others keep their
+/// examined ordinals, or take the next free ones where a placed file holds one.
+fn beside_placed(placed: Vec<FileRow>, examined: Vec<FileRow>) -> Vec<FileRow> {
+    let mut taken: std::collections::BTreeSet<i32> = placed.iter().map(|f| f.ordinal).collect();
+    let mut free = placed
+        .iter()
+        .chain(&examined)
+        .map(|f| f.ordinal + 1)
+        .max()
+        .unwrap_or(0);
+    let mut files = placed;
+    for mut f in examined {
+        if files
+            .iter()
+            .any(|p| p.state == "placed" && p.source == f.source)
+        {
+            continue;
+        }
+        if !taken.insert(f.ordinal) {
+            f.ordinal = free;
+            free += 1;
+            taken.insert(f.ordinal);
+        }
+        files.push(f);
+    }
+    files.sort_by_key(|f| f.ordinal);
+    files
 }
 
 async fn examine_step(
@@ -624,22 +764,48 @@ async fn examine_step(
     if listed.is_some_and(|l| l.state == "moving" || l.status.as_deref() == Some("checking")) {
         return next.waiting(Wait::of("incomplete", INCOMPLETE));
     }
+    // The files placed before stand: an examination again reads the others beside them, and an
+    // import with nothing left to examine stands placed with them.
+    let placed: Vec<FileRow> = next
+        .files
+        .iter()
+        .filter(|f| f.state == "placed")
+        .cloned()
+        .collect();
+    let kept = !placed.is_empty();
+    // The files to place beside them before this examination, not placed: named if it ends.
+    let left = unplaced(&next.files);
     match examine::examine(root, below, next.size_bytes, row.protocol == "torrent").await {
         Ok(Exam::Files(files)) => {
+            let files = beside_placed(placed, files);
             let videos = files.iter().filter(|f| f.state == "examined").count();
             let skipped = files.iter().filter(|f| f.state == "skipped").count();
             let mut words = units::counted(videos as i64, "video file", "video files");
             if skipped > 0 {
                 words.push_str(&format!(", {skipped} skipped"));
             }
+            if kept && videos == 0 {
+                // No video left beside the placed files: a file that was to place is gone.
+                return beside_left(next, Some(files), left, "failed", REMOVED);
+            }
             Next { files, ..next }.to("examined").detail(words)
         }
+        Ok(Exam::Refused(why, files)) if kept => beside_left(
+            next,
+            Some(beside_placed(placed, files)),
+            left,
+            "refused",
+            &why,
+        ),
         Ok(Exam::Refused(why, files)) => Next { files, ..next }.closed("refused", &why),
         Ok(Exam::Incomplete) => next.waiting(Wait::of("incomplete", INCOMPLETE)),
         Ok(Exam::Shared) => next.waiting(Wait::of("shared_folder", SHARED)),
         // Nothing where the client lists it: its path is not this one. Nothing where it was
         // listed, by a client that lists it no more: removed.
         Ok(Exam::Missing) if listed.is_some() => next.waiting(Wait::of("not_mapped", NOT_MAPPED)),
+        // Its rows stay as they were, the placed ones with their receipts, as at the read before
+        // a step.
+        Ok(Exam::Missing) if kept => beside_left(next, None, left, "failed", REMOVED),
         Ok(Exam::Missing) => next.closed("failed", REMOVED),
         Err(e) => {
             tracing::warn!(import = row.id, error = %e, "a download could not be read");
@@ -658,10 +824,13 @@ enum Verified {
 
 /// Read each file to import again by its version: one that changed or is gone sends the import
 /// back to its examination; a download whose content is gone, and that its client no longer
-/// lists, was removed.
+/// lists, was removed. A file placed before is the library's now: its source is not read.
 async fn verify(root: &str, below: &str, files: &[FileRow], listed: bool) -> Verified {
     let prefix = format!("{root}/");
-    for f in files.iter().filter(|f| f.to_import()) {
+    for f in files
+        .iter()
+        .filter(|f| f.to_import() && f.state != "placed")
+    {
         let Some(relative) = f.source.strip_prefix(&prefix).map(str::to_string) else {
             return Verified::Changed;
         };
@@ -776,6 +945,12 @@ async fn title_of(
 }
 
 async fn match_step(deps: &ImportDeps, row: &ImportRow, next: Next) -> Result<Next, sqlx::Error> {
+    // Nothing examined beside the files placed before: the import stands placed with them.
+    if !next.files.iter().any(|f| f.state == "examined")
+        && next.files.iter().any(|f| f.state == "placed")
+    {
+        return Ok(next.to("placed"));
+    }
     let (title, _) = match title_of(deps, row).await? {
         Ok(t) => t,
         Err(wait) => return Ok(next.waiting(wait)),
@@ -879,6 +1054,10 @@ fn settle_decided(next: Next) -> Next {
     }
     let to_place: Vec<&FileRow> = files.iter().filter(|f| f.state == "decided").collect();
     if to_place.is_empty() {
+        // A file placed before stands: the import is placed with it.
+        if files.iter().any(|f| f.state == "placed") {
+            return next.to("placed");
+        }
         return close_unplaced(next, &files);
     }
     match to_place.iter().find(|f| f.reason.is_none()) {
@@ -986,9 +1165,14 @@ async fn name_step(
         return Ok(next.to("decided").waiting(Wait::of(class_of(&why), &why)));
     }
     if !files.iter().any(|f| f.state == "named") {
+        // A file placed before stands: the import is placed with it.
+        if files.iter().any(|f| f.state == "placed") {
+            return Ok(next.to("placed"));
+        }
         return Ok(close_unplaced(next, &files));
     }
-    Ok(stop(deps, next.to("named")))
+    // Named: the next pass checks each file with the worker and records its placement.
+    Ok(next.to("named"))
 }
 
 /// What an owner's change of an import did.
@@ -1002,7 +1186,8 @@ pub enum Asked {
     Forbidden(&'static str),
 }
 
-/// The owner's Cancel import: an open import closes `cancelled`. Nothing was placed.
+/// The owner's Cancel import: an open import closes `cancelled` before any placement is asked.
+/// One placing or placed goes on: its act is the worker's to settle, its file the library's.
 pub async fn cancel(
     pool: &PgPool,
     journal: &Journal,
@@ -1015,6 +1200,9 @@ pub async fn cancel(
     };
     if !row.open() {
         return Ok(Asked::Refused("Import closed"));
+    }
+    if model::placing(&row) {
+        return Ok(Asked::Refused(PLACING));
     }
     store::write(
         tx.conn(),
@@ -1045,14 +1233,18 @@ pub async fn cancel(
 
 /// The owner's Retry: an import that closed refused, failed, not needed or canceled, or that
 /// waits for a match, is examined again from the start; any other open one is looked at by a
-/// pass now. A canceled import is opened again by the owner alone (`owner`), and a Retry asked
-/// again within moments is refused.
+/// pass now. A file placed before stays as it is, and beside it the others until the examination
+/// replaces them. A canceled import is opened again by the owner
+/// alone (`owner`), and a Retry asked again within moments is refused. A Retry that can lead to
+/// a placement, of any import but a placed one, needs `placement: place` for the caller too
+/// (`places`): the worker's refusals count anew from a Retry.
 pub async fn retry(
     pool: &PgPool,
     journal: &Journal,
     id: i64,
     actor: &str,
     owner: bool,
+    places: bool,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
@@ -1064,6 +1256,11 @@ pub async fn retry(
     if row.state == "cancelled" && !owner {
         return Ok(Asked::Forbidden(
             "This key cannot reopen a canceled import.",
+        ));
+    }
+    if row.state != "placed" && !places {
+        return Ok(Asked::Forbidden(
+            "This key's `acquire` grant does not cover `placement: place`.",
         ));
     }
     if !store::retried(tx.conn(), id, RETRY_COOLDOWN).await? {
@@ -1085,7 +1282,12 @@ pub async fn retry(
                 },
             )
             .await?;
-            store::put_files(tx.conn(), id, &[]).await?;
+            // Examined from the start. Beside a file placed before, the others keep their rows
+            // until the examination replaces them, so an import that ends again names them.
+            let files = store::files(pool, id).await?;
+            if !files.iter().any(|f| f.state == "placed") {
+                store::put_files(tx.conn(), id, &[]).await?;
+            }
             tx.append_one(ev(
                 "import_moved",
                 &row,
@@ -1106,12 +1308,15 @@ pub async fn retry(
 }
 
 /// The owner's Use current settings: an open import goes by the library's revision now, and its
-/// files are decided again under it.
+/// files are decided again under it. A file placed before stays as it is. At `decided` or
+/// `named` it can lead to a placement: it needs `placement: place` for the caller too
+/// (`places`), as a Retry does.
 pub async fn use_current(
     pool: &PgPool,
     journal: &Journal,
     id: i64,
     actor: &str,
+    places: bool,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
@@ -1119,6 +1324,14 @@ pub async fn use_current(
     };
     if !row.open() {
         return Ok(Asked::Refused("Import closed"));
+    }
+    if model::placing(&row) {
+        return Ok(Asked::Refused(PLACING));
+    }
+    if matches!(row.state.as_str(), "decided" | "named") && !places {
+        return Ok(Asked::Forbidden(
+            "This key's `acquire` grant does not cover `placement: place`.",
+        ));
     }
     let Some(library) = defined::read(tx.conn(), &row.library_id).await? else {
         return Ok(Asked::Refused(ARCHIVED));
@@ -1139,7 +1352,7 @@ pub async fn use_current(
         let files: Vec<FileRow> = files
             .into_iter()
             .map(|mut f| {
-                if f.decision.is_some() {
+                if f.decision.is_some() && f.state != "placed" {
                     f.state = "matched".to_string();
                     f.reason = None;
                     f.decision = None;
@@ -1258,4 +1471,77 @@ pub fn spawn_trigger(pool: PgPool, journal: &Journal) -> JoinHandle<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(ordinal: i32, name: &str, state: &str) -> FileRow {
+        let mut f = FileRow::listed(
+            ordinal,
+            name,
+            &format!("/downloads/Show/{name}"),
+            "video",
+            10,
+        );
+        f.state = state.to_string();
+        f
+    }
+
+    /// A file examined again never takes a placed file's row: one whose ordinal a placed file
+    /// holds takes the next free one, and a placed file's source is not brought back.
+    #[test]
+    fn a_file_examined_again_never_takes_a_placed_file_s_row() {
+        let placed = vec![row(0, "E01.mkv", "placed")];
+        let examined = vec![
+            row(0, "Extra.mkv", "examined"),
+            row(1, "E01.mkv", "examined"),
+            row(2, "E02.mkv", "examined"),
+        ];
+        let files: Vec<(i32, String, String)> = beside_placed(placed, examined)
+            .into_iter()
+            .map(|f| (f.ordinal, f.relative, f.state))
+            .collect();
+        let expected = [
+            (0, "E01.mkv", "placed"),
+            (2, "E02.mkv", "examined"),
+            (3, "Extra.mkv", "examined"),
+        ]
+        .map(|(o, n, s)| (o, n.to_string(), s.to_string()));
+        assert_eq!(files, expected);
+    }
+
+    fn decided(files: Vec<FileRow>) -> Next {
+        Next {
+            state: "matched".to_string(),
+            wait: None,
+            closed_why: None,
+            files,
+            content_path: None,
+            size_bytes: None,
+            library_revision: 1,
+            detail: None,
+            acts: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Nothing left to place once decided: beside a file placed before, the import stands placed
+    /// with it; alone, it closes not needed.
+    #[test]
+    fn a_decision_with_nothing_to_place_beside_a_placed_file_stands_placed() {
+        let mut not_needed = row(1, "E02.mkv", "not_needed");
+        not_needed.reason = Some("Library holds as good".to_string());
+        let next = settle_decided(decided(vec![
+            row(0, "E01.mkv", "placed"),
+            not_needed.clone(),
+        ]));
+        assert_eq!((next.state.as_str(), next.closed_why), ("placed", None));
+        let next = settle_decided(decided(vec![not_needed]));
+        assert_eq!(
+            (next.state.as_str(), next.closed_why.as_deref()),
+            ("not_needed", Some("Library holds as good"))
+        );
+    }
 }

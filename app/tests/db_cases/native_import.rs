@@ -16,14 +16,14 @@ use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-const OWNER: &[(&str, &str)] = &[("x-auth-request-email", "owner@example.com")];
+pub(super) const OWNER: &[(&str, &str)] = &[("x-auth-request-email", "owner@example.com")];
 const FFMPEG: &str = "/usr/local/bin/ffmpeg";
-const FILM: &str = "Fixture.Film.1999.1080p.WEB-DL.DDP5.1.H.264-GRP";
-const SHOW: &str = "Fixture.Show.S01.1080p.WEB-DL.DDP5.1.H.264-GRP";
+pub(super) const FILM: &str = "Fixture.Film.1999.1080p.WEB-DL.DDP5.1.H.264-GRP";
+pub(super) const SHOW: &str = "Fixture.Show.S01.1080p.WEB-DL.DDP5.1.H.264-GRP";
 
 /// A second of picture and sound, made once with ffmpeg's test sources. `None` without ffmpeg,
 /// where the gate's `SINGULARR_TEST_MEDIA=required` fails instead.
-fn template() -> Option<&'static Path> {
+pub(super) fn template() -> Option<&'static Path> {
     static MADE: OnceLock<Option<PathBuf>> = OnceLock::new();
     MADE.get_or_init(|| {
         if !Path::new(FFMPEG).is_file() {
@@ -74,19 +74,19 @@ fn template() -> Option<&'static Path> {
 }
 
 /// A video at `path`, its folders made.
-fn video(path: &Path) {
+pub(super) fn video(path: &Path) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::copy(template().unwrap(), path).unwrap();
 }
 
 /// A file of these bytes at `path`, its folders made.
-fn write(path: &Path, bytes: &[u8]) {
+pub(super) fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
 }
 
 /// Every entry below a folder with its bytes and its modification time.
-fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>, Option<std::time::SystemTime>)> {
+pub(super) fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>, Option<std::time::SystemTime>)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -109,23 +109,23 @@ fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>, Option<std::time::SystemTime>)>
 }
 
 /// One test's database, folders, state and import pass.
-struct Fx {
-    db: TestDb,
-    st: AppState,
-    deps: ImportDeps,
-    dir: Folder,
-    downloads: PathBuf,
-    movies: PathBuf,
-    shows: PathBuf,
+pub(super) struct Fx {
+    pub(super) db: TestDb,
+    pub(super) st: AppState,
+    pub(super) deps: ImportDeps,
+    pub(super) dir: Folder,
+    pub(super) downloads: PathBuf,
+    pub(super) movies: PathBuf,
+    pub(super) shows: PathBuf,
 }
 
 impl Fx {
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         &self.db.pool
     }
 
     /// The content of a download below the download root.
-    fn content(&self, name: &str) -> String {
+    pub(super) fn content(&self, name: &str) -> String {
         self.downloads.join(name).display().to_string()
     }
 }
@@ -136,7 +136,7 @@ fn movie_record(tmdb: i64, runtime: Option<i64>) -> String {
     .to_string()
 }
 
-async fn fixture_with(name: &str, extra: &[(&str, &str)]) -> Option<Fx> {
+pub(super) async fn fixture_with(name: &str, extra: &[(&str, &str)]) -> Option<Fx> {
     template()?;
     let db = TestDb::new(name).await?;
     let dir = Folder::new(name);
@@ -207,7 +207,7 @@ async fn fixture(name: &str) -> Option<Fx> {
     fixture_with(name, &[]).await
 }
 
-fn deps_of(st: &AppState) -> ImportDeps {
+pub(super) fn deps_of(st: &AppState) -> ImportDeps {
     ImportDeps::of(
         &st.config,
         st.pool.clone(),
@@ -219,7 +219,7 @@ fn deps_of(st: &AppState) -> ImportDeps {
 }
 
 /// A Native library: its destination below the kind's root, with or without a Plex section.
-async fn library(fx: &Fx, id: &str, kind: &str, relative: &str, plex: bool) {
+pub(super) async fn library(fx: &Fx, id: &str, kind: &str, relative: &str, plex: bool) {
     sqlx::query("INSERT INTO defined_libraries(id, creation_key, definition) VALUES ($1, $1, $2)")
         .bind(id)
         .bind(definition(fx, id, kind, relative, plex))
@@ -245,20 +245,20 @@ fn definition(fx: &Fx, id: &str, kind: &str, relative: &str, plex: bool) -> Valu
 }
 
 /// What a grab was for.
-struct Grab<'a> {
-    library: &'a str,
-    kind: &'a str,
-    tmdb: i64,
-    title: &'a str,
-    year: i32,
-    season: Option<i32>,
-    episodes: Vec<i32>,
-    edition: Option<&'a str>,
-    release: &'a str,
-    hash: &'a str,
+pub(super) struct Grab<'a> {
+    pub(super) library: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) tmdb: i64,
+    pub(super) title: &'a str,
+    pub(super) year: i32,
+    pub(super) season: Option<i32>,
+    pub(super) episodes: Vec<i32>,
+    pub(super) edition: Option<&'a str>,
+    pub(super) release: &'a str,
+    pub(super) hash: &'a str,
 }
 
-fn film<'a>(library: &'a str, hash: &'a str) -> Grab<'a> {
+pub(super) fn film<'a>(library: &'a str, hash: &'a str) -> Grab<'a> {
     Grab {
         library,
         kind: "movie",
@@ -274,7 +274,7 @@ fn film<'a>(library: &'a str, hash: &'a str) -> Grab<'a> {
 }
 
 /// A grab's act in `state` and its record, naming its download when `named`.
-async fn grab(fx: &Fx, g: &Grab<'_>, state: &str, named: bool) -> i64 {
+pub(super) async fn grab(fx: &Fx, g: &Grab<'_>, state: &str, named: bool) -> i64 {
     let act: i64 = sqlx::query_scalar(
         "INSERT INTO acts (integration, action, idempotency_key, request_hash, request, state,
                            actor, kind)
@@ -317,7 +317,7 @@ async fn grab(fx: &Fx, g: &Grab<'_>, state: &str, named: bool) -> i64 {
 }
 
 /// The client's row of a download: its content and how far it is.
-async fn download(fx: &Fx, hash: &str, content: &str, progress: f64) {
+pub(super) async fn download(fx: &Fx, hash: &str, content: &str, progress: f64) {
     sqlx::query(
         "INSERT INTO downloads (client, hash, name, state, status, progress, size_bytes, protocol,
                                 content_path)
@@ -337,7 +337,7 @@ async fn download(fx: &Fx, hash: &str, content: &str, progress: f64) {
 }
 
 /// Passes until one moves nothing.
-async fn settle(deps: &ImportDeps) {
+pub(super) async fn settle(deps: &ImportDeps) {
     for _ in 0..12 {
         let r = import::pass(deps).await.unwrap();
         if r.started == 0 && r.moved == 0 {
@@ -347,7 +347,7 @@ async fn settle(deps: &ImportDeps) {
     panic!("the imports never settled");
 }
 
-async fn imports(pool: &PgPool) -> Vec<i64> {
+pub(super) async fn imports(pool: &PgPool) -> Vec<i64> {
     sqlx::query_scalar("SELECT id FROM native_imports ORDER BY id")
         .fetch_all(pool)
         .await
@@ -355,7 +355,7 @@ async fn imports(pool: &PgPool) -> Vec<i64> {
 }
 
 /// The one import of a test, with its files.
-async fn only(pool: &PgPool) -> (ImportRow, Vec<FileRow>) {
+pub(super) async fn only(pool: &PgPool) -> (ImportRow, Vec<FileRow>) {
     let ids = imports(pool).await;
     assert_eq!(ids.len(), 1, "{ids:?}");
     let row = store::one(pool, ids[0]).await.unwrap().unwrap();
@@ -363,14 +363,14 @@ async fn only(pool: &PgPool) -> (ImportRow, Vec<FileRow>) {
     (row, files)
 }
 
-fn file<'a>(files: &'a [FileRow], name: &str) -> &'a FileRow {
+pub(super) fn file<'a>(files: &'a [FileRow], name: &str) -> &'a FileRow {
     files
         .iter()
         .find(|f| f.name() == name)
         .unwrap_or_else(|| panic!("no {name} among {files:?}"))
 }
 
-async fn kinds_after(pool: &PgPool, kind: &str) -> i64 {
+pub(super) async fn kinds_after(pool: &PgPool, kind: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = $1")
         .bind(kind)
         .fetch_one(pool)
@@ -379,7 +379,7 @@ async fn kinds_after(pool: &PgPool, kind: &str) -> i64 {
 }
 
 /// The import of a grab's act, if one started.
-async fn import_of(pool: &PgPool, act: i64) -> Option<ImportRow> {
+pub(super) async fn import_of(pool: &PgPool, act: i64) -> Option<ImportRow> {
     let id: Option<i64> =
         sqlx::query_scalar("SELECT id FROM native_imports WHERE grab_act_id = $1")
             .bind(act)
@@ -393,7 +393,7 @@ async fn import_of(pool: &PgPool, act: i64) -> Option<ImportRow> {
 }
 
 /// An import's step and what it waits for: the wait's class and its reason.
-fn wait_of(row: &ImportRow) -> (&str, Option<&str>, Option<&str>) {
+pub(super) fn wait_of(row: &ImportRow) -> (&str, Option<&str>, Option<&str>) {
     (
         row.state.as_str(),
         row.wait_class.as_deref(),
@@ -411,7 +411,7 @@ async fn on_download(fx: &Fx, hash: &str, statement: &'static str) {
 }
 
 /// The Activity queue's row of a download.
-async fn queue_row(app: &axum::Router, hash: &str) -> Value {
+pub(super) async fn queue_row(app: &axum::Router, hash: &str) -> Value {
     let (status, _, answer) = call(app, "GET", "/api/v1/activity/queue", OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let id = format!("q-{}", hash.to_ascii_lowercase());
@@ -425,7 +425,7 @@ async fn queue_row(app: &axum::Router, hash: &str) -> Value {
 }
 
 /// The stages of a queue row's timeline.
-fn stages(row: &Value) -> Vec<String> {
+pub(super) fn stages(row: &Value) -> Vec<String> {
     row["timeline"]
         .as_array()
         .unwrap()
@@ -435,7 +435,7 @@ fn stages(row: &Value) -> Vec<String> {
 }
 
 /// A movie download of one feature, grabbed and complete.
-async fn feature_download(fx: &Fx, library_id: &str, hash: &str) -> i64 {
+pub(super) async fn feature_download(fx: &Fx, library_id: &str, hash: &str) -> i64 {
     library(fx, library_id, "movie", "Films", true).await;
     video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
     let act = grab(fx, &film(library_id, hash), "confirmed", true).await;
