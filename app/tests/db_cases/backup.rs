@@ -2,8 +2,11 @@
 //! and checked, with the PostgreSQL 18 tools of the check stage (SINGULARR_PG_BIN, else
 //! /usr/lib/postgresql/18/bin). The tools run through wrappers that note their arguments.
 use super::*;
+use axum::http::HeaderMap;
 use singularr::backup::{self, Setup, Verdict, manifest};
-use singularr_platform::credentials::CredentialKey;
+use singularr_platform::credentials::{CredentialKey, KeyPlace};
+use singularr_platform::signin::{self, SignIn, password::Hashing, totp};
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -186,6 +189,22 @@ async fn seed_sealed(pool: &PgPool, key: &CredentialKey, at: &str) {
     .unwrap();
 }
 
+/// The owner account with its authenticator key sealed with `key`: the key in force and one being
+/// set up, so every sealed column of the sign-in holds a value. Test values.
+async fn seed_owner_keys(pool: &PgPool, key: &CredentialKey) {
+    let context = signin::KEY_CONTEXT.as_bytes();
+    sqlx::query(
+        "INSERT INTO owner_account (id, email, password_hash, password_changed_at, created_at,
+                                    totp_key_sealed, totp_pending_sealed)
+         VALUES (1, 'owner@example.com', 'a test hash', now(), now(), $1, $2)",
+    )
+    .bind(key.seal(context, b"authenticator-key-in-force").unwrap())
+    .bind(key.seal(context, b"authenticator-key-set-up").unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// What a workspace holds besides its catalog: a setting, a key with narrowed grants, a rule,
 /// plays, a run, and acts pending, sending and confirmed.
 async fn seed_workspace(pool: &PgPool) {
@@ -341,7 +360,11 @@ async fn the_tables_and_columns_a_backup_names_exist() {
         return;
     };
     let tables = tables_of(&t.pool).await;
-    for table in backup::LEFT_OUT.iter().chain(backup::RECORDS) {
+    for table in backup::LEFT_OUT
+        .iter()
+        .chain(backup::RECORDS)
+        .chain(backup::SIGN_IN)
+    {
         assert!(tables.iter().any(|t| t == table), "{table} is gone");
     }
     for (_, group) in backup::GROUPS {
@@ -378,6 +401,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     let key = key_of(&keys, KEY);
     let listener = Listener::new();
     seed_sealed(&source.pool, &key, &listener.url()).await;
+    seed_owner_keys(&source.pool, &key).await;
     seed_workspace(&source.pool).await;
     // The index pass of a start fills the search tables a backup leaves out.
     let st = state_on(&source.pool, journal.clone(), &[], recorded.clone());
@@ -443,6 +467,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     let mut left_out: Vec<&str> = backup::LEFT_OUT
         .iter()
         .chain(backup::RECORDS)
+        .chain(backup::SIGN_IN)
         .copied()
         .collect();
     left_out.sort();
@@ -602,7 +627,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
         );
     }
     assert!(
-        checked.lines.iter().any(|l| l.contains("3 of 3")),
+        checked.lines.iter().any(|l| l.contains("5 of 5")),
         "{:?}",
         checked.lines
     );
@@ -1698,4 +1723,312 @@ async fn a_plain_login_restores_where_a_superuser_made_the_extension() {
     assert!(extensions.iter().any(|e| e == "pg_trgm"), "{extensions:?}");
     let restored = restored.expect("the plain login restores");
     assert!(restored.verified);
+}
+
+// The owner's sign-in in a backup (#282) ---------------------------------------------------------
+
+/// The sign-in's tables whose rows a backup leaves out: its sessions, known devices and pending
+/// codes.
+const SIGN_IN_STATE: [&str; 3] = ["owner_codes", "owner_devices", "owner_sessions"];
+const OWNER_EMAIL: &str = "owner@example.com";
+const OWNER_PASSWORD: &str = "test password one";
+
+/// The time the sign-in's clock stands at in these tests.
+fn signin_t0() -> chrono::DateTime<chrono::Utc> {
+    "2026-12-01T12:00:00Z".parse().unwrap()
+}
+
+/// The owner's sign-in over `pool` with the connection key in force ([`KEY`]), its clock at
+/// [`signin_t0`].
+fn owner_sign_in(pool: &PgPool, keys: &Folder) -> SignIn {
+    let settings = signin::Settings {
+        password: true,
+        idle: chrono::Duration::hours(12),
+        limit: chrono::Duration::days(30),
+        hashing: Hashing::FOR_TESTS,
+    };
+    let place = KeyPlace {
+        dir: keys.0.clone(),
+        deployment: Some(KEY.to_string()),
+    };
+    let sign_in = SignIn::new(
+        pool.clone(),
+        Journal::new(),
+        settings,
+        false,
+        Vec::new(),
+        Some(place),
+    );
+    sign_in.set_now(Some(signin_t0()));
+    sign_in
+}
+
+/// A browser's headers carrying these cookies.
+fn cookies(pairs: &[(&str, &str)]) -> HeaderMap {
+    let jar: Vec<String> = pairs.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    let mut headers = HeaderMap::new();
+    headers.insert(axum::http::header::COOKIE, jar.join("; ").parse().unwrap());
+    headers
+}
+
+/// The bytes of an authenticator key written in base32.
+fn base32_bytes(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let (mut bits, mut held, mut out) = (0u32, 0u32, Vec::new());
+    for c in text.bytes() {
+        let v = ALPHABET.iter().position(|a| *a == c).unwrap() as u32;
+        bits = (bits << 5) | v;
+        held += 5;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    out
+}
+
+/// The app's code for the sign-in's present step.
+fn app_code(sign_in: &SignIn, key: &[u8]) -> String {
+    let step = totp::step_of(sign_in.now().timestamp());
+    format!("{:06}", totp::code_at(key, step as u64))
+}
+
+/// What an owner leaves in the database: the account made with the setup code, the second factor
+/// on with its recovery codes, a signed-in session, a known device and a pending reset code. The
+/// session's token and the app's key.
+async fn seed_owner(sign_in: &SignIn) -> (String, Vec<u8>) {
+    let here = sign_in.source(Some(IpAddr::from([127, 0, 0, 1])), &HeaderMap::new());
+    let setup = sign_in.prepare().await.unwrap().expect("a setup code");
+    let started = sign_in
+        .setup(
+            &here,
+            &HeaderMap::new(),
+            &setup,
+            OWNER_EMAIL,
+            OWNER_PASSWORD,
+        )
+        .await
+        .unwrap();
+    let device = started.device.clone().expect("a new known device");
+    let browser = cookies(&[
+        (signin::SESSION_COOKIE, &started.token),
+        (signin::DEVICE_COOKIE, &device),
+    ]);
+    let session = sign_in
+        .session(&browser)
+        .await
+        .unwrap()
+        .expect("the session");
+    let new = sign_in
+        .second_factor_begin(&here, &browser, OWNER_PASSWORD)
+        .await
+        .unwrap();
+    let key = base32_bytes(&new.key);
+    let codes = sign_in
+        .second_factor_confirm(&session, &here, &browser, &app_code(sign_in, &key))
+        .await
+        .unwrap();
+    assert_eq!(codes.len(), signin::RECOVERY_CODES);
+    sign_in.reset_code().await.unwrap().expect("a reset code");
+    (started.token.clone(), key)
+}
+
+/// On a restored database: the owner signs in from another browser with the password and the
+/// app's code, a minute on; the password alone is refused.
+async fn owner_signs_in_again(restored: &SignIn, key: &[u8]) {
+    restored.set_now(Some(signin_t0() + chrono::Duration::seconds(60)));
+    let there = restored.source(Some(IpAddr::from([10, 0, 0, 21])), &HeaderMap::new());
+    let refused = restored
+        .sign_in(&there, &HeaderMap::new(), OWNER_EMAIL, OWNER_PASSWORD, None)
+        .await;
+    assert!(
+        matches!(refused, Err(signin::Refused::Wrong)),
+        "{refused:?}"
+    );
+    let started = restored
+        .sign_in(
+            &there,
+            &HeaderMap::new(),
+            OWNER_EMAIL,
+            OWNER_PASSWORD,
+            Some(&app_code(restored, key)),
+        )
+        .await
+        .unwrap();
+    let now = cookies(&[(signin::SESSION_COOKIE, &started.token)]);
+    assert!(restored.session(&now).await.unwrap().is_some());
+}
+
+impl Tools {
+    /// pg_dump keeps the rows of `tables` whatever the backup leaves out, as the version before
+    /// dumped them.
+    fn keeping_rows_of(self, tables: &[&str]) -> Tools {
+        let path = self.0.0.join("pg_dump");
+        let script = std::fs::read_to_string(&path).unwrap();
+        let names: Vec<String> = tables.iter().map(|t| format!("*{t}*")).collect();
+        let filter = format!(
+            "for a do shift; case \"$a\" in --exclude-table-data=*) case \"$a\" in {}) continue ;; esac ;; esac; set -- \"$@\" \"$a\"; done\n",
+            names.join("|")
+        );
+        let script = script.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{filter}"), 1);
+        std::fs::write(&path, script).unwrap();
+        self
+    }
+}
+
+/// #282: a backup leaves out the sign-in's sessions, known devices and pending codes, and its
+/// manifest names them; it keeps the owner account, the second factor and the recovery codes. A
+/// restore of it signs the owner in with the password and the second factor, and the session
+/// cookie of before is refused. Its check opens the second factor's sealed key.
+#[tokio::test]
+async fn a_backup_keeps_the_owner_account_and_leaves_out_sessions_devices_and_codes() {
+    let Some(source) = TestDb::new("bksignin").await else {
+        return;
+    };
+    let keys = Folder::new("bksignin-keys");
+    let sign_in = owner_sign_in(&source.pool, &keys);
+    let (cookie, key) = seed_owner(&sign_in).await;
+    for table in SIGN_IN_STATE {
+        assert!(
+            !rows_of(&source.pool, table, "true").await.is_empty(),
+            "{table}"
+        );
+    }
+    let tools = Tools::new("bksignin-tools", None);
+    let out = Folder::new("bksignin-out");
+    let setup = setup_for(url_of(&source.name), &out, &tools, &keys, KEY);
+    let made = backup::backup(&setup).await.unwrap();
+    eprintln!("{}", made.lines.join("\n"));
+    let m = &made.manifest;
+    for table in SIGN_IN_STATE {
+        assert!(
+            m.left_out.iter().any(|t| t == table),
+            "{table}: {:?}",
+            m.left_out
+        );
+        assert!(!m.tables.iter().any(|t| t.name == table), "{table}");
+    }
+    for table in ["owner_account", "owner_recovery_codes"] {
+        assert!(
+            m.tables.iter().any(|t| t.name == table && t.rows > 0),
+            "{table}"
+        );
+    }
+
+    let target = TestDb::bare("bksignint").await.unwrap();
+    let on_target = Setup {
+        database_url: url_of(&target.name),
+        ..setup.clone()
+    };
+    let restored = backup::restore(&on_target, &made.folder, false)
+        .await
+        .unwrap();
+    eprintln!("{}", restored.lines.join("\n"));
+    for table in SIGN_IN_STATE {
+        assert!(
+            rows_of(&target.pool, table, "true").await.is_empty(),
+            "{table}"
+        );
+    }
+    for table in ["owner_account", "owner_recovery_codes"] {
+        assert_eq!(
+            rows_of(&source.pool, table, "true").await,
+            rows_of(&target.pool, table, "true").await,
+            "{table}"
+        );
+    }
+    // The restored installation's start, then the owner.
+    let again = owner_sign_in(&target.pool, &keys);
+    assert!(again.prepare().await.unwrap().is_none(), "a setup code");
+    let before = cookies(&[(signin::SESSION_COOKIE, &cookie)]);
+    assert!(
+        again.session(&before).await.unwrap().is_none(),
+        "the session of before is in force"
+    );
+    owner_signs_in_again(&again, &key).await;
+
+    // The check restores it into a scratch database and opens the sealed key there.
+    let scratch = TestDb::bare("bksignins").await.unwrap();
+    let checked = backup::restore_check(&setup, &made.folder, &url_of(&scratch.name), false)
+        .await
+        .unwrap();
+    eprintln!("{}", checked.lines.join("\n"));
+    assert_eq!(checked.verdict, Verdict::Verified, "{:?}", checked.lines);
+    assert!(
+        checked
+            .lines
+            .iter()
+            .any(|l| l == "Sealed values: 1 of 1 open with the connection key in force"),
+        "{:?}",
+        checked.lines
+    );
+    scratch.drop_db().await;
+    target.drop_db().await;
+    source.drop_db().await;
+}
+
+/// #282: a backup made before the sign-in's sessions, devices and codes were left out (its dump
+/// holds their rows, its manifest names them among its tables) still restores, and the owner
+/// signs in with the password and the second factor.
+#[tokio::test]
+async fn a_backup_from_before_that_holds_sessions_and_codes_restores() {
+    let Some(source) = TestDb::new("bkbefore").await else {
+        return;
+    };
+    let keys = Folder::new("bkbefore-keys");
+    let sign_in = owner_sign_in(&source.pool, &keys);
+    let (_, key) = seed_owner(&sign_in).await;
+    let mut rows = Vec::new();
+    for table in SIGN_IN_STATE {
+        let n = rows_of(&source.pool, table, "true").await.len() as i64;
+        assert!(n > 0, "{table}");
+        rows.push((table, n));
+    }
+    let tools = Tools::new("bkbefore-tools", None).keeping_rows_of(&SIGN_IN_STATE);
+    let out = Folder::new("bkbefore-out");
+    let setup = setup_for(url_of(&source.name), &out, &tools, &keys, KEY);
+    let made = backup::backup(&setup).await.unwrap();
+    // The manifest as the version before wrote it: the tables among its tables, with their rows.
+    resealed(&made.folder, &key_of(&keys, KEY), |m| {
+        for (table, n) in &rows {
+            m.left_out.retain(|t| t != table);
+            if !m.tables.iter().any(|t| t.name == *table) {
+                m.tables.push(manifest::Table {
+                    name: table.to_string(),
+                    rows: *n,
+                    sha256: None,
+                });
+            }
+        }
+        m.tables.sort_by(|a, b| a.name.cmp(&b.name));
+    });
+    let target = TestDb::bare("bkbeforet").await.unwrap();
+    let on_target = Setup {
+        database_url: url_of(&target.name),
+        ..setup.clone()
+    };
+    let restored = backup::restore(&on_target, &made.folder, false)
+        .await
+        .unwrap();
+    eprintln!("{}", restored.lines.join("\n"));
+    assert!(restored.verified);
+    for table in ["owner_account", "owner_recovery_codes"] {
+        assert_eq!(
+            rows_of(&source.pool, table, "true").await,
+            rows_of(&target.pool, table, "true").await,
+            "{table}"
+        );
+    }
+    for table in SIGN_IN_STATE {
+        assert!(
+            rows_of(&target.pool, table, "true").await.is_empty(),
+            "{table}"
+        );
+    }
+    let again = owner_sign_in(&target.pool, &keys);
+    assert!(again.prepare().await.unwrap().is_none(), "a setup code");
+    owner_signs_in_again(&again, &key).await;
+    target.drop_db().await;
+    source.drop_db().await;
 }

@@ -1128,6 +1128,44 @@ pub struct ServerItem {
     pub episodes: Option<i64>,
     pub watched_episodes: Option<i64>,
     pub thumb: Option<String>,
+    /// A movie's files, as the listing names them: `None` when the adapter does not read them
+    /// (and for a show, whose files are its episodes'), empty when the server lists none.
+    pub files: Option<Vec<ServerFile>>,
+}
+
+/// One file of a movie or of episodes, as a media server's listing names it (Plex's `Part` of a
+/// `Media`): where it is, its size and what the server read of it. A file Plex lists under two
+/// or more episodes is one file holding each of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServerFile {
+    /// The server's id of the file: Plex's part id.
+    pub id: i64,
+    /// The movie or the show the file belongs to, by the server's key.
+    pub item_key: String,
+    /// The season and the episodes an episode's file holds; none for a movie.
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    /// The path as the server sees it.
+    pub path: String,
+    pub size: Option<i64>,
+    pub container: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub video_codec: Option<String>,
+    /// The audio codec and Plex's profile of it (`dca` with `ma` is DTS-HD Master Audio).
+    pub audio_codec: Option<String>,
+    pub audio_profile: Option<String>,
+    pub audio_channels: Option<i32>,
+    /// kbit/s.
+    pub bitrate: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub frame_rate: Option<String>,
+    /// The languages of the audio and subtitle streams, where the listing gives them.
+    pub audio_languages: Vec<String>,
+    pub subtitle_languages: Vec<String>,
+    /// The edition title of the movie it belongs to (`Director's Cut`).
+    pub edition: Option<String>,
+    pub added: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,6 +1434,14 @@ pub trait MediaServer: Send + Sync {
     async fn sections(&self) -> Result<Vec<ServerSection>, EngineError>;
     /// The movies or shows of a movie or show section.
     async fn items(&self, section: &ServerSection) -> Result<Vec<ServerItem>, EngineError>;
+    /// The files of the episodes of a show section, each under its show's key, in one listing
+    /// of the section's episodes. `None` for a server whose adapter does not read them.
+    async fn episode_files(
+        &self,
+        _section: &ServerSection,
+    ) -> Result<Option<Vec<ServerFile>>, EngineError> {
+        Ok(None)
+    }
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError>;
     async fn albums(&self, section: &str) -> Result<Vec<ServerAlbum>, EngineError>;
     async fn tracks(&self, section: &str) -> Result<Vec<ServerTrack>, EngineError>;

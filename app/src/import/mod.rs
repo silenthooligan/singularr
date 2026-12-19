@@ -616,7 +616,7 @@ fn mapped(deps: &ImportDeps, content: Option<&str>) -> Option<(String, String)> 
 }
 
 /// A library destination's folder as the workspace sees it.
-fn destination_path(d: &defined::LibraryDestination) -> String {
+pub fn destination_path(d: &defined::LibraryDestination) -> String {
     let root = d.root.trim_end_matches('/');
     match d.relative.trim_matches('/') {
         "" => root.to_string(),

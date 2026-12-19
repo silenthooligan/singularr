@@ -362,8 +362,17 @@ impl Assess for Assessor {
             custom_formats: Vec::new(),
             score: file.arr_score,
         };
-        let (diff_quality, diff_group, diff_edition, diff_score) =
-            compare(&arr, &reading, parsed.collective.as_deref());
+        // A file no manager records (one a media server lists, GitHub #20) has no reading to
+        // line up with Singularr's: it differs in nothing.
+        let recorded = file.arr_quality.is_some()
+            || file.arr_group.is_some()
+            || file.arr_score.is_some()
+            || !file.arr_custom_formats.is_empty();
+        let (diff_quality, diff_group, diff_edition, diff_score) = if recorded {
+            compare(&arr, &reading, parsed.collective.as_deref())
+        } else {
+            (false, false, false, false)
+        };
         // Without a score the arr's format list was not read, so there is nothing to line up.
         let (arr_only_formats, singularr_only_traits) = match (&verdict, file.arr_score) {
             (Some(v), Some(_)) => {
@@ -821,5 +830,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A file a media server lists has no manager's record: nothing of it differs from one,
+    /// whatever its name says; its edition still comes from the server's edition title.
+    #[test]
+    fn a_file_no_manager_records_differs_in_nothing() {
+        let assessor = Assessor::new(Arc::new(ActivePolicy::builtin()), "test");
+        let mut f = file(None, None, "Signal.Hill.2010.1080p.WEB-DL.x265-GRP.mkv");
+        f.arr_quality = None;
+        f.arr_group = None;
+        f.arr_edition = Some("Director's Cut".to_string());
+        let a = assessor.assess(&f, &title(Some("movies-hd"), &[]));
+        assert_eq!(
+            (a.diff_quality, a.diff_group, a.diff_edition, a.diff_score),
+            (false, false, false, false)
+        );
+        assert_eq!(a.held.group.as_deref(), Some("GRP"));
+        assert_eq!(a.edition.label, "Director's Cut");
     }
 }

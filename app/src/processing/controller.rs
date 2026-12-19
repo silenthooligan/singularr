@@ -154,6 +154,19 @@ impl Documents {
         std::iter::once(&self.flow).chain(self.more.iter())
     }
 
+    /// A run must use the document paired with its own library, including on a retry.
+    fn graph_for(&self, root: &str, library: &str, flow: &str) -> Option<&Value> {
+        if !owned(flow)
+            || !self
+                .libraries
+                .iter()
+                .any(|(r, d)| r == root && d["_id"] == library && d["flowId"] == flow)
+        {
+            return None;
+        }
+        self.flows().find(|d| d["_id"] == flow)
+    }
+
     /// The variants its flows are of, by their ids: `[None]` for a flow of one.
     pub fn variants(&self, key: &str) -> Vec<Option<String>> {
         let mut out: Vec<Option<String>> = self
@@ -317,6 +330,86 @@ pub async fn read_held(
     Ok(held)
 }
 
+/// A schedule or name edit can create a new version with the very same executable
+/// graph. Use the admission check on the saved version before allowing that case.
+pub(super) async fn applied_graph(pool: &PgPool, run: &Run) -> Result<Option<Value>, sqlx::Error> {
+    let (Some(key), Some(library), Some(root)) = (&run.flow_key, &run.library, &run.root) else {
+        return Ok(None);
+    };
+    let Some(applied) = store::last_apply(pool, key)
+        .await?
+        .filter(|a| a.integration == run.integration)
+    else {
+        return Ok(None);
+    };
+    let docs = Documents::of_apply(&applied);
+    let Some(version) = run.flow_version else {
+        return Ok(None);
+    };
+    if version != applied.version {
+        let Some(flow) = store::version_body(pool, key, version)
+            .await?
+            .and_then(|v| singularr_core::flow::Flow::from_json(v).ok())
+        else {
+            return Ok(None);
+        };
+        if applied.flow["description"]
+            != singularr_core::flow::compile::description(key, &flow.steps_hash())
+            || (docs.native()
+                && !singularr_core::flow::compile::native_written_now(
+                    &flow,
+                    &docs.flows().collect::<Vec<_>>(),
+                ))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(docs.graph_for(root, library, &run.flow).cloned())
+}
+
+pub(super) const CHANGED: &str = "Changed in Tdarr";
+pub(super) const UNCHECKED: &str = "Could not check the flow in Tdarr";
+
+/// Read before queuing an act so a held run does not create another failed act on every pass.
+pub(super) async fn flow_hold(
+    pool: &PgPool,
+    processor: &Arc<dyn Processor>,
+    run: &Run,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let Some(expected) = applied_graph(pool, run).await? else {
+        return Ok(Some(CHANGED));
+    };
+    // Delivery also checks the library's selected flow. A remapped library
+    // must not let the same held job take the last worker slot on every pass.
+    let Some(library) = run.library.as_deref() else {
+        return Ok(Some(CHANGED));
+    };
+    match processor.document(DocumentKind::Library, library).await {
+        Ok(DocumentAnswer::Known(doc)) => {
+            if let Some(selected) = doc["flowId"].as_str()
+                && owned(selected)
+                && selected != run.flow
+            {
+                return Ok(Some(CHANGED));
+            }
+        }
+        Ok(DocumentAnswer::NotOffered) | Err(_) => return Ok(Some(UNCHECKED)),
+        // Delivery refuses a missing library or a link outside the owned set.
+        Ok(DocumentAnswer::Absent) => {}
+    }
+    Ok(
+        match processor.document(DocumentKind::Flow, &run.flow).await {
+            Ok(DocumentAnswer::Known(live))
+                if compare::same(&compare::flow_differences(&expected, &live)) =>
+            {
+                None
+            }
+            Ok(DocumentAnswer::Known(_) | DocumentAnswer::Absent) => Some(CHANGED),
+            Ok(DocumentAnswer::NotOffered) | Err(_) => Some(UNCHECKED),
+        },
+    )
+}
+
 /// Confirm the selected root still runs the pinned read-only graph before a file reaches it.
 pub async fn check_stock_documents(
     processor: &Arc<dyn Processor>,
@@ -337,7 +430,13 @@ pub async fn check_stock_documents(
     }
     let live = read_held(processor, key, &expected.variants(key), &[root.to_string()])
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| UNCHECKED.to_string())?;
+    if differences(key, &expected, &live)
+        .iter()
+        .any(|d| d.document == "flow" && !d.same())
+    {
+        return Err(CHANGED.into());
+    }
     if state_of(key, Some(&expected), Some(&live)) != InTdarr::Available {
         return Err(needs_apply.into());
     }
@@ -549,6 +648,8 @@ pub struct Ask<'a> {
     /// `apply` or `restore`.
     pub kind: &'a str,
     pub written: &'a Documents,
+    /// A reviewed edit, together with the applied row on which it was based.
+    pub adopting: Option<(&'a singularr_core::flow::Flow, i64)>,
     /// The libraries removed with it: of a root the flow no longer serves, or of a variant it no
     /// longer makes. A variant's flow no longer written is removed once the apply is applied.
     pub remove: &'a [String],
@@ -565,6 +666,7 @@ pub struct Ask<'a> {
 pub enum Outcome {
     /// A queued or running native job still depends on this graph and its libraries.
     StockRunOpen,
+    AdoptionChanged,
     /// Every act confirmed: what Tdarr holds after, read again, against what was written. `None`:
     /// Tdarr could not be read back.
     Done {
@@ -572,7 +674,9 @@ pub enum Outcome {
         read_back: Option<Vec<DocumentDifference>>,
     },
     /// Its acts are on their way.
-    Pending { apply: Box<FlowApply> },
+    Pending {
+        apply: Box<FlowApply>,
+    },
     /// An act failed or was cancelled: the apply failed. No act: another change of one of its
     /// libraries held it back after its flow was written (the apply's `failure` says which).
     Failed {
@@ -580,7 +684,9 @@ pub enum Outcome {
         act: Option<Box<Act>>,
     },
     /// Another change of one of its documents is on its way: nothing was written.
-    Busy { act: Box<Act> },
+    Busy {
+        act: Box<Act>,
+    },
 }
 
 /// Write a flow's documents to the worker: the apply's row and the flow's write in one
@@ -599,7 +705,9 @@ pub async fn write(
     let hash = ask.written.hash();
     let mut tx = journal.begin(pool).await?;
     store::lock_flow(tx.conn(), ask.key).await?;
-    if store::open_stock_run(tx.conn(), ask.key, ask.service).await? {
+    let restoring = (ask.kind == "restore").then_some((ask.version, hash.as_str()));
+    let usage = store::stock_use(tx.conn(), ask.key, ask.service, restoring).await?;
+    if usage.blocks_restore || (usage.open && restoring.is_none()) {
         return Ok(Outcome::StockRunOpen);
     }
     // Another change of one of its libraries on its way: nothing of this one is written. The
@@ -616,11 +724,19 @@ pub async fn write(
             return Ok(Outcome::Busy { act: Box::new(act) });
         }
     }
+    let version = if let Some((flow, last)) = ask.adopting {
+        if flow.key != ask.key || !store::can_adopt(tx.conn(), ask.key, ask.version, last).await? {
+            return Ok(Outcome::AdoptionChanged);
+        }
+        flows::save_in(&mut tx, flow, "saved", ask.actor).await?
+    } else {
+        ask.version
+    };
     let id = store::insert_apply(
         tx.conn(),
         &NewApply {
             key: ask.key,
-            version: ask.version,
+            version,
             integration: ask.service,
             flow: &ask.written.flow,
             libraries: &libraries,
@@ -1294,6 +1410,10 @@ mod tests {
             vec![Some("v0000000a".to_string()), Some("v0000000b".to_string())]
         );
         assert_eq!(w.roots(), vec!["plex"]);
+        let second = format!("{b}-plex");
+        assert_eq!(w.graph_for("plex", &second, b), w.more.first());
+        assert!(w.graph_for("plex", &second, a).is_none());
+        assert!(w.graph_for("other", &second, b).is_none());
         let one = written();
         assert_eq!(one.variants("a"), vec![None]);
         assert_ne!(

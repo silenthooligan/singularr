@@ -542,6 +542,37 @@ pub async fn in_force(
     })
 }
 
+/// The version and its journal entry share the caller's transaction.
+pub(super) async fn save_in(
+    tx: &mut crate::core::journal::JournalTx,
+    flow: &Flow,
+    source: &str,
+    author: &str,
+) -> Result<i32, sqlx::Error> {
+    let body = body_of(flow);
+    let hash = flow.steps_hash();
+    let version = store::save_flow(
+        tx.conn(),
+        &flow.key,
+        &flow.name,
+        &body,
+        &hash,
+        source,
+        author,
+    )
+    .await?;
+    tx.append_one(event(
+        SAVED,
+        "flow",
+        &flow.key,
+        author,
+        json!({"key": flow.key, "name": flow.name, "version": version, "source": source,
+                   "steps_hash": hash}),
+    ))
+    .await?;
+    Ok(version)
+}
+
 /// Save flows as their next versions, each with its event, in one transaction: all of them or
 /// none. Answers each one's version, in the order given.
 pub async fn save_all(
@@ -554,27 +585,7 @@ pub async fn save_all(
     let mut tx = journal.begin(pool).await?;
     let mut versions = Vec::with_capacity(flows.len());
     for flow in flows {
-        let body = body_of(flow);
-        let hash = flow.steps_hash();
-        let version = store::save_flow(
-            tx.conn(),
-            &flow.key,
-            &flow.name,
-            &body,
-            &hash,
-            source,
-            author,
-        )
-        .await?;
-        tx.append_one(event(
-            SAVED,
-            "flow",
-            &flow.key,
-            author,
-            json!({"key": flow.key, "name": flow.name, "version": version, "source": source,
-                   "steps_hash": hash}),
-        ))
-        .await?;
+        let version = save_in(&mut tx, flow, source, author).await?;
         versions.push(version);
     }
     tx.commit().await?;

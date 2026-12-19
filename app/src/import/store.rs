@@ -555,6 +555,24 @@ pub async fn of_downloads(
     .await
 }
 
+/// The imports of a title, by kind and TMDB id, newest first: the title page's history names
+/// each with the library setup it used.
+pub async fn of_title(
+    pool: &PgPool,
+    kind: &str,
+    tmdb: i64,
+    limit: i64,
+) -> Result<Vec<ImportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(format!(
+        "{IMPORT} WHERE i.kind = $1 AND i.tmdb_id = $2 ORDER BY i.id DESC LIMIT $3"
+    )))
+    .bind(kind)
+    .bind(tmdb)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// The imports the filters name, newest first, and how many in all.
 pub async fn list(
     pool: &PgPool,

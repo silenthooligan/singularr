@@ -41,10 +41,27 @@ use super::{
 use crate::release::{self, HdrFormat, MediaKind, Resolution, Source, VideoCodec};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+/// The same files an owner can import. The server never reads a template from an installation.
+static TEMPLATES: LazyLock<Vec<super::Flow>> = LazyLock::new(|| {
+    [
+        include_str!("../../../../rules/flows/health-quick.toml"),
+        include_str!("../../../../rules/flows/convert-hevc.toml"),
+        include_str!("../../../../rules/flows/convert-av1.toml"),
+        include_str!("../../../../rules/flows/downscale-1080p.toml"),
+        include_str!("../../../../rules/flows/remove-image-subtitles.toml"),
+    ]
+    .into_iter()
+    .map(|text| super::Flow::from_toml(text).expect("shipped flow template"))
+    .collect()
+});
 
 /// The form of every flow.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Schema {
+    /// Starting points in New flow, in display order. Saving a copy gives it its own key.
+    pub templates: &'static [super::Flow],
     /// The flow's own settings: its key and its name.
     pub flow: Vec<Field>,
     /// What it applies to, beside the condition: the managers whose files it takes and the queue
@@ -111,8 +128,8 @@ pub struct Move {
     /// (a scale set for 2160p files alone, [`super::native::video_cannot_at`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_at_height: Option<&'static str>,
-    /// It holds only where this setting of the step, as the same column or override sets it or
-    /// else as the step does, is one of its values too (10 bit with H.264).
+    /// This other setting must also match after the height, kind, kind at that height and
+    /// condition have been applied in order (10 bit with H.264).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with: Option<With>,
     /// Where the step then runs.
@@ -555,6 +572,13 @@ fn video_moves() -> Vec<Move> {
         set_but(vec!["quality", "qp"], Vec::new(), Runs::Runner),
         set_but(vec!["quality", "vbr_kbps"], Vec::new(), Runs::Runner),
         to_runner(vec!["preset"], native.into_iter().map(value).collect()),
+        Move {
+            with: Some(With {
+                key: "codec",
+                values: vec![value(Codec::Av1)],
+            }),
+            ..set_but(vec!["preset"], Vec::new(), Runs::Runner)
+        },
         Move {
             not_at_height: Some(Height::P2160.label()),
             ..to_runner(vec!["scale"], vec![value(Scale::P1080)])
@@ -1357,6 +1381,7 @@ fn condition() -> Vec<Field> {
 /// The form of every flow.
 pub fn schema() -> Schema {
     Schema {
+        templates: &TEMPLATES,
         flow: vec![
             required(Field {
                 max: Some(48.0),

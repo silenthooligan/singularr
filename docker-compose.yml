@@ -12,7 +12,8 @@
 # `singularrd reset-password` a code for a new password. A session ends after 12 hours without use
 # and 30 days after sign-in (SINGULARR_SESSION_IDLE_SECS, SINGULARR_SESSION_MAX_SECS). The password
 # crosses HTTPS, or plain HTTP from this host or a private network: list a TLS proxy in front of it
-# in SINGULARR_TRUSTED_PROXY_IPS, or sign-in answers 403 (singularr.insecure).
+# in SINGULARR_TRUSTED_PROXY_IPS and have it send X-Forwarded-For, or sign-in answers 403
+# (singularr.insecure). A listed proxy is believed for X-Forwarded-For and X-Forwarded-Proto.
 # Or put a sign-in proxy in front of it: Singularr takes the signed-in address only from that proxy,
 # and only with the edge token (README, "Sign-in"). SINGULARR_PASSWORD_SIGN_IN=off turns the built-in
 # sign-in off. For a proxy on another host, set SINGULARR_BIND to the address the proxy reaches this

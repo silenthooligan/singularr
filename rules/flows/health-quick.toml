@@ -1,0 +1,10 @@
+[flow]
+key = "health-quick"
+name = "Health check"
+
+[[step]]
+kind = "verify"
+health = "quick"
+
+[output]
+to = "check_only"

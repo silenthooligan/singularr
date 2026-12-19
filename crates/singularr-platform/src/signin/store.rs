@@ -1,6 +1,8 @@
-//! SQL over the sign-in's tables (migration 0077): `owner_account`, `owner_sessions`,
+//! SQL over the sign-in's tables (migrations 0077 and 0096): `owner_account`, `owner_sessions`,
 //! `owner_recovery_codes`, `owner_devices` and `owner_codes`. Every token and code is bound as
-//! its digest; nothing here sees one in the clear.
+//! its digest; nothing here sees one in the clear. The second factor's key is written sealed
+//! (`totp_key_sealed`, `totp_pending_sealed`); the columns of 0077 that held it as it is are only
+//! read, until the start seals what they hold, and then emptied.
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -10,13 +12,30 @@ pub struct AccountRow {
     pub email: String,
     pub password_hash: String,
     pub password_changed_at: DateTime<Utc>,
+    /// The key as a version before 0096 stored it, until the start seals it.
     pub totp_key: Option<Vec<u8>>,
     pub totp_pending: Option<Vec<u8>>,
+    /// The key while the second factor is on, sealed with the connection key.
+    pub totp_key_sealed: Option<Vec<u8>>,
+    /// The key while it is set up, sealed with the connection key.
+    pub totp_pending_sealed: Option<Vec<u8>>,
     pub totp_last_step: Option<i64>,
 }
 
+impl AccountRow {
+    /// The second factor is on.
+    pub fn second_factor_on(&self) -> bool {
+        self.totp_key_sealed.is_some() || self.totp_key.is_some()
+    }
+
+    /// A key is being set up.
+    pub fn setting_up(&self) -> bool {
+        self.totp_pending_sealed.is_some() || self.totp_pending.is_some()
+    }
+}
+
 const ACCOUNT: &str = "SELECT email, password_hash, password_changed_at, totp_key, totp_pending, \
-    totp_last_step FROM owner_account WHERE id = 1";
+    totp_key_sealed, totp_pending_sealed, totp_last_step FROM owner_account WHERE id = 1";
 
 pub async fn account(pool: &PgPool) -> Result<Option<AccountRow>, sqlx::Error> {
     sqlx::query_as::<_, AccountRow>(ACCOUNT)
@@ -28,12 +47,9 @@ pub async fn account(pool: &PgPool) -> Result<Option<AccountRow>, sqlx::Error> {
 pub async fn account_for_update(
     conn: &mut PgConnection,
 ) -> Result<Option<AccountRow>, sqlx::Error> {
-    sqlx::query_as::<_, AccountRow>(
-        "SELECT email, password_hash, password_changed_at, totp_key, totp_pending, \
-         totp_last_step FROM owner_account WHERE id = 1 FOR UPDATE",
-    )
-    .fetch_optional(conn)
-    .await
+    sqlx::query_as::<_, AccountRow>(sqlx::AssertSqlSafe(format!("{ACCOUNT} FOR UPDATE")))
+        .fetch_optional(conn)
+        .await
 }
 
 /// Make the account. `false` when one exists.
@@ -80,22 +96,48 @@ pub async fn rehash(pool: &PgPool, old: &str, new: &str) -> Result<(), sqlx::Err
         .map(|_| ())
 }
 
-pub async fn set_totp_pending(pool: &PgPool, key: Option<&[u8]>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE owner_account SET totp_pending = $1 WHERE id = 1")
-        .bind(key)
-        .execute(pool)
-        .await
-        .map(|_| ())
+/// The key being set up, sealed.
+pub async fn set_totp_pending(pool: &PgPool, sealed: &[u8]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE owner_account SET totp_pending_sealed = $1, totp_pending = NULL WHERE id = 1",
+    )
+    .bind(sealed)
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
-/// The second factor on with `key`, its first code's step taken.
-pub async fn totp_on(conn: &mut PgConnection, key: &[u8], step: i64) -> Result<(), sqlx::Error> {
+/// The second factor on with its key, sealed, its first code's step taken.
+pub async fn totp_on(conn: &mut PgConnection, sealed: &[u8], step: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE owner_account SET totp_key = $1, totp_pending = NULL, totp_last_step = $2
+        "UPDATE owner_account SET totp_key_sealed = $1, totp_key = NULL,
+             totp_pending_sealed = NULL, totp_pending = NULL, totp_last_step = $2
+         WHERE id = 1",
+    )
+    .bind(sealed)
+    .bind(step)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// The keys a version before 0096 stored as they are, sealed in their place: a column given a
+/// sealed value takes it, and its column of 0077 is emptied.
+pub async fn seal_in_place(
+    conn: &mut PgConnection,
+    key: Option<&[u8]>,
+    pending: Option<&[u8]>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE owner_account SET
+             totp_key_sealed = coalesce($1, totp_key_sealed),
+             totp_key = CASE WHEN $1::bytea IS NULL THEN totp_key END,
+             totp_pending_sealed = coalesce($2, totp_pending_sealed),
+             totp_pending = CASE WHEN $2::bytea IS NULL THEN totp_pending END
          WHERE id = 1",
     )
     .bind(key)
-    .bind(step)
+    .bind(pending)
     .execute(conn)
     .await
     .map(|_| ())
@@ -104,7 +146,8 @@ pub async fn totp_on(conn: &mut PgConnection, key: &[u8], step: i64) -> Result<(
 /// The second factor off: its key, its pending key, its last step and the recovery codes go.
 pub async fn totp_off(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE owner_account SET totp_key = NULL, totp_pending = NULL, totp_last_step = NULL
+        "UPDATE owner_account SET totp_key = NULL, totp_pending = NULL, totp_key_sealed = NULL,
+             totp_pending_sealed = NULL, totp_last_step = NULL
          WHERE id = 1",
     )
     .execute(&mut *conn)
@@ -120,7 +163,7 @@ pub async fn totp_off(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 pub async fn take_step(conn: &mut PgConnection, step: i64) -> Result<bool, sqlx::Error> {
     let taken = sqlx::query(
         "UPDATE owner_account SET totp_last_step = $1
-         WHERE id = 1 AND totp_key IS NOT NULL
+         WHERE id = 1 AND (totp_key_sealed IS NOT NULL OR totp_key IS NOT NULL)
            AND (totp_last_step IS NULL OR totp_last_step < $1)",
     )
     .bind(step)

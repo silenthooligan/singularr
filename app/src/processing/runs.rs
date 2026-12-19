@@ -171,11 +171,27 @@ impl QueueSettings {
     }
 }
 
+pub(crate) fn held_for_flow(r: &Run) -> bool {
+    r.state == STAGED
+        && r.act_id.is_none()
+        && r.cancel_asked_at.is_none()
+        && matches!(
+            r.detail.as_deref(),
+            Some(super::controller::CHANGED | super::controller::UNCHECKED)
+        )
+}
+
 /// Which queued runs go to Tdarr now, by id, in the order they go: `hand`, `rule`, `batch`, the
 /// oldest first in each, while their class is under its limit and not paused and all of them are
 /// under the limit in all. `open` is the controller's open runs in queue order.
 pub fn admit(open: &[Run], q: &QueueSettings, workers: u64) -> Vec<String> {
-    let in_tdarr = |r: &Run| IN_TDARR.contains(&r.state.as_str());
+    admit_ready(open, q, workers, &[])
+}
+
+/// A held flow uses no worker slot. Once the flow matches again, the run competes
+/// for the same slots as a new run, in its original queue order.
+fn admit_ready(open: &[Run], q: &QueueSettings, workers: u64, ready: &[String]) -> Vec<String> {
+    let in_tdarr = |r: &Run| IN_TDARR.contains(&r.state.as_str()) && !held_for_flow(r);
     let all = q.in_all(workers);
     let mut total = open.iter().filter(|r| in_tdarr(r)).count() as u64;
     let mut out = Vec::new();
@@ -189,7 +205,7 @@ pub fn admit(open: &[Run], q: &QueueSettings, workers: u64) -> Vec<String> {
         for r in open
             .iter()
             .filter(of_class)
-            .filter(|r| r.state == QUEUED)
+            .filter(|r| r.state == QUEUED || (held_for_flow(r) && ready.contains(&r.id)))
             .take(room)
         {
             if total >= all {
@@ -832,9 +848,17 @@ fn db(e: sqlx::Error) -> String {
 
 /// One pass of the controller's runs over one worker: admit and stage what the queue lets go, hand
 /// staged runs to Tdarr (a paused class waits), follow the runs in Tdarr, and close what a close
-/// left behind.
+/// left behind. While the workspace is held after a restore the pass does nothing: no run starts,
+/// none is handed over or back, no original is released, and the worker is not called.
 pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<PassDone, String> {
     let mut done = PassDone::default();
+    if crate::core::hold::held(&deps.pool)
+        .await
+        .map_err(db)?
+        .is_some()
+    {
+        return Ok(done);
+    }
     let open: Vec<Run> = store::controller_open(&deps.pool)
         .await
         .map_err(db)?
@@ -852,8 +876,24 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         Err(_) => 1,
     };
     let roots = deps.roots().await;
-    for id in admit(&open, &q, workers) {
-        let Some(run) = open.iter().find(|r| r.id == id) else {
+    let mut ready = Vec::new();
+    for held in open
+        .iter()
+        .filter(|r| held_for_flow(r) && !q.paused(r.class.as_deref().unwrap_or(HAND)))
+    {
+        match super::controller::flow_hold(&deps.pool, processor, held)
+            .await
+            .map_err(db)?
+        {
+            Some(why) => store::flow_hold_detail(&deps.pool, held, why)
+                .await
+                .map_err(db)?,
+            None => ready.push(held.id.clone()),
+        }
+    }
+    let admitted = admit_ready(&open, &q, workers, &ready);
+    for id in &admitted {
+        let Some(run) = open.iter().find(|r| &r.id == id && r.state == QUEUED) else {
             continue;
         };
         match stage(deps, run, &roots).await {
@@ -883,6 +923,9 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
             continue;
         }
         if run.cancel_asked_at.is_some() || q.paused(run.class.as_deref().unwrap_or(HAND)) {
+            continue;
+        }
+        if held_for_flow(&run) && !admitted.contains(&run.id) {
             continue;
         }
         match hand_over(deps, &run).await {
@@ -1319,11 +1362,24 @@ pub async fn hand_over(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     let (Some(library), Some(path)) = (run.library.as_deref(), run.queue_path.as_deref()) else {
         return Ok(false);
     };
-    let written = store::papers(&deps.pool, &run.id)
-        .await
-        .map_err(db)?
-        .and_then(|p| p.run_json)
+    let papers = store::papers(&deps.pool, &run.id).await.map_err(db)?;
+    let written = papers
+        .as_ref()
+        .and_then(|p| p.run_json.as_ref())
         .is_some_and(|j| j.get("schema").is_some());
+    // Do the worker read outside the transaction. Delivery checks again before sending.
+    if written
+        && deps.engines.access.allows(&run.integration, ENQUEUE)
+        && let Some(processor) = deps.engines.processor(&run.integration)
+        && let Some(why) = super::controller::flow_hold(&deps.pool, processor, run)
+            .await
+            .map_err(db)?
+    {
+        store::flow_hold_detail(&deps.pool, run, why)
+            .await
+            .map_err(db)?;
+        return Ok(false);
+    }
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
     if !written {
         store::move_run(tx.conn(), &run.id, &[STAGED], QUEUED, None)
@@ -1331,6 +1387,21 @@ pub async fn hand_over(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
             .map_err(db)?;
         tx.commit().await.map_err(db)?;
         return Ok(false);
+    }
+    // Serialize the handoff with Restore. The graph may already match while the
+    // libraries are still being written. Wait for the entire restore to settle.
+    if let Some(plan) = papers.as_ref().and_then(|p| p.plan.as_ref())
+        && plan["output"]["to"] == "check_only"
+    {
+        let key = run.flow_key.as_deref().unwrap_or_default();
+        let hash = plan[FRAME]["steps_hash"].as_str().unwrap_or_default();
+        store::lock_flow(tx.conn(), key).await.map_err(db)?;
+        if !store::stock_graph_current(tx.conn(), key, &run.integration, hash)
+            .await
+            .map_err(db)?
+        {
+            return Ok(false);
+        }
     }
     // A native retry waits until Tdarr has acknowledged record removal. Hold the
     // run lock through cleanup and enqueue, including on a repeated scheduler pass.
@@ -1505,6 +1576,9 @@ pub async fn act_settled(
                 tx.append_one(run_event(CHANGED, &moved, "sync", json!({"act": act.id})))
                     .await?;
             }
+        }
+        (ENQUEUE, false) if act.error_class.as_deref() == Some(controller_acts::FLOW_HELD) => {
+            store::move_run(tx.conn(), id, &[STAGED], STAGED, act.error.as_deref()).await?;
         }
         (ENQUEUE, false) => {
             // Read-only or the sync off by the send: it waits staged for the access.
@@ -2478,6 +2552,14 @@ pub fn probe_facts(p: &crate::core::media::Probe, f: &mut flow_run::Facts) {
     let bits = |text: Option<&str>| text.and_then(|b| b.trim().parse::<u64>().ok());
     let video = p.primary_video();
     if let Some(v) = video {
+        // The file can have been replaced since the manager parsed its release.
+        // Prefer the current primary video stream, never an attached cover.
+        if let Some(codec) = v.codec_name.as_deref()
+            && let Some(known) =
+                singularr_core::policy::MediaInfo::from_arr(codec, "", "", None, "").video_codec
+        {
+            f.release.video_codec = Some(known);
+        }
         f.width = v.width;
         f.height = v.height;
         f.dolby_vision_profile = v
@@ -2852,6 +2934,11 @@ mod tests {
             ..Default::default()
         };
         probe_facts(&probe, &mut f);
+        use singularr_core::release::VideoCodec;
+        assert_eq!(f.release.video_codec, Some(VideoCodec::H265));
+        f.release.video_codec = Some(VideoCodec::H264);
+        probe_facts(&probe, &mut f);
+        assert_eq!(f.release.video_codec, Some(VideoCodec::H265));
         // The cover art is no main video; a 3840x1600 picture is of the 2160p class.
         assert_eq!((f.width, f.height), (Some(3840), Some(1600)));
         assert_eq!(f.class(), Some(singularr_core::flow::Height::P2160));
@@ -2924,6 +3011,20 @@ mod tests {
         let mut busy = open.clone();
         busy[0].state = WORKING.to_string();
         assert_eq!(ids(admit(&busy, &q, 1)), ["h2"]);
+        let mut waiting = open.clone();
+        for r in &mut waiting[..2] {
+            r.state = STAGED.into();
+            r.detail = Some(crate::processing::controller::CHANGED.into());
+        }
+        let one = QueueSettings {
+            all: 1,
+            ..q.clone()
+        };
+        assert_eq!(ids(admit(&waiting, &one, 1)), ["h3"]);
+        let ready = vec![waiting[0].id.clone(), waiting[1].id.clone()];
+        assert_eq!(ids(admit_ready(&waiting, &one, 1, &ready)), ["h1"]);
+        waiting[0].act_id = Some(1);
+        assert!(admit_ready(&waiting, &one, 1, &ready).is_empty());
         // A paused class is passed over; the whole queue paused admits nothing.
         let mut paused = q.clone();
         paused.paused_hand = true;

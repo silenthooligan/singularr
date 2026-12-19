@@ -563,6 +563,8 @@ pub fn item(v: &Value) -> Option<ServerItem> {
             .map(|(all, left)| (all - left).max(0)),
         thumb: image_of(v, &id),
         rating_key: id,
+        // Not read: a Native library stands for a Plex section only.
+        files: None,
     })
 }
 

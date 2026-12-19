@@ -1852,6 +1852,80 @@ async fn an_episode_not_aired_is_not_searched() {
     fx.t.drop_db().await;
 }
 
+/// The title page and a press agree on an episode's air day (GitHub #12): the season's record
+/// reads an episode that airs today `unaired`, and a press of it holds as Not aired with nothing
+/// searched; one that aired two days ago reads `missing`, and a press of it searches.
+#[tokio::test]
+async fn the_season_record_and_a_press_agree_on_an_episode_s_air_day() {
+    let Some(fx) = setup("native_auto_air_day").await else {
+        return;
+    };
+    let day = |n: i64| (chrono::Utc::now().date_naive() - chrono::Duration::days(n)).to_string();
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{TMDB}/tv/1396/season/2"),
+        200,
+        &json!({"id": 3573, "season_number": 2, "name": "Season 2", "episodes": [
+            {"id": 62092, "episode_number": 1, "name": "Aired", "air_date": day(2)},
+            {"id": 62093, "episode_number": 2, "name": "Today", "air_date": day(0)}]})
+        .to_string(),
+    );
+    let (status, _, season) = call(
+        &fx.app,
+        "GET",
+        "/api/v1/metadata/shows/1396/seasons/2",
+        &OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{season}");
+    let states: Vec<&str> = season["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["missing", "unaired"], "{season}");
+    // Early arrival changes inventory but never advances the air date.
+    shows_linked(&fx.t.pool).await;
+    sqlx::query("UPDATE copies SET season_number=2, episode_numbers='{2}' WHERE engine='plex-a'")
+        .execute(&fx.t.pool)
+        .await
+        .unwrap();
+    let (status, _, early) = call(
+        &fx.app,
+        "GET",
+        "/api/v1/metadata/shows/1396/seasons/2",
+        &OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{early}");
+    assert_eq!(early["episodes"][1]["state"], "unaired", "{early}");
+    assert!(early["episodes"][1]["file"].is_object(), "{early}");
+    assert_eq!(early["have"], 1);
+    let searched = |fx: &Fx| {
+        fx.recorded
+            .calls_sent()
+            .iter()
+            .filter(|c| c.url.contains("/api/v1/search"))
+            .count()
+    };
+    let ask = |episode: i32| {
+        json!({"library": "series", "revision": 1, "season": 2, "episode": episode,
+               "source": "prowlarr"})
+    };
+    let (status, answer) = press(&fx, "show-1396", ask(2)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(held(only(&answer)), (Some("Not aired"), None), "{answer}");
+    assert_eq!(searched(&fx), 0, "{answer}");
+    let (status, answer) = press(&fx, "show-1396", ask(1)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(only(&answer)["held"], Value::Null, "{answer}");
+    assert!(searched(&fx) > 0, "{answer}");
+    fx.t.drop_db().await;
+}
+
 /// A press answers at once (202) with its run, which only its caller reads, under its own title,
 /// until it ends. A season's run shows each episode's result as soon as it is decided.
 #[tokio::test]
@@ -1945,5 +2019,84 @@ async fn a_press_answers_with_its_run_and_its_caller_follows_it() {
     assert_eq!(ended["state"], "done", "{ended}");
     assert_eq!(ended["searches"].as_array().unwrap().len(), 2, "{ended}");
     assert_eq!(adds(&fx.recorded), 3);
+    fx.t.drop_db().await;
+}
+
+/// The automatic search compares a release with the file Plex lists for the title (GitHub #20,
+/// "Read the files Plex holds"): a library over a section of the recorded Plex server, read by a
+/// real pass. The movie whose file Plex lists at the cutoff holds with the cutoff met; the movie
+/// Plex lists with no part holds with its current file unknown. Nothing is sent.
+#[tokio::test]
+async fn the_automatic_search_reads_the_file_plex_lists() {
+    let Some(fx) = setup("native_auto_plex_files").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let mut definition = native("movie", "Plexed", "movies-hd", "movies");
+    definition["plexSource"] = json!({"source": "plex", "machine": "0123456789abcdef",
+        "section": "1", "kind": "movie"});
+    sqlx::query(
+        "INSERT INTO defined_libraries (id, creation_key, definition) VALUES ('plexed', 'plexed', $1)",
+    )
+    .bind(definition)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO engine_state (engine, kind) VALUES ('plex', 'plex')")
+        .execute(pool)
+        .await
+        .unwrap();
+    let plex = Recorded::new();
+    super::native_plex_files::record_plex(&plex);
+    let server = super::native_plex_files::plex_server(&plex);
+    super::native_plex_files::plex_pass(pool, &server, true)
+        .await
+        .unwrap();
+    let text = BUILTIN.replacen(
+        "id = \"movies-hd\"",
+        "id = \"movies-hd\"\ncutoff_score = 100",
+        1,
+    );
+    fx.st
+        .policy
+        .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+    found(
+        &fx,
+        vec![
+            // As good as the file Plex lists, which meets the cutoff: not taken.
+            offer(
+                "film",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-OTHER",
+                Some(603),
+                None,
+            ),
+            offer(
+                "third",
+                "Fixture.Third.2003.1080p.WEB-DL.x265-GRP",
+                Some(606),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    for (title, code) in [
+        ("movie-603", "cutoff_met"),
+        ("movie-606", "current_unknown"),
+    ] {
+        let (status, answer) = press(&fx, title, json!({"library": "plexed", "revision": 1})).await;
+        assert_eq!(status, StatusCode::OK, "{title}: {answer}");
+        let one = only(&answer);
+        assert_eq!(
+            (
+                &one["decision"]["action"],
+                &one["decision"]["reason"]["code"]
+            ),
+            (&json!("hold"), &json!(code)),
+            "{title}: {answer}"
+        );
+    }
+    running.stop().await;
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
     fx.t.drop_db().await;
 }

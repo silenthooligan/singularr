@@ -15,6 +15,8 @@
 //! - `runtime`: the durable jobs. Schedules, a tick, workers with leases and a heartbeat, the
 //!   reaper, wake-ups, a supervisor. A run proves its lease where it writes. `markers`: what a
 //!   pass knows across starts.
+//! - `hold`: the hold after a restore. While it is open nothing is sent outward and every key is
+//!   refused, until the owner resumes.
 //! - `outbox`: the acts. An act is a row before it is sent. It is sent once by compare and set.
 //!   Its answer or a read confirms it. The domains deliver their actions' acts.
 //! - `media`: ffmpeg and ffprobe runs. `model`: pages, scopes, events and keys as the API
@@ -38,6 +40,7 @@ pub mod config;
 pub mod credentials;
 pub mod db;
 pub mod error;
+pub mod hold;
 pub mod http;
 pub mod identity;
 pub mod integrations;

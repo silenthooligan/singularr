@@ -1,0 +1,277 @@
+{
+  "convert-av1": [
+    [
+      {
+        "inputs": {
+          "fileAccessChecks": "false",
+          "pauseNodeIfAccessChecksFail": "false"
+        },
+        "plugin": "inputFile",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandStart",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "ffmpegPreset": "fast",
+          "ffmpegPresetEnabled": "false",
+          "ffmpegQuality": "25",
+          "ffmpegQualityEnabled": "true",
+          "forceEncoding": "true",
+          "hardwareDecoding": "false",
+          "hardwareEncoding": "false",
+          "hardwareType": "auto",
+          "outputCodec": "av1"
+        },
+        "plugin": "ffmpegCommandSetVideoEncoder",
+        "version": "2.1.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommand10BitVideo",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "container": "mkv",
+          "forceConform": "false"
+        },
+        "plugin": "ffmpegCommandSetContainer",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandExecute",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "moveToOriginalDirectory",
+        "version": "1.0.0"
+      }
+    ]
+  ],
+  "convert-hevc": [
+    [
+      {
+        "inputs": {
+          "fileAccessChecks": "false",
+          "pauseNodeIfAccessChecksFail": "false"
+        },
+        "plugin": "inputFile",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandStart",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "ffmpegPreset": "fast",
+          "ffmpegPresetEnabled": "false",
+          "ffmpegQuality": "25",
+          "ffmpegQualityEnabled": "true",
+          "forceEncoding": "true",
+          "hardwareDecoding": "false",
+          "hardwareEncoding": "false",
+          "hardwareType": "auto",
+          "outputCodec": "hevc"
+        },
+        "plugin": "ffmpegCommandSetVideoEncoder",
+        "version": "2.1.0"
+      },
+      {
+        "inputs": {
+          "container": "mkv",
+          "forceConform": "false"
+        },
+        "plugin": "ffmpegCommandSetContainer",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandExecute",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "moveToOriginalDirectory",
+        "version": "1.0.0"
+      }
+    ]
+  ],
+  "downscale-1080p": [
+    [
+      {
+        "inputs": {
+          "fileAccessChecks": "false",
+          "pauseNodeIfAccessChecksFail": "false"
+        },
+        "plugin": "inputFile",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandStart",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "ffmpegPreset": "fast",
+          "ffmpegPresetEnabled": "false",
+          "ffmpegQuality": "25",
+          "ffmpegQualityEnabled": "true",
+          "forceEncoding": "true",
+          "hardwareDecoding": "false",
+          "hardwareEncoding": "false",
+          "hardwareType": "auto",
+          "outputCodec": "hevc"
+        },
+        "plugin": "ffmpegCommandSetVideoEncoder",
+        "version": "2.1.0"
+      },
+      {
+        "inputs": {
+          "container": "mkv",
+          "forceConform": "false"
+        },
+        "plugin": "ffmpegCommandSetContainer",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandExecute",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "moveToOriginalDirectory",
+        "version": "1.0.0"
+      }
+    ],
+    [
+      {
+        "inputs": {
+          "fileAccessChecks": "false",
+          "pauseNodeIfAccessChecksFail": "false"
+        },
+        "plugin": "inputFile",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandStart",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "targetResolution": "1080p"
+        },
+        "plugin": "ffmpegCommandSetVdeoResolution",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "ffmpegPreset": "fast",
+          "ffmpegPresetEnabled": "false",
+          "ffmpegQuality": "25",
+          "ffmpegQualityEnabled": "true",
+          "forceEncoding": "true",
+          "hardwareDecoding": "false",
+          "hardwareEncoding": "false",
+          "hardwareType": "auto",
+          "outputCodec": "hevc"
+        },
+        "plugin": "ffmpegCommandSetVideoEncoder",
+        "version": "2.1.0"
+      },
+      {
+        "inputs": {
+          "container": "mkv",
+          "forceConform": "false"
+        },
+        "plugin": "ffmpegCommandSetContainer",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandExecute",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "moveToOriginalDirectory",
+        "version": "1.0.0"
+      }
+    ]
+  ],
+  "health-quick": [
+    [
+      {
+        "inputs": {
+          "fileAccessChecks": "false",
+          "pauseNodeIfAccessChecksFail": "false"
+        },
+        "plugin": "inputFile",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "gpuAcceleration": "none",
+          "type": "quick"
+        },
+        "plugin": "runHealthCheck",
+        "version": "1.0.0"
+      }
+    ]
+  ],
+  "remove-image-subtitles": [
+    [
+      {
+        "inputs": {
+          "fileAccessChecks": "false",
+          "pauseNodeIfAccessChecksFail": "false"
+        },
+        "plugin": "inputFile",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandStart",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "codecType": "subtitle",
+          "condition": "includes",
+          "propertyToCheck": "codec_name",
+          "valuesToRemove": "hdmv_pgs_subtitle,dvd_subtitle,dvb_subtitle,xsub"
+        },
+        "plugin": "ffmpegCommandRemoveStreamByProperty",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {
+          "container": "mkv",
+          "forceConform": "false"
+        },
+        "plugin": "ffmpegCommandSetContainer",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "ffmpegCommandExecute",
+        "version": "1.0.0"
+      },
+      {
+        "inputs": {},
+        "plugin": "moveToOriginalDirectory",
+        "version": "1.0.0"
+      }
+    ]
+  ]
+}

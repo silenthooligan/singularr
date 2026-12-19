@@ -1287,20 +1287,81 @@ pub async fn lock_flow(conn: &mut PgConnection, key: &str) -> Result<(), sqlx::E
     Ok(())
 }
 
-pub async fn open_stock_run(
+/// Under the flow lock, reject a second confirmation, a newer edit, a pending
+/// write or a run still pinned to the old settings. No version is written on refusal.
+pub async fn can_adopt(
+    conn: &mut PgConnection,
+    key: &str,
+    version: i32,
+    apply: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM processing_flows WHERE key=$1 AND removed_at IS NULL AND current_version=$2)
+            AND EXISTS (SELECT 1 FROM processing_flow_applies WHERE key=$1 AND id=$3 AND version=$2 AND state='applied')
+            AND NOT EXISTS (SELECT 1 FROM processing_flow_applies WHERE key=$1 AND (id>$3 OR state='pending'))
+            AND NOT EXISTS (SELECT 1 FROM processing_runs WHERE controller AND flow_key=$1 AND state=ANY($4))"
+    ).bind(key).bind(version).bind(apply).bind(open_states()).fetch_one(conn).await
+}
+
+/// An open check always prevents a new Apply. Only the exact version and documents a
+/// never-sent check is waiting for can be restored while it remains staged.
+#[derive(sqlx::FromRow)]
+pub struct StockUse {
+    pub open: bool,
+    pub blocks_restore: bool,
+}
+
+pub async fn stock_use(
     conn: &mut PgConnection,
     key: &str,
     service: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM processing_runs WHERE controller AND flow_key=$1
-        AND integration=$2 AND state=ANY($3) AND plan #>> '{output,to}'='check_only')",
+    target: Option<(i32, &str)>,
+) -> Result<StockUse, sqlx::Error> {
+    let (version, hash) = target.unzip();
+    sqlx::query_as(
+        "WITH last_applied AS (
+            SELECT version, hash, integration, flow FROM processing_flow_applies
+            WHERE key=$1 AND state='applied' ORDER BY applied_at DESC, id DESC LIMIT 1
+         )
+         SELECT count(*) > 0 AS open, count(*) FILTER (WHERE (
+            r.state='staged' AND r.detail=$4 AND r.act_id IS NULL
+            AND r.handed_at IS NULL AND r.seen_in_tdarr_at IS NULL
+            AND NOT r.record_first AND r.cancel_asked_at IS NULL
+            AND EXISTS (
+                SELECT 1 FROM last_applied a
+                JOIN processing_flow_versions v ON v.key=$1 AND v.version=a.version
+                WHERE a.integration=$2 AND a.version=$5 AND a.hash=$6
+                AND a.flow->>'_id'=r.flow
+                AND EXISTS (SELECT 1 FROM processing_flow_versions saved
+                            WHERE saved.key=$1 AND saved.version=r.flow_version
+                              AND saved.steps_hash=v.steps_hash)
+                AND v.steps_hash=r.plan #>> '{frame,steps_hash}'
+            )
+         ) IS NOT TRUE) > 0 AS blocks_restore
+         FROM processing_runs r WHERE r.controller AND r.flow_key=$1
+         AND r.integration=$2 AND r.state=ANY($3) AND r.plan #>> '{output,to}'='check_only'",
     )
     .bind(key)
     .bind(service)
     .bind(open_states())
+    .bind(super::controller::CHANGED)
+    .bind(version)
+    .bind(hash)
     .fetch_one(conn)
     .await
+}
+
+/// Saved settings for a run that names a different version from the last apply.
+pub async fn version_body(
+    pool: &PgPool,
+    key: &str,
+    version: i32,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    sqlx::query_scalar("SELECT body FROM processing_flow_versions WHERE key=$1 AND version=$2")
+        .bind(key)
+        .bind(version)
+        .fetch_optional(pool)
+        .await
 }
 
 /// The native graph pinned by a run. Other runs have their own toolkit evidence.
@@ -1965,6 +2026,27 @@ pub async fn hand_back_again(
         r.failed_step = None;
         r
     }))
+}
+
+/// Refresh an unsent run after a worker read. A cancel, handoff or newer read wins.
+pub(super) async fn flow_hold_detail(
+    pool: &PgPool,
+    run: &Run,
+    why: &str,
+) -> Result<(), sqlx::Error> {
+    if run.detail.as_deref() != Some(why) {
+        sqlx::query(
+            "UPDATE processing_runs SET detail = $3, updated_at = now()
+             WHERE id = $1 AND controller AND state = 'staged' AND act_id IS NULL
+               AND cancel_asked_at IS NULL AND detail IS NOT DISTINCT FROM $2",
+        )
+        .bind(&run.id)
+        .bind(run.detail.as_deref())
+        .bind(why)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 /// A controller run moved from one of `from` to `to`, with why when it says. A closed state ends

@@ -310,6 +310,26 @@ impl Lease {
             Err(LeaseError::Lost)
         }
     }
+
+    /// Put the job back on its queue in the caller's transaction, due after `after`, its attempt
+    /// returned: a run that found it may not go yet, with `error` and `class` as the reason. The
+    /// runtime then writes nothing more for the run, whatever the handler returns.
+    pub async fn defer(
+        &self,
+        conn: &mut PgConnection,
+        after: Duration,
+        error: &str,
+        class: &str,
+    ) -> Result<(), LeaseError> {
+        if let Some(key) = &self.schedule {
+            store::lock_schedule(&mut *conn, key).await?;
+        }
+        if store::defer(conn, self.id, &self.locker, after, error, class).await? {
+            Ok(())
+        } else {
+            Err(LeaseError::Lost)
+        }
+    }
 }
 
 /// The commit of a fenced journal failed: the run's lease was lost. Nothing of it was written.

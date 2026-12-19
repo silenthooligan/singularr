@@ -73,6 +73,20 @@ pub async fn has_table(conn: &mut PgConnection, name: &str) -> Result<bool, sqlx
         .await
 }
 
+/// Whether the column `table.column` (a name of `backup::SEALED`) is in the schema public: a
+/// database of a version before has no column a later migration added.
+pub async fn has_column(conn: &mut PgConnection, column: &str) -> Result<bool, sqlx::Error> {
+    let (table, field) = column.split_once('.').unwrap_or((column, column));
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute
+                         WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped)",
+    )
+    .bind(format!("public.\"{table}\""))
+    .bind(field)
+    .fetch_one(conn)
+    .await
+}
+
 /// What the schema public holds that no extension made: every object that depends on the schema
 /// (a table, view, sequence, routine, type, collation, operator and the rest; an index, a
 /// trigger or a constraint goes with its table), but an extension and its members.
@@ -184,6 +198,46 @@ pub async fn close_restore(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     .execute(conn)
     .await
     .map(|_| ())
+}
+
+/// Every session of the backup ended, in the transaction that finishes the restore: the owner's
+/// password sessions are deleted (their sign-out) and each live session of the portal gets its
+/// end (the portal's sign-out), so the owner and every viewer sign in again. A backup from
+/// before the owner's sign-in (0077) has no owner session. The sessions ended: the owner's, then
+/// the viewers'.
+pub async fn end_sessions(conn: &mut PgConnection) -> Result<(u64, u64), sqlx::Error> {
+    let owner = if has_table(conn, "owner_sessions").await? {
+        sqlx::query("DELETE FROM owner_sessions")
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+    } else {
+        0
+    };
+    // Earlier dumps can contain sign-in codes and remembered browsers. Keep the
+    // account and its recovery codes, but end all transient sign-in state together.
+    if has_table(conn, "owner_codes").await? {
+        sqlx::query("DELETE FROM owner_codes")
+            .execute(&mut *conn)
+            .await?;
+    }
+    if has_table(conn, "owner_devices").await? {
+        sqlx::query("DELETE FROM owner_devices")
+            .execute(&mut *conn)
+            .await?;
+    }
+    let viewers = sqlx::query(
+        "INSERT INTO request_session_ends (token_sha256)
+         SELECT s.token_sha256 FROM request_sessions s
+         WHERE s.expires_at > now()
+           AND NOT EXISTS (SELECT FROM request_session_ends e
+                           WHERE e.token_sha256 = s.token_sha256)
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok((owner, viewers))
 }
 
 /// Who a database is: the server's start, the database's name and its oid. Two addresses of
@@ -383,6 +437,17 @@ pub async fn indexer_keys(conn: &mut PgConnection) -> Result<Vec<IndexerKey>, sq
     sqlx::query_as(
         "SELECT id::text, revision, protocol, endpoint, sealed_key FROM native_indexers
          WHERE sealed_key IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+/// The owner's sealed authenticator keys: the one in force and the one being set up.
+pub async fn owner_keys(conn: &mut PgConnection) -> Result<Vec<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT v FROM owner_account a,
+                LATERAL (VALUES (a.totp_key_sealed), (a.totp_pending_sealed)) AS s(v)
+         WHERE v IS NOT NULL",
     )
     .fetch_all(conn)
     .await

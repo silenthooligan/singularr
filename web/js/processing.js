@@ -23,8 +23,9 @@
   };
   const OPEN = ['staged', 'working', 'verifying', 'queued', 'waiting', 'handing_back'];
   const isOpen = r => OPEN.includes(r.state);
-  const word = r => (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
-  const tone = r => (r.stuck ? 'warn' : (STATES[r.state] || ['', 'mute'])[1]);
+  const flowHold = r => r?.state === 'staged' && (r.detail === 'Changed in Tdarr' || r.detail === 'Could not check the flow in Tdarr');
+  const word = r => flowHold(r) ? (r.detail === 'Changed in Tdarr' ? r.detail : 'Check pending') : (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
+  const tone = r => (flowHold(r) || r.stuck ? 'warn' : (STATES[r.state] || ['', 'mute'])[1]);
 
   /** Seconds in words: 45 s, 11 min, 1 h 5 min, 8 d. */
   const span = sec => {
@@ -109,6 +110,16 @@
       ${w.flow?.about || steps.length ? html`<details class="mq-proc-steps"><summary>${MQ.join([w.flow?.about ? 'Description' : '', steps.length ? MQ.plural(steps.length, 'step') : ''], ' · ')}</summary>${w.flow?.about ? html`<p>${w.flow.about}</p>` : ''}${steps.length ? html`<ol>${steps.map(x => html`<li>${x}</li>`)}</ol>` : ''}</details>` : ''}`;
   }
   const stuckNote = r => (r.stuck ? html`<div style="margin-top:14px">${MQ.callout(`Stuck ${span((MQ.now - new Date(r.at)) / 1000)}`, r.stuckWhy || '', 'warn')}</div>` : '');
+  function runNote(r) {
+    if (flowHold(r)) {
+      const why = r.detail === 'Changed in Tdarr'
+        ? 'This file will wait until the flow matches the applied version.'
+        : 'Singularr could not check the flow in Tdarr. This file will wait for the next check.';
+      return MQ.callout('Run held', why, 'warn', html`<span id="proc-flow-review"></span>`);
+    }
+    const title = r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note';
+    return MQ.callout(title, r.detail, isOpen(r) || tone(r) === 'ok' ? 'info' : 'bad');
+  }
   function drawer(r, opts = {}) {
     const svc = opts.service || known.services?.find(x => x.id === r.service);
     const before = r.source?.size; const after = sizeAfter(r);
@@ -120,7 +131,7 @@
       head: html`<div class="mq-row" style="margin-top:6px">${mark(r)}${r.title?.id ? html`<a class="mq-link" style="font-size:13px" href="${MQ.link(r.title.id)}">Open title</a>` : ''}</div>`,
       body: html`
         <div id="proc-stuck">${stuckNote(r)}</div>
-        ${r.detail ? html`<div style="margin-top:14px">${MQ.callout(r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note', r.detail, isOpen(r) || tone(r) === 'ok' ? 'info' : 'bad')}</div>` : ''}
+        ${r.detail ? html`<div style="margin-top:14px">${runNote(r)}</div>` : ''}
         ${r.worker ? html`<h4>Progress</h4><div class="mq-stack">${raw(String(MQ.progress(r.worker.percent || 0, 'proc')).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}${MQ.kv([['Worker', MQ.join([r.worker.node, r.worker.kind], ' · ')], ['Speed', r.worker.fps ? `${Math.round(r.worker.fps)} fps` : ''], ['Time left', r.worker.eta], ['Status', r.worker.status]])}</div>` : ''}
         <h4>Run</h4>
         ${MQ.kv([
@@ -150,6 +161,12 @@
     if (MQ.live && r.id) MQ.api('/processing/runs/' + encodeURIComponent(r.id)).then(full => {
       if (!full) return;
       const slot = $('#proc-inworker', d.el); if (slot && full.inWorker) slot.innerHTML = String(inWorkerBlock(full));
+      const review = $('#proc-flow-review', d.el);
+      const run = full.controller?.run;
+      if (review && flowHold(run) && run.flow) {
+        review.innerHTML = String(html`<a class="mq-btn mq-btn--sm" href="${MQ.to('processing', null, { tab: 'flows', flow: run.flow, part: 'tdarr' })}">Review flow</a>`);
+        review.addEventListener('click', () => d.close(), { once: true });
+      }
       const note = $('#proc-stuck', d.el); if (note && full.stuck && full.stuckWhy) note.innerHTML = String(stuckNote(full));
       const ctl = $('#proc-controller', d.el); if (ctl && full.controller) { ctl.innerHTML = String(controllerBlock(full.controller)); controllerActions(ctl, full, d, opts); }
     });

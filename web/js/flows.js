@@ -182,18 +182,28 @@
   const NEEDS_RUNNER = 'Needs the step runner';
   /** A move of the form holds for a value: one of its values, or with none, any value but its exceptions. */
   const holdsFor = (m, v) => v != null && (m.values?.length ? m.values.some(x => same(x, v)) : !(m.except || []).some(x => same(x, v)));
-  /** Where a step runs, as the model decides it (Step::runs): the first move of its kind that holds, in its
-      own settings or, where they differ by column, in any column or override by condition; never in a column
-      of the move's `not_at_height`, and with `with` only where that setting is one of its values too. A
-      place's setting is its own, else the step's. */
+  /** The form lists heights before kinds, in the order Video::resolve applies them. */
+  function inheritedColumns(col) {
+    const chain = [{ label: 'All', path: [] }];
+    if (col.height && col.kind) chain.push(...columnsOf().filter(c => (c.height === col.height && !c.kind) || (c.kind === col.kind && !c.height)));
+    return chain;
+  }
+  /** As in Video::resolutions_by_height, even an empty movie or episode column at a height
+      can combine two settings. Each condition overrides the result independently. */
+  function videoSettings(step) {
+    const places = [];
+    for (const col of [{ path: [] }, ...columnsOf()]) {
+      const base = col.path.length ? [...inheritedColumns(col), col].map(c => at(step, c.path)) : [step];
+      places.push({ layers: base, height: col.height });
+      for (const o of step.by_condition || []) places.push({ layers: [...base, o], height: col.height });
+    }
+    return places;
+  }
+  /** The last layer to set a field replaces that whole field, including a quality or cap. */
   function runsOf(step) {
     const sf = stepForm(step?.kind); if (!sf) return null;
-    const places = [{ o: step }];
-    if (sf.groups.some(g => !g.at && g.columns)) {
-      for (const c of columnsOf()) { const o = at(step, c.path); if (o && typeof o === 'object') places.push({ o, height: c.height }); }
-      for (const o of step.by_condition || []) places.push({ o });
-    }
-    const valueAt = (p, path) => at(p.o, path) ?? at(step, path);
+    const places = sf.groups.some(g => !g.at && g.columns) ? videoSettings(step) : [{ layers: [step] }];
+    const valueAt = (p, path) => at(p.layers.findLast(o => o?.[path[0]] != null), path);
     const holdsAt = (x, p) => holdsFor(x, valueAt(p, x.path)) && !(x.not_at_height && p.height === x.not_at_height)
       && (!x.with || x.with.values.some(v => same(v, valueAt(p, [x.with.key]))));
     const m = (sf.moves || []).find(x => places.some(p => holdsAt(x, p)));
@@ -355,7 +365,7 @@
     });
     view.onclick = e => {
       const b = e.target.closest('button'); if (!b || b.getAttribute('aria-disabled') === 'true') return;
-      if (b.hasAttribute('data-new')) newFlow(rows, all.controller);
+      if (b.hasAttribute('data-new')) newFlow(rows, all.controller, () => list(view, ctx));
       else if (b.hasAttribute('data-more')) {
         MQ.menu(b, [
           pinned
@@ -396,44 +406,99 @@
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button>` });
   }
 
+  /* Template keys have a colon in the menu so a saved flow of the same name stays distinct.
+     An older server only offers the original health check. */
+  function starters() {
+    const choices = FORM.templates ?? [{ key: 'health-quick', name: 'Health check', steps: [{ kind: 'verify', health: 'quick' }], output: { to: 'check_only' } }];
+    return new Map(choices.map(flow => [flow.key === 'health-quick' ? ':health' : ':' + flow.key, flow]));
+  }
+
   /* New flow: a name, its key, and what it starts from: a video step, or a copy of a flow. */
-  function newFlow(rows, controller) {
+  function newFlow(rows, controller, reload) {
     const keys = new Set(rows.map(f => f.key));
-    const dlg = MQ.dialog({ title: 'New flow', body: html`<div class="fl-form">
+    let saving = false;
+    let unconfirmed = false;
+    const dlg = MQ.dialog({ title: 'New flow',
+      canClose: () => !saving,
+      onClose: () => { if (unconfirmed) reload(); },
+      body: html`<div class="fl-form">
         <div class="mq-field"><label for="nf-name">Name</label><input class="mq-input" id="nf-name" maxlength="120" autofocus></div>
         <div class="mq-field"><label for="nf-key">Key</label><input class="mq-input mono" id="nf-key" maxlength="48" spellcheck="false"><small>Lowercase letters, digits and hyphens</small></div>
-        <div class="mq-field"><label for="nf-from">Start from</label><select class="mq-select" id="nf-from"><option value="">A video step</option><option value=":health">Stock Tdarr health check</option>${rows.map(f => html`<option value="${f.key}">Copy of ${f.name}</option>`)}</select></div>
+        <div class="mq-field"><label for="nf-from">Start from</label><select class="mq-select" id="nf-from">
+          <option value="">A video step</option>
+          ${rows.length ? html`<optgroup label="Saved flows">${rows.map(f => html`<option value="${f.key}">Copy of ${f.name}</option>`)}</optgroup>` : ''}
+        </select></div>
         <p class="fl-err" role="alert"></p></div>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-make>Add flow</button>` });
     const name = $('#nf-name', dlg.el); const key = $('#nf-key', dlg.el); let typed = false;
     const starter = $('#nf-from', dlg.el);
-    if (!controller?.launcher) starter.value = ':health';
+    const templates = starters();
+    starter.prepend(MQ.el(html`<optgroup label="Stock Tdarr">${[...templates].map(([id, f]) => html`<option value="${id}">${f.name}</option>`)}</optgroup>`));
+    starter.value = !controller?.launcher && templates.has(':health') ? ':health' : '';
     const hint = document.createElement('small');
     starter.after(hint);
     const explain = () => {
-      hint.textContent = starter.value === ':health' ? 'Checks the original file. Quick scans with HandBrake. Thorough decodes with FFmpeg.' : '';
+      const choice = templates.get(starter.value);
+      hint.textContent = ({
+        'health-quick': 'Quick check. Leaves the original file unchanged.',
+        'convert-hevc': 'HEVC, quality 25. Skips HEVC files. Replaces the file in place.',
+        'convert-av1': '10-bit AV1, quality 25. Skips AV1 files. Converts in place.',
+        'downscale-1080p': '2160p to 1080p HEVC. Replaces the file in place.',
+        'remove-image-subtitles': 'Keeps text subtitles. Replaces the file in place.',
+      })[choice?.key] || '';
     };
     starter.addEventListener('change', explain);
     explain();
     name.addEventListener('input', () => { if (!typed) key.value = slug(name.value); });
     key.addEventListener('input', () => { typed = true; });
-    $('[data-make]', dlg.el).addEventListener('click', async () => {
+    const make = $('[data-make]', dlg.el);
+    function pending(label, writing = false) {
+      saving = writing;
+      for (const field of [name, key, starter, make]) field.disabled = !!label;
+      for (const close of $$('[data-close]', dlg.el)) close.disabled = writing;
+      make.textContent = label || 'Add flow';
+      if (label) {
+        dlg.el.setAttribute('aria-busy', 'true');
+        dlg.el.focus({ preventScroll: true });
+      } else {
+        dlg.el.removeAttribute('aria-busy');
+        make.focus();
+      }
+    }
+    make.addEventListener('click', async () => {
+      if (make.disabled) return;
       const err = $('.fl-err', dlg.el); const n = name.value.trim(); const k = key.value.trim();
       const why = !n ? 'Name required' : !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(k) ? 'Key: lowercase letters, digits and hyphens' : keys.has(k) || ['import', 'schema'].includes(k) ? 'Key already in use' : '';
       if (why) { err.textContent = why; return; }
+      err.textContent = '';
       const from = starter.value;
       let body;
-      if (from === ':health') {
-        body = { steps: [{ kind: 'verify', health: 'quick' }], output: { to: 'check_only' } };
+      if (templates.has(from)) {
+        body = clone(templates.get(from));
       } else if (from) {
+        pending('Loading');
         const f = await flowRecord(from, '', 'processing-flow.json');
-        if (!f?.flow) { err.textContent = "Couldn't load flow"; return; }
+        if (!dlg.el.isConnected) return;
+        if (!f?.flow) { pending(); err.textContent = "Couldn't load flow"; return; }
         body = clone(f.flow); delete body.replaces; delete body.why;
       } else {
         body = { steps: [clone(stepForm('video')?.start || { kind: 'video', codec: 'hevc' })], output: { to: 'manager' } };
       }
       body.key = k; body.name = n;
-      const r = await MQ.send('PUT', `/processing/flows/${encodeURIComponent(k)}`, body);
+      pending('Saving', true);
+      const r = await MQ.send('PUT', `/processing/flows/${encodeURIComponent(k)}`, body, AbortSignal.timeout(30000));
+      pending();
+      // A lost reply may have followed a successful save. Check the list before offering another.
+      if (!r.status || r.status === 408 || r.status >= 500) {
+        unconfirmed = true;
+        err.textContent = "Couldn't confirm save";
+        make.remove();
+        for (const field of [name, key, starter]) field.disabled = true;
+        const back = $('.mq-dialog-foot [data-close]', dlg.el);
+        back.textContent = 'View flows';
+        back.focus();
+        return;
+      }
       if (!r.ok) { err.textContent = plain(r.data?.detail) || "Couldn't add flow"; return; }
       dlg.close(); MQ.toast('Flow added', 'ok');
       MQ.hash.set({ flow: k, part: null, item: null });
@@ -755,10 +820,8 @@
   /* What a blank cell of a column takes: the last of the columns before it that holds the setting (All, then the
      height's, then the kind's), with that column's words. */
   function before(obj, col, f) {
-    const chain = [{ label: 'All', path: [] }];
-    if (col.height && col.kind) chain.push(...columnsOf().filter(c => (c.height === col.height && !c.kind) || (c.kind === col.kind && !c.height)));
     let found = null;
-    for (const c of chain) { const v = at(obj, [...c.path, f.key]); if (v != null) found = { label: c.label, words: words(f, v) }; }
+    for (const c of inheritedColumns(col)) { const v = at(obj, [...c.path, f.key]); if (v != null) found = { label: c.label, words: words(f, v) }; }
     return found;
   }
 
@@ -1089,6 +1152,9 @@
     const applyOff = dirty ? 'Save first' : !MQ.live ? 'Not available' : t.apply?.enabled ? '' : t.apply?.reason || 'Not available';
     const restoreOff = !MQ.live ? 'Not available' : t.restore?.enabled ? '' : t.restore?.reason || 'Not available';
     const degraded = t.state === 'degraded';
+    const canRestore = degraded || (t.state === 'missing' && !!t.applied);
+    const adoptOff = dirty ? 'Save first' : !MQ.live || !st.editable ? 'Read-only'
+      : t.adopt ? '' : t.adoptReason || 'No supported edit to adopt';
     const needed = t.apply?.needed && t.state !== 'unknown';
     const why = !t.applied ? 'Never applied' : t.apply?.hash && t.apply.hash !== t.applied.hash ? `Changed since version ${t.appliedVersion}` : 'Changed in Tdarr';
     const by = byWho;
@@ -1104,6 +1170,7 @@
           ['Flow', html`<code>${t.live?.id || ''}</code>`],
           ['Libraries', libs.length ? html`${libs.map(l => html`<code>${l.id}</code> `)}` : ''],
           ['Written', t.writtenError || ''],
+          ...(degraded && t.adoptReason ? [['Adopt', t.adoptReason]] : []),
         ])}</div></section>
       ${(t.replaces || []).length ? html`<section class="fl-section"><h3>Replaces <span class="mq-count">${t.replaces.length}</span></h3><div id="fl-replaced"></div></section>` : ''}
       ${parity?.compared && parity.read && (parity.libraries || []).length ? html`<details class="fl-compare"><summary>Compare with the bridge's flows <span class="mq-count">${MQ.plural(parity.differences || 0, 'difference')}</span></summary>${(parity.libraries || []).map(parityBlock)}</details>` : ''}
@@ -1114,11 +1181,17 @@
         { key: 'flow', label: 'Worker flow', m: 'sub', value: r => r.flow?.name || '', cls: 'c-dim' },
       ] });
     const write = (path, done) => async () => {
-      const r = await MQ.send('POST', `/processing/flows/${encodeURIComponent(st.key)}/${path}`, path === 'apply' ? { hash: t.apply?.hash } : undefined);
+      if (!st.here() || st.tab !== 'tdarr' || host.dataset.sending) return;
+      host.dataset.sending = path;
+      const body = path === 'apply' ? { hash: t.apply?.hash } : path === 'adopt' ? t.adopt : undefined;
+      const r = await MQ.send('POST', `/processing/flows/${encodeURIComponent(st.key)}/${path}`, body);
+      delete host.dataset.sending;
       if (r.status === 202) MQ.toast('Sending', 'info');
       else if (r.ok) { const [said, tone] = TDARR[r.data?.state] || TDARR.unknown; MQ.toast(r.data?.state === 'available' ? done : said, tone === 'mute' ? 'info' : tone); }
-      else failed(r, path === 'apply' ? "Couldn't apply" : "Couldn't restore");
-      tdarrPart(host, st);
+      else failed(r, path === 'apply' ? "Couldn't apply" : path === 'adopt' ? "Couldn't adopt" : "Couldn't restore");
+      if (!st.here() || st.tab !== 'tdarr') return;
+      if (path === 'adopt') page(st.view, st.key, st.ctx);
+      else tdarrPart(host, st);
     };
     const ask = (title, body, verb, then) => {
       const dlg = MQ.dialog({ title, wide: true, body, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>${verb}</button>` });
@@ -1130,7 +1203,8 @@
       else if (b.hasAttribute('data-tmore')) {
         MQ.menu(b, [
           { label: 'Show difference', disabled: !degraded, tip: 'No difference', onClick: () => MQ.drawer({ title: 'Difference', label: st.f.name, wide: true, body: html`${docDiffs(t.difference, wname)}` }) },
-          { label: 'Restore', disabled: !degraded || !!restoreOff, tip: degraded ? restoreOff : 'Nothing to restore', onClick: () => ask('Restore this flow?', html`<p>Writes the last applied version to ${wname} again.</p>`, 'Restore', write('restore', 'Restored')) },
+          ...(degraded ? [{ label: 'Adopt', disabled: !!adoptOff, tip: adoptOff, onClick: () => ask('Adopt this edit?', html`<p>Save the settings from ${wname} as a new version and apply it. Existing runs keep their plans.</p>${docDiffs(t.difference, wname)}`, 'Adopt', write('adopt', 'Adopted')) }] : []),
+          { label: 'Restore', disabled: !canRestore || !!restoreOff, tip: canRestore ? restoreOff : 'Nothing to restore', onClick: () => ask('Restore this flow?', html`<p>Writes the last applied version to ${wname} again.</p>`, 'Restore', write('restore', 'Restored')) },
           { label: 'Show JSON', disabled: !t.written, tip: 'Not available', onClick: () => MQ.drawer({ title: 'Written JSON', label: st.f.name, wide: true, body: html`<pre class="mq-code">${JSON.stringify(t.written, null, 2)}</pre>${t.live?.flow ? html`<h4>In ${wname}</h4><pre class="mq-code">${JSON.stringify(t.live.flow, null, 2)}</pre>` : ''}` }) },
           ...(t.open ? [{ label: `Open in ${wname}`, icon: 'external', href: t.open }] : []),
         ], { align: 'end' });

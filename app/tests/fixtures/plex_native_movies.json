@@ -1,0 +1,103 @@
+{
+ "MediaContainer": {
+  "size": 3,
+  "totalSize": 3,
+  "offset": 0,
+  "librarySectionID": 1,
+  "Metadata": [
+   {
+    "ratingKey": "1603",
+    "key": "/library/metadata/1603",
+    "type": "movie",
+    "title": "Fixture Film",
+    "year": 1999,
+    "addedAt": 1765000000,
+    "Guid": [
+     {
+      "id": "tmdb://603"
+     }
+    ],
+    "Media": [
+     {
+      "id": 16031,
+      "duration": 7200000,
+      "bitrate": 9800,
+      "width": 1920,
+      "height": 1080,
+      "aspectRatio": 1.78,
+      "audioChannels": 6,
+      "audioCodec": "eac3",
+      "videoCodec": "hevc",
+      "videoResolution": "1080",
+      "container": "mkv",
+      "videoFrameRate": "24p",
+      "Part": [
+       {
+        "id": 26031,
+        "key": "/library/parts/26031/1765000000/file.mkv",
+        "duration": 7200000,
+        "file": "/data/movies/Fixture Film (1999)/Fixture.Film.1999.1080p.WEB-DL.x265-GRP.mkv",
+        "size": 4294967296,
+        "container": "mkv"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "ratingKey": "1605",
+    "key": "/library/metadata/1605",
+    "type": "movie",
+    "title": "Fixture Second",
+    "year": 2001,
+    "addedAt": 1765000100,
+    "editionTitle": "Director's Cut",
+    "Guid": [
+     {
+      "id": "tmdb://605"
+     }
+    ],
+    "Media": [
+     {
+      "id": 16051,
+      "duration": 7200000,
+      "bitrate": 9800,
+      "width": 1920,
+      "height": 1080,
+      "aspectRatio": 1.78,
+      "audioChannels": 6,
+      "audioCodec": "dca",
+      "videoCodec": "h264",
+      "videoResolution": "1080",
+      "container": "mkv",
+      "videoFrameRate": "24p",
+      "Part": [
+       {
+        "id": 26051,
+        "key": "/library/parts/26051/1765000000/file.mkv",
+        "duration": 7200000,
+        "file": "/data/movies/Fixture Second (2001)/Fixture.Second.2001.1080p.WEB-DL.x264-GRP.mkv",
+        "size": 3221225472,
+        "container": "mkv"
+       }
+      ],
+      "audioProfile": "ma"
+     }
+    ]
+   },
+   {
+    "ratingKey": "1606",
+    "key": "/library/metadata/1606",
+    "type": "movie",
+    "title": "Fixture Third",
+    "year": 2003,
+    "addedAt": 1765000200,
+    "Guid": [
+     {
+      "id": "tmdb://606"
+     }
+    ]
+   }
+  ]
+ }
+}

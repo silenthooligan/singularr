@@ -9,16 +9,24 @@ import json
 import os
 import re
 import secrets
+import struct
 import subprocess
 import sys
 import time
 import traceback
+from pathlib import Path
 
 # The official Docker Hub image and its versioned manifest, including the bundled CLI tools.
 TDARR = "haveagitgat/tdarr:3.10.00@sha256:98137b694eed678f14ebc5f1d594d87ff8086df5cbc04203a15a53d95fe518b7"
 PG = "postgres:18-alpine"
 MOVIE = "Fixture.2001.720p.mkv"
 SOURCE = f"/stock/movies/{MOVIE}"
+TEMPLATES = Path(__file__).resolve().parents[1] / "rules" / "flows"
+
+
+def import_template(owner, key):
+    text = (TEMPLATES / (key + ".toml")).read_text(encoding="utf-8")
+    owner("processing/flows/import", {"file": text}, "POST")
 
 
 def docker(*args, stdin=None, check=True, timeout=150):
@@ -103,6 +111,14 @@ NATIVE_TITLES = [
      "name": "Small.2002.720p.mkv", "size": "128x96"},
     {"id": 126, "tmdb": 606, "file": 460, "title": "Large", "year": 2003,
      "name": "Large.2003.2160p.mkv", "size": "3840x2160"},
+    {"id": 127, "tmdb": 607, "file": 461, "title": "Convert", "year": 2004,
+     "name": "Convert.2004.720p.mkv", "size": "128x96", "template": "convert-hevc"},
+    {"id": 128, "tmdb": 608, "file": 462, "title": "Encode", "year": 2005,
+     "name": "Encode.2005.720p.mkv", "size": "256x144", "template": "convert-av1"},
+    {"id": 129, "tmdb": 609, "file": 463, "title": "Scale", "year": 2006,
+     "name": "Scale.2006.2160p.mkv", "size": "3840x2160", "template": "downscale-1080p"},
+    {"id": 130, "tmdb": 610, "file": 464, "title": "Captions", "year": 2007,
+     "name": "Captions.2007.720p.mkv", "size": "128x96", "template": "remove-image-subtitles"},
 ]
 for _t in NATIVE_TITLES:
     _t["folder"] = f"{LIBRARY}/{_t['title']} ({_t['year']})"
@@ -213,6 +229,25 @@ ThreadingHTTPServer(("127.0.0.1", 7878), Handler).serve_forever()
 """
 
 
+def bitmap_subtitle():
+    """A small PGS display set with a single white rectangle, then a clear at one second."""
+    def segment(ticks, kind, data):
+        return struct.pack(">2sIIBH", b"PG", ticks, ticks, kind, len(data)) + data
+
+    size = struct.pack(">HH", 128, 96)
+    rect = struct.pack(">HHHH", 8, 8, 16, 8)
+    lines = b"\x00\x90\x01\x00\x00" * 8
+    return b"".join([
+        segment(0, 0x16, size + bytes.fromhex("10 0000 80 00 00 01 0000 00 00 0008 0008")),
+        segment(0, 0x17, b"\x01\x00" + rect),
+        segment(0, 0x14, bytes.fromhex("0000 01 eb 80 80 ff")),
+        segment(0, 0x15, bytes.fromhex("0000 00 c0") + (4 + len(lines)).to_bytes(3, "big") + rect[4:] + lines),
+        segment(0, 0x80, b""),
+        segment(90000, 0x16, size + bytes.fromhex("10 0001 00 00 00 00")),
+        segment(90000, 0x80, b""),
+    ])
+
+
 def native_setup(inside, sql, td):
     """The native runs' titles: each file in its folder of the library, owned by the placement
     worker's account (a replacement keeps the original's owner), and a catalog row as if read
@@ -222,8 +257,15 @@ def native_setup(inside, sql, td):
     for t in NATIVE_TITLES:
         inside("mkdir", "-p", t["folder"])
         rate = "2" if t["size"] == "3840x2160" else "12"
+        tracks = []
+        if t.get("template") == "remove-image-subtitles":
+            inside("python3", "-c", "import sys; open('/tmp/image.sup','wb').write(bytes.fromhex(sys.stdin.read()))",
+                   stdin=bitmap_subtitle().hex())
+            inside("sh", "-c", "cat > /tmp/text.srt", stdin="1\n00:00:00,000 --> 00:00:01,000\nHello\n\n")
+            tracks = ["-i", "/tmp/image.sup", "-i", "/tmp/text.srt", "-map", "0:v", "-map", "1:a",
+                      "-map", "2:s", "-map", "3:s", "-c:s", "copy"]
         inside("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={t['size']}:rate={rate}",
-               "-f", "lavfi", "-i", "sine=frequency=410", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast",
+               "-f", "lavfi", "-i", "sine=frequency=410", *tracks, "-t", "2", "-c:v", "libx264", "-preset", "ultrafast",
                "-c:a", "aac", t["folder"] + "/" + t["name"])
     inside("chown", "-R", "10001:10001", LIBRARY)
     inside("chmod", "-R", "u=rwX,g=rwX,o=rX", LIBRARY)
@@ -334,7 +376,7 @@ done""", check=False), flush=True)
     assert set(libraries) == {f"singularr-native-two-{v}-media" for v in variants}, libraries
 
     # One variant: today's ids, the run placed, the library file now HEVC.
-    native, small, large = NATIVE_TITLES
+    native, small, large = NATIVE_TITLES[:3]
     plan, _ = run_to_placed("native-hevc", native)
     assert plan["library"] == "singularr-native-hevc-media", plan["library"]
     got = probe(native["folder"] + "/" + native["name"])
@@ -354,6 +396,43 @@ done""", check=False), flush=True)
     assert len(set(planned.values())) == 2, planned
     print("PASS stock Tdarr 3.10.00 native flow of two variants: each run in its own variant's "
           "library, placed; the file below 1080p not scaled up", flush=True)
+
+    def streams(path):
+        return json.loads(inside("ffprobe", "-v", "error", "-show_entries",
+                                 "stream=codec_name,width,height,pix_fmt", "-of", "json", path))["streams"]
+
+    # Import each shipped file without altering the destination or substituting easier settings.
+    for t in NATIVE_TITLES[3:]:
+        key = t["template"]
+        print(f"Checking stock template {key}", flush=True)
+        path = t["folder"] + "/" + t["name"]
+        if key == "remove-image-subtitles":
+            assert [s["codec_name"] for s in streams(path)] == ["h264", "aac", "hdmv_pgs_subtitle", "subrip"]
+        import_template(owner, key)
+        at = "processing/flows/" + key
+        card = owner(at + "/tdarr")
+        assert card["apply"]["enabled"], (key, card.get("writtenError") or card["apply"])
+        owner(at + "/apply", {"hash": card["apply"]["hash"]}, "POST")
+        wait(f"{key} applied", lambda: owner(at + "/tdarr")["state"] == "available", seconds=120)
+        run_to_placed(key, t)
+        result = streams(path)
+        video = result[0]
+        if key == "remove-image-subtitles":
+            assert [s["codec_name"] for s in result] == ["h264", "aac", "subrip"], result
+        elif key == "convert-av1":
+            assert video["codec_name"] == "av1" and video["pix_fmt"] == "yuv420p10le", result
+        else:
+            assert video["codec_name"] == "hevc", result
+            if key == "downscale-1080p":
+                assert (video["width"], video["height"]) == (1920, 1080), result
+        if key in ("convert-hevc", "convert-av1"):
+            # After placement the file name can still describe the old input.
+            ask = {"service": "tdarr", "flow": key, "title": f"movie-{t['tmdb']}", "file": t["name"]}
+            again = owner("processing/plans", ask, "POST")
+            reason = "Already HEVC" if key == "convert-hevc" else "Already AV1"
+            assert not again["canRun"] and again["plan"]["reason"] == reason, (key, again)
+            print(f"PASS stock template {key} skipped its own output", flush=True)
+        print(f"PASS stock template {key} placed: {result}", flush=True)
 
 
 def check(image):
@@ -504,8 +583,11 @@ def check(image):
             key = "health-" + mode
             stage[0] = "the health check " + mode
             at = "processing/flows/" + key
-            owner(at, {"key": key, "name": "Fixture " + mode, "steps": [{"kind": "verify", "health": mode}],
-                       "output": {"to": "check_only"}}, "PUT")
+            if mode == "quick":
+                import_template(owner, key)
+            else:
+                owner(at, {"key": key, "name": "Fixture " + mode, "steps": [{"kind": "verify", "health": mode}],
+                           "output": {"to": "check_only"}}, "PUT")
             card = owner(at + "/tdarr")
             assert card["apply"]["enabled"], card.get("writtenError") or card["apply"]
             nodes = card["written"]["flow"]["flowPlugins"]
@@ -517,10 +599,77 @@ def check(image):
             ask = {"service": "tdarr", "flow": key, "title": "movie-603", "file": MOVIE}
             plan = owner("processing/plans", ask, "POST")
             assert plan["canRun"], plan.get("why")
+            if mode == "quick":
+                # Pause the hand queue so the worker edit lands after admission, before staging.
+                owner("processing/queue", {"limits": {"all": 1}, "paused": {"hand": True}}, "PATCH")
+                before = int(sql("SELECT count(*) FROM acts WHERE action='enqueue'"))
             started = owner("processing/runs", ask, "POST")["run"]
             assert started["state"] == "queued"
+            if mode == "quick":
+                # Change the fixture flow only, on this test's disposable Tdarr.
+                flow = card["written"]["flow"]
+                assert flow["_id"] == "singularr-health-quick"
+                flow["flowPlugins"][1]["inputsDB"]["type"] = "thorough"
+                edit = {"collection": "FlowsJSONDB", "mode": "update", "docID": flow["_id"], "obj": flow}
+                inside("curl", "-fsS", "--max-time", "20", "-H", "content-type: application/json",
+                       "--data-binary", "@-", "http://127.0.0.1:8266/api/v2/cruddb",
+                       stdin=json.dumps({"data": edit}))
+                wait("changed health flow", lambda: owner(at + "/tdarr")["state"] == "degraded")
+                owner("processing/queue", {"paused": {"hand": False}}, "PATCH")
+
+                def held():
+                    run = owner("processing/runs/" + started["id"])["controller"]["run"]
+                    assert run["state"] in ("queued", "staged"), run
+                    return run["state"] == "staged" and run.get("detail") == "Changed in Tdarr"
+
+                wait("held check", held)
+                assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before
+                held_card = owner(at + "/tdarr")
+                assert not held_card["apply"]["enabled"] and held_card["restore"]["enabled"], held_card["restore"]
+                assert held_card.get("adopt") is None, "an admitted plan cannot be silently replaced"
+                # The edited flow cannot hold a different file in a different flow.
+                second = "Other.2001.720p.mkv"
+                inside("cp", SOURCE, "/stock/movies/" + second)
+                sql(f"""
+                    INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,
+                                        relative_path,release_name,name_source,parsed,held,size_bytes)
+                      SELECT title_id,library_id,engine,engine_title_id,455,'{second}','{second}',
+                             'file','{{}}','{{}}',{size} FROM copies WHERE engine_file_id=456;
+                """)
+                other = "processing/flows/health-independent"
+                owner(other, {"key": "health-independent", "name": "Independent check",
+                              "steps": [{"kind": "verify", "health": "quick"}],
+                              "output": {"to": "check_only"}}, "PUT")
+                owner(other + "/apply", {"hash": owner(other + "/tdarr")["apply"]["hash"]}, "POST")
+                request = {**ask, "file": second, "flow": "health-independent"}
+                initial = owner("processing/plans", request, "POST")["flow"]
+                independent = owner("processing/runs", request, "POST")["run"]
+                # Save a different draft after enqueue. It must not replace the running plan.
+                wait("independent enqueue", lambda:
+                     int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1)
+                snapshot = """SELECT flow_version, plan->'frame'->>'steps_hash'
+                              FROM processing_runs WHERE flow_key='health-independent'"""
+                pinned = f"{initial['version']}|{initial['stepsHash']}"
+                assert sql(snapshot).strip() == pinned
+                saved = owner(other, {"key": "health-independent", "name": "Independent check",
+                                      "steps": [{"kind": "verify", "health": "thorough"}],
+                                      "output": {"to": "check_only"}}, "PUT")
+                assert saved["version"] == initial["version"] + 1
+                run_detail(owner, independent, "checked")
+                assert sql(snapshot).strip() == pinned
+                assert held(), "the edited flow was released by an unrelated check"
+                assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1
+                before += 1
+                print("PASS stock Tdarr kept the independent run's starting version and hash while the edited flow stayed held", flush=True)
+                owner(at + "/restore", None, "POST")
+                wait("restored health flow", lambda: owner(at + "/tdarr")["state"] == "available")
 
             detail = run_detail(owner, started, "checked")
+            if mode == "quick":
+                assert detail["run"]["id"] == started["id"]
+                assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1
+                print("PASS stock Tdarr held the changed health check and resumed the same run once after Restore",
+                      flush=True)
             assert detail["handback"] is None and detail["result"] is None
             step, = detail["steps"]
             assert step["state"] == "done" and step["evidence"]["plugin"] == "runHealthCheck"
@@ -532,6 +681,27 @@ def check(image):
             cli = "HandBrakeCLI" if mode == "quick" else "ffmpeg"
             assert f"Running health check of type {mode}" in report and cli in report, mode
             print(f"PASS stock Tdarr 3.10.00 {mode}, original SHA-256 {original}", flush=True)
+        # The old quick run is closed. Adopt a worker edit and start a fresh plan.
+        stage[0] = "adopting an edited health flow"
+        at = "processing/flows/health-quick"
+        worker_edit = owner(at + "/tdarr")["written"]["flow"]
+        worker_edit["flowPlugins"][1]["inputsDB"]["type"] = "thorough"
+        edit = {"collection": "FlowsJSONDB", "mode": "update", "docID": worker_edit["_id"], "obj": worker_edit}
+        inside("curl", "-fsS", "--max-time", "20", "-H", "content-type: application/json",
+               "--data-binary", "@-", "http://127.0.0.1:8266/api/v2/cruddb", stdin=json.dumps({"data": edit}))
+        preview = owner(at + "/tdarr")
+        assert preview.get("adopt"), preview.get("adoptReason")
+        adopted = owner(at + "/adopt", preview["adopt"], "POST")
+        assert adopted["state"] == "available" and adopted["apply"]["version"] == 2, adopted
+        ask = {"service": "tdarr", "flow": "health-quick", "title": "movie-603", "file": MOVIE}
+        started = owner("processing/runs", ask, "POST")["run"]
+        confirmed = run_detail(owner, started, "checked")
+        checked, = confirmed["steps"]
+        report = inside("python3", "-c",
+            "from pathlib import Path; import sys; root=Path('/app/server/Tdarr/DB2/JobReports'); "
+            "print(next(p for p in root.rglob('*.txt') if sys.argv[1] in p.name).read_text())", checked["tdarrJob"])
+        assert "Running health check of type thorough" in report and digest() == original
+        print("PASS stock Tdarr adopted quick to thorough as version 2 and checked a fresh plan", flush=True)
         # Keep the Matroska headers readable so the catalog probe succeeds. Damage every
         # coded video packet, then independently confirm FFmpeg returns a hard decoding error.
         stage[0] = "the damaged file"
@@ -571,6 +741,15 @@ assert result.returncode != 0, "fixture was still decodable"
         assert detail["handback"] is None and detail["result"] is None
         assert inside("sha256sum", bad_path).split()[0] == damaged_digest and digest() == original
         print("PASS stock Tdarr failed damaged video and preserved both original files", flush=True)
+        # A failed file is retried on the same run. A second poll must not queue it again.
+        stage[0] = "retry of damaged file"
+        before = int(sql("SELECT count(*) FROM acts WHERE action='enqueue'"))
+        owner("processing/runs/" + started["id"] + "/retry", None, "POST")
+        retried = run_detail(owner, started, "failed")
+        assert retried["run"]["id"] == started["id"]
+        assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1, retried["run"]
+        assert inside("sha256sum", bad_path).split()[0] == damaged_digest and digest() == original
+        print("PASS stock Tdarr retried the damaged file once and preserved both source files", flush=True)
         stage[0] = "the Settings checks"
         settings_setup(owner, inside, app)
         stage[0] = "the native runs' setup"

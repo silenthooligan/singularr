@@ -1,0 +1,136 @@
+{
+ "MediaContainer": {
+  "size": 4,
+  "totalSize": 4,
+  "offset": 0,
+  "librarySectionID": 2,
+  "Metadata": [
+   {
+    "ratingKey": "13961",
+    "key": "/library/metadata/13961",
+    "type": "episode",
+    "title": "Episode 1",
+    "grandparentRatingKey": "1396",
+    "grandparentTitle": "Fixture Show",
+    "parentRatingKey": "13961",
+    "parentIndex": 1,
+    "index": 1,
+    "addedAt": 1765000400,
+    "Media": [
+     {
+      "id": 139611,
+      "duration": 7200000,
+      "bitrate": 9800,
+      "width": 1920,
+      "height": 1080,
+      "aspectRatio": 1.78,
+      "audioChannels": 6,
+      "audioCodec": "eac3",
+      "videoCodec": "hevc",
+      "videoResolution": "1080",
+      "container": "mkv",
+      "videoFrameRate": "24p",
+      "Part": [
+       {
+        "id": 239611,
+        "key": "/library/parts/239611/1765000000/file.mkv",
+        "duration": 7200000,
+        "file": "/data/tv/Fixture Show/Season 01/Fixture.Show.S01E01.1080p.WEB-DL.x265-GRP.mkv",
+        "size": 1073741824,
+        "container": "mkv"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "ratingKey": "13962",
+    "key": "/library/metadata/13962",
+    "type": "episode",
+    "title": "Episode 2",
+    "grandparentRatingKey": "1396",
+    "grandparentTitle": "Fixture Show",
+    "parentRatingKey": "13961",
+    "parentIndex": 1,
+    "index": 2,
+    "addedAt": 1765000400
+   },
+   {
+    "ratingKey": "13963",
+    "key": "/library/metadata/13963",
+    "type": "episode",
+    "title": "Episode 1",
+    "grandparentRatingKey": "1396",
+    "grandparentTitle": "Fixture Show",
+    "parentRatingKey": "13962",
+    "parentIndex": 2,
+    "index": 1,
+    "addedAt": 1765000400,
+    "Media": [
+     {
+      "id": 139621,
+      "duration": 7200000,
+      "bitrate": 9800,
+      "width": 1920,
+      "height": 1080,
+      "aspectRatio": 1.78,
+      "audioChannels": 6,
+      "audioCodec": "ac3",
+      "videoCodec": "h264",
+      "videoResolution": "1080",
+      "container": "mkv",
+      "videoFrameRate": "24p",
+      "Part": [
+       {
+        "id": 239621,
+        "key": "/library/parts/239621/1765000000/file.mkv",
+        "duration": 7200000,
+        "file": "/data/tv/Fixture Show/Season 02/Fixture.Show.S02E01E02.1080p.WEB-DL.x264-GRP.mkv",
+        "size": 2147483648,
+        "container": "mkv"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "ratingKey": "13964",
+    "key": "/library/metadata/13964",
+    "type": "episode",
+    "title": "Episode 2",
+    "grandparentRatingKey": "1396",
+    "grandparentTitle": "Fixture Show",
+    "parentRatingKey": "13962",
+    "parentIndex": 2,
+    "index": 2,
+    "addedAt": 1765000400,
+    "Media": [
+     {
+      "id": 139621,
+      "duration": 7200000,
+      "bitrate": 9800,
+      "width": 1920,
+      "height": 1080,
+      "aspectRatio": 1.78,
+      "audioChannels": 6,
+      "audioCodec": "ac3",
+      "videoCodec": "h264",
+      "videoResolution": "1080",
+      "container": "mkv",
+      "videoFrameRate": "24p",
+      "Part": [
+       {
+        "id": 239621,
+        "key": "/library/parts/239621/1765000000/file.mkv",
+        "duration": 7200000,
+        "file": "/data/tv/Fixture Show/Season 02/Fixture.Show.S02E01E02.1080p.WEB-DL.x264-GRP.mkv",
+        "size": 2147483648,
+        "container": "mkv"
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

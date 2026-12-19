@@ -2008,8 +2008,33 @@ fn moved_value(m: &schema::Move) -> serde_json::Value {
         Some("keep_text") => json!(["eng"]),
         Some("health") => json!("thorough"),
         Some("qp") => json!(20),
+        Some("preset") => json!("slow"),
         Some("vbr_kbps" | "max_kbps") => json!(8000),
         other => panic!("no value for {other:?}"),
+    }
+}
+
+#[test]
+fn video_presets_move_the_step_for_the_same_codecs_in_the_form_and_model() {
+    let form = schema::schema();
+    let video = form.steps.iter().find(|s| s.kind == "video").unwrap();
+    for codec in ["hevc", "h264", "av1"] {
+        for preset in PRESETS {
+            let step = json!({"kind": "video", "codec": codec, "preset": preset});
+            let moved = video.moves.iter().find(|m| {
+                m.path == ["preset"]
+                    && (m.values.is_empty() || m.values.contains(&step["preset"]))
+                    && !m.except.contains(&step["preset"])
+                    && m.with
+                        .as_ref()
+                        .is_none_or(|w| w.values.contains(&step[w.key]))
+            });
+            assert_eq!(
+                moved.map_or(video.runs, |m| m.runs),
+                runs_of(step.clone()),
+                "{step}"
+            );
+        }
     }
 }
 

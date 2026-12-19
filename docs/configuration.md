@@ -367,16 +367,24 @@ reset-password` prints a reset code, valid 30 minutes: on the sign-in page, **Re
 password, ends every session and turns the second factor off. Both commands need a database the server of the same
 version has started on once; they apply no migration.
 
-The password crosses HTTPS, or plain HTTP from the same host or a private network. Behind a TLS proxy, list the proxy
-in `SINGULARR_TRUSTED_PROXY_IPS`: Singularr then reads the scheme from its `X-Forwarded-Proto` and the client from its
-`X-Forwarded-For`. A request from a proxy that is not listed cannot be placed, and sign-in answers 403
-(`singularr.insecure`). Without the edge token, a listed proxy's identity headers are refused, and `singularrd doctor`
-warns about the missing token.
+The password and every code cross HTTPS, or plain HTTP from the same host or a private network: the sign-in, the
+setup and the reset, and on **Account** the password change, the second factor's steps and new recovery codes.
+Anything else answers 403 (`singularr.insecure`). Behind a TLS proxy, list the proxy in
+`SINGULARR_TRUSTED_PROXY_IPS`. Singularr believes a listed proxy's `X-Forwarded-Proto` for the scheme and the last
+address of its `X-Forwarded-For` for the client, so list only a proxy that sets both headers itself. The proxy must
+send `X-Forwarded-For`: a listed proxy is never taken for the browser, and without the header sign-in answers 403
+(`singularr.insecure`) and says the proxy must send it. A request from a proxy that is not listed cannot be placed,
+and sign-in answers 403 too. Without the edge token, a listed proxy's identity headers are refused, and
+`singularrd doctor` warns about the missing token.
 
 Repeated wrong attempts slow further attempts from that browser and on the account, up to a bound: nothing locks the
 owner out, and a browser that signed in before is not slowed by other people's attempts. Sign-out ends the session on
 the server at once. **Account** lists every signed-in session and ends any of them, changes the password (every other
-session ends), and turns on a second factor: an authenticator app, with ten recovery codes that each work once.
+session ends), and turns on a second factor: an authenticator app, with ten recovery codes that each work once. The
+sign-in page always shows the optional Code field: enter a code when the second factor is on. The authenticator key
+is stored sealed with the connection key (`connection.key` in the data volume, or `SINGULARR_CONNECTION_KEY`), like
+the saved credentials. With another connection key in place, a code from the app is refused with that reason; sign
+in with a recovery code, or reset the password, then turn the second factor on again.
 
 With `SINGULARR_EDGE_TOKEN` set, the proxy signs the owner in as before: no setup code is made and the pages do not ask
 for the password.
@@ -387,7 +395,7 @@ for the password.
 | `SINGULARR_SESSION_IDLE_SECS` | `43200` (12 hours) | a signed-in session ends after this long without use. At least 300 |
 | `SINGULARR_SESSION_MAX_SECS` | `2592000` (30 days) | a signed-in session ends this long after sign-in, used or not. At least 3600 |
 | `SINGULARR_OWNER_EMAILS` | unset | comma-separated addresses of the owner, for a sign-in proxy |
-| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the proxy in front of Singularr, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted. A TLS proxy in front of the built-in sign-in must be listed, or sign-in answers 403 (`singularr.insecure`) |
+| `SINGULARR_TRUSTED_PROXY_IPS` | unset | the addresses of the proxy in front of Singularr, each a single address (a range or a host name is skipped). Identity headers from any other peer are ignored. With none set, no identity header is trusted. A listed proxy is believed for `X-Forwarded-For` and `X-Forwarded-Proto`. A TLS proxy in front of the built-in sign-in must be listed and send `X-Forwarded-For`, or sign-in answers 403 (`singularr.insecure`) |
 | `SINGULARR_EDGE_TOKEN` | unset | required with a trusted proxy: a shared secret (`openssl rand -hex 32`) the proxy sends as `X-Edge-Token` with every request, replacing any value a client sent. Unset while a proxy is listed, the identity headers are refused: nobody signs in as the owner through the proxy, the start logs it and `singularrd doctor` fails "Edge token" (warns while password sign-in is on). `CHANGEME`, in any case, stops the start |
 | `SINGULARR_METRICS_TOKEN` | unset | the bearer token `/metrics` answers to (`Authorization: Bearer <token>`). Unset, `/metrics` answers anyone who reaches the port and `singularrd doctor` warns. `CHANGEME`, in any case, stops the start. Give it a value of its own: the doctor fails the edge token's value here |
 | `SINGULARR_BIND` | `127.0.0.1` | read by the compose file, not by Singularr: the host address the workspace's port is published on. Set it to the address a proxy on another host reaches; an IPv6 address goes in brackets (`[::1]`) |

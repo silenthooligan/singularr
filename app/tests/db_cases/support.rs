@@ -153,9 +153,20 @@ pub(super) fn deps(
     engines: Arc<EngineSet>,
     policy: &Arc<ActivePolicy>,
 ) -> SyncDeps {
+    deps_on(pool, journal, engines, policy, "connected")
+}
+
+/// The passes' dependencies on a management path, `connected` or `native`.
+pub(super) fn deps_on(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: Arc<EngineSet>,
+    policy: &Arc<ActivePolicy>,
+    path: &str,
+) -> SyncDeps {
     let env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
-        ("SINGULARR_MANAGEMENT_PATH", "connected"),
+        ("SINGULARR_MANAGEMENT_PATH", path),
     ]);
     let config = Config::from(&env).unwrap();
     SyncDeps {

@@ -8,7 +8,9 @@
 //! way a session begins, and a later sign-in (OIDC, #229) can end in it too.
 //!
 //! Nothing here writes a password, a code, a token or the authenticator key to the log, the
-//! journal or an answer, but the one answer that shows a new code or key once.
+//! journal or an answer, but the one answer that shows a new code or key once. The
+//! authenticator key is stored sealed with the connection key ([`KEY_CONTEXT`]), as the other
+//! sealed values are.
 
 pub mod codes;
 pub mod network;
@@ -21,6 +23,7 @@ pub mod totp;
 
 use crate::auth::Caller;
 use crate::config::Bootstrap;
+use crate::credentials::KeyPlace;
 use crate::journal::{self, Journal};
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
@@ -44,6 +47,9 @@ pub const DEVICE_DAYS: i64 = 365;
 pub const RESET_VALID: Duration = Duration::minutes(30);
 /// How many recovery codes are made at once.
 pub const RECOVERY_CODES: usize = 10;
+/// What the authenticator key is sealed for with the connection key. A backup's check opens it
+/// through this context too.
+pub const KEY_CONTEXT: &str = "singularr/owner-second-factor/v1";
 
 /// What the bootstrap says about password sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +81,11 @@ pub enum Refused {
     Off,
     /// Plain HTTP from a public address, or a path the server cannot place.
     Insecure,
+    /// A listed proxy sent the request without `X-Forwarded-For`: it names no client.
+    NoClient,
+    /// The authenticator key does not open with the connection key in force: a code from the
+    /// app cannot be checked, and nothing signs in without one. A recovery code still works.
+    KeyClosed,
     /// Too many failures: try again after this long.
     Busy(Duration),
     /// A wrong email address, password, code or setup or reset code. Never says which.
@@ -180,7 +191,7 @@ pub struct NewKey {
 /// What the sign-in page needs to know before anyone signs in.
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct Overview {
+pub struct SignInOverview {
     /// Password sign-in is on.
     pub password: bool,
     /// An authenticating proxy is configured (`SINGULARR_EDGE_TOKEN`).
@@ -189,8 +200,6 @@ pub struct Overview {
     pub account: bool,
     /// The account can be made with the setup code now.
     pub setup: bool,
-    /// Sign-in asks for a code from the authenticator app.
-    pub second_factor: bool,
 }
 
 /// The one value of a header; none when it is missing, sent twice or not text.
@@ -239,6 +248,9 @@ struct Inner {
     proxy: bool,
     /// The listed proxies, whose forwarded headers place a client.
     trusted: Vec<std::net::IpAddr>,
+    /// Where the connection key is read, that seals the authenticator key. None: no key is
+    /// sealed or opened (the command line's codes need none).
+    keys: Option<KeyPlace>,
     throttle: Throttle,
     /// Two hashes at most at once: 128 MiB under the recommended parameters. A hash holds its
     /// permit until it ends, also when the request that asked for it is gone.
@@ -295,6 +307,7 @@ impl SignIn {
             },
             proxy: false,
             trusted: Vec::new(),
+            keys: None,
             throttle: Throttle::default(),
             hashing: Arc::new(Semaphore::new(2)),
             decoy: OnceLock::new(),
@@ -305,13 +318,14 @@ impl SignIn {
     }
 
     /// The service over `pool`. `proxy`: an authenticating proxy is configured (the edge token
-    /// is set). `trusted`: the listed proxies.
+    /// is set). `trusted`: the listed proxies. `keys`: where the connection key is read.
     pub fn new(
         pool: PgPool,
         journal: Journal,
         settings: Settings,
         proxy: bool,
         trusted: Vec<std::net::IpAddr>,
+        keys: Option<KeyPlace>,
     ) -> SignIn {
         SignIn(Arc::new(Inner {
             pool: Some(pool),
@@ -319,6 +333,7 @@ impl SignIn {
             settings,
             proxy,
             trusted,
+            keys,
             throttle: Throttle::default(),
             hashing: Arc::new(Semaphore::new(2)),
             decoy: OnceLock::new(),
@@ -477,13 +492,51 @@ impl SignIn {
         Ok(known.then_some(digest))
     }
 
-    /// The checks every step before a session makes first: on, and a path a password may take.
+    /// The checks every step that takes a password or a code makes first: on, and a path a
+    /// password may take.
     fn guard(&self, source: &Source) -> Result<&PgPool, Refused> {
         let pool = self.pool()?;
+        if source.unnamed {
+            return Err(Refused::NoClient);
+        }
         if !source.allows_a_password() {
             return Err(Refused::Insecure);
         }
         Ok(pool)
+    }
+
+    /// The connection key, made on first use when `create`.
+    fn connection_key(&self, create: bool) -> Option<crate::credentials::CredentialKey> {
+        self.0.keys.as_ref()?.load(create).ok()
+    }
+
+    /// The authenticator key sealed with the connection key, which is made on first use.
+    fn seal_key(&self, key: &[u8]) -> Result<Vec<u8>, Refused> {
+        self.connection_key(true)
+            .and_then(|k| k.seal(KEY_CONTEXT.as_bytes(), key).ok())
+            .ok_or_else(|| Refused::Failed("the connection key cannot be read or made".into()))
+    }
+
+    /// The authenticator key of a stored pair: the sealed one opened, else the one a version
+    /// before stored as it is, until the start seals it. `None` when the sealed one does not
+    /// open with the connection key in force.
+    fn open_key(&self, sealed: Option<&[u8]>, before: Option<&[u8]>) -> Option<Vec<u8>> {
+        match sealed {
+            Some(sealed) => self
+                .connection_key(false)?
+                .open(KEY_CONTEXT.as_bytes(), sealed)
+                .ok(),
+            None => before.map(<[u8]>::to_vec),
+        }
+    }
+
+    /// The authenticator key does not open: the log says so, without the key.
+    fn key_closed(&self) -> Refused {
+        tracing::warn!(
+            target: "singularr::signin",
+            "the authenticator key does not open with the connection key in force"
+        );
+        Refused::KeyClosed
     }
 
     /// Let an attempt of `who` in, counted as a failure at once, before any hash: a success
@@ -504,13 +557,15 @@ impl SignIn {
 
     // The start ---------------------------------------------------------------------------------
 
-    /// At the start: a new setup code when the account can be made with one now (password
-    /// sign-in on, no account, no proxy), else none and any earlier code goes. The caller prints
-    /// it on the console; it never goes to the log.
+    /// At the start: an authenticator key a version before stored as it is is sealed, then a
+    /// new setup code when the account can be made with one now (password sign-in on, no
+    /// account, no proxy), else none and any earlier code goes. The caller prints it on the
+    /// console; it never goes to the log.
     pub async fn prepare(&self) -> Result<Option<String>, sqlx::Error> {
         let Some(pool) = &self.0.pool else {
             return Ok(None);
         };
+        self.seal_stored_keys().await?;
         let needed =
             self.0.settings.password && !self.0.proxy && store::account(pool).await?.is_none();
         if !needed {
@@ -518,6 +573,46 @@ impl SignIn {
             return Ok(None);
         }
         self.new_code(pool, "setup", None, "start").await.map(Some)
+    }
+
+    /// The authenticator keys a version before stored as they are, sealed with the connection
+    /// key, once: in one transaction that holds the account, so the sealed value and the emptied
+    /// column are written together. When the connection key cannot be read or made they stay
+    /// as they are, still work, and the log says so at each start. The start calls it whether
+    /// password sign-in is on or off.
+    pub async fn seal_stored_keys(&self) -> Result<(), sqlx::Error> {
+        let Some(pool) = &self.0.pool else {
+            return Ok(());
+        };
+        let mut tx = pool.begin().await?;
+        let Some(account) = store::account_for_update(&mut tx).await? else {
+            return Ok(());
+        };
+        if account.totp_key.is_none() && account.totp_pending.is_none() {
+            return Ok(());
+        }
+        let sealed = self.connection_key(true).and_then(|k| {
+            let seal = |v: Option<&[u8]>| {
+                v.map(|v| k.seal(KEY_CONTEXT.as_bytes(), v))
+                    .transpose()
+                    .ok()
+            };
+            Some((
+                seal(account.totp_key.as_deref())?,
+                seal(account.totp_pending.as_deref())?,
+            ))
+        });
+        let Some((key, pending)) = sealed else {
+            tracing::warn!(
+                target: "singularr::signin",
+                "the authenticator key is not sealed yet: the connection key cannot be read or made"
+            );
+            return Ok(());
+        };
+        store::seal_in_place(&mut tx, key.as_deref(), pending.as_deref()).await?;
+        tx.commit().await?;
+        tracing::info!(target: "singularr::signin", "the authenticator key is stored sealed");
+        Ok(())
     }
 
     /// A new code of `kind` (`setup`, `reset`) in place of any earlier one, with the journal's
@@ -546,17 +641,16 @@ impl SignIn {
     }
 
     /// The sign-in page's first question.
-    pub async fn overview(&self) -> Result<Overview, sqlx::Error> {
+    pub async fn overview(&self) -> Result<SignInOverview, sqlx::Error> {
         let account = match (&self.0.pool, self.0.settings.password) {
             (Some(pool), true) => store::account(pool).await?,
             _ => None,
         };
-        Ok(Overview {
+        Ok(SignInOverview {
             password: self.password_on(),
             proxy: self.0.proxy,
             account: account.is_some(),
             setup: self.password_on() && !self.0.proxy && account.is_none(),
-            second_factor: account.is_some_and(|a| a.totp_key.is_some()),
         })
     }
 
@@ -675,9 +769,9 @@ impl SignIn {
             drop(tx);
             return Err(self.wrong());
         };
-        if let Some(key) = &account.totp_key {
+        if account.second_factor_on() {
             let taken = match code {
-                Some(code) => self.second_step(&mut tx, key, code).await?,
+                Some(code) => self.second_step(&mut tx, &account, code).await?,
                 None => false,
             };
             if !taken {
@@ -707,25 +801,32 @@ impl SignIn {
     }
 
     /// A code of the second factor: six digits from the app (a step later than the last one
-    /// taken), or a recovery code, used up.
+    /// taken), or a recovery code, used up. `account` is the row `tx` holds. The authenticator
+    /// key is opened only for a code from the app; when it does not open the step is refused
+    /// with [`Refused::KeyClosed`].
     async fn second_step(
         &self,
         tx: &mut journal::JournalTx,
-        key: &[u8],
+        account: &store::AccountRow,
         code: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, Refused> {
         let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
-            let account = store::account_for_update(tx.conn()).await?;
-            let last = account.and_then(|a| a.totp_last_step);
-            return match totp::accept(key, &digits, self.now().timestamp(), last) {
-                Some(step) => store::take_step(tx.conn(), step).await,
+            let Some(key) = self.open_key(
+                account.totp_key_sealed.as_deref(),
+                account.totp_key.as_deref(),
+            ) else {
+                return Err(self.key_closed());
+            };
+            let now = self.now().timestamp();
+            return match totp::accept(&key, &digits, now, account.totp_last_step) {
+                Some(step) => Ok(store::take_step(tx.conn(), step).await?),
                 None => Ok(false),
             };
         }
         match codes::normalized(code) {
             Some(plain) if plain.len() == 10 => {
-                store::use_recovery_code(tx.conn(), &codes::digest(&plain)).await
+                Ok(store::use_recovery_code(tx.conn(), &codes::digest(&plain)).await?)
             }
             _ => Ok(false),
         }
@@ -850,7 +951,7 @@ impl SignIn {
             "owner_account",
             1,
             &actor,
-            serde_json::json!({ "sessions_ended": ended, "second_factor_removed": account.totp_key.is_some() }),
+            serde_json::json!({ "sessions_ended": ended, "second_factor_removed": account.second_factor_on() }),
         ))
         .await?;
         let started = self
@@ -924,22 +1025,24 @@ impl SignIn {
         let Some(a) = store::account(pool).await? else {
             return Ok(None);
         };
+        let second_factor = a.second_factor_on();
         Ok(Some(AccountView {
             email: a.email,
             password_changed_at: a.password_changed_at,
-            second_factor: a.totp_key.is_some(),
+            second_factor,
             recovery_codes: store::recovery_codes_left(pool).await?,
         }))
     }
 
-    /// The password check of a change the signed-in owner makes: counted like a sign-in.
+    /// The password check of a change the signed-in owner makes: on a path a password may
+    /// take, and counted like a sign-in.
     async fn confirm_password(
         &self,
         source: &Source,
         headers: &HeaderMap,
         password: &str,
     ) -> Result<(store::AccountRow, Vec<Who>, Option<String>), Refused> {
-        let pool = self.pool()?;
+        let pool = self.guard(source)?;
         let device = self.known_device(headers).await?;
         let who = self.counted(source, device.as_deref(), true);
         self.admit(&who)?;
@@ -963,6 +1066,7 @@ impl SignIn {
         current: &str,
         new: &str,
     ) -> Result<u64, Refused> {
+        self.guard(source)?;
         if let Some(why) = password::refuse(new) {
             return Err(Refused::Invalid(why));
         }
@@ -999,8 +1103,8 @@ impl SignIn {
         Ok(ended)
     }
 
-    /// Begin setting up the second factor: a new key, held until a code from the app confirms
-    /// it.
+    /// Begin setting up the second factor: a new key, held sealed until a code from the app
+    /// confirms it.
     pub async fn second_factor_begin(
         &self,
         source: &Source,
@@ -1008,11 +1112,12 @@ impl SignIn {
         password: &str,
     ) -> Result<NewKey, Refused> {
         let (account, _, _) = self.confirm_password(source, headers, password).await?;
-        if account.totp_key.is_some() {
+        if account.second_factor_on() {
             return Err(Refused::Exists);
         }
         let key = codes::random_bytes(totp::KEY_LEN);
-        store::set_totp_pending(self.pool()?, Some(&key)).await?;
+        let sealed = self.seal_key(&key)?;
+        store::set_totp_pending(self.pool()?, &sealed).await?;
         let key = codes::base32(&key);
         Ok(NewKey {
             link: totp::link(&key, &account.email),
@@ -1028,22 +1133,29 @@ impl SignIn {
         headers: &HeaderMap,
         code: &str,
     ) -> Result<Vec<String>, Refused> {
-        let pool = self.pool()?;
+        let pool = self.guard(source)?;
         let device = self.known_device(headers).await?;
         let who = self.counted(source, device.as_deref(), true);
         self.admit(&who)?;
         let account = store::account(pool)
             .await?
             .ok_or(Refused::Missing("No owner account."))?;
-        let Some(pending) = account.totp_pending else {
+        if !account.setting_up() {
             return Err(Refused::Missing("Turn on the second factor first."));
+        }
+        let Some(pending) = self.open_key(
+            account.totp_pending_sealed.as_deref(),
+            account.totp_pending.as_deref(),
+        ) else {
+            return Err(self.key_closed());
         };
         let Some(step) = totp::accept(&pending, code, self.now().timestamp(), None) else {
             return Err(self.wrong());
         };
+        let sealed = self.seal_key(&pending)?;
         let codes = Self::recovery_codes();
         let mut tx = self.0.journal.begin(pool).await?;
-        store::totp_on(tx.conn(), &pending, step).await?;
+        store::totp_on(tx.conn(), &sealed, step).await?;
         store::replace_recovery_codes(tx.conn(), &Self::digests(&codes), self.now()).await?;
         tx.append_one(journal::event(
             "owner_second_factor_on",
@@ -1067,7 +1179,7 @@ impl SignIn {
         password: &str,
     ) -> Result<(), Refused> {
         let (account, _, _) = self.confirm_password(source, headers, password).await?;
-        if account.totp_key.is_none() && account.totp_pending.is_none() {
+        if !account.second_factor_on() && !account.setting_up() {
             return Err(Refused::Missing("The second factor is off."));
         }
         let mut tx = self.0.journal.begin(self.pool()?).await?;
@@ -1093,7 +1205,7 @@ impl SignIn {
         password: &str,
     ) -> Result<Vec<String>, Refused> {
         let (account, _, _) = self.confirm_password(source, headers, password).await?;
-        if account.totp_key.is_none() {
+        if !account.second_factor_on() {
             return Err(Refused::Missing("The second factor is off."));
         }
         let codes = Self::recovery_codes();

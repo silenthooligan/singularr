@@ -87,6 +87,13 @@ button.fl-colhead:hover { color: var(--text); text-decoration: underline; }
 .fl-colhead.is-bad { color: var(--bad); }
 .fl-line { color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: end; }
 .fl-tools { display: flex; gap: 2px; padding-inline-end: 6px; }
+/* In the two-column editor, let the runner label use the space below the step and its summary. */
+@media (min-width: 901px) {
+  .fl-pick:has(.fl-runs) { row-gap: 0; }
+  .fl-pick .fl-label:has(.fl-runs) { display: contents; }
+  .fl-pick .fl-runs { grid-row: 2; grid-column: 2 / -1; }
+  .fl-pick:has(.fl-runs) .fl-line { grid-row: 1; grid-column: 3; }
+}
 .fl-add { padding: 4px 8px; }
 .fl-settings .mq-panel-head h3 { display: flex; align-items: baseline; gap: 8px; }
 .fl-settings .mq-panel-head .fl-num { font-size: var(--fs-md); }

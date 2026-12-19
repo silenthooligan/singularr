@@ -704,3 +704,55 @@ pub async fn give_back(pool: &PgPool, me: &str) -> Result<u64, sqlx::Error> {
     tx.commit().await?;
     Ok(u64::try_from(queues.len()).unwrap_or(u64::MAX))
 }
+
+/// Put a running job back on its queue in the caller's transaction, due after `after`, its
+/// attempt returned, with `error` and `class` as the reason it waits: a run that found it may not
+/// go yet ([`Lease::defer`](super::Lease::defer)). The job keeps the run's locker, so the
+/// runtime writes nothing more for the run. Its queue's workers wake with the commit. False when
+/// the job is not the run's any more.
+pub(crate) async fn defer(
+    conn: &mut PgConnection,
+    id: i64,
+    locker: &str,
+    after: Duration,
+    error: &str,
+    class: &str,
+) -> Result<bool, sqlx::Error> {
+    let queue = sqlx::query_scalar::<_, String>(
+        "UPDATE jobs
+         SET state = 'queued', run_at = now() + make_interval(secs => $3::float8),
+             attempts = GREATEST(attempts - 1, 0), locked_until = NULL,
+             last_error = $4, error_class = $5
+         WHERE id = $1 AND locked_by = $2 AND state = 'running'
+         RETURNING queue",
+    )
+    .bind(id)
+    .bind(locker)
+    .bind(after.as_secs_f64())
+    .bind(error)
+    .bind(class)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match queue {
+        Some(queue) => {
+            notify(conn, &[queue]).await?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The queued jobs that wait with `class` ([`defer`]) due now, in the caller's transaction: their
+/// queues' workers wake with the commit. Returns how many.
+pub async fn bring_forward(conn: &mut PgConnection, class: &str) -> Result<u64, sqlx::Error> {
+    let queues = sqlx::query_scalar::<_, String>(
+        "UPDATE jobs SET run_at = now()
+         WHERE state = 'queued' AND error_class = $1 AND run_at > now()
+         RETURNING queue",
+    )
+    .bind(class)
+    .fetch_all(&mut *conn)
+    .await?;
+    notify(conn, &queues).await?;
+    Ok(u64::try_from(queues.len()).unwrap_or(u64::MAX))
+}

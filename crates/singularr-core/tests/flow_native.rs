@@ -188,6 +188,68 @@ fn golden(case: &str) -> PathBuf {
         .join(format!("{case}.json"))
 }
 
+#[test]
+fn the_shipped_templates_compile_on_stock_tdarr() {
+    let schema = singularr_core::flow::schema::schema();
+    let mut graphs = json!({});
+    let r = roots();
+    let catalog = catalog();
+    let library = template();
+    for f in schema.templates {
+        f.check_save(&without_runner(&r)).unwrap();
+        assert_eq!(f.draft(&without_runner(&r)), None, "{}", f.key);
+        // Placement refuses a plan without Verify, even when the worker can compile it.
+        assert!(f.verify().is_some(), "{}", f.key);
+        let form = if f.native() {
+            Form::Native
+        } else {
+            Form::StockHealth
+        };
+        let target = Target {
+            form,
+            launcher: "",
+            template: &library,
+            roots: &r,
+            catalog: Some(&catalog),
+        };
+        let compiled = compile::compile(f, &target).unwrap();
+        let nodes: Vec<_> = compiled.flows().into_iter().map(table).collect();
+        assert!(graphs.get(&f.key).is_none());
+        graphs[&f.key] = json!(nodes);
+    }
+    let expected: Value = serde_json::from_str(include_str!("native/templates.json")).unwrap();
+    if graphs != expected {
+        println!("TEMPLATE_GRAPHS {graphs}");
+    }
+    assert_eq!(graphs, expected);
+}
+
+#[test]
+fn templates_skip_files_already_at_the_target() {
+    use singularr_core::release::VideoCodec;
+
+    let templates = singularr_core::flow::schema::schema().templates;
+    for (key, codec, height, outcome) in [
+        ("convert-av1", VideoCodec::Av1, 720, run::SKIP),
+        ("convert-av1", VideoCodec::H264, 720, run::RUN),
+        ("convert-hevc", VideoCodec::H265, 1080, run::SKIP),
+        ("convert-hevc", VideoCodec::Av1, 1080, run::RUN),
+        ("downscale-1080p", VideoCodec::H264, 720, run::SKIP),
+        ("downscale-1080p", VideoCodec::H264, 1080, run::SKIP),
+        ("downscale-1080p", VideoCodec::H264, 2160, run::RUN),
+    ] {
+        let f = templates.iter().find(|f| f.key == key).unwrap();
+        let mut facts = Facts {
+            height: Some(height),
+            width: Some(height * 16 / 9),
+            ..Facts::default()
+        };
+        facts.release.video_codec = Some(codec);
+        let plan = run::plan(f, &facts, &Default::default()).unwrap();
+        assert_eq!(plan.outcome, outcome, "{key} at {height}p, {codec:?}");
+    }
+}
+
 /// The plugins and inputs of a compiled flow's nodes, in order.
 fn table(flow: &Value) -> Vec<Value> {
     flow["flowPlugins"]

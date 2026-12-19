@@ -179,7 +179,8 @@ cosign verify ghcr.io/silenthooligan/singularr:beta \
 The owner signs in with an email address and a password: the first start prints a setup code in the
 log that makes the owner account. [Configuration, Sign-in](docs/configuration.md#sign-in) gives the
 steps, the session limits, `singularrd setup-code` and `singularrd reset-password`. A TLS proxy in
-front of it must be listed in `SINGULARR_TRUSTED_PROXY_IPS`, or sign-in answers 403.
+front of it must be listed in `SINGULARR_TRUSTED_PROXY_IPS` and send `X-Forwarded-For`, or sign-in
+answers 403. A listed proxy is believed for `X-Forwarded-For` and `X-Forwarded-Proto`.
 
 A reverse proxy can sign the owner in instead and pass the owner's address in
 `X-Auth-Request-Email`. Singularr accepts that header only when:

@@ -33,6 +33,7 @@ use singularr::music::service::MusicLibrary;
 use singularr::policy::{ActivePolicy, PolicyCell};
 use singularr::requests::service::Requests;
 use singularr::settings::Settings;
+use singularr_platform::credentials::KeyPlace;
 use singularr_platform::signin::{self, SignIn, password::Hashing, throttle::Who, totp};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -168,11 +169,36 @@ fn settings() -> signin::Settings {
     }
 }
 
+/// The tests' connection key, given as the deployment's own: no file is made. A test value.
+const CONNECTION_KEY: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
 /// The sign-in over a test database: `proxy` when an authenticating proxy is configured,
 /// `trusted` the listed proxies. Its clock stands at [`t0`].
 fn service(t: &TestDb, journal: &Journal, proxy: bool, trusted: &[&str]) -> SignIn {
+    service_keyed(t, journal, proxy, trusted, CONNECTION_KEY)
+}
+
+/// [`service`] with the connection key `key` (hex).
+fn service_keyed(
+    t: &TestDb,
+    journal: &Journal,
+    proxy: bool,
+    trusted: &[&str],
+    key: &str,
+) -> SignIn {
     let trusted = trusted.iter().map(|ip| ip.parse().unwrap()).collect();
-    let sign_in = SignIn::new(t.pool.clone(), journal.clone(), settings(), proxy, trusted);
+    let keys = KeyPlace {
+        dir: std::env::temp_dir(),
+        deployment: Some(key.to_string()),
+    };
+    let sign_in = SignIn::new(
+        t.pool.clone(),
+        journal.clone(),
+        settings(),
+        proxy,
+        trusted,
+        Some(keys),
+    );
     sign_in.set_now(Some(t0()));
     sign_in
 }
@@ -1961,5 +1987,348 @@ async fn the_command_line_codes_need_the_tables_and_leave_a_journal_line() {
             assert!(!journal_text.contains(&form), "the journal holds a code");
         }
     }
+    t.drop_db().await;
+}
+
+// The hardening before 0.3.0 (#285) ------------------------------------------------------------
+
+/// The owner account's row as text, every column in it: bytes as PostgreSQL's hex.
+async fn account_text(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT to_jsonb(a)::text FROM owner_account a")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Bytes in lower-case hex, as PostgreSQL writes them.
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The last migration before the second factor's key was stored sealed (0096).
+const BEFORE_SEALED: i64 = 95;
+
+/// The second factor's key is stored sealed with the connection key, while it is set up and once
+/// it is on: no column of the account holds the key the app was given, and the app's codes sign
+/// in as before.
+#[tokio::test]
+async fn the_second_factor_s_key_is_stored_sealed_and_still_works() {
+    let Some((t, sign_in, app)) = fixture("signin_sealed").await else {
+        return;
+    };
+    let mut owner = set_up(&app, &sign_in).await;
+    let a = owner
+        .call(
+            &app,
+            "POST",
+            "/api/v1/account/second-factor",
+            Some(json!({ "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let key = base32_decode(a.body["key"].as_str().unwrap());
+    assert_eq!(key.len(), totp::KEY_LEN);
+    assert!(
+        !account_text(&t.pool).await.contains(&hex_of(&key)),
+        "the key being set up is stored as it is"
+    );
+    let a = owner
+        .call(
+            &app,
+            "POST",
+            "/api/v1/account/second-factor/confirm",
+            Some(json!({ "code": code_at(&sign_in, &key, 0) })),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert!(
+        !account_text(&t.pool).await.contains(&hex_of(&key)),
+        "the key is stored as it is"
+    );
+    // The app's next code signs in; without it, or with another, nobody does.
+    sign_in.set_now(Some(t0() + Duration::seconds(60)));
+    let code = code_at(&sign_in, &key, 0);
+    let mut b = Browser::at("10.0.0.21");
+    b.open(&app).await;
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, Some(&another_code(&code)))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, Some(&code)).await.status,
+        StatusCode::OK
+    );
+    t.drop_db().await;
+}
+
+/// A key the version before stored as it is is sealed at the start, once, and the app's codes
+/// sign in as before.
+#[tokio::test]
+async fn a_key_stored_before_is_sealed_at_the_start_and_still_works() {
+    let Some(t) = TestDb::bare("signin_before").await else {
+        return;
+    };
+    // A database of the version before: the account, its key stored as it is.
+    db::MIGRATOR
+        .run_to(BEFORE_SEALED, &t.pool)
+        .await
+        .expect("the migrations before apply");
+    let key = signin::codes::random_bytes(totp::KEY_LEN);
+    let hash = Hashing::FOR_TESTS.hash(PASSWORD).unwrap();
+    sqlx::query(
+        "INSERT INTO owner_account (id, email, password_hash, password_changed_at, totp_key,
+                                    created_at)
+         VALUES (1, $1, $2, $3, $4, $3)",
+    )
+    .bind(EMAIL)
+    .bind(&hash)
+    .bind(t0())
+    .bind(&key)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    // The start of this version: its migrations, then the sign-in's own preparation.
+    db::migrate(&t.pool).await.expect("the migrations apply");
+    let journal = Journal::new();
+    let sign_in = service(&t, &journal, false, &[]);
+    assert!(sign_in.prepare().await.unwrap().is_none(), "a setup code");
+    let stored = account_text(&t.pool).await;
+    assert!(
+        !stored.contains(&hex_of(&key)),
+        "the key is still stored as it is"
+    );
+    // Once: the next start leaves the row as it is.
+    assert!(sign_in.prepare().await.unwrap().is_none());
+    assert_eq!(account_text(&t.pool).await, stored);
+    let app = routes::router(state(&t.pool, journal).with_sign_in(sign_in.clone()));
+    let mut b = Browser::at("10.0.0.21");
+    b.open(&app).await;
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let code = code_at(&sign_in, &key, 0);
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, Some(&code)).await.status,
+        StatusCode::OK
+    );
+    t.drop_db().await;
+}
+
+/// Every step that takes a password follows the sign-in's rule: a session's password change and
+/// its second factor's steps over plain HTTP from a public address, straight or through the
+/// listed proxy, are refused as the sign-in is (403 `singularr.insecure`), before the password
+/// is checked, and change and count nothing. From the same host they are taken.
+#[tokio::test]
+async fn a_session_s_password_steps_over_plain_http_from_a_public_address_are_refused() {
+    let Some(t) = TestDb::new("signin_steps_http").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let sign_in = service(&t, &journal, false, &["192.0.2.10"]);
+    let app = routes::router(state(&t.pool, journal).with_sign_in(sign_in.clone()));
+    let mut owner = set_up(&app, &sign_in).await;
+    // A key being set up, from the same host: its confirmation is a step too.
+    let a = owner
+        .call(
+            &app,
+            "POST",
+            "/api/v1/account/second-factor",
+            Some(json!({ "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let key = base32_decode(a.body["key"].as_str().unwrap());
+    let before = account_text(&t.pool).await;
+    let at = |ip: &str| SocketAddr::new(ip.parse::<IpAddr>().unwrap(), 50_000);
+    let public = [
+        Browser {
+            peer: at("203.0.113.7"),
+            ..owner.clone()
+        },
+        Browser {
+            peer: at("192.0.2.10"),
+            ..owner.clone()
+        }
+        .with("x-forwarded-for", "203.0.113.7")
+        .with("x-forwarded-proto", "http"),
+    ];
+    let steps = [
+        (
+            "PUT",
+            "/api/v1/account/password",
+            json!({ "current": PASSWORD, "password": NEW_PASSWORD }),
+        ),
+        (
+            "POST",
+            "/api/v1/account/second-factor/confirm",
+            json!({ "code": code_at(&sign_in, &key, 0) }),
+        ),
+        (
+            "POST",
+            "/api/v1/account/second-factor",
+            json!({ "password": PASSWORD }),
+        ),
+        (
+            "POST",
+            "/api/v1/account/recovery-codes",
+            json!({ "password": PASSWORD }),
+        ),
+        (
+            "DELETE",
+            "/api/v1/account/second-factor",
+            json!({ "password": PASSWORD }),
+        ),
+    ];
+    for mut b in public {
+        for (method, path, body) in &steps {
+            let a = b.call(&app, method, path, Some(body.clone())).await;
+            assert_eq!(
+                a.status,
+                StatusCode::FORBIDDEN,
+                "{method} {path}: {}",
+                a.body
+            );
+            assert_eq!(a.body["code"], "singularr.insecure", "{method} {path}");
+        }
+        assert_eq!(b.whoami(&app).await, StatusCode::OK);
+    }
+    assert_eq!(
+        account_text(&t.pool).await,
+        before,
+        "a step changed the account"
+    );
+    assert_eq!(sign_in.failures(&Who::Account), 0);
+    // From the same host: the second factor on, then the password changed.
+    let a = owner
+        .call(
+            &app,
+            "POST",
+            "/api/v1/account/second-factor/confirm",
+            Some(json!({ "code": code_at(&sign_in, &key, 0) })),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let a = owner
+        .call(
+            &app,
+            "PUT",
+            "/api/v1/account/password",
+            Some(json!({ "current": PASSWORD, "password": NEW_PASSWORD })),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    t.drop_db().await;
+}
+
+/// The sign-in page's read says nothing of the second factor: it is the same before and after
+/// the owner turns it on, and so is the answer to a wrong password.
+#[tokio::test]
+async fn the_sign_in_read_is_the_same_with_and_without_the_second_factor() {
+    let Some((t, sign_in, app)) = fixture("signin_private").await else {
+        return;
+    };
+    let mut owner = set_up(&app, &sign_in).await;
+    let mut first = Browser::at("10.0.0.21");
+    let before = first.open(&app).await;
+    let wrong_before = first.sign_in(&app, WRONG_PASSWORD, None).await;
+    second_factor_on(&app, &mut owner, &sign_in).await;
+    let mut second = Browser::at("10.0.0.22");
+    let after = second.open(&app).await;
+    assert_eq!(before, after);
+    let wrong_after = second.sign_in(&app, WRONG_PASSWORD, None).await;
+    assert_eq!(wrong_before.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        (wrong_before.status, wrong_before.body),
+        (wrong_after.status, wrong_after.body)
+    );
+    t.drop_db().await;
+}
+
+/// A listed proxy that names no client (no `X-Forwarded-For`) is not taken for the client: the
+/// sign-in's steps through it are refused with the reason, before any password or code is read,
+/// and no attempt is counted against its address or the account. With the header it places the
+/// client as before.
+#[tokio::test]
+async fn a_listed_proxy_that_names_no_client_is_refused_and_counts_nothing() {
+    let Some(t) = TestDb::new("signin_no_client").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let sign_in = service(&t, &journal, false, &["192.0.2.10"]);
+    let app = routes::router(state(&t.pool, journal).with_sign_in(sign_in.clone()));
+    set_up(&app, &sign_in).await;
+    let mut b = Browser::at("192.0.2.10").with("x-forwarded-proto", "https");
+    b.open(&app).await;
+    for password in [PASSWORD, WRONG_PASSWORD, WRONG_PASSWORD, WRONG_PASSWORD] {
+        let a = b.sign_in(&app, password, None).await;
+        assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.body);
+        assert_eq!(a.body["code"], "singularr.insecure");
+        let detail = a.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("X-Forwarded-For"), "{detail}");
+    }
+    let a = b
+        .call(
+            &app,
+            "POST",
+            "/api/v1/signin/reset",
+            Some(json!({ "code": "AAAA-BBBB-CCCC-DDDD", "password": NEW_PASSWORD })),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.body);
+    assert_eq!(b.whoami(&app).await, StatusCode::UNAUTHORIZED);
+    let proxy: IpAddr = "192.0.2.10".parse().unwrap();
+    assert_eq!(sign_in.failures(&Who::address(proxy)), 0);
+    assert_eq!(sign_in.failures(&Who::Account), 0);
+    // The same proxy naming the client: placed, and in.
+    let mut c = Browser::at("192.0.2.10")
+        .with("x-forwarded-for", "203.0.113.7")
+        .with("x-forwarded-proto", "https");
+    c.open(&app).await;
+    assert_eq!(c.sign_in(&app, PASSWORD, None).await.status, StatusCode::OK);
+    t.drop_db().await;
+}
+
+/// When the authenticator key does not open with the connection key in force (another key is
+/// set), a code from the app is refused with the reason, nothing signs in without a code, and a
+/// recovery code still signs in.
+#[tokio::test]
+async fn a_key_that_does_not_open_refuses_the_app_s_code_and_a_recovery_code_still_works() {
+    let Some((t, sign_in, app)) = fixture("signin_key_closed").await else {
+        return;
+    };
+    let mut owner = set_up(&app, &sign_in).await;
+    let (key, recovery) = second_factor_on(&app, &mut owner, &sign_in).await;
+    // The same database under another connection key.
+    let journal = Journal::new();
+    let other = service_keyed(&t, &journal, false, &[], &"a7".repeat(32));
+    other.set_now(Some(t0() + Duration::seconds(60)));
+    let app = routes::router(state(&t.pool, journal).with_sign_in(other.clone()));
+    let mut b = Browser::at("10.0.0.21");
+    b.open(&app).await;
+    let a = b
+        .sign_in(&app, PASSWORD, Some(&code_at(&other, &key, 0)))
+        .await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+    assert_eq!(a.body["code"], "singularr.unavailable");
+    let detail = a.body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("recovery code"), "{detail}");
+    assert_eq!(b.whoami(&app).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(b.whoami(&app).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        b.sign_in(&app, PASSWORD, Some(&recovery[0])).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(b.whoami(&app).await, StatusCode::OK);
     t.drop_db().await;
 }

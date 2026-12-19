@@ -27,8 +27,9 @@ use super::tmdb::Tmdb;
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
 use crate::core::outbound::encode_component;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
+use singularr_core::airing::aired;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
@@ -830,10 +831,18 @@ pub fn title_credits(kind: TitleKind, raw: &Value) -> TitleCredits {
     }
 }
 
-/// Aired episodes of a season: every one before the season of the last episode aired, up to
-/// that episode in its season, none after. Without that episode, the season's own air date
-/// decides.
-fn aired_in(raw: &Value, number: i64, total: i32, air_date: Option<&str>) -> i32 {
+/// Aired episodes of a season by `now`: every one before the season of the last episode aired,
+/// up to that episode in its season, none after. Without that episode, the season's own air date
+/// decides. A date counts by the one rule a press goes by ([`aired`], GitHub #12): TMDB may name
+/// as the last aired an episode whose day has not ended everywhere; that one is not counted, nor
+/// the season's others while the season's own date has not passed (a season out in one day).
+fn aired_in(
+    raw: &Value,
+    number: i64,
+    total: i32,
+    air_date: Option<&str>,
+    now: DateTime<Utc>,
+) -> i32 {
     let last = raw.get("last_episode_to_air");
     match (
         last.and_then(|e| int(e, "season_number")),
@@ -841,12 +850,19 @@ fn aired_in(raw: &Value, number: i64, total: i32, air_date: Option<&str>) -> i32
     ) {
         (Some(season), _) if number < season => total,
         (Some(season), Some(episode)) if number == season => {
-            i32::try_from(episode).unwrap_or(total).clamp(0, total)
+            let last_date = last.and_then(|e| date(e, "air_date"));
+            let count = if last_date.is_none() || aired(last_date.as_deref(), now) {
+                episode
+            } else if aired(air_date, now) {
+                episode - 1
+            } else {
+                0
+            };
+            i32::try_from(count).unwrap_or(total).clamp(0, total)
         }
         (Some(_), _) => 0,
         (None, _) => {
-            let today = Utc::now().date_naive().to_string();
-            if air_date.is_some_and(|d| *d <= *today) {
+            if aired(air_date, now) {
                 total
             } else {
                 0
@@ -1064,6 +1080,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         processing: None,
         plays: None,
         seasons: (kind == TitleKind::Show).then(|| {
+            let now = Utc::now();
             arr(raw, "seasons")
                 .iter()
                 .filter(|s| int(s, "season_number").is_some_and(|n| n >= 0))
@@ -1076,7 +1093,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
                     Some(SeasonSummary {
                         number: i32::try_from(number).ok()?,
                         name: text(s, "name"),
-                        aired: aired_in(raw, number, total, air_date.as_deref()),
+                        aired: aired_in(raw, number, total, air_date.as_deref(), now),
                         air_date,
                         poster: image(s, "poster_path"),
                         have: Some(0),
@@ -1092,10 +1109,21 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
 /// A season record from TMDB's season answer. Each episode is `unaired` or `missing` until
 /// the API layer marks what the library holds.
 pub fn season_record(tmdb: i64, number: i32, raw: &Value) -> Option<SeasonRecord> {
+    season_record_at(tmdb, number, raw, Utc::now())
+}
+
+/// A season record as of `now`: an episode is `unaired` exactly while a press would not search
+/// it, by the one rule ([`aired`], GitHub #12): until its day has ended everywhere, at 12:00 UTC
+/// the day after.
+fn season_record_at(
+    tmdb: i64,
+    number: i32,
+    raw: &Value,
+    now: DateTime<Utc>,
+) -> Option<SeasonRecord> {
     if number < 0 || int(raw, "season_number") != Some(i64::from(number)) {
         return None;
     }
-    let today = Utc::now().date_naive().to_string();
     let episodes: Vec<EpisodeRecord> = arr(raw, "episodes")
         .iter()
         .filter_map(|e| {
@@ -1107,10 +1135,10 @@ pub fn season_record(tmdb: i64, number: i32, raw: &Value) -> Option<SeasonRecord
                 runtime: int(e, "runtime").and_then(|m| i32::try_from(m).ok()),
                 overview: text(e, "overview"),
                 still: image(e, "still_path"),
-                state: if air_date.as_deref().is_none_or(|d| *d > *today) {
-                    "unaired"
-                } else {
+                state: if aired(air_date.as_deref(), now) {
                     "missing"
+                } else {
+                    "unaired"
                 }
                 .to_string(),
                 air_date,
@@ -1439,6 +1467,97 @@ mod tests {
         assert_eq!(s.episodes[2].state, "unaired", "no air date yet");
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["episodes"][0]["airDate"], "2008-01-20");
+    }
+
+    /// A day `n` days before today (UTC), as TMDB writes it; a negative `n` is a day ahead.
+    fn days_ago(n: i64) -> String {
+        (Utc::now().date_naive() - Duration::days(n)).to_string()
+    }
+
+    /// An episode reads `unaired` exactly while the server would not search it
+    /// (`acquire::wanted::aired`, the rule a press goes by): on its air day it is not aired yet.
+    #[test]
+    fn an_episode_reads_not_aired_exactly_while_a_press_would_not_search_it() {
+        let raw = serde_json::json!({"season_number": 1, "episodes": [
+            {"episode_number": 1, "air_date": days_ago(2)},
+            {"episode_number": 2, "air_date": days_ago(0)},
+            {"episode_number": 3, "air_date": days_ago(-1)},
+            {"episode_number": 4}]});
+        let now = Utc::now();
+        let s = season_record(42, 1, &raw).unwrap();
+        for e in &s.episodes {
+            let searched = crate::acquire::wanted::aired(e.air_date.as_deref(), now);
+            assert_eq!(e.state == "missing", searched, "{e:?}");
+        }
+        let states: Vec<&str> = s.episodes.iter().map(|e| e.state.as_str()).collect();
+        assert_eq!(states, ["missing", "unaired", "unaired", "unaired"]);
+    }
+
+    /// A season's count of aired episodes goes by the same rule: a season that starts today, or
+    /// whose last episode TMDB lists airs today, has not aired that episode yet.
+    #[test]
+    fn a_season_counts_an_episode_aired_by_the_same_rule() {
+        let show = |last: Value| {
+            serde_json::json!({"id": 42, "name": "Fixture Show", "last_episode_to_air": last,
+                "seasons": [
+                    {"season_number": 1, "episode_count": 4, "air_date": days_ago(30)},
+                    {"season_number": 2, "episode_count": 6, "air_date": days_ago(0)}]})
+        };
+        let aired = |raw: &Value| -> Vec<i32> {
+            title_record(TitleKind::Show, raw, "US")
+                .seasons
+                .unwrap()
+                .iter()
+                .map(|s| s.aired)
+                .collect()
+        };
+        // No last episode named: a season is aired once its date has passed everywhere.
+        assert_eq!(aired(&show(Value::Null)), [4, 0]);
+        // The last episode TMDB names airs today: the season's count stops before it.
+        let today = serde_json::json!({"season_number": 2, "episode_number": 1,
+            "air_date": days_ago(0)});
+        assert_eq!(aired(&show(today)), [4, 0]);
+        let before = serde_json::json!({"season_number": 1, "episode_number": 4,
+            "air_date": days_ago(2)});
+        assert_eq!(aired(&show(before)), [4, 0]);
+    }
+
+    /// The boundary, at a fixed time: an episode of 7 December reads `unaired` until 12:00 UTC on
+    /// 8 December and `missing` from then, as a press goes by; so does its season's count.
+    #[test]
+    fn the_air_day_ends_at_noon_utc_the_day_after_for_the_record_as_for_a_press() {
+        let at = |t: &str| DateTime::parse_from_rfc3339(t).unwrap().to_utc();
+        let raw = serde_json::json!({"season_number": 1, "episodes": [
+            {"episode_number": 1, "air_date": "2026-11-30"},
+            {"episode_number": 2, "air_date": "2026-12-07"}]});
+        let show = serde_json::json!({"last_episode_to_air":
+            {"season_number": 1, "episode_number": 2, "air_date": "2026-12-07"}});
+        for (now, second, count) in [
+            ("2026-12-08T11:59:59Z", "unaired", 1),
+            ("2026-12-08T12:00:00Z", "missing", 2),
+        ] {
+            let now = at(now);
+            let s = season_record_at(42, 1, &raw, now).unwrap();
+            assert_eq!(s.episodes[1].state, second, "{now}");
+            assert_eq!(
+                s.episodes[1].state == "missing",
+                crate::acquire::wanted::aired(Some("2026-12-07"), now)
+            );
+            assert_eq!(
+                aired_in(&show, 1, 2, Some("2026-11-30"), now),
+                count,
+                "{now}"
+            );
+        }
+        // A season out in one day: none of it counts before that day has ended everywhere.
+        let binge = serde_json::json!({"last_episode_to_air":
+            {"season_number": 1, "episode_number": 6, "air_date": "2026-12-07"}});
+        let now = at("2026-12-08T11:59:59Z");
+        assert_eq!(aired_in(&binge, 1, 6, Some("2026-12-07"), now), 0);
+        assert_eq!(
+            aired_in(&binge, 1, 6, Some("2026-12-07"), at("2026-12-08T12:00:00Z")),
+            6
+        );
     }
 
     #[test]

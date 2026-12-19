@@ -3,16 +3,19 @@
 //! released (a movie) or Not aired (an episode); Missing; In Plex (a movie) or Unverified (an
 //! episode), its current file unknown; Can be upgraded; Available.
 //!
-//! What a Native library holds ([`holding`]) and whether an episode has aired ([`aired`]) are
-//! read here, for native search and automatic search as for the wanted state.
+//! What a Native library holds ([`holding`]) is read here, for native search and automatic search
+//! as for the wanted state. Whether an episode has aired ([`aired`]) is the core's one rule
+//! (`singularr_core::airing`, GitHub #12): the episode state a season's record gives the title
+//! page goes by it too.
 
 use crate::catalog::{defined::DefinedLibrary, model::CopyQuery, store};
 use crate::core::error::AppResult;
 use crate::core::model::Paging;
 use crate::metadata::record::Dates;
 use crate::policy::held_context;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
+use singularr_core::airing::{day, ended};
 use singularr_core::decision::{HeldFile, Holding};
 use singularr_core::edition::EditionList;
 use singularr_core::policy::{Lane, Policy, evaluate};
@@ -66,26 +69,11 @@ impl Reading {
     }
 }
 
-/// A day as TMDB writes it (`2026-12-07`).
-fn day(text: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
-}
-
-/// Whether a day has ended everywhere by `now`: at 12:00 UTC the day after (UTC-12, the last
-/// time zone).
-fn ended(day: NaiveDate, now: DateTime<Utc>) -> bool {
-    day.succ_opt()
-        .and_then(|next| next.and_hms_opt(12, 0, 0))
-        .is_some_and(|end| now.naive_utc() >= end)
-}
-
-/// Whether an episode has aired by `now`, from its air date: the date counts as passed once it
-/// has ended everywhere, at 12:00 UTC the day after (UTC-12, the last time zone). The season's
-/// record gives the date alone (TMDB's); an evening episode in the Americas is not searched
-/// before it airs, when only fakes carry its name. No date, not aired.
-pub fn aired(date: Option<&str>, now: DateTime<Utc>) -> bool {
-    date.and_then(day).is_some_and(|d| ended(d, now))
-}
+/// Whether an episode has aired by `now`: the core's one rule ([`singularr_core::airing::aired`]).
+/// Its date counts as passed once it has ended everywhere, at 12:00 UTC the day after (UTC-12,
+/// the last time zone); an evening episode in the Americas is not searched before it airs, when
+/// only fakes carry its name. No date, not aired.
+pub use singularr_core::airing::aired;
 
 /// Whether a movie is out by `now`: once the earlier of its digital and physical dates has
 /// passed; without either, 90 days after its theatrical date, else its general release date.

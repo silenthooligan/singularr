@@ -226,6 +226,9 @@ pub enum ChangeError {
     NotFound,
     /// The caller sent as many tests as a minute allows: the wait until the next one may go.
     Busy(Duration),
+    /// The workspace is held after a restore (`core::hold`): nothing is sent until the owner
+    /// resumes. The words name the backup.
+    Held(String),
     Db(sqlx::Error),
 }
 
@@ -1018,6 +1021,7 @@ impl Notifier {
     /// journal, to the end whether its caller waits or not. The destination is judged as
     /// whoever set it may set it; `by` reads the answer as its scope allows.
     pub async fn test_saved(&self, id: i64, by: &str) -> Result<TestOutcome, ChangeError> {
+        self.not_held().await?;
         self.admit_test(by)?;
         let me = self.clone();
         let by = by.to_string();
@@ -1025,6 +1029,14 @@ impl Notifier {
             async move { me.send_saved_test(id, &by).await },
         ))
         .await
+    }
+
+    /// A test is a send at once: refused while the workspace is held after a restore.
+    async fn not_held(&self) -> Result<(), ChangeError> {
+        match crate::core::hold::held(&self.pool).await? {
+            Some(hold) => Err(ChangeError::Held(hold.refusal())),
+            None => Ok(()),
+        }
     }
 
     async fn send_saved_test(&self, id: i64, by: &str) -> Result<TestOutcome, ChangeError> {
@@ -1101,6 +1113,7 @@ impl Notifier {
         input: &TestInput,
         by: &str,
     ) -> Result<TestOutcome, ChangeError> {
+        self.not_held().await?;
         let me = self.clone();
         let input = input.clone();
         let by = by.to_string();
@@ -1267,12 +1280,20 @@ impl Notifier {
 
     /// [`Notifier::send_due`] with a time budget for the round, from when the queues start:
     /// once it is spent no queue starts another delivery, and what is left waits for the next
-    /// round, with no attempt counted.
+    /// round, with no attempt counted. While the workspace is held after a restore nothing is
+    /// claimed or sent: the deliveries wait for the owner's resume.
     pub async fn send_due_within(
         &self,
         now: DateTime<Utc>,
         budget: Duration,
     ) -> Result<usize, String> {
+        if crate::core::hold::held(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(0);
+        }
         let due = store::due(&self.pool, now, ROUND)
             .await
             .map_err(|e| e.to_string())?;
@@ -1440,8 +1461,10 @@ impl Notifier {
         if let Err(e) = &sent {
             tracing::warn!(error = %e, "notifications could not be sent");
         }
+        // Held, the deliveries that are due wait for the resume, whose commit asks for a round.
+        let held = matches!(crate::core::hold::held(&self.pool).await, Ok(Some(_)));
         let wait = match store::next_due(&self.pool).await {
-            Ok(Some(at)) => (at - Utc::now()).to_std().unwrap_or(Duration::ZERO),
+            Ok(Some(at)) if !held => (at - Utc::now()).to_std().unwrap_or(Duration::ZERO),
             _ => IDLE,
         }
         .clamp(Duration::from_secs(1), IDLE);

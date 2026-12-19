@@ -817,6 +817,12 @@ pub async fn run() -> ExitCode {
         report.line(level, l.what, &l.found, Some(l.hint));
     }
 
+    // The hold after a restore (backup part B2): open, asked for by a restore, or none.
+    if let Some(l) = singularr::backup::hold_line(backup_pool.as_ref()).await {
+        let level = if l.warn { Level::Warn } else { Level::Ok };
+        report.line(level, l.what, &l.found, Some(l.hint));
+    }
+
     // Metadata providers: configured or not. They are not called here.
     for provider in ProviderSet::from_config(&config, &outbound).list() {
         if provider.configured {

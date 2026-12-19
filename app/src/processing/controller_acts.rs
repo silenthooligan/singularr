@@ -28,7 +28,7 @@
 //! library's folder as Tdarr holds it and in the folder that was written; a file Tdarr already
 //! holds a record of is not handed over again.
 
-use super::controller::Documents;
+use super::controller::{self, Documents};
 use super::store;
 use super::worker_acts::{NOT_OFFERED, UNREACHABLE};
 use crate::core::journal::{Journal, JournalTx, event};
@@ -80,6 +80,8 @@ pub const OPEN_RUN: &str = "open_run";
 pub const IN_USE: &str = "in_use";
 /// The class of an act whose library Tdarr does not hold.
 pub const NO_LIBRARY: &str = "no_library";
+/// The selected flow could not be confirmed before sending. No file left the queue.
+pub(super) const FLOW_HELD: &str = "flow_held";
 /// The class of an act of an apply one of whose acts failed before it: it sends nothing.
 pub const STOPPED: &str = "stopped";
 /// The class of a file handed to a library while Tdarr holds a record of it already.
@@ -432,6 +434,7 @@ impl ControllerActs {
         library: &str,
         enqueue: bool,
         expected_verify: &[String],
+        expected_flow: Option<&Value>,
     ) -> Result<(Option<String>, Option<String>), Delivered> {
         if !owned(library) {
             return Err(no("Not Singularr's library", NOT_OWNED));
@@ -443,7 +446,23 @@ impl ControllerActs {
                         .as_str()
                         .filter(|id| owned(id))
                         .ok_or_else(|| no("Not Singularr's flow", NOT_OWNED))?;
+                    if expected_flow.is_some_and(|f| f["_id"] != flow_id) {
+                        return Err(no(controller::CHANGED, FLOW_HELD));
+                    }
                     match processor.document(DocumentKind::Flow, flow_id).await {
+                        Ok(DocumentAnswer::Known(flow))
+                            if expected_flow.is_some_and(|f| {
+                                !compare::same(&compare::flow_differences(f, &flow))
+                            }) =>
+                        {
+                            return Err(no(controller::CHANGED, FLOW_HELD));
+                        }
+                        Ok(DocumentAnswer::Absent) if expected_flow.is_some() => {
+                            return Err(no(controller::CHANGED, FLOW_HELD));
+                        }
+                        Ok(DocumentAnswer::NotOffered) | Err(_) if expected_flow.is_some() => {
+                            return Err(no(controller::UNCHECKED, FLOW_HELD));
+                        }
                         Ok(DocumentAnswer::Known(flow))
                             if guarded_graph(&flow, expected_verify) => {}
                         Err(e) => return Err(unread(&e)),
@@ -783,12 +802,14 @@ impl ControllerActs {
                 let library = text(act, "library").ok_or_else(broken)?.to_string();
                 let path = text(act, "path").ok_or_else(broken)?.to_string();
                 let mut expected_verify = Vec::new();
+                let mut expected_flow = None;
                 if act.action == ENQUEUE
                     && let Some(run) = text(act, "run")
-                    && let Some(papers) = store::papers(&self.pool, run)
+                {
+                    let papers = store::papers(&self.pool, run)
                         .await
                         .map_err(|e| no(&e.to_string(), "error"))?
-                {
+                        .ok_or_else(broken)?;
                     let native = papers.plan.as_ref().is_some_and(super::runs::native_plan);
                     let plan = papers
                         .plan
@@ -799,6 +820,19 @@ impl ControllerActs {
                     if let Some(reason) = super::runs::placement_plan_issue(&plan) {
                         return Err(no(reason, OUTSIDE));
                     }
+                    let staged = store::one(&self.pool, run)
+                        .await
+                        .map_err(|e| no(&e.to_string(), "error"))?
+                        .filter(|r| {
+                            r.integration == processor.id() && r.library.as_ref() == Some(&library)
+                        })
+                        .ok_or_else(broken)?;
+                    expected_flow = Some(
+                        controller::applied_graph(&self.pool, &staged)
+                            .await
+                            .map_err(|e| no(&e.to_string(), "error"))?
+                            .ok_or_else(|| no(controller::CHANGED, FLOW_HELD))?,
+                    );
                     if native {
                         // The native form: Tdarr's health check, where the plan asks for it.
                         if plan.steps.iter().any(|s| {
@@ -817,7 +851,13 @@ impl ControllerActs {
                     }
                 }
                 let (now, written) = self
-                    .folders_of(processor, &library, act.action == ENQUEUE, &expected_verify)
+                    .folders_of(
+                        processor,
+                        &library,
+                        act.action == ENQUEUE,
+                        &expected_verify,
+                        expected_flow.as_ref(),
+                    )
                     .await?;
                 let Some(written) = written else {
                     return Err(no("The library was never applied", NO_LIBRARY));
@@ -851,7 +891,10 @@ impl ControllerActs {
                             processor, &key, &root, &hash, &applied,
                         )
                         .await
-                        .map_err(|e| no(&e, REFUSED))?;
+                        .map_err(|e| match e.as_str() {
+                            controller::CHANGED | controller::UNCHECKED => no(&e, FLOW_HELD),
+                            _ => no(&e, REFUSED),
+                        })?;
                     }
                     return Ok(Some(WorkerAct::Enqueue {
                         library,

@@ -1028,6 +1028,8 @@ async fn each_act_does_its_one_thing_and_refuses_what_is_not_its() {
 
     // A file handed to the library: in its folder, recorded in the library at once.
     let queued = "/srv/media/queue/convert-hevc/20261127T193000Z-1a2b3c4d/a.mkv";
+    // A named run must have a stored plan. A missing run cannot fall back to a direct send.
+    let before = writes();
     let act = sent(
         &st,
         new::enqueue(
@@ -1037,6 +1039,13 @@ async fn each_act_does_its_one_thing_and_refuses_what_is_not_its() {
             Some("r1"),
             ACTOR,
         ),
+    )
+    .await;
+    assert_eq!(act.state, "failed");
+    assert_eq!(writes(), before);
+    let act = sent(
+        &st,
+        new::enqueue("tdarr", "singularr-convert-hevc-media", queued, None, ACTOR),
     )
     .await;
     assert_eq!(act.state, "sent", "{act:?}");
@@ -1291,6 +1300,114 @@ async fn each_act_does_its_one_thing_and_refuses_what_is_not_its() {
 }
 
 #[tokio::test]
+async fn adopt_reads_the_reviewed_edit_once_or_refuses_the_first_unreadable_node() {
+    let Some(t) = TestDb::new("controller_adopt").await else {
+        return;
+    };
+    let dir = flows_folder("adopt");
+    std::fs::remove_file(dir.join("convert-hevc.toml")).unwrap();
+    let controller = dir.join("_controller.toml");
+    let config = std::fs::read_to_string(&controller)
+        .unwrap()
+        .replace("launcher = \"/toolkit/run\"", "");
+    std::fs::write(controller, config).unwrap();
+    let path = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, path);
+    allow_every_action(&st).await;
+    let app = routes::router(st.clone());
+    let at = "/api/v1/processing/flows/check-health";
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let original = json!({"key":"check-health","name":"Check health","steps":[{"kind":"verify","health":"quick"}],"output":{"to":"check_only"}});
+    let (status, _) = call(&app, "PUT", at, Some(original.clone())).await;
+    assert!(status.is_success());
+    let running = acts_runtime(&st);
+    let (_, applied) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(applied["state"], "available", "{applied}");
+    let previous = fake.doc(FLOWS, "singularr-check-health").unwrap();
+    let mut edited = previous.clone();
+    edited["flowPlugins"][1]["inputsDB"]["type"] = json!("thorough");
+    fake.put(FLOWS, edited.clone());
+    let before = fake.writes();
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    let confirm = card["adopt"].clone();
+    assert!(confirm["hash"].is_string(), "{card}");
+    let path = format!("{at}/adopt");
+    // The confirmation expires if a run starts while the dialog is open.
+    open_run(
+        &t.pool,
+        "tdarr:adopt",
+        "/srv/media/queue/check-health/a.mkv",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE processing_runs SET controller=true, flow_key='check-health', flow_version=1,
+         flow='singularr-check-health', class='hand' WHERE id='tdarr:adopt'",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (status, _) = call(&app, "POST", &path, Some(confirm.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fake.writes(), before);
+    close_run(&t.pool, "tdarr:adopt").await;
+    let mut unsupported = edited.clone();
+    unsupported["flowPlugins"][1]["pluginName"] = json!("unsupportedPlugin");
+    fake.put(FLOWS, unsupported);
+    let (_, no) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert!(no["adopt"].is_null());
+    assert!(
+        no["adoptReason"]
+            .as_str()
+            .unwrap()
+            .contains("Node 2 (unsupportedPlugin)"),
+        "{no}"
+    );
+    let (status, _) = call(&app, "POST", &path, Some(confirm.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let mut extra = edited.clone();
+    extra["flowPlugins"][1]["inputsDB"]["unsupported"] = json!(true);
+    fake.put(FLOWS, extra);
+    let (status, _) = call(&app, "POST", &path, Some(confirm.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    fake.put(FLOWS, previous);
+    let (status, _) = call(&app, "POST", &path, Some(confirm.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fake.writes(), before);
+    assert_eq!(
+        store::flow_versions(&t.pool, "check-health")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    fake.put(FLOWS, edited);
+    let (status, adopted) = call(&app, "POST", &path, Some(confirm.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["state"], "available");
+    assert_eq!(adopted["apply"]["version"], 2);
+    let writes = fake.writes();
+    let (status, _) = call(&app, "POST", &path, Some(confirm)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fake.writes(), writes);
+    let versions = store::flow_versions(&t.pool, "check-health").await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].body["steps"][0]["health"], "thorough");
+    assert_eq!(versions[1].body["steps"][0]["health"], "quick");
+    assert_ne!(versions[0].steps_hash, versions[1].steps_hash);
+    running.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
     let Some(t) = TestDb::new("controller_stock").await else {
         return;
@@ -1380,10 +1497,17 @@ async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
             .await
             .is_err()
     );
+    // A schedule or name change leaves the applied graph usable by a newer plan.
+    let mut renamed = serde_json::to_value(&stock_flow).unwrap();
+    renamed["name"] = json!("Renamed health check");
+    let (status, saved_again) = call(&app, "PUT", at, Some(renamed)).await;
+    assert_eq!(status, StatusCode::OK, "{saved_again}");
+    assert_eq!(saved_again["version"], 2);
     let queue_path = "/srv/media/queue/check-health/run/native.mkv";
     open_run(&t.pool, "tdarr:stock", queue_path).await;
     sqlx::query(
-        "UPDATE processing_runs SET controller=true, flow_key='check-health', flow_version=1,
+        "UPDATE processing_runs SET controller=true, flow_key='check-health', flow_version=2,
+        flow='singularr-check-health', library='singularr-check-health-media',
         class='hand', root='media', plan=$1 WHERE id='tdarr:stock'",
     )
     .bind(json!({"output":{"to":"check_only"},"frame":{"steps_hash":hash}}))
@@ -1436,6 +1560,113 @@ async fn stock_health_save_preview_and_apply_confirm_installed_contracts() {
         before,
         "a changed stock library cannot enqueue"
     );
+
+    // A staged health check must not prevent the owner from restoring its own pinned graph.
+    // Keep the current library intact and change just the health mode on the worker.
+    fake.put(LIBRARIES, last.libraries[0]["document"].clone());
+    let mut changed = last.flow.clone();
+    changed["flowPlugins"][1]["inputsDB"]["type"] = json!("thorough");
+    fake.put(FLOWS, changed);
+    sqlx::query("UPDATE processing_runs SET run_json=$1 WHERE id='tdarr:stock'")
+        .bind(json!({"schema":1}))
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let deps = singularr::processing::runs::RunsDeps {
+        pool: st.pool.clone(),
+        journal: st.journal.clone(),
+        engines: st.engines.clone(),
+        settings: st.settings.clone(),
+        flows: Some(path.to_string()),
+        sync: true,
+    };
+    let get = || store::one(&t.pool, "tdarr:stock");
+    let staged = get().await.unwrap().unwrap();
+    assert!(
+        !singularr::processing::runs::hand_over(&deps, &staged)
+            .await
+            .unwrap()
+    );
+    // An earlier unavailable read can become a confirmed worker edit on a later pass.
+    sqlx::query("UPDATE processing_runs SET detail='Could not check the flow in Tdarr' WHERE id='tdarr:stock'")
+        .execute(&t.pool).await.unwrap();
+    singularr::processing::runs::pass(&deps, worker)
+        .await
+        .unwrap();
+    let held = get().await.unwrap().unwrap();
+    assert_eq!(held.detail.as_deref(), Some("Changed in Tdarr"));
+    let (_, queue) = call(&app, "GET", "/api/v1/processing/queue", None).await;
+    let hand = queue["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["class"] == "hand")
+        .unwrap();
+    assert_eq!(hand["inTdarr"], 0);
+    assert_eq!(hand["queued"][0]["id"], "tdarr:stock");
+    assert!(held.act_id.is_none());
+    let in_attention = || async {
+        worker.read_setup().await.unwrap();
+        controller::look(&t.pool, &st.journal, &st.settings, Some(path), worker)
+            .await
+            .unwrap();
+        singularr::api::processing_flows::attention(&st)
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.id == "flow-check-health")
+    };
+    assert!(in_attention().await);
+    // A stale target or a check handed to the worker previously still blocks Restore.
+    let stale = store::stock_use(
+        &mut t.pool.acquire().await.unwrap(),
+        "check-health",
+        "tdarr",
+        Some((last.version, "obsolete")),
+    )
+    .await
+    .unwrap();
+    assert!(stale.open && stale.blocks_restore);
+    sqlx::query("UPDATE processing_runs SET handed_at=now() WHERE id='tdarr:stock'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(&app, "POST", &format!("{at}/restore"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    sqlx::query("UPDATE processing_runs SET handed_at=NULL WHERE id='tdarr:stock'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(card["apply"]["enabled"], false);
+    assert_eq!(card["restore"]["enabled"], true, "{}", card["restore"]);
+    let (status, _) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fake.writes(), before);
+
+    let runtime = acts_runtime(&st);
+    let (status, restored) = call(&app, "POST", &format!("{at}/restore"), None).await;
+    runtime.stop().await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["state"], "available");
+    assert!(!in_attention().await);
+    assert!(
+        singularr::processing::runs::hand_over(&deps, &held)
+            .await
+            .unwrap()
+    );
+    let ready = get().await.unwrap().unwrap();
+    assert!(ready.detail.is_none());
+    let (status, _) = call(&app, "POST", &format!("{at}/restore"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an enqueue is in flight");
+    st.outbox().send(ready.act_id.unwrap()).await.unwrap();
+    let scans = fake
+        .writes()
+        .into_iter()
+        .filter(|(_, _, id)| id == queue_path)
+        .count();
+    assert_eq!(scans, 1);
+
     std::fs::remove_dir_all(dir).unwrap();
     t.drop_db().await;
 }

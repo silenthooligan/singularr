@@ -899,6 +899,15 @@
   .mq-ep-proc[data-tone="ok"] { color: var(--proc); }
   /* An episode's file name in its row (the File names switch): written out in full, on as many lines as it takes. */
   .mq-ep small.mq-ep-file { max-inline-size: none; white-space: normal; overflow-wrap: anywhere; font-size: var(--fs-xs); line-height: 1.45; }
+  /* A Native grab's or import's line in the History: the library setup it used, each folder in full, and the library
+     since, with Use current settings where an import can take it. */
+  .mq-hist-used { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 0; font-size: var(--fs-sm); line-height: 1.45; }
+  .mq-hist-used > div { display: flex; gap: 5px; min-inline-size: 0; }
+  .mq-hist-used dt { color: var(--text-3); white-space: nowrap; }
+  .mq-hist-used dd { margin: 0; min-inline-size: 0; color: var(--text-2); overflow-wrap: anywhere; }
+  .mq-hist-used > .mq-hist-dest { flex-basis: 100%; }
+  .mq-hist-used code { font-size: var(--fs-xs); }
+  .mq-hist-changed { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 6px 0 2px; color: var(--warn); font-size: var(--fs-sm); }
 
   .mq-rq-seasons { display: grid; gap: 8px; }
   #rq-handoff-note { flex: 0 0 100%; margin: 0; font-size: var(--fs-md); line-height: 1.45; }
@@ -1467,6 +1476,11 @@
   .mq-callout b { display: block; font-weight: 600; }
   .mq-callout p { color: var(--text-2); }
   .mq-callout .mq-btn { margin-inline-start: auto; }
+  /* The hold after a restore: a banner above each owner page until the owner resumes. */
+  .mq-hold { margin: var(--s4) var(--gutter) 0; }
+  .mq-hold .mq-callout { flex-wrap: wrap; align-items: center; }
+  .mq-hold .mq-callout > div { flex: 1 1 16rem; }
+  .mq-hold + .mq-page { padding-block-start: var(--s4); }
   .mq-inline { display: inline-flex; align-items: center; gap: 8px; }
   .mq-stack { display: grid; gap: var(--s3); }
   /* A service's own words behind a line in Singularr's: Details under a callout. */

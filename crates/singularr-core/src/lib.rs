@@ -1,6 +1,7 @@
 //! Singularr's pure logic. No IO, no async, no clock: everything here is a function of its inputs,
 //! so the server, the tests and (later) the browser all get the same answer.
 //!
+//! - [`airing`]: whether a date has passed, the one rule for an episode aired.
 //! - [`release`]: turn a release name into typed fields, with the evidence for each.
 //! - [`policy`]: the rules model, scoring ([`policy::evaluate`]) and decisions ([`policy::decide`]).
 //! - [`decision`]: one release offered by a source judged as a candidate (identity first, then
@@ -19,6 +20,7 @@
 //!   dynamic range and channel layout, and the words a search finds each name by.
 #![forbid(unsafe_code)]
 
+pub mod airing;
 pub mod convention;
 pub mod decision;
 pub mod edition;

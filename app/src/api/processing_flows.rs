@@ -27,6 +27,8 @@
 //! problems name files, never paths; the parser's text in them is for the owner and the keys
 //! that hold `processing`.
 
+mod adopt;
+
 use super::pages::model::Attention;
 use super::processing::{SYNC_OFF, problem, titled};
 use super::routes::{ApiJson, ApiPath};
@@ -545,6 +547,9 @@ pub struct TdarrCard {
     pub difference: Vec<DocumentDifference>,
     pub apply: ApplyView,
     pub restore: RestoreView,
+    /// Confirmation for a supported edit, or why the edit cannot be adopted.
+    pub adopt: Option<AdoptRequest>,
+    pub adopt_reason: Option<String>,
     /// Tdarr's own screen: the integration's web address, else its address.
     pub open: Option<String>,
     /// What the compiler writes now: the Tdarr flow, a library per queue root, the steps' hash.
@@ -1399,25 +1404,32 @@ async fn flows_tdarr(
             // needs the removals as well as the writes.
             let restore_held =
                 missing_grant.or_else(|| cannot_write(&state, p.id(), &named.name, &REPLACE_NEEDS));
-            let stock_in_use =
-                store::open_stock_run(&mut *state.pool.acquire().await?, &key, p.id()).await?;
-            let waiting = stock_in_use
-                .then(|| "A health check is using this flow".to_string())
-                .or_else(|| {
-                    pending
-                        .as_ref()
-                        .map(|_| "Waiting for the last apply".to_string())
-                });
+            let usage = store::stock_use(
+                &mut *state.pool.acquire().await?,
+                &key,
+                p.id(),
+                applied.as_ref().map(|a| (a.version, a.hash.as_str())),
+            )
+            .await?;
+            let waiting = |blocked: bool| {
+                blocked
+                    .then(|| "A health check is using this flow".to_string())
+                    .or_else(|| {
+                        pending
+                            .as_ref()
+                            .map(|_| "Waiting for the last apply".to_string())
+                    })
+            };
             let apply = written_error
                 .clone()
                 .or_else(|| held_back.clone())
-                .or_else(|| waiting.clone());
+                .or_else(|| waiting(usage.open));
             let restore = if applied.is_none() {
                 Some("Never applied".to_string())
             } else if tdarr_state == InTdarr::Available {
                 Some("Nothing to restore".to_string())
             } else {
-                restore_held.or(waiting)
+                restore_held.or_else(|| waiting(usage.blocks_restore))
             };
             (apply, restore)
         }
@@ -1455,7 +1467,39 @@ async fn flows_tdarr(
         .and_then(|i| i.web_url.as_deref().or(i.url.as_deref()))
         .map(crate::core::config::redact_url)
         .filter(|url| url != crate::core::config::NOT_AN_ADDRESS);
+    let preview = match (&worker, &applied, &held) {
+        (Some((p, _)), Some(a), Some(h)) if tdarr_state == InTdarr::Degraded => {
+            let reason = caller
+                .may(Need::change(Area::Processing, "flows"))
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| apply_reason.clone())
+                .or_else(|| restore_reason.clone());
+            Some(if let Some(reason) = reason {
+                Err(reason)
+            } else if !store::can_adopt(&mut *state.pool.acquire().await?, &key, a.version, a.id)
+                .await?
+            {
+                Err("Finish or cancel open runs and check for a newer flow version.".to_string())
+            } else {
+                adopt::candidate(&state, &f, folder.as_deref(), p, a, h)
+                    .await
+                    .map(|edit| AdoptRequest {
+                        applied: a.id,
+                        hash: edit.docs.hash(),
+                    })
+            })
+        }
+        _ => None,
+    };
+    let (adopt, adopt_reason) = match preview {
+        Some(Ok(request)) => (Some(request), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
     Ok(Json(TdarrCard {
+        adopt,
+        adopt_reason,
         key,
         read: held.is_some(),
         state: tdarr_state,
@@ -1567,6 +1611,12 @@ fn written_answer(key: &str, name: &str, outcome: Outcome) -> Response {
             }),
         )
             .into_response(),
+        Outcome::AdoptionChanged => problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Flow changed",
+            "Review the current flow and finish or cancel any open runs before adopting.",
+        ),
         Outcome::StockRunOpen => problem(
             StatusCode::CONFLICT,
             "singularr.busy",
@@ -1740,11 +1790,97 @@ async fn flows_apply(
             version,
             kind: "apply",
             written: &written,
+            adopting: None,
             remove: &remove,
             tdarr_version: tdarr_version.as_deref(),
             plugins: &plugins,
             service: processor.id(),
             actor: &actor,
+        },
+    )
+    .await?;
+    Ok(written_answer(&key, &name, outcome))
+}
+
+/// Confirmation of the specific applied version and the compiled settings reviewed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptRequest {
+    pub applied: i64,
+    pub hash: String,
+}
+
+/// Save an edit read from Tdarr as a new version and apply it. The flow must be
+/// editable, all replacement actions allowed and the reviewed graph unchanged.
+#[utoipa::path(post, path = "/api/v1/processing/flows/{key}/adopt", tag = "processing",
+    params(("key" = String, Path, description = "The flow's key")),
+    request_body = AdoptRequest,
+    responses((status = 200, body = ApplyAnswer), (status = 202, body = ApplyAnswer),
+        (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, body = ProblemDoc),
+        (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc)))]
+async fn flows_adopt(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(req): ApiJson<AdoptRequest>,
+) -> AppResult<Response> {
+    if flows::origin(&state.settings) == Origin::File {
+        return Ok(pinned(&state));
+    }
+    let (worker, name) = match writer(&state, &caller, &REPLACE_NEEDS) {
+        Ok(value) => value,
+        Err(response) => return Ok(*response),
+    };
+    let conflict = |why: &str| {
+        problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Cannot adopt",
+            why.to_owned(),
+        )
+    };
+    let folder = folder_of(&state, true).await;
+    let f = one(&state, &key, folder.as_deref()).await?;
+    let Some(last) = store::last_apply(&state.pool, &key)
+        .await?
+        .filter(|a| a.integration == worker.id() && a.id == req.applied)
+    else {
+        return Ok(conflict("Review the latest applied version."));
+    };
+    let docs = Documents::of_apply(&last);
+    let roots = controller::roots_of(&installation_roots(folder.as_deref()), &docs.roots());
+    let variants = controller::variants_of(
+        &docs.variants(&key),
+        &controller::read_variants(&worker, &key),
+    );
+    let Some(held) = held_now(&state, &worker, &key, &variants, &roots).await else {
+        return Ok(conflict("Could not read the current worker flow."));
+    };
+    let edit = match adopt::candidate(&state, &f, folder.as_deref(), &worker, &last, &held).await {
+        Ok(edit) if edit.docs.hash() == req.hash => edit,
+        Ok(_) => return Ok(conflict("The settings changed. Review the new difference.")),
+        Err(why) => return Ok(conflict(&why)),
+    };
+    if let Some(no) = refusal(&edit.flow, folder.as_deref()) {
+        return Ok(no);
+    }
+    let outcome = controller::write(
+        &state.pool,
+        &state.journal,
+        &state.outbox(),
+        &worker,
+        &Ask {
+            key: &key,
+            version: last.version,
+            kind: "apply",
+            written: &edit.docs,
+            adopting: Some((&edit.flow, last.id)),
+            remove: &[],
+            tdarr_version: edit.tdarr.as_deref(),
+            plugins: &edit.plugins,
+            service: worker.id(),
+            actor: &caller.actor(),
         },
     )
     .await?;
@@ -1805,6 +1941,7 @@ async fn flows_restore(
             version: last.version,
             kind: "restore",
             written: &written,
+            adopting: None,
             remove: &[],
             tdarr_version: last.tdarr_version.as_deref(),
             plugins: &last.plugins,
@@ -2001,6 +2138,7 @@ pub fn router() -> Router<AppState> {
         .route("/processing/flows/{key}/export", get(flows_export))
         .route("/processing/flows/{key}/tdarr", get(flows_tdarr))
         .route("/processing/flows/{key}/apply", post(flows_apply))
+        .route("/processing/flows/{key}/adopt", post(flows_adopt))
         .route("/processing/flows/{key}/restore", post(flows_restore))
         .route("/processing/flows/{key}/parity", get(flows_parity))
 }
@@ -2016,6 +2154,7 @@ pub fn router() -> Router<AppState> {
     flows_import,
     flows_tdarr,
     flows_apply,
+    flows_adopt,
     flows_restore,
     flows_remove,
     flows_parity

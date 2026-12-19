@@ -3265,6 +3265,18 @@
      ]
     },
     {
+     "path": [
+      "preset"
+     ],
+     "runs": "runner",
+     "with": {
+      "key": "codec",
+      "values": [
+       "av1"
+      ]
+     }
+    },
+    {
      "not_at_height": "2160p",
      "path": [
       "scale"
@@ -4730,6 +4742,154 @@
    },
    "summary": [
     "health"
+   ]
+  }
+ ],
+ "templates": [
+  {
+   "key": "health-quick",
+   "name": "Health check",
+   "output": {
+    "to": "check_only"
+   },
+   "steps": [
+    {
+     "health": "quick",
+     "kind": "verify"
+    }
+   ]
+  },
+  {
+   "key": "convert-hevc",
+   "name": "Convert to HEVC",
+   "output": {
+    "to": "in_place"
+   },
+   "steps": [
+    {
+     "kind": "check",
+     "reason": "Already HEVC",
+     "then": "skip",
+     "when": {
+      "file": {
+       "video_codec": [
+        "H265"
+       ]
+      }
+     }
+    },
+    {
+     "codec": "hevc",
+     "kind": "video",
+     "quality": {
+      "cq": 25
+     }
+    },
+    {
+     "format": "mkv",
+     "kind": "container"
+    },
+    {
+     "kind": "verify",
+     "video_coverage": 0.9
+    }
+   ]
+  },
+  {
+   "key": "convert-av1",
+   "name": "Convert to AV1",
+   "output": {
+    "to": "in_place"
+   },
+   "steps": [
+    {
+     "kind": "check",
+     "reason": "Already AV1",
+     "then": "skip",
+     "when": {
+      "file": {
+       "video_codec": [
+        "Av1"
+       ]
+      }
+     }
+    },
+    {
+     "bit_depth": 10,
+     "codec": "av1",
+     "kind": "video",
+     "quality": {
+      "cq": 25
+     }
+    },
+    {
+     "format": "mkv",
+     "kind": "container"
+    },
+    {
+     "kind": "verify",
+     "video_coverage": 0.9
+    }
+   ]
+  },
+  {
+   "key": "downscale-1080p",
+   "name": "Downscale to 1080p",
+   "output": {
+    "to": "in_place"
+   },
+   "steps": [
+    {
+     "kind": "check",
+     "reason": "Video height is 1440 pixels or less",
+     "then": "skip",
+     "when": {
+      "height": {
+       "max": 1440
+      }
+     }
+    },
+    {
+     "by_height": {
+      "2160p": {
+       "scale": "1080p"
+      }
+     },
+     "codec": "hevc",
+     "kind": "video",
+     "quality": {
+      "cq": 25
+     }
+    },
+    {
+     "format": "mkv",
+     "kind": "container"
+    },
+    {
+     "kind": "verify",
+     "video_coverage": 0.9
+    }
+   ]
+  },
+  {
+   "key": "remove-image-subtitles",
+   "name": "Remove image subtitles",
+   "output": {
+    "to": "in_place"
+   },
+   "steps": [
+    {
+     "drop_bitmap": true,
+     "kind": "subtitles"
+    },
+    {
+     "format": "mkv",
+     "kind": "container"
+    },
+    {
+     "kind": "verify",
+     "video_coverage": 0.9
+    }
    ]
   }
  ],

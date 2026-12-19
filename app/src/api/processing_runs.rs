@@ -1641,7 +1641,10 @@ async fn queue(state: &AppState) -> AppResult<QueueView> {
                 .collect();
             let running: Vec<ControllerRunView> = of
                 .iter()
-                .filter(|r| crate::processing::model::IN_TDARR.contains(&r.state.as_str()))
+                .filter(|r| {
+                    crate::processing::model::IN_TDARR.contains(&r.state.as_str())
+                        && !runs::held_for_flow(r)
+                })
                 .map(|r| ControllerRunView::of(r))
                 .collect();
             QueueClass {
@@ -1651,7 +1654,9 @@ async fn queue(state: &AppState) -> AppResult<QueueView> {
                 in_tdarr: running.len(),
                 queued: of
                     .iter()
-                    .filter(|r| r.state == crate::processing::model::QUEUED)
+                    .filter(|r| {
+                        r.state == crate::processing::model::QUEUED || runs::held_for_flow(r)
+                    })
                     .map(|r| ControllerRunView::of(r))
                     .collect(),
                 running,
