@@ -1500,6 +1500,9 @@ mod tests {
         for (repo, plugin, expected) in [
             ("Community", "inputFile", true),
             ("Community", "runHealthCheck", true),
+            ("Community", "ffmpegCommandSetVideoEncoder", true),
+            ("Community", "moveToOriginalDirectory", true),
+            ("Community", "replaceOriginalFile", false),
             ("Local", "runHealthCheck", false),
             ("Community", "runCli", false),
         ] {

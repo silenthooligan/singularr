@@ -3226,6 +3226,68 @@
       "copy",
       "drop_rpu"
      ]
+    },
+    {
+     "path": [
+      "cap",
+      "max_kbps"
+     ],
+     "runs": "runner"
+    },
+    {
+     "path": [
+      "quality",
+      "qp"
+     ],
+     "runs": "runner"
+    },
+    {
+     "path": [
+      "quality",
+      "vbr_kbps"
+     ],
+     "runs": "runner"
+    },
+    {
+     "path": [
+      "preset"
+     ],
+     "runs": "runner",
+     "values": [
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6",
+      "p7",
+      "placebo"
+     ]
+    },
+    {
+     "not_at_height": "2160p",
+     "path": [
+      "scale"
+     ],
+     "runs": "runner",
+     "values": [
+      "1080p"
+     ]
+    },
+    {
+     "path": [
+      "bit_depth"
+     ],
+     "runs": "runner",
+     "values": [
+      10
+     ],
+     "with": {
+      "key": "codec",
+      "values": [
+       "h264"
+      ]
+     }
     }
    ],
    "runs": "tdarr",
@@ -4224,7 +4286,7 @@
          "unit": "kbps"
         }
        ],
-       "help": "A second track beside the target one",
+       "help": "A second track beside the target one. On Tdarr's own plugins it is made from English audio, else from untagged audio; a file with neither gets none, and its plan says so",
        "key": "compat",
        "label": "Compatibility track",
        "type": "parts"
@@ -4352,6 +4414,15 @@
     {
      "path": [
       "asr"
+     ],
+     "runs": "runner",
+     "values": [
+      true
+     ]
+    },
+    {
+     "path": [
+      "never_above_source"
      ],
      "runs": "runner",
      "values": [

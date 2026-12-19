@@ -112,6 +112,8 @@ mod native_auto_search;
 mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
+#[path = "db_cases/native_flows_down.rs"]
+mod native_flows_down;
 #[path = "db_cases/native_fulfillments_down.rs"]
 mod native_fulfillments_down;
 #[path = "db_cases/native_grab.rs"]

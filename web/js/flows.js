@@ -183,23 +183,30 @@
   /** A move of the form holds for a value: one of its values, or with none, any value but its exceptions. */
   const holdsFor = (m, v) => v != null && (m.values?.length ? m.values.some(x => same(x, v)) : !(m.except || []).some(x => same(x, v)));
   /** Where a step runs, as the model decides it (Step::runs): the first move of its kind that holds, in its
-      own settings or, where they differ by column, in any column or override by condition. */
+      own settings or, where they differ by column, in any column or override by condition; never in a column
+      of the move's `not_at_height`, and with `with` only where that setting is one of its values too. A
+      place's setting is its own, else the step's. */
   function runsOf(step) {
     const sf = stepForm(step?.kind); if (!sf) return null;
-    const places = [step];
+    const places = [{ o: step }];
     if (sf.groups.some(g => !g.at && g.columns)) {
-      for (const c of columnsOf()) { const o = at(step, c.path); if (o && typeof o === 'object') places.push(o); }
-      for (const o of step.by_condition || []) places.push(o);
+      for (const c of columnsOf()) { const o = at(step, c.path); if (o && typeof o === 'object') places.push({ o, height: c.height }); }
+      for (const o of step.by_condition || []) places.push({ o });
     }
-    const m = (sf.moves || []).find(x => places.some(p => holdsFor(x, at(p, x.path))));
+    const valueAt = (p, path) => at(p.o, path) ?? at(step, path);
+    const holdsAt = (x, p) => holdsFor(x, valueAt(p, x.path)) && !(x.not_at_height && p.height === x.not_at_height)
+      && (!x.with || x.with.values.some(v => same(v, valueAt(p, [x.with.key]))));
+    const m = (sf.moves || []).find(x => places.some(p => holdsAt(x, p)));
     return m ? m.runs : sf.runs;
   }
   /** Where it runs, in words: a step of the step runner on an installation without it needs it. */
   const runsWords = (runs, all) => (runs === 'runner' && all?.controller?.runner === false ? [NEEDS_RUNNER, 'warn'] : [RUNS[runs] || '', 'mute']);
   /** The steps a run goes through, as the compiler adds them: join after the last step that makes video,
       audio or subtitles when video and audio are made apart, then Result, then Place when the node places
-      the output (Flow::run_steps). Each: {kind, label, own (the flow's step index) or added}. */
-  function runSteps(flow) {
+      the output (Flow::run_steps). Each: {kind, label, own (the flow's step index) or added}. Without the
+      step runner, a flow whose own steps all run on Tdarr or in Singularr is Tdarr's own plugins' (the native
+      form, Flow::native): one command makes video and audio, so its join runs on Tdarr. */
+  function runSteps(flow, all) {
     const own = (flow.steps || []).map((s, i) => ({ kind: s.kind, label: stepForm(s.kind)?.label || fmt.cap(s.kind), index: i, runs: runsOf(s) }));
     const makes = s => stepForm(s.kind)?.makes;
     /* Placement is Singularr's placement worker. */
@@ -207,7 +214,9 @@
     const video = own.some(s => s.kind === 'video' || s.kind === 'choose_by_probe');
     const audio = own.some(s => s.kind === 'audio');
     const out = [...own];
-    if (video && audio) { let last = -1; out.forEach((s, i) => { if (!s.added && makes(s)) last = i; }); out.splice(last + 1, 0, added('join')); }
+    const native = all?.controller?.runner === false && flow.output?.to !== 'check_only' && own.every(s => s.runs !== 'runner');
+    const join = native ? { ...added('join'), runs: 'tdarr' } : added('join');
+    if (video && audio) { let last = -1; out.forEach((s, i) => { if (!s.added && makes(s)) last = i; }); out.splice(last + 1, 0, join); }
     if (flow.output?.to !== 'check_only') out.push(added('result'));
     if (['in_place', 'folder'].includes(flow.output?.to)) out.push(added('place'));
     return out;
@@ -572,7 +581,7 @@
   /* ------------------------------------------------------------ Steps: the editor */
   function steps(host, st) {
     const flow = st.draft;
-    const run = runSteps(flow);
+    const run = runSteps(flow, st.all);
     const item = st.item;
     const problemAt = st.problem?.spot || {};
     const bad = id => (st.problem && ((problemAt.step && String(problemAt.step) === id) || (!problemAt.step && id === 'applies' && /^(applies|managers|roots)$/.test(problemAt.field || '')) || (!problemAt.step && id === 'output' && /^output/.test(problemAt.field || ''))));

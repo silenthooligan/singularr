@@ -1247,14 +1247,26 @@ pub struct FlowApply {
     /// Why it failed: `{act, label, reason}`, the act left out when another change of one of
     /// its libraries held it.
     pub failure: Option<serde_json::Value>,
+    /// The Tdarr version the native form wrote against; `None` for the other forms.
+    pub tdarr_version: Option<String>,
+    /// The plugin versions the native form wrote, by plugin: `{}` for the other forms.
+    pub plugins: serde_json::Value,
+    /// The flows of the other variants, in order: `[]` for a flow of one.
+    pub more_flows: serde_json::Value,
 }
 
-const APPLY_COLUMNS: &str = "id, key, version, integration, flow, libraries, hash, act_id,
-        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure";
+/// Every column `FlowApply` decodes: each read and each `RETURNING` of an apply names them all.
+macro_rules! apply_columns {
+    () => {
+        "id, key, version, integration, flow, libraries, hash, act_id,
+        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure,
+        tdarr_version, plugins, more_flows"
+    };
+}
 
-const APPLY: &str = "SELECT id, key, version, integration, flow, libraries, hash, act_id,
-        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure
-     FROM processing_flow_applies";
+const APPLY_COLUMNS: &str = apply_columns!();
+
+const APPLY: &str = concat!("SELECT ", apply_columns!(), " FROM processing_flow_applies");
 
 /// The last apply of each flow that went through.
 pub async fn last_applies(pool: &PgPool) -> Result<Vec<FlowApply>, sqlx::Error> {
@@ -1432,14 +1444,18 @@ pub struct NewApply<'a> {
     /// `apply` or `restore`.
     pub kind: &'a str,
     pub removed: &'a [String],
+    pub tdarr_version: Option<&'a str>,
+    pub plugins: &'a serde_json::Value,
+    pub more_flows: &'a serde_json::Value,
 }
 
 /// Write an apply as `pending`, in the transaction that enqueues its acts. Answers its id.
 pub async fn insert_apply(conn: &mut PgConnection, a: &NewApply<'_>) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO processing_flow_applies
-             (key, version, integration, flow, libraries, hash, applied_by, kind, state, removed)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
+             (key, version, integration, flow, libraries, hash, applied_by, kind, state, removed,
+              tdarr_version, plugins, more_flows)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11, $12)
          RETURNING id",
     )
     .bind(a.key)
@@ -1451,6 +1467,9 @@ pub async fn insert_apply(conn: &mut PgConnection, a: &NewApply<'_>) -> Result<i
     .bind(a.by)
     .bind(a.kind)
     .bind(a.removed)
+    .bind(a.tdarr_version)
+    .bind(Json(a.plugins))
+    .bind(Json(a.more_flows))
     .fetch_one(conn)
     .await
 }
@@ -1565,6 +1584,8 @@ pub struct NewControllerRun<'a> {
     pub library: &'a str,
     pub run_folder: &'a str,
     pub queue_path: &'a str,
+    /// The variant whose flow and library the run is enqueued in (S3 of #254).
+    pub variant: Option<&'a str>,
 }
 
 /// Store a run queued. `false` when an open run of the controller's holds the source already
@@ -1579,9 +1600,9 @@ pub async fn insert_controller_run(
                                       source_size, raw, title_id, season_number,
                                       episode_number, controller, flow_key, flow_version,
                                       class, plan, chosen, run_folder, root, library,
-                                      requested_by, flow_name)
+                                      requested_by, flow_name, variant)
          VALUES ($1, $2, $3, $4, $6, 'queued', now(), now(), $5, $7, $8, '{}', $9, $10, $11,
-                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20)
+                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20, $21)
          ON CONFLICT DO NOTHING
          RETURNING id",
     )
@@ -1605,6 +1626,7 @@ pub async fn insert_controller_run(
     .bind(r.library)
     .bind(r.requested_by)
     .bind(r.flow_name)
+    .bind(r.variant)
     .fetch_optional(conn)
     .await?;
     Ok(stored.is_some())

@@ -3,7 +3,9 @@
 //! state of each flow in Tdarr.
 //!
 //! - **Documents.** A flow version compiles to one Tdarr flow and one library per queue root it
-//!   serves (`flows::written`). An apply keeps what it wrote, with the hash of it.
+//!   serves (`flows::written`); the native form, one flow per variant, each with a library per
+//!   root (S3 of #254). An apply keeps what it wrote, with the hash of it, and the Tdarr and
+//!   plugin versions the native form wrote against.
 //! - **Apply and Restore** write documents through the controller's acts (`controller_acts`): the
 //!   apply's row and the flow's write in one transaction; each library, then the removal of a
 //!   library of a root the flow no longer serves, in the transaction that confirms the flow. The
@@ -32,14 +34,18 @@ use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::markers;
 use crate::core::outbox::{self, Act, EnqueueError, Enqueued, NewAct, Outbox};
 use crate::engines::service::EngineSet;
-use crate::engines::{DocumentAnswer, DocumentKind, EngineError, Processor, WorkerSetup};
+use crate::engines::{
+    DocumentAnswer, DocumentKind, EngineError, Processor, SetupDocuments, WorkerSetup,
+};
 use crate::settings::Settings;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use singularr_core::flow::compare::{self, Difference};
-use singularr_core::flow::compile::{Compiled, ID_PREFIX, flow_id, library_id};
+use singularr_core::flow::compile::{
+    Compiled, flow_id, flow_variant, library_id, library_parts, variant_flow_id, variant_library_id,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -86,10 +92,13 @@ impl InTdarr {
     }
 }
 
-/// What is written to Tdarr for a flow: its flow, and each library with the queue root it serves.
+/// What is written to Tdarr for a flow: its flow, the flows of its other variants, and each
+/// library with the queue root it serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Documents {
     pub flow: Value,
+    /// The flows of the other variants, in order: empty for a flow of one.
+    pub more: Vec<Value>,
     pub libraries: Vec<(String, Value)>,
 }
 
@@ -98,6 +107,7 @@ impl Documents {
     pub fn of_compiled(c: &Compiled) -> Documents {
         Documents {
             flow: c.flow.clone(),
+            more: c.more.clone(),
             libraries: c
                 .libraries
                 .iter()
@@ -121,8 +131,39 @@ impl Documents {
             .unwrap_or_default();
         Documents {
             flow: a.flow.clone(),
+            more: a.more_flows.as_array().cloned().unwrap_or_default(),
             libraries,
         }
+    }
+
+    /// The native form wrote these (S3 of #254): its flows end by moving the output beside the
+    /// queue file, a Community plugin; the toolkit's run its launcher, the stock health check's
+    /// only check.
+    pub fn native(&self) -> bool {
+        self.flows().all(|f| {
+            f["flowPlugins"].as_array().is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|n| n["pluginName"] == singularr_core::flow::native::MOVE)
+            })
+        })
+    }
+
+    /// Its flows: the first variant's, then the others'.
+    pub fn flows(&self) -> impl Iterator<Item = &Value> {
+        std::iter::once(&self.flow).chain(self.more.iter())
+    }
+
+    /// The variants its flows are of, by their ids: `[None]` for a flow of one.
+    pub fn variants(&self, key: &str) -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> = self
+            .flows()
+            .filter_map(|f| flow_variant(key, f["_id"].as_str()?))
+            .collect();
+        if out.is_empty() {
+            out.push(None);
+        }
+        out
     }
 
     /// The libraries as an apply keeps them: `[{root, id, document}]`.
@@ -135,39 +176,103 @@ impl Documents {
         )
     }
 
-    /// The hash of what is written: SHA-256 of the documents with their members in order.
+    /// The hash of what is written: SHA-256 of the documents with their members in order. The
+    /// other variants' flows count only when there are some, so a flow of one keeps its hash.
     pub fn hash(&self) -> String {
-        let doc = json!({"flow": self.flow, "libraries": self.libraries_value()});
+        let mut doc = json!({"flow": self.flow, "libraries": self.libraries_value()});
+        if !self.more.is_empty() {
+            doc["more"] = Value::Array(self.more.clone());
+        }
         hex::encode(Sha256::digest(doc.to_string().as_bytes()))
     }
 
-    /// The queue roots its libraries serve.
+    /// The queue roots its libraries serve, once each.
     pub fn roots(&self) -> Vec<String> {
-        self.libraries.iter().map(|(r, _)| r.clone()).collect()
+        let mut out: Vec<String> = Vec::new();
+        for (r, _) in &self.libraries {
+            if !out.contains(r) {
+                out.push(r.clone());
+            }
+        }
+        out
     }
 }
 
-/// What Tdarr holds under a flow's ids: its flow, and each of its libraries by id.
+/// What Tdarr holds under a flow's ids: its flow (of one variant), the flows of its variants by
+/// id, and each of its libraries by id.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Held {
     pub flow: Option<Value>,
+    pub more: BTreeMap<String, Value>,
     pub libraries: BTreeMap<String, Value>,
 }
 
-/// The ids of a flow's libraries at these queue roots, with their roots.
-fn library_ids(key: &str, roots: &[String]) -> Vec<(String, String)> {
-    roots
+impl Held {
+    /// The flow Tdarr holds under this id of the flow `key`.
+    pub fn flow_of(&self, key: &str, id: &str) -> Option<&Value> {
+        if id == flow_id(key) {
+            self.flow.as_ref()
+        } else {
+            self.more.get(id)
+        }
+    }
+}
+
+/// The ids of a flow's libraries of these variants at these queue roots, with their roots.
+fn library_ids(key: &str, variants: &[Option<String>], roots: &[String]) -> Vec<(String, String)> {
+    variants
         .iter()
-        .map(|r| (r.clone(), library_id(key, r)))
+        .flat_map(|v| {
+            roots
+                .iter()
+                .map(move |r| (r.clone(), variant_library_id(key, v.as_deref(), r)))
+        })
         .collect()
 }
 
-/// The queue root a library of the flow `key` serves, by its id.
+/// Every variant of one list and another, once each, in their order.
+pub fn variants_of(first: &[Option<String>], then: &[Option<String>]) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = Vec::new();
+    for v in first.iter().chain(then) {
+        if !out.contains(v) {
+            out.push(v.clone());
+        }
+    }
+    out
+}
+
+/// The variants of the flow `key` a setup read holds a flow or a library of. A variant's flow
+/// whose removal failed is still in Tdarr: taken from here it is listed on the Tdarr tab, and
+/// read back and removed again at the next Apply.
+pub fn setup_variants(setup: &SetupDocuments, key: &str) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = Vec::new();
+    let flows = setup
+        .flows
+        .iter()
+        .filter_map(|d| flow_variant(key, d["_id"].as_str()?));
+    let libraries = setup
+        .libraries
+        .iter()
+        .filter_map(|d| library_parts(key, d["_id"].as_str()?).map(|(v, _)| v));
+    for v in flows.chain(libraries).filter(Option::is_some) {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// [`setup_variants`] of the worker's last setup read; none before one.
+pub fn read_variants(processor: &Arc<dyn Processor>, key: &str) -> Vec<Option<String>> {
+    processor
+        .setup()
+        .map(|s| setup_variants(&s.documents, key))
+        .unwrap_or_default()
+}
+
+/// The queue root a library of the flow `key` serves, by its id, of whichever variant.
 pub fn root_of(key: &str, library: &str) -> Option<String> {
-    library
-        .strip_prefix(&format!("{ID_PREFIX}{key}-"))
-        .filter(|r| !r.is_empty())
-        .map(str::to_string)
+    library_parts(key, library).map(|(_, root)| root)
 }
 
 /// Every queue root of one list and another, once each, in their order.
@@ -185,24 +290,31 @@ pub fn roots_of(first: &[String], then: &[String]) -> Vec<String> {
 pub async fn read_held(
     processor: &Arc<dyn Processor>,
     key: &str,
+    variants: &[Option<String>],
     roots: &[String],
 ) -> Result<Held, EngineError> {
     let known = |a: DocumentAnswer| match a {
         DocumentAnswer::Known(d) => Some(d),
         DocumentAnswer::Absent | DocumentAnswer::NotOffered => None,
     };
-    let flow = known(
-        processor
-            .document(DocumentKind::Flow, &flow_id(key))
-            .await?,
-    );
-    let mut libraries = BTreeMap::new();
-    for (_, id) in library_ids(key, roots) {
-        if let Some(d) = known(processor.document(DocumentKind::Library, &id).await?) {
-            libraries.insert(id, d);
+    let mut held = Held::default();
+    for v in variants {
+        let id = variant_flow_id(key, v.as_deref());
+        let found = known(processor.document(DocumentKind::Flow, &id).await?);
+        match (v, found) {
+            (None, found) => held.flow = found,
+            (Some(_), Some(d)) => {
+                held.more.insert(id, d);
+            }
+            (Some(_), None) => {}
         }
     }
-    Ok(Held { flow, libraries })
+    for (_, id) in library_ids(key, variants, roots) {
+        if let Some(d) = known(processor.document(DocumentKind::Library, &id).await?) {
+            held.libraries.insert(id, d);
+        }
+    }
+    Ok(held)
 }
 
 /// Confirm the selected root still runs the pinned read-only graph before a file reaches it.
@@ -223,7 +335,7 @@ pub async fn check_stock_documents(
     if expected.libraries.len() != 1 {
         return Err(needs_apply.into());
     }
-    let live = read_held(processor, key, &[root.to_string()])
+    let live = read_held(processor, key, &expected.variants(key), &[root.to_string()])
         .await
         .map_err(|e| e.to_string())?;
     if state_of(key, Some(&expected), Some(&live)) != InTdarr::Available {
@@ -232,11 +344,26 @@ pub async fn check_stock_documents(
     Ok(())
 }
 
-/// What Tdarr holds under a flow's ids, as its setup was last read.
-pub fn held_in(setup: &WorkerSetup, key: &str, roots: &[String]) -> Held {
+/// What Tdarr holds under a flow's ids, as its setup was last read: every variant's flow, and the
+/// libraries of these variants at these roots.
+pub fn held_in(
+    setup: &WorkerSetup,
+    key: &str,
+    variants: &[Option<String>],
+    roots: &[String],
+) -> Held {
     Held {
         flow: setup.flow_document(&flow_id(key)).cloned(),
-        libraries: library_ids(key, roots)
+        more: setup
+            .documents
+            .flows
+            .iter()
+            .filter_map(|d| {
+                let id = d["_id"].as_str()?;
+                matches!(flow_variant(key, id), Some(Some(_))).then(|| (id.to_string(), d.clone()))
+            })
+            .collect(),
+        libraries: library_ids(key, variants, roots)
             .into_iter()
             .filter_map(|(_, id)| Some((id.clone(), setup.library_document(&id)?.clone())))
             .collect(),
@@ -331,19 +458,30 @@ fn document_difference(
     }
 }
 
-/// Each document written against what Tdarr holds of its id, the flow first, then each library;
-/// then each library Tdarr holds of the flow that is not written.
+/// Each document written against what Tdarr holds of its id, the flows first (one per variant),
+/// then each library; then each library Tdarr holds of the flow that is not written, then each
+/// flow of a variant no longer written.
 pub fn differences(key: &str, written: &Documents, held: &Held) -> Vec<DocumentDifference> {
-    let mut out = vec![document_difference(
-        DocumentKind::Flow,
-        &flow_id(key),
-        None,
-        Some(&written.flow),
-        held.flow.as_ref(),
-    )];
+    let mut out = Vec::new();
+    let mut flows = Vec::new();
+    for w in written.flows() {
+        let id = w["_id"]
+            .as_str()
+            .map_or_else(|| flow_id(key), str::to_string);
+        out.push(document_difference(
+            DocumentKind::Flow,
+            &id,
+            None,
+            Some(w),
+            held.flow_of(key, &id),
+        ));
+        flows.push(id);
+    }
     let mut listed = Vec::new();
     for (root, d) in &written.libraries {
-        let id = library_id(key, root);
+        let id = d["_id"]
+            .as_str()
+            .map_or_else(|| library_id(key, root), str::to_string);
         out.push(document_difference(
             DocumentKind::Library,
             &id,
@@ -362,6 +500,22 @@ pub fn differences(key: &str, written: &Documents, held: &Held) -> Vec<DocumentD
             DocumentKind::Library,
             id,
             root_of(key, id).as_deref(),
+            None,
+            Some(d),
+        ));
+    }
+    let base = flow_id(key);
+    let gone = held
+        .flow
+        .iter()
+        .map(|d| (&base, d))
+        .chain(held.more.iter())
+        .filter(|(id, _)| !flows.contains(*id));
+    for (id, d) in gone {
+        out.push(document_difference(
+            DocumentKind::Flow,
+            id,
+            None,
             None,
             Some(d),
         ));
@@ -395,8 +549,12 @@ pub struct Ask<'a> {
     /// `apply` or `restore`.
     pub kind: &'a str,
     pub written: &'a Documents,
-    /// The libraries removed with it: of a root the flow no longer serves.
+    /// The libraries removed with it: of a root the flow no longer serves, or of a variant it no
+    /// longer makes. A variant's flow no longer written is removed once the apply is applied.
     pub remove: &'a [String],
+    /// The Tdarr version and the plugin versions the native form wrote against.
+    pub tdarr_version: Option<&'a str>,
+    pub plugins: &'a Value,
     /// The worker's integration id.
     pub service: &'a str,
     pub actor: &'a str,
@@ -470,19 +628,26 @@ pub async fn write(
             by: ask.actor,
             kind: ask.kind,
             removed: ask.remove,
+            tdarr_version: ask.tdarr_version,
+            plugins: ask.plugins,
+            more_flows: &Value::Array(ask.written.more.clone()),
         },
     )
     .await?;
-    let flow = new::flow_write(ask.service, id, ask.key, &ask.written.flow, ask.actor);
-    let first = match outbox.enqueue(&mut tx, flow).await {
-        Ok(Enqueued::New(act)) => act.id,
-        Ok(Enqueued::Open(act) | Enqueued::Same(act)) => {
-            return Ok(Outcome::Busy { act: Box::new(act) });
+    // Every variant's flow is written first; their libraries follow once each flow is confirmed.
+    let mut first = Vec::new();
+    for document in ask.written.flows() {
+        let flow = new::flow_write(ask.service, id, ask.key, document, ask.actor);
+        match outbox.enqueue(&mut tx, flow).await {
+            Ok(Enqueued::New(act)) => first.push(act.id),
+            Ok(Enqueued::Open(act) | Enqueued::Same(act)) => {
+                return Ok(Outcome::Busy { act: Box::new(act) });
+            }
+            Err(EnqueueError::Mismatch(act)) => return Ok(Outcome::Busy { act }),
+            Err(EnqueueError::Db(e)) => return Err(e),
         }
-        Err(EnqueueError::Mismatch(act)) => return Ok(Outcome::Busy { act }),
-        Err(EnqueueError::Db(e)) => return Err(e),
-    };
-    store::set_apply_acts(tx.conn(), id, &[first]).await?;
+    }
+    store::set_apply_acts(tx.conn(), id, &first).await?;
     tx.commit().await?;
 
     // Each act as the apply names it: the flow's, then the ones its confirmation enqueued.
@@ -511,13 +676,40 @@ pub async fn write(
                 .filter_map(|l| root_of(ask.key, l))
                 .collect();
             let roots = roots_of(&ask.written.roots(), &removed);
-            let read_back = match read_held(processor, ask.key, &roots).await {
+            let gone: Vec<Option<String>> = ask
+                .remove
+                .iter()
+                .filter_map(|r| library_parts(ask.key, r).map(|(v, _)| v))
+                .collect();
+            let variants = variants_of(
+                &variants_of(&ask.written.variants(ask.key), &gone),
+                &read_variants(processor, ask.key),
+            );
+            let read_back = match read_held(processor, ask.key, &variants, &roots).await {
                 Ok(held) => Some(differences(ask.key, ask.written, &held)),
                 Err(e) => {
                     tracing::warn!(flow = %ask.key, error = %e, "Tdarr could not be read back after an apply");
                     None
                 }
             };
+            // A variant's flow no longer written, whose libraries the apply removed: removed now,
+            // as far as it goes. What stays is listed on the Tdarr tab and goes with the next.
+            let orphans: Vec<String> = read_back
+                .iter()
+                .flatten()
+                .filter(|d| d.document == "flow" && !d.written && d.in_tdarr)
+                .map(|d| d.id.clone())
+                .collect();
+            if !orphans.is_empty() {
+                let mut tx = journal.begin(pool).await?;
+                for id in &orphans {
+                    let act = new::flow_remove(ask.service, None, ask.key, id, ask.actor);
+                    if let Err(EnqueueError::Db(e)) = outbox.enqueue(&mut tx, act).await {
+                        return Err(e);
+                    }
+                }
+                tx.commit().await?;
+            }
             Ok(Outcome::Done { apply, read_back })
         }
         "failed" => {
@@ -616,7 +808,10 @@ pub async fn look(
             &roots,
             &applied.as_ref().map(Documents::roots).unwrap_or_default(),
         );
-        let held = held_in(&setup, key, &probe);
+        let variants = applied
+            .as_ref()
+            .map_or_else(|| vec![None], |a| a.variants(key));
+        let held = held_in(&setup, key, &variants, &probe);
         let state = state_of(key, applied.as_ref(), Some(&held))
             .as_str()
             .to_string();
@@ -770,7 +965,15 @@ pub async fn removal_pass(
         return Ok(Vec::new());
     };
     let service = processor.id();
-    let flow = flow_id(key);
+    // Every flow of the flow's, of whichever variant.
+    let flows: Vec<String> = setup
+        .documents
+        .flows
+        .iter()
+        .filter_map(|d| d["_id"].as_str())
+        .filter(|id| flow_variant(key, id).is_some())
+        .map(str::to_string)
+        .collect();
     let written: BTreeMap<String, Value> = store::last_apply(pool, key)
         .await?
         .filter(|a| a.integration == service)
@@ -789,7 +992,10 @@ pub async fn removal_pass(
         .filter(|l| {
             l["_id"].as_str().is_some_and(|id| {
                 owned(id)
-                    && (l["flowId"].as_str() == Some(flow.as_str()) || written.contains_key(id))
+                    && (l["flowId"]
+                        .as_str()
+                        .is_some_and(|f| flow_variant(key, f).is_some())
+                        || written.contains_key(id))
             })
         })
         .collect();
@@ -859,12 +1065,13 @@ pub async fn removal_pass(
         };
         steps.push(step);
     }
-    if setup.flow_document(&flow).is_some() {
+    for flow in &flows {
+        let flow = flow.as_str();
         let folders: Vec<String> = written.values().filter_map(folder_of).collect();
         let step = if !held.is_empty() {
             RemovalStep::of(
                 DocumentKind::Flow,
-                &flow,
+                flow,
                 "waiting",
                 None,
                 Some("Its libraries go first"),
@@ -872,7 +1079,7 @@ pub async fn removal_pass(
         } else if runs_in(&open, &folders) {
             RemovalStep::of(
                 DocumentKind::Flow,
-                &flow,
+                flow,
                 "waiting",
                 None,
                 Some("A run is open in a folder of its libraries"),
@@ -880,14 +1087,14 @@ pub async fn removal_pass(
         } else if !allowed(FLOW_REMOVE) {
             RemovalStep::of(
                 DocumentKind::Flow,
-                &flow,
+                flow,
                 "waiting",
                 None,
                 Some(read_only(FLOW_REMOVE).as_str()),
             )
         } else {
-            let act = new::flow_remove(service, None, key, &flow, actor);
-            removal_act(&sender, &mut tx, act, DocumentKind::Flow, &flow, "removing").await?
+            let act = new::flow_remove(service, None, key, flow, actor);
+            removal_act(&sender, &mut tx, act, DocumentKind::Flow, flow, "removing").await?
         };
         steps.push(step);
     }
@@ -959,6 +1166,7 @@ mod tests {
     fn written() -> Documents {
         Documents {
             flow: json!({"_id": "singularr-a", "name": "A (Singularr)", "flowPlugins": [{"id": "input"}]}),
+            more: Vec::new(),
             libraries: vec![(
                 "plex".to_string(),
                 json!({"_id": "singularr-a-plex", "folder": "/q/a", "flowId": "singularr-a"}),
@@ -971,6 +1179,7 @@ mod tests {
         let w = written();
         let all = Held {
             flow: Some(w.flow.clone()),
+            more: BTreeMap::new(),
             libraries: BTreeMap::from([("singularr-a-plex".to_string(), w.libraries[0].1.clone())]),
         };
         assert_eq!(state_of("a", None, Some(&all)), InTdarr::Missing);
@@ -1015,6 +1224,125 @@ mod tests {
         );
         assert_eq!(root_of("a", "singularr-a-plex").as_deref(), Some("plex"));
         assert_eq!(root_of("a", "singularr-b-plex"), None);
+    }
+
+    /// Finding 11 of review 1: a variant's flow whose removal failed stays in Tdarr with no
+    /// library. The setup read names it, so the Tdarr tab and the next Apply read it back, list
+    /// it as no longer written, and the Apply removes it. Another flow's variant is never taken.
+    #[test]
+    fn a_stale_variant_flow_is_taken_from_the_setup_read() {
+        let stale = "singularr-a-v0000000c";
+        let setup = SetupDocuments {
+            flows: vec![
+                json!({"_id": "singularr-a", "flowPlugins": []}),
+                json!({"_id": stale, "flowPlugins": []}),
+                json!({"_id": "singularr-a-b-v0000000d", "flowPlugins": []}),
+                json!({"_id": "other", "flowPlugins": []}),
+            ],
+            libraries: vec![json!({"_id": "singularr-a-v0000000e-plex", "flowId": "x"})],
+        };
+        assert_eq!(
+            setup_variants(&setup, "a"),
+            vec![Some("v0000000c".to_string()), Some("v0000000e".to_string())]
+        );
+        let w = written();
+        let variants = variants_of(&w.variants("a"), &setup_variants(&setup, "a"));
+        assert!(variants.contains(&Some("v0000000c".to_string())));
+        let mut held = Held {
+            flow: Some(w.flow.clone()),
+            more: BTreeMap::new(),
+            libraries: w
+                .libraries
+                .iter()
+                .map(|(_, d)| (d["_id"].as_str().unwrap().to_string(), d.clone()))
+                .collect(),
+        };
+        held.more
+            .insert(stale.to_string(), json!({"_id": stale, "flowPlugins": []}));
+        let found = differences("a", &w, &held);
+        let listed = found
+            .iter()
+            .find(|d| d.id == stale)
+            .expect("the stale flow is listed");
+        assert!(listed.document == "flow" && !listed.written && listed.in_tdarr);
+        // What was written is all there: the stale flow does not change its state.
+        assert_eq!(state_of("a", Some(&w), Some(&held)), InTdarr::Available);
+    }
+
+    /// Two variants (S3 of #254): each flow and each library is compared under its own id; the
+    /// flow of one variant a former apply wrote is listed as no longer written, and the state of
+    /// what is written does not hang on it.
+    #[test]
+    fn a_flow_of_two_variants_is_compared_flow_by_flow() {
+        let (a, b) = ("singularr-a-v0000000a", "singularr-a-v0000000b");
+        let w = Documents {
+            flow: json!({"_id": a, "flowPlugins": []}),
+            more: vec![json!({"_id": b, "flowPlugins": []})],
+            libraries: vec![
+                (
+                    "plex".to_string(),
+                    json!({"_id": format!("{a}-plex"), "flowId": a}),
+                ),
+                (
+                    "plex".to_string(),
+                    json!({"_id": format!("{b}-plex"), "flowId": b}),
+                ),
+            ],
+        };
+        assert_eq!(
+            w.variants("a"),
+            vec![Some("v0000000a".to_string()), Some("v0000000b".to_string())]
+        );
+        assert_eq!(w.roots(), vec!["plex"]);
+        let one = written();
+        assert_eq!(one.variants("a"), vec![None]);
+        assert_ne!(
+            w.hash(),
+            Documents {
+                more: Vec::new(),
+                ..w.clone()
+            }
+            .hash()
+        );
+        let mut held = Held {
+            flow: Some(one.flow.clone()),
+            more: BTreeMap::from([
+                (a.to_string(), w.flow.clone()),
+                (b.to_string(), w.more[0].clone()),
+            ]),
+            libraries: w
+                .libraries
+                .iter()
+                .map(|(_, d)| (d["_id"].as_str().unwrap().to_string(), d.clone()))
+                .collect(),
+        };
+        assert_eq!(state_of("a", Some(&w), Some(&held)), InTdarr::Available);
+        let found = differences("a", &w, &held);
+        let listed: Vec<(&str, &str, bool)> = found
+            .iter()
+            .map(|d| (d.document.as_str(), d.id.as_str(), d.written))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("flow", a, true),
+                ("flow", b, true),
+                ("library", "singularr-a-v0000000a-plex", true),
+                ("library", "singularr-a-v0000000b-plex", true),
+                ("flow", "singularr-a", false),
+            ]
+        );
+        assert_eq!(found[2].root.as_deref(), Some("plex"));
+        held.more.remove(b);
+        assert_eq!(state_of("a", Some(&w), Some(&held)), InTdarr::Missing);
+        assert_eq!(
+            root_of("a", "singularr-a-v0000000b-plex").as_deref(),
+            Some("plex")
+        );
+        assert_eq!(
+            variants_of(&[None], &[Some("v1".into()), None]),
+            vec![None, Some("v1".to_string())]
+        );
     }
 
     #[test]

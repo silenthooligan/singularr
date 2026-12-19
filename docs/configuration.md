@@ -304,7 +304,7 @@ What the server cannot see for itself:
 
 ## Check file health with stock Tdarr
 
-In **Processing → Flows**, choose **New flow → Stock Tdarr health check**. Quick scans the file with HandBrake. Thorough decodes FFmpeg's selected streams on the CPU. Both modes keep the original file and record a per-file verdict. The stock path currently supports one **Verify** step and the **Check only** destination. Conversions, file placement, and manager imports require a toolkit launcher.
+In **Processing → Flows**, choose **New flow → Stock Tdarr health check**. Quick scans the file with HandBrake. Thorough decodes FFmpeg's selected streams on the CPU. Both modes keep the original file and record a per-file verdict. Without a toolkit launcher, a flow whose steps Tdarr's own plugins can make also converts files: see [Convert with Tdarr's own plugins](#convert-with-tdarrs-own-plugins).
 
 1. Connect Tdarr in Settings. Enable sync and at least one CPU transcode worker on a node. The native health plugin runs inside a transcode flow. Singularr verifies the installed Community `inputFile` and `runHealthCheck` plugins, their input choices, output port, and minimum server version. The tested combination is Tdarr 3.10.00 with both plugins at 1.0.0.
 2. Mount source media read-only at the same absolute paths in Singularr and the Tdarr node. Give Singularr a writable queue directory on the same filesystem as the media. Mount that queue at the same path in the Tdarr server and node. Set up the node's cache directory with write access, and mount it at the same path in Singularr so it can be checked. The queue holds links to source media.
@@ -331,7 +331,29 @@ cache = "/media/transcode-cache"
 {"containerFilter":"mkv,mp4","scannerThreadCount":1,"scanButtons":true,"priority":1,"exifToolScan":true,"mediaInfoScan":true}
 ```
 
-To exercise both modes against the built image, run `python3 tools/test_stock_tdarr.py singularr:local` from the repository on a Linux Docker host. The check creates a temporary catalog, node and two synthetic files. It verifies both passing modes, a hard decoding failure, the job reports and the original file digests, then removes its containers and volumes.
+To exercise both modes against the built image, run `python3 tools/test_stock_tdarr.py singularr:local` from the repository on a Linux Docker host. The check creates a temporary catalog, node and synthetic files. It verifies both passing modes, a hard decoding failure, the job reports and the original file digests, a native conversion and a flow of two variants, then removes its containers and volumes.
+
+## Convert with Tdarr's own plugins
+
+Without a toolkit launcher, Singularr writes a flow of Tdarr's Community plugins when every step can be made with them. The flow is no draft, and Apply writes it like any other.
+
+| Step | What Tdarr's plugins do |
+|---|---|
+| Video | Encode HEVC, H.264 or AV1 at a constant quality on the node's CPU, with a preset where the codec has one (HEVC and H.264: `ultrafast` to `veryslow`), and 10 bits for HEVC and AV1. A scale to 1080p set for 2160p files alone. Copy leaves the video as it is. |
+| Audio | Copy the tracks, add one compatible track (its codec, channels and bitrate), and drop lossless tracks by codec and by the DTS-HD MA profile. The added track is made from English audio, else from untagged audio; a file with neither gets none, and its plan says so. |
+| Subtitles | Drop image subtitles, or text subtitles, by codec. |
+| Container | Write MKV or MP4. |
+| Verify | Tdarr's health check, quick or thorough, on the output. |
+
+A setting outside the table keeps the step runner, and the flow stays a draft until a launcher is configured: a bitrate cap, a constant QP or a variable bitrate, Dolby Vision kept or with its RPU dropped, an encoder preset of another codec, 10 bits with H.264, a scale for files of 1080p and below (Tdarr's resolution plugin scales a smaller picture up), Opus, audio by language, commentary dropped, speech recognition, subtitles kept by language, a probe choice and a quality search. A file with Dolby Vision stops a run that encodes its video, unless the step keeps or drops Dolby Vision in the step runner. A run takes no settings chosen for it: change the flow and apply it. The flow editor shows each step as Tdarr's, Singularr's or as needing the step runner; the join of a native flow is Tdarr's.
+
+Apply reads Tdarr's plugin catalog first. Each plugin node takes the newest version this Tdarr runs, and the apply records the Tdarr version and every plugin version. A plugin Tdarr does not offer stops the apply with **Needs the Tdarr plugin** and its name. Each input Singularr writes is held to what the plugin declares at that version, its name, its type and its choices: an input a newer plugin renamed or dropped stops the apply, naming the plugin and the input. The settings are part of what Apply wrote: a flow saved with another setting since needs Apply before it runs again.
+
+Video settings that differ by height, kind or condition make variants: one Tdarr flow per distinct video setting, each with its own library on every queue root, named `singularr-<key>-<variant>` and `singularr-<key>-<variant>-<root>`. A flow of one variant keeps the plain ids. A run is handed to the library of its file's variant. A flow saves with at most 8 variants: more is refused with **Too many variants: use the step runner**. Apply removes only the documents of variants the flow no longer makes. The Tdarr tab compares and restores every variant.
+
+Each run's queue file is named `<name>.source`; a TS, AVI or MPG source keeps its own name, so Tdarr reads its container and gives it timestamps. The graph ends by moving the output beside it, as `<name>.mkv` or `<name>.mp4`, so the output never replaces the queue file. Once Tdarr is done with the file, Singularr writes the run's `result.json` from that output, and the hand-back takes it from there. A retry removes the result and the output of the attempt before it.
+
+A flow saved before these checks can hold a value a save now refuses, such as a preset typed by hand. Plans and Apply refuse it, naming the flow's setting: edit the flow and save it again.
 
 ## Sign-in
 

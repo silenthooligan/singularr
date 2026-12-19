@@ -1504,15 +1504,17 @@ async fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
         json!({"step": 2, "field": "asr"}),
         "{refused}"
     );
-    // Audio Tdarr's own plugins make: the step runs on Tdarr, but video and audio made apart are
-    // joined by the compiler's join, in the step runner. Still a draft, and Apply says so.
+    // Audio Tdarr's own plugins make: the step runs on Tdarr, and without a launcher the native
+    // form makes video and audio in one ffmpeg command, so no join is needed (S3 of #254): no
+    // draft. Apply asks Tdarr's plugin catalog, which this worker does not offer; it is never
+    // refused for the step runner.
     flow["steps"][1] = json!({"kind": "audio", "codec": "copy"});
     let (status, saved) = call(&app, "PUT", at, Some(flow.clone())).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved["draft"], true, "{saved}");
+    assert_eq!(saved["draft"], false, "{saved}");
     assert_eq!(saved["cards"][1]["runs"], "tdarr", "{saved}");
     let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
-    assert_eq!(card["apply"]["reason"], "Needs the step runner", "{card}");
+    assert_ne!(card["apply"]["reason"], "Needs the step runner", "{card}");
     // Without the audio step nothing is joined: no draft.
     flow["steps"].as_array_mut().unwrap().remove(1);
     let (status, saved) = call(&app, "PUT", at, Some(flow)).await;

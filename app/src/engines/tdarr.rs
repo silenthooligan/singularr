@@ -34,11 +34,11 @@
 
 use super::access::Action;
 use super::{
-    Acted, DocumentAnswer, DocumentKind, EngineError, FileAnswer, Processor, ProcessorFlow,
-    ProcessorNode, ProcessorRun, ProcessorStatus, ProcessorWorker, QueuedFile, ReportText,
-    SavedBucket, SetupDocuments, VerdictBucket, WorkerAct, WorkerCounts, WorkerFile, WorkerFlow,
-    WorkerHistory, WorkerKind, WorkerLibrary, WorkerQueue, WorkerReport, WorkerResources,
-    WorkerSetup, WorkerTables, WorkerTotals,
+    Acted, DocumentAnswer, DocumentKind, EngineError, FileAnswer, FlowPlugins, Processor,
+    ProcessorFlow, ProcessorNode, ProcessorRun, ProcessorStatus, ProcessorWorker, QueuedFile,
+    ReportText, SavedBucket, SetupDocuments, VerdictBucket, WorkerAct, WorkerCounts, WorkerFile,
+    WorkerFlow, WorkerHistory, WorkerKind, WorkerLibrary, WorkerQueue, WorkerReport,
+    WorkerResources, WorkerSetup, WorkerTables, WorkerTotals,
 };
 use crate::core::config::ProcessorConfig;
 use crate::core::outbound::{
@@ -48,6 +48,7 @@ use crate::core::units;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use singularr_core::flow::native;
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// The kind of engine Tdarr is, in the engine list.
@@ -56,7 +57,7 @@ pub const KIND: &str = "tdarr";
 pub const ROLE: &str = "worker";
 const STATUS_PATH: &str = "/api/v2/status";
 const FLOW_PLUGINS_PATH: &str = "/api/v2/search-flow-plugins";
-const HEALTH_PLUGINS: [&str; 2] = ["inputFile", "runHealthCheck"];
+const HEALTH_PLUGINS: [&str; 2] = [native::INPUT, native::HEALTH];
 
 const NODES_PATH: &str = "/api/v2/get-nodes";
 /// Its record store. One path for every operation: the body's `data.mode` says which.
@@ -469,7 +470,7 @@ pub fn calls() -> Calls {
             BodyRule::new()
                 .only("/data", &["pluginType", "string"])
                 .one_of("/data/pluginType", &["Community"])
-                .one_of("/data/string", &HEALTH_PLUGINS),
+                .one_of("/data/string", &native::PLUGINS),
         )
         .read_with(Method::Post, SAVED_PATH, whole())
         .read_with(Method::Post, VERDICTS_PATH, whole())
@@ -1076,6 +1077,30 @@ fn release(s: &str) -> Option<[u32; 3]> {
     w.next().is_none().then_some(value)
 }
 
+/// The newest version of a Community plugin in a catalog answer (`[[plugin, ...], "Community"]`)
+/// that a worker at `server` runs, with the inputs it declares at that version. `None`: the
+/// worker does not offer it.
+fn newest_plugin(answer: &Value, name: &str, server: &str) -> Option<(String, Value)> {
+    let server = release(server)?;
+    answer
+        .get(0)
+        .and_then(Value::as_array)
+        .filter(|_| answer.get(1).and_then(Value::as_str) == Some("Community"))?
+        .iter()
+        .filter(|p| p["pluginName"] == name && p["sourceRepo"] == "Community")
+        .filter(|p| {
+            p["requiresVersion"]
+                .as_str()
+                .is_none_or(|r| release(r).is_some_and(|r| r <= server))
+        })
+        .filter_map(|p| {
+            let v = p["version"].as_str()?;
+            Some((release(v)?, v.to_string(), p))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, v, p)| (v, p.get("inputs").cloned().unwrap_or(Value::Null)))
+}
+
 /// Validate only the inputs the compiled graph uses, including the installed dropdown choices.
 fn check_plugin(answer: &Value, name: &str, mode: &str, server: &str) -> Result<(), String> {
     let start = name == HEALTH_PLUGINS[0];
@@ -1152,6 +1177,34 @@ impl Processor for Tdarr {
                 .map_err(|e| self.unreadable("flow plugins", e))?;
         }
         Ok(())
+    }
+
+    async fn flow_plugins(&self, names: &[&str]) -> Result<FlowPlugins, EngineError> {
+        let status = self.get("status", STATUS_PATH).await?;
+        let server = text(&status, "version").unwrap_or_default();
+        let mut versions = std::collections::BTreeMap::new();
+        let mut inputs = std::collections::BTreeMap::new();
+        for name in names {
+            if !native::PLUGINS.contains(name) {
+                continue;
+            }
+            let answer = self
+                .ask_json(
+                    "flow plugins",
+                    FLOW_PLUGINS_PATH,
+                    json!({"data":{"string":name,"pluginType":"Community"}}),
+                )
+                .await?;
+            if let Some((v, declared)) = newest_plugin(&answer, name, &server) {
+                versions.insert((*name).to_string(), v);
+                inputs.insert((*name).to_string(), declared);
+            }
+        }
+        Ok(FlowPlugins {
+            server,
+            versions,
+            inputs,
+        })
     }
 
     fn id(&self) -> &str {
@@ -1414,6 +1467,31 @@ mod tests {
     fn fixture(name: &str) -> String {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    #[test]
+    fn the_catalog_takes_the_newest_version_this_worker_runs() {
+        let answer = json!([[
+            {"pluginName": "ffmpegCommandSetVideoEncoder", "sourceRepo": "Community", "version": "1.0.0", "requiresVersion": "2.11.01"},
+            {"pluginName": "ffmpegCommandSetVideoEncoder", "sourceRepo": "Community", "version": "2.0.0", "requiresVersion": "3.0.00"},
+            {"pluginName": "ffmpegCommandSetVideoEncoder", "sourceRepo": "Community", "version": "3.0.0", "requiresVersion": "9.0.00"},
+            {"pluginName": "ffmpegCommandSetVideoEncoder", "sourceRepo": "Local", "version": "5.0.0"},
+            {"pluginName": "ffmpegCommandSetVideoEncoderX", "sourceRepo": "Community", "version": "4.0.0"}
+        ], "Community"]);
+        let name = "ffmpegCommandSetVideoEncoder";
+        let version = |server: &str| newest_plugin(&answer, name, server).map(|(v, _)| v);
+        assert_eq!(version("3.10.00").as_deref(), Some("2.0.0"));
+        assert_eq!(version("2.20.01").as_deref(), Some("1.0.0"));
+        assert_eq!(newest_plugin(&answer, name, "2.0.0"), None);
+        assert_eq!(newest_plugin(&answer, name, "unknown"), None);
+        assert_eq!(
+            newest_plugin(&json!([[], "Community"]), name, "3.10.00"),
+            None
+        );
+        assert_eq!(
+            newest_plugin(&json!([answer[0], "Local"]), name, "3.10.00"),
+            None
+        );
     }
 
     /// The way out to the worker, with the calls beyond GET the adapter declares.

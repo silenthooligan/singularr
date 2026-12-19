@@ -3219,6 +3219,7 @@ async fn inserted_run(
                 library: &library,
                 run_folder: &folder,
                 queue_path: &queue_path,
+                variant: None,
             },
         )
         .await

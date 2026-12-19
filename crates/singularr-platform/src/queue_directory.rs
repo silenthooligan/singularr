@@ -2,6 +2,18 @@
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
+/// Run one operation inside an existing job without ever removing the directory.
+/// The callback receives the pinned job directory, valid only until it returns.
+pub fn with_job<T>(
+    root: &Path,
+    flow: &str,
+    job: &str,
+    work: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    remove_unless(root, flow, job, |dir| work(dir).map(Some))?
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "missing queue directory"))
+}
+
 /// Returns the evidence that prevented removal. A missing job is already clean.
 pub fn remove_unless<T>(
     root: &Path,
@@ -85,6 +97,14 @@ mod tests {
             Some("result")
         );
         assert!(folder.is_dir());
+        assert!(
+            with_job(&root, "flow", "job", |dir| Ok(dir
+                .join("result.json")
+                .is_file()))
+            .unwrap()
+        );
+        assert!(with_job(&root, "flow", "../job", |_| Ok(())).is_err());
+        assert!(with_job(&root, "flow", "missing", |_| Ok(())).is_err());
         assert!(
             remove_unless::<()>(&root, "flow", "job", |_| Ok(None))
                 .unwrap()

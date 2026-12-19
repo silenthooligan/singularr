@@ -2192,6 +2192,17 @@ impl WorkerAct {
     }
 }
 
+/// A worker's plugin catalog, as read: its version and the plugins it offers, by name, each at
+/// the newest version it runs, with the inputs the plugin declares at that version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowPlugins {
+    pub server: String,
+    pub versions: BTreeMap<String, String>,
+    /// Each plugin's inputs at its version, as the worker answers them:
+    /// `[{name, type, inputUI: {options}}]`.
+    pub inputs: BTreeMap<String, serde_json::Value>,
+}
+
 /// How an act on a worker service ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acted {
@@ -2218,6 +2229,16 @@ pub trait Processor: Send + Sync {
             engine: self.id().to_string(),
             what: "flow plugins",
             message: "This worker does not offer a stock health check catalog".into(),
+        })
+    }
+
+    /// The worker's version and, for each plugin named that it offers, the newest version of
+    /// it this worker runs. A plugin it lacks is left out. Read only.
+    async fn flow_plugins(&self, _names: &[&str]) -> Result<FlowPlugins, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.id().to_string(),
+            what: "flow plugins",
+            message: "This worker does not offer a plugin catalog".into(),
         })
     }
 

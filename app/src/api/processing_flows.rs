@@ -59,7 +59,7 @@ use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use singularr_core::flow::compile::{flow_id, library_id};
+use singularr_core::flow::compile::{flow_id, variant_flow_id, variant_library_id};
 use singularr_core::flow::schema::{self, Schema};
 use singularr_core::flow::words::{self, Setting};
 use singularr_core::flow::{Flow, FlowError, Height, Kind, Spot, Step, Video};
@@ -749,7 +749,10 @@ fn cached_state(
         roots,
         &applied.as_ref().map(Documents::roots).unwrap_or_default(),
     );
-    let held = setup.map(|s| controller::held_in(s, key, &probe));
+    let variants = applied
+        .as_ref()
+        .map_or_else(|| vec![None], |a| a.variants(key));
+    let held = setup.map(|s| controller::held_in(s, key, &variants, &probe));
     controller::state_of(key, applied.as_ref(), held.as_ref())
 }
 
@@ -1216,12 +1219,13 @@ async fn held_now(
     state: &AppState,
     processor: &Arc<dyn Processor>,
     key: &str,
+    variants: &[Option<String>],
     roots: &[String],
 ) -> Option<Held> {
     if !state.config.sync.enabled {
         return None;
     }
-    match controller::read_held(processor, key, roots).await {
+    match controller::read_held(processor, key, variants, roots).await {
         Ok(held) => Some(held),
         Err(e) => {
             tracing::warn!(flow = %key, error = %e, "Tdarr could not be read for a flow");
@@ -1237,9 +1241,48 @@ async fn written_for(
     folder: Option<&Folder>,
     worker: Option<&Arc<dyn Processor>>,
 ) -> Result<singularr_core::flow::compile::Compiled, String> {
-    let written = flows::written(flow, folder)?;
+    written_with(state, flow, folder, worker)
+        .await
+        .map(|(c, _)| c)
+}
+
+/// What the compiler writes, with the Tdarr version the native form read its catalog at. The
+/// native form reads Tdarr's plugin catalog now: a plugin missing refuses the write, naming it.
+async fn written_with(
+    state: &AppState,
+    flow: &Flow,
+    folder: Option<&Folder>,
+    worker: Option<&Arc<dyn Processor>>,
+) -> Result<(singularr_core::flow::compile::Compiled, Option<String>), String> {
+    let catalog = if flows::native_on(flow, folder) {
+        Some(catalog_of(state, worker).await?)
+    } else {
+        None
+    };
+    let written = flows::written(flow, folder, catalog.as_ref())?;
     check_stock_worker(state, flow, worker).await?;
-    Ok(written)
+    Ok((written, catalog.map(|c| c.tdarr)))
+}
+
+/// Tdarr's plugin catalog, read now, for the native form's plugins: each at the newest version
+/// the worker runs. Read only.
+async fn catalog_of(
+    state: &AppState,
+    worker: Option<&Arc<dyn Processor>>,
+) -> Result<singularr_core::flow::native::Catalog, String> {
+    if !state.config.sync.enabled {
+        return Err("Enable sync to read Tdarr's plugin catalog".into());
+    }
+    let worker = worker.ok_or("Configure Tdarr to read its plugin catalog")?;
+    let read = worker
+        .flow_plugins(&singularr_core::flow::native::PLUGINS)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(singularr_core::flow::native::Catalog {
+        tdarr: read.server,
+        plugins: read.versions,
+        inputs: read.inputs,
+    })
 }
 
 pub(super) async fn check_stock_worker(
@@ -1308,8 +1351,22 @@ async fn flows_tdarr(
         &installation_roots(folder.as_deref()),
         &last.as_ref().map(Documents::roots).unwrap_or_default(),
     );
+    let variants = controller::variants_of(
+        &now.as_ref().map(|w| w.variants(&key)).unwrap_or_default(),
+        &last.as_ref().map(|l| l.variants(&key)).unwrap_or_default(),
+    );
+    // A variant Tdarr still holds that neither names, its removal failed: listed too.
+    let variants = match &worker {
+        Some((p, _)) => controller::variants_of(&variants, &controller::read_variants(p, &key)),
+        None => variants,
+    };
+    let variants = if variants.is_empty() {
+        vec![None]
+    } else {
+        variants
+    };
     let held = match &worker {
-        Some((p, _)) => held_now(&state, p, &key, &roots).await,
+        Some((p, _)) => held_now(&state, p, &key, &variants, &roots).await,
         None => None,
     };
     let tdarr_state = controller::state_of(&key, last.as_ref(), held.as_ref());
@@ -1369,15 +1426,17 @@ async fn flows_tdarr(
             Some("Needs a Tdarr integration".to_string()),
         ),
     };
-    let id = flow_id(&key);
+    // The first variant's flow; every variant's library. The difference lists hold each flow.
+    let id = variant_flow_id(&key, variants[0].as_deref());
     // The roots the flow serves, and another root's library only while Tdarr holds it.
     let served = roots_of(&f.flow, folder.as_deref());
     let live = LiveView {
-        flow: held.as_ref().and_then(|h| h.flow.clone()),
-        libraries: roots
+        flow: held.as_ref().and_then(|h| h.flow_of(&key, &id).cloned()),
+        libraries: variants
             .iter()
-            .filter_map(|root| {
-                let lib = library_id(&key, root);
+            .flat_map(|v| roots.iter().map(move |root| (v, root)))
+            .filter_map(|(v, root)| {
+                let lib = variant_library_id(&key, v.as_deref(), root);
                 let document = held.as_ref().and_then(|h| h.libraries.get(&lib).cloned());
                 (served.contains(root) || document.is_some()).then(|| LiveLibrary {
                     document,
@@ -1469,15 +1528,27 @@ fn writer(
 /// What Apply and Restore answer for how their write ended: 200 with what Tdarr holds after
 /// (`unknown` when it could not be read back), 202 while its acts are on their way, a problem
 /// naming the act that did not go through.
+/// What an apply's read-back says of the documents it wrote. A flow it did not write (a variant
+/// no longer made, its removal enqueued after the read) is no part of it: a clean Apply that
+/// drops a variant is Available.
+fn in_tdarr_after(read_back: Option<&[DocumentDifference]>) -> InTdarr {
+    let Some(r) = read_back else {
+        return InTdarr::Unknown;
+    };
+    let ours = || r.iter().filter(|d| d.written || d.document != "flow");
+    if ours().any(|d| d.written && !d.in_tdarr) {
+        InTdarr::Missing
+    } else if ours().any(|d| !d.same()) {
+        InTdarr::Degraded
+    } else {
+        InTdarr::Available
+    }
+}
+
 fn written_answer(key: &str, name: &str, outcome: Outcome) -> Response {
     match outcome {
         Outcome::Done { apply, read_back } => {
-            let state = match &read_back {
-                None => InTdarr::Unknown,
-                Some(r) if r.iter().any(|d| d.written && !d.in_tdarr) => InTdarr::Missing,
-                Some(r) if r.iter().any(|d| !d.same()) => InTdarr::Degraded,
-                Some(_) => InTdarr::Available,
-            };
+            let state = in_tdarr_after(read_back.as_deref());
             Json(ApplyAnswer {
                 key: key.to_string(),
                 apply: AppliedView::of(&apply),
@@ -1593,17 +1664,18 @@ async fn flows_apply(
     for action in [FLOW_REMOVE, LIBRARY_REMOVE] {
         caller.may(Need::act(Area::Processing, processor.id(), action))?;
     }
-    let compiled = match written_for(&state, &f.flow, folder.as_deref(), Some(&processor)).await {
-        Ok(c) => c,
-        Err(why) => {
-            return Ok(problem(
-                StatusCode::CONFLICT,
-                "singularr.conflict",
-                "Nothing to write",
-                format!("{why}."),
-            ));
-        }
-    };
+    let (compiled, tdarr_version) =
+        match written_with(&state, &f.flow, folder.as_deref(), Some(&processor)).await {
+            Ok(c) => c,
+            Err(why) => {
+                return Ok(problem(
+                    StatusCode::CONFLICT,
+                    "singularr.conflict",
+                    "Nothing to write",
+                    format!("{why}."),
+                ));
+            }
+        };
     let written = Documents::of_compiled(&compiled);
     if req.hash.as_deref().is_some_and(|h| h != written.hash()) {
         return Ok(problem(
@@ -1621,7 +1693,9 @@ async fn flows_apply(
             "The flow's file changed since it was recorded.",
         ));
     };
-    // A library of a root the flow no longer serves is removed: what Tdarr holds at every root.
+    // A library of a root the flow no longer serves, or of a variant it no longer makes, is
+    // removed: what Tdarr holds at every root, of every variant. A variant's flow goes once the
+    // apply is applied (`controller::write`).
     let last = store::last_apply(&state.pool, &key)
         .await?
         .filter(|a| a.integration == processor.id())
@@ -1630,7 +1704,14 @@ async fn flows_apply(
         &installation_roots(folder.as_deref()),
         &last.as_ref().map(Documents::roots).unwrap_or_default(),
     );
-    let held = controller::read_held(&processor, &key, &roots)
+    let variants = controller::variants_of(
+        &controller::variants_of(
+            &written.variants(&key),
+            &last.as_ref().map(|l| l.variants(&key)).unwrap_or_default(),
+        ),
+        &controller::read_variants(&processor, &key),
+    );
+    let held = controller::read_held(&processor, &key, &variants, &roots)
         .await
         .map_err(|e| {
             tracing::warn!(flow = %key, error = %e, "Tdarr could not be read before an apply");
@@ -1638,9 +1719,10 @@ async fn flows_apply(
         })?;
     let remove: Vec<String> = controller::differences(&key, &written, &held)
         .into_iter()
-        .filter(|d| !d.written && d.in_tdarr)
+        .filter(|d| !d.written && d.in_tdarr && d.document == "library")
         .map(|d| d.id)
         .collect();
+    let plugins = serde_json::to_value(&compiled.plugins).unwrap_or_default();
     if !remove.is_empty()
         && let Err(r) = writer(&state, &caller, &[LIBRARY_REMOVE])
     {
@@ -1659,6 +1741,8 @@ async fn flows_apply(
             kind: "apply",
             written: &written,
             remove: &remove,
+            tdarr_version: tdarr_version.as_deref(),
+            plugins: &plugins,
             service: processor.id(),
             actor: &actor,
         },
@@ -1722,6 +1806,8 @@ async fn flows_restore(
             kind: "restore",
             written: &written,
             remove: &[],
+            tdarr_version: last.tdarr_version.as_deref(),
+            plugins: &last.plugins,
             service: processor.id(),
             actor: &actor,
         },
@@ -1944,6 +2030,44 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding 11 of review 1: an apply's read-back holds the documents it wrote; a flow it no
+    /// longer writes, whose removal goes after the read, is listed apart.
+    #[test]
+    fn a_clean_apply_that_drops_a_variant_answers_available() {
+        use crate::processing::controller::{Held, differences};
+        let w = Documents {
+            flow: json!({"_id": "singularr-a", "flowPlugins": []}),
+            more: Vec::new(),
+            libraries: vec![(
+                "plex".to_string(),
+                json!({"_id": "singularr-a-plex", "flowId": "singularr-a"}),
+            )],
+        };
+        let stale = "singularr-a-v0000000b";
+        let mut held = Held {
+            flow: Some(w.flow.clone()),
+            more: std::collections::BTreeMap::new(),
+            libraries: std::collections::BTreeMap::from([(
+                "singularr-a-plex".to_string(),
+                w.libraries[0].1.clone(),
+            )]),
+        };
+        held.more
+            .insert(stale.to_string(), json!({"_id": stale, "flowPlugins": []}));
+        // The variant's flow is still in Tdarr when the apply is read back: its removal goes
+        // after. It is listed, and it is no part of the answer's state.
+        let back = differences("a", &w, &held);
+        assert!(
+            back.iter()
+                .any(|d| d.id == stale && !d.written && d.in_tdarr)
+        );
+        assert_eq!(in_tdarr_after(Some(&back)), InTdarr::Available);
+        held.flow = None;
+        let back = differences("a", &w, &held);
+        assert_eq!(in_tdarr_after(Some(&back)), InTdarr::Missing);
+        assert_eq!(in_tdarr_after(None), InTdarr::Unknown);
+    }
 
     /// The demo's form of every flow (`web/data/processing-flow-schema.json`, copied to the
     /// fixture) is the one the server serves. On a change of the form the failure prints the
